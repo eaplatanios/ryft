@@ -2,7 +2,9 @@
 //!
 //! This module reads only the parts of Markdown that the checks need, which are ATX headings, fenced code blocks, the
 //! chapter list of `SUMMARY.md`, mdBook include directives and the placeholder of an unwritten chapter. Setext headings
-//! and indented code blocks are not recognized, because neither the guide nor the READMEs use them for code.
+//! and indented code blocks are not recognized, because neither the guide nor the READMEs use them for code. It also
+//! rewrites staged chapters for an edition of the book, which keeps the prose of that edition and, for a release, sends
+//! API links to docs.rs.
 
 use std::collections::BTreeSet;
 
@@ -11,6 +13,13 @@ use crate::Error;
 /// The whole body of a chapter that is planned and not written yet. `SUMMARY.md` lists such a chapter so that the
 /// sidebar of a preview shows the planned structure. A publication build leaves it out.
 pub(crate) const PLACEHOLDER: &str = "TODO(eaplatanios): Write this.";
+
+/// The editions that a prose marker may name, as [`Edition::name`](crate::Edition::name) spells them.
+const EDITIONS: [&str; 2] = [crate::Edition::DEVELOPMENT, crate::Edition::RELEASE];
+
+/// The marker line that ends a block of prose that only one edition of the book shows. The block starts with a line
+/// `<!-- edition: <name> -->`.
+const EDITION_CLOSING: &str = "<!-- /edition -->";
 
 /// The most spaces that may indent a fence or a heading. CommonMark reads a line indented by four or more spaces as
 /// indented code.
@@ -298,6 +307,141 @@ pub(crate) fn publication_summary(summary: &str, left_out: &BTreeSet<&str>) -> R
         lines.pop();
     }
     Ok(lines.join("\n") + "\n")
+}
+
+/// Returns `text` as the book of the edition named `edition` shows it.
+///
+/// A block that starts with a line `<!-- edition: development -->` or `<!-- edition: release -->` and ends with a line
+/// `<!-- /edition -->` holds prose that only that edition shows. The other edition drops the block, and both drop the
+/// marker lines, so a chapter without markers stays as it is. Markers inside fenced code blocks are text. Every error
+/// message starts with `location`, which names the chapter.
+///
+/// # Errors
+///
+/// Fails on a marker of an unknown edition, on a marker that is not spelled exactly as above, on a block inside another
+/// block, on a closing marker without a block and on a block that is not closed.
+pub(crate) fn edition_text(text: &str, edition: &str, location: &str) -> Result<String, Error> {
+    let fenced = fenced_lines(text);
+    let mut open: Option<(&str, usize)> = None;
+    let mut kept = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let marker = line.trim();
+        let is_marker = !fenced[index]
+            && marker.strip_prefix("<!--").is_some_and(|rest| {
+                let rest = rest.trim_start();
+                rest.starts_with("edition") || rest.starts_with("/edition")
+            });
+        if !is_marker {
+            if open.is_none_or(|(name, _)| name == edition) {
+                kept.push(line);
+            }
+            continue;
+        }
+        let number = index + 1;
+        if marker == EDITION_CLOSING {
+            if open.take().is_none() {
+                return Err(Error::check(format!(
+                    "{location}: line {number} closes an edition block that is not open"
+                )));
+            }
+            continue;
+        }
+        let Some(name) = marker.strip_prefix("<!-- edition: ").and_then(|rest| rest.strip_suffix(" -->")) else {
+            return Err(Error::check(format!(
+                "{location}: line {number} is not an edition marker of the form `<!-- edition: <name> -->` or \
+                 `{EDITION_CLOSING}`: {marker}",
+            )));
+        };
+        if !EDITIONS.contains(&name) {
+            return Err(Error::check(format!(
+                "{location}: line {number} names the edition `{name}`, and the editions are {}",
+                EDITIONS.map(|edition| format!("`{edition}`")).join(" and "),
+            )));
+        }
+        if let Some((_, start)) = open {
+            return Err(Error::check(format!(
+                "{location}: line {number} opens an edition block inside the one that line {start} opens",
+            )));
+        }
+        open = Some((name, number));
+    }
+    if let Some((name, start)) = open {
+        return Err(Error::check(format!(
+            "{location}: the `{name}` edition block that line {start} opens is not closed with `{EDITION_CLOSING}`",
+        )));
+    }
+    Ok(kept.join("\n"))
+}
+
+/// Returns `text` with each relative link to a crate page of the site's API reference replaced by an absolute address.
+///
+/// A link counts when it starts after `(`, `<`, a quote, whitespace or the start of a line, and consists of `depth`
+/// times `../`, `api/`, a crate directory and a slash, which is how a chapter `depth` directories below the book root
+/// reaches `api/`. `prefix` maps the crate directory to the address that replaces everything up to and including that
+/// slash, so the path and fragment of the item stay. Other links, such as one to `api/index.html`, and fenced code
+/// blocks stay as they are. Every error message starts with `location`, which names the chapter.
+///
+/// # Errors
+///
+/// Fails on a link to a crate directory that `prefix` maps to nothing.
+pub(crate) fn rewrite_api_links(
+    text: &str,
+    depth: usize,
+    location: &str,
+    prefix: impl Fn(&str) -> Option<String>,
+) -> Result<String, Error> {
+    let fenced = fenced_lines(text);
+    let parent = "../".repeat(depth);
+    let mut lines = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if fenced[index] {
+            lines.push(line.to_string());
+            continue;
+        }
+        let mut rewritten = String::new();
+        let mut rest = line;
+        while let Some(position) = rest.find("api/") {
+            let (before, after) = rest.split_at(position);
+            let path = &after["api/".len()..];
+            let length = path.find(|character: char| !character.is_ascii_alphanumeric() && character != '_');
+            let crate_name = &path[..length.unwrap_or(path.len())];
+            let start = before.len().saturating_sub(parent.len());
+            let matches = before.ends_with(&parent)
+                && before[..start].chars().next_back().is_none_or(|character| "(<\"' \t".contains(character))
+                && !crate_name.is_empty()
+                && path[crate_name.len()..].starts_with('/');
+            if !matches {
+                rewritten.push_str(&rest[..position + 4]);
+                rest = &rest[position + 4..];
+                continue;
+            }
+            let Some(address) = prefix(crate_name) else {
+                return Err(Error::check(format!(
+                    "{location}: line {} links to the API pages of `{crate_name}`, which is not a publishable library, \
+                     so the release has no docs.rs page for it",
+                    index + 1,
+                )));
+            };
+            rewritten.push_str(&before[..start]);
+            rewritten.push_str(&address);
+            rest = &path[crate_name.len() + 1..];
+        }
+        rewritten.push_str(rest);
+        lines.push(rewritten);
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Returns, for each line of `text` as `split('\n')` yields them, whether it belongs to a fenced code block, fences
+/// included.
+fn fenced_lines(text: &str) -> Vec<bool> {
+    let count = text.split('\n').count();
+    let mut fenced = vec![false; count];
+    for block in MarkdownDocument::parse(text).blocks() {
+        let end = block.closing_line.unwrap_or(count - 1);
+        fenced[block.opening_line..=end].fill(true);
+    }
+    fenced
 }
 
 /// Returns the number of columns of a line as the book shows it, counting each character as one column.
@@ -695,6 +839,83 @@ let format = format!(\"{{}}\");
             publication_summary(summary, &BTreeSet::from(["parent.md", "parent/child.md"])).unwrap(),
             "- [Other](other.md)\n",
         );
+    }
+
+    #[test]
+    fn test_edition_text() {
+        let text = "Intro.\n\n<!-- edition: development -->\nThe entries name a commit.\n<!-- /edition -->\n\
+                    <!-- edition: release -->\nThe entries name a version.\n\n```text\n<!-- /edition -->\n```\n\
+                    <!-- /edition -->\n\nOutro.\n";
+        assert_eq!(
+            edition_text(text, "development", "a.md").unwrap(),
+            "Intro.\n\nThe entries name a commit.\n\nOutro.\n",
+        );
+        assert_eq!(
+            edition_text(text, "release", "a.md").unwrap(),
+            "Intro.\n\nThe entries name a version.\n\n```text\n<!-- /edition -->\n```\n\nOutro.\n",
+        );
+
+        // A chapter without markers stays as it is, and a marker in a code block is text.
+        let plain = "# Title\r\n\n```html\n<!-- edition: draft -->\n```\n";
+        assert_eq!(edition_text(plain, "release", "a.md").unwrap(), plain);
+    }
+
+    #[test]
+    fn test_edition_text_errors() {
+        let error = |text: &str| message(edition_text(text, "development", "a.md"));
+        assert_eq!(
+            error("a\n<!-- edition: draft -->\nb\n<!-- /edition -->\n"),
+            "a.md: line 2 names the edition `draft`, and the editions are `development` and `release`",
+        );
+        assert_eq!(
+            error("<!--edition: release-->\nb\n"),
+            "a.md: line 1 is not an edition marker of the form `<!-- edition: <name> -->` or `<!-- /edition -->`: \
+             <!--edition: release-->",
+        );
+        assert_eq!(
+            error("<!-- edition: release -->\n<!-- edition: development -->\n<!-- /edition -->\n"),
+            "a.md: line 2 opens an edition block inside the one that line 1 opens",
+        );
+        assert_eq!(error("a\n<!-- /edition -->\n"), "a.md: line 2 closes an edition block that is not open");
+        assert_eq!(
+            error("a\n<!-- edition: release -->\nb\n"),
+            "a.md: the `release` edition block that line 2 opens is not closed with `<!-- /edition -->`",
+        );
+    }
+
+    #[test]
+    fn test_rewrite_api_links() {
+        let prefix = |name: &str| (name == "ryft_xla").then(|| "https://docs.rs/ryft-xla/0.0.4/ryft_xla/".to_string());
+        let text = "See [`Session`](../api/ryft_xla/sessions/struct.Session.html#method.new) and \
+                    [the index](../api/index.html).\n\
+                    [session]: ../api/ryft_xla/sessions/index.html\n\
+                    <a href=\"../api/ryft_xla/\">x</a> `../api/ryft_xla/x.html` ../../api/ryft_xla/y.html\n\
+                    ```text\n../api/ryft_xla/z.html\n```\n";
+        assert_eq!(
+            rewrite_api_links(text, 1, "a.md", prefix).unwrap(),
+            "See [`Session`](https://docs.rs/ryft-xla/0.0.4/ryft_xla/sessions/struct.Session.html#method.new) and \
+             [the index](../api/index.html).\n\
+             [session]: https://docs.rs/ryft-xla/0.0.4/ryft_xla/sessions/index.html\n\
+             <a href=\"https://docs.rs/ryft-xla/0.0.4/ryft_xla/\">x</a> `../api/ryft_xla/x.html` \
+             ../../api/ryft_xla/y.html\n```text\n../api/ryft_xla/z.html\n```\n",
+        );
+
+        // The entry page is at the book root, and a chapter there links without `../`.
+        assert_eq!(
+            rewrite_api_links("[a](api/ryft_xla/fn.a.html) é api/ryft_xla/b.html", 0, "index.md", prefix).unwrap(),
+            "[a](https://docs.rs/ryft-xla/0.0.4/ryft_xla/fn.a.html) é https://docs.rs/ryft-xla/0.0.4/ryft_xla/b.html",
+        );
+        assert_eq!(
+            message(rewrite_api_links("x\n[a](../api/ryft_docs/fn.a.html)", 1, "a.md", prefix)),
+            "a.md: line 2 links to the API pages of `ryft_docs`, which is not a publishable library, so the release \
+             has no docs.rs page for it",
+        );
+    }
+
+    #[test]
+    fn test_fenced_lines() {
+        assert_eq!(fenced_lines("a\n```\nb\n```\nc"), [false, true, true, true, false]);
+        assert_eq!(fenced_lines("a\n~~~\nb\n"), [false, true, true, true]);
     }
 
     #[test]

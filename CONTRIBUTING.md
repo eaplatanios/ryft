@@ -143,6 +143,93 @@ publishes the site that the run built, although `main` has moved on, and it warn
 after the run, which is how long the run keeps its site. The complete API reference of every published commit stays
 attached to the `documentation` prerelease.
 
+## Releases and Versions
+
+A reader must always be able to tell which code a command from the guide installs. The site therefore carries two kinds
+of guide, and nothing is released yet, so today it carries only the first.
+
+- **The development guide** at <https://platanios.ai/ryft/> follows `main`. Its entry page and `revision.json` name the
+  commit that it documents, its dependency entries pin that commit of the repository with `git` and `rev`, and its API
+  links lead to the API reference on the same site.
+- **A released guide** at `/ryft/v<version>/` documents one release. Its entry page names the version, the tag and the
+  commit, its dependency entries name the released package versions on crates.io, its API links lead to the docs.rs
+  pages of exactly those versions, and its API index offers the complete reference archive of the release. It is built
+  once from its tag and never changes afterwards.
+
+When the site retains a released guide, a version list in the menu bar of every page leads to the same chapter in
+another version, or to `versions.html` when that version does not have the chapter. The entry page of the development
+guide links to `versions.html` for readers without JavaScript. [`docs/versions.toml`](docs/versions.toml) decides which
+released guides the site retains.
+
+### Cutting a Release
+
+The release tag is `v<version>`, where `<version>` is the version of the `ryft` package. `ryft-docs build --release`
+refuses any other tag. The tooling checks and builds a release, and no workflow publishes one yet.
+
+Each package has its own version. A package that has never been published starts at `0.0.1`. A release raises the
+patch version of each package that crates.io already has, and the requirements between the packages in
+[`Cargo.toml`](Cargo.toml) name those versions. The released guide names each package with its own version, so its
+label and tag follow the `ryft` package while a docs.rs link to another package can carry a different number.
+
+1. Prepare the release commit on `main` with the package versions of the release. Chapter text that differs between
+   the guides goes into `<!-- edition: development -->` and `<!-- edition: release -->` blocks, which
+   [`crates/ryft-docs/README.md`](crates/ryft-docs/README.md#build-a-release-book) describes.
+2. Run the workflow [Release](.github/workflows/release.yaml) from the Actions tab with the tag and `publish` left off.
+   Its `preflight` job checks that the commit is on `main` and passed both pull request workflows, that the tag names
+   the version of `ryft`, that the requirements between the packages agree, which versions crates.io already has and
+   that the native archives download without a token. Its `stage` job packages every crate, documents each one alone as
+   docs.rs would, compares the versions that crates.io already has byte for byte, builds the release guide, runs the
+   guide's `host` recipes against a staged registry and uploads `staged-release-<tag>` with the digests in its outputs.
+   Before the tag exists, the run checks the head of `main` and builds the guide as a preview. The same checks run
+   locally with `check api --docs-rs --release-preview`, `build --release-preview --docs-rs-dir <work>/api/docs-rs/doc`
+   and `check install host --registry <work>/api/docs-rs/registry`.
+3. Publishing the crates, pushing the tag and attaching the release assets are not automated yet, and the workflow
+   fails when `publish` is on. The site expects `ryft-guide-v<version>.tar.gz` and
+   `ryft-api-reference-v<version>.tar.gz`, each with its `.sha256` file, on the `v<version>` release.
+4. Open a pull request that adds the version to the top of `docs/versions.toml` with the SHA-256 digest of its guide
+   bundle. [`docs.yaml`](.github/workflows/docs.yaml) downloads the bundle from the release, and the build fails when
+   its digest differs or when it was built as a preview. Once the pull request is on `main`, the next deployment carries
+   the released guide.
+
+### What Must Never Happen
+
+- **Publishing from a laptop.** Crates, release tags and release assets come only from a workflow.
+  [`release.toml`](release.toml) sets `publish = false` and `push = false`, so a local `cargo release` does neither.
+- **Deleting a `ryft-xla-sys-<XLA commit>` release or its assets.** Every published version of `ryft-xla-sys`
+  downloads its native archives from the release of its XLA commit. Without them, each build from crates.io falls back
+  to building XLA from source.
+- **Deleting or replacing the assets of a `v<version>` release.** Every deployment downloads the retained guides from
+  them, and `docs/versions.toml` pins their digests. Readers of a retired guide and of the complete reference also
+  download them from there.
+- **Pairing new guide text with an older revision.** A released guide is built from its own tag only. Do not rebuild it
+  from later chapters or edit a bundle by hand. A correction reaches readers in the development guide and in the next
+  release.
+- **Linking a released guide to docs.rs `latest`.** `latest` follows the newest release, not the one that the guide
+  documents. The release build rejects a docs.rs link to a Ryft package that does not name the released version.
+
+### Retaining Released Guides
+
+The site budget `budget-bytes` in [`docs/api.toml`](docs/api.toml) covers the development guide, its API reference and
+every retained released guide together. A released guide takes about 13 MB on the site. When the site no longer fits,
+the build fails and names the oldest retained version. Retire that version by removing its entry from
+`docs/versions.toml`. The guide stays downloadable as `ryft-guide-v<version>.tar.gz` from its release, with a
+`manifest.json` that names its version, commit and package versions, and the complete reference stays on that release
+too.
+
+### Yanking a Release
+
+A published version cannot be changed or reused. `cargo yank` stops new lockfiles from selecting it, while existing
+lockfiles keep it, and crates.io and docs.rs keep its files and pages. Yanking changes neither the released guide nor
+the release assets. To stop offering the guide of a yanked version, remove its entry from `docs/versions.toml`.
+
+### Rolling Back With Versions
+
+Each run of `docs.yaml` uploads the whole site, released guides included, so running the deploy job of an earlier run
+again restores the guides that it carried as well, within the 30 days described under
+[Rolling Back](#rolling-back). Otherwise revert the change on `main`, such as a chapter or an entry of
+`docs/versions.toml`, and let the next run deploy. That rebuild repeats the earlier site, because each released guide
+comes from a release asset with a pinned digest. A rollback of the site never changes what crates.io serves.
+
 ## Conventions
 
 [`AGENTS.md`](AGENTS.md) is the authoritative source for code style, documentation style, error

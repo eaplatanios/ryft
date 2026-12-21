@@ -2,6 +2,7 @@
 name = "ryft-checkpoints"
 version = "0.0.1"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-checkpoints"
 description = "Modular and customizable checkpointing support for Ryft."
 keywords = ["ryft", "checkpoints", "safetensors", "serialization", "machine-learning"]
 categories = ["encoding", "filesystem", "science"]
@@ -12,6 +13,10 @@ repository.workspace = true
 homepage.workspace = true
 license.workspace = true
 include.workspace = true
+
+[package.metadata.docs.rs]
+features = ["xla", "object-store", "zarr", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [

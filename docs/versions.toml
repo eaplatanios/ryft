@@ -1,0 +1,10 @@
+# The released books that the documentation site carries beside the development book, newest first.
+#
+# Every deployment of the site replaces it whole, so `.github/workflows/docs.yaml` downloads the bundle of each version
+# listed here from the assets of its `v<version>` release, and `ryft-docs build --versions` checks it against the
+# SHA-256 digest recorded here before inserting it under `/ryft/v<version>/`. `CONTRIBUTING.md` describes how a version
+# is added and retired. An entry looks like this:
+#
+# [[versions]]
+# version = "<version>"
+# sha256 = "<SHA-256 digest of ryft-guide-v<version>.tar.gz>"

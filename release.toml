@@ -1,2 +1,5 @@
+# Publishing and pushing happen only in the release workflow, never from a local `cargo release`.
+publish = false
+push = false
 pre-release-commit-message = "[Cargo] Release {{version}}."
 tag-message = "Release {{version}}"

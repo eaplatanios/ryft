@@ -2,6 +2,7 @@
 name = "ryft-pjrt"
 version = "0.0.4"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-pjrt"
 description = "Ryft bindings for PJRT."
 keywords = ["ryft", "xla", "pjrt", "gpu", "tpu"]
 
@@ -12,6 +13,10 @@ homepage.workspace = true
 categories.workspace = true
 license.workspace = true
 include.workspace = true
+
+[package.metadata.docs.rs]
+features = ["cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [

@@ -98,12 +98,24 @@ that platform, and `copy_to_host` brings the result back so that Rust can print 
 
 ## Which Code the Dependency Entries Install
 
+<!-- edition: development -->
 The entries above name the Ryft repository and a full commit with `git` and `rev`. Cargo fetches that commit, which is
 the revision this book documents, and records it in `Cargo.lock`. Every Ryft crate in a program then comes from the same
 commit, and later changes to the repository do not reach your project until you change `rev`.
 
 The READMEs of the Ryft crates use `cargo add ryft`, which installs the newest release from crates.io instead. A
 release can lack functions that this book uses, so read the documentation of that release when you depend on it.
+<!-- /edition -->
+<!-- edition: release -->
+The entries above name the version of each Ryft crate that this book documents, and the last line of the
+[Introduction](../index.md) names the release. Cargo downloads those versions from crates.io and records them in
+`Cargo.lock`. Cargo reads each `version` entry as a requirement that also accepts later releases it considers
+compatible, so `cargo update` can move a project to one of them. `Cargo.lock` shows the version that a build uses.
+
+The READMEs of the Ryft crates use `cargo add ryft`, which installs the newest release. When it is newer than the
+release of this book, read the guide and the [API reference](../reference/api-reference.md#released-packages) of the
+version in your `Cargo.lock`.
+<!-- /edition -->
 
 The features of `ryft` decide which backends and native libraries a build includes:
 

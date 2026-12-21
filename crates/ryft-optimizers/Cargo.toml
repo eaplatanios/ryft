@@ -2,6 +2,7 @@
 name = "ryft-optimizers"
 version = "0.0.1"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-optimizers"
 description = "Composable gradient-based optimizers for Ryft."
 keywords = ["ryft", "optimization", "adam", "training", "machine-learning"]
 
@@ -12,6 +13,9 @@ homepage.workspace = true
 categories.workspace = true
 license.workspace = true
 include.workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [

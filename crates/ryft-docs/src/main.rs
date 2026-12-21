@@ -21,6 +21,7 @@ mod inventory;
 mod markdown;
 mod process;
 mod serve;
+mod versions;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -31,7 +32,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::Artifact;
+use crate::api::{Artifact, DOCS_RS_URL, FACADE_PACKAGE};
+use crate::book::SITE_PREFIX;
 use crate::inventory::Group;
 use crate::process::{COMMAND_TIMEOUT, run};
 
@@ -81,6 +83,9 @@ pub(crate) struct Repository {
     /// The cached result of [`Repository::is_dirty`].
     dirty: OnceLock<bool>,
 
+    /// The cached result of [`Repository::tags`].
+    tags: OnceLock<Vec<String>>,
+
     /// The cached toolchain channel that `rust-toolchain.toml` names, which [`Repository::apply_toolchain`] sets.
     toolchain: OnceLock<String>,
 }
@@ -101,6 +106,7 @@ impl Repository {
             metadata: OnceLock::new(),
             revision: OnceLock::new(),
             dirty: OnceLock::new(),
+            tags: OnceLock::new(),
             toolchain: OnceLock::new(),
         }
     }
@@ -170,6 +176,40 @@ impl Repository {
         Ok(*self.dirty.get_or_init(|| !stdout.trim().is_empty()))
     }
 
+    /// Returns the tags that point at `HEAD`. A release book is built from the commit of its tag. Git runs once, and
+    /// later calls reuse the answer.
+    pub(crate) fn tags(&self) -> Result<&[String], Error> {
+        if let Some(tags) = self.tags.get() {
+            return Ok(tags);
+        }
+        let mut command = Command::new("git");
+        command.args(["tag", "--points-at", "HEAD"]).current_dir(&self.root);
+        let (code, stdout, stderr) = run(&mut command, self.command_timeout, None)?;
+        if code != 0 {
+            return Err(Error::check(format!("`git tag --points-at HEAD` failed:\n{stderr}")));
+        }
+        Ok(self.tags.get_or_init(|| stdout.lines().map(str::trim).map(String::from).collect()))
+    }
+
+    /// Returns the toolchain channel that `rust-toolchain.toml` names. The file is read once and later calls reuse the
+    /// channel.
+    pub(crate) fn toolchain(&self) -> Result<&str, Error> {
+        if let Some(channel) = self.toolchain.get() {
+            return Ok(channel);
+        }
+        let path = self.root.join("rust-toolchain.toml");
+        let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
+        let manifest: toml::Table = toml::from_str(&text)
+            .map_err(|error| Error::check(format!("`rust-toolchain.toml` is not valid TOML: {error}")))?;
+        let Some(channel) = manifest.get("toolchain").and_then(|toolchain| toolchain.get("channel")) else {
+            return Err(Error::check("`rust-toolchain.toml` names no `toolchain.channel`"));
+        };
+        let Some(channel) = channel.as_str() else {
+            return Err(Error::check("`rust-toolchain.toml` has a `toolchain.channel` that is not a string"));
+        };
+        Ok(self.toolchain.get_or_init(|| channel.to_string()))
+    }
+
     /// Pins `command`, a Cargo or rustfmt command that builds or formats examples, to the toolchain that
     /// `rust-toolchain.toml` names, and removes `DOCS_RS` from its environment.
     ///
@@ -177,24 +217,197 @@ impl Repository {
     /// toolchain. `DOCS_RS` selects the documentation mode of the native build script even when it is set to `0`, so it
     /// is removed. The channel is read once and reused by later calls.
     pub(crate) fn apply_toolchain(&self, command: &mut Command) -> Result<(), Error> {
-        let channel = match self.toolchain.get() {
-            Some(channel) => channel,
-            None => {
-                let path = self.root.join("rust-toolchain.toml");
-                let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
-                let manifest: toml::Table = toml::from_str(&text)
-                    .map_err(|error| Error::check(format!("`rust-toolchain.toml` is not valid TOML: {error}")))?;
-                let Some(channel) = manifest.get("toolchain").and_then(|toolchain| toolchain.get("channel")) else {
-                    return Err(Error::check("`rust-toolchain.toml` names no `toolchain.channel`"));
-                };
-                let Some(channel) = channel.as_str() else {
-                    return Err(Error::check("`rust-toolchain.toml` has a `toolchain.channel` that is not a string"));
-                };
-                self.toolchain.get_or_init(|| channel.to_string())
-            }
-        };
-        command.env("RUSTUP_TOOLCHAIN", channel).env_remove("DOCS_RS");
+        command.env("RUSTUP_TOOLCHAIN", self.toolchain()?).env_remove("DOCS_RS");
         Ok(())
+    }
+}
+
+/// The book that a build makes, which decides where its dependency entries point, which prose variants it keeps, where
+/// its API links lead and how its entry page names the code that it documents.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Edition {
+    /// The book of the commit of `HEAD`, whose dependency entries pin that commit of the public repository and whose
+    /// API links lead to the reference on the same site.
+    Development {
+        /// The commit of `HEAD`.
+        commit: String,
+
+        /// Whether the working tree differed from that commit.
+        dirty: bool,
+    },
+
+    /// The book of a release, whose dependency entries name the released package versions and whose API links lead to
+    /// the docs.rs pages of those versions.
+    Release(Release),
+}
+
+impl Edition {
+    /// The name of the development edition in the prose markers of the chapters.
+    pub(crate) const DEVELOPMENT: &str = "development";
+
+    /// The name of the release edition in the prose markers of the chapters.
+    pub(crate) const RELEASE: &str = "release";
+
+    /// Returns the development edition of the commit of `HEAD` in `repository`.
+    pub(crate) fn development(repository: &Repository) -> Result<Self, Error> {
+        Ok(Self::Development { commit: repository.revision()?.to_string(), dirty: repository.is_dirty()? })
+    }
+
+    /// Returns the name that the prose markers of the chapters use for this edition.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Development { .. } => Self::DEVELOPMENT,
+            Self::Release(_) => Self::RELEASE,
+        }
+    }
+
+    /// Returns the commit that the book documents.
+    pub(crate) fn commit(&self) -> &str {
+        match self {
+            Self::Development { commit, .. } => commit,
+            Self::Release(release) => &release.commit,
+        }
+    }
+
+    /// Returns whether the working tree differed from [`Edition::commit`].
+    pub(crate) fn dirty(&self) -> bool {
+        match self {
+            Self::Development { dirty, .. } => *dirty,
+            Self::Release(release) => release.dirty,
+        }
+    }
+
+    /// Returns the release that this edition documents, if it is a release edition.
+    pub(crate) fn as_release(&self) -> Option<&Release> {
+        match self {
+            Self::Development { .. } => None,
+            Self::Release(release) => Some(release),
+        }
+    }
+
+    /// Returns the path, without its slashes, that the site of this edition is deployed at (e.g., `ryft/v0.0.4`).
+    pub(crate) fn site_root(&self) -> String {
+        match self {
+            Self::Development { .. } => SITE_PREFIX.to_string(),
+            Self::Release(release) => format!("{SITE_PREFIX}/{}", release.tag),
+        }
+    }
+
+    /// Returns the lines of a dependency entry that say where a Ryft package comes from. The development edition pins
+    /// the commit in the public repository, and the release edition names the released version of `package`.
+    pub(crate) fn dependency_source(&self, package: &str) -> Result<Vec<String>, Error> {
+        match self {
+            Self::Development { commit, .. } => {
+                Ok(vec![format!("git = \"{}\"", Repository::URL), format!("rev = \"{commit}\"")])
+            }
+            Self::Release(release) => match release.packages.get(package) {
+                Some(version) => Ok(vec![format!("version = \"{version}\"")]),
+                None => Err(Error::check(format!("`{package}` is not a publishable workspace package"))),
+            },
+        }
+    }
+}
+
+/// A release of the publishable workspace packages, which share the tag `v<version>` of the facade's version.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Release {
+    /// The version of the facade package, which names the release.
+    version: String,
+
+    /// The tag of the release, `v<version>`.
+    tag: String,
+
+    /// The commit that the book documents, which is the commit of the tag in a release build.
+    commit: String,
+
+    /// Whether the working tree differed from that commit, which only a preview allows.
+    dirty: bool,
+
+    /// Whether this is a preview, which skips the checks of the tag and of the working tree.
+    preview: bool,
+
+    /// The version of each publishable package, by package name.
+    packages: BTreeMap<String, String>,
+
+    /// The package of each publishable library, by the crate name that rustdoc names its directory with.
+    libraries: BTreeMap<String, String>,
+}
+
+impl Release {
+    /// Returns the release of the publishable packages of `repository` at the current workspace versions.
+    ///
+    /// # Errors
+    ///
+    /// Without `preview`, fails unless `HEAD` is exactly the tag `v<version>` of the facade's version and the working
+    /// tree matches it, because a release book must document exactly the tagged code.
+    pub(crate) fn load(repository: &Repository, preview: bool) -> Result<Self, Error> {
+        let release = Self::new(repository.metadata()?, repository.revision()?, repository.is_dirty()?, preview)?;
+        if !preview {
+            if !repository.tags()?.contains(&release.tag) {
+                return Err(Error::check(format!(
+                    "`HEAD` ({}) is not the tag `{}` of the facade's version, so it is not that release. Check out \
+                     the tag, or pass `--release-preview` to preview the release book",
+                    release.commit, release.tag,
+                )));
+            }
+            if release.dirty {
+                return Err(Error::check(format!(
+                    "the working tree differs from tag `{}`, so a release book built from it would not document the \
+                     release. Commit or remove the changes that `git status` lists, or pass `--release-preview`",
+                    release.tag,
+                )));
+            }
+        }
+        Ok(release)
+    }
+
+    /// Returns the release that `metadata` describes, documented from `commit`.
+    fn new(metadata: &Metadata, commit: &str, dirty: bool, preview: bool) -> Result<Self, Error> {
+        let Some(facade) = metadata.package(FACADE_PACKAGE) else {
+            return Err(Error::check(format!("the workspace has no facade package `{FACADE_PACKAGE}`")));
+        };
+        let publishable = metadata.packages().iter().filter(|package| package.is_publishable());
+        let packages = publishable.clone().map(|package| (package.name.clone(), package.version.clone())).collect();
+        let libraries = publishable
+            .filter_map(|package| package.library().map(|library| (library, package.name.clone())))
+            .collect();
+        Ok(Self {
+            version: facade.version.clone(),
+            tag: format!("v{}", facade.version),
+            commit: commit.to_string(),
+            dirty,
+            preview,
+            packages,
+            libraries,
+        })
+    }
+
+    /// Returns the version of the facade package, which names the release.
+    pub(crate) fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Returns the tag of the release, `v<version>`.
+    pub(crate) fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// Returns whether this is a preview, which skips the checks of the tag and of the working tree.
+    pub(crate) fn preview(&self) -> bool {
+        self.preview
+    }
+
+    /// Returns the version of each publishable package, by package name.
+    pub(crate) fn packages(&self) -> &BTreeMap<String, String> {
+        &self.packages
+    }
+
+    /// Returns the docs.rs address that a page of the library `library` has in this release, up to and including the
+    /// library's directory and its final slash (e.g., `https://docs.rs/ryft-core/0.0.4/ryft_core/`). Returns `None` for
+    /// a crate that is not a publishable library.
+    pub(crate) fn docs_rs_prefix(&self, library: &str) -> Option<String> {
+        let package = self.libraries.get(library)?;
+        Some(format!("{DOCS_RS_URL}/{package}/{}/{library}/", self.packages[package]))
     }
 }
 
@@ -262,6 +475,16 @@ pub(crate) struct MetadataPackage {
 
     /// The README path that the manifest names, relative to the manifest's directory.
     readme: Option<String>,
+
+    /// The `documentation` URL that the manifest names.
+    documentation: Option<String>,
+
+    /// The `homepage` URL that the manifest names.
+    homepage: Option<String>,
+
+    /// The manifest's `package.metadata` table, which is `null` when the manifest has none.
+    #[serde(default)]
+    metadata: serde_json::Value,
 }
 
 impl MetadataPackage {
@@ -308,6 +531,21 @@ impl MetadataPackage {
     /// Returns the README path that the manifest names, relative to [`MetadataPackage::directory`], if it names one.
     pub(crate) fn readme(&self) -> Option<&str> {
         self.readme.as_deref()
+    }
+
+    /// Returns the `documentation` URL that the manifest names, if it names one.
+    pub(crate) fn documentation(&self) -> Option<&str> {
+        self.documentation.as_deref()
+    }
+
+    /// Returns the `homepage` URL that the manifest names, if it names one.
+    pub(crate) fn homepage(&self) -> Option<&str> {
+        self.homepage.as_deref()
+    }
+
+    /// Returns the manifest's `package.metadata.docs.rs` table, which configures the build on docs.rs, if it has one.
+    pub(crate) fn docs_rs(&self) -> Option<&serde_json::Value> {
+        self.metadata.get("docs").and_then(|docs| docs.get("rs"))
     }
 
     /// Returns the crate name of the package's library or procedural macro target, as rustdoc names its directory and
@@ -449,6 +687,34 @@ pub(crate) struct Options {
 
     /// Whether `check api` skips the package archive check.
     skip_packages: bool,
+
+    /// Whether `check api` also documents each package archive alone, as docs.rs builds it.
+    docs_rs: bool,
+
+    /// Whether `build` and `check api` make the release edition, and whether that is a preview.
+    release: Option<ReleaseMode>,
+
+    /// The per-package rustdoc output of `check api --docs-rs` that a release build resolves its docs.rs links against.
+    docs_rs_directory: Option<PathBuf>,
+
+    /// The staged registry that `check install` takes the Ryft packages from, instead of the public repository.
+    registry: Option<PathBuf>,
+
+    /// The list of retained released books (`docs/versions.toml`) that `build` inserts beside the development book.
+    versions: Option<PathBuf>,
+
+    /// The directory that holds the release bundle of each version that [`Options::versions`] lists.
+    bundles_directory: Option<PathBuf>,
+}
+
+/// How strictly `--release` and `--release-preview` tie the release edition to its tag.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseMode {
+    /// `HEAD` must be the release tag and the working tree must match it.
+    Tagged,
+
+    /// The checks of the tag and of the working tree are skipped, for local work and dry runs.
+    Preview,
 }
 
 impl Options {
@@ -485,6 +751,18 @@ options (a command ignores the options that it does not read):
   --report <path>         write measurements and, for example checks, case counts to this JSON file
   --artifact <name>       only `check api` reads this: build only the `pages` or the `complete` artifact
   --skip-packages         only `check api` reads this: skip the package archive check
+  --docs-rs               only `check api` reads this: also document each package archive alone with the nightly
+                          toolchain, as docs.rs builds it, against a staged registry (fetches dependencies)
+  --release               `build` makes the release book and `check api` names the archive after the release, which
+                          requires `HEAD` to be the tag `v<facade version>` and a clean working tree
+  --release-preview       like `--release`, without the checks of the tag and of the working tree
+  --docs-rs-dir <path>    with `--release`: resolve each docs.rs link against this per-package rustdoc output of
+                          `check api --docs-rs` (`<work>/api/docs-rs/doc`)
+  --registry <path>       only `check install` reads this: take the Ryft packages at their workspace versions from this
+                          staged registry of `check api --docs-rs` (`<work>/api/docs-rs/registry`)
+  --versions <path>       only `build` reads this: insert the released books that this list (`docs/versions.toml`)
+                          retains, and write the version manifest and index of the site
+  --bundles-dir <path>    with `--versions`: the directory that holds each `ryft-guide-v<version>.tar.gz` it lists
 
 environment:
   RYFT_DOCS_WORK_DIR      default of `--work-dir` (otherwise `ryft-docs` in the temporary directory)
@@ -522,6 +800,12 @@ environment:
             report: None,
             artifact: None,
             skip_packages: false,
+            docs_rs: false,
+            release: None,
+            docs_rs_directory: None,
+            registry: None,
+            versions: None,
+            bundles_directory: None,
         };
         while let Some(argument) = arguments.next() {
             let (name, inline) = match argument.split_once('=') {
@@ -544,6 +828,9 @@ environment:
                     | "--run-environment-required"
                     | "--no-build"
                     | "--skip-packages"
+                    | "--docs-rs"
+                    | "--release"
+                    | "--release-preview"
                     | "--help",
             );
             if flag && inline.is_some() {
@@ -582,6 +869,19 @@ environment:
                     options.artifact = Some(artifact);
                 }
                 "--skip-packages" => options.skip_packages = true,
+                "--docs-rs" => options.docs_rs = true,
+                "--release" | "--release-preview" => {
+                    let mode = if name == "--release" { ReleaseMode::Tagged } else { ReleaseMode::Preview };
+                    if options.release.is_some_and(|existing| existing != mode) {
+                        let message = "`--release` and `--release-preview` exclude each other".to_string();
+                        return Err(Error::Usage { message });
+                    }
+                    options.release = Some(mode);
+                }
+                "--docs-rs-dir" => options.docs_rs_directory = Some(PathBuf::from(value()?)),
+                "--registry" => options.registry = Some(PathBuf::from(value()?)),
+                "--versions" => options.versions = Some(PathBuf::from(value()?)),
+                "--bundles-dir" => options.bundles_directory = Some(PathBuf::from(value()?)),
                 "-h" | "--help" => return Ok(None),
                 _ if name.starts_with('-') => return Err(Error::Usage { message: format!("unknown option `{name}`") }),
                 _ => positional.push(argument),
@@ -608,6 +908,33 @@ environment:
         };
         if options.run_environment_required && options.cases.is_empty() {
             let message = "`--run-environment-required` runs only the cases that `--case` names".to_string();
+            return Err(Error::Usage { message });
+        }
+        if options.release.is_some() && (options.api || options.publish) {
+            let message = "a release book carries no API reference of its own, so `--release` and `--release-preview` \
+                           exclude `--api` and `--publish`"
+                .to_string();
+            return Err(Error::Usage { message });
+        }
+        if options.docs_rs_directory.is_some() && options.release.is_none() {
+            let message = "`--docs-rs-dir` checks the docs.rs links of a release book, so it needs `--release` or \
+                           `--release-preview`"
+                .to_string();
+            return Err(Error::Usage { message });
+        }
+        if options.versions.is_some() && options.release.is_some() {
+            let message = "`--versions` inserts released books beside the development book, so it excludes \
+                           `--release` and `--release-preview`"
+                .to_string();
+            return Err(Error::Usage { message });
+        }
+        if options.bundles_directory.is_some() && options.versions.is_none() {
+            let message = "`--bundles-dir` holds the books that `--versions` lists, so it needs `--versions`";
+            let message = message.to_string();
+            return Err(Error::Usage { message });
+        }
+        if options.docs_rs && options.skip_packages {
+            let message = "`--docs-rs` documents the package archives, which `--skip-packages` skips".to_string();
             return Err(Error::Usage { message });
         }
         Ok(Some(options))
@@ -677,6 +1004,40 @@ environment:
     /// Returns whether `check api` skips the package archive check.
     pub(crate) fn skip_packages(&self) -> bool {
         self.skip_packages
+    }
+
+    /// Returns whether `check api` also documents each package archive alone, as docs.rs builds it.
+    pub(crate) fn docs_rs(&self) -> bool {
+        self.docs_rs
+    }
+
+    /// Returns the per-package rustdoc output that a release build resolves its docs.rs links against, if any.
+    pub(crate) fn docs_rs_directory(&self) -> Option<&Path> {
+        self.docs_rs_directory.as_deref()
+    }
+
+    /// Returns the staged registry that `check install` takes the Ryft packages from, if any.
+    pub(crate) fn registry(&self) -> Option<&Path> {
+        self.registry.as_deref()
+    }
+
+    /// Returns the list of retained released books that `build` inserts beside the development book, if any.
+    pub(crate) fn versions(&self) -> Option<&Path> {
+        self.versions.as_deref()
+    }
+
+    /// Returns the directory that holds the release bundles of the versions that [`Options::versions`] lists, if any.
+    pub(crate) fn bundles_directory(&self) -> Option<&Path> {
+        self.bundles_directory.as_deref()
+    }
+
+    /// Returns the edition that `build` and `check api` make, which is the release edition with `--release` or
+    /// `--release-preview` and the development edition otherwise.
+    pub(crate) fn edition(&self, repository: &Repository) -> Result<Edition, Error> {
+        match self.release {
+            None => Edition::development(repository),
+            Some(mode) => Ok(Edition::Release(Release::load(repository, mode == ReleaseMode::Preview)?)),
+        }
     }
 
     /// Returns the directory for staged sources, consumer projects, their target directories and the site.
@@ -932,9 +1293,12 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::inventory::tests::repository;
+    use crate::inventory::tests::{message, repository};
 
     use super::*;
+
+    /// The commit that tests record as `HEAD`.
+    pub(crate) const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     /// Returns a `cargo metadata` package record under `/repository` with one library target named after the package.
     pub(crate) fn package(
@@ -952,6 +1316,9 @@ pub(crate) mod tests {
             "dependencies": dependencies,
             "manifest_path": format!("/repository/{name}/Cargo.toml"),
             "readme": "README.md",
+            "documentation": format!("https://docs.rs/{name}"),
+            "homepage": Repository::SITE_URL,
+            "metadata": { "docs": { "rs": { "rustdoc-args": ["--cfg", "docsrs"] } } },
         })
     }
 
@@ -970,6 +1337,24 @@ pub(crate) mod tests {
     /// Returns the parsed metadata of a workspace with the given package records.
     pub(crate) fn metadata(packages: Vec<serde_json::Value>) -> Metadata {
         Metadata::parse(&json!({ "packages": packages }).to_string()).unwrap()
+    }
+
+    /// Returns the release of a workspace with the facade `ryft` at 0.0.4, `ryft-optimizers` at 0.0.2 and an
+    /// unpublished `ryft-docs`, documented from [`COMMIT`] with a clean tree.
+    pub(crate) fn release(preview: bool) -> Release {
+        Release::new(&release_metadata(), COMMIT, false, preview).unwrap()
+    }
+
+    /// Returns the metadata of the workspace that [`release`] describes.
+    fn release_metadata() -> Metadata {
+        let mut facade = package("ryft", json!({}), json!([]));
+        facade["version"] = json!("0.0.4");
+        let mut optimizers = package("ryft-optimizers", json!({}), json!([]));
+        optimizers["version"] = json!("0.0.2");
+        let mut tool = package("ryft-docs", json!({}), json!([]));
+        tool["publish"] = json!([]);
+        tool["targets"] = json!([{ "name": "ryft-docs", "kind": ["bin"] }]);
+        metadata(vec![facade, optimizers, tool])
     }
 
     /// Records `revision` as the commit of `HEAD` and `dirty` as the state of the working tree, so that a test of a
@@ -1064,6 +1449,119 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_repository_tags() {
+        // The tags are cached, so a later call does not run Git, which would fail here.
+        let checkout = Repository::new(PathBuf::from("/checkout"));
+        assert!(checkout.tags.set(vec!["v0.0.4".to_string()]).is_ok());
+        assert_eq!(checkout.tags().unwrap(), ["v0.0.4"]);
+    }
+
+    #[test]
+    fn test_repository_toolchain() {
+        let (_directory, checkout) = repository(&[("rust-toolchain.toml", "[toolchain]\nchannel = \"1.2.3\"\n")]);
+        assert_eq!(checkout.toolchain().unwrap(), "1.2.3");
+
+        // The channel is cached, so a later call does not read the file again.
+        std::fs::remove_file(checkout.root().join("rust-toolchain.toml")).unwrap();
+        assert_eq!(checkout.toolchain().unwrap(), "1.2.3");
+    }
+
+    #[test]
+    fn test_edition() {
+        let development = Edition::Development { commit: COMMIT.to_string(), dirty: true };
+        assert_eq!(development.name(), "development");
+        assert_eq!(development.commit(), COMMIT);
+        assert!(development.dirty());
+        assert_eq!(development.as_release(), None);
+        assert_eq!(development.site_root(), "ryft");
+        assert_eq!(
+            development.dependency_source("ryft-core").unwrap(),
+            ["git = \"https://github.com/eaplatanios/ryft\"", &format!("rev = \"{COMMIT}\"")],
+        );
+
+        let release = Edition::Release(release(false));
+        assert_eq!(release.name(), "release");
+        assert_eq!(release.commit(), COMMIT);
+        assert!(!release.dirty());
+        assert_eq!(release.as_release().map(Release::tag), Some("v0.0.4"));
+        assert_eq!(release.site_root(), "ryft/v0.0.4");
+        assert_eq!(release.dependency_source("ryft-optimizers").unwrap(), ["version = \"0.0.2\""]);
+        assert_eq!(
+            message(release.dependency_source("ryft-docs")),
+            "`ryft-docs` is not a publishable workspace package",
+        );
+    }
+
+    #[test]
+    fn test_edition_development() {
+        let checkout = Repository::new(PathBuf::from("/checkout"));
+        pin(&checkout, COMMIT, true);
+        assert_eq!(
+            Edition::development(&checkout).unwrap(),
+            Edition::Development { commit: COMMIT.to_string(), dirty: true },
+        );
+    }
+
+    #[test]
+    fn test_release_load() {
+        let checkout = |dirty: bool, tags: &[&str]| {
+            let checkout = Repository::new(PathBuf::from("/checkout"));
+            assert!(checkout.metadata.set(release_metadata()).is_ok());
+            assert!(checkout.tags.set(tags.iter().map(|tag| tag.to_string()).collect()).is_ok());
+            pin(&checkout, COMMIT, dirty);
+            checkout
+        };
+        assert_eq!(Release::load(&checkout(false, &["v0.0.3", "v0.0.4"]), false).unwrap(), release(false));
+
+        // A release needs its tag at `HEAD` and a clean tree, and a preview needs neither.
+        assert_eq!(
+            message(Release::load(&checkout(false, &["v0.0.3"]), false)),
+            "`HEAD` (0123456789abcdef0123456789abcdef01234567) is not the tag `v0.0.4` of the facade's version, so \
+             it is not that release. Check out the tag, or pass `--release-preview` to preview the release book",
+        );
+        assert_eq!(
+            message(Release::load(&checkout(true, &["v0.0.4"]), false)),
+            "the working tree differs from tag `v0.0.4`, so a release book built from it would not document the \
+             release. Commit or remove the changes that `git status` lists, or pass `--release-preview`",
+        );
+        let preview = Release::load(&checkout(true, &[]), true).unwrap();
+        assert!(preview.preview());
+        assert!(preview.dirty);
+        assert_eq!(preview.version(), "0.0.4");
+    }
+
+    #[test]
+    fn test_release_new() {
+        let release = release(false);
+        assert_eq!(release.version(), "0.0.4");
+        assert_eq!(release.tag(), "v0.0.4");
+        assert!(!release.preview());
+        assert_eq!(
+            release.packages(),
+            &BTreeMap::from([
+                ("ryft".to_string(), "0.0.4".to_string()),
+                ("ryft-optimizers".to_string(), "0.0.2".to_string()),
+            ]),
+        );
+        assert_eq!(
+            message(Release::new(&metadata(vec![package("ryft-core", json!({}), json!([]))]), COMMIT, false, false)),
+            "the workspace has no facade package `ryft`",
+        );
+    }
+
+    #[test]
+    fn test_release_docs_rs_prefix() {
+        let release = release(false);
+        assert_eq!(release.docs_rs_prefix("ryft").as_deref(), Some("https://docs.rs/ryft/0.0.4/ryft/"));
+        assert_eq!(
+            release.docs_rs_prefix("ryft_optimizers").as_deref(),
+            Some("https://docs.rs/ryft-optimizers/0.0.2/ryft_optimizers/"),
+        );
+        assert_eq!(release.docs_rs_prefix("ryft_docs"), None);
+        assert_eq!(release.docs_rs_prefix("static.files"), None);
+    }
+
+    #[test]
     fn test_metadata_parse() {
         let mut development = dependency("beta", false);
         development["kind"] = json!("dev");
@@ -1111,6 +1609,37 @@ pub(crate) mod tests {
     fn test_metadata_package_directory() {
         let metadata = metadata(vec![package("alpha", json!({}), json!([]))]);
         assert_eq!(metadata.packages()[0].directory(), Path::new("/repository/alpha"));
+    }
+
+    #[test]
+    fn test_metadata_package_documentation() {
+        let mut bare = package("beta", json!({}), json!([]));
+        bare["documentation"] = json!(null);
+        let metadata = metadata(vec![package("alpha", json!({}), json!([])), bare]);
+        assert_eq!(metadata.packages()[0].documentation(), Some("https://docs.rs/alpha"));
+        assert_eq!(metadata.packages()[1].documentation(), None);
+    }
+
+    #[test]
+    fn test_metadata_package_homepage() {
+        let mut bare = package("beta", json!({}), json!([]));
+        bare["homepage"] = json!(null);
+        let metadata = metadata(vec![package("alpha", json!({}), json!([])), bare]);
+        assert_eq!(metadata.packages()[0].homepage(), Some(Repository::SITE_URL));
+        assert_eq!(metadata.packages()[1].homepage(), None);
+    }
+
+    #[test]
+    fn test_metadata_package_docs_rs() {
+        // Cargo reports `null` for a manifest without `package.metadata`, and other tools have tables of their own.
+        let mut bare = package("beta", json!({}), json!([]));
+        bare["metadata"] = json!(null);
+        let mut release = package("gamma", json!({}), json!([]));
+        release["metadata"] = json!({ "release": { "shared-version": true } });
+        let metadata = metadata(vec![package("alpha", json!({}), json!([])), bare, release]);
+        assert_eq!(metadata.packages()[0].docs_rs(), Some(&json!({ "rustdoc-args": ["--cfg", "docsrs"] })));
+        assert_eq!(metadata.packages()[1].docs_rs(), None);
+        assert_eq!(metadata.packages()[2].docs_rs(), None);
     }
 
     #[test]
@@ -1172,10 +1701,14 @@ pub(crate) mod tests {
         assert_eq!(options.command, Subcommand::Check(CheckTarget::Api));
         assert_eq!(options.artifact(), None);
         assert!(!options.skip_packages());
+        assert!(!options.docs_rs());
 
         let options = parse(&["check", "api", "--artifact", "pages", "--skip-packages"]).unwrap().unwrap();
         assert_eq!(options.artifact(), Some(Artifact::Pages));
         assert!(options.skip_packages());
+
+        let options = parse(&["check", "api", "--docs-rs"]).unwrap().unwrap();
+        assert!(options.docs_rs());
 
         let options = parse(&["check", "install", "host"]).unwrap().unwrap();
         assert_eq!(options.command, Subcommand::Check(CheckTarget::Install(Group::Host)));
@@ -1207,6 +1740,27 @@ pub(crate) mod tests {
         assert_eq!(options.command, Subcommand::Serve);
         assert!(options.no_build());
         assert_eq!(options.port(), 3190);
+
+        let options = parse(&["build", "--release-preview", "--docs-rs-dir", "/work/api/docs-rs/doc"]);
+        let options = options.unwrap().unwrap();
+        assert_eq!(options.release, Some(ReleaseMode::Preview));
+        assert_eq!(options.docs_rs_directory(), Some(Path::new("/work/api/docs-rs/doc")));
+        let options = parse(&["build", "--release", "--release"]).unwrap().unwrap();
+        assert_eq!(options.release, Some(ReleaseMode::Tagged));
+        assert_eq!(options.docs_rs_directory(), None);
+
+        let options = parse(&["check", "install", "host", "--registry", "/work/api/docs-rs/registry"]);
+        let options = options.unwrap().unwrap();
+        assert_eq!(options.registry(), Some(Path::new("/work/api/docs-rs/registry")));
+        assert_eq!(parse(&["check", "install", "host"]).unwrap().unwrap().registry(), None);
+
+        let options = parse(&["build", "--publish", "--versions", "docs/versions.toml", "--bundles-dir=/bundles"]);
+        let options = options.unwrap().unwrap();
+        assert_eq!(options.versions(), Some(Path::new("docs/versions.toml")));
+        assert_eq!(options.bundles_directory(), Some(Path::new("/bundles")));
+        let options = parse(&["build", "--versions", "docs/versions.toml"]).unwrap().unwrap();
+        assert_eq!(options.bundles_directory(), None);
+        assert_eq!(parse(&["build"]).unwrap().unwrap().versions(), None);
 
         assert_eq!(parse(&["sync"]).unwrap().unwrap().command, Subcommand::Sync);
         assert_eq!(parse(&["assemble"]).unwrap().unwrap().command, Subcommand::Assemble);
@@ -1260,6 +1814,48 @@ pub(crate) mod tests {
             Err(Error::Usage { message }) if message == "`--skip-packages` takes no value",
         ));
         assert!(matches!(
+            parse(&["check", "api", "--docs-rs", "--skip-packages"]),
+            Err(Error::Usage { message })
+                if message == "`--docs-rs` documents the package archives, which `--skip-packages` skips",
+        ));
+        assert!(matches!(
+            parse(&["build", "--release", "--release-preview"]),
+            Err(Error::Usage { message }) if message == "`--release` and `--release-preview` exclude each other",
+        ));
+        let excluded = "a release book carries no API reference of its own, so `--release` and `--release-preview` \
+                        exclude `--api` and `--publish`";
+        assert!(matches!(
+            parse(&["build", "--release", "--api"]),
+            Err(Error::Usage { message }) if message == excluded,
+        ));
+        assert!(matches!(
+            parse(&["build", "--publish", "--release-preview"]),
+            Err(Error::Usage { message }) if message == excluded,
+        ));
+        assert!(matches!(
+            parse(&["build", "--docs-rs-dir", "/doc"]),
+            Err(Error::Usage { message }) if message == "`--docs-rs-dir` checks the docs.rs links of a release book, \
+                so it needs `--release` or `--release-preview`",
+        ));
+        assert!(matches!(
+            parse(&["build", "--release-preview", "--versions", "docs/versions.toml"]),
+            Err(Error::Usage { message }) if message == "`--versions` inserts released books beside the development \
+                book, so it excludes `--release` and `--release-preview`",
+        ));
+        assert!(matches!(
+            parse(&["build", "--bundles-dir", "/bundles"]),
+            Err(Error::Usage { message })
+                if message == "`--bundles-dir` holds the books that `--versions` lists, so it needs `--versions`",
+        ));
+        assert!(matches!(
+            parse(&["build", "--release=yes"]),
+            Err(Error::Usage { message }) if message == "`--release` takes no value",
+        ));
+        assert!(matches!(
+            parse(&["check", "install", "host", "--registry"]),
+            Err(Error::Usage { message }) if message == "`--registry` needs a value",
+        ));
+        assert!(matches!(
             parse(&["check", "xla-cpu", "--run-environment-required"]),
             Err(Error::Usage { message })
                 if message == "`--run-environment-required` runs only the cases that `--case` names",
@@ -1272,6 +1868,23 @@ pub(crate) mod tests {
             parse(&["build", "--help=no"]),
             Err(Error::Usage { message }) if message == "`--help` takes no value",
         ));
+    }
+
+    #[test]
+    fn test_options_edition() {
+        let checkout = Repository::new(PathBuf::from("/checkout"));
+        assert!(checkout.metadata.set(release_metadata()).is_ok());
+        assert!(checkout.tags.set(Vec::new()).is_ok());
+        pin(&checkout, COMMIT, true);
+        assert_eq!(
+            options(&["build"]).edition(&checkout).unwrap(),
+            Edition::Development { commit: COMMIT.to_string(), dirty: true },
+        );
+        let Edition::Release(preview) = options(&["build", "--release-preview"]).edition(&checkout).unwrap() else {
+            panic!("`--release-preview` makes the release edition");
+        };
+        assert!(preview.preview());
+        assert!(options(&["build", "--release"]).edition(&checkout).is_err());
     }
 
     #[test]

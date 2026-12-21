@@ -66,12 +66,22 @@ cargo run --locked -p ryft-docs -- check api --artifact complete --skip-packages
 
 ## Released Packages
 
+<!-- edition: development -->
 A project that depends on a version from crates.io builds the code of that release, which can differ from the commit
 that this guide documents. Read the docs.rs page of that exact version, at `https://docs.rs/<crate>/<version>`, where
 `<crate>` is the package name such as `ryft` or `ryft-kernels`. The `latest` page of docs.rs follows the newest
 release and not your lockfile, so prefer the address with the version.
+<!-- /edition -->
+<!-- edition: release -->
+This book documents the release that the last line of the [Introduction](../index.md) names, and each link to an API
+item leads to the docs.rs page of that exact version. The [entry page of the reference](../api/index.html) lists the
+docs.rs page of every crate and offers the complete reference of the release as a download. A project that depends on
+another version builds other code, so read the docs.rs page of that version, at `https://docs.rs/<crate>/<version>`,
+where `<crate>` is the package name such as `ryft` or `ryft-kernels`. The `latest` page of docs.rs follows the newest
+release and not your lockfile, so prefer the address with the version.
+<!-- /edition -->
 
-The checks behind this guide build and verify the reference on this site and the complete reference. They do not
-build or read the docs.rs pages. docs.rs documents each crate on its own, with the default features of that crate
-unless the package asks for others in its [docs.rs metadata](https://docs.rs/about/metadata), and the crates of Ryft
-ask for none.
+docs.rs documents each crate on its own. The [docs.rs metadata](https://docs.rs/about/metadata) of each Ryft crate asks
+for the features that the references of this guide enable for that crate, so an item behind one of those features
+appears with a label that names the feature. An item behind any other feature does not appear. The checks behind this
+guide do not read the pages that docs.rs publishes.

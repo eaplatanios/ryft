@@ -452,4 +452,150 @@
         link.appendChild(image);
         sidebar.insertBefore(link, sidebar.firstChild);
     }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Versions
+    //
+    // Every book of the site has a `revision.json` at its root that names the path it is deployed at, and a released
+    // book also names its version. The deployment writes `versions.json` and `versions.html` at the root of the
+    // development book, one level above each released book. The menu bar then offers every book, and each entry leads
+    // to the chapter that is open when that book has it and to the book's row of `versions.html` otherwise. The entries
+    // are plain links behind a disclosure button, so they work by keyboard and open in a new tab like any link. Without
+    // the manifest, or with no released book in it, the menu bar stays as it is. The entry page of the development
+    // book links to `versions.html` for readers without this script.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    const VERSIONS_SCHEMA = 1;
+
+    async function readJson(url) {
+        try {
+            const response = await fetch(url, { cache: "no-cache" });
+            return response.ok ? await response.json() : null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    // Returns the page of the open chapter relative to the root of its book, as the chapter lists of the manifest
+    // name it, or an empty string when the page is not inside the book.
+    function chapterPage(siteRoot) {
+        const path = decodeURI(window.location.pathname);
+        if (!path.startsWith(siteRoot)) {
+            return "";
+        }
+        const page = path.slice(siteRoot.length);
+        return page === "" || page.endsWith("/") ? `${page}index.html` : page;
+    }
+
+    // Returns where an entry of the selector leads: the same chapter in `book` when it has it, and otherwise the row
+    // of `book` in the index of versions.
+    function versionTarget(book, page, index) {
+        if (page && Array.isArray(book.chapters) && book.chapters.includes(page)) {
+            return new URL(page, new URL(book.path, window.location.href)).href;
+        }
+        return `${index}#${book.anchor}`;
+    }
+
+    function closeVersions(menu, focus) {
+        if (menu.toggle.getAttribute("aria-expanded") === "true") {
+            menu.toggle.setAttribute("aria-expanded", "false");
+            menu.list.hidden = true;
+            if (focus) {
+                menu.toggle.focus();
+            }
+        }
+    }
+
+    async function addVersionSelector(root) {
+        const revision = await readJson(new URL("revision.json", root));
+        if (!revision || typeof revision.site_root !== "string") {
+            return;
+        }
+        const developmentRoot = new URL(revision.version ? "../" : "./", root);
+        const manifest = await readJson(new URL("versions.json", developmentRoot));
+        if (!manifest || manifest.schema !== VERSIONS_SCHEMA || !Array.isArray(manifest.versions)) {
+            return;
+        }
+        const buttons = document.querySelector("#mdbook-menu-bar .right-buttons");
+        if (manifest.versions.length === 0 || !manifest.development || !buttons) {
+            return;
+        }
+
+        const books = [{ ...manifest.development, label: "Development", anchor: "development" }].concat(
+            manifest.versions.map((version) => ({ ...version, label: version.version, anchor: version.tag })),
+        );
+        const current = books.find((book) => (revision.version ? book.version === revision.version : !book.version));
+        const page = chapterPage(revision.site_root);
+        const index = new URL("versions.html", developmentRoot).href;
+
+        const container = document.createElement("div");
+        container.className = "version-menu";
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "version-toggle";
+        toggle.id = "guide-version-toggle";
+        toggle.textContent = current ? current.label : "Versions";
+        toggle.title = "Choose the version of this guide";
+        toggle.setAttribute("aria-label", `Version of this guide: ${toggle.textContent}`);
+        toggle.setAttribute("aria-expanded", "false");
+        toggle.setAttribute("aria-controls", "guide-version-list");
+        const list = document.createElement("ul");
+        list.className = "version-list";
+        list.id = "guide-version-list";
+        list.setAttribute("aria-labelledby", toggle.id);
+        list.hidden = true;
+        for (const book of books) {
+            const item = document.createElement("li");
+            const link = document.createElement("a");
+            link.href = versionTarget(book, page, index);
+            link.textContent = book.label;
+            if (book === current) {
+                link.setAttribute("aria-current", "page");
+            }
+            item.appendChild(link);
+            list.appendChild(item);
+        }
+        container.append(toggle, list);
+        buttons.insertBefore(container, buttons.firstChild);
+
+        const menu = { toggle, list };
+        toggle.addEventListener("click", () => {
+            const open = toggle.getAttribute("aria-expanded") !== "true";
+            toggle.setAttribute("aria-expanded", String(open));
+            list.hidden = !open;
+            if (open) {
+                (list.querySelector("[aria-current]") || list.querySelector("a")).focus();
+            }
+        });
+        container.addEventListener("keydown", (event) => {
+            const links = Array.from(list.querySelectorAll("a"));
+            const position = links.indexOf(document.activeElement);
+            if (event.key === "Escape") {
+                event.stopPropagation();
+                closeVersions(menu, true);
+            } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && position >= 0) {
+                event.preventDefault();
+                event.stopPropagation();
+                const step = event.key === "ArrowDown" ? 1 : links.length - 1;
+                links[(position + step) % links.length].focus();
+            }
+        });
+        // The list closes when the focus moves to another element or a click lands elsewhere. A focus that moves to no
+        // element is left alone, because Safari focuses no link on a click and the click must still reach the link.
+        container.addEventListener("focusout", (event) => {
+            if (event.relatedTarget && !container.contains(event.relatedTarget)) {
+                closeVersions(menu, false);
+            }
+        });
+        document.addEventListener("click", (event) => {
+            if (!container.contains(event.target)) {
+                closeVersions(menu, false);
+            }
+        });
+    }
+
+    if (guideScript) {
+        // The script sits in `theme/` under the root of its book.
+        addVersionSelector(new URL("../", guideScript.src));
+    }
 })();

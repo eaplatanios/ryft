@@ -9,6 +9,16 @@
 //! With `--publish`, the build produces the site that `main` deploys. The staged `SUMMARY.md` then lists only the
 //! chapters of the [`Publication`], which leaves out placeholders and the chapters that `docs/publication.toml`
 //! withholds, and the tracked files stay as they are.
+//!
+//! With `--release` or `--release-preview`, the build makes the book of the release [`Edition`] under
+//! `/ryft/v<version>/`, from the same chapters as a publication build. Its dependency entries name the released
+//! versions, its API links lead to the docs.rs pages of those versions, and its `api/` holds only an entry page. The
+//! book is then copied to `<work>/release/v<version>/` with a manifest and a chapter list, and packaged as a release
+//! asset.
+//!
+//! With `--versions`, the development site also carries the released books that `docs/versions.toml` retains, each
+//! under `/ryft/v<version>/`, with the manifest and index of the versions that the version selector reads (see the
+//! `versions` module). The budget check then covers the whole assembled site.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -16,13 +26,14 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::add_reference;
+use crate::api::{DOCS_RS_URL, add_reference, add_release_reference, sha256};
 use crate::html::{CodeBlock, Page};
 use crate::inventory::{Check, Inventory, chapters, contains_lines, dedent, dedent_includes};
-use crate::markdown::{PLACEHOLDER, columns, publication_summary};
-use crate::process::{Measurement, directory_bytes, run};
+use crate::markdown::{PLACEHOLDER, columns, edition_text, publication_summary, rewrite_api_links};
+use crate::process::{Measurement, directory_bytes, run, tail};
+use crate::versions::{self, RELEASE_MANIFEST_FILE, ReleaseManifest, VERSIONS_INDEX_FILE, Versions, bundle_name};
 use crate::{
-    Error, Options, Repository, copy_tree, files_under, first_difference, group_digits, normalize,
+    Edition, Error, Options, Release, Repository, copy_tree, files_under, first_difference, group_digits, normalize,
     normalize_line_endings, percent_decode, remove_tree, write_json,
 };
 
@@ -42,6 +53,20 @@ pub(crate) const SITE_DIRECTORY: &str = "site";
 
 /// The path prefix that the site is deployed at.
 pub(crate) const SITE_PREFIX: &str = "ryft";
+
+/// The directory under the work directory that holds the staged sources, the site and the output of a release build.
+const RELEASE_DIRECTORY: &str = "release";
+
+/// The file at the root of every book that lists the pages of its chapters, so that a program can tell whether a
+/// chapter exists in that book.
+const CHAPTERS_FILE: &str = "chapters.json";
+
+/// The contents of [`CHAPTERS_FILE`].
+#[derive(Serialize)]
+struct ChapterList<'o> {
+    /// The page of each published chapter, relative to the book root, in the order of `SUMMARY.md`.
+    chapters: &'o [String],
+}
 
 /// The chapter that mdBook renders as the entry page of the site, which every build publishes.
 const ENTRY_CHAPTER: &str = "index.md";
@@ -193,7 +218,8 @@ impl Publication {
 /// Builds the book, optionally with the Pages API reference, checks what it delivers and returns the site root.
 ///
 /// With `--publish`, the working tree must match `HEAD` unless `--allow-dirty` is given, because the site names the
-/// commit that it documents and a reader takes its contents for that commit.
+/// commit that it documents and a reader takes its contents for that commit. With `--release` or `--release-preview`,
+/// this builds the release book of the publication's chapters, checks it and packages it.
 pub(crate) fn build(repository: &Repository, options: &Options) -> Result<PathBuf, Error> {
     /// The `--report` contents of `build`.
     #[derive(Serialize)]
@@ -211,43 +237,88 @@ pub(crate) fn build(repository: &Repository, options: &Options) -> Result<PathBu
 
         /// Whether the working tree differed from that commit.
         dirty: bool,
+
+        /// The released version, which only a release book names.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<&'o str>,
+
+        /// The release tag, which only a release book names.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tag: Option<&'o str>,
+
+        /// The path that the book is deployed at, with its slashes. The version selector reads it to tell which page
+        /// of the book it is on.
+        site_root: String,
     }
 
-    let commit = repository.revision()?;
-    let dirty = repository.is_dirty()?;
+    let edition = options.edition(repository)?;
+    let release = edition.as_release();
+    let commit = edition.commit();
+    let dirty = edition.dirty();
     if options.publish() && dirty && !options.allow_dirty() {
         return Err(Error::check(format!(
             "the working tree differs from commit {commit}, so a site built from it must not be published. Commit or \
              remove the changes that `git status` lists, or pass `--allow-dirty` to preview the publication build",
         )));
     }
-    let publication = Publication::load(repository, options.publish())?;
+    // A release book is published, so it leaves out what a publication build leaves out.
+    let publication = Publication::load(repository, options.publish() || release.is_some())?;
+    let versions = options.versions().map(Versions::load).transpose()?;
+    let other_versions = versions.as_ref().is_some_and(|versions| !versions.is_empty());
     let mut measurements = Vec::new();
-    let (site, inventory) = build_book(repository, options, &publication, &mut measurements)?;
-    let root = site.join(SITE_PREFIX);
-    write_json(&root.join(REVISION_FILE), &Revision { commit, dirty })?;
+    let (site, inventory) = build_book(repository, options, &edition, &publication, other_versions, &mut measurements)?;
+    let prefix = edition.site_root();
+    let root = site.join(&prefix);
+    let revision = Revision {
+        commit,
+        dirty,
+        version: release.map(Release::version),
+        tag: release.map(Release::tag),
+        site_root: format!("/{prefix}/"),
+    };
+    write_json(&root.join(REVISION_FILE), &revision)?;
+    let chapters = chapter_pages(&publication);
+    write_json(&root.join(CHAPTERS_FILE), &ChapterList { chapters: &chapters })?;
 
     // The checks of the book alone run first, because the API reference can take minutes to build.
-    validate_delivered_text(repository, &site, &inventory, &publication)?;
-    validate_identifiers(&site)?;
-    validate_not_found_page(&site)?;
-    validate_search_index(&site, &publication)?;
+    validate_delivered_text(repository, &site, &edition, &inventory, &publication)?;
+    validate_identifiers(&site, &prefix)?;
+    validate_not_found_page(&site, &prefix)?;
+    validate_search_index(&site, &prefix, &publication)?;
     validate_revision(&root.join("index.html"), commit)?;
     let mut budget = None;
-    if options.api() {
+    if let Some(release) = release {
+        let reference = root.join("api");
+        add_release_reference(repository, release, &reference)?;
+        validate_revision(&reference.join("index.html"), commit)?;
+        validate_release_text(&root)?;
+    } else if options.api() {
         let reference = root.join("api");
         budget = Some(add_reference(repository, options, &reference, &mut measurements)?);
         validate_revision(&reference.join("index.html"), commit)?;
     }
-    validate_links(repository, &site, &publication)?;
+
+    // The released books are inserted after the checks of the development book, which they would otherwise fail, and
+    // before the budget check, which covers the whole site.
+    let mut inserted = Vec::new();
+    if let Some(versions) = &versions {
+        inserted = versions::assemble(options, &root, &prefix, versions, commit, &chapters)?;
+    }
+    validate_links(repository, &site, &edition, &publication, options.docs_rs_directory(), &inserted)?;
     validate_placeholders(&publication, options.reject_placeholders())?;
 
     let (apparent, allocated) = directory_bytes(&site)?;
     if let Some(budget) = budget
         && apparent > budget
     {
+        let retire = match versions.as_ref().and_then(Versions::oldest) {
+            Some(oldest) => format!(
+                ". Retire the oldest released book, version {oldest}, by removing its entry from the list of versions",
+            ),
+            None => String::new(),
+        };
         return Err(Error::check(format!(
-            "the site holds {} bytes, which exceeds `budget-bytes` in `docs/api.toml` ({}) by {} bytes",
+            "the site holds {} bytes, which exceeds `budget-bytes` in `docs/api.toml` ({}) by {} bytes{retire}",
             group_digits(apparent),
             group_digits(budget),
             group_digits(apparent - budget),
@@ -259,8 +330,85 @@ pub(crate) fn build(repository: &Repository, options: &Options) -> Result<PathBu
         group_digits(apparent),
         group_digits(allocated),
     );
+    if let Some(release) = release {
+        package_release(repository, options, release, &root, &publication)?;
+    }
     options.write_report(&BookReport { commands: measurements, site_bytes: apparent, site_disk_bytes: allocated })?;
     Ok(site)
+}
+
+/// Copies the checked release book at `root`, with its chapter list, to `<work>/release/v<version>/` with a manifest,
+/// and packages that directory as `ryft-guide-v<version>.tar.gz` with a checksum file beside it. Returns the directory.
+///
+/// The archive holds one directory named after the tag, so that the deployment can extract it under `/ryft/`. The
+/// system `tar` writes it, as it writes the archive of the complete API reference.
+fn package_release(
+    repository: &Repository,
+    options: &Options,
+    release: &Release,
+    root: &Path,
+    publication: &Publication,
+) -> Result<PathBuf, Error> {
+    let directory = options.work_directory(repository)?.join(RELEASE_DIRECTORY);
+    let output = directory.join(release.tag());
+    remove_tree(&output)?;
+    copy_tree(root, &output)?;
+    let manifest = ReleaseManifest {
+        version: release.version().to_string(),
+        tag: release.tag().to_string(),
+        commit: release.commit.clone(),
+        dirty: release.dirty,
+        preview: release.preview(),
+        toolchain: repository.toolchain()?.to_string(),
+        packages: release.packages().clone(),
+        chapters: chapter_pages(publication),
+    };
+    write_json(&output.join(RELEASE_MANIFEST_FILE), &manifest)?;
+
+    let name = bundle_name(release.tag());
+    let archive = directory.join(&name);
+    let mut command = Command::new("tar");
+    command.arg("-czf").arg(&archive).arg("-C").arg(&directory).arg(release.tag());
+
+    // The `tar` of macOS otherwise adds a file of extended attributes beside each entry.
+    command.env("COPYFILE_DISABLE", "1");
+    let (code, _, stderr) = run(&mut command, options.timeout(), None)?;
+    if code != 0 {
+        return Err(Error::check(format!("`tar` failed with exit code {code}:\n{}", tail(&stderr))));
+    }
+    let digest = sha256(&archive, options)?;
+    let checksum = directory.join(format!("{name}.sha256"));
+    std::fs::write(&checksum, format!("{digest}  {name}\n")).map_err(Error::io(&checksum))?;
+    let bytes = std::fs::metadata(&archive).map_err(Error::io(&archive))?.len();
+    println!(
+        "  ok  release book at {}, packaged as {} ({} bytes, SHA-256 {digest})",
+        output.display(),
+        archive.display(),
+        group_digits(bytes),
+    );
+    Ok(output)
+}
+
+/// Returns the page of each published chapter, relative to the book root, in the order of `SUMMARY.md`.
+fn chapter_pages(publication: &Publication) -> Vec<String> {
+    let page = |chapter: &String| Path::new(chapter).with_extension("html").to_string_lossy().replace('\\', "/");
+    publication.published().iter().map(page).collect()
+}
+
+/// Returns the `book.toml` of a release book, which is deployed at `/<site_root>/` and offers no link that edits a
+/// chapter on `main`, because the chapters of a release are those of its tag.
+fn release_book_manifest(text: &str, site_root: &str) -> Result<String, Error> {
+    let mut manifest: toml::Table =
+        toml::from_str(text).map_err(|error| Error::check(format!("`docs/book.toml` is not valid TOML: {error}")))?;
+    let Some(html) = manifest.get_mut("output").and_then(|output| output.get_mut("html")) else {
+        return Err(Error::check("`docs/book.toml` has no `[output.html]` table"));
+    };
+    let Some(html) = html.as_table_mut() else {
+        return Err(Error::check("`docs/book.toml` has an `output.html` that is not a table"));
+    };
+    html.insert("site-url".to_string(), toml::Value::String(format!("/{site_root}/")));
+    html.remove("edit-url-template");
+    Ok(toml::to_string(&manifest).unwrap())
 }
 
 /// Returns the path of an installed book tool.
@@ -275,19 +423,26 @@ fn tool(options: &Options, name: &str) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
-/// Builds the chapters of `publication` from a staged copy into a clean destination. Returns the site root and the
-/// inventory.
+/// Builds the chapters of `publication` from a staged copy into a clean destination, as the book of `edition`. Returns
+/// the site root and the inventory. With `other_versions`, the entry page links to the index of the other versions.
+///
+/// A release book is staged and built under `<work>/release`, so that it leaves the development site in place.
 fn build_book(
     repository: &Repository,
     options: &Options,
+    edition: &Edition,
     publication: &Publication,
+    other_versions: bool,
     measurements: &mut Vec<Measurement>,
 ) -> Result<(PathBuf, Inventory), Error> {
     let inventory = Inventory::load(repository)?;
     inventory.validate_includes(repository)?;
     inventory.validate_region_use(repository)?;
     validate_tools(options)?;
-    let work = options.work_directory(repository)?;
+    let mut work = options.work_directory(repository)?;
+    if edition.as_release().is_some() {
+        work = work.join(RELEASE_DIRECTORY);
+    }
     let stage = work.join("stage");
     let site = work.join(SITE_DIRECTORY);
     remove_tree(&stage)?;
@@ -296,17 +451,28 @@ fn build_book(
     let book_manifest = docs.join("book.toml");
     std::fs::create_dir_all(&stage).map_err(Error::io(&stage))?;
     std::fs::copy(&book_manifest, stage.join("book.toml")).map_err(Error::io(&book_manifest))?;
+    if edition.as_release().is_some() {
+        let path = stage.join("book.toml");
+        let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
+        std::fs::write(&path, release_book_manifest(&text, &edition.site_root())?).map_err(Error::io(&path))?;
+    }
     for name in ["src", "examples", "theme"] {
         if docs.join(name).is_dir() {
             copy_tree(&docs.join(name), &stage.join(name))?;
         }
     }
 
-    // A region from inside a function is staged without the indentation of that function.
+    // A region from inside a function is staged without the indentation of that function. Each chapter keeps the
+    // prose of this edition, and a release book sends its API links to docs.rs.
     for chapter in chapters(repository)? {
         let path = stage.join("src").join(&chapter);
         let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
-        let staged = dedent_includes(repository, &chapter, &text)?;
+        let location = format!("docs/src/{chapter}");
+        let mut staged = edition_text(&dedent_includes(repository, &chapter, &text)?, edition.name(), &location)?;
+        if let Some(release) = edition.as_release() {
+            let depth = Path::new(&chapter).components().count() - 1;
+            staged = rewrite_api_links(&staged, depth, &location, |library| release.docs_rs_prefix(library))?;
+        }
         if staged != text {
             std::fs::write(&path, staged).map_err(Error::io(&path))?;
         }
@@ -321,10 +487,10 @@ fn build_book(
         std::fs::write(&summary, publication_summary(&text, &left_out)?).map_err(Error::io(&summary))?;
     }
 
-    // The entry page names the commit that the site documents, in markup that needs no script.
+    // The entry page names the commit that the site documents, and the other versions, in markup that needs no script.
     let entry = stage.join("src").join(ENTRY_CHAPTER);
     let mut text = std::fs::read_to_string(&entry).map_err(Error::io(&entry))?;
-    text.push_str(&revision_notice(repository.revision()?, repository.is_dirty()?));
+    text.push_str(&revision_notice(edition, other_versions));
     std::fs::write(&entry, text).map_err(Error::io(&entry))?;
 
     // The logos have one home in `assets/logos`. The staged theme gets the mark as its favicon, which mdBook picks up
@@ -338,17 +504,17 @@ fn build_book(
     let logo = logos.join("ryft.svg");
     std::fs::copy(&logo, theme_logos.join("ryft.svg")).map_err(Error::io(&logo))?;
 
-    // The displayed dependency entries carry the revision being documented, so they are generated for each build and
-    // never tracked.
+    // The displayed dependency entries carry the revision or release being documented, so they are generated for each
+    // build and never tracked.
     let generated = stage.join("generated");
     std::fs::create_dir_all(&generated).map_err(Error::io(&generated))?;
     for case in inventory.cases().iter().filter(|case| case.dependencies().is_some()) {
-        let entries = inventory.displayed_dependency_entries(case, repository.revision()?)?;
+        let entries = inventory.displayed_dependency_entries(case, edition)?;
         let path = generated.join(format!("{}.toml", case.identifier()));
         std::fs::write(&path, entries).map_err(Error::io(&path))?;
     }
 
-    let destination = site.join(SITE_PREFIX);
+    let destination = site.join(edition.site_root());
     let tools = options.tools().join("bin");
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path)))
@@ -392,18 +558,41 @@ fn build_book(
 }
 
 /// Returns the Markdown that the staged entry page ends with, which names the commit that the site documents and says
-/// so when the working tree differed from it.
-fn revision_notice(commit: &str, dirty: bool) -> String {
-    let changes = if dirty {
+/// so when the working tree differed from it. A release book also names its version and tag, and a preview says that
+/// the tag may not exist yet. With `other_versions`, the development book links to the index of the released books,
+/// which a reader without a script reaches only from here.
+fn revision_notice(edition: &Edition, other_versions: bool) -> String {
+    let commit = edition.commit();
+    let changes = if edition.dirty() {
         " The working tree had uncommitted changes when this site was built, so the site can differ from that commit."
     } else {
         ""
     };
-    format!(
-        "\n\n<p class=\"guide-revision\">This guide documents commit \
-         <a href=\"{}/commit/{commit}\"><code>{commit}</code></a> of Ryft.{changes}</p>\n",
-        Repository::URL,
-    )
+    let url = Repository::URL;
+    let commit_link = format!("<a href=\"{url}/commit/{commit}\"><code>{commit}</code></a>");
+    match edition.as_release() {
+        None => {
+            let versions = if other_versions {
+                format!(" <a href=\"{VERSIONS_INDEX_FILE}\">Other versions</a> of this guide document the releases.")
+            } else {
+                String::new()
+            };
+            let notice = format!("This guide documents commit {commit_link} of Ryft.{changes}{versions}");
+            format!("\n\n<p class=\"guide-revision\">{notice}</p>\n")
+        }
+        Some(release) => {
+            let (version, tag) = (release.version(), release.tag());
+            let preview = if release.preview() {
+                " This is a preview built before the release, so the tag may not exist yet."
+            } else {
+                ""
+            };
+            format!(
+                "\n\n<p class=\"guide-revision\">This guide documents Ryft {version}, released as tag \
+                 <a href=\"{url}/tree/{tag}\"><code>{tag}</code></a> at commit {commit_link}.{preview}{changes}</p>\n",
+            )
+        }
+    }
 }
 
 /// Compares the code that a reader can copy from the built HTML of the published chapters with the assembled programs
@@ -411,10 +600,11 @@ fn revision_notice(commit: &str, dirty: bool) -> String {
 fn validate_delivered_text(
     repository: &Repository,
     site: &Path,
+    edition: &Edition,
     inventory: &Inventory,
     publication: &Publication,
 ) -> Result<(), Error> {
-    let root = site.join(SITE_PREFIX);
+    let root = site.join(edition.site_root());
     let checked = inventory.cases().iter().filter(|case| !matches!(case.check(), Check::Pending { .. }));
     let programs = checked.map(|case| case.program()).collect::<Vec<_>>();
     let mut outputs = BTreeSet::new();
@@ -447,7 +637,7 @@ fn validate_delivered_text(
             if case.shown_in().contains(chapter) {
                 backends.insert(case.backend());
                 validate_block(chapter, &page, case.identifier(), "complete program", case.program(), "rust", false)?;
-                let entries = inventory.displayed_dependency_entries(case, repository.revision()?)?;
+                let entries = inventory.displayed_dependency_entries(case, edition)?;
                 validate_block(chapter, &page, case.identifier(), "dependency entries", &entries, "toml", true)?;
             } else if case.excerpted_in().contains(chapter) {
                 // The page shows a region from inside a function without the indentation of that function.
@@ -594,17 +784,38 @@ fn validate_backend_tabs(chapter: &str, page: &Page, backends: &BTreeSet<Option<
 /// The pages of the API reference are rustdoc's and are checked by `check api`. Only its entry page, which this tool
 /// writes, is read here. A link to a chapter that `publication` leaves out is reported with every other such link,
 /// because a publication build with placeholders tends to have several.
-fn validate_links(repository: &Repository, site: &Path, publication: &Publication) -> Result<(), Error> {
-    let root = site.join(SITE_PREFIX);
+///
+/// A release book carries no rustdoc, so it must have no relative link into `api/` other than the entry page. Each of
+/// its docs.rs links to a Ryft package must name the released version, and with `docs_rs`, the per-package output of
+/// `check api --docs-rs`, it must lead to a page and fragment that exist there.
+///
+/// The directories of the `inserted` release books, named by tag, are skipped, because each book was checked when it
+/// was built and its links leave the development book. Links into them, such as those of the index of versions, are
+/// still resolved.
+fn validate_links(
+    repository: &Repository,
+    site: &Path,
+    edition: &Edition,
+    publication: &Publication,
+    docs_rs: Option<&Path>,
+    inserted: &[String],
+) -> Result<(), Error> {
+    let prefix = edition.site_root();
+    let root = site.join(&prefix);
     let api = root.join("api");
     let repository_prefix = format!("{}/", Repository::URL);
     let mut pages: HashMap<PathBuf, Page> = HashMap::new();
     let mut unverified = BTreeSet::new();
     let mut left_out = BTreeSet::new();
     let mut checked = 0;
+    let mut docs_rs_links = 0;
     for path in files_under(&root, "html")? {
         let name = path.file_name().unwrap();
-        if (path.starts_with(&api) && path != api.join("index.html")) || name == "print.html" || name == "toc.html" {
+        if (path.starts_with(&api) && path != api.join("index.html"))
+            || name == "print.html"
+            || name == "toc.html"
+            || inserted.iter().any(|tag| path.starts_with(root.join(tag)))
+        {
             continue;
         }
         let page = parse_cached(&mut pages, &path)?;
@@ -625,6 +836,11 @@ fn validate_links(repository: &Repository, site: &Path, publication: &Publicatio
                         )));
                     }
                 }
+                if let Some(release) = edition.as_release()
+                    && validate_docs_rs_link(&relative, &link, release, docs_rs, &mut pages)?
+                {
+                    docs_rs_links += 1;
+                }
                 continue;
             }
             if scheme.is_some() || network_location {
@@ -632,9 +848,9 @@ fn validate_links(repository: &Repository, site: &Path, publication: &Publicatio
             }
             let target_path = percent_decode(link_path);
             let target = if let Some(absolute) = target_path.strip_prefix('/') {
-                if !target_path.starts_with(&format!("/{SITE_PREFIX}/")) {
+                if !target_path.starts_with(&format!("/{prefix}/")) {
                     return Err(Error::check(format!(
-                        "{relative}: absolute link `{link}` leaves the `/{SITE_PREFIX}/` prefix",
+                        "{relative}: absolute link `{link}` leaves the `/{prefix}/` prefix",
                     )));
                 }
                 site.join(absolute)
@@ -649,6 +865,13 @@ fn validate_links(repository: &Repository, site: &Path, publication: &Publicatio
             let mut target = normalize(&target);
             if target.is_dir() {
                 target = target.join("index.html");
+            }
+            if edition.as_release().is_some() && target.starts_with(&api) && target != api.join("index.html") {
+                return Err(Error::check(format!(
+                    "{relative}: `{link}` leads into `api/`, and a release book carries only the entry page of the API \
+                     reference there. Link to the item with a relative `api/<crate>/` link, which the release build \
+                     sends to docs.rs",
+                )));
             }
             if target.starts_with(&api) && !api.is_dir() {
                 unverified.insert(link);
@@ -704,6 +927,20 @@ fn validate_links(repository: &Repository, site: &Path, publication: &Publicatio
         )));
     }
     println!("  ok  {checked} local links resolve");
+    if let Some(release) = edition.as_release() {
+        match docs_rs {
+            Some(directory) => println!(
+                "  ok  {docs_rs_links} docs.rs links name the versions of {} and resolve in `{}`",
+                release.tag(),
+                directory.display(),
+            ),
+            None => println!(
+                "  --  {docs_rs_links} docs.rs links name the versions of {}, and without `--docs-rs-dir` their pages \
+                 and fragments are unverified",
+                release.tag(),
+            ),
+        }
+    }
     if !unverified.is_empty() {
         println!("  --  {} API links are unverified because the site has no `api/` directory:", unverified.len());
         for link in unverified {
@@ -713,12 +950,97 @@ fn validate_links(repository: &Repository, site: &Path, publication: &Publicatio
     Ok(())
 }
 
+/// Checks the docs.rs link `link` of the page `relative` in a release book, and returns whether it leads to a page of a
+/// publishable package of `release`. Links to other packages and to docs.rs itself are not checked.
+///
+/// A link to a package must name its released version, because `latest` follows the newest release and not the one
+/// that the book documents. With `docs_rs`, which holds the rustdoc output of each package under its name as
+/// `check api --docs-rs` writes it, the page that the link names after the version must exist there, and so must its
+/// fragment. A link to the crate overview, `https://docs.rs/crate/<package>/<version>`, is checked for its version
+/// only.
+fn validate_docs_rs_link(
+    relative: &str,
+    link: &str,
+    release: &Release,
+    docs_rs: Option<&Path>,
+    pages: &mut HashMap<PathBuf, Page>,
+) -> Result<bool, Error> {
+    let Some(rest) = link.strip_prefix(&format!("{DOCS_RS_URL}/")) else {
+        return Ok(false);
+    };
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let rest = rest.split_once('?').map_or(rest, |(path, _)| path);
+    let (overview, rest) = match rest.strip_prefix("crate/") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    let mut segments = rest.splitn(3, '/');
+    let package = segments.next().unwrap_or_default();
+    let Some(expected) = release.packages().get(package) else {
+        return Ok(false);
+    };
+    let version = segments.next().unwrap_or_default();
+    if version != expected {
+        let named = if version.is_empty() { "no version".to_string() } else { format!("the version `{version}`") };
+        return Err(Error::check(format!(
+            "{relative}: `{link}` names {named} of `{package}`, which release {} has at {expected}",
+            release.tag(),
+        )));
+    }
+    let Some(directory) = docs_rs.filter(|_| !overview) else {
+        return Ok(true);
+    };
+    let path = percent_decode(segments.next().unwrap_or_default());
+    let mut target = normalize(&directory.join(package).join(&path));
+    if path.is_empty() || path.ends_with('/') || target.is_dir() {
+        target = target.join("index.html");
+    }
+    if !target.is_file() {
+        return Err(Error::check(format!(
+            "{relative}: `{link}` leads to `{}`, which the docs.rs-style build of `{package}` did not write",
+            target.strip_prefix(directory).unwrap_or(&target).display(),
+        )));
+    }
+    let fragment = percent_decode(fragment);
+    if !fragment.is_empty() && !parse_cached(pages, &target)?.identifiers().contains(&fragment) {
+        return Err(Error::check(format!(
+            "{relative}: `{link}` names the fragment `#{fragment}`, which `{}` does not define in the docs.rs-style \
+             build of `{package}`",
+            target.strip_prefix(directory).unwrap_or(&target).display(),
+        )));
+    }
+    Ok(true)
+}
+
+/// Requires that no code block of a release book at `root` pins a Ryft crate to a Git revision, because a reader of a
+/// release must install the released packages.
+fn validate_release_text(root: &Path) -> Result<(), Error> {
+    let git = format!("git = \"{}\"", Repository::URL);
+    for path in files_under(root, "html")? {
+        let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
+        let page = Page::parse(&text);
+        let pinned = page.blocks().iter().find(|block| {
+            block.text().contains(&git) || block.text().lines().any(|line| line.trim_start().starts_with("rev = \""))
+        });
+        if let Some(block) = pinned {
+            return Err(Error::check(format!(
+                "{}: a code block of the release book pins Ryft to a Git revision, and a release book must name the \
+                 released versions:\n{}",
+                path.strip_prefix(root).unwrap_or(&path).display(),
+                block.text(),
+            )));
+        }
+    }
+    println!("  ok  no code block of the release book pins Ryft to a Git revision");
+    Ok(())
+}
+
 /// Requires that no page except `print.html`, which joins every chapter, gives one `id` to two elements. A fragment
 /// reaches only the first of them, so a second heading of the same name would have no working link.
 ///
-/// The pages of the API reference are rustdoc's, so they are not read.
-fn validate_identifiers(site: &Path) -> Result<(), Error> {
-    let root = site.join(SITE_PREFIX);
+/// The pages of the API reference are rustdoc's, so they are not read. `prefix` is the path of the book in `site`.
+fn validate_identifiers(site: &Path, prefix: &str) -> Result<(), Error> {
+    let root = site.join(prefix);
     let mut problems = Vec::new();
     for path in files_under(&root, "html")? {
         if path.starts_with(root.join("api")) || path.file_name().unwrap() == "print.html" {
@@ -746,13 +1068,14 @@ fn validate_identifiers(site: &Path) -> Result<(), Error> {
 
 /// Requires the page that GitHub Pages serves for a missing path, with a `base` under the deployed prefix. The server
 /// shows that page at the missing path, whatever its depth, so its relative links work only through the `base`.
-fn validate_not_found_page(site: &Path) -> Result<(), Error> {
-    let path = site.join(SITE_PREFIX).join("404.html");
+/// `prefix` is the path of the book in `site`, which is also the path that it is deployed at.
+fn validate_not_found_page(site: &Path, prefix: &str) -> Result<(), Error> {
+    let path = site.join(prefix).join("404.html");
     if !path.is_file() {
         return Err(Error::check("mdBook did not produce `404.html`, which Pages serves for a missing path"));
     }
     let text = std::fs::read_to_string(&path).map_err(Error::io(&path))?;
-    let expected = format!("/{SITE_PREFIX}/");
+    let expected = format!("/{prefix}/");
     match Page::parse(&text).base() {
         Some(base) if base == expected => {
             println!("  ok  `404.html` resolves its links from `{expected}`");
@@ -769,9 +1092,10 @@ fn validate_not_found_page(site: &Path) -> Result<(), Error> {
     }
 }
 
-/// Requires that the search index lists every published chapter and no chapter that `publication` leaves out.
-fn validate_search_index(site: &Path, publication: &Publication) -> Result<(), Error> {
-    let root = site.join(SITE_PREFIX);
+/// Requires that the search index lists every published chapter and no chapter that `publication` leaves out. `prefix`
+/// is the path of the book in `site`.
+fn validate_search_index(site: &Path, prefix: &str, publication: &Publication) -> Result<(), Error> {
+    let root = site.join(prefix);
     let mut indexes = Vec::new();
     for entry in std::fs::read_dir(&root).map_err(Error::io(&root))? {
         let name = entry.map_err(Error::io(&root))?.file_name().to_string_lossy().into_owned();
@@ -938,10 +1262,9 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::inventory::tests::{message, repository};
+    use crate::tests::{COMMIT, options, release};
 
     use super::*;
-
-    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     const SUMMARY: &str = "\
 # Summary
@@ -978,6 +1301,11 @@ mod tests {
             left_out: left_out.iter().map(|(chapter, reason)| (chapter.to_string(), reason.to_string())).collect(),
             placeholders: Vec::new(),
         }
+    }
+
+    /// Returns the development edition of [`COMMIT`] with a clean tree.
+    fn development() -> Edition {
+        Edition::Development { commit: COMMIT.to_string(), dirty: false }
     }
 
     /// Returns a page with one block of each given language and text.
@@ -1098,15 +1426,128 @@ mod tests {
     #[test]
     fn test_revision_notice() {
         assert_eq!(
-            revision_notice(COMMIT, false),
+            revision_notice(&development(), false),
             "\n\n<p class=\"guide-revision\">This guide documents commit \
              <a href=\"https://github.com/eaplatanios/ryft/commit/0123456789abcdef0123456789abcdef01234567\">\
              <code>0123456789abcdef0123456789abcdef01234567</code></a> of Ryft.</p>\n",
         );
-        assert!(revision_notice(COMMIT, true).ends_with(
+        let dirty = Edition::Development { commit: COMMIT.to_string(), dirty: true };
+        assert!(revision_notice(&dirty, false).ends_with(
             "</a> of Ryft. The working tree had uncommitted changes when this site was built, so the site can differ \
              from that commit.</p>\n",
         ));
+
+        // A release names its version and tag, and a preview says that the tag may not exist yet.
+        assert_eq!(
+            revision_notice(&Edition::Release(release(false)), false),
+            "\n\n<p class=\"guide-revision\">This guide documents Ryft 0.0.4, released as tag \
+             <a href=\"https://github.com/eaplatanios/ryft/tree/v0.0.4\"><code>v0.0.4</code></a> at commit \
+             <a href=\"https://github.com/eaplatanios/ryft/commit/0123456789abcdef0123456789abcdef01234567\">\
+             <code>0123456789abcdef0123456789abcdef01234567</code></a>.</p>\n",
+        );
+        assert!(
+            revision_notice(&Edition::Release(release(true)), false)
+                .ends_with("</a>. This is a preview built before the release, so the tag may not exist yet.</p>\n",)
+        );
+
+        // The development book links to the index of the other versions when the site retains any. A release book
+        // cannot know the later versions, so it leaves that to the version selector.
+        assert!(revision_notice(&development(), true).ends_with(
+            "</a> of Ryft. <a href=\"versions.html\">Other versions</a> of this guide document the releases.</p>\n",
+        ));
+        assert_eq!(
+            revision_notice(&Edition::Release(release(false)), true),
+            revision_notice(&Edition::Release(release(false)), false),
+        );
+    }
+
+    #[test]
+    fn test_release_book_manifest() {
+        let manifest = "[book]\ntitle = \"Ryft\"\n\n[output.html]\nsite-url = \"/ryft/\"\n\
+                        edit-url-template = \"https://github.com/eaplatanios/ryft/edit/main/docs/{path}\"\n\
+                        additional-js = [\"theme/guide.js\"]\n\n[output.html.playground]\nrunnable = false\n";
+        let release = toml::from_str::<toml::Table>(&release_book_manifest(manifest, "ryft/v0.0.4").unwrap()).unwrap();
+        let html = &release["output"]["html"];
+        assert_eq!(html["site-url"].as_str(), Some("/ryft/v0.0.4/"));
+        assert!(html.get("edit-url-template").is_none());
+        assert_eq!(html["additional-js"][0].as_str(), Some("theme/guide.js"));
+        assert_eq!(html["playground"]["runnable"].as_bool(), Some(false));
+        assert_eq!(release["book"]["title"].as_str(), Some("Ryft"));
+
+        assert_eq!(
+            message(release_book_manifest("[book]\n", "ryft/v0.0.4")),
+            "`docs/book.toml` has no `[output.html]` table",
+        );
+        assert!(message(release_book_manifest("[book", "ryft/v0.0.4")).starts_with("`docs/book.toml` is not valid"));
+    }
+
+    #[test]
+    fn test_chapter_pages() {
+        assert_eq!(
+            chapter_pages(&publication(&["index.md", "getting-started/installation.md"], &[("later.md", "")])),
+            ["index.html", "getting-started/installation.html"],
+        );
+    }
+
+    #[test]
+    fn test_package_release() {
+        let (_root, repository) = repository(&[("rust-toolchain.toml", "[toolchain]\nchannel = \"1.2.3\"\n")]);
+        let work = tempfile::tempdir().unwrap();
+        let options = options(&["build", "--release-preview", "--work-dir", work.path().to_str().unwrap()]);
+        let chapters = "{\n  \"chapters\": [\n    \"index.html\",\n    \"getting-started/installation.html\"\n  ]\n}\n";
+        let directory = site(&[
+            ("index.html", "<h1>Ryft</h1>"),
+            ("getting-started/installation.html", ""),
+            ("chapters.json", chapters),
+        ]);
+        let release = release(true);
+        let root = directory.path().join("ryft");
+        let published = publication(&["index.md", "getting-started/installation.md"], &[]);
+        let output = package_release(&repository, &options, &release, &root, &published).unwrap();
+        let base = work.path().canonicalize().unwrap().join("release");
+        assert_eq!(output, base.join("v0.0.4"));
+        assert_eq!(std::fs::read_to_string(output.join("index.html")).unwrap(), "<h1>Ryft</h1>");
+        assert_eq!(std::fs::read_to_string(output.join("chapters.json")).unwrap(), chapters);
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(output.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest,
+            serde_json::json!({
+                "version": "0.0.4",
+                "tag": "v0.0.4",
+                "commit": COMMIT,
+                "dirty": false,
+                "preview": true,
+                "toolchain": "1.2.3",
+                "packages": { "ryft": "0.0.4", "ryft-optimizers": "0.0.2" },
+                "chapters": ["index.html", "getting-started/installation.html"],
+            }),
+        );
+
+        // The archive holds the book under the tag, and the checksum file names it.
+        let archive = base.join("ryft-guide-v0.0.4.tar.gz");
+        let file = std::fs::File::open(&archive).unwrap();
+        let mut entries = tar::Archive::new(flate2::read::GzDecoder::new(file))
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().to_string_lossy().trim_end_matches('/').to_string())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(
+            entries,
+            [
+                "v0.0.4",
+                "v0.0.4/chapters.json",
+                "v0.0.4/getting-started",
+                "v0.0.4/getting-started/installation.html",
+                "v0.0.4/index.html",
+                "v0.0.4/manifest.json",
+            ],
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("ryft-guide-v0.0.4.tar.gz.sha256")).unwrap(),
+            format!("{}  ryft-guide-v0.0.4.tar.gz\n", sha256(&archive, &options).unwrap()),
+        );
     }
 
     #[test]
@@ -1249,7 +1690,7 @@ mod tests {
             ),
             ("print.html", "<a href=\"missing.html\"></a>"),
         ]);
-        validate_links(&repository, directory.path(), &Publication::default()).unwrap();
+        validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]).unwrap();
     }
 
     #[test]
@@ -1258,21 +1699,21 @@ mod tests {
 
         let directory = site(&[("index.html", "<a href=\"/other/page.html\"></a>")]);
         assert!(matches!(
-            validate_links(&repository, directory.path(), &Publication::default()),
+            validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]),
             Err(Error::Check { message })
                 if message == "index.html: absolute link `/other/page.html` leaves the `/ryft/` prefix",
         ));
 
         let directory = site(&[("index.html", "<a href=\"missing.html\"></a>")]);
         assert!(matches!(
-            validate_links(&repository, directory.path(), &Publication::default()),
+            validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]),
             Err(Error::Check { message })
                 if message == "index.html: `missing.html` resolves to `ryft/missing.html`, which does not exist",
         ));
 
         let directory = site(&[("index.html", "<a href=\"page.html#absent\"></a>"), ("page.html", "")]);
         assert!(matches!(
-            validate_links(&repository, directory.path(), &Publication::default()),
+            validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]),
             Err(Error::Check { message })
                 if message == "index.html: `page.html#absent` names the fragment `#absent`, which `page.html` does \
                     not define",
@@ -1287,7 +1728,7 @@ mod tests {
             "index.html: `Page.html` resolves to `ryft/Page.html`, which does not exist"
         };
         assert!(matches!(
-            validate_links(&repository, directory.path(), &Publication::default()),
+            validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]),
             Err(Error::Check { message }) if message == expected,
         ));
     }
@@ -1297,12 +1738,12 @@ mod tests {
         let (_root, repository) = repository(&[("README.md", "readme")]);
         let directory =
             site(&[("index.html", "<img src=\"images/mesh.svg\" alt=\"A mesh\">"), ("images/mesh.svg", "")]);
-        validate_links(&repository, directory.path(), &Publication::default()).unwrap();
+        validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]).unwrap();
 
         // An image that does not resolve fails like a link.
         let directory = site(&[("nested/page.html", "<img src=\"../images/mesh.svg\" alt=\"A mesh\">")]);
         assert_eq!(
-            message(validate_links(&repository, directory.path(), &Publication::default())),
+            message(validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[])),
             "nested/page.html: `../images/mesh.svg` resolves to `ryft/images/mesh.svg`, which does not exist",
         );
     }
@@ -1321,7 +1762,7 @@ mod tests {
 
         // Every such link is named, with the reason that its target is left out.
         assert_eq!(
-            message(validate_links(&repository, directory.path(), &left_out)),
+            message(validate_links(&repository, directory.path(), &development(), &left_out, None, &[])),
             "published pages link to chapters that this build leaves out. Write the chapter, remove the link, or \
              withhold the linking chapter in `docs/publication.toml`:\n  \
              index.html: `later.html` leads to `later.md`, which is left out because it is a placeholder\n  \
@@ -1332,7 +1773,7 @@ mod tests {
 
         // A build that publishes every chapter reports the first missing target as it always did.
         assert_eq!(
-            message(validate_links(&repository, directory.path(), &Publication::default())),
+            message(validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[])),
             "index.html: `later.html` resolves to `ryft/later.html`, which does not exist",
         );
     }
@@ -1346,12 +1787,156 @@ mod tests {
             ("api/index.html", "<a href=\"../index.html\"></a><a href=\"ryft/index.html\"></a>"),
             ("api/ryft/index.html", "<h2 id=\"structs\"></h2><a href=\"missing.html\"></a>"),
         ]);
-        validate_links(&repository, directory.path(), &Publication::default()).unwrap();
+        validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]).unwrap();
 
         let directory = site(&[("api/index.html", "<a href=\"ryft_mlir/index.html\"></a>")]);
         assert_eq!(
-            message(validate_links(&repository, directory.path(), &Publication::default())),
+            message(validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[])),
             "api/index.html: `ryft_mlir/index.html` resolves to `ryft/api/ryft_mlir/index.html`, which does not exist",
+        );
+    }
+
+    #[test]
+    fn test_validate_links_inserted() {
+        // An inserted release book links outside the development book and is skipped, but links into it resolve.
+        let (_root, repository) = repository(&[("README.md", "readme")]);
+        let pages = [
+            ("index.html", "<a href=\"versions.html\"></a>"),
+            ("versions.html", "<tr id=\"v0.0.4\"><td><a href=\"v0.0.4/index.html\"></a></td></tr>"),
+            ("v0.0.4/index.html", "<a href=\"/ryft/elsewhere.html\"></a><a href=\"missing.html\"></a>"),
+        ];
+        let directory = site(&pages);
+        let inserted = ["v0.0.4".to_string()];
+        validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &inserted)
+            .unwrap();
+        assert_eq!(
+            message(validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[])),
+            "v0.0.4/index.html: `/ryft/elsewhere.html` resolves to `ryft/elsewhere.html`, which does not exist",
+        );
+        std::fs::remove_file(directory.path().join("ryft/v0.0.4/index.html")).unwrap();
+        assert_eq!(
+            message(validate_links(
+                &repository,
+                directory.path(),
+                &development(),
+                &Publication::default(),
+                None,
+                &inserted
+            )),
+            "versions.html: `v0.0.4/index.html` resolves to `ryft/v0.0.4/index.html`, which does not exist",
+        );
+    }
+
+    #[test]
+    fn test_validate_links_release() {
+        // A release book is deployed under its tag, links to docs.rs at the released versions and keeps only the entry
+        // page of the API reference.
+        let (_root, repository) = repository(&[("README.md", "readme")]);
+        let edition = Edition::Release(release(true));
+        let directory = site(&[
+            (
+                "v0.0.4/index.html",
+                "<a href=\"/ryft/v0.0.4/api/\"></a>\
+                 <a href=\"https://docs.rs/ryft/0.0.4/ryft/index.html\"></a>\
+                 <a href=\"https://docs.rs/about/metadata\"></a>\
+                 <a href=\"https://docs.rs/serde/latest/serde/\"></a>",
+            ),
+            ("v0.0.4/api/index.html", "<a href=\"../index.html\"></a>"),
+        ]);
+        validate_links(&repository, directory.path(), &edition, &Publication::default(), None, &[]).unwrap();
+
+        let directory = site(&[("v0.0.4/index.html", "<a href=\"/ryft/index.html\"></a>")]);
+        assert_eq!(
+            message(validate_links(&repository, directory.path(), &edition, &Publication::default(), None, &[])),
+            "index.html: absolute link `/ryft/index.html` leaves the `/ryft/v0.0.4/` prefix",
+        );
+        let directory = site(&[
+            ("v0.0.4/guide/page.html", "<a href=\"../api/ryft/index.html\"></a>"),
+            ("v0.0.4/api/index.html", ""),
+        ]);
+        assert_eq!(
+            message(validate_links(&repository, directory.path(), &edition, &Publication::default(), None, &[])),
+            "guide/page.html: `../api/ryft/index.html` leads into `api/`, and a release book carries only the entry \
+             page of the API reference there. Link to the item with a relative `api/<crate>/` link, which the release \
+             build sends to docs.rs",
+        );
+        let directory = site(&[("v0.0.4/index.html", "<a href=\"https://docs.rs/ryft/latest/ryft/\"></a>")]);
+        assert_eq!(
+            message(validate_links(&repository, directory.path(), &edition, &Publication::default(), None, &[])),
+            "index.html: `https://docs.rs/ryft/latest/ryft/` names the version `latest` of `ryft`, which release \
+             v0.0.4 has at 0.0.4",
+        );
+    }
+
+    #[test]
+    fn test_validate_docs_rs_link() {
+        let release = release(false);
+        let docs_rs = tempfile::tempdir().unwrap();
+        let page = docs_rs.path().join("ryft-optimizers").join("ryft_optimizers").join("struct.Adam.html");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, "<h2 id=\"method.new\"></h2>").unwrap();
+        std::fs::write(page.parent().unwrap().join("index.html"), "").unwrap();
+        let mut pages = HashMap::new();
+        let mut check = |link: &str, directory: Option<&Path>| {
+            validate_docs_rs_link("a.html", link, &release, directory, &mut pages)
+        };
+        let directory = Some(docs_rs.path());
+        let adam = "https://docs.rs/ryft-optimizers/0.0.2/ryft_optimizers/struct.Adam.html";
+        assert!(check(&format!("{adam}#method.new"), directory).unwrap());
+        assert!(check("https://docs.rs/ryft-optimizers/0.0.2/ryft_optimizers/", directory).unwrap());
+        assert!(check("https://docs.rs/crate/ryft/0.0.4", directory).unwrap());
+        assert!(!check("https://docs.rs/about/metadata", directory).unwrap());
+        assert!(!check("https://docs.rs/serde/latest/serde/", directory).unwrap());
+        assert!(!check("https://example.com/ryft/0.0.4", directory).unwrap());
+
+        // Without the build output only the version is checked.
+        assert!(check("https://docs.rs/ryft/0.0.4/ryft/missing.html#gone", None).unwrap());
+
+        assert_eq!(
+            message(check("https://docs.rs/ryft-optimizers", None)),
+            "a.html: `https://docs.rs/ryft-optimizers` names no version of `ryft-optimizers`, which release v0.0.4 \
+             has at 0.0.2",
+        );
+        assert_eq!(
+            message(check("https://docs.rs/crate/ryft/0.0.3", None)),
+            "a.html: `https://docs.rs/crate/ryft/0.0.3` names the version `0.0.3` of `ryft`, which release v0.0.4 has \
+             at 0.0.4",
+        );
+        assert_eq!(
+            message(check("https://docs.rs/ryft-optimizers/0.0.2/ryft_optimizers/struct.Sgd.html", directory)),
+            "a.html: `https://docs.rs/ryft-optimizers/0.0.2/ryft_optimizers/struct.Sgd.html` leads to \
+             `ryft-optimizers/ryft_optimizers/struct.Sgd.html`, which the docs.rs-style build of `ryft-optimizers` did \
+             not write",
+        );
+        assert_eq!(
+            message(check(&format!("{adam}#method.old"), directory)),
+            format!(
+                "a.html: `{adam}#method.old` names the fragment `#method.old`, which \
+                 `ryft-optimizers/ryft_optimizers/struct.Adam.html` does not define in the docs.rs-style build of \
+                 `ryft-optimizers`",
+            ),
+        );
+    }
+
+    #[test]
+    fn test_validate_release_text() {
+        let directory = site(&[(
+            "index.html",
+            "<pre><code class=\"language-toml\">[dependencies.ryft]\nversion = \"0.0.4\"</code></pre>\
+             <p>git = \"https://github.com/eaplatanios/ryft\" in prose</p>",
+        )]);
+        validate_release_text(&directory.path().join(SITE_PREFIX)).unwrap();
+
+        let directory = site(&[(
+            "nested/page.html",
+            "<pre><code class=\"language-toml\">[dependencies.ryft]\n\
+             git = &quot;https://github.com/eaplatanios/ryft&quot;\nrev = &quot;0123&quot;</code></pre>",
+        )]);
+        assert_eq!(
+            message(validate_release_text(&directory.path().join(SITE_PREFIX))),
+            "nested/page.html: a code block of the release book pins Ryft to a Git revision, and a release book must \
+             name the released versions:\n[dependencies.ryft]\ngit = \"https://github.com/eaplatanios/ryft\"\n\
+             rev = \"0123\"",
         );
     }
 
@@ -1362,14 +1947,14 @@ mod tests {
             ("print.html", "<h2 id=\"setup\"></h2><h2 id=\"setup\"></h2>"),
             ("api/ryft/index.html", "<h2 id=\"setup\"></h2><h2 id=\"setup\"></h2>"),
         ]);
-        validate_identifiers(directory.path()).unwrap();
+        validate_identifiers(directory.path(), SITE_PREFIX).unwrap();
 
         let directory = site(&[
             ("index.html", "<h2 id=\"setup\"></h2><h2 id=\"setup\"></h2>"),
             ("nested/page.html", "<h2 id=\"a\"></h2><h3 id=\"b\"></h3><h2 id=\"b\"></h2><h2 id=\"a\"></h2>"),
         ]);
         assert_eq!(
-            message(validate_identifiers(directory.path())),
+            message(validate_identifiers(directory.path(), SITE_PREFIX)),
             "pages repeat element identifiers, so give the headings different names:\n  \
              index.html: more than one element has the `id` `setup`\n  \
              nested/page.html: more than one element has the `id` `b`, `a`",
@@ -1377,18 +1962,34 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_not_found_page() {
-        validate_not_found_page(site(&[("404.html", "<head><base href=\"/ryft/\"></head>")]).path()).unwrap();
+    fn test_validate_not_found_page_release() {
+        let directory = site(&[("v0.0.4/404.html", "<head><base href=\"/ryft/v0.0.4/\"></head>")]);
+        validate_not_found_page(directory.path(), "ryft/v0.0.4").unwrap();
+        let directory = site(&[("v0.0.4/404.html", "<head><base href=\"/ryft/\"></head>")]);
         assert_eq!(
-            message(validate_not_found_page(site(&[("index.html", "")]).path())),
+            message(validate_not_found_page(directory.path(), "ryft/v0.0.4")),
+            "`404.html` has the base `/ryft/` and the site is deployed at `/ryft/v0.0.4/`, so set `site-url` in \
+             `docs/book.toml`",
+        );
+    }
+
+    #[test]
+    fn test_validate_not_found_page() {
+        validate_not_found_page(site(&[("404.html", "<head><base href=\"/ryft/\"></head>")]).path(), SITE_PREFIX)
+            .unwrap();
+        assert_eq!(
+            message(validate_not_found_page(site(&[("index.html", "")]).path(), SITE_PREFIX)),
             "mdBook did not produce `404.html`, which Pages serves for a missing path",
         );
         assert_eq!(
-            message(validate_not_found_page(site(&[("404.html", "<head><base href=\"/\"></head>")]).path())),
+            message(validate_not_found_page(
+                site(&[("404.html", "<head><base href=\"/\"></head>")]).path(),
+                SITE_PREFIX
+            )),
             "`404.html` has the base `/` and the site is deployed at `/ryft/`, so set `site-url` in `docs/book.toml`",
         );
         assert_eq!(
-            message(validate_not_found_page(site(&[("404.html", "<head></head>")]).path())),
+            message(validate_not_found_page(site(&[("404.html", "<head></head>")]).path(), SITE_PREFIX)),
             "`404.html` has no `base` element, so its links break below the top level. Set `site-url` to `/ryft/` in \
              `docs/book.toml`",
         );
@@ -1401,33 +2002,33 @@ mod tests {
                      \"index\":{}}'));";
         let published = publication(&["index.md", "nested/page.md"], &[("later.md", "it is a placeholder")]);
         let directory = site(&[("searchindex-f900f010.js", index), ("searcher-09f2665d.js", "")]);
-        validate_search_index(directory.path(), &published).unwrap();
+        validate_search_index(directory.path(), SITE_PREFIX, &published).unwrap();
 
         // A published chapter that the index does not list, and a listed chapter that is left out.
         let wider = publication(&["index.md", "nested/page.md", "nested/other.md", "next.md"], &[]);
         assert_eq!(
-            message(validate_search_index(directory.path(), &wider)),
+            message(validate_search_index(directory.path(), SITE_PREFIX, &wider)),
             "the search index does not list `nested/other.md`, `next.md`",
         );
         let narrower = publication(&["index.md"], &[("nested/page.md", "it awaits a review")]);
         assert_eq!(
-            message(validate_search_index(directory.path(), &narrower)),
+            message(validate_search_index(directory.path(), SITE_PREFIX, &narrower)),
             "the search index lists `nested/page.md`, which this build leaves out",
         );
 
         // No index, two indexes and an index of another form.
         assert_eq!(
-            message(validate_search_index(site(&[("index.html", "")]).path(), &published)),
+            message(validate_search_index(site(&[("index.html", "")]).path(), SITE_PREFIX, &published)),
             "the site has 0 search index files and must have one, named `searchindex-<hash>.js`",
         );
         let directory = site(&[("searchindex-1.js", index), ("searchindex-2.js", index)]);
         assert_eq!(
-            message(validate_search_index(directory.path(), &published)),
+            message(validate_search_index(directory.path(), SITE_PREFIX, &published)),
             "the site has 2 search index files and must have one, named `searchindex-<hash>.js`",
         );
         let directory = site(&[("searchindex-1.js", "window.search = {};")]);
         assert_eq!(
-            message(validate_search_index(directory.path(), &published)),
+            message(validate_search_index(directory.path(), SITE_PREFIX, &published)),
             "`searchindex-1.js` holds no `doc_urls` list, so it does not have the form that the pinned mdBook writes",
         );
     }
@@ -1471,21 +2072,21 @@ mod tests {
 
         let directory = site(&[("index.html", &format!("<a href=\"{blob}\"></a>"))]);
         assert!(matches!(
-            validate_links(&repository, directory.path(), &Publication::default()),
+            validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]),
             Err(Error::Check { message })
                 if message == format!("index.html: `{blob}` names a path that is not in this checkout"),
         ));
 
         let directory = site(&[("index.html", &format!("<a href=\"{tree}\"></a>"))]);
         assert!(matches!(
-            validate_links(&repository, directory.path(), &Publication::default()),
+            validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]),
             Err(Error::Check { message })
                 if message == format!("index.html: `{tree}` names a path that is not in this checkout"),
         ));
 
         let directory = site(&[("index.html", &format!("<a href=\"{edit}\"></a>"))]);
         assert!(matches!(
-            validate_links(&repository, directory.path(), &Publication::default()),
+            validate_links(&repository, directory.path(), &development(), &Publication::default(), None, &[]),
             Err(Error::Check { message })
                 if message == format!("index.html: `{edit}` names a path that is not in this checkout"),
         ));

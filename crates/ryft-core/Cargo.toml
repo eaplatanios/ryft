@@ -2,6 +2,7 @@
 name = "ryft-core"
 version = "0.0.4"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-core"
 description = "Core abstractions of the Ryft library."
 
 authors.workspace = true
@@ -12,6 +13,9 @@ keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 include.workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [

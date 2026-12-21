@@ -2,6 +2,7 @@
 name = "ryft-macros"
 version = "0.0.4"
 readme = "README.md"
+documentation = "https://docs.rs/ryft-macros"
 description = "Ryft procedural macros."
 keywords = ["ryft"]
 include = [
@@ -21,6 +22,9 @@ repository.workspace = true
 homepage.workspace = true
 categories.workspace = true
 license.workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [
