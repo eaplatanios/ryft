@@ -336,11 +336,11 @@ The compiler accounts for private allocations, temporary arrays and alignment ga
 budget. The XLA integration admits at most 48 KiB per block and checks the device, kernel identity and native buffer
 layout. The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache keys.
 
-The [scheduling example][schedules] compares two stage counts with the same scratch budget. Mosaic GPU uses the stage
-count for warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups. A
-warpgroup product with a contraction of 32 elements issues two groups of 16. Requesting more than two stages for that
-product leaves the generated waits unchanged, so the compiler reports two effective stages. To vary the launch itself,
-try `Target::with_threads_per_block(64)`. The compiler still enforces each operation's thread requirements.
+The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count for
+warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups. A warpgroup product
+with a contraction of 32 elements issues two groups of 16. Requesting more than two stages for that product leaves the
+generated waits unchanged, so the compiler reports two effective stages. To vary the launch itself, the comparison also
+tries `Target::with_threads_per_block(64)`. The compiler still enforces each operation's thread requirements.
 
 ### Verification and Execution
 
@@ -350,11 +350,13 @@ Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::m
 calls.
 
 From a Ryft checkout, run `cargo test -p ryft-mosaic --lib --features xla` to check lowering, serialization and the XLA
-adapter without a GPU. Lowering, MLIR verification and serialization on the host leave device code generation and
-execution untested, as does enabling the `mosaic` feature.
+adapter without a GPU. The [GPU checks][results] cover native compilation and execution. The [earlier
+examples][experimental-kernels] include vector operations, reductions, matrix multiplication and copies.
 
-A compute capability counts as supported only after kernels run on a device of that capability and reproduce the
-interpreter's results. To check execution on your GPU, run the [CUDA example](#running-a-kernel-on-cuda).
+Lowering, MLIR verification and serialization on the host leave device code generation and execution untested, and
+so does enabling the `mosaic` feature. A compute capability counts as supported only after the GPU checks run with
+`RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` on a device of that capability, launch the kernels and reproduce the interpreter's
+results.
 
 ## Further Reading
 
@@ -366,12 +368,15 @@ upstream ABI remains experimental.
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
+[experimental-kernels]:
+  https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental/src/kernels.rs
 [gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
 [guide]: https://platanios.ai/ryft/
 [guide-mosaic-gpu]: https://platanios.ai/ryft/kernels/mosaic-gpu.html
 [pallas]: https://docs.jax.dev/en/latest/pallas/index.html
+[results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
-[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#choosing-a-schedule
+[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
 [xla-sys-mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#mosaic-gpu-contract
 
 #### License

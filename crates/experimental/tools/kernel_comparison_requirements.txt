@@ -1,0 +1,12 @@
+# Use two Python 3.12 environments on CUDA 13. Each section lists the versions exercised on GB10.
+# Install the Pallas section in the JAX environment.
+jax[cuda13]==0.12.0.1
+jaxlib==0.12.0.1
+jax-cuda13-pjrt==0.12.0.1
+jax-cuda13-plugin==0.12.0.1
+numpy==2.5.4
+
+# Install the following separately in the Triton environment with a matching PyTorch CUDA 13.2 wheel.
+# torch==2.15.0
+# triton==3.9.0
+# numpy==2.5.5

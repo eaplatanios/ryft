@@ -1,0 +1,1754 @@
+//! [`MuseGlimmer1_5Renderer`] renders Muse Glimmer 1.5 conversations of up to [`MAXIMUM_SEQUENCE_LENGTH`] tokens and
+//! parses the assistant blocks that the model samples.
+
+use std::borrow::Cow;
+use std::cell::LazyCell;
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use ryft_tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
+
+use crate::json::write_string;
+use crate::{
+    ContentPart, Conversation, JsonFormat, JsonValue, MediaKind, Message, ReasoningEffort, RenderedConversation,
+    RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token,
+    special_token, tokens_before_stop_token, validate_message_fields,
+};
+
+/// Context length of the Muse Glimmer 1.5 release in tokens, which bounds the conversations that a
+/// [`MuseGlimmer1_5Renderer`] renders.
+pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
+
+/// First paragraph of the system block.
+const IDENTITY: &str = "You are an open source large language model trained by Meta Superintelligence Labs";
+
+/// Knowledge cutoff date that the system block states.
+const KNOWLEDGE_CUTOFF: &str = "2026-02-28";
+
+/// Parameter schema of tools whose schema is empty.
+const EMPTY_PARAMETERS: &str = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+
+/// Instructions that precede the JSON lines of the tool definitions.
+const TOOL_DEFINITIONS_PREFIX: &str = concat!(
+    "In this environment you have access to a set of tools you can use to answer the user's question.\n\n",
+    "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n",
+    "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n",
+    "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n",
+    "</atem:invoke>\n</atem:function_calls>\n\n",
+    "String and scalar parameters should be specified as is, while lists and objects should use JSON format. ",
+    "Note that spaces for string values are not stripped. ",
+    "The output is not expected to be valid XML and is parsed with regular expressions.\n",
+    "Here are the functions available in JSONSchema format:\n",
+);
+
+/// Examples and constraints that follow the JSON lines of the tool definitions.
+const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
+    "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its ",
+    "own message (one tool call per message) in consecutive messages, as shown below:\n",
+    "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than ",
+    "`example_tool_name_1.example_function_name_1`)\n\n",
+    "to=example_tool_name_1.example_function_name_1\n\n",
+    "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n",
+    "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n",
+    "</atem:invoke>\n</atem:function_calls>\n\n",
+    "to=example_tool_name_2.example_function_name_2\n\n",
+    "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n",
+    "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n",
+    "\"multiple\" lines\n</atem:parameter>\n",
+    "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n",
+    "</atem:invoke>\n</atem:function_calls>\n\n",
+    "Tool Use Constraints:\n",
+    "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across ",
+    "separate messages in the same assistant turn, one per message.",
+);
+
+/// This [`Renderer`] implements the [chat template] of the Muse Glimmer 1.5 release.
+///
+/// [chat template]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/chat_template.jinja
+///
+/// # Format
+///
+/// A conversation starts with `<|begin_of_text|>` and consists of blocks `<|start|>{header}<|message|>{body}{end}`. The
+/// end token is `<|eot|>` at the end of a turn or `<|eom|>` when the assistant continues. The template escapes each
+/// part before joining them. It writes `<|` as `< |`, `<image>` as `< image>`, and `<video>` as `< video>`. A sequence
+/// split across parts stays intact. Headers also replace line breaks with spaces. The renderer encodes headers and
+/// bodies with [`SpecialTokenEncoding::Literal`](ryft_tokenizers::SpecialTokenEncoding::Literal) so text cannot produce
+/// control tokens.
+///
+///   - The first block has the header `system`. Blank lines separate its paragraphs. It starts with `You are an open
+///     source large language model trained by Meta Superintelligence Labs` and `Knowledge cutoff: 2026-02-28.`. If
+///     [`Self::with_current_date`] sets a date, `Current date: {date}.` follows with the date inserted verbatim. A
+///     leading system message follows with `reasoning effort` renamed to `reasoning strength` in four capitalizations.
+///     The block then gives the tool definitions if present, `Reasoning strength: {strength}.` unless the leading
+///     message states a strength, and the valid recipients.
+///   - The named efforts `low`, `medium`, `high`, and `xhigh` select `8`, `32`, `256`, and `512`, respectively. A
+///     missing or empty name selects `512`. The renderer requires named efforts, even though the template treats
+///     numeric zero as a missing effort. To set a custom strength, state it in the leading system message.
+///   - The tool definitions contain one JSON object per tool with its name, description, and parameter schema, spelled
+///     like Python's `json.dumps` with its default separators `, ` and `: `. A parameter schema without the key
+///     `additionalProperties` gains `"additionalProperties": false`, and an empty schema becomes `{"type": "object",
+///     "properties": {}, "additionalProperties": false}`. Tools of type `namespace` are rejected because a [`Tool`]
+///     cannot declare the member functions of a namespace. The recipients `self`, `commentary`, and `user` are reserved
+///     and cannot be tool names.
+///   - Later system messages and user messages are blocks with the headers `system` and `user`. A tool message is a
+///     block with the header `tool {name}` and the body `<tool_output name="{name}">\n{content}\n</tool_output>`, in
+///     which the name is escaped like an XML attribute. If the name is absent or empty, the renderer looks up the
+///     function name of the last call in the conversation with the same identifier, falling back to the identifier
+///     itself. The renderer ignores the names of other messages.
+///   - Each image part is `<|image_start|>`, `token_count` `<|patch|>` placeholder tokens, and `<|image_end|>`, which
+///     is the expansion by the processor of the release of the single `<|patch|>` that the template emits per image.
+///     Images are only allowed in user and tool messages. Audio and video parts are rejected, although the release also
+///     accepts videos.
+///   - An assistant message is a sequence of blocks with the header `assistant to={recipient}`. Non-empty reasoning
+///     goes to `self` and ends with `<|eom|>`. Without tool calls, the content goes to `user` and ends with `<|eot|>`,
+///     unless the content is empty and the message has reasoning. With tool calls, non-empty content goes to
+///     `commentary` and ends with `<|eom|>`, and each call goes to its function name with the body
+///     `<atem:function_calls>\n<atem:invoke name="{name}">\n{parameters}</atem:invoke>\n</atem:function_calls>`. There
+///     is one `<atem:parameter name="{key}">{value}</atem:parameter>\n` per argument, in which strings are written as
+///     they are, other scalars as JSON, and arrays and objects as JSON with the separators of the tool definitions. The
+///     renderer rejects argument values containing `</atem:parameter>` because the format cannot escape the closing
+///     tag. Every call except the last ends with `<|eom|>`, and the last ends with `<|eot|>` unless an assistant
+///     message follows it.
+///   - [`Renderer::render_prompt`] appends `<|start|>assistant`.
+///
+/// The supervision mask is `true` for the tokens of assistant messages, except for the `<|start|>assistant` that opens
+/// an assistant turn because it is the generation prompt. The model samples that opener itself after `<|eom|>`, so it
+/// is supervised there. Sampling stops at `<|end_of_text|>` or `<|eot|>`. The last tool call of a turn ends with
+/// `<|eot|>`, so `<|eom|>` does not stop sampling.
+///
+/// # Sampled Tokens
+///
+/// [Sampled tokens](Message::with_sampled_tokens) replace all the assistant blocks of a message, including their last
+/// `<|eot|>`. The renderer supplies the generation prompt `<|start|>assistant` as context. If the preceding assistant
+/// message contains authored tool calls, the last call ends with `<|eot|>` as it would at the end of the prompt.
+///
+/// No message can follow sampled tokens that end with `<|end_of_text|>`. If sampling stops inside a block, a prompt or
+/// another sampled response cannot follow it directly. The renderer supplies `<|eot|>` as context before a later
+/// authored message. A response ending in `<|eom|>` already completes a block, so sampling can resume immediately.
+/// [`Renderer::parse`] returns tool calls without identifiers. Give each subsequent tool message a non-empty
+/// [name](Message::with_name).
+///
+/// # Parsing
+///
+/// [`Renderer::parse`] reads blocks until the end of the tokens or a stop token. The first block may omit the
+/// `<|start|>assistant` that the prompt supplies, in which case it starts with ` to={recipient}`. Blocks to `self` form
+/// the reasoning of the message, blocks to `user` and `commentary` become text parts, and blocks to other recipients
+/// become tool calls whose function names and arguments come from their `<atem:invoke>` markup. Like the response
+/// template of the release, argument values that are valid JSON become the corresponding values, and other values
+/// become strings. For example, an argument written as `true` parses as a boolean even if the caller supplied a string.
+/// The parser decodes XML entities in tool and parameter names, rejects duplicate parameters, and preserves the
+/// template's escaping (e.g., `< |`).
+#[derive(Clone, Debug)]
+pub struct MuseGlimmer1_5Renderer<T: Tokenizer> {
+    /// Tokenizer of the model.
+    tokenizer: T,
+
+    /// Optional current date that the system block states, where [`None`] omits it.
+    current_date: Option<String>,
+
+    /// Identifiers of the special tokens of the format.
+    special_tokens: MuseGlimmer1_5SpecialTokens,
+
+    /// End of text and end of turn, in generation configuration order.
+    stop_tokens: [TokenId; 2],
+}
+
+impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
+    /// Creates a [`MuseGlimmer1_5Renderer`] without a current date that uses `tokenizer`, which must have all the
+    /// special tokens of the format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::MissingSpecialToken`] if the vocabulary lacks any required special token.
+    pub fn new(tokenizer: T) -> Result<Self, RendererError> {
+        let special_tokens = MuseGlimmer1_5SpecialTokens {
+            begin_of_text: special_token(&tokenizer, "<|begin_of_text|>")?,
+            end_of_text: special_token(&tokenizer, "<|end_of_text|>")?,
+            start: special_token(&tokenizer, "<|start|>")?,
+            message: special_token(&tokenizer, "<|message|>")?,
+            end_of_message: special_token(&tokenizer, "<|eom|>")?,
+            end_of_turn: special_token(&tokenizer, "<|eot|>")?,
+            image_start: special_token(&tokenizer, "<|image_start|>")?,
+            image_end: special_token(&tokenizer, "<|image_end|>")?,
+            image_placeholder: special_token(&tokenizer, "<|patch|>")?,
+        };
+        let stop_tokens = [special_tokens.end_of_text, special_tokens.end_of_turn];
+
+        Ok(Self { tokenizer, current_date: None, special_tokens, stop_tokens })
+    }
+
+    /// Returns this renderer with the current date `current_date` (e.g., `2026-12-19`), which the system block states
+    /// after the knowledge cutoff. The chat template of the release uses the date of the system clock when its caller
+    /// supplies none, so set the date to reproduce its output. Without a date, or with an empty one, the system block
+    /// omits it like the template does for a `current_date` of `None`.
+    pub fn with_current_date(mut self, current_date: impl Into<String>) -> Self {
+        let current_date = current_date.into();
+        self.current_date = (!current_date.is_empty()).then_some(current_date);
+        self
+    }
+
+    /// Returns the tokenizer of this renderer.
+    #[inline]
+    pub fn tokenizer(&self) -> &T {
+        &self.tokenizer
+    }
+
+    /// Returns the date included in the system block, or [`None`] if the renderer omits the date.
+    #[inline]
+    pub fn current_date(&self) -> Option<&str> {
+        self.current_date.as_deref()
+    }
+
+    /// Renders the blocks of `conversation`, followed by the generation prompt `<|start|>assistant` if `prompt` is
+    /// `true`. A prompt cannot follow sampled tokens that end the conversation or that end inside a block.
+    fn render_turns(&self, conversation: &Conversation, prompt: bool) -> Result<RenderedConversation, RendererError> {
+        let special_tokens = &self.special_tokens;
+        let strength = reasoning_strength(conversation.reasoning_effort())?;
+        let mut rendering = RenderedConversationBuilder::new(self.maximum_sequence_length());
+        rendering.push_tokens(&[special_tokens.begin_of_text])?;
+
+        // A leading system message joins the system block, and only there does the template rename reasoning effort.
+        let mut messages = conversation.messages();
+        let mut instructions = String::new();
+        if let Some(system) = messages.first().filter(|message| message.role() == Role::System) {
+            validate_message_fields(system)?;
+            instructions = text_content(system)?
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH");
+            messages = &messages[1..];
+        }
+
+        let states_strength = instructions.to_lowercase().contains("reasoning strength:");
+        let mut paragraphs = vec![IDENTITY.to_string(), format!("Knowledge cutoff: {KNOWLEDGE_CUTOFF}.")];
+        if let Some(current_date) = self.current_date() {
+            paragraphs.push(format!("Current date: {current_date}."));
+        }
+        if !instructions.is_empty() {
+            paragraphs.push(instructions);
+        }
+
+        if !conversation.tools().is_empty() {
+            paragraphs.push(format_tool_definitions(conversation.tools())?);
+        }
+        if !states_strength {
+            paragraphs.push(format!("Reasoning strength: {strength}."));
+        }
+
+        paragraphs.push(format_valid_recipients(conversation.tools()));
+        self.render_block(&mut rendering, "system", &paragraphs.join("\n\n"))?;
+
+        // Diagnostics count positions in the whole conversation, including a leading system message consumed above.
+        let offset = conversation.messages().len() - messages.len();
+
+        // The model samples the opener of an assistant message only when the previous message ended with `<|eom|>`.
+        let mut continuing = false;
+
+        // Sampled tokens can end the conversation or stop inside a block. Nothing can follow the former, and neither a
+        // prompt nor other sampled tokens can follow the latter directly.
+        let mut ended = false;
+        let mut unfinished = false;
+
+        // Resolve unnamed results only when needed. The last matching call wins, even if it follows the result.
+        let tool_names = LazyCell::new(|| {
+            let mut names = HashMap::new();
+            for call in messages.iter().flat_map(Message::tool_calls) {
+                if let Some(id) = call.id() {
+                    names.insert(id, call.name());
+                }
+            }
+            names
+        });
+
+        for (index, message) in messages.iter().enumerate() {
+            validate_message_fields(message)?;
+
+            if ended {
+                return Err(RendererError::InvalidConversation {
+                    message: format!(
+                        "the `{}` message at index {} follows sampled tokens that end the conversation with \
+                        `<|end_of_text|>`",
+                        message.role(),
+                        index + offset,
+                    ),
+                });
+            }
+
+            // The model samples a response only where a prompt can end, which excludes the inside of a block.
+            if unfinished && message.sampled_tokens().is_some() {
+                return Err(RendererError::InvalidConversation {
+                    message: format!(
+                        "the sampled tokens of the `assistant` message at index {} follow sampled tokens that end \
+                        inside a block",
+                        index + offset,
+                    ),
+                });
+            }
+
+            unfinished = false;
+            continuing = match message.role() {
+                Role::System => {
+                    self.render_block(&mut rendering, "system", &text_content(message)?)?;
+                    false
+                }
+                Role::User => {
+                    self.render_content_block(&mut rendering, "user", message, "", "")?;
+                    false
+                }
+                Role::Tool => {
+                    let name = match (message.name(), message.tool_call_id()) {
+                        (Some(name), _) if !name.is_empty() => name,
+                        (_, Some(id)) => tool_names.get(id).copied().unwrap_or(id),
+                        (_, None) => "",
+                    };
+
+                    if name.is_empty() {
+                        return Err(RendererError::InvalidConversation {
+                            message: format!(
+                                "the `tool` message at index {} has no name and no tool call identifier that gives one",
+                                index + offset,
+                            ),
+                        });
+                    }
+
+                    self.render_content_block(
+                        &mut rendering,
+                        &format!("tool {}", escape_header(name)),
+                        message,
+                        &format!("<tool_output name=\"{}\">\n", escape_attribute(name)),
+                        "\n</tool_output>",
+                    )?;
+                    false
+                }
+                Role::Assistant => match message.sampled_tokens() {
+                    Some(tokens) => {
+                        self.render_generation_prompt(&mut rendering)?;
+                        let stop_token = rendering.push_sampled_tokens(
+                            &self.tokenizer,
+                            tokens,
+                            &self.stop_tokens,
+                            index + offset,
+                        )?;
+                        let ends_with_message = tokens.last() == Some(&special_tokens.end_of_message);
+                        ended = stop_token == Some(special_tokens.end_of_text);
+                        unfinished = stop_token.is_none() && !ends_with_message;
+
+                        // A response that sampling left inside a block gets its end as context before a later message.
+                        if unfinished && index + 1 < messages.len() {
+                            rendering.push_tokens(&[special_tokens.end_of_turn])?;
+                        }
+                        ends_with_message
+                    }
+                    None => {
+                        // The prompt for sampled tokens ends the turn of the message before them.
+                        let followed_by_assistant = messages
+                            .get(index + 1)
+                            .is_some_and(|next| next.role() == Role::Assistant && next.sampled_tokens().is_none());
+                        self.render_assistant_message(&mut rendering, message, continuing, followed_by_assistant)?
+                    }
+                },
+            };
+        }
+
+        if prompt {
+            if ended {
+                return Err(RendererError::InvalidConversation {
+                    message: "a prompt cannot follow sampled tokens that end the conversation".to_string(),
+                });
+            }
+            if unfinished {
+                return Err(RendererError::InvalidConversation {
+                    message: "a prompt cannot follow sampled tokens that end inside a block".to_string(),
+                });
+            }
+
+            self.render_generation_prompt(&mut rendering)?;
+        }
+
+        Ok(rendering.finish())
+    }
+
+    /// Appends the generation prompt `<|start|>assistant` to `rendering`.
+    fn render_generation_prompt(&self, rendering: &mut RenderedConversationBuilder) -> Result<(), RendererError> {
+        rendering.push_tokens(&[self.special_tokens.start])?;
+        rendering.push_text(&self.tokenizer, "assistant")
+    }
+
+    /// Appends the block `<|start|>{header}<|message|>{body}<|eot|>` to `rendering`.
+    fn render_block(
+        &self,
+        rendering: &mut RenderedConversationBuilder,
+        header: &str,
+        body: &str,
+    ) -> Result<(), RendererError> {
+        rendering.push_tokens(&[self.special_tokens.start])?;
+        rendering.push_text(&self.tokenizer, header)?;
+        rendering.push_tokens(&[self.special_tokens.message])?;
+        rendering.push_text(&self.tokenizer, body)?;
+        rendering.push_tokens(&[self.special_tokens.end_of_turn])
+    }
+
+    /// Appends a block with `header` whose body is `prefix`, the content of `message`, which may contain images, and
+    /// `suffix` to `rendering`. Adjacent text is encoded together so that merges can cross content part boundaries.
+    fn render_content_block(
+        &self,
+        rendering: &mut RenderedConversationBuilder,
+        header: &str,
+        message: &Message,
+        prefix: &str,
+        suffix: &str,
+    ) -> Result<(), RendererError> {
+        let special_tokens = &self.special_tokens;
+        rendering.push_tokens(&[special_tokens.start])?;
+        rendering.push_text(&self.tokenizer, header)?;
+        rendering.push_tokens(&[special_tokens.message])?;
+
+        let mut text = prefix.to_string();
+        for part in message.content() {
+            match part {
+                ContentPart::Text(value) => text.push_str(&escape(value)),
+                ContentPart::Image { token_count } => {
+                    rendering.push_text(&self.tokenizer, &text)?;
+                    text.clear();
+                    rendering.push_tokens(&[special_tokens.image_start])?;
+                    rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count)?;
+                    rendering.push_tokens(&[special_tokens.image_end])?;
+                }
+                ContentPart::Audio { .. } | ContentPart::Video { .. } => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Muse Glimmer 1.5 renderer accepts only text and images".to_string(),
+                    });
+                }
+            }
+        }
+
+        text.push_str(suffix);
+        rendering.push_text(&self.tokenizer, &text)?;
+        rendering.push_tokens(&[special_tokens.end_of_turn])
+    }
+
+    /// Appends the blocks of the assistant `message` to `rendering` and returns whether they end with `<|eom|>`, after
+    /// which the model samples the opener of the next assistant message.
+    ///
+    /// # Parameters
+    ///
+    ///   - `continuing`: Whether the previous message ended with `<|eom|>`, which makes the opener of this message
+    ///     supervised.
+    ///   - `followed_by_assistant`: Whether an assistant message follows this one, in which case its last tool call
+    ///     ends with `<|eom|>` instead of `<|eot|>`.
+    fn render_assistant_message(
+        &self,
+        rendering: &mut RenderedConversationBuilder,
+        message: &Message,
+        continuing: bool,
+        followed_by_assistant: bool,
+    ) -> Result<bool, RendererError> {
+        let special_tokens = &self.special_tokens;
+        let reasoning = message.reasoning().unwrap_or_default();
+        let content = text_content(message)?;
+        let tool_calls = message.tool_calls();
+
+        rendering.set_supervised(continuing);
+        if !reasoning.is_empty() {
+            self.render_assistant_block(rendering, "self", &escape(reasoning), special_tokens.end_of_message)?;
+        }
+
+        let ends_with_message = if !tool_calls.is_empty() {
+            if !content.is_empty() {
+                self.render_assistant_block(rendering, "commentary", &content, special_tokens.end_of_message)?;
+            }
+
+            let final_end_token =
+                if followed_by_assistant { special_tokens.end_of_message } else { special_tokens.end_of_turn };
+            for (index, tool_call) in tool_calls.iter().enumerate() {
+                let end_token =
+                    if index + 1 == tool_calls.len() { final_end_token } else { special_tokens.end_of_message };
+                let recipient = escape_header(tool_call.name());
+                self.render_assistant_block(rendering, &recipient, &format_tool_call(tool_call)?, end_token)?;
+            }
+            followed_by_assistant
+        } else if !content.is_empty() || reasoning.is_empty() {
+            self.render_assistant_block(rendering, "user", &content, special_tokens.end_of_turn)?;
+            false
+        } else {
+            true
+        };
+
+        rendering.set_supervised(false);
+        Ok(ends_with_message)
+    }
+
+    /// Appends the block `<|start|>assistant to={recipient}<|message|>{body}{end_token}` to `rendering`. Every token
+    /// after `<|start|>assistant` is supervised, and the opener keeps the current supervision.
+    fn render_assistant_block(
+        &self,
+        rendering: &mut RenderedConversationBuilder,
+        recipient: &str,
+        body: &str,
+        end_token: TokenId,
+    ) -> Result<(), RendererError> {
+        self.render_generation_prompt(rendering)?;
+        rendering.set_supervised(true);
+        rendering.push_text(&self.tokenizer, &format!(" to={recipient}"))?;
+        rendering.push_tokens(&[self.special_tokens.message])?;
+        rendering.push_text(&self.tokenizer, body)?;
+        rendering.push_tokens(&[end_token])
+    }
+}
+
+impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
+    #[inline]
+    fn maximum_sequence_length(&self) -> usize {
+        MAXIMUM_SEQUENCE_LENGTH
+    }
+
+    #[inline]
+    fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+        self.render_turns(conversation, false)
+    }
+
+    #[inline]
+    fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+        self.render_turns(conversation, true)
+    }
+
+    #[inline]
+    fn stop_tokens(&self) -> &[TokenId] {
+        &self.stop_tokens
+    }
+
+    fn parse(&self, tokens: &[TokenId]) -> Result<Message, RendererError> {
+        let special_tokens = &self.special_tokens;
+        let tokens = tokens_before_stop_token(&self.tokenizer, tokens, &self.stop_tokens)?;
+        let mut message = Message::new(Role::Assistant);
+        let mut reasoning = None::<String>;
+        let mut position = 0;
+        while position < tokens.len() {
+            // The prompt supplies the `<|start|>assistant` of the first block, but the parser also accepts it.
+            let block_start = position;
+            let header_prefix = if tokens[position] == special_tokens.start {
+                position += 1;
+                "assistant to="
+            } else if position == 0 {
+                " to="
+            } else {
+                return Err(RendererError::MalformedResponse {
+                    message: format!(
+                        "expected `<|start|>` at position {position} but found {}",
+                        describe_token(&self.tokenizer, tokens[position]),
+                    ),
+                });
+            };
+
+            let header_start = position;
+            position = next_special_token(&self.tokenizer, tokens, position);
+            let header = self.tokenizer.decode(&tokens[header_start..position], SpecialTokenDecoding::Keep)?;
+            let Some(recipient) = header.strip_prefix(header_prefix) else {
+                return Err(RendererError::MalformedResponse {
+                    message: format!(
+                        "expected `{header_prefix}{{recipient}}` at position {header_start} but found `{header}`",
+                    ),
+                });
+            };
+
+            match tokens.get(position) {
+                Some(token) if *token == special_tokens.message => position += 1,
+                Some(token) => {
+                    return Err(RendererError::MalformedResponse {
+                        message: format!(
+                            "expected `<|message|>` at position {position} but found {}",
+                            describe_token(&self.tokenizer, *token),
+                        ),
+                    });
+                }
+                None => {
+                    return Err(RendererError::MalformedResponse {
+                        message: format!("the block at position {block_start} ends before `<|message|>`"),
+                    });
+                }
+            }
+
+            let body_start = position;
+            position = next_special_token(&self.tokenizer, tokens, position);
+            let body = self.tokenizer.decode(&tokens[body_start..position], SpecialTokenDecoding::Keep)?;
+
+            match tokens.get(position) {
+                Some(token) if *token == special_tokens.end_of_message => position += 1,
+                Some(token) => {
+                    return Err(RendererError::MalformedResponse {
+                        message: format!(
+                            "expected `<|eom|>` or `<|eot|>` at position {position} but found {}",
+                            describe_token(&self.tokenizer, *token),
+                        ),
+                    });
+                }
+                None => {}
+            }
+
+            match recipient {
+                "self" => reasoning.get_or_insert_default().push_str(&body),
+                "user" | "commentary" => message = message.with_content_part(ContentPart::Text(body)),
+                _ => {
+                    let tool_call = parse_tool_call(&body).ok_or_else(|| RendererError::MalformedResponse {
+                        message: format!(
+                            "the tool call block at position {block_start} is not valid `<atem:function_calls>` markup",
+                        ),
+                    })?;
+                    message = message.with_tool_call(tool_call);
+                }
+            }
+        }
+
+        if let Some(reasoning) = reasoning {
+            message = message.with_reasoning(reasoning);
+        }
+        Ok(message.normalize_parsed_content())
+    }
+}
+
+/// Identifiers of the special tokens of the Muse Glimmer 1.5 format.
+#[derive(Copy, Clone, Debug)]
+struct MuseGlimmer1_5SpecialTokens {
+    /// Start of the conversation, `<|begin_of_text|>`.
+    begin_of_text: TokenId,
+
+    /// End of text, `<|end_of_text|>`, which stops sampling.
+    end_of_text: TokenId,
+
+    /// Start of every block, `<|start|>`.
+    start: TokenId,
+
+    /// Separator between the header and the body of a block, `<|message|>`.
+    message: TokenId,
+
+    /// End of an assistant block after which the assistant continues, `<|eom|>`.
+    end_of_message: TokenId,
+
+    /// End of a block that ends a turn, `<|eot|>`, which stops sampling.
+    end_of_turn: TokenId,
+
+    /// Start of an image, `<|image_start|>`.
+    image_start: TokenId,
+
+    /// End of an image, `<|image_end|>`.
+    image_end: TokenId,
+
+    /// Image placeholder token, `<|patch|>`.
+    image_placeholder: TokenId,
+}
+
+/// Returns the reasoning strength for `reasoning_effort`, where [`None`] and an empty name select the default strength.
+fn reasoning_strength(reasoning_effort: Option<&ReasoningEffort>) -> Result<&'static str, RendererError> {
+    match reasoning_effort {
+        None => Ok("512"),
+        Some(ReasoningEffort::Named(name)) => match name.as_str() {
+            "low" => Ok("8"),
+            "medium" => Ok("32"),
+            "high" => Ok("256"),
+            "" | "xhigh" => Ok("512"),
+            _ => Err(RendererError::InvalidConversation {
+                message: format!("unknown reasoning effort `{name}`, expected `low`, `medium`, `high`, or `xhigh`"),
+            }),
+        },
+        Some(ReasoningEffort::Value(value)) => Err(RendererError::InvalidConversation {
+            message: format!("the Muse Glimmer 1.5 renderer accepts only named reasoning efforts but got `{value}`"),
+        }),
+    }
+}
+
+/// Returns the escaped text of `message`, whose content must consist of text parts.
+fn text_content(message: &Message) -> Result<String, RendererError> {
+    let mut text = String::new();
+    for part in message.content() {
+        match part {
+            ContentPart::Text(value) => text.push_str(&escape(value)),
+            ContentPart::Image { .. } => {
+                return Err(RendererError::InvalidConversation {
+                    message: format!("images are unsupported in `{}` messages", message.role()),
+                });
+            }
+            ContentPart::Audio { .. } | ContentPart::Video { .. } => {
+                return Err(RendererError::InvalidConversation {
+                    message: "the Muse Glimmer 1.5 renderer accepts only text and images".to_string(),
+                });
+            }
+        }
+    }
+    Ok(text)
+}
+
+/// Rejects tool names that the template reserves for reasoning and visible assistant text.
+fn validate_tool_name(name: &str) -> Result<(), RendererError> {
+    if matches!(name, "self" | "commentary" | "user") {
+        return Err(RendererError::InvalidConversation {
+            message: format!("the Muse Glimmer 1.5 recipient `{name}` is reserved and cannot name a tool"),
+        });
+    }
+    Ok(())
+}
+
+/// Returns the tool definitions paragraph of the system block for `tools`, which must be non-empty.
+fn format_tool_definitions(tools: &[Tool]) -> Result<String, RendererError> {
+    let mut text = String::from(TOOL_DEFINITIONS_PREFIX);
+    text.push_str("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n");
+    for tool in tools {
+        validate_tool_name(tool.name())?;
+        if tool.r#type() == "namespace" {
+            return Err(RendererError::InvalidConversation {
+                message: format!(
+                    "tool `{}` has the type `namespace`, whose member functions a `Tool` cannot declare",
+                    tool.name(),
+                ),
+            });
+        }
+
+        text.push_str(r#"{"name": "#);
+        write_string(&escape(tool.name()), &mut text);
+        text.push_str(r#", "description": "#);
+        write_string(&escape(tool.description()), &mut text);
+        text.push_str(r#", "parameters": "#);
+
+        // The template supplies a schema for empty parameters and closes non-empty object schemas by default.
+        let parameters = tool.parameters();
+        if parameters.is_truthy() {
+            let mut schema = parameters.to_json(JsonFormat::Spaced)?;
+            if matches!(parameters, JsonValue::Object(_)) && parameters.get("additionalProperties").is_none() {
+                schema.pop();
+                schema.push_str(", \"additionalProperties\": false}");
+            }
+            text.push_str(&escape(&schema));
+        } else {
+            text.push_str(EMPTY_PARAMETERS);
+        }
+        text.push_str("}\n");
+    }
+
+    text.push('\n');
+    text.push_str(TOOL_DEFINITIONS_SUFFIX);
+    Ok(text)
+}
+
+/// Returns the valid recipients paragraph of the system block, which names the first of `tools` as an example.
+fn format_valid_recipients(tools: &[Tool]) -> String {
+    let mut text = String::from(concat!(
+        "Use the appropriate recipient for each message:\n\n",
+        "- \"self\": private reasoning and tool planning.\n",
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including ",
+        "messages sent to the user before or between tool calls.\n",
+    ));
+    let mut recipients = "\"self\", \"commentary\"".to_string();
+    if let Some(tool) = tools.first() {
+        text.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+        write!(recipients, ", \"[func_name] (e.g., {})\"", escape_header(tool.name())).unwrap();
+    }
+    text.push_str(concat!(
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question ",
+        "that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
+    ));
+    write!(text, "\n# Valid recipients: {recipients}, \"user\".").unwrap();
+    text
+}
+
+/// Returns the `<atem:function_calls>` markup of `tool_call`.
+fn format_tool_call(tool_call: &ToolCall) -> Result<String, RendererError> {
+    validate_tool_name(tool_call.name())?;
+
+    // `ToolCall::new` validates that the arguments form an object.
+    let JsonValue::Object(arguments) = tool_call.arguments() else { unreachable!() };
+    let mut markup = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", escape_attribute(tool_call.name()));
+    for (key, value) in arguments {
+        let value = if let JsonValue::String(text) = value {
+            Cow::Borrowed(text.as_str())
+        } else {
+            Cow::Owned(value.to_json(JsonFormat::Spaced)?)
+        };
+
+        // The release has no escape for this delimiter, even in strings inside JSON values.
+        if value.contains("</atem:parameter>") {
+            return Err(RendererError::InvalidConversation {
+                message: format!("the value of tool argument `{key}` contains the closing tag `</atem:parameter>`"),
+            });
+        }
+        writeln!(markup, "<atem:parameter name=\"{}\">{}</atem:parameter>", escape_attribute(key), escape(&value))
+            .unwrap();
+    }
+
+    markup.push_str("</atem:invoke>\n</atem:function_calls>");
+    Ok(markup)
+}
+
+/// Escapes each text part before concatenation, as the template does for control strings and media placeholders.
+fn escape(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
+
+    Cow::Owned(text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>"))
+}
+
+/// Escapes `text` for a block header, which also cannot contain line breaks.
+fn escape_header(text: &str) -> Cow<'_, str> {
+    let header = escape(text);
+    if !header.contains(['\r', '\n']) {
+        return header;
+    }
+
+    Cow::Owned(header.replace(['\r', '\n'], " "))
+}
+
+/// Escapes `text` for an attribute value of the `<tool_output>` and `<atem:...>` markup.
+fn escape_attribute(text: &str) -> Cow<'_, str> {
+    let header = escape_header(text);
+    if !header.contains(['&', '"', '\'', '<', '>']) {
+        return header;
+    }
+
+    Cow::Owned(
+        header
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    )
+}
+
+/// Parses one `<atem:function_calls>` block, returning [`None`] for malformed markup or ambiguous arguments. Values
+/// that are valid JSON become the corresponding values and other values become strings.
+fn parse_tool_call(markup: &str) -> Option<ToolCall> {
+    let invocation = markup.trim().strip_prefix("<atem:function_calls>")?.strip_suffix("</atem:function_calls>")?;
+    let (name, parameters) = invocation
+        .trim()
+        .strip_prefix("<atem:invoke name=\"")?
+        .strip_suffix("</atem:invoke>")?
+        .split_once('"')?;
+    let name = unescape_attribute(name);
+    validate_tool_name(&name).ok()?;
+
+    let mut arguments = Vec::new();
+    let mut parameters = parameters.strip_prefix('>')?.trim_start();
+    while let Some(parameter) = parameters.strip_prefix("<atem:parameter name=\"") {
+        let (key, rest) = parameter.split_once('"')?;
+        let (value, rest) = rest.strip_prefix('>')?.split_once("</atem:parameter>")?;
+        let value = JsonValue::parse(value).unwrap_or_else(|_| JsonValue::String(value.to_string()));
+        arguments.push((unescape_attribute(key), value));
+        parameters = rest.trim_start();
+    }
+    if !parameters.is_empty() {
+        return None;
+    }
+
+    ToolCall::new(name, JsonValue::Object(arguments)).ok()
+}
+
+/// Reverts the XML entities of [`escape_attribute`] in `text`.
+fn unescape_attribute(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env::var;
+    use std::path::Path;
+
+    use indoc::indoc;
+    use pretty_assertions::assert_eq;
+    use ryft_tokenizers::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
+
+    use crate::JsonError;
+    use crate::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
+
+    use super::*;
+
+    /// Special tokens of the [`TestTokenizer`] of these tests, whose identifiers are 256 onward in this order.
+    const SPECIAL_TOKENS: [&str; 9] = [
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|start|>",
+        "<|message|>",
+        "<|eom|>",
+        "<|eot|>",
+        "<|image_start|>",
+        "<|image_end|>",
+        "<|patch|>",
+    ];
+
+    /// Start of every rendered conversation through the knowledge cutoff paragraph of the system block.
+    const PREAMBLE: &str = indoc! { "
+        <|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta \
+        Superintelligence Labs
+
+        Knowledge cutoff: 2026-02-28."
+    };
+
+    /// Valid recipients paragraph of conversations without tools, followed by the end of the system block.
+    const RECIPIENTS: &str = indoc! { "
+        Use the appropriate recipient for each message:
+
+        - \"self\": private reasoning and tool planning.
+        - \"commentary\": user-visible intermediate updates while the assistant will continue working, including \
+        messages sent to the user before or between tool calls.
+        - \"user\": messages that end the assistant turn, such as a completed response or clarification question that \
+        waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+        # Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"
+    };
+
+    /// Tool result and the next generation prompt in the weather conversation.
+    const WEATHER_RESULT: &str = indoc! { r#"
+        <|start|>tool get_weather<|message|><tool_output name="get_weather">
+        sunny
+        </tool_output><|eot|><|start|>assistant"#
+    };
+
+    /// Text for [`tool_conversation`] from the Muse Glimmer 1.5 template with Jinja 3.1.6, split by supervision.
+    const TOOL_SEGMENTS: &[(&str, bool)] = &[
+        (
+            indoc! { "
+                <|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta \
+                Superintelligence Labs
+
+                Knowledge cutoff: 2026-02-28.
+
+                Current date: 2026-12-19.
+
+                Be brief.
+
+                In this environment you have access to a set of tools you can use to answer the user's question.
+
+                You can invoke a function by writing a \"<atem:function_calls>\" block like the following:
+                <atem:function_calls>
+                <atem:invoke name=\"$FUNCTION_NAME\">
+                <atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>
+                ...
+                </atem:invoke>
+                </atem:function_calls>
+
+                String and scalar parameters should be specified as is, while lists and objects should use JSON \
+                format. Note that spaces for string values are not stripped. The output is not expected to be valid \
+                XML and is parsed with regular expressions.
+                Here are the functions available in JSONSchema format:
+                // Tool metadata
+                {\"name\": \"\", \"description\": \"\"}
+                // Function schemas
+                {\"name\": \"get_weather\", \"description\": \"Weather < |now|>.\", \"parameters\": {\"type\": \
+                \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"additionalProperties\": false}}
+                {\"name\": \"get_time\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": \
+                {}, \"additionalProperties\": false}}
+                {\"name\": \"search\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \
+                \"additionalProperties\": true}}
+
+                Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each \
+                call as its own message (one tool call per message) in consecutive messages, as shown below:
+                (If the tool namespace is not specified, invoke the function directly as `example_function_name_1` \
+                rather than `example_tool_name_1.example_function_name_1`)
+
+                to=example_tool_name_1.example_function_name_1
+
+                <atem:function_calls>
+                <atem:invoke name=\"example_tool_name_1.example_function_name_1\">
+                <atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>
+                </atem:invoke>
+                </atem:function_calls>
+
+                to=example_tool_name_2.example_function_name_2
+
+                <atem:function_calls>
+                <atem:invoke name=\"example_tool_name_2.example_function_name_2\">
+                <atem:parameter name=\"example_parameter_2\">This is the value for the second parameter
+                that can span
+                \"multiple\" lines
+                </atem:parameter>
+                <atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>
+                </atem:invoke>
+                </atem:function_calls>
+
+                Tool Use Constraints:
+                You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them \
+                across separate messages in the same assistant turn, one per message.
+
+                Reasoning strength: 512.
+
+                Use the appropriate recipient for each message:
+
+                - \"self\": private reasoning and tool planning.
+                - \"commentary\": user-visible intermediate updates while the assistant will continue working, \
+                including messages sent to the user before or between tool calls.
+                - \"tool\" or \"[tool name]\": the name of the tool to call.
+                - \"user\": messages that end the assistant turn, such as a completed response or clarification \
+                question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+                # Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"user\".<|eot|>"
+            },
+            false,
+        ),
+        ("<|start|>user<|message|>Paris?<|eot|><|start|>assistant", false),
+        (
+            indoc! { "
+                 to=self<|message|>Check.<|eom|><|start|>assistant \
+                to=commentary<|message|>Checking.<|eom|><|start|>assistant \
+                to=get_weather<|message|><atem:function_calls>
+                <atem:invoke name=\"get_weather\">
+                <atem:parameter name=\"city\">Paris</atem:parameter>
+                <atem:parameter name=\"days\">3</atem:parameter>
+                <atem:parameter name=\"options\">{\"units\": [1.5, null]}</atem:parameter>
+                </atem:invoke>
+                </atem:function_calls><|eot|>"
+            },
+            true,
+        ),
+        (WEATHER_RESULT, false),
+        (" to=user<|message|>Sunny.<|eot|>", true),
+    ];
+
+    /// Returns a [`MuseGlimmer1_5Renderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
+    fn renderer() -> MuseGlimmer1_5Renderer<TestTokenizer> {
+        MuseGlimmer1_5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap()
+    }
+
+    /// Returns the system block of a conversation without tools whose paragraphs after the knowledge cutoff and before
+    /// the valid recipients are `paragraphs`.
+    fn system_block(paragraphs: &str) -> String {
+        format!("{PREAMBLE}\n\n{paragraphs}\n\n{RECIPIENTS}")
+    }
+
+    /// Conversation for the release fixture with three tool declarations and a call to the first tool.
+    fn tool_conversation() -> Conversation {
+        let parameters = JsonValue::parse(r#"{"type":"object","properties":{"city":{"type":"string"}}}"#).unwrap();
+        let arguments = JsonValue::parse(r#"{"city":"Paris","days":3,"options":{"units":[1.5,null]}}"#).unwrap();
+        Conversation::new(vec![
+            Message::text(Role::System, "Be brief."),
+            Message::text(Role::User, "Paris?"),
+            Message::text(Role::Assistant, "Checking.")
+                .with_reasoning("Check.")
+                .with_tool_call(ToolCall::new("get_weather", arguments).unwrap().with_id("call_1")),
+            Message::text(Role::Tool, "sunny").with_tool_call_id("call_1"),
+            Message::text(Role::Assistant, "Sunny."),
+        ])
+        .with_tool(Tool::new("get_weather").with_description("Weather <|now|>.").with_parameters(parameters))
+        .with_tool(Tool::new("get_time").with_parameters(JsonValue::Null))
+        .with_tool(
+            Tool::new("search")
+                .with_parameters(JsonValue::parse(r#"{"type":"object","additionalProperties":true}"#).unwrap()),
+        )
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_new() {
+        MuseGlimmer1_5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap();
+
+        let special_tokens = SPECIAL_TOKENS.iter().copied().filter(|token| *token != "<|eom|>").collect::<Vec<_>>();
+        assert!(matches!(
+            MuseGlimmer1_5Renderer::new(TestTokenizer::new(&special_tokens)),
+            Err(RendererError::MissingSpecialToken { token }) if token == "<|eom|>",
+        ));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_with_current_date() {
+        let conversation = Conversation::default();
+        assert_eq!(
+            renderer().with_current_date("2026-12-19").render(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[(&system_block("Current date: 2026-12-19.\n\nReasoning strength: 512."), false)],
+                Vec::new(),
+            ),
+        );
+
+        // An empty date is omitted like a missing one.
+        let renderer = renderer().with_current_date("2026-12-19").with_current_date("");
+        assert_eq!(renderer.current_date(), None);
+        assert_eq!(
+            renderer.render(&conversation),
+            rendered(renderer.tokenizer(), &[(&system_block("Reasoning strength: 512."), false)], Vec::new()),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_tokenizer() {
+        assert_eq!(renderer().tokenizer().vocabulary_size(), 265);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_current_date() {
+        assert_eq!(renderer().current_date(), None);
+        assert_eq!(renderer().with_current_date("2026-12-19").current_date(), Some("2026-12-19"));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_maximum_sequence_length() {
+        assert_eq!(renderer().maximum_sequence_length(), 1_048_576);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render() {
+        let conversation = Conversation::new(vec![
+            Message::text(Role::System, "Be brief. Reasoning effort matters."),
+            Message::text(Role::User, "Hi"),
+            Message::text(Role::Assistant, "Hello!"),
+            Message::text(Role::System, "Reasoning effort is not renamed here."),
+            Message::text(Role::User, "Bye").with_name("ignored"),
+        ]);
+
+        // Only the leading system message joins the system block, and the opener of each turn is not supervised.
+        assert_eq!(
+            renderer().render(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[
+                    (&system_block("Be brief. Reasoning strength matters.\n\nReasoning strength: 512."), false),
+                    ("<|start|>user<|message|>Hi<|eot|><|start|>assistant", false),
+                    (" to=user<|message|>Hello!<|eot|>", true),
+                    ("<|start|>system<|message|>Reasoning effort is not renamed here.<|eot|>", false),
+                    ("<|start|>user<|message|>Bye<|eot|>", false),
+                ],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_reasoning_strength() {
+        let cases = [
+            (ReasoningEffort::Named("low".to_string()), "8"),
+            (ReasoningEffort::Named("medium".to_string()), "32"),
+            (ReasoningEffort::Named("high".to_string()), "256"),
+            (ReasoningEffort::Named("xhigh".to_string()), "512"),
+            (ReasoningEffort::Named(String::new()), "512"),
+        ];
+        for (effort, strength) in cases {
+            assert_eq!(
+                renderer().render(&Conversation::default().with_reasoning_effort(effort.clone())),
+                rendered(
+                    renderer().tokenizer(),
+                    &[(&system_block(&format!("Reasoning strength: {strength}.")), false)],
+                    Vec::new(),
+                ),
+                "{effort:?}",
+            );
+        }
+
+        // A leading system message that states a strength, also as a renamed effort, replaces the strength paragraph.
+        let conversation = Conversation::new(vec![Message::text(Role::System, "REASONING EFFORT: 7.")])
+            .with_reasoning_effort(ReasoningEffort::Named("low".to_string()));
+        assert_eq!(
+            renderer().render(&conversation),
+            rendered(renderer().tokenizer(), &[(&system_block("REASONING STRENGTH: 7."), false)], Vec::new()),
+        );
+
+        let effort = ReasoningEffort::Named("max".to_string());
+        assert!(matches!(
+            renderer().render(&Conversation::default().with_reasoning_effort(effort)),
+            Err(RendererError::InvalidConversation { message })
+                if message == "unknown reasoning effort `max`, expected `low`, `medium`, `high`, or `xhigh`",
+        ));
+
+        // Numeric zero is outside the renderer's named effort contract, even though the template defaults it.
+        assert!(matches!(
+            renderer().render(&Conversation::default().with_reasoning_effort(ReasoningEffort::Value(0.0))),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Muse Glimmer 1.5 renderer accepts only named reasoning efforts but got `0`",
+        ));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_tools() {
+        // Schemas gain `additionalProperties` unless they already have it. The first tool names the example recipient.
+        assert_eq!(
+            renderer().with_current_date("2026-12-19").render(&tool_conversation()),
+            rendered(renderer().tokenizer(), TOOL_SEGMENTS, Vec::new()),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_tool_messages() {
+        let first = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("call");
+        let second = ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap().with_id("call");
+        let conversation = Conversation::new(vec![
+            Message::new(Role::Assistant).with_tool_call(first).with_tool_call(second),
+            Message::text(Role::Assistant, "Done."),
+            Message::text(Role::Tool, "a").with_name("search").with_tool_call_id("call"),
+            Message::text(Role::Tool, "b").with_tool_call_id("call"),
+            Message::text(Role::Tool, "c").with_tool_call_id("other"),
+        ]);
+
+        // Parallel calls end with `<|eom|>` before another assistant message, whose opener the model then samples. A
+        // name takes precedence over the identifier, which resolves to the last matching call or else names the tool.
+        assert_eq!(
+            renderer().render(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[
+                    (&system_block("Reasoning strength: 512."), false),
+                    ("<|start|>assistant", false),
+                    (
+                        indoc! { r#"
+                             to=f<|message|><atem:function_calls>
+                            <atem:invoke name="f">
+                            </atem:invoke>
+                            </atem:function_calls><|eom|><|start|>assistant to=g<|message|><atem:function_calls>
+                            <atem:invoke name="g">
+                            </atem:invoke>
+                            </atem:function_calls><|eom|><|start|>assistant to=user<|message|>Done.<|eot|>"#
+                        },
+                        true,
+                    ),
+                    ("<|start|>tool search<|message|><tool_output name=\"search\">\na\n</tool_output><|eot|>", false),
+                    ("<|start|>tool g<|message|><tool_output name=\"g\">\nb\n</tool_output><|eot|>", false),
+                    ("<|start|>tool other<|message|><tool_output name=\"other\">\nc\n</tool_output><|eot|>", false),
+                ],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_assistant_messages() {
+        let conversation = Conversation::new(vec![
+            Message::text(Role::User, "Hi"),
+            Message::new(Role::Assistant).with_reasoning("Think."),
+            Message::text(Role::Assistant, "Hello!").with_name("ignored").with_reasoning(""),
+            Message::new(Role::Assistant),
+        ]);
+
+        // Reasoning without content ends with `<|eom|>`, and an assistant message without either is an empty answer.
+        assert_eq!(
+            renderer().render(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[
+                    (&system_block("Reasoning strength: 512."), false),
+                    ("<|start|>user<|message|>Hi<|eot|><|start|>assistant", false),
+                    (" to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|>", true),
+                    ("<|start|>assistant", false),
+                    (" to=user<|message|><|eot|>", true),
+                ],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens() {
+        let renderer = renderer();
+        let tokenizer = renderer.tokenizer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Paris?")]);
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+
+        // The model spells the array without the space that the renderer writes after a comma.
+        let call = tokens(
+            tokenizer,
+            indoc! { r#"
+                 to=self<|message|>Check.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>
+                <atem:invoke name="get_weather">
+                <atem:parameter name="days">[1,2]</atem:parameter>
+                </atem:invoke>
+                </atem:function_calls><|eot|>"#
+            },
+        );
+        let conversation = conversation
+            .with_message(renderer.parse(&call).unwrap().with_sampled_tokens(call.clone()))
+            .with_message(Message::text(Role::Tool, "sunny").with_name("get_weather"));
+
+        // The result and the next opener are context, and the next response preserves the previous spellings.
+        let next_prompt = renderer.render_prompt(&conversation).unwrap();
+        assert_sampled_response(&next_prompt, &prompt, &call, 0);
+        let start = next_prompt.sampled_spans()[0].end;
+        let result = tokens(tokenizer, WEATHER_RESULT);
+        assert_eq!(&next_prompt.tokens()[start..], result);
+        assert_eq!(&next_prompt.supervision()[start..], vec![false; result.len()]);
+
+        let answer = tokens(tokenizer, " to=user<|message|>Sunny.<|eot|>");
+        let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(answer.clone()));
+        let rendered = renderer.render(&conversation).unwrap();
+        assert_eq!(rendered.sampled_spans().len(), 2);
+        assert_sampled_response(&rendered, &prompt, &call, 0);
+        assert_sampled_response(&rendered, &next_prompt, &answer, 1);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_after_tool_call() {
+        let renderer = renderer();
+        let tokenizer = renderer.tokenizer();
+        let tool_call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
+        let conversation = Conversation::new(vec![Message::new(Role::Assistant).with_tool_call(tool_call)]);
+
+        // A prompt ends the turn of the preceding assistant message, even when another assistant message follows.
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+        let answer = tokens(tokenizer, " to=user<|message|>Sunny.<|eot|>");
+        let conversation =
+            conversation.with_message(Message::text(Role::Assistant, "Ignored").with_sampled_tokens(answer.clone()));
+        let rendered = renderer.render(&conversation).unwrap();
+        assert_sampled_response(&rendered, &prompt, &answer, 0);
+        let ending = tokens(tokenizer, "<|eot|><|start|>assistant");
+        let start = prompt.tokens().len() - ending.len();
+        assert_eq!(&prompt.tokens()[start..], ending);
+        assert!(prompt.supervision()[start]);
+        assert_eq!(&prompt.supervision()[start + 1..], vec![false; ending.len() - 1]);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_malformed() {
+        let renderer = renderer();
+        let tokenizer = renderer.tokenizer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Paris?")]);
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+
+        // A named tool result can follow a sampled call even when its markup is incomplete.
+        let malformed = tokens(tokenizer, " to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\"><|eot|>");
+        assert!(matches!(
+            renderer.parse(&malformed),
+            Err(RendererError::MalformedResponse { message })
+                if message == "the tool call block at position 0 is not valid `<atem:function_calls>` markup",
+        ));
+        let conversation = conversation
+            .with_message(Message::new(Role::Assistant).with_sampled_tokens(malformed.clone()))
+            .with_message(Message::text(Role::Tool, "sunny").with_name("f"));
+        let rendered = renderer.render(&conversation).unwrap();
+        assert_sampled_response(&rendered, &prompt, &malformed, 0);
+        let start = rendered.sampled_spans()[0].end;
+        let result =
+            tokens(tokenizer, "<|start|>tool f<|message|><tool_output name=\"f\">\nsunny\n</tool_output><|eot|>");
+        assert_eq!(&rendered.tokens()[start..], result);
+        assert_eq!(&rendered.supervision()[start..], vec![false; result.len()]);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_unfinished() {
+        let renderer = renderer();
+        let tokenizer = renderer.tokenizer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+        let unfinished = tokens(tokenizer, " to=user<|message|>Hel");
+        let conversation =
+            conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(unfinished.clone()));
+        let rendered = renderer.render(&conversation).unwrap();
+        assert_sampled_response(&rendered, &prompt, &unfinished, 0);
+        assert_eq!(rendered.tokens().len(), rendered.sampled_spans()[0].end);
+
+        // A later user message closes the unfinished turn as context, after which sampling can resume.
+        let conversation = conversation.with_message(Message::text(Role::User, "Go on"));
+        let next_prompt = renderer.render_prompt(&conversation).unwrap();
+        let suffix = tokens(tokenizer, "<|eot|><|start|>user<|message|>Go on<|eot|><|start|>assistant");
+        assert_eq!(&next_prompt.tokens()[rendered.tokens().len()..], suffix);
+        assert_eq!(&next_prompt.supervision()[rendered.tokens().len()..], vec![false; suffix.len()]);
+
+        let answer = tokens(tokenizer, " to=user<|message|>Ok<|eot|>");
+        let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(answer.clone()));
+        let rendered = renderer.render(&conversation).unwrap();
+        assert_sampled_response(&rendered, &prompt, &unfinished, 0);
+        assert_sampled_response(&rendered, &next_prompt, &answer, 1);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_end_of_message() {
+        let renderer = renderer();
+        let tokenizer = renderer.tokenizer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+        let reasoning = tokens(tokenizer, " to=self<|message|>Hm.<|eom|>");
+        let conversation =
+            conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(reasoning.clone()));
+
+        // A complete block needs no closing token before another prompt or user message.
+        let next_prompt = renderer.render_prompt(&conversation).unwrap();
+        assert_sampled_response(&next_prompt, &prompt, &reasoning, 0);
+        let start = next_prompt.sampled_spans()[0].end;
+        let opener = tokens(tokenizer, "<|start|>assistant");
+        assert_eq!(&next_prompt.tokens()[start..], opener);
+        assert_eq!(&next_prompt.supervision()[start..], vec![false; opener.len()]);
+
+        let answer = tokens(tokenizer, " to=user<|message|>Ok<|eot|>");
+        let message = Message::new(Role::Assistant).with_sampled_tokens(answer.clone());
+        let rendered = renderer.render(&conversation.clone().with_message(message)).unwrap();
+        assert_sampled_response(&rendered, &next_prompt, &answer, 1);
+
+        let rendered = renderer.render(&conversation.with_message(Message::text(Role::User, "Go on"))).unwrap();
+        let user = tokens(tokenizer, "<|start|>user<|message|>Go on<|eot|>");
+        assert_eq!(&rendered.tokens()[start..], user);
+        assert_eq!(&rendered.supervision()[start..], vec![false; user.len()]);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_sampled_tokens_errors() {
+        let renderer = renderer();
+        let tokenizer = renderer.tokenizer();
+
+        // No message or prompt can follow the end of text.
+        let conversation = Conversation::new(vec![Message::text(Role::System, "Be brief.")]);
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+        let ended = tokens(tokenizer, " to=user<|message|>Bye<|end_of_text|>");
+        let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(ended.clone()));
+        assert_sampled_response(&renderer.render(&conversation).unwrap(), &prompt, &ended, 0);
+        assert!(matches!(
+            renderer.render_prompt(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "a prompt cannot follow sampled tokens that end the conversation",
+        ));
+        assert!(matches!(
+            renderer.render(&conversation.with_message(Message::text(Role::User, "Hi"))),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the `user` message at index 2 follows sampled tokens that end the conversation with \
+                    `<|end_of_text|>`",
+        ));
+
+        // Sampling cannot resume directly inside a block.
+        let unfinished = Message::new(Role::Assistant).with_sampled_tokens(tokens(tokenizer, " to=user<|message|>Hel"));
+        assert!(matches!(
+            renderer.render_prompt(&Conversation::new(vec![unfinished.clone()])),
+            Err(RendererError::InvalidConversation { message })
+                if message == "a prompt cannot follow sampled tokens that end inside a block",
+        ));
+        let conversation =
+            Conversation::new(vec![Message::text(Role::System, "Be brief."), unfinished.clone(), unfinished]);
+        assert!(matches!(
+            renderer.render(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the sampled tokens of the `assistant` message at index 2 follow sampled tokens that end \
+                    inside a block",
+        ));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_images() {
+        let conversation = Conversation::new(vec![
+            Message::text(Role::User, "Look.")
+                .with_content_part(ContentPart::Image { token_count: 2 })
+                .with_content_part(ContentPart::Text("Here.".to_string())),
+            Message::new(Role::Tool)
+                .with_name("camera")
+                .with_content_part(ContentPart::Image { token_count: 1 }),
+        ]);
+        let system = system_block("Reasoning strength: 512.");
+        let offset = tokens(renderer().tokenizer(), &system).len();
+        assert_eq!(
+            renderer().render(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[
+                    (&system, false),
+                    ("<|start|>user<|message|>Look.<|image_start|><|patch|><|patch|><|image_end|>Here.<|eot|>", false),
+                    (
+                        indoc! { r#"
+                            <|start|>tool camera<|message|><tool_output name="camera">
+                            <|image_start|><|patch|><|image_end|>
+                            </tool_output><|eot|>"#
+                        },
+                        false,
+                    ),
+                ],
+                vec![offset + 12..offset + 14, offset + 63..offset + 64],
+            ),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_escaping() {
+        let arguments = JsonValue::parse(r#"{"a\"b":"<|eot|>","list":["<|x"]}"#).unwrap();
+        let conversation = Conversation::new(vec![
+            Message::text(Role::User, "<|eot|> <image> <video> <im")
+                .with_content_part(ContentPart::Text("age>".to_string())),
+            Message::new(Role::Assistant)
+                .with_reasoning("<|eom|>")
+                .with_tool_call(ToolCall::new("f\n<'&>", arguments).unwrap().with_id("call")),
+            Message::text(Role::Tool, "<|start|>").with_name("x\"<y>\r"),
+        ]);
+
+        // Escaping precedes concatenation, so the final split image placeholder stays intact. Headers lose their line
+        // breaks and attributes use XML entities.
+        assert_eq!(
+            renderer().render(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[
+                    (&system_block("Reasoning strength: 512."), false),
+                    ("<|start|>user<|message|>< |eot|> < image> < video> <image><|eot|><|start|>assistant", false),
+                    (
+                        indoc! { "
+                             to=self<|message|>< |eom|><|eom|><|start|>assistant to=f <'&><|message|>\
+                            <atem:function_calls>
+                            <atem:invoke name=\"f &lt;&#39;&amp;&gt;\">
+                            <atem:parameter name=\"a&quot;b\">< |eot|></atem:parameter>
+                            <atem:parameter name=\"list\">[\"< |x\"]</atem:parameter>
+                            </atem:invoke>
+                            </atem:function_calls><|eot|>"
+                        },
+                        true,
+                    ),
+                    (
+                        indoc! { r#"
+                            <|start|>tool x"<y> <|message|><tool_output name="x&quot;&lt;y&gt; ">
+                            < |start|>
+                            </tool_output><|eot|>"#
+                        },
+                        false,
+                    ),
+                ],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_tool_errors() {
+        // A reserved recipient would route a tool call into visible content or reasoning.
+        let conversation = Conversation::default().with_tool(Tool::new("self"));
+        assert!(matches!(
+            renderer().render(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Muse Glimmer 1.5 recipient `self` is reserved and cannot name a tool",
+        ));
+        let call = ToolCall::new("user", JsonValue::Object(Vec::new())).unwrap();
+        let conversation = Conversation::new(vec![Message::new(Role::Assistant).with_tool_call(call)]);
+        assert!(matches!(
+            renderer().render(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Muse Glimmer 1.5 recipient `user` is reserved and cannot name a tool",
+        ));
+
+        // A closing tag in an argument could turn one argument into two, even inside a serialized object.
+        let arguments = JsonValue::parse(r#"{"x":"a</atem:parameter><atem:parameter name=\"b\">2"}"#).unwrap();
+        let nested = JsonValue::parse(r#"{"x":{"text":"</atem:parameter>"}}"#).unwrap();
+        for value in [arguments, nested] {
+            let message = Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", value).unwrap());
+            assert!(matches!(
+                renderer().render(&Conversation::new(vec![message])),
+                Err(RendererError::InvalidConversation { message })
+                    if message == "the value of tool argument `x` contains the closing tag `</atem:parameter>`",
+            ));
+        }
+
+        // The renderer cannot express tool namespaces or non-finite argument values.
+        let conversation = Conversation::default().with_tool(Tool::new("files").with_type("namespace"));
+        assert!(matches!(
+            renderer().render(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "tool `files` has the type `namespace`, whose member functions a `Tool` cannot declare",
+        ));
+        let arguments = JsonValue::Object(vec![("x".to_string(), JsonValue::Float(f64::INFINITY))]);
+        let message = Message::new(Role::Assistant).with_tool_call(ToolCall::new("f", arguments).unwrap());
+        assert!(matches!(
+            renderer().render(&Conversation::new(vec![message])),
+            Err(RendererError::Json(JsonError::Invalid { message }))
+                if message == "cannot serialize the non-finite float `inf`",
+        ));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_errors() {
+        // Only user and tool messages accept images.
+        let message = Message::new(Role::Assistant).with_content_part(ContentPart::Image { token_count: 1 });
+        assert!(matches!(
+            renderer().render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message })
+                if message == "images are unsupported in `assistant` messages",
+        ));
+        let message = Message::new(Role::System).with_content_part(ContentPart::Image { token_count: 1 });
+        assert!(matches!(
+            renderer().render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message })
+                if message == "images are unsupported in `system` messages",
+        ));
+
+        // Both the text and image paths reject audio and video.
+        let message = Message::new(Role::User).with_content_part(ContentPart::Audio { token_count: 1 });
+        assert!(matches!(
+            renderer().render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Muse Glimmer 1.5 renderer accepts only text and images",
+        ));
+        let message =
+            Message::new(Role::Assistant).with_content_part(ContentPart::Video { token_count: 1, timestamps: vec![0] });
+        assert!(matches!(
+            renderer().render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the Muse Glimmer 1.5 renderer accepts only text and images",
+        ));
+
+        // An empty tool name needs a call identifier.
+        let conversation =
+            Conversation::new(vec![Message::text(Role::System, "A"), Message::text(Role::Tool, "B").with_name("")]);
+        assert!(matches!(
+            renderer().render(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "the `tool` message at index 1 has no name and no tool call identifier that gives one",
+        ));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_prompt() {
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        assert_eq!(
+            renderer().render_prompt(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[
+                    (&system_block("Reasoning strength: 512."), false),
+                    ("<|start|>user<|message|>Hi<|eot|><|start|>assistant", false),
+                ],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Muse Glimmer 1.5 tokenizer in `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY`"]
+    fn test_muse_glimmer_1_5_renderer_render_prompt_release_parity() {
+        let directory = var("RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY").unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
+        let renderer = MuseGlimmer1_5Renderer::new(&tokenizer).unwrap().with_current_date("2026-12-19");
+
+        // The release encodes the whole rendered template at once. `tokenizers` 0.23.3 gives 843 tokens here.
+        let mut text = TOOL_SEGMENTS.iter().map(|(text, _)| *text).collect::<String>();
+        text.push_str("<|start|>assistant");
+        let expected = tokenizer.encode_fragment(&text, SpecialTokenEncoding::Parse).unwrap();
+        assert_eq!(expected.len(), 843);
+        assert_eq!(renderer.render_prompt(&tool_conversation()).unwrap().tokens(), expected);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_stop_tokens() {
+        assert_eq!(renderer().stop_tokens(), &[257, 261]);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_parse() {
+        let renderer = renderer();
+
+        // Tool and parameter names round trip through XML entities. The final stop token is optional.
+        let arguments =
+            JsonValue::parse(r#"{"a\"b&<c>'":"Tokyo","days":3,"nested":{"b":[1.5,true],"a":null}}"#).unwrap();
+        let message = Message::text(Role::Assistant, "Checking.")
+            .with_reasoning("Let me check.")
+            .with_tool_call(ToolCall::new("get&weather", arguments).unwrap())
+            .with_tool_call(ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap());
+        let rendered = renderer.render(&Conversation::new(vec![message.clone()])).unwrap();
+        let sampled = supervised_tokens(&rendered);
+        assert_eq!(renderer.parse(&sampled), Ok(message.clone()));
+        assert_eq!(renderer.parse(&sampled[..sampled.len() - 1]), Ok(message));
+
+        // A string that spells a JSON value loses its quotes in the template.
+        let arguments = JsonValue::parse(r#"{"flag":"true"}"#).unwrap();
+        let call = ToolCall::new("f", arguments).unwrap();
+        let message = Message::new(Role::Assistant).with_tool_call(call);
+        let rendered = renderer.render(&Conversation::new(vec![message])).unwrap();
+        let response = renderer.parse(&supervised_tokens(&rendered)).unwrap();
+        assert_eq!(response.tool_calls()[0].arguments(), &JsonValue::parse(r#"{"flag":true}"#).unwrap());
+
+        // The reasoning and the final answer remain separate.
+        let message = Message::text(Role::Assistant, "Hello!").with_reasoning("Think.");
+        let rendered = renderer.render(&Conversation::new(vec![message.clone()])).unwrap();
+        assert_eq!(renderer.parse(&supervised_tokens(&rendered)), Ok(message));
+
+        // The parser accepts the opener that the prompt supplies, and commentary is text.
+        assert_eq!(
+            renderer.parse(&tokens(
+                renderer.tokenizer(),
+                "<|start|>assistant to=commentary<|message|>a<|eom|>\
+                <|start|>assistant to=user<|message|>b<|end_of_text|>",
+            )),
+            Ok(Message::text(Role::Assistant, "a").with_content_part(ContentPart::Text("b".to_string()))),
+        );
+
+        // An empty response contains no blocks.
+        assert_eq!(renderer.parse(&[]), Ok(Message::new(Role::Assistant)));
+        assert_eq!(renderer.parse(&tokens(renderer.tokenizer(), "<|eot|>")), Ok(Message::new(Role::Assistant)));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_parse_tool_errors() {
+        let renderer = renderer();
+        let invalid = [
+            // A block needs the outer tags, one invocation and only parameter elements in its body.
+            r#"<atem:invoke name="f"></atem:invoke>"#,
+            r#"<atem:function_calls><atem:invoke name="f">x</atem:invoke></atem:function_calls>"#,
+            // A missing quote must not consume a later attribute, and the closing quote must precede `>`.
+            indoc! { r#"
+                <atem:function_calls><atem:invoke name="f>
+                <atem:parameter name="x"></atem:invoke></atem:function_calls>"#
+            },
+            r#"<atem:function_calls><atem:invoke name="f" extra="x"></atem:invoke></atem:function_calls>"#,
+            indoc! { r#"
+                <atem:function_calls><atem:invoke name="f">
+                <atem:parameter name="x" extra="y">2</atem:parameter>
+                </atem:invoke></atem:function_calls>"#
+            },
+            // Parameter names must be unique after decoding XML entities.
+            indoc! { r#"
+                <atem:function_calls><atem:invoke name="f">
+                <atem:parameter name="x&amp;y">1</atem:parameter>
+                <atem:parameter name="x&y">2</atem:parameter>
+                </atem:invoke></atem:function_calls>"#
+            },
+            // A generic tool header cannot turn a reserved recipient into a function name.
+            r#"<atem:function_calls><atem:invoke name="commentary"></atem:invoke></atem:function_calls>"#,
+        ];
+        for body in invalid {
+            let sampled = tokens(renderer.tokenizer(), &format!(" to=tool<|message|>{body}<|eot|>"));
+            assert!(
+                matches!(
+                    renderer.parse(&sampled),
+                    Err(RendererError::MalformedResponse { message })
+                        if message == "the tool call block at position 0 is not valid `<atem:function_calls>` markup",
+                ),
+                "{body}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_parse_errors() {
+        let renderer = renderer();
+
+        assert!(matches!(
+            renderer.parse(&tokens(renderer.tokenizer(), "<|eot|>x")),
+            Err(RendererError::MalformedResponse { message })
+                if message == "unexpected token `x` at position 1 after the stop token",
+        ));
+
+        // A turn can continue after the end of a message only with another block header.
+        assert!(matches!(
+            renderer.parse(&tokens(renderer.tokenizer(), " to=user<|message|>a<|eom|>x")),
+            Err(RendererError::MalformedResponse { message })
+                if message == "expected `<|start|>` at position 11 but found `x`",
+        ));
+        assert!(matches!(
+            renderer.parse(&tokens(renderer.tokenizer(), "<|start|>user<|message|>")),
+            Err(RendererError::MalformedResponse { message })
+                if message == "expected `assistant to={recipient}` at position 1 but found `user`",
+        ));
+
+        // A header must lead into the body, which can end at a block delimiter or the end of sampling.
+        assert!(matches!(
+            renderer.parse(&tokens(renderer.tokenizer(), "<|start|>assistant to=user")),
+            Err(RendererError::MalformedResponse { message })
+                if message == "the block at position 0 ends before `<|message|>`",
+        ));
+        assert!(matches!(
+            renderer.parse(&tokens(renderer.tokenizer(), "<|start|>assistant to=user<|eom|>")),
+            Err(RendererError::MalformedResponse { message })
+                if message == "expected `<|message|>` at position 18 but found `<|eom|>`",
+        ));
+        assert!(matches!(
+            renderer.parse(&tokens(renderer.tokenizer(), " to=user<|message|>Hi<|start|>")),
+            Err(RendererError::MalformedResponse { message })
+                if message == "expected `<|eom|>` or `<|eot|>` at position 11 but found `<|start|>`",
+        ));
+
+        assert!(matches!(
+            renderer.parse(&[999]),
+            Err(RendererError::Tokenizer(TokenizerError::Decoding { message }))
+                if message == "unknown token identifier 999",
+        ));
+    }
+}

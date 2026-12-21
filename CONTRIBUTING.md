@@ -53,7 +53,8 @@ with `cargo fmt --all -- --check`.
 Jobs that use XLA need the published Linux x86_64 CPU archive for the commit in
 [`MODULE.bazel`](crates/ryft-xla-sys/MODULE.bazel). If the archive is missing or fails verification, CI stops before a
 source build. See [building and publishing native archives](crates/ryft-xla-sys/README.md#build-and-publish). Native
-releases and [GPU probes](.github/workflows/gpu_probes.yaml) run only by manual dispatch and can use paid runners.
+releases and [GPU probes](crates/experimental/README.md#gpu-integration-tests) run only by manual dispatch and can use
+paid runners.
 
 ## Adding a Runnable Example
 
@@ -63,8 +64,8 @@ so related examples appear together in Cargo's list. For example, `kernels/rules
 
 1. Use `<topic>/<name>.rs` for a single file or `<topic>/<name>/main.rs` for a multi-file example. Start with a
    brief `//!` comment explaining what the example does and how to run it. Import Ryft APIs through `ryft` where the
-   facade exposes them and use the development dependencies of the `ryft` package (`serde_json` and `tempfile`) for the
-   rest. [Explain the key concepts in the code](.agents/documentation-guidelines.md).
+   facade exposes them and use the development dependencies of the `ryft` package (e.g., `ryft_models`, `serde_json`
+   and `tempfile`) for the rest. [Explain the key concepts in the code](.agents/documentation-guidelines.md).
 2. Add an `[[example]]` entry in [`crates/ryft/Cargo.toml`](crates/ryft/Cargo.toml) with the target `name`, source
    `path` and any `required-features`. Verify the documented command with the required features and inputs. For
    example, the [Hugging Face example](crates/ryft/examples/checkpoints/hugging_face.rs) runs with just `checkpoints`.
@@ -79,7 +80,7 @@ so related examples appear together in Cargo's list. For example, `kernels/rules
 
    ```sh
    RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
-     cargo doc -p ryft --no-deps --examples --features cutile,mosaic,zstd
+     cargo doc -p ryft --no-deps --examples --features checkpoints,cutile,zarr
    cargo package -p ryft --list --allow-dirty
    ```
 

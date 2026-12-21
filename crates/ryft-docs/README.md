@@ -90,13 +90,15 @@ marked `manual = true` need additional setup and reject this option. For example
 [the cuTile restore program](../../docs/src/kernels/cuda.md#loading-and-running-a-precompiled-kernel) reads two files
 from the compilation step. Run it in the same directory as that step. The tool creates a fresh directory per consumer.
 
-Three Cargo examples also require a manual launch. Use the commands in their source files.
+Four Cargo examples also require a manual launch. Use the commands in their source files.
 
 - [Hugging Face import](../ryft/examples/checkpoints/hugging_face.rs) takes a Safetensors file and an empty or missing
   run directory. A new directory keeps retention from deleting previous checkpoints.
 - [Multi-tier checkpointing](../ryft/examples/checkpoints/multi_tier.rs) uses `experiment-7` under `/mnt/node-a`,
   `/mnt/node-b` and `/mnt/durable`. Start with fresh directories on all three mounts. Retention can delete older saves.
   [The recovery example](../ryft/examples/checkpoints/recovery.rs) simulates the mounts in temporary directories.
+- [Inkling 2 import](../ryft/examples/models/inkling_2_import.rs) takes the release directory containing the index,
+  configuration files and all indexed shards.
 - [cuTile](../ryft/examples/kernels/cutile.rs) needs `--features cutile,cuda-13` to run on the GPU. Set
   `RYFT_CUTILE_TILEIRAS` to the path of `tileiras` from CUDA 13.3 or newer.
 

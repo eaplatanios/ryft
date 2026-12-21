@@ -112,17 +112,17 @@ devices.
 |---|---|---|---|---|---|
 | Host interpreter | macOS `aarch64`, Linux `aarch64` | Not needed | Not needed | Not needed | **passed** on the host (M1, S1) |
 | Ryft GPU compilers | XLA CPU | **unsupported** (A6) | **unsupported** | **unsupported** | **unsupported** |
-| cuTile | CUDA `12.1` (`sm_121`) | **passed** (S4) | **passed** (S4) | **passed** (S4) | **passed** on the GB10 (S4) |
+| cuTile | CUDA `12.1` (`sm_121`) | **passed** (S4) | **passed** (S4) | **passed** (S4) | **passed** on the GB10 (S4, S9) |
 | cuTile | Other admitted CUDA targets, from `8.0` through `12.0` | **untested** | **untested** | **untested** | **untested** |
 | cuTile | CUDA `7.5` | **unsupported** (M7) | **unsupported** | **unsupported** | **unsupported** |
-| Triton with the Linux CUDA 13 archive | CUDA `12.1` | **passed** (S5) | **passed** (S5) | **passed** (S5) | **passed** on the GB10 (S5) |
+| Triton with the Linux CUDA 13 archive | CUDA `12.1` | **passed** (S5) | **passed** (S5) | **passed** (S5) | **passed** on the GB10 (S5, S9) |
 | Triton with the CPU archive | CUDA `12.1` | **unsupported** (M7) | **passed** (M7) | **unsupported** (M7, S5) | **untested** |
 | Triton | CUDA `8.0` and `10.0` | **untested** | **untested** | **untested** | **untested** |
 | Triton | Other CUDA targets, such as `9.0` | **unsupported** (M7) | **unsupported** | **unsupported** | **unsupported** |
 | Triton | AMD `gfx90a` and `gfx942` | **untested** | **untested** | **untested** | **untested** |
 | Mosaic GPU (experimental) | CUDA `9.0` | **passed** (M7) | **passed** (M7) | **untested** | **untested** |
 | Mosaic GPU (experimental) | Tensor memory kernels on CUDA `10.0` | **passed** (M7) | **untested** | **untested** | **untested** |
-| Mosaic GPU (experimental) | CUDA `12.1` | **passed** (S6) | **passed** (S6) | **passed** at launch (S6) | **passed** on the GB10 (S6) |
+| Mosaic GPU (experimental) | CUDA `12.1` | **passed** (S6) | **passed** (S6) | **passed** at launch (S6) | **passed** on the GB10 (S6, S9) |
 | Mosaic GPU (experimental) | Tensor memory kernels on CUDA `12.1` | **unsupported** (M7) | **unsupported** | **unsupported** | **unsupported** |
 | Mosaic GPU (experimental) | CUDA `8.0` | **unsupported** (M7) | **unsupported** | **unsupported** | **unsupported** |
 | Mosaic TPU | TPU | **unsupported** (A5) | **unsupported** (A5) | **unsupported** (A5) | **unsupported** (A5) |
@@ -137,12 +137,12 @@ executes no kernel. That example checks the kernel separately with the host inte
 ## Evidence
 
 The Mac runs used commit `b56865788`. The DGX Spark runs used four commits, `34340a913` for the first runs, then
-`2daf8f07d` and `b56865788`, and `702f45c11` for the last runs, including the second run of `session-platform` in S2.
-Every run had uncommitted changes in the working tree, and all of them took place on 2026-12-19 (UTC). Both machines
-used Rust 1.100.1 and XLA revision `81e0dbf11b26`. The reported outputs and assertions refer to the versions of the
-programs at the time of those runs. For example, the current bundle program also restores the compiler binding from
-disk, a step the Spark run in S4 did not exercise. Recheck the affected cells after changing Ryft, a native archive, a
-plugin, a driver or a compiler.
+`2daf8f07d` and `b56865788`, and `702f45c11` for the last runs, among them the second run of `session-platform` in S2
+and the suites in S9. Every run had uncommitted changes in the working tree, and all of them took place on 2026-12-19
+(UTC). Both machines used Rust 1.100.1 and XLA revision `81e0dbf11b26`. The reported outputs and assertions refer to the
+versions of the programs at the time of those runs. For example, the current bundle program also restores the compiler
+binding from disk, a step the Spark run in S4 did not exercise. Recheck the affected cells after changing Ryft, a native
+archive, a plugin, a driver or a compiler.
 
 The Mac is an Apple M5 Max with macOS 27.2. It linked `ryft-xla-sys-macos-arm64-cpu.tar.gz` with the SHA-256 digest
 `4a0c8bfc…9316c` that the build script records. To run the compiled energy example from M2, use the guide checker from
@@ -190,6 +190,7 @@ kernel](../kernels/cuda.md#loading-and-running-a-precompiled-kernel) needs the f
 | S6 | Spark: `mosaic-running-a-kernel-on-cuda`, `mosaic-gpu-run` | All 1,003 values and the guide's five squares match the interpreter. The root of the optimized program is a `mosaic_gpu_v2` custom call. |
 | S7 | Spark: `profiling-cuda`, `memory-cuda` | Both request `Platform::Cuda` explicitly, so they cannot fall back to the CPU. The first session collects two profiles and switches to the optimized executable, and a second session restores it without profiling again. The memory program reports 67,108,864 bytes in use after placing its array and 0 after dropping it. |
 | S8 | Spark with `cuda-13`: `dot-products-xla`, `low-precision-xla`, `training-loop-xla`, `rematerialization-xla`, `arrays-transfers` | The first two print exactly their expected output. `arrays-transfers` places three arrays on the GB10 and then fails at its copy to device 1, which does not exist. `training-loop-xla` passes its own assertions, but its losses and predictions differ from the expected output, for example 0.4860 instead of 0.2516 after update 50. `rematerialization-xla` fails its exact comparison of gradients by one unit in the last place. In a second round after the programs were corrected, `arrays-transfers` passed with all arrays on device 0 and `bytes by device = {0: 40}`, and `rematerialization-xla` passed five of five runs with the CPU output. |
+| S9 | Spark: the qualification tests of `ryft-experimental` with `cuda-13`, `cutile`, `triton` and `mosaic-gpu`, once per switch | With each of `RYFT_PJRT_RUN_TRITON_KERNELS=1`, `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` and `RYFT_PJRT_RUN_CUTILE_KERNELS=1`, all eight tests pass, and the log names the adapter with CUDA 13 and compute capability 12.1. The tests that another switch gates pass without launching anything. The full kernel matrix did not run. |
 
 The following sources document limitations and CI coverage for combinations without a recorded run.
 
@@ -205,4 +206,8 @@ The following sources document limitations and CI coverage for combinations with
 | C2 | When it is dispatched by hand, [`build_ryft_xla_sys.yaml`](https://github.com/eaplatanios/ryft/blob/main/.github/workflows/build_ryft_xla_sys.yaml) runs the `ryft-pjrt` library tests against the published Windows archive. This page has no recorded result of it. |
 
 The native build workflow also builds every published archive and plugin and runs Rust tests against them. Its GPU
-jobs test the Triton compiler in each GPU archive and leave execution on GPU hardware untested.
+jobs test the Triton compiler in each GPU archive and leave execution on GPU hardware untested. The kernel suites of
+[`ryft-experimental`](https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results)
+compare device results with independent references when `RYFT_PJRT_RUN_CUTILE_KERNELS=1`,
+`RYFT_PJRT_RUN_TRITON_KERNELS=1` or `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` is set. Their qualification tests ran on the
+GB10 (S9), and the full matrix that `RYFT_KERNEL_MATRIX=1` selects did not.

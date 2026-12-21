@@ -396,7 +396,8 @@ program's executable both require a matching execution key.
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
 The runner keeps the first equivalent schedule. `KernelTuningBudget` limits the candidates, warmups, samples and elapsed
 time. Use `with_seed_inputs` to replace the default zeros with representative data. Give that workload its own identity
-so a cached measurement for different inputs cannot win. Measure execution separately from transfers and readback.
+so a cached measurement for different inputs cannot win. The [schedule comparison][schedules] shows how to measure
+execution separately from transfers and readback.
 
 ### Selecting an Implementation
 
@@ -512,6 +513,7 @@ check when the contract describes unplaced host inputs.
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-manifest]: https://docs.rs/crate/ryft/latest/source/Cargo.toml.orig
+[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
 [selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
 [selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/selection.rs

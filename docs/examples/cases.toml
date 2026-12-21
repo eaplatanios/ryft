@@ -2893,6 +2893,15 @@ group = "xla-cpu"
 check = "run"
 
 [[cases]]
+id = "example-models-inkling-2-import"
+owner = "ryft"
+example = "models_inkling_2_import"
+group = "host"
+check = "environment-required"
+manual = true
+environment = "a downloaded Inkling 2 Mini or Small release directory with all indexed shards"
+
+[[cases]]
 id = "example-models-mlp"
 owner = "ryft"
 example = "models_mlp"

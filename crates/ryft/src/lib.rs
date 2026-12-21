@@ -10,8 +10,9 @@
 //! The [Ryft guide][guide] teaches the framework step by step. Start with [Installation][guide-installation] and the
 //! [Quickstart][guide-quickstart].
 //!
-//! Ryft enables `xla`, `checkpoints` and `optimizers` by default. The `ryft::optimizers` module provides gradient
-//! transformations and optimizers.
+//! Ryft enables `xla`, `checkpoints`, `optimizers`, `tokenizers` and `renderers` by default. Use `ryft::tokenizers` to
+//! encode text and decode token sequences, and `ryft::renderers` to turn conversations into tokens for a language
+//! model. The `ryft::optimizers` module provides gradient transformations and optimizers.
 //!
 //! Use `ryft::checkpoints` to save and restore training state with safetensors. With `xla`, you can save and restore
 //! device arrays directly. The `object-store` and `zarr` features enable `checkpoints` and add object storage and Zarr
@@ -45,6 +46,12 @@ pub use ryft_checkpoints::{self as checkpoints, Checkpointable};
 
 #[cfg(feature = "optimizers")]
 pub use ryft_optimizers as optimizers;
+
+#[cfg(feature = "tokenizers")]
+pub use ryft_tokenizers as tokenizers;
+
+#[cfg(feature = "renderers")]
+pub use ryft_renderers as renderers;
 
 #[cfg(feature = "ryft-mlir")]
 pub use ryft_mlir as mlir;

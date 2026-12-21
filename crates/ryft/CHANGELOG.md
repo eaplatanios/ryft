@@ -11,10 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Added `ryft::checkpoints`, which re-exports the new `ryft-checkpoints` crate.
+- Added `ryft::mosaic`, which re-exports the new `ryft-mosaic` crate.
+- Added `ryft::triton`, which re-exports the new `ryft-triton` crate.
+- Added `ryft::cuda`, which re-exports the new `ryft-cuda` crate.
+- Added `ryft::rocm`, which re-exports the new `ryft-rocm` crate.
 - Added the default `checkpoints` feature to expose the checkpointing API through `ryft::checkpoints`.
+- Added the default `tokenizers` feature to expose `ryft-tokenizers` through `ryft::tokenizers`.
+- Added the default `renderers` feature to expose `ryft-renderers` through `ryft::renderers`. It also enables
+  `tokenizers`.
 - Added the `cuda` and `rocm` features to expose the launchers through `ryft::cuda` and `ryft::rocm` without requiring
   XLA. The `cuda` feature includes `ryft::cuda::collectives`. Enabling `xla` also exposes the custom call adapters.
-- Added the `cutile` feature to expose the cuTile compiler through `ryft::cuda::kernels::cutile`.
 - Added the optional `mosaic` and `triton` features to expose the kernel compilers through `ryft::mosaic` and
   `ryft::triton`. Triton follows the selected `cuda`, `rocm` and `xla` features, including versioned PJRT plugins.
 

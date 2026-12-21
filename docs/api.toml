@@ -86,6 +86,13 @@ reason = """
   Its pages are the largest part of the complete reference, and with them the site would exceed the size that GitHub \
   Pages serves."""
 
+# `ryft-models`, `ryft-renderers` and `ryft-tokenizers` are not ready for release. The guide does not cover them, so the
+# Pages artifact leaves out their pages as well. Give them pages again when they are released.
+[[packages]]
+name = "ryft-models"
+pages = false
+reason = "It is not ready for release, and the guide does not cover it yet."
+
 [[packages]]
 name = "ryft-mosaic"
 features = ["xla"]
@@ -101,10 +108,20 @@ name = "ryft-pjrt"
 pages = true
 
 [[packages]]
+name = "ryft-renderers"
+pages = false
+reason = "It is not ready for release, and the guide does not cover it yet."
+
+[[packages]]
 name = "ryft-rocm"
 features = ["xla"]
 pages = true
 gated-pages = ["ryft_rocm/xla/index.html"]
+
+[[packages]]
+name = "ryft-tokenizers"
+pages = false
+reason = "It is not ready for release, and the guide does not cover it yet."
 
 [[packages]]
 name = "ryft-triton"

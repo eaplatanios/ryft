@@ -1,0 +1,16 @@
+{
+  "repository": "thinkingmachines/Inkling-2-Mini",
+  "revision": "ed40e7da625f594fc9c4990f5f66be24873c22d7",
+  "files": [
+    {"path":"chat_template.jinja","byte_count":6868,"sha256":"53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"},
+    {"path":"config.json","byte_count":2722,"sha256":"a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"},
+    {"path":"generation_config.json","byte_count":98,"sha256":"a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"},
+    {"path":"hf_quant_config.json","byte_count":67924,"sha256":"7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143"},
+    {"path":"model-00001-of-00001.safetensors","byte_count":19526019168,"sha256":"65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"},
+    {"path":"model.safetensors.index.json","byte_count":109300,"sha256":"c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838"},
+    {"path":"processor_config.json","byte_count":461,"sha256":"d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d"},
+    {"path":"tokenizer.json","byte_count":26178678,"sha256":"7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"},
+    {"path":"tokenizer_config.json","byte_count":13235,"sha256":"bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"}
+  ],
+  "arrays": []
+}

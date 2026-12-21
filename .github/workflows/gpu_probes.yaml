@@ -14,8 +14,8 @@ permissions:
 # but stay build-only because no aarch64 GPU runner exists; the probes below therefore never claim aarch64 execution.
 jobs:
   probe:
-    name: CUDA and PJRT [linux-amd64-${{ matrix.config.device }}]
-    # P5.4xlarge supplies one H100 (compute capability 9.0) for the CUDA and PJRT probes.
+    name: Mosaic GPU and cuTile [linux-amd64-${{ matrix.config.device }}]
+    # P5.4xlarge supplies one H100 (compute capability 9.0) for the Mosaic GPU and cuTile probes.
     runs-on: >-
       runs-on=${{ github.run_id }}/family=p5.4xlarge/image=ubuntu24-gpu-x64/volume=120g/spot=false/extras=s3-cache
     timeout-minutes: 240
@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          # The cuTile compiler needs `tileiras` from CUDA 13.3 or newer.
+          # cuTile 1.5 requires CUDA Toolkit 13.2 or newer, so its export and launch steps only run on the CUDA 13 row.
           - device: cuda-12
             toolkit: 12-9
             minimum_toolkit: "12.9"
@@ -35,7 +35,13 @@ jobs:
     env:
       # The target directory is never reused across runs, so incremental compilation only adds work to clean builds.
       CARGO_INCREMENTAL: "0"
+      CUDA_TILE_ENABLE_CRASH_DUMP: "1"
       RYFT_TEST_EXECUTION_PLATFORM: ${{ matrix.config.device }}
+      RYFT_CUTILE_CUBIN: ${{ github.workspace }}/artifacts/ryft_cutile_vector_add.cubin
+      RYFT_CUTILE_METADATA: ${{ github.workspace }}/artifacts/ryft_cutile_vector_add.json
+      RYFT_CUTILE_DIAGNOSTICS: ${{ github.workspace }}/artifacts/ryft_cutile_vector_add.diagnostics.json
+      MOSAIC_GPU_DUMP_TO: ${{ github.workspace }}/artifacts/mosaic-gpu-dumps
+      MOSAIC_GPU_DUMP_PTX: "1"
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
 
@@ -111,7 +117,7 @@ jobs:
       - name: Record and Validate Toolchain
         shell: bash
         run: |
-          mkdir -p artifacts
+          mkdir -p artifacts "$MOSAIC_GPU_DUMP_TO"
           nvidia-smi > artifacts/nvidia-smi.txt
           nvcc --version > artifacts/nvcc.txt
           python --version > artifacts/python.txt 2>&1
@@ -168,10 +174,55 @@ jobs:
             exit 1
           fi
 
-      - name: Check PJRT Compilation Under Compute Sanitizer
+      - name: Run Mosaic GPU Vertical Slices
+        env:
+          RYFT_PJRT_RUN_MOSAIC_GPU_SEAM_PROBE: "1"
+        run: >-
+          cargo test --locked -p ryft-experimental --features ${{ matrix.config.device }}
+          jax::mosaic_gpu:: -- --nocapture --test-threads=1
+
+      - name: Run Mosaic GPU Kernel Adapter Suite
+        env:
+          RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS: "1"
+        run: >-
+          cargo test --locked -p ryft-experimental --features mosaic-gpu,${{ matrix.config.device }} kernels::gpu:: --
+          --nocapture --test-threads=1
+
+      - name: Export and Verify cuTile Artifact Contract
+        if: ${{ matrix.config.cutile }}
+        run: |
+          python -m unittest discover -s crates/experimental/tools/cutile -p '*_test.py'
+          python crates/experimental/tools/cutile/export_vector_add.py \
+            --output-cubin "$RYFT_CUTILE_CUBIN" \
+            --output-metadata "$RYFT_CUTILE_METADATA" \
+            --diagnostics "$RYFT_CUTILE_DIAGNOSTICS" \
+            --gpu-code "sm_$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d .)"
+
+      - name: Run cuTile Cubin on XLA FFI Stream
+        if: ${{ matrix.config.cutile }}
+        env:
+          RYFT_PJRT_RUN_CUTILE_SEAM_PROBE: "1"
+        run: >-
+          cargo test --locked -p ryft-experimental --features ${{ matrix.config.device }}
+          jax::cutile::test_cutile_cubin_on_xla_ffi_cuda_stream -- --exact --nocapture --test-threads=1
+
+      - name: Run cuTile Kernel Adapter Suite
+        if: ${{ matrix.config.cutile }}
+        env:
+          RYFT_PJRT_RUN_CUTILE_KERNELS: "1"
+        run: >-
+          cargo test --locked -p ryft-experimental --features cutile,${{ matrix.config.device }}
+          --lib kernels::cutile:: -- --nocapture --test-threads=1
+
+      - name: Run GPU Slices Under compute-sanitizer
+        env:
+          RYFT_PJRT_RUN_MOSAIC_GPU_SEAM_PROBE: "1"
+          MOSAIC_GPU_DUMP_TO: ${{ github.workspace }}/artifacts/mosaic-gpu-dumps-sanitizer
         shell: bash
         run: |
-          PJRT_BINARY=$(cargo test --locked -p ryft-pjrt --features ${{ matrix.config.device }} --lib --no-run \
+          mkdir -p "$MOSAIC_GPU_DUMP_TO"
+          python -m unittest discover -s crates/experimental/tools -p compare_sanitizer_leaks_test.py
+          CONTROL_BINARY=$(cargo test --locked -p ryft-pjrt --features ${{ matrix.config.device }} --lib --no-run \
             --message-format=json \
             | python -c 'import json, sys
           for line in sys.stdin:
@@ -179,10 +230,53 @@ jobs:
               if message.get("reason") == "compiler-artifact" and message.get("profile", {}).get("test") \
                       and message["target"]["name"] == "ryft_pjrt" and message.get("executable"):
                   print(message["executable"])')
-          test -x "$PJRT_BINARY"
-          # Check invalid accesses here. The CUDA plugin retains cuDNN initialization allocations at shutdown.
-          compute-sanitizer --tool memcheck --error-exitcode 1 "$PJRT_BINARY" programs::tests::test_client_compile \
-            --exact --nocapture --test-threads=1 2>&1 | tee artifacts/compute-sanitizer-pjrt.log
+          test -x "$CONTROL_BINARY"
+          TEST_BINARY=$(cargo test --locked -p ryft-experimental --features ${{ matrix.config.device }} --no-run \
+            --message-format=json \
+            | python -c 'import json, sys
+          for line in sys.stdin:
+              message = json.loads(line)
+              if message.get("reason") == "compiler-artifact" and message.get("profile", {}).get("test") \
+                      and message["target"]["name"] == "ryft_experimental" and message.get("executable"):
+                  print(message["executable"])')
+          test -x "$TEST_BINARY"
+          # The same-plugin control measures allocations retained by cuDNN initialization. Keep complete logs;
+          # the comparator rejects invalid accesses and every allocation difference instead of suppressing leaks.
+          run_memcheck() {
+            local log_path="$1"
+            shift
+            set +e
+            compute-sanitizer --tool memcheck --leak-check full --error-exitcode 1 "$@" 2>&1 | tee "$log_path"
+            local statuses=("${PIPESTATUS[@]}")
+            set -e
+            test "${statuses[1]}" -eq 0
+            # Status 1 is admitted only for parsing: successful Rust tests and leak-only errors must be proven.
+            test "${statuses[0]}" -eq 0 || test "${statuses[0]}" -eq 1
+          }
+          CONTROL_LOG="artifacts/compute-sanitizer-control-${{ matrix.config.device }}.log"
+          MOSAIC_LOG="artifacts/compute-sanitizer-memcheck-${{ matrix.config.device }}.log"
+          run_memcheck "$CONTROL_LOG" "$CONTROL_BINARY" programs::tests::test_client_compile \
+            --exact --nocapture --test-threads=1
+          run_memcheck "$MOSAIC_LOG" "$TEST_BINARY" jax::mosaic_gpu:: --nocapture --test-threads=1
+          python crates/experimental/tools/compare_sanitizer_leaks.py "$CONTROL_LOG" "$MOSAIC_LOG"
+          if [[ "${{ matrix.config.cutile }}" == "true" ]]; then
+            CUTILE_LOG="artifacts/compute-sanitizer-cutile-memcheck-${{ matrix.config.device }}.log"
+            RYFT_PJRT_RUN_CUTILE_SEAM_PROBE=1 run_memcheck "$CUTILE_LOG" "$TEST_BINARY" \
+              jax::cutile::test_cutile_cubin_on_xla_ffi_cuda_stream --exact --nocapture --test-threads=1
+            python crates/experimental/tools/compare_sanitizer_leaks.py "$CONTROL_LOG" "$CUTILE_LOG"
+          fi
+
+          # CUDA's device checks cover races, synchronization, and uninitialized accesses. These do not establish
+          # host ASan/TSan coverage; memcheck above separately qualifies retained cuDNN initialization allocations.
+          for TOOL in racecheck synccheck initcheck; do
+            compute-sanitizer --tool "$TOOL" --error-exitcode 1 "$TEST_BINARY" jax::mosaic_gpu:: \
+              --nocapture --test-threads=1 2>&1 | tee "artifacts/compute-sanitizer-mosaic-$TOOL.log"
+            if [[ "${{ matrix.config.cutile }}" == "true" ]]; then
+              RYFT_PJRT_RUN_CUTILE_SEAM_PROBE=1 compute-sanitizer --tool "$TOOL" --error-exitcode 1 \
+                "$TEST_BINARY" jax::cutile::test_cutile_cubin_on_xla_ffi_cuda_stream --exact \
+                --nocapture --test-threads=1 2>&1 | tee "artifacts/compute-sanitizer-cutile-$TOOL.log"
+            fi
+          done
 
       - name: Upload Probe Evidence
         if: always()

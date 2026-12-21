@@ -239,6 +239,10 @@ the optimizer.
 
 ## Further Examples
 
+- The [Inkling 2 trainer](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/src/inkling_2.rs) of the
+  repository's experiments runs the same pattern on a large decoder. It validates each batch before donating the state,
+  records its seed and precision settings in the checkpoint metadata, and reports how long each step took and whether
+  the dispatcher requested a compilation. It is a tool for experiments in the repository.
 - [Checkpointing](checkpointing.md) covers what a checkpoint holds, which saves survive and how device arrays are saved.
 - The API reference for [`Checkpointer`](../api/ryft_checkpoints/management/struct.Checkpointer.html) and
   [`jit`](../api/ryft_xla/compilation/functions/fn.jit.html) defines the contracts this loop relies on.

@@ -4,7 +4,7 @@ use crate::{Context, Error, Type, TypeId, mlir_subtype_trait_impls};
 
 /// Built-in MLIR [`Type`] that represents a unit type (i.e., a type with exactly one
 /// possible value where its value does not have a defined dynamic representation). Refer to the
-/// [MLIR documentation](https://mlir.llvm.org/docs/Dialects/Builtin/#nonetype) for more information.
+/// [MLIR documentation](https://mlir.llvm.org/docs/Dialects/Builtin/#non-etype) for more information.
 #[derive(Copy, Clone)]
 pub struct NoneTypeRef<'c, 't> {
     /// Handle that represents this [`Type`] in the MLIR C API.

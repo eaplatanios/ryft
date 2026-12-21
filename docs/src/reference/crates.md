@@ -1,9 +1,12 @@
 # Crates
 
-The Ryft workspace contains 14 libraries and two unpublished crates that run from a checkout of the
-[repository](https://github.com/eaplatanios/ryft). This page lists every crate with its purpose, Cargo features, README,
-the chapters that use it and its [API reference](api-reference.md). The details come from the manifests and READMEs at
-the commit that this guide documents.
+Ryft is a Cargo workspace of 21 crates. Seventeen are libraries that a project can depend on. The manifests of the other
+four set `publish = false`, and they run only from a checkout of the
+[repository](https://github.com/eaplatanios/ryft). Three of the libraries, `ryft-models`, `ryft-tokenizers` and
+`ryft-renderers`, are not ready for release, and this guide does not cover them yet. This page lists each of the other
+crates with its purpose, its Cargo features, its README, the chapters of this guide that use it and its
+[API reference](api-reference.md). The facts come from the `Cargo.toml` and README of each crate at the commit that this
+guide documents.
 
 ## Start with `ryft`
 
@@ -19,6 +22,8 @@ entries.
 | `xla` (default) | `ryft-xla`, `ryft-mlir` and `ryft-pjrt`, which bring in `ryft-xla-sys` | `ryft::xla`, `ryft::mlir` and `ryft::pjrt` |
 | `ryft-mlir` and `ryft-pjrt` | The individual low-level bindings, each of which brings in `ryft-xla-sys` | `ryft::mlir` and `ryft::pjrt` |
 | `optimizers` (default) | `ryft-optimizers` | `ryft::optimizers` |
+| `tokenizers` (default) | `ryft-tokenizers` | `ryft::tokenizers` |
+| `renderers` (default) | `tokenizers` and `ryft-renderers` | `ryft::renderers` |
 | `checkpoints` (default) | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
 | `object-store`, `zarr` and `zstd` | Object storage, Zarr and Zstandard compression in `ryft-checkpoints` | `ryft::checkpoints` |
 | `cuda` and `rocm` | `ryft-cuda` and `ryft-rocm` | `ryft::cuda` and `ryft::rocm` |
@@ -91,11 +96,14 @@ in an XLA program. A platform feature of `ryft`, such as `cuda-13`, selects the 
 
 ## Tools in the Repository
 
-Run `cargo run -p ryft-docs -- check host` to check the guide’s host examples or `cargo test -p ryft-macros-tests` to
-check the macros. Run both commands from the repository root.
+These crates are not published. Run them from the root of a checkout with `cargo run -p <crate>` or
+`cargo test -p <crate>`, as their READMEs describe. The first two are the tools that the root README lists. The other
+two check this guide and the macros.
 
 | Crate | Directory | Purpose | Features |
 |---|---|---|---|
+| [`ryft-experiments`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md) | `crates/ryft-experiments` | End-to-end training and evaluation with Ryft | `safetensors` (default), `zarr`, `performance-benchmarking`, `cutile` and the accelerator features |
+| [`ryft-experimental`](https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md) | `crates/experimental` | Integration tests and benchmarks for GPU kernels | `triton`, `cutile`, `mosaic-gpu`, `cuda-12`, `cuda-13` and `rocm-10` |
 | [`ryft-docs`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-docs/README.md) | `crates/ryft-docs` | Checks, builds, and previews the Ryft guide | |
 | [`ryft-macros-tests`](https://github.com/eaplatanios/ryft/tree/main/crates/ryft-macros-tests) | `crates/ryft-macros-tests` | Tests for Ryft macros | |
 
@@ -124,7 +132,7 @@ enabled by the feature in parentheses. The dependencies point from the integrati
 | `ryft-rocm` | None | `ryft-core`, `ryft-kernels`, `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-mosaic` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-xla-sys` | `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-triton` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-xla-sys` | `ryft-cuda` (`cuda`), `ryft-rocm` (`rocm`), `ryft-pjrt`, `ryft-xla` (`xla`) |
-| `ryft` | `ryft-core`, `ryft-kernels`, `ryft-macros` | The others except `ryft-xla-sys`, through the features above |
+| `ryft` | `ryft-core`, `ryft-kernels`, `ryft-macros` | The others except `ryft-xla-sys`, as well as `ryft-tokenizers` and `ryft-renderers`, through the features above |
 
 Two consequences follow for a project. First, `ryft` with `default-features = false` builds without any native code,
 because none of its three required crates depends on `ryft-xla-sys`. Second, a build that includes `ryft-triton` or

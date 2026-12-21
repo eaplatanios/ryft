@@ -714,14 +714,15 @@ processes. Vary replay order independently, warm up each graph and give each cap
 from the same build to gauge placement effects. Measure ordinary launches with and without live graphs separately, since
 a graph can keep the application's memory pool warm across stream waits.
 
-On the CUDA 13 DGX Spark, select the plugin for the XLA tests and run the [cuTile example][example].
-Set `CUDA_NVCC` to the pinned compiler for the real driver cubin test above.
+On the CUDA 13 DGX Spark, select the plugin before running XLA and cuTile execution tests. Set `CUDA_NVCC` to the pinned
+compiler for the real driver cubin test above.
 
 ```sh
 RYFT_TEST_EXECUTION_PLATFORM=cuda-13 \
   cargo test -p ryft-cuda --features cutile,cuda-13 --lib xla::
-RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidia/cu13/bin/tileiras" \
-  cargo run -p ryft --features cutile,cuda-13 --example kernels_cutile
+RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
+  RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidia/cu13/bin/tileiras" \
+  cargo test -p ryft-experimental --features cutile,cuda-13 --lib kernels::cutile:: -- --test-threads=1
 ```
 
 [guide]: https://platanios.ai/ryft/

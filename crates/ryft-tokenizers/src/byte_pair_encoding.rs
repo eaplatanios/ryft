@@ -1,0 +1,213 @@
+//! Match literal token strings and decode UTF-8 incrementally for both byte pair encoding (BPE) tokenizers.
+//! The Tekken tokenizer also uses this module to merge symbols by rank.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::str::from_utf8;
+
+use aho_corasick::{AhoCorasick, MatchKind};
+
+use crate::{TokenId, TokenizerError};
+
+/// BPE merge of a pair of adjacent tokens.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct Merge {
+    /// Priority of this merge, where lower ranks merge first.
+    rank: usize,
+
+    /// Identifier of the token that this merge produces.
+    id: TokenId,
+}
+
+impl Merge {
+    /// Creates a [`Merge`] with priority `rank` that produces the token with identifier `id`.
+    pub(super) fn new(rank: usize, id: TokenId) -> Self {
+        Self { rank, id }
+    }
+}
+
+/// Applies `merges`, keyed by the pair of token identifiers that they merge, to the symbols of a piece and appends its
+/// final identifiers to `tokens`. The adjacent pair with the lowest rank merges first, and the leftmost pair wins ties.
+pub(super) fn apply_merges(
+    merges: &HashMap<(TokenId, TokenId), Merge>,
+    mut symbols: Vec<TokenId>,
+    tokens: &mut Vec<TokenId>,
+) {
+    // Fewer than two symbols have no pair to merge, which is the common case of a piece that is a single character.
+    if symbols.len() < 2 {
+        tokens.extend(symbols);
+        return;
+    }
+
+    // The symbols form a doubly linked list so that merging two of them takes constant time, and a heap orders the
+    // candidate merges by rank and then by position. Entries whose pair changed after they were queued are stale and
+    // skipped, which is detected by looking the current pair up again.
+    let count = symbols.len();
+    let mut previous = (0..count).map(|position| position.checked_sub(1)).collect::<Vec<_>>();
+    let mut next = (0..count).map(|position| Some(position + 1).filter(|next| *next < count)).collect::<Vec<_>>();
+    let mut consumed = vec![false; count];
+    let mut queue = BinaryHeap::new();
+    for position in 1..count {
+        if let Some(merge) = merges.get(&(symbols[position - 1], symbols[position])) {
+            queue.push(Reverse((merge.rank, position - 1, merge.id)));
+        }
+    }
+
+    while let Some(Reverse((rank, position, id))) = queue.pop() {
+        if consumed[position] {
+            continue;
+        }
+
+        let Some(right) = next[position] else {
+            continue;
+        };
+
+        match merges.get(&(symbols[position], symbols[right])) {
+            Some(merge) if merge.rank == rank && merge.id == id => {}
+            _ => continue,
+        }
+
+        symbols[position] = id;
+        consumed[right] = true;
+        next[position] = next[right];
+        if let Some(following) = next[right] {
+            previous[following] = Some(position);
+        }
+
+        if let Some(left) = previous[position]
+            && let Some(merge) = merges.get(&(symbols[left], symbols[position]))
+        {
+            queue.push(Reverse((merge.rank, left, merge.id)));
+        }
+
+        if let Some(following) = next[position]
+            && let Some(merge) = merges.get(&(symbols[position], symbols[following]))
+        {
+            queue.push(Reverse((merge.rank, position, merge.id)));
+        }
+    }
+
+    // The first symbol is never merged into its left neighbor, so the list always starts at position 0.
+    let mut position = Some(0);
+    while let Some(current) = position {
+        tokens.push(symbols[current]);
+        position = next[current];
+    }
+}
+
+/// Appends the text determined by the pending UTF-8 `bytes` to `text` and keeps only a trailing incomplete character in
+/// `bytes`. Invalid sequences become `U+FFFD` as in [`String::from_utf8_lossy`], so appending the lossy decoding of the
+/// bytes that remain at the end yields the lossy decoding of the entire byte sequence.
+pub(super) fn push_complete_utf8(bytes: &mut Vec<u8>, text: &mut String) {
+    let mut remaining = bytes.as_slice();
+    loop {
+        match from_utf8(remaining) {
+            Ok(valid) => {
+                text.push_str(valid);
+                bytes.clear();
+                break;
+            }
+            Err(error) => {
+                text.push_str(from_utf8(&remaining[..error.valid_up_to()]).unwrap());
+                remaining = &remaining[error.valid_up_to()..];
+                let Some(length) = error.error_len() else {
+                    bytes.drain(..bytes.len() - remaining.len());
+                    break;
+                };
+                text.push(char::REPLACEMENT_CHARACTER);
+                remaining = &remaining[length..];
+            }
+        }
+    }
+}
+
+/// Builds a matcher for the literal token strings in `contents`, or returns [`None`] for an empty list. Each match
+/// identifies the token by its index in `contents`. If construction fails, `path` identifies the field of the tokenizer
+/// definition that supplied the strings.
+///
+/// The tokenizer matches the longest token at the earliest position and applies BPE to the gaps between matches.
+/// For example, with tokens `<a>` and `<a>!`, the matcher finds `<a>!` and then `<a>` in `x<a>!<a>`.
+pub(super) fn literal_token_matcher(
+    contents: &[impl AsRef<str>],
+    path: &str,
+) -> Result<Option<AhoCorasick>, TokenizerError> {
+    if contents.is_empty() {
+        return Ok(None);
+    }
+
+    AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(contents.iter().map(AsRef::as_ref))
+        .map(Some)
+        .map_err(|error| TokenizerError::UnsupportedDefinition {
+            message: format!("failed to build the literal token matcher for `{path}`: {error}"),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn test_apply_merges() {
+        // Tokens 0 and 1 are `a` and `b`. Token 2 is `ab`, token 3 is `aa`, and token 4 is `aab`.
+        let merges = HashMap::from([
+            ((0, 1), Merge::new(0, 2)),
+            ((0, 0), Merge::new(1, 3)),
+            ((3, 1), Merge::new(2, 4)),
+            ((0, 2), Merge::new(2, 4)),
+        ]);
+
+        // A piece of fewer than two symbols has nothing to merge.
+        let mut tokens = Vec::new();
+        apply_merges(&merges, Vec::new(), &mut tokens);
+        apply_merges(&merges, vec![0], &mut tokens);
+        assert_eq!(tokens, vec![0]);
+
+        // The lowest rank merges first, so `aab` becomes `a ab` and then `aab` through the second split.
+        let mut tokens = Vec::new();
+        apply_merges(&merges, vec![0, 0, 1], &mut tokens);
+        assert_eq!(tokens, vec![4]);
+
+        // The leftmost pair wins ties, and merged symbols cannot merge again with a consumed neighbor.
+        let mut tokens = vec![7];
+        apply_merges(&merges, vec![0, 0, 0], &mut tokens);
+        assert_eq!(tokens, vec![7, 3, 0]);
+    }
+
+    #[test]
+    fn test_push_complete_utf8() {
+        let mut bytes = "aé".as_bytes().to_vec();
+        let mut text = String::new();
+        push_complete_utf8(&mut bytes, &mut text);
+        assert_eq!((text.as_str(), bytes.as_slice()), ("aé", [].as_slice()));
+
+        // An incomplete trailing character stays pending, and invalid bytes become replacement characters.
+        let mut bytes = vec![b'a', 0xff, b'b', 0xc3];
+        let mut text = String::new();
+        push_complete_utf8(&mut bytes, &mut text);
+        assert_eq!((text.as_str(), bytes.as_slice()), ("a\u{fffd}b", [0xc3].as_slice()));
+
+        // Complete the pending character and leave the start of the next one for the following chunk.
+        bytes.extend_from_slice(&[0xa9, 0xe2]);
+        push_complete_utf8(&mut bytes, &mut text);
+        assert_eq!((text.as_str(), bytes.as_slice()), ("a\u{fffd}bé", [0xe2].as_slice()));
+    }
+
+    #[test]
+    fn test_literal_token_matcher() {
+        let contents = ["<a>", "<a>!", "[a]", "<|é|>"];
+        assert!(matches!(literal_token_matcher(&contents[..0], "tokens"), Ok(None)));
+
+        // The contents match literally, so `[a]` is not a character class and `|` does not separate alternatives.
+        let matcher = literal_token_matcher(&contents, "tokens").unwrap().unwrap();
+        let text = "x<a>!<a>a[a]<|é|>";
+        let matches = matcher
+            .find_iter(text)
+            .map(|found| (found.pattern().as_usize(), &text[found.range()]))
+            .collect::<Vec<_>>();
+        assert_eq!(matches, vec![(1, "<a>!"), (0, "<a>"), (2, "[a]"), (3, "<|é|>")]);
+    }
+}

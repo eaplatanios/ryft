@@ -1,19 +1,24 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/experimental",
     "crates/ryft",
     "crates/ryft-core",
     "crates/ryft-cuda",
     "crates/ryft-checkpoints",
     "crates/ryft-docs",
+    "crates/ryft-experiments",
     "crates/ryft-kernels",
     "crates/ryft-macros",
     "crates/ryft-macros-tests",
     "crates/ryft-mlir",
+    "crates/ryft-models",
     "crates/ryft-mosaic",
     "crates/ryft-optimizers",
     "crates/ryft-pjrt",
+    "crates/ryft-renderers",
     "crates/ryft-rocm",
+    "crates/ryft-tokenizers",
     "crates/ryft-triton",
     "crates/ryft-xla",
     "crates/ryft-xla-sys",
@@ -39,27 +44,34 @@ include = [
 ]
 
 [workspace.dependencies]
+ryft = { path = "crates/ryft", version = "0.0.4", default-features = false }
 ryft-checkpoints = { path = "crates/ryft-checkpoints", version = "0.0.1", default-features = false }
 ryft-core = { path = "crates/ryft-core", version = "0.0.4", default-features = false }
 ryft-cuda = { path = "crates/ryft-cuda", version = "0.0.1", default-features = false }
 ryft-kernels = { path = "crates/ryft-kernels", version = "0.0.2", default-features = false }
 ryft-macros = { path = "crates/ryft-macros", version = "0.0.4", default-features = false }
 ryft-mlir = { path = "crates/ryft-mlir", version = "0.0.4", default-features = false }
+ryft-models = { path = "crates/ryft-models", version = "0.0.1", default-features = false }
 ryft-mosaic = { path = "crates/ryft-mosaic", version = "0.0.1", default-features = false }
 ryft-optimizers = { path = "crates/ryft-optimizers", version = "0.0.1", default-features = false }
 ryft-pjrt = { path = "crates/ryft-pjrt", version = "0.0.4", default-features = false }
+ryft-renderers = { path = "crates/ryft-renderers", version = "0.0.1", default-features = false }
 ryft-rocm = { path = "crates/ryft-rocm", version = "0.0.1", default-features = false }
+ryft-tokenizers = { path = "crates/ryft-tokenizers", version = "0.0.1", default-features = false }
 ryft-triton = { path = "crates/ryft-triton", version = "0.0.1", default-features = false }
 ryft-xla = { path = "crates/ryft-xla", version = "0.0.2", default-features = false }
 ryft-xla-sys = { path = "crates/ryft-xla-sys", version = "0.0.4", default-features = false }
+aho-corasick = "1.1.4"
 anyhow = "1.0.105"
 approx = "0.7.0"
 bindgen = "0.73.2"
+bitcannon = "0.1.0"
 convert_case = "0.12.0"
 cutile-ir = "=0.5.1"
 dirs = "7.0.0"
 dyn-eq = "0.1.4"
 dyn-hash = "1.0.0"
+fancy-regex = "0.21.0"
 flate2 = "1.1.11"
 futures = "0.3.34"
 futures-util = "0.3.34"
@@ -99,6 +111,8 @@ syn = { version = "3.0.10", features = [
 tar = "0.4.46"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tk-convert = "0.1.0"
+tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt"] }
 toml = { version = "1.0.3", features = ["preserve_order"] }
 trybuild = "1.0.127"

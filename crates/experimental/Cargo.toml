@@ -1,0 +1,40 @@
+[package]
+name = "ryft-experimental"
+version = "0.1.0"
+readme = "README.md"
+publish = false
+
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+categories.workspace = true
+license.workspace = true
+
+[dependencies]
+ryft-triton = { workspace = true, optional = true, features = ["cuda", "rocm", "xla"] }
+ryft-rocm = { workspace = true, optional = true }
+
+[dev-dependencies]
+hex.workspace = true
+indoc.workspace = true
+pretty_assertions.workspace = true
+ryft.workspace = true
+ryft-core.workspace = true
+ryft-cuda = { workspace = true, features = ["xla"] }
+ryft-kernels.workspace = true
+ryft-mlir.workspace = true
+ryft-mosaic = { workspace = true, features = ["xla"] }
+ryft-pjrt.workspace = true
+ryft-xla.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[features]
+triton = ["dep:ryft-triton", "dep:ryft-rocm"]
+cutile = ["ryft-cuda/cutile"]
+default = []
+cuda-12 = ["ryft-pjrt/cuda-12", "ryft-cuda/cuda-12"]
+cuda-13 = ["ryft-pjrt/cuda-13", "ryft-cuda/cuda-13"]
+rocm-10 = ["dep:ryft-rocm", "ryft-pjrt/rocm-10", "ryft-rocm/rocm-10"]
+mosaic-gpu = []

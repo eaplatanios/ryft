@@ -148,6 +148,8 @@ check that the mask selects just the decay term and that the learning rate appli
 - To resume an optimization run, save the parameters and the optimizer state together, as [saving and loading named
   values][checkpoints-named-values] in `ryft-checkpoints` describes. The state is a parameterized structure, so the
   checkpoint stores each running average and step count under its own path.
+- The [Inkling 2 training binary][training] in the Ryft repository trains a text decoder with AdamW and
+  `with_weight_decay(0.0)`. Its first step compiles the whole training step with XLA.
 
 [adamw]: https://docs.rs/crate/ryft-optimizers/latest/source/src/optimizers/adam.rs
 [adjustable]:
@@ -162,6 +164,7 @@ check that the mask selects just the decay term and that the learning rate appli
 [combinators]: https://docs.rs/ryft-optimizers/latest/ryft_optimizers/combinators/
 [composition]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/optimizers/composition.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
+[training]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/src/bin/inkling_2_training.rs
 
 #### License
 

@@ -190,7 +190,7 @@ during launch and cleanup, including session teardown.
 `ryft-triton` supports CUDA compute capabilities `8.0`, `10.0` and `12.1` and ROCm processors `gfx90a` and `gfx942`.
 The HIP launcher can also load prebuilt `gfx908` images, but the compiler rejects that target before native lowering.
 
-The GPU adapter checks distinguish IR verification, native compilation and execution against numerical
+The [GPU adapter checks][results] distinguish IR verification, native compilation and execution against numerical
 references. The table summarizes earlier results, including inspection of `gfx908` code objects. See [Verification and
 Examples](#verification-and-examples) for the commands and their hardware requirements.
 
@@ -307,9 +307,9 @@ it ignores comments and whitespace between Rust tokens. Changes to literal conte
 change the digest. The configuration contains no executable hash or subprocess protocol.
 
 Triton accepts one to eight pipeline stages and defaults to two. It rejects an explicit buffering depth and ignores
-`KernelSchedule::with_producer_warps`, which requests dedicated copy warps. To compare schedules, try one and three
-stages alongside the default. Use `Options::default().with_warp_count(8)?` with the default schedule to request eight
-warps per program instead of four.
+`KernelSchedule::with_producer_warps`, which requests dedicated copy warps. The [schedule comparison][schedules] tries
+one and three stages alongside the default. It also tries `Options::default().with_warp_count(8)?` with the default
+schedule to request eight warps per program instead of four.
 
 The schema stays at version 1 until the first release. Restoration checks the contents of each record, including all
 limits. Regenerate incompatible records from earlier builds along with any ahead-of-time (AOT) bundles and tuning
@@ -346,7 +346,9 @@ can serve a kernel cache hit, but a miss requires a compiler that can build the 
 
 ## Verification and Examples
 
-Run the following commands from the root of a Ryft checkout.
+Run the following commands from the root of a Ryft checkout. The integration tests in `ryft-experimental` use the
+`#[kernel]` definitions for vector addition, summation and matrix multiplication in
+`crates/experimental/src/kernels/mod.rs`. They compare the outputs with independent numerical references.
 
 ### Host Checks
 
@@ -372,6 +374,47 @@ RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --f
 To run these two tests with a ROCm archive, set `RYFT_XLA_SYS_ARCHIVE` to its path and replace `--features cuda-13,rocm`
 with `--features rocm`. Compiling code objects and inspecting their metadata does not verify execution on AMD hardware.
 
+The following test compiles a masked vector addition for `gfx90a` and `gfx942` and a whole-array IEEE dot product for
+`gfx942`. It validates each HSACO artifact with `ryft-rocm` and checks how much dynamic shared memory it needs.
+
+```sh
+RYFT_RUN_TRITON_COMPILER_TESTS=1 cargo test -p ryft-experimental --lib \
+  --features triton,cuda-13 kernels::triton::test_compiler_on_rocm -- --nocapture
+```
+
+With both compiler targets available, `RYFT_RUN_TRITON_COMPILER_TESTS=1` also enables
+`kernels::precision::test_f16_compiler` for CUDA compute capability `12.1` and AMD `gfx942` without either device.
+
+### GPU Execution
+
+On a CUDA 13 machine with a compatible GPU and native archive, run the Triton integration tests. They cover partial
+tiles, IEEE input precision and batching. They also restore an executable in a fresh session and load an AOT bundle
+without invoking the compiler.
+
+```sh
+RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
+  --features triton,cuda-13 kernels::triton:: -- --nocapture --test-threads=1
+```
+
+The CUDA precision test exercises a masked `F16` matrix product and padded reductions. This test and its ROCm
+counterpart reject a bundle binding for the wrong architecture and compare the reloaded executable's output byte for
+byte with the original result.
+
+```sh
+RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
+  --features triton,cuda-13 kernels::precision::test_f16_on_cuda -- --nocapture --test-threads=1
+```
+
+The [ROCm XLA adapter][rocm-adapter] accepts only `F32` buffers, so the AMD test adds two masked `F32` vectors.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_command_buffer= RYFT_PJRT_RUN_ROCM_KERNELS=1 cargo test -p ryft-experimental --lib \
+  --features triton,rocm-10 kernels::precision::test_f32_on_rocm -- --nocapture --test-threads=1
+```
+
+The separate `kernels::tuning::test_triton_on_cuda` test compares schedules with one and two stages. It waits for each
+numerical result and includes host readback in its timings. Those timings cannot rank different backends.
+
 [cuda-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#xla-integration
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [diagnostics]:
@@ -380,12 +423,14 @@ with `--features rocm`. Compiling code objects and inspecting their metadata doe
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#using-a-generic-helper-in-a-runtime-loop
 [guide]: https://platanios.ai/ryft/
 [guide-triton]: https://platanios.ai/ryft/kernels/triton.html
+[results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
 [rocm-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#xla-integration
 [rocm-contract]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#native-source-contract
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
 [ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
+[schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
 [xla-sys-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#native-triton-compiler
 
 #### License
