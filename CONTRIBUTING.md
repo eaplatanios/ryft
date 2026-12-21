@@ -177,18 +177,32 @@ name that `cargo release` gives by default. Every package declares the same mini
 the root [`Cargo.toml`](Cargo.toml), which is the minor version of the pinned toolchain in
 [`rust-toolchain.toml`](rust-toolchain.toml). No older toolchain is tested, so raise it together with that file.
 
-A package that crates.io does not have yet can only be published with an API token. The first release of such a
-package uses a token that is limited to publishing the Ryft packages and expires soon after. Once the package exists,
-set up Trusted Publishing for it on crates.io and revoke the token.
+The packages are published with crates.io Trusted Publishing. crates.io exchanges the identity of the publishing run
+for a token that lasts for one job, so the repository stores no credential. `preflight` reports which packages
+crates.io does not have at all, and the publishing job picks its credentials from that:
+
+- **Every package of the release exists on crates.io.** The job publishes with Trusted Publishing and reads no secret.
+- **The release adds a package.** Trusted Publishing cannot create a package, so the job publishes every package of
+  that run with the `CARGO_REGISTRY_TOKEN` secret instead, and fails before publishing anything when the secret is
+  missing.
 
 **One-time setup** (repository settings, done by the owner):
 
-- Create a crates.io API token with the `publish-new` and `publish-update` scopes, limited to the crate patterns
-  `ryft` and `ryft-*`, with a short expiry.
 - Create the environment `crates-io` under Settings, Environments, with the owner as a required reviewer and a
   deployment rule that admits only tags matching `v*`.
-- Add the token to that environment as the secret `CARGO_REGISTRY_TOKEN`, not as a repository secret. Only the
-  publishing step of `publish-crates` reads it.
+- For each published package, open its Settings on crates.io, then Trusted Publishing, and add a GitHub publisher with
+  the repository owner and name, the workflow filename `release.yaml` and the environment `crates-io`. A package
+  without that entry cannot be published by a release that uses Trusted Publishing.
+
+**Before a release that adds a package:**
+
+- Create a crates.io API token with the `publish-new` and `publish-update` scopes, limited to the crate patterns
+  `ryft` and `ryft-*`, with a short expiry.
+- Add the token to the `crates-io` environment as the secret `CARGO_REGISTRY_TOKEN`, not as a repository secret. Only
+  the publishing step of `publish-crates` reads it.
+- Give the package its entry in [`docs/api.toml`](docs/api.toml), its docs.rs metadata and its `CHANGELOG.md` like
+  the other packages. The release workflow reads the packages from `cargo metadata` and lists none by name.
+- After the release, add the Trusted Publishing entry to the new package, revoke the token and delete the secret.
 
 **Irreversible steps.** A version published to crates.io can never be changed, deleted or published again, only
 yanked (see [Yanking a Release](#yanking-a-release)). A pushed tag that a published version or release names must never
@@ -227,7 +241,8 @@ before the approval of the `crates-io` environment can be repeated freely.
    After `preflight` and `stage` pass again, `publish-crates` waits for the owner's approval of the environment. It
    checks out the tag, checks the package tags again, packages the versions that crates.io does not have and requires
    each archive to match the one that `stage` checked, and then publishes them with `cargo publish --no-verify` in
-   dependency order. A re-run publishes only the versions that are still missing. crates.io allows only a few new
+   dependency order, with Trusted Publishing or with the token as described above. A re-run publishes only the
+   versions that are still missing and keeps the credentials of the first attempt. crates.io allows only a few new
    crates in a short time, so the job waits and retries when it answers 429. `release-assets` then creates the
    `v<version>` release, attaches `ryft-guide-v<version>.tar.gz` and `ryft-api-reference-v<version>.tar.gz` with their
    `.sha256` files, and downloads them again without a token to compare their digests.
