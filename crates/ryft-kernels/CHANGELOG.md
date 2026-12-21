@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.2] - 2026-12-21
+
 ### Added
 
 - Added `KernelCompilerReport` and `KernelSetting` to inspect compiler decisions and require individual settings.

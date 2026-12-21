@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+## [0.0.4] - 2026-12-21
+
 ### Added
 
 - Added `ryft::checkpoints`, which re-exports the new `ryft-checkpoints` crate.
