@@ -164,7 +164,8 @@ released guides the site retains.
 ### Cutting a Release
 
 The release tag is `v<version>`, where `<version>` is the version of the `ryft` package. `ryft-docs build --release`
-refuses any other tag. The tooling checks and builds a release, and no workflow publishes one yet.
+refuses any other tag. The workflow [Release](.github/workflows/release.yaml) checks, builds and publishes a release.
+It never creates a tag, a branch or a commit. The owner makes the release commit and every tag.
 
 Each package has its own version. A package that has never been published starts at `0.0.1`. A release raises the
 patch version of each package that crates.io already has, and the requirements between the packages in
@@ -180,30 +181,78 @@ A package that crates.io does not have yet can only be published with an API tok
 package uses a token that is limited to publishing the Ryft packages and expires soon after. Once the package exists,
 set up Trusted Publishing for it on crates.io and revoke the token.
 
+**One-time setup** (repository settings, done by the owner):
+
+- Create a crates.io API token with the `publish-new` and `publish-update` scopes, limited to the crate patterns
+  `ryft` and `ryft-*`, with a short expiry.
+- Create the environment `crates-io` under Settings, Environments, with the owner as a required reviewer and a
+  deployment rule that admits only tags matching `v*`.
+- Add the token to that environment as the secret `CARGO_REGISTRY_TOKEN`, not as a repository secret. Only the
+  publishing step of `publish-crates` reads it.
+
+**Irreversible steps.** A version published to crates.io can never be changed, deleted or published again, only
+yanked (see [Yanking a Release](#yanking-a-release)). A pushed tag that a published version or release names must never
+move. The assets of a `v<version>` release must never be replaced, and the workflow never replaces them. Everything
+before the approval of the `crates-io` environment can be repeated freely.
+
 1. Prepare the release commit on `main` with the package versions of the release. Chapter text that differs between
    the guides goes into `<!-- edition: development -->` and `<!-- edition: release -->` blocks, which
-   [`crates/ryft-docs/README.md`](crates/ryft-docs/README.md#build-a-release-book) describes.
-2. Run the workflow [Release](.github/workflows/release.yaml) from the Actions tab with the tag and `publish` left off.
+   [`crates/ryft-docs/README.md`](crates/ryft-docs/README.md#build-a-release-book) describes. The commit must contain
+   the release workflow that will publish it, because a publishing run uses the workflow of the tag.
+2. Run a dry run from `main`, with `publish` left off:
+
+   ```sh
+   gh workflow run release.yaml --ref main -f tag=v<version>
+   ```
+
    Its `preflight` job checks that the commit is on `main` and passed both pull request workflows, that the tag names
-   the version of `ryft`, that the requirements between the packages agree, which versions crates.io already has and
-   that the native archives download without a token. Its `stage` job packages every crate, documents each one alone as
-   docs.rs would, compares the versions that crates.io already has byte for byte, builds the release guide, runs the
-   guide's `host` recipes against a staged registry and uploads `staged-release-<tag>` with the digests in its outputs.
-   Before the tag exists, the run checks the head of `main` and builds the guide as a preview. The same checks run
-   locally with `check api --docs-rs --release-preview`, `build --release-preview --docs-rs-dir <work>/api/docs-rs/doc`
-   and `check install host --registry <work>/api/docs-rs/registry`.
-3. Publishing the crates, pushing the tag and attaching the release assets are not automated yet, and the workflow
-   fails when `publish` is on. The site expects `ryft-guide-v<version>.tar.gz` and
-   `ryft-api-reference-v<version>.tar.gz`, each with its `.sha256` file, on the `v<version>` release.
-4. Open a pull request that adds the version to the top of `docs/versions.toml` with the SHA-256 digest of its guide
-   bundle. [`docs.yaml`](.github/workflows/docs.yaml) downloads the bundle from the release, and the build fails when
-   its digest differs or when it was built as a preview. Once the pull request is on `main`, the next deployment carries
-   the released guide.
+   the version of `ryft`, that the requirements between the packages agree, which versions crates.io already has, that
+   each package to publish has its tag at the released commit and that the native archives download without a token.
+   Its `stage` job packages every crate, documents each one alone as docs.rs would, compares the versions that crates.io
+   already has byte for byte, builds the release guide, runs the guide's `host` recipes against a staged registry and
+   uploads `staged-release-<tag>` with the digests in its outputs. Before the tag exists, the run checks the head of
+   `main` and builds the guide as a preview. The same checks run locally with `check api --docs-rs --release-preview`,
+   `build --release-preview --docs-rs-dir <work>/api/docs-rs/doc` and
+   `check install host --registry <work>/api/docs-rs/registry`.
+3. Tag the release commit and push the tags: `v<version>` for `ryft`, and `<package>-v<version>` for every other
+   package whose version crates.io does not have yet, all at the same commit. Repeat the dry run once the tags exist,
+   which then checks the tagged commit as the release.
+4. Start the publishing run from the tag itself. The `crates-io` environment admits only runs started from a `v*` tag,
+   and `preflight` rejects a publishing run that started from any other ref or for a tag that does not exist:
+
+   ```sh
+   gh workflow run release.yaml --ref v<version> -f tag=v<version> -f publish=true
+   ```
+
+   After `preflight` and `stage` pass again, `publish-crates` waits for the owner's approval of the environment. It
+   checks out the tag, checks the package tags again, packages the versions that crates.io does not have and requires
+   each archive to match the one that `stage` checked, and then publishes them with `cargo publish --no-verify` in
+   dependency order. A re-run publishes only the versions that are still missing. crates.io allows only a few new
+   crates in a short time, so the job waits and retries when it answers 429. `release-assets` then creates the
+   `v<version>` release, attaches `ryft-guide-v<version>.tar.gz` and `ryft-api-reference-v<version>.tar.gz` with their
+   `.sha256` files, and downloads them again without a token to compare their digests.
+5. Wait for `verify-registry`. It waits until the sparse index of crates.io serves every released version, runs the
+   guide's `host` recipes in fresh projects that resolve the released versions from crates.io, and waits up to three
+   hours for docs.rs to build every released version. When docs.rs takes longer or the job fails for another reason
+   after the crates are out, check the release again later without publishing anything, from any ref:
+
+   ```sh
+   gh workflow run release.yaml --ref main -f tag=v<version> -f verify-only=true
+   ```
+
+6. Once `verify-registry` passes, its job summary shows the `docs/versions.toml` entry of the release. Open a pull
+   request that adds it to the top of `docs/versions.toml`. [`docs.yaml`](.github/workflows/docs.yaml) downloads the
+   bundle from the release, and the build fails when its digest differs or when it was built as a preview. Once the
+   pull request is on `main`, the next deployment carries the released guide. A released guide is deployed only after
+   docs.rs has built its packages, because its API links lead there.
 
 ### What Must Never Happen
 
-- **Publishing from a laptop.** Crates, release tags and release assets come only from a workflow.
-  [`release.toml`](release.toml) sets `publish = false` and `push = false`, so a local `cargo release` does neither.
+- **Publishing from a laptop.** Crates and release assets come only from the release workflow, and only the owner
+  creates and pushes release tags. [`release.toml`](release.toml) sets `publish = false` and `push = false`, so a local
+  `cargo release` neither publishes nor pushes.
+- **Moving or deleting a release tag.** Each published version names the commit of its tag, and a publishing run
+  checks the tags before it publishes anything.
 - **Deleting a `ryft-xla-sys-<XLA commit>` release or its assets.** Every published version of `ryft-xla-sys`
   downloads its native archives from the release of its XLA commit. Without them, each build from crates.io falls back
   to building XLA from source.

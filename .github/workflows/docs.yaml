@@ -207,7 +207,7 @@ jobs:
 
   # This check only depends on jobs that run for every pull request. Deployment has its own prerequisites below.
   passed:
-    name: Docs passed
+    name: Docs Passed
     if: ${{ always() }}
     needs: [check-host, check-xla-cpu, check-guide-and-api]
     runs-on: ubuntu-24.04
