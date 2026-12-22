@@ -22,9 +22,10 @@ pub trait MemoryLoweringExtension {
     /// Lowers one staged [`TransferToMemoryOperation`](ryft_core::TransferToMemoryOperation)
     /// to the `stablehlo.custom_call @annotate_device_placement` annotation that the XLA
     /// `ConvertMemoryPlacementToInternalAnnotations` and
-    /// [`HostOffloader`](https://openxla.org/xla/tools_and_passes/host_offloading) passes legalize into copies
-    /// annotated with memory spaces. The annotation uses API version 1, `has_side_effect = true`, an empty
-    /// `backend_config`, and the destination kind in `_xla_buffer_placement` inside `mhlo.frontend_attributes`.
+    /// [`HostOffloader`](https://github.com/openxla/xla/blob/main/xla/hlo/transforms/host_offloader.h)
+    /// passes legalize into copies annotated with memory spaces. The annotation uses API version 1,
+    /// `has_side_effect = true`, an empty `backend_config`, and the destination kind in `_xla_buffer_placement`
+    /// inside `mhlo.frontend_attributes`.
     ///
     /// These constraints are retained on CPU as well, because reference arrays only retag their types, but native
     /// arrays must honor the requested physical placement on every platform. The current XLA offloading pass treats

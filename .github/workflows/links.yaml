@@ -1,0 +1,37 @@
+name: Check External Links
+
+# Checks each week that the external links of the guide, the READMEs and the other documentation still work. Other sites
+# change without a commit here, so this check stays out of the workflows that pull requests and deployments wait for.
+# `CONTRIBUTING.md` describes when to start it by hand.
+
+on:
+  schedule:
+    - cron: "17 14 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-links:
+    name: Check External Links
+    # A fork would otherwise run the schedule as well.
+    if: ${{ github.event_name != 'schedule' || github.repository == 'eaplatanios/ryft' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Test the Link Check
+        shell: bash
+        run: bash .github/scripts/check_external_links_test.sh
+
+      - name: Check External Links
+        shell: bash
+        run: bash .github/scripts/check_external_links.sh

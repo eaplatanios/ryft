@@ -1,0 +1,30 @@
+title: Sharding is part of an array's type
+footer: Excerpt from the Meshes and Sharded Arrays chapter of the guide. CI runs it on four CPU devices.
+
+===== rust
+// Arrange four devices in a 2x2 mesh.
+let session = Session::new()?;
+let mesh = session.mesh([
+    MeshAxis::new("x", 2, MeshAxisType::Explicit)?,
+    MeshAxis::new("y", 2, MeshAxisType::Auto)?,
+])?;
+let logical_mesh = mesh.logical_mesh().clone();
+
+// Split the rows of a 4x2 matrix along `x` and place it on the mesh.
+let matrix = Array::matrix(4, 2, (0..8).map(|i| i as f32).collect())?;
+let rows = Sharding::new(
+    logical_mesh.clone(),
+    vec![
+        ShardingDimension::sharded(["x"]),
+        ShardingDimension::replicated(),
+    ],
+)?;
+let placement = Placement::new(mesh.clone(), rows)?;
+let placed =
+    session.place(matrix.clone(), PlacementOptions::to(placement))?;
+===== prints
+type = f32[4, 2][sharding={mesh<['x'=2:explicit, 'y'=2:auto]>, [{'x'}, {}]}]
+device 0: shape = [2, 2], values = [0.0, 1.0, 2.0, 3.0]
+device 1: shape = [2, 2], values = [0.0, 1.0, 2.0, 3.0]
+device 2: shape = [2, 2], values = [4.0, 5.0, 6.0, 7.0]
+device 3: shape = [2, 2], values = [4.0, 5.0, 6.0, 7.0]

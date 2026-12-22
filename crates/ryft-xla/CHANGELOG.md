@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added the lowering of `TriangularSolveOperation` to `stablehlo.triangular_solve`.
+- Added the lowering of `CholeskyOperation` to `stablehlo.cholesky`.
+- Added the lowering of `QrOperation` to XLA's Householder custom calls. Each device decomposes only its own matrices
+  when the mesh axes of its type split the batch evenly.
+
 ## [0.0.2] - 2026-12-21
 
 ### Added

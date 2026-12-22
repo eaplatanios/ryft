@@ -10,7 +10,7 @@ use ryft_core::{
     AbsOperation, Accuracy as CoreAccuracy, AddOperation, AndOperation, ArgMaxOperation, ArgMinOperation, Array,
     ArrayIrOperation, ArrayOperation, ArrayReferenceTransform, ArrayType, AssertOperation, Atan2Operation,
     AxisIndexOperation, BroadcastLikeOperation, BroadcastOperation, CallOperation, CastOperation, CeilOperation,
-    ClampOperation, CompareOperation, ComplexOperation, CompositeConversion, CompositeOperation,
+    CholeskyOperation, ClampOperation, CompareOperation, ComplexOperation, CompositeConversion, CompositeOperation,
     CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, ConjugateOperation, ConstantOperation,
     ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation, CumulativeOperation, CustomCallOperation,
     DataType, Dimension, DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation,
@@ -24,16 +24,16 @@ use ryft_core::{
     Operation as CoreOperation, OperationProvider, OrOperation, PadOperation, ParallelAllGatherOperation,
     ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation,
     ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation, ParallelVaryOperation,
-    PlaceOperation, PowOperation, PrintOperation, ProgramError, RaggedDotOperation, RealOperation, ReduceOperation,
-    ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessOperation,
+    PlaceOperation, PowOperation, PrintOperation, ProgramError, QrOperation, RaggedDotOperation, RealOperation,
+    ReduceOperation, ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessOperation,
     ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
     ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RemOperation, RematerializeOperation,
     ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation, RsqrtOperation,
     SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation, ScatterReductionKind,
     SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation, SliceOperation,
     SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation, TanOperation, TanhOperation,
-    TransferToMemoryOperation, TransposeOperation, UnavailableCustomRules, UpdateSliceOperation, Value,
-    ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
+    TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, UnavailableCustomRules,
+    UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::dialects::{stable_hlo, tensor};
@@ -68,6 +68,7 @@ pub mod dimensions;
 pub mod dot;
 pub mod exponential;
 pub mod extrema;
+pub mod linear_algebra;
 pub mod logical;
 pub mod manipulation;
 pub mod quantization;
@@ -482,6 +483,10 @@ impl Operation {
             }
             Self::Array(ArrayOperation::ScaledDot(_)) => {
                 // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::TriangularSolve(_) | ArrayOperation::Cholesky(_) | ArrayOperation::Qr(_)) => {
+                // Type inference rejects dynamic extents, so no input of these operations has physical padding.
                 Ok(())
             }
             Self::Array(ArrayOperation::ParallelRaggedAllToAll(_)) => {
@@ -1014,6 +1019,9 @@ impl_from_for_array_operation!(SortOperation);
 impl_from_for_array_operation!(DotOperation);
 impl_from_for_array_operation!(RaggedDotOperation);
 impl_from_for_array_operation!(ScaledDotOperation);
+impl_from_for_array_operation!(TriangularSolveOperation);
+impl_from_for_array_operation!(CholeskyOperation);
+impl_from_for_array_operation!(QrOperation);
 impl_from_for_array_operation!(AxisIndexOperation);
 impl_from_for_array_operation!(ParallelReduceOperation);
 impl_from_for_array_operation!(ParallelVaryOperation);
@@ -1114,6 +1122,9 @@ where
             Self::Dot(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::RaggedDot(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ScaledDot(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::TriangularSolve(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Cholesky(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Qr(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::AxisIndex(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelReduce(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelVary(operation) => operation.lower(context, input_values, input_types, output_types),
@@ -1540,10 +1551,10 @@ mod tests {
         DimensionFromScalarOperation, DimensionOperation, DimensionOperations, DimensionType, DimensionValue,
         DimensionVariable, DivOperation, DomainTracingContext, DotDimensionNumbers, DotsSavable,
         DynamicBroadcastOperation, EffectClass, EffectClasses, EmptyRegionDriver, ErasedOperation, Exp,
-        ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log, LogicalMesh, MaybeZero, Memory, MeshAxis,
-        MeshAxisType, Operation as CoreOperation, OperationPayloadProjection, OrOperation, PRINT_OPERATION_NAME,
-        ParallelReduce, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder, ProgramError,
-        ProjectedContext, RAGGED_DOT_OPERATION_NAME, REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME,
+        ExternalReferenceBinding, FactorKind, FlatProgram, LiftedCustomRules, Log, LogicalMesh, MaybeZero, Memory,
+        MeshAxis, MeshAxisType, Operation as CoreOperation, OperationPayloadProjection, OrOperation,
+        PRINT_OPERATION_NAME, ParallelReduce, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder,
+        ProgramError, ProjectedContext, RAGGED_DOT_OPERATION_NAME, REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME,
         RNG_BIT_GENERATOR_OPERATION_NAME, RaggedDotDimensionNumbers, RandomAlgorithm, ReductionKind,
         ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceDischargeResult,
         ReferenceDischargeTarget, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation,
@@ -1551,9 +1562,9 @@ mod tests {
         RematerializationOptimizationBarrier, RematerializeOperation, ResidualPolicyReference, ResidualZeroProvider,
         Rsqrt, SCATTER_OPERATION_NAME, ScanOperation, ScatterDimensionNumbers, SelectOperation, Shape, ShardMapOptions,
         Sign, Sin, SinOperation, SortDirection, Sqrt, StagingContext, StaticShape, TagOperation, Tanh, Tolerance,
-        Tracer as CoreTracer, TracingContext, TransferToMemoryOperation, TypeError, Typed, TypedProgram, UnreducedKind,
-        ValueProjection, ValueResolution, WhileOperation, XorOperation, ZeroOperation,
-        differentiable_dot_product_attention, rematerialize, shard_map,
+        Tracer as CoreTracer, TracingContext, TransferToMemoryOperation, TriangleKind, TriangularSolveOptions,
+        TypeError, Typed, TypedProgram, UnreducedKind, ValueProjection, ValueResolution, WhileOperation, XorOperation,
+        ZeroOperation, differentiable_dot_product_attention, rematerialize, shard_map,
     };
     use ryft_mlir::Region as MlirRegion;
     use ryft_mlir::dialects::func;
@@ -2507,6 +2518,16 @@ mod tests {
                 true,
             ))
             .validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(
+            Operation::from(TriangularSolveOperation::new(TriangularSolveOptions::new(TriangleKind::Lower)))
+                .validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(Operation::from(CholeskyOperation).validate_data_derived_dimension_use(), Ok(()));
+        assert_eq!(
+            Operation::from(QrOperation::new(FactorKind::Reduced)).validate_data_derived_dimension_use(),
             Ok(()),
         );
         assert_eq!(
