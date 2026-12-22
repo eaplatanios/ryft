@@ -37,7 +37,9 @@ jobs:
         run: |
           XLA_COMMIT_ID=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
           [[ "$XLA_COMMIT_ID" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid XLA commit identifier"; exit 1; }
-          echo "tag=ryft-xla-sys-$XLA_COMMIT_ID" >> "$GITHUB_OUTPUT"
+          XLA_BUILD=$(sed -n 's/^XLA_BUILD = "\([0-9]*\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
+          [[ "$XLA_BUILD" =~ ^[1-9][0-9]*$ ]] || { echo "invalid XLA build number"; exit 1; }
+          echo "tag=ryft-xla-sys-$XLA_COMMIT_ID-$XLA_BUILD" >> "$GITHUB_OUTPUT"
       - name: Verify Release Tag Points to Build Source
         if: ${{ !inputs.verify_published_only }}
         shell: bash

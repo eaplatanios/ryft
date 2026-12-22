@@ -18,6 +18,11 @@ XLA_COMMIT = "81e0dbf11b269cffad51cfc546dab6f078249227"
 
 XLA_SHA256 = "c4c7718897102ca5436bf823fa15746389144d0a5fe9ab5798248b5c27b04456"
 
+# Number of the native build for this `XLA_COMMIT`. The archives are released as
+# `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`. Published crates verify the checksums of their archives,
+# so a build with different contents needs a new number.
+XLA_BUILD = "2"
+
 JAX_COMMIT = "9564ca1d3df0d312cad4346458b8d41ce5204ff7"
 
 JAX_SHA256 = "b19d4509c7c07b7e320ec7fca98e55103498b7665b66d2d6814b555b3f7c0031"
