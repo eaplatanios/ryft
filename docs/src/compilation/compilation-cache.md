@@ -104,7 +104,8 @@ all of them:
 - the mesh and the device assignment, by position where the platform can run an executable on other devices of the
   same kinds,
 - the PJRT platform name and version and the kinds of the devices,
-- the `ryft-xla` package version, the OpenXLA and JAX revisions and the canonical form of `XLA_FLAGS`.
+- the `ryft-xla` package version, the OpenXLA and JAX revisions, the number of the native build and the canonical form
+  of `XLA_FLAGS`.
 
 On CPU, CUDA and ROCm, a change in device IDs alone can still give a persistent hit. The device kinds must match at each
 position in the mesh. When the session loads the executable, PJRT binds it to the devices of the new request. On other
@@ -127,10 +128,10 @@ and filters out diagnostic settings such as the dump path. It also omits the cor
 persistent key. [Configuration Flags](../xla/configuration-flags.md) shows why an override can still cause a miss in
 memory.
 
-Local changes to Ryft can leave the package version and both upstream revisions unchanged. Use a fresh cache directory
-when testing such changes or when you need XLA to compile again. Old entries stay on disk until you delete them or the
-cache evicts them. Set a size limit with `with_max_bytes` to evict old entries automatically. `Session::clear_cache`
-leaves the disk cache intact.
+Local changes to Ryft can leave the package version, both upstream revisions and the build number unchanged. Use a
+fresh cache directory when testing such changes or when you need XLA to compile again. Old entries stay on disk until
+you delete them or the cache evicts them. Set a size limit with `with_max_bytes` to evict old entries automatically.
+`Session::clear_cache` leaves the disk cache intact.
 
 ## Trusted Storage
 

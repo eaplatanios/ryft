@@ -47,6 +47,15 @@ static XLA_COMMIT: LazyLock<&'static str> = LazyLock::new(|| {
         .expect("failed to parse `XLA_COMMIT` from `MODULE.bazel`")
 });
 
+/// Number of the native build for [`XLA_COMMIT`] currently set in [`MODULE.bazel`].
+static XLA_BUILD: LazyLock<&'static str> = LazyLock::new(|| {
+    include_str!("MODULE.bazel")
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("XLA_BUILD = \""))
+        .and_then(|line| line.strip_suffix('"'))
+        .expect("failed to parse `XLA_BUILD` from `MODULE.bazel`")
+});
+
 /// JAX commit currently pinned in [`MODULE.bazel`].
 static JAX_COMMIT: LazyLock<&'static str> = LazyLock::new(|| {
     include_str!("MODULE.bazel")
@@ -1041,6 +1050,7 @@ impl Display for BuildConfiguration {
 
 fn main() {
     println!("cargo::rustc-env=RYFT_XLA_COMMIT={}", *XLA_COMMIT);
+    println!("cargo::rustc-env=RYFT_XLA_BUILD={}", *XLA_BUILD);
     println!("cargo::rustc-env=RYFT_JAX_COMMIT={}", *JAX_COMMIT);
     println!("cargo::rustc-env=RYFT_TRITON_COMMIT={}", *TRITON_COMMIT);
 

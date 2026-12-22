@@ -81,6 +81,10 @@ pub mod triton;
 /// OpenXLA source revision used to build this crate's native XLA and PJRT artifacts.
 pub const XLA_COMMIT: &str = env!("RYFT_XLA_COMMIT");
 
+/// Number of the native build for [`XLA_COMMIT`]. It changes when the artifacts are rebuilt from the same revision with
+/// different contents, for example because of a new patch.
+pub const XLA_BUILD: &str = env!("RYFT_XLA_BUILD");
+
 /// JAX source revision paired with [`XLA_COMMIT`] by this crate's native build.
 pub const JAX_COMMIT: &str = env!("RYFT_JAX_COMMIT");
 
