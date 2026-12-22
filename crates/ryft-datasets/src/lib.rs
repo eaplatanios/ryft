@@ -4,7 +4,7 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-datasets.svg"
 )]
 
-//! Read and transform the examples of a dataset and compute statistics of them.
+//! Read, transform, and shuffle the examples of a dataset and compute statistics of them.
 //!
 //! A [`Dataset`] is a source of examples of any type. [`Dataset::iterate`] reads the examples of one shard in sequence,
 //! starting at the beginning or at a saved position. An [`IndexedDataset`] also has a known length and can load the
@@ -60,6 +60,12 @@
 //!
 //! `map` works for every dataset, including an infinite one. The others need the length of their input.
 //!
+//! # Shuffling
+//!
+//! An [`Order`] decides the sequence in which each epoch visits the examples of an [`IndexedDataset`]. It computes the
+//! example index for any position from a seed and the epoch, without storing a permutation. Refer to the documentation
+//! of the [`orders`] module for more information.
+//!
 //! # Failures
 //!
 //! Reading an example returns a [`DatasetError`] if it cannot be loaded or a function passed to an adapter fails. Wrap
@@ -69,9 +75,11 @@
 pub mod adapters;
 pub mod datasets;
 pub mod errors;
+pub mod orders;
 pub mod statistics;
 
 pub use adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, MappedIterator, SelectedDataset};
 pub use datasets::{Dataset, DatasetIterator, IndexedDataset, IndexedIterator};
 pub use errors::{CustomDatasetError, DatasetError};
+pub use orders::{EpochOrder, Order};
 pub use statistics::ExampleStatistics;
