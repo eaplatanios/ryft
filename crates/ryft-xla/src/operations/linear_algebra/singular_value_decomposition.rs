@@ -53,8 +53,7 @@ impl LowerableOperation for SingularValueDecompositionOperation {
         // has no captures and no effects.
         lower_batch(context, input_values[0], &input_types[0], output_types, |block, input, input_type, _| {
             let (matrix, scale) = lower_scaling(input, input_type, &[rank - 2, rank - 1], block, location)?;
-            let mut program_context =
-                context.with_block(block.clone()).without_shared_functions().with_captured_values(&[]);
+            let mut program_context = context.with_block(*block).without_shared_functions().with_captured_values(&[]);
             trace_decomposition(input_type, self.factors())?.lower_inline(&mut program_context, &[matrix, scale])
         })
     }

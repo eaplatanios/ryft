@@ -106,7 +106,7 @@ fn lower_batch<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         location,
     )?)?;
 
-    Ok(computation.results().map(|result| Ok(result?.as_ref())).collect::<Result<Vec<_>, Error>>()?)
+    computation.results().map(|result| Ok(result?.as_ref())).collect()
 }
 
 /// Lowers a mask with the shape of `type` that is true for the elements of each matrix whose column index is related

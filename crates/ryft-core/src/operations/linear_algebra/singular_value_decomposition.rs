@@ -198,7 +198,7 @@ where
         // The mapped axis becomes the first batch axis, ahead of both matrix axes.
         let input = inputs[0].move_axis(0)?;
         let outputs = self.decompose(input.value())?;
-        outputs.into_iter().map(|output| Ok(ArrayBatch::new(output, input.batch_axis())?)).collect()
+        outputs.into_iter().map(|output| ArrayBatch::new(output, input.batch_axis())).collect()
     }
 }
 
@@ -232,7 +232,7 @@ impl_differentiable_operation! {
                     .into_iter()
                     .map(|output| {
                         let tangent_type = output.r#type().tangent()?;
-                        Ok(DifferentiationDual::new(output, MaybeZero::Zero(tangent_type))?)
+                        DifferentiationDual::new(output, MaybeZero::Zero(tangent_type))
                     })
                     .collect();
             };
@@ -826,7 +826,7 @@ mod tests {
         for (rows, columns) in [(7, 5), (5, 7)] {
             let matrices = matrix_product(&test_matrices(rows, 3), false, &test_matrices(3, columns), false).unwrap();
             let singular_values = check_decomposition(&matrices, 1.0, 1e-13).elements::<f64>().unwrap();
-            for singular_values in singular_values.chunks_exact(5) {
+            for singular_values in singular_values.as_chunks::<5>().0 {
                 assert!(singular_values[2] > 1e-3 && singular_values[3] < 1e-14, "{singular_values:?}");
             }
         }

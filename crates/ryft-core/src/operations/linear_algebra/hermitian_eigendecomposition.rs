@@ -176,7 +176,7 @@ where
         // The mapped axis becomes the first batch axis, ahead of both matrix axes.
         let input = inputs[0].move_axis(0)?;
         let outputs = self.decompose(input.value())?;
-        outputs.into_iter().map(|output| Ok(ArrayBatch::new(output, input.batch_axis())?)).collect()
+        outputs.into_iter().map(|output| ArrayBatch::new(output, input.batch_axis())).collect()
     }
 }
 
@@ -209,7 +209,7 @@ impl_differentiable_operation! {
                     .into_iter()
                     .map(|output| {
                         let tangent_type = output.r#type().tangent()?;
-                        Ok(DifferentiationDual::new(output, MaybeZero::Zero(tangent_type))?)
+                        DifferentiationDual::new(output, MaybeZero::Zero(tangent_type))
                     })
                     .collect();
             };
