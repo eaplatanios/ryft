@@ -9,7 +9,7 @@ use std::{env, thread};
 
 use pretty_assertions::assert_eq;
 
-use ryft_checkpoints::{CheckpointError, FileSystem, LocalFileSystem};
+use ryft_core::{FileSystem, FileSystemError, LocalFileSystem};
 
 /// Waits for the other writer to create a directory. Directory creation signals progress independently of the file
 /// locks under test.
@@ -71,7 +71,7 @@ fn run_writer(directory: &Path, writer: u8) {
                 wait_for(&lost);
             }
             Err(error) => {
-                assert_eq!(error, CheckpointError::Conflict { path: record.display().to_string() });
+                assert_eq!(error, FileSystemError::Conflict { path: record.display().to_string() });
                 expected = [holder + 1, 1 - writer];
                 fs::create_dir(lost).unwrap();
                 wait_for(&won);
