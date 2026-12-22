@@ -23,8 +23,8 @@
     src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
 </p>
 
-`ryft-datasets` reads, transforms, and shuffles training examples of any type and computes statistics of them. A
-`Dataset` can be read in sequence and continue from a saved position, even if it never ends. An `IndexedDataset` also
+`ryft-datasets` reads, transforms, shuffles, and batches training examples of any type and computes statistics of them.
+A `Dataset` can be read in sequence and continue from a saved position, even if it never ends. An `IndexedDataset` also
 has a known length and can load the example at any index. Vectors and slices are datasets, and you can implement the
 traits for your own data.
 
@@ -120,6 +120,43 @@ large dataset needs no list of shuffled indices.
 `Order::Sequential` keeps the order of the dataset. `Order::BlockShuffled` shuffles blocks of consecutive examples and
 then mixes the examples of a few blocks at a time. Use it when loading one example means loading its whole block, as
 with compressed or remote files.
+
+## Planning Batches
+
+Batches of a fixed shape waste space when the examples differ in length. A `PackedPlanner` places several examples in
+each row of a batch and only needs their sizes to do so. The following example packs six examples with a total of 18
+tokens into three rows with space for eight tokens each:
+
+```rust
+use ryft_datasets::{BatchPlanner, EpochPlan, ExampleSize, ExampleStatistics, PackedPlanner, Remainder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let token_counts = [5, 4, 3, 3, 2, 1];
+    let sizes = ExampleStatistics::new(token_counts.map(|count| ExampleSize::new([count], count)));
+
+    let planner = PackedPlanner::new(sizes, [8], 3, Remainder::Pad)?;
+    let plan = planner.plan(0)?;
+    assert_eq!(plan.step_count(), 1);
+    assert_eq!(plan.padding_fractions(), [0.25]);
+
+    let batch = plan.batch(0).ok_or("the epoch has no batches")?;
+    assert_eq!(batch.rows(), [vec![0, 2], vec![4], vec![1, 3, 5]]);
+
+    Ok(())
+}
+```
+
+The first row holds the examples `0` and `2` with five and three tokens, which fill it completely. So do the four, three
+and one tokens of the last row. The six empty places in the middle row are a quarter of the batch. Lower the capacity
+from `8` to `6` and the same examples fill all three rows without any padding.
+
+The first argument of `ExampleSize::new` lists how much an example uses of each capacity. A second capacity can limit
+the number of targets, for example. The other argument is the cost of the example, which is its number of tokens here.
+The planner groups rows of similar cost into the same step, because devices wait for the one with the most work.
+
+`FixedPlanner` places the same number of examples in every row instead, and `RecordedPlanner` repeats the batches of an
+earlier run. Call `with_order` on the first two planners to shuffle the examples. Pass `Remainder::Drop` to leave out
+the examples that do not fill the last batch, or `Remainder::Pad` to keep them in a batch with empty rows.
 
 ## Reusing Statistics
 

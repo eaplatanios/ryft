@@ -121,6 +121,23 @@ pub trait DatasetIterator: Iterator<Item = Result<<Self as DatasetIterator>::Exa
 /// Finite [`Dataset`] with random access to its examples.
 ///
 /// The adapters in this trait consume the dataset. Call them on a reference or an [`Arc`] to keep using the original.
+///
+/// Computing [`ExampleStatistics`](crate::ExampleStatistics) and planning batches need the number of examples up front.
+/// The compiler therefore rejects a dataset that can only be read in sequence.
+///
+/// ```compile_fail,E0277
+/// # use ryft_datasets::{Dataset, ExampleStatistics};
+/// fn compute<D: Dataset>(dataset: &D) {
+///     let statistics = ExampleStatistics::load_or_compute("statistics.jsonl", "key", dataset, |_| Ok(0));
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use ryft_datasets::{Dataset, FixedPlanner, Remainder};
+/// fn plan<D: Dataset>(dataset: &D) {
+///     let planner = FixedPlanner::new(dataset, 1, 8, Remainder::Pad);
+/// }
+/// ```
 pub trait IndexedDataset: Dataset {
     /// Returns the number of examples in this dataset.
     fn len(&self) -> usize;
