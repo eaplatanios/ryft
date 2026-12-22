@@ -430,7 +430,10 @@ jobs:
                 || { echo "::error::versions.html does not list $VERSION"; exit 1; }
               fetch "$BASE/v$VERSION/revision.json" | jq -e --arg version "$VERSION" '.version == $version' \
                 > /dev/null || { echo "::error::$BASE/v$VERSION/ does not serve the book of $VERSION"; exit 1; }
-              fetch "$BASE/v$VERSION/index.html" | grep -Fq "/tree/v$VERSION" \
+              # `grep -q` stops reading at the first match, which would end the download early and fail the pipeline,
+              # so the page is saved first.
+              fetch "$BASE/v$VERSION/index.html" > released.html
+              grep -Fq "/tree/v$VERSION" released.html \
                 || { echo "::error::the entry page of v$VERSION does not name its tag"; exit 1; }
             done
           fi

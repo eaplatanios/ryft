@@ -69,6 +69,7 @@ jobs:
       mode: ${{ steps.source.outputs.mode }}
       version: ${{ steps.source.outputs.version }}
       unpublished: ${{ steps.registry.outputs.unpublished }}
+      new-packages: ${{ steps.registry.outputs.new-packages }}
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
@@ -170,13 +171,16 @@ jobs:
           cat packages.txt
 
       # A version that crates.io already has cannot be published again. `stage` compares its archive with the one on
-      # crates.io, which must be byte for byte the same.
+      # crates.io, which must be byte for byte the same. A package that crates.io does not have at all is new, and
+      # `publish-crates` needs an API token for a release that has one, because Trusted Publishing only covers packages
+      # that exist.
       - name: Check crates.io
         id: registry
         shell: bash
         run: |
           : > published.txt
           : > unpublished.txt
+          : > new.txt
           while read -r PACKAGE VERSION; do
             STATUS=$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 3 \
               --user-agent "ryft-release-preflight" "https://crates.io/api/v1/crates/$PACKAGE/$VERSION")
@@ -186,8 +190,19 @@ jobs:
               *) echo "::error::crates.io answered $STATUS for $PACKAGE $VERSION"; exit 1 ;;
             esac
           done < packages.txt
-          echo "unpublished=$(awk '{ printf "%s%s@%s", (NR > 1 ? " " : ""), $1, $2 }' unpublished.txt)" \
-            >> "$GITHUB_OUTPUT"
+          while read -r PACKAGE VERSION; do
+            STATUS=$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 3 \
+              --user-agent "ryft-release-preflight" "https://crates.io/api/v1/crates/$PACKAGE")
+            case "$STATUS" in
+              200) ;;
+              404) echo "$PACKAGE is a new package on crates.io"; echo "$PACKAGE" >> new.txt ;;
+              *) echo "::error::crates.io answered $STATUS for $PACKAGE"; exit 1 ;;
+            esac
+          done < unpublished.txt
+          {
+            echo "unpublished=$(awk '{ printf "%s%s@%s", (NR > 1 ? " " : ""), $1, $2 }' unpublished.txt)"
+            echo "new-packages=$(paste -sd ' ' new.txt)"
+          } >> "$GITHUB_OUTPUT"
 
       # Each package that the release publishes is tagged `<package>-v<version>` at the released commit, beside the
       # facade's `v<version>`. A package whose version crates.io already has keeps the tag of its earlier release.
@@ -311,6 +326,15 @@ jobs:
             esac
           done < "$RUNNER_TEMP/packages.txt"
 
+      # A release book and its install check are only built from a working tree that matches the tag, which the
+      # tool enforces for a release and not for a preview. This step holds a preview to the same rule, so a dry run
+      # finds a step that leaves files in the checkout.
+      - name: Check the Working Tree Before the Book
+        shell: bash
+        run: |
+          CHANGES=$(git status --porcelain)
+          [[ -z "$CHANGES" ]] || { echo "::error::the job changed the checkout:"; echo "$CHANGES"; exit 1; }
+
       # The release book sends its API links to the docs.rs pages of the released versions, and each link and fragment
       # must exist in the docs.rs-style build of the step before.
       - name: Build the Release Book
@@ -319,6 +343,12 @@ jobs:
           cargo run --locked -p ryft-docs -- tools
           cargo run --locked -p ryft-docs -- build "--$MODE" --timeout 1800 --work-dir "$WORK" \
             --docs-rs-dir "$WORK/api/docs-rs/doc"
+
+      - name: Check the Working Tree Before the Install Check
+        shell: bash
+        run: |
+          CHANGES=$(git status --porcelain)
+          [[ -z "$CHANGES" ]] || { echo "::error::the job changed the checkout:"; echo "$CHANGES"; exit 1; }
 
       # The guide's recipes resolve the Ryft packages from the staged registry as a reader's project would from
       # crates.io.
@@ -361,24 +391,35 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  # Publishes each package version that crates.io does not have yet, from the tag, with the token of the protected
-  # `crates-io` environment. Only the publishing step sees the token, and with `--no-verify` it runs no code of the
-  # repository, neither build scripts nor procedural macros. `stage` has already documented each archive alone, and this
-  # job publishes only archives that are byte for byte the ones that `stage` checked.
-  # TODO(eaplatanios): Switch each package to crates.io Trusted Publishing once it exists there, drop the
-  #  `CARGO_REGISTRY_TOKEN` secret and revoke the token.
+  # Publishes each package version that crates.io does not have yet, from the tag, in the protected `crates-io`
+  # environment. Only the publishing step sees the token, and with `--no-verify` it runs no code of the repository,
+  # neither build scripts nor procedural macros. `stage` has already documented each archive alone, and this job
+  # publishes only archives that are byte for byte the ones that `stage` checked.
+  #
+  # A release of packages that crates.io already has uses Trusted Publishing. crates.io exchanges the identity of this
+  # run for a token that lasts for the job, so no secret is stored. Each package must name this repository, this
+  # workflow file and the `crates-io` environment in its Trusted Publishing settings on crates.io.
+  #
+  # Trusted Publishing cannot create a package. A release that adds one publishes every package of that run with the
+  # `CARGO_REGISTRY_TOKEN` secret of the environment instead, which exists only for such a release. `preflight` decides
+  # which case holds before anything is published, so a re-run after a partial failure keeps the same credentials.
   publish-crates:
     name: Publish the Crates
     needs: [preflight, stage]
     if: ${{ inputs.publish && needs.preflight.outputs.mode == 'release' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
+      id-token: write
     environment: crates-io
     env:
       COMMIT: ${{ needs.preflight.outputs.commit }}
       MODE: ${{ needs.preflight.outputs.mode }}
+      NEW_PACKAGES: ${{ needs.preflight.outputs.new-packages }}
+      # Each attempt publishes what is still missing. A release of many new packages meets the limit of crates.io
+      # several times, and a failure of crates.io itself costs an attempt too.
+      PUBLISH_ATTEMPTS: 8
       TAG: ${{ inputs.tag }}
       UNPUBLISHED: ${{ needs.preflight.outputs.unpublished }}
     steps:
@@ -455,20 +496,42 @@ jobs:
               || { echo "::error::$ARCHIVE differs from the archive that stage checked"; exit 1; }
           done
 
+      # The token of Trusted Publishing lasts until the end of this job, where the action revokes it.
+      - name: Authenticate with crates.io
+        id: trusted
+        if: ${{ needs.preflight.outputs.unpublished != '' && needs.preflight.outputs.new-packages == '' }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       # Cargo publishes the selected packages in dependency order and waits for each to reach the index before it
       # publishes the packages that depend on it. Each attempt asks crates.io again which versions are still missing,
       # because a version that crates.io has cannot be published again. That makes a re-run, or a retry after a
-      # partial failure, publish only the rest. crates.io limits how fast new crates may be published, and answers 429
-      # when the limit is reached, so a retry after that waits for the limit to recover.
+      # partial failure, publish only the rest. crates.io limits how fast new crates may be published, and
+      # answers 429 when the limit is reached, so a retry after that waits for the limit to recover.
       - name: Publish the Crates
         shell: bash
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: >-
+            ${{ needs.preflight.outputs.new-packages == '' && steps.trusted.outputs.token
+            || needs.preflight.outputs.new-packages != '' && secrets.CARGO_REGISTRY_TOKEN || '' }}
         run: |
-          [[ -n "$CARGO_REGISTRY_TOKEN" ]] \
-            || { echo "::error::the crates-io environment has no CARGO_REGISTRY_TOKEN secret"; exit 1; }
+          if [[ -z "$UNPUBLISHED" ]]; then
+            echo "crates.io already has every package version of $TAG"
+            exit 0
+          fi
+          if [[ -n "$NEW_PACKAGES" ]]; then
+            echo "this release adds $NEW_PACKAGES to crates.io, so it publishes with the CARGO_REGISTRY_TOKEN secret"
+            [[ -n "$CARGO_REGISTRY_TOKEN" ]] || {
+              echo "::error::Trusted Publishing cannot create $NEW_PACKAGES. Add an API token that may publish new" \
+                "crates to the crates-io environment as CARGO_REGISTRY_TOKEN, then re-run the failed jobs"
+              exit 1
+            }
+          else
+            echo "crates.io has every package of this release, so it publishes with Trusted Publishing"
+            [[ -n "$CARGO_REGISTRY_TOKEN" ]] || { echo "::error::crates.io issued no token"; exit 1; }
+          fi
           read -ra ENTRIES <<< "$UNPUBLISHED"
-          for ATTEMPT in 1 2 3 4; do
+          ATTEMPT=1
+          while true; do
             ARGUMENTS=()
             for ENTRY in "${ENTRIES[@]}"; do
               PACKAGE=${ENTRY%@*}
@@ -482,19 +545,21 @@ jobs:
               esac
             done
             (( ${#ARGUMENTS[@]} > 0 )) || { echo "crates.io has every package version of $TAG"; exit 0; }
-            [[ "$ATTEMPT" != 4 ]] || break
-            if cargo publish --locked --no-verify "${ARGUMENTS[@]}" 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
-              continue
+            if (( ATTEMPT > PUBLISH_ATTEMPTS )); then
+              echo "::error::crates.io still lacks some package versions of $TAG after $PUBLISH_ATTEMPTS attempts." \
+                "Re-run the failed jobs to publish the rest"
+              exit 1
             fi
-            WAIT=120
-            if grep --quiet "429" "$RUNNER_TEMP/publish.log"; then
-              WAIT=660
+            if ! cargo publish --locked --no-verify "${ARGUMENTS[@]}" 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
+              WAIT=120
+              if grep --quiet "429" "$RUNNER_TEMP/publish.log"; then
+                WAIT=660
+              fi
+              echo "::warning::publishing attempt $ATTEMPT failed, so the missing versions are retried in $WAIT seconds"
+              sleep "$WAIT"
             fi
-            echo "::warning::publishing attempt $ATTEMPT failed, so the missing versions are retried in $WAIT seconds"
-            sleep "$WAIT"
+            ATTEMPT=$((ATTEMPT + 1))
           done
-          echo "::error::crates.io still lacks some package versions of $TAG after three attempts"
-          exit 1
 
   # Attaches the guide bundle and the complete API reference to the `v<version>` release, once the crates are
   # published. It holds the only write permission of the workflow and checks out no code. An asset that the release
