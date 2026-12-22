@@ -22,17 +22,7 @@ impl LowerableOperation for QrOperation {
         check_count!("input", input_values, 1, ProgramError);
         check_count!("output", output_types, 2, ProgramError);
         let mlir_context = context.mlir_context();
-        let mut block = context.block();
         let location = context.location();
-
-        // XLA does not support matrices without elements. Any orthonormal columns are a valid `Q` for them.
-        if input_types[0].static_dimensions().unwrap().contains(&0) && std::env::var("QR_PROBE").is_err() {
-            let (q_type, r_type) = (&output_types[0], &output_types[1]);
-            let mask = lower_index_mask(q_type, stable_hlo::ComparisonDirection::Equal, &mut block, location)?;
-            let q =
-                block.append_operation(stable_hlo::convert(mask, q_type.lower(mlir_context, location)?, location)?)?;
-            return Ok(vec![q.result(0)?.as_ref(), r_type.lower_f64_splat(0.0, &mut block, location)?]);
-        }
 
         lower_batch(
             context,
@@ -46,8 +36,8 @@ impl LowerableOperation for QrOperation {
     }
 }
 
-/// Lowers the QR decomposition of `input`, a batch of matrices of type `input_type` that has at least one element,
-/// and returns factors of types `output_types`.
+/// Lowers the QR decomposition of `input`, a batch of matrices of type `input_type`, and returns factors of types
+/// `output_types`.
 fn lower_factors<'b, 'c: 'b, 't: 'c>(
     input: ValueRef<'b, 'c, 't>,
     input_type: &ArrayType,
@@ -63,8 +53,7 @@ fn lower_factors<'b, 'c: 'b, 't: 'c>(
     let (rows, columns) = (*rows, *columns);
     let data_type = input_type.data_type();
     let rank = dimensions.len();
-    let batch_rank = batch_dimensions.len();
-    let row_axis = batch_rank;
+    let row_axis = batch_dimensions.len();
     let column_axis = row_axis + 1;
     let start_indices = vec![0; rank];
     let strides = vec![1; rank];
@@ -101,7 +90,7 @@ fn lower_factors<'b, 'c: 'b, 't: 'c>(
         location,
     )?)?;
     let scale = scale.result(0)?.as_ref();
-    let scale_axes = (0..batch_rank).chain([column_axis]).collect::<Vec<_>>();
+    let scale_axes = (0..row_axis).chain([column_axis]).collect::<Vec<_>>();
     let input_scale = block.append_operation(stable_hlo::broadcast(
         scale,
         input_type.lower(mlir_context, location)?,
