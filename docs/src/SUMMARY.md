@@ -30,6 +30,7 @@
 - [Control Flow](operations/control-flow.md)
 - [Random Numbers](operations/random-numbers.md)
 - [Dot Products and Einsum](operations/dot-products-and-einsum.md)
+- [Linear Algebra](operations/linear-algebra.md)
 - [Low Precision Arithmetic](operations/low-precision-arithmetic.md)
 - [Adding a New Operation](operations/adding-a-new-operation.md)
 - [Customizing Operation Transforms](operations/customizing-operation-transforms.md)

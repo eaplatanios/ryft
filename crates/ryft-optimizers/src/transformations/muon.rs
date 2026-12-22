@@ -10,9 +10,9 @@
 //! unpublished Thinking Machines optimizer.
 //!
 //! Both rules arrange each parameter's momentum as `[batch, rows, columns]` and orthogonalize each matrix
-//! independently. They use batched products, transposes, Frobenius norms and polynomial iterations to move the singular
-//! values toward one. Muon's optional adaptive scaling uses one inner product across all matrices of each parameter.
-//! The update has the gradient's original shape.
+//! independently. By default, they use batched products, transposes, Frobenius norms and polynomial iterations to move
+//! the singular values toward one. Muon's optional adaptive scaling uses one inner product across all matrices of each
+//! parameter. The update has the gradient's original shape.
 
 use std::fmt::{Debug, Formatter, Result as FormattingResult};
 use std::marker::PhantomData;
@@ -20,8 +20,9 @@ use std::slice::from_ref;
 use std::sync::Arc;
 
 use ryft_core::{
-    Add, ArrayType, Axes, ComparisonDirection, Concatenate, DataType, Div, Dot, DotDimensionNumbers, Mul, Parameter,
-    ParameterPath, Parameterized, ProgramError, ReductionKind, Shape, ShardingDimension, TypeError, Typed,
+    Add, ArrayType, Axes, ComparisonDirection, Concatenate, DataType, Div, Dot, DotDimensionNumbers, MatrixNormKind,
+    Mul, Parameter, ParameterPath, Parameterized, ProgramError, ReductionKind, Shape, Sharding, ShardingDimension,
+    TypeError, Typed,
 };
 use ryft_macros::Parameterized;
 
@@ -166,6 +167,11 @@ pub enum MuonPreconditioning {
     /// Applies the almost orthogonal layer scaling of [Prach and Lampert (2022)](https://arxiv.org/abs/2208.03160).
     /// Divides each row of `X` by `√s + ε`, where `s` sums the absolute entries in the corresponding row of `X Xᵀ`.
     Aol,
+
+    /// Divides `X` by its largest singular value plus `ε`. Every update then computes the singular values of each
+    /// matrix, which takes much more work than the few matrix products with which [`Self::Schatten`] approximates the
+    /// same norm. Matrices that are sharded over several devices are gathered on each of them first.
+    Spectral,
 }
 
 /// Carries momentum and a step count between [`ScaleByMuon`] updates. The momentum follows the parameterized
@@ -355,8 +361,8 @@ impl ScaleByMuon {
         Ok(self)
     }
 
-    /// Sets the stabilizer `ε` added to the Schatten norm or to the square root of each absolute Gram row sum for
-    /// [`MuonPreconditioning::Aol`]. Zero matrices and rows stay zero even when `ε = 0`.
+    /// Sets the stabilizer `ε` added to the Schatten or spectral norm or to the square root of each absolute Gram row
+    /// sum for [`MuonPreconditioning::Aol`]. Zero matrices and rows stay zero even when `ε = 0`.
     ///
     /// # Errors
     ///
@@ -733,6 +739,14 @@ impl ScaleByMuon {
                 }
 
                 Mul::mul(&scaled, &reciprocals.broadcast_like(&scaled, &[0, 1])?)?
+            }
+            MuonPreconditioning::Spectral => {
+                // The solver does not need scaled matrices, but their stabilized reciprocals remain finite even when
+                // the matrices are tiny.
+                let (scaled, scales) = rescale_matrices(matrices, self.epsilon)?;
+                let norms = replicate_matrices(&scaled)?.matrix_norm(MatrixNormKind::Spectral)?;
+                let reciprocals = self.normalization_reciprocals(norms, &scales, minimum)?;
+                Mul::mul(&scaled, &reciprocals.broadcast_like(&scaled, &[0])?)?
             }
         };
 
@@ -1162,12 +1176,30 @@ fn gram_matrices<P: Typed<Type = ArrayType> + Dot>(matrices: &P) -> Result<P, Op
     {
         // A sharded row axis would appear twice in the Gram matrix and a sharded contracting axis requires an
         // explicit choice of reduction. Replicate the small Gram matrix and retain the batch placement.
-        let mut placement = sharding.dimensions().to_vec();
-        placement[1..].fill(ShardingDimension::Replicated);
-        let output = sharding.with_dimensions(placement).map_err(TypeError::from).map_err(ProgramError::from)?;
+        let output = replicated_matrix_sharding(sharding)?;
         return Ok(matrices.dot_with_output_sharding(matrices, &dimensions, &output)?);
     }
     Ok(matrices.dot(matrices, &dimensions)?)
+}
+
+/// Replicates the rows and columns of each matrix in `[batch, rows, columns]` across devices, as decompositions need,
+/// and retains the batch placement.
+fn replicate_matrices<P: OptimizerValue>(matrices: &P) -> Result<P, OptimizerError> {
+    match matrices.r#type().sharding() {
+        Some(sharding)
+            if sharding.dimensions()[1..].iter().any(|dimension| *dimension != ShardingDimension::Replicated) =>
+        {
+            Ok(matrices.reshard(&replicated_matrix_sharding(sharding)?)?)
+        }
+        _ => Ok(matrices.clone()),
+    }
+}
+
+/// Returns `sharding` with every dimension after the batch dimension replicated.
+fn replicated_matrix_sharding(sharding: &Sharding) -> Result<Sharding, OptimizerError> {
+    let mut placement = sharding.dimensions().to_vec();
+    placement[1..].fill(ShardingDimension::Replicated);
+    Ok(sharding.with_dimensions(placement).map_err(TypeError::from).map_err(ProgramError::from)?)
 }
 
 /// Computes the Schatten norms starting from the first Gram matrix. When the second iteration computes `(G / s)²`,
@@ -1287,7 +1319,10 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, BatchAxis, Reduce, Shape, batch, differentiate_at};
+    use ryft_core::{
+        Array, ArrayOperation, BatchAxis, Operation, Reduce, SINGULAR_VALUE_DECOMPOSITION_OPERATION_NAME, Shape,
+        TracingContext, batch, differentiate_at,
+    };
 
     use crate::tests::assert_parity_with_tolerance;
     use crate::transformations::tests::{dynamic_matrix, sharded_matrix};
@@ -1745,6 +1780,7 @@ pub(crate) mod tests {
                 MuonPreconditioning::Schatten { gram_iterations: 0 },
                 MuonPreconditioning::Schatten { gram_iterations: 2 },
                 MuonPreconditioning::Aol,
+                MuonPreconditioning::Spectral,
             ] {
                 let muon = ScaleByMuon::new().with_preconditioning(preconditioning);
                 let state = muon.initialize(&gradient).unwrap();
@@ -1795,11 +1831,38 @@ pub(crate) mod tests {
             );
         }
 
-        // The absolute row sums of the Gram matrix are 9 and 16. AOL adds ε after taking each square root.
-        let muon = muon.with_preconditioning(MuonPreconditioning::Aol);
-        let state = muon.initialize(&parameter).unwrap();
-        let (update, _) = muon.update(&parameter, gradient, state).unwrap();
-        assert_close(&update, &[iterate(0.75, &standard()), 0.0, 0.0, iterate(0.8, &standard())]);
+        // The absolute row sums of the Gram matrix are 9 and 16. AOL adds ε after taking each square root. The largest
+        // singular value is 4.
+        for (preconditioning, first) in [(MuonPreconditioning::Aol, 0.75), (MuonPreconditioning::Spectral, 0.6)] {
+            let muon = muon.clone().with_preconditioning(preconditioning);
+            let state = muon.initialize(&parameter).unwrap();
+            let (update, _) = muon.update(&parameter, gradient.clone(), state).unwrap();
+            assert_close(&update, &[iterate(first, &standard()), 0.0, 0.0, iterate(0.8, &standard())]);
+        }
+    }
+
+    #[test]
+    fn test_scale_by_muon_update_preconditioning_solver() {
+        // Only the spectral norm needs a decomposition. The default must remain free of solvers.
+        let uses_solver = |preconditioning| {
+            let muon = ScaleByMuon::new().with_preconditioning(preconditioning);
+            let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
+                |gradient| {
+                    let state = muon.initialize(&gradient)?;
+                    Ok(muon.update(&gradient, gradient.clone(), state)?.0)
+                },
+                ArrayType::new_static(DataType::F32, [4, 3]),
+            )
+            .unwrap();
+            program
+                .instructions()
+                .iter()
+                .any(|instruction| instruction.operation().name() == SINGULAR_VALUE_DECOMPOSITION_OPERATION_NAME)
+        };
+        assert!(uses_solver(MuonPreconditioning::Spectral));
+        assert!(!uses_solver(ScaleByMuon::new().preconditioning()));
+        assert!(!uses_solver(MuonPreconditioning::Schatten { gram_iterations: 3 }));
+        assert!(!uses_solver(MuonPreconditioning::Aol));
     }
 
     #[test]
@@ -1818,6 +1881,7 @@ pub(crate) mod tests {
             MuonPreconditioning::Schatten { gram_iterations: 0 },
             MuonPreconditioning::Schatten { gram_iterations: 3 },
             MuonPreconditioning::Aol,
+            MuonPreconditioning::Spectral,
         ] {
             let muon = muon.clone().with_preconditioning(preconditioning);
             let (value, derivative) = differentiate_at(gradients.clone())
@@ -1854,23 +1918,46 @@ pub(crate) mod tests {
         let gradient = Array::matrix(2, 2, vec![1.0f32, 2.0, -1.0, 0.0]).unwrap();
 
         // The Gram matrix has rows [5, −1] and [−1, 1]. Its square has squared Frobenius norm 752. The AOL row scales
-        // are 2 and 1, so weighting the wrong axis would change the result.
+        // are 2 and 1, so weighting the wrong axis would change the result. The largest eigenvalue is `3 + √5`.
+        let spectral_norm = (3.0 + 5f64.sqrt()).sqrt();
         for (preconditioning, first, second) in [
             (MuonPreconditioning::Schatten { gram_iterations: 0 }, 6f64.sqrt(), 6f64.sqrt()),
             (MuonPreconditioning::Schatten { gram_iterations: 2 }, 752f64.powf(0.125), 752f64.powf(0.125)),
             (MuonPreconditioning::Aol, 6f64.sqrt(), 2f64.sqrt()),
+            (MuonPreconditioning::Spectral, spectral_norm, spectral_norm),
         ] {
             let muon = muon.clone().with_preconditioning(preconditioning);
             let state = muon.initialize(&parameter).unwrap();
             let (update, _) = muon.update(&parameter, gradient.clone(), state).unwrap();
             assert_close(&update, &[1.0 / (first + 0.5), 2.0 / (first + 0.5), -1.0 / (second + 0.5), 0.0]);
         }
+
+        // Each matrix of a batch has its own spectral norm, which is the same for its transpose. The singular values of
+        // the two `3 × 2` matrices are 4 and 3, and `√45` and `√5`.
+        let elements = [3f32, 0.0, 0.0, 0.0, 0.0, 4.0, 3.0, -4.0, 0.0, 5.0, 0.0, 0.0];
+        let gradients = Array::from_elements(ArrayType::new_static(DataType::F32, [2, 3, 2]), &elements).unwrap();
+        let expected = elements
+            .iter()
+            .enumerate()
+            .map(|(index, element)| f64::from(*element) / (if index < 6 { 4.0 } else { 45f64.sqrt() } + 0.5))
+            .collect::<Vec<_>>();
+        for (reduction_axis, output_axis) in [(1, 2), (2, 1)] {
+            let muon =
+                muon.clone()
+                    .with_preconditioning(MuonPreconditioning::Spectral)
+                    .with_dimension_numbers(move |_, _| {
+                        Some(MuonDimensionNumbers::new(vec![reduction_axis], vec![output_axis]))
+                    });
+            let state = muon.initialize(&gradients).unwrap();
+            let (updates, _) = muon.update(&gradients, gradients.clone(), state).unwrap();
+            assert_close(&updates, &expected);
+        }
     }
 
     #[test]
     fn test_scale_by_muon_update_extreme_magnitudes() {
         // The first matrix would overflow if squared directly. The second has one non-zero singular value, so all
-        // Schatten norms agree. Its non-zero row also has the same AOL divisor.
+        // norms agree. Its non-zero row also has the same AOL divisor.
         let muon = ScaleByMuon::new()
             .with_beta(0.0)
             .unwrap()
@@ -1889,6 +1976,7 @@ pub(crate) mod tests {
             MuonPreconditioning::Schatten { gram_iterations: 1 },
             MuonPreconditioning::Schatten { gram_iterations: 7 },
             MuonPreconditioning::Aol,
+            MuonPreconditioning::Spectral,
         ] {
             let muon = muon.clone().with_preconditioning(preconditioning);
             let state = muon.initialize(&parameters).unwrap();

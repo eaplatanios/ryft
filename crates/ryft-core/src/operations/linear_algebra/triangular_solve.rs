@@ -1024,6 +1024,9 @@ mod tests {
 
     #[test]
     fn test_triangular_solve_manual_variation() {
+        type ArrayTracer = Tracer<TracingContext<Array, ArrayOperation<Array>>>;
+        type Solve = fn(Vec<ArrayTracer>, TriangularSolveOptions) -> Result<ArrayTracer, ProgramError>;
+
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let invariant_type = ArrayType::new_static(DataType::F64, [2, 2])
             .with_sharding(Sharding::replicated(mesh.clone(), 2))
@@ -1032,12 +1035,7 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.clone(), 2).with_varying_manual_axes(["x"]).unwrap())
             .unwrap();
         let options = TriangularSolveOptions::new(TriangleKind::Lower);
-        let trace = |function: fn(
-            Vec<Tracer<TracingContext<Array, ArrayOperation<Array>>>>,
-            TriangularSolveOptions,
-        )
-            -> Result<Tracer<TracingContext<Array, ArrayOperation<Array>>>, ProgramError>,
-                     input_types: Vec<ArrayType>| {
+        let trace = |function: Solve, input_types: Vec<ArrayType>| {
             let axis = NamedAxis::Mesh { mesh: mesh.clone(), axis: 0, size: 2, checks_manual_variation: true };
             let (output_type, program) =
                 DomainTracingContext::<EagerContext<Array, ArrayOperation<Array>>>::trace_with_named_axes(
@@ -1412,7 +1410,7 @@ mod tests {
                         TriangularSolve::triangular_solve(&coefficients, &right_hand_sides, options)
                     },
                 )?;
-                Ok(pullback.apply_materialized(solution)?)
+                pullback.apply_materialized(solution)
             },
             types.clone(),
         )

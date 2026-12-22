@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Fixed
+
+- Added an XLA patch that makes the threshold of the Jacobi rotations of the `Eigh` custom call depend on the data type
+  of its input. The previous threshold limited the accuracy of `f64` eigendecompositions. The patch takes effect once
+  the native artifacts are rebuilt.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

@@ -23,9 +23,10 @@ const PERSISTENT_KEY_SCHEMA_VERSION: u32 = 1;
 /// Build identity shared by lowering, cache keys, and executable compatibility validation.
 pub(crate) static COMPILER_IDENTITY: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "ryft-xla/{}/openxla/{}/jax/{}",
+        "ryft-xla/{}/openxla/{}-{}/jax/{}",
         env!("CARGO_PKG_VERSION"),
         ryft_xla_sys::XLA_COMMIT,
+        ryft_xla_sys::XLA_BUILD,
         ryft_xla_sys::JAX_COMMIT,
     )
 });
@@ -1969,7 +1970,8 @@ mod tests {
         assert_eq!(decoded["invocation"]["runtime_requirements"], serde_json::json!([]));
         let identity = &decoded["identity"];
         assert_eq!(identity["compiler_identity"], COMPILER_IDENTITY.as_str());
-        assert!(identity["compiler_identity"].as_str().unwrap().contains(ryft_xla_sys::XLA_COMMIT));
+        let native_build = format!("{}-{}", ryft_xla_sys::XLA_COMMIT, ryft_xla_sys::XLA_BUILD);
+        assert!(identity["compiler_identity"].as_str().unwrap().contains(&native_build));
         assert!(identity["compiler_identity"].as_str().unwrap().contains(ryft_xla_sys::JAX_COMMIT));
         assert_eq!(identity["platform_name"], client.platform_name().unwrap().as_ref());
         assert!(decoded["compilation_options"].as_array().is_some_and(|bytes| !bytes.is_empty()));

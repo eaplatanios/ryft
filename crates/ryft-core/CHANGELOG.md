@@ -17,8 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   matrices, with derivative and batching rules.
 - Added `Qr`, `QrOperation` and `FactorKind` for the reduced and full QR decompositions of batches of `f32` and `f64`
   matrices with any shape, with derivative and batching rules.
-- Added the `LinearAlgebraOperations` bundle which bundles together `Triangle`, `TriangularSolve`, `Cholesky` and `Qr`,
-  and which `ArrayOperations` includes.
+- Added `HermitianEigendecomposition` and `HermitianEigendecompositionOperation` for the eigenvalues and, optionally,
+  the eigenvectors of batches of symmetric `f32` and `f64` matrices, with derivative and batching rules.
+- Added `SingularValueDecomposition` and `SingularValueDecompositionOperation` for the singular values and, optionally,
+  the reduced or full factors of batches of `f32` and `f64` matrices with any shape, with derivative and batching rules.
+- Added `MatrixNorm` and `MatrixNormKind` for the Frobenius, induced 1, induced infinity, spectral and nuclear norms of
+  batches of `f32` and `f64` matrices.
+- Added the `LinearAlgebraOperations` bundle which bundles together `Triangle`, `TriangularSolve`, `Cholesky`, `Qr`,
+  `HermitianEigendecomposition`, `SingularValueDecomposition`, and `MatrixNorm`, and which `ArrayOperations` includes.
 - Added the `filesystems` module, which `ryft-checkpoints` contained previously. `FileSystemPath` reads and
   writes files through a `FileSystem`, which can be a `LocalFileSystem` or, with the new `object-store` feature, an
   `ObjectStoreFileSystem`. `TransferContext` applies `MemoryLimits` and cancellation to the transfers of one operation
