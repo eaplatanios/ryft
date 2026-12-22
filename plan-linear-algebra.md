@@ -159,12 +159,12 @@ These decisions apply to every operation below.
 
 ### 7. Matrix Norms and Muon
 
-- [ ] Compose the Frobenius, induced 1 and infinity norms from reductions. Compute spectral and nuclear norms from
+- [x] Compose the Frobenius, induced 1 and infinity norms from reductions. Compute spectral and nuclear norms from
       singular values. Define the empty matrix behavior for each norm.
-- [ ] Add `MuonPreconditioning::Spectral` using the largest singular value plus `ε` before Newton–Schulz iteration,
+- [x] Add `MuonPreconditioning::Spectral` using the largest singular value plus `ε` before Newton–Schulz iteration,
       including when the step count is zero. Check [Optax's normalization][optax] on rectangular and batched inputs.
       Keep [`MuonPreconditioning::Schatten`][muon] as the default, and check that its programs contain no solver.
-- [ ] Add a guide chapter with runnable examples. Update the operation inventory and changelogs. List verified platforms
+- [x] Add a guide chapter with runnable examples. Update the operation inventory and changelogs. List verified platforms
       and the remaining differences from JAX, including pivoted QR and partial spectra.
 
 ## Verification
@@ -172,11 +172,11 @@ These decisions apply to every operation below.
 Follow the [operation review workflow][review] for each primitive. It covers transformations, serialization, array IR
 values and backend integration. Linear algebra needs the following additional checks.
 
-- [ ] Compare invariant quantities when signs, phases or basis choices can differ. Use finite differences only on smooth
+- [x] Compare invariant quantities when signs, phases or basis choices can differ. Use finite differences only on smooth
       inputs. Choose tolerances that account for precision, conditioning and matrix size.
-- [ ] Compare eager and compiled results in both `f32` and `f64`, and check both against independent reference values.
-- [ ] Differentiate each operation inside `rematerialize`, and check batches that share an input.
-- [ ] Record compilation time and synchronized warm execution separately for small batches and one large matrix. Run
+- [x] Compare eager and compiled results in both `f32` and `f64`, and check both against independent reference values.
+- [x] Differentiate each operation inside `rematerialize`, and check batches that share an input.
+- [x] Record compilation time and synchronized warm execution separately for small batches and one large matrix. Run
       each lowering on CPU and CUDA. Mark unavailable hardware as unverified.
 
 ## Size Estimate
