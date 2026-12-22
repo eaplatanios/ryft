@@ -75,8 +75,9 @@ and pushed revision. Verify that revision contains the intended inputs before di
   CI builds Rust consumers against published `ryft-xla-sys-*` archives and skips native builds and publication.
   This check does not cover standalone PJRT plugin archives or new symbols absent from the published library.
 - **Build and Publish:** Use the default only when publication is authorized. Confirm the pushed release tag
-  `ryft-xla-sys-<XLA_COMMIT>` points to the exact Ryft build commit. Never move a published tag without explicit
-  approval. The workflow checks the tag before building and again before releasing.
+  `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>` points to the exact Ryft build commit. Increment `XLA_BUILD` to rebuild a
+  published commit. Never move a published tag without explicit approval. The workflow checks the tag before building
+  and again before releasing.
 
 The workflow requires committed, pushed inputs, but `AGENTS.md` reserves staging and index curation for the user.
 Do not stage, unstage, commit unrelated staged work, or use destructive Git commands to satisfy this requirement.

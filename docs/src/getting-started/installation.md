@@ -140,9 +140,9 @@ wins.
 
 Without an explicit path, the build script first looks for an extracted copy in its cache. If there is none, it
 downloads `ryft-xla-sys-<os>-<arch>-cpu.tar.gz` from the
-[Ryft release](https://github.com/eaplatanios/ryft/releases) named `ryft-xla-sys-<XLA_COMMIT>`, checks its SHA-256
-digest against the digest recorded in the build script, and extracts it. The archive names use `amd64` for `x86_64`
-and `arm64` for `aarch64`.
+[Ryft release](https://github.com/eaplatanios/ryft/releases) named `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`, checks its
+SHA-256 digest against the digest recorded in the build script, and extracts it. The archive names use `amd64` for
+`x86_64` and `arm64` for `aarch64`.
 
 The cache lives under `ryft/xla` in the user cache directory, which is `$XDG_CACHE_HOME` or `~/.cache` on Linux,
 `~/Library/Caches` on macOS and the local application data folder on Windows. The download goes to `downloads` and the
@@ -160,10 +160,11 @@ which revisions your build linked, read the environment that the build script se
 cargo build --message-format=json | grep -o '"RYFT_[A-Z0-9_]*","[^"]*"'
 ```
 
-The command prints `RYFT_XLA_COMMIT`, `RYFT_JAX_COMMIT` and `RYFT_TRITON_COMMIT` with their revisions. It works even
-when Cargo reuses an earlier build, and with an accelerator feature it also prints the plugin path described in
-[Accelerator Plugins](#accelerator-plugins). On the DGX Spark with the `cuda-13` feature, a build that Cargo reused
-printed the three revisions and `RYFT_PJRT_PLUGIN_CUDA_13` with the path of the plugin under `~/.cache/ryft/xla`.
+The command prints `RYFT_XLA_COMMIT`, `RYFT_JAX_COMMIT` and `RYFT_TRITON_COMMIT` with their revisions, and
+`RYFT_XLA_BUILD` with the number of the native build. It works even when Cargo reuses an earlier build, and with an
+accelerator feature it also prints the plugin path described in [Accelerator Plugins](#accelerator-plugins). On the DGX
+Spark with the `cuda-13` feature, a build that Cargo reused printed the three revisions and `RYFT_PJRT_PLUGIN_CUDA_13`
+with the path of the plugin under `~/.cache/ryft/xla`.
 
 ### A Local Archive
 
@@ -178,10 +179,10 @@ The build script then prints
 ``Using the `ryft-xla-sys` artifact specified in the `RYFT_XLA_SYS_ARCHIVE` environment variable: <path>.`` with
 your path in place of `<path>`, and it uses that file without checking its digest.
 
-Verify an archive yourself before you use it. It must come from the release for the `XLA_COMMIT` of your Ryft revision,
-which the command in the previous section prints as `RYFT_XLA_COMMIT`. The variable may also name a directory with the
-layout of an extracted cache entry. The build script never falls back to the cache or a download while the variable is
-set, even if the path does not exist.
+Verify an archive yourself before you use it. It must come from the release for the `XLA_COMMIT` and `XLA_BUILD` of your
+Ryft revision, which the command in the previous section prints with the prefix `RYFT_`. The variable may also name a
+directory with the layout of an extracted cache entry. The build script never falls back to the cache or a download
+while the variable is set, even if the path does not exist.
 
 Extracting an override replaces the cache entry for the same configuration. When you unset the variable, later builds
 keep using those files. Delete the matching directory under `ryft/xla/extracted` to return to the verified download.

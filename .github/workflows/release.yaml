@@ -229,13 +229,15 @@ jobs:
           done < packages.txt
           [[ "$FAILED" == 0 ]] || exit 1
 
-      # Published `ryft-xla-sys` versions download these archives from the release of their XLA pin, without a token.
+      # Published `ryft-xla-sys` versions download these archives from the release of their build, without a token.
       - name: Check the Native Archives
         shell: bash
         run: |
           COMMIT=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid XLA commit identifier"; exit 1; }
-          RELEASE="ryft-xla-sys-$COMMIT"
+          BUILD=$(sed -n 's/^XLA_BUILD = "\([0-9]*\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
+          [[ "$BUILD" =~ ^[1-9][0-9]*$ ]] || { echo "::error::invalid XLA build number"; exit 1; }
+          RELEASE="ryft-xla-sys-$COMMIT-$BUILD"
           ASSETS=$(gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name') \
             || { echo "::error::could not read the release $RELEASE"; exit 1; }
           [[ -n "$ASSETS" ]] || { echo "::error::$RELEASE has no assets"; exit 1; }

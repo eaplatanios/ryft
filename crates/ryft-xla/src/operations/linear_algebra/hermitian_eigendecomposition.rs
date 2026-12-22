@@ -308,11 +308,9 @@ mod tests {
 
     #[test]
     fn test_hermitian_eigendecomposition_operation_lower_matches_reference_backend() -> Result<(), Error> {
-        // TODO(eaplatanios): Tighten the tolerance for `f64` once the native artifacts contain
-        //  `xla-eigh-rotation-threshold.patch`.
         for order in [1, 2, 5, 16] {
             let matrices = test_matrices(2, order);
-            for (data_type, tolerance) in [(DataType::F32, 1e-5), (DataType::F64, 1e-7)] {
+            for (data_type, tolerance) in [(DataType::F32, 1e-5), (DataType::F64, 1e-13)] {
                 let (eigenvalues, eigenvectors) = compiled_decomposition(&matrices.convert_element_type(data_type)?)?;
                 check_decomposition(&matrices, &eigenvalues, &eigenvectors, tolerance)?;
             }
@@ -332,7 +330,7 @@ mod tests {
             [[0.0; 9], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [2.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 2.0]];
         let matrices = CoreArray::from_elements(ArrayType::new_static(DataType::F64, [3, 3, 3]), &elements.concat())?;
         let (eigenvalues, eigenvectors) = compiled_decomposition(&matrices)?;
-        check_decomposition(&matrices, &eigenvalues, &eigenvectors, 1e-7)?;
+        check_decomposition(&matrices, &eigenvalues, &eigenvectors, 1e-13)?;
 
         // The basis of the eigenvectors of equal eigenvalues is arbitrary, but the projector onto the space that they
         // span is unique.
@@ -342,7 +340,7 @@ mod tests {
         assert_close(
             &basis.dot(&basis.matrix_transpose()?, &matmul)?,
             &CoreArray::from_elements(ArrayType::new_static(DataType::F64, [1, 3, 3]), &projector)?,
-            1e-7,
+            1e-13,
         );
         Ok(())
     }
@@ -352,7 +350,7 @@ mod tests {
         // The squares of the scaled elements overflow or underflow. The range of the exponents of `f64` is eight times
         // that of `f32`.
         let matrices = test_matrices(2, 4);
-        for (data_type, factor, tolerance) in [(DataType::F32, 1, 1e-5), (DataType::F64, 8, 1e-7)] {
+        for (data_type, factor, tolerance) in [(DataType::F32, 1, 1e-5), (DataType::F64, 8, 1e-13)] {
             let scales = |shape: &[usize], sign: i32| {
                 let count = shape.iter().product::<usize>() / 2;
                 let elements = [-100, 100].iter().flat_map(|exponent| vec![2f64.powi(sign * factor * exponent); count]);
@@ -396,7 +394,7 @@ mod tests {
     fn test_hermitian_eigendecomposition_operation_lower_large() -> Result<(), Error> {
         // The check for convergence must not reject the rounding errors of large matrices.
         let matrices = test_matrices(1, 150);
-        for (data_type, tolerance) in [(DataType::F32, 1e-3), (DataType::F64, 1e-5)] {
+        for (data_type, tolerance) in [(DataType::F32, 1e-3), (DataType::F64, 1e-12)] {
             let (eigenvalues, eigenvectors) = compiled_decomposition(&matrices.convert_element_type(data_type)?)?;
             check_decomposition(&matrices, &eigenvalues, &eigenvectors, tolerance)?;
         }
@@ -436,6 +434,6 @@ mod tests {
         assert_no_collectives(&function.executable().compiled_program().optimized()?);
 
         let (eigenvalues, eigenvectors) = function.executable().execute(&session, input)?;
-        check_decomposition(&matrices, &eigenvalues.copy_to_host()?, &eigenvectors.copy_to_host()?, 1e-7)
+        check_decomposition(&matrices, &eigenvalues.copy_to_host()?, &eigenvectors.copy_to_host()?, 1e-13)
     }
 }
