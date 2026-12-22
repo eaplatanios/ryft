@@ -2504,6 +2504,14 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "datasets-shuffling"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Shuffling", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "checkpoints-example"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Example", index = 1 }

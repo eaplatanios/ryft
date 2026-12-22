@@ -23,10 +23,10 @@
     src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
 </p>
 
-`ryft-datasets` reads and transforms training examples of any type and computes statistics of them. A `Dataset` can be
-read in sequence and continue from a saved position, even if it never ends. An `IndexedDataset` also has a known length
-and can load the example at any index. Vectors and slices are datasets, and you can implement the traits for your own
-data.
+`ryft-datasets` reads, transforms, and shuffles training examples of any type and computes statistics of them. A
+`Dataset` can be read in sequence and continue from a saved position, even if it never ends. An `IndexedDataset` also
+has a known length and can load the example at any index. Vectors and slices are datasets, and you can implement the
+traits for your own data.
 
 ## Example
 
@@ -87,6 +87,39 @@ Call it on a reference or an `Arc` to keep using the original, as in `(&examples
 
 A function that fails returns a `DatasetError`. Wrap your own error type with `DatasetError::custom`. The error takes
 the place of the example, so no failure is skipped silently.
+
+## Shuffling
+
+An `Order` decides the sequence in which each epoch (i.e., iteration over the whole dataset) visits its examples.
+The following example shuffles six examples for two epochs and then continues from the middle of the second one:
+
+```rust
+use ryft_datasets::Order;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let examples = vec!["a", "b", "c", "d", "e", "f"];
+    let order = Order::Shuffled { seed: 42 };
+
+    let first = order.epoch(0, examples.len())?;
+    assert_eq!(first.iter().map(|index| examples[index]).collect::<String>(), "fabecd");
+
+    let second = order.epoch(1, examples.len())?;
+    assert_eq!(second.iter().map(|index| examples[index]).collect::<String>(), "cefbda");
+
+    let remaining = (3..second.len()).filter_map(|position| second.get(position));
+    assert_eq!(remaining.map(|index| examples[index]).collect::<String>(), "bda");
+
+    Ok(())
+}
+```
+
+The epoch enters the computation next to the seed, so each epoch has its own order. `get` computes the index for one
+position directly. Continuing from position `3` therefore does not go through the first three positions again, and a
+large dataset needs no list of shuffled indices.
+
+`Order::Sequential` keeps the order of the dataset. `Order::BlockShuffled` shuffles blocks of consecutive examples and
+then mixes the examples of a few blocks at a time. Use it when loading one example means loading its whole block, as
+with compressed or remote files.
 
 ## Reusing Statistics
 
