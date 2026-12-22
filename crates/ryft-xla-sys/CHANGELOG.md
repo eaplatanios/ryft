@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `XLA_BUILD`, the number of the native build for `XLA_COMMIT`. Native archives are now released as
+  `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`, so a commit can be rebuilt without replacing published archives.
+
+### Fixed
+
+- Added an XLA patch that makes the threshold of the Jacobi rotations of the `Eigh` custom call depend on the data type
+  of its input. The previous threshold limited the accuracy of `f64` eigendecompositions.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

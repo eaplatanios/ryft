@@ -8,6 +8,12 @@
 //!     triangular matrix and its conjugate transpose.
 //!   - **QR Decomposition:** [`Qr`] factors matrices of any shape into a matrix with orthonormal columns and an upper
 //!     triangular matrix.
+//!   - **Hermitian Eigendecomposition:** [`HermitianEigendecomposition`] computes the eigenvalues and, optionally,
+//!     the eigenvectors of symmetric or Hermitian matrices.
+//!   - **Singular Value Decomposition:** [`SingularValueDecomposition`] computes the singular values and, optionally,
+//!     the singular vectors of matrices of any shape.
+//!   - **Matrix Norms:** [`MatrixNorm`] computes the Frobenius, induced 1, induced infinity, spectral and nuclear
+//!     norms of matrices of any shape.
 //!
 //! Matrix products are contractions, and are supported via [`Dot`] and [`Einsum`](crate::Einsum).
 //!
@@ -27,7 +33,7 @@
 //! # }
 //! ```
 
-use crate::arrays::{ArrayType, DataType, ShardingDimension};
+use crate::arrays::{ArrayType, DataType, Dimension, NumericArrayElement, Shape, ShardingDimension};
 use crate::operations::Capability;
 use crate::operations::arithmetic::{Add, Mul};
 use crate::operations::complex::Conjugate;
@@ -37,36 +43,63 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::programs::{ProgramError, TypeError, Value};
 
 pub mod cholesky;
+pub mod hermitian_eigendecomposition;
+pub mod matrix_norm;
 pub mod qr;
+pub mod singular_value_decomposition;
 pub mod triangle;
 pub mod triangular_solve;
 
 pub use cholesky::{CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation};
+pub use hermitian_eigendecomposition::{
+    HERMITIAN_EIGENDECOMPOSITION_OPERATION_NAME, HermitianEigendecomposition, HermitianEigendecompositionOperation,
+};
+pub use matrix_norm::{MatrixNorm, MatrixNormKind};
 pub use qr::{FactorKind, QR_OPERATION_NAME, Qr, QrOperation};
+pub use singular_value_decomposition::{
+    SINGULAR_VALUE_DECOMPOSITION_OPERATION_NAME, SingularValueDecomposition, SingularValueDecompositionOperation,
+};
 pub use triangle::{Triangle, TriangleKind};
 pub use triangular_solve::{
     TRIANGULAR_SOLVE_OPERATION_NAME, TriangularSolve, TriangularSolveOperation, TriangularSolveOptions,
     TriangularSolveSide, TriangularSolveTransposition,
 };
 
-/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`], [`Cholesky`] and [`Qr`]. It is
-/// implemented automatically for every type that implements all of its members.
+/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`], [`Cholesky`], [`Qr`],
+/// [`HermitianEigendecomposition`], [`SingularValueDecomposition`] and [`MatrixNorm`]. It is implemented automatically
+/// for every type that implements all of its members.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this bundle for [`ArrayType`] and array IR values implement it for
 /// [`ArrayIrType`](crate::ArrayIrType).
 pub trait LinearAlgebraOperations<T = <Self as Capability>::Universe>:
-    Capability + Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T>
+    Capability
+    + Triangle<T>
+    + TriangularSolve<T>
+    + Cholesky<T>
+    + Qr<T>
+    + HermitianEigendecomposition<T>
+    + SingularValueDecomposition<T>
+    + MatrixNorm<T>
 {
 }
 
-impl<T, V: Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T>> LinearAlgebraOperations<T> for V {}
+impl<
+    T,
+    V: Triangle<T>
+        + TriangularSolve<T>
+        + Cholesky<T>
+        + Qr<T>
+        + HermitianEigendecomposition<T>
+        + SingularValueDecomposition<T>
+        + MatrixNorm<T>,
+> LinearAlgebraOperations<T> for V
+{
+}
 
-/// Validates that `type` describes matrices that the linear algebra operation `operation_name` supports, and returns
-/// their numbers of rows and columns. Matrices need `f32` or `f64` elements and static extents. Both matrix axes must
-/// be replicated, because the elements of a matrix depend on each other across both axes, while batch axes may have any
-/// placement. Inputs with reduction state are rejected.
-fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usize, usize), TypeError> {
+/// Validates that `type` describes matrices with `f32` or `f64` elements and static extents, and returns their numbers
+/// of rows and columns. Diagnostics refer to the linear algebra operation `operation_name`.
+fn validate_matrix_extents(operation_name: &str, r#type: &ArrayType) -> Result<(usize, usize), TypeError> {
     let data_type = r#type.data_type();
     if !matches!(data_type, DataType::F32 | DataType::F64) {
         return Err(TypeError::invalid(format!(
@@ -80,14 +113,23 @@ fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usi
         )));
     };
 
-    let [batch_dimensions @ .., rows, columns] = shape.dimensions() else {
+    let [.., rows, columns] = shape.dimensions() else {
         return Err(TypeError::invalid(format!(
             "`{operation_name}` inputs must have at least 2 dimensions but got an input of type `{type}`",
         )));
     };
 
+    Ok((*rows, *columns))
+}
+
+/// Validates that `type` describes matrices that the linear algebra operation `operation_name` supports, and returns
+/// their numbers of rows and columns. In addition to the requirements of [`validate_matrix_extents`], both matrix axes
+/// must be replicated, because the elements of a matrix depend on each other across both axes, while batch axes may
+/// have any placement. Inputs with reduction state are rejected.
+fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usize, usize), TypeError> {
+    let (rows, columns) = validate_matrix_extents(operation_name, r#type)?;
     if let Some(sharding) = r#type.sharding() {
-        let matrix_dimensions = &sharding.dimensions()[batch_dimensions.len()..];
+        let matrix_dimensions = &sharding.dimensions()[(r#type.rank() - 2)..];
         if matrix_dimensions.iter().any(|dimension| *dimension != ShardingDimension::Replicated) {
             return Err(TypeError::invalid(format!(
                 "`{operation_name}` requires replicated matrix axes but got an input of type `{type}`",
@@ -101,7 +143,7 @@ fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usi
         }
     }
 
-    Ok((*rows, *columns))
+    Ok((rows, columns))
 }
 
 /// Validates that `type` describes square matrices that the linear algebra operation `operation_name` supports,
@@ -114,6 +156,17 @@ fn validate_square_matrix_type(operation_name: &str, r#type: &ArrayType) -> Resu
         )));
     }
     Ok(rows)
+}
+
+/// Returns the type of matrices with the provided numbers of `rows` and `columns` that have the data type, batch axes
+/// and placement of the matrices that `type` describes. `type` must satisfy the requirements of
+/// [`validate_matrix_type`].
+fn matrix_type_with_extents(r#type: &ArrayType, rows: usize, columns: usize) -> ArrayType {
+    // Only the extents of the matrix axes change, and those axes are replicated, so the sharding stays valid.
+    let mut dimensions = r#type.shape().dimensions().to_vec();
+    dimensions.truncate(r#type.rank() - 2);
+    dimensions.extend([Dimension::Static(rows), Dimension::Static(columns)]);
+    r#type.clone().with_shape(Shape::new(dimensions)).with_layout(None)
 }
 
 /// Returns the product of two batches of matrices with equal batch axes. `transposes_lhs` and `transposes_rhs` select
@@ -157,16 +210,74 @@ fn hermitian_part<V: Value<Type = ArrayType> + Add + Conjugate + FillLike + Mul 
     sum.mul(&value.fill_like(0.5)?)
 }
 
+/// Returns the largest magnitude of `elements`, ignoring `NaN` elements, or zero when there are none.
+fn largest_magnitude<T: NumericArrayElement<Magnitude = T> + PartialOrd>(elements: &[T]) -> Result<T, ProgramError> {
+    let mut largest = T::zero()?;
+    for element in elements {
+        let magnitude = element.abs()?;
+        if magnitude > largest {
+            largest = magnitude;
+        }
+    }
+    Ok(largest)
+}
+
+/// Divides `elements` by their largest magnitude, which keeps the intermediate results of a decomposition from
+/// overflowing, and returns that magnitude, or one when all elements are zero. Returns [`None`] and leaves `elements`
+/// unchanged when any of them is not finite.
+fn scale_to_unit_magnitude<T: NumericArrayElement<Magnitude = T> + PartialOrd>(
+    elements: &mut [T],
+) -> Result<Option<T>, ProgramError> {
+    // Only finite elements have a difference of zero with themselves.
+    let zero = T::zero()?;
+    for element in elements.iter() {
+        if element.sub(*element)? != zero {
+            return Ok(None);
+        }
+    }
+
+    let largest = largest_magnitude(elements)?;
+    if largest == zero {
+        return Ok(Some(T::one()?));
+    }
+
+    for element in elements {
+        *element = element.div(largest)?;
+    }
+
+    Ok(Some(largest))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use num_complex::Complex;
     use pretty_assertions::assert_eq;
 
     use crate::arrays::{
         Array, Dimension, DimensionBounds, DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding,
     };
+    use crate::operations::arithmetic::Sub;
+    use crate::operations::constants::one_like::OneLike;
+    use crate::operations::manipulation::conversions::ConvertElementType;
 
     use super::*;
+
+    /// Asserts that the elements of `actual` and `expected` differ by at most `tolerance`.
+    pub(crate) fn assert_close(actual: &Array, expected: &Array, tolerance: f64) {
+        let differences = actual.sub(expected).unwrap().convert_element_type(DataType::F64).unwrap();
+        assert!(
+            differences.elements::<f64>().unwrap().iter().all(|difference| difference.abs() <= tolerance),
+            "expected {expected:?} but got {actual:?}",
+        );
+    }
+
+    /// Asserts that the columns of each matrix in `matrices` are orthonormal up to `tolerance`.
+    pub(crate) fn assert_orthonormal_columns(matrices: &Array, tolerance: f64) {
+        let product = matrix_product(matrices, true, matrices, false).unwrap();
+        let ones = product.one_like().unwrap();
+        let identity = ones.triangle(TriangleKind::Lower, 0).unwrap().triangle(TriangleKind::Upper, 0).unwrap();
+        assert_close(&product, &identity, tolerance);
+    }
 
     #[test]
     fn test_validate_matrix_type() {
@@ -250,6 +361,19 @@ mod tests {
     }
 
     #[test]
+    fn test_matrix_type_with_extents() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharded = |shape: [usize; 3]| {
+            let mut dimensions = vec![ShardingDimension::Replicated; 3];
+            dimensions[0] = ShardingDimension::sharded(["x"]);
+            ArrayType::new_static(DataType::F32, shape)
+                .with_sharding(Sharding::new(mesh.clone(), dimensions).unwrap())
+                .unwrap()
+        };
+        assert_eq!(matrix_type_with_extents(&sharded([2, 3, 4]), 5, 0), sharded([2, 5, 0]));
+    }
+
+    #[test]
     fn test_matrix_product() {
         // The two products are `[[1, 2, 3], [4, 5, 6]] [1, 0, 2]ᵀ = [7, 16]ᵀ` and
         // `[[1, 0, 0], [0, 1, 1]] [2, 3, 4]ᵀ = [2, 7]ᵀ`. Storing the transpose of an input and selecting its transpose
@@ -302,5 +426,26 @@ mod tests {
             Err(TypeError::invalid("`test` inputs must be square matrices but got an input of type `f64[1, 2]`",)
                 .into()),
         );
+    }
+
+    #[test]
+    fn test_largest_magnitude() {
+        assert_eq!(largest_magnitude(&[1.0, -3.0, f64::NAN, 2.0]), Ok(3.0));
+        assert_eq!(largest_magnitude(&[f32::NEG_INFINITY, 1.0]), Ok(f32::INFINITY));
+        assert_eq!(largest_magnitude::<f64>(&[]), Ok(0.0));
+    }
+
+    #[test]
+    fn test_scale_to_unit_magnitude() {
+        for (elements, scaled, magnitude) in [
+            ([1.0, -4.0], [0.25, -1.0], Some(4.0)),
+            ([0.0, 0.0], [0.0, 0.0], Some(1.0)),
+            ([1.0, f64::INFINITY], [1.0, f64::INFINITY], None),
+        ] {
+            let mut actual = elements;
+            assert_eq!(scale_to_unit_magnitude(&mut actual), Ok(magnitude));
+            assert_eq!(actual, scaled);
+        }
+        assert_eq!(scale_to_unit_magnitude(&mut [0.0, f64::NAN]), Ok(None));
     }
 }

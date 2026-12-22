@@ -4,7 +4,9 @@ set -euo pipefail
 
 commit=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid XLA commit identifier"; exit 1; }
-tag="ryft-xla-sys-$commit"
+build=$(sed -n 's/^XLA_BUILD = "\([0-9]*\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
+[[ "$build" =~ ^[1-9][0-9]*$ ]] || { echo "::error::invalid XLA build number"; exit 1; }
+tag="ryft-xla-sys-$commit-$build"
 archive=ryft-xla-sys-linux-amd64-cpu.tar.gz
 assets=$(gh release view "$tag" --repo eaplatanios/ryft --json assets --jq '.assets[].name') || {
   echo "::error::Could not read release $tag. Check the XLA pin and the published native archives."

@@ -145,10 +145,10 @@ For each artifact the build script tries these sources in order:
    target, XLA and JAX revisions, and the published checksum when available. Plugin keys include the artifact name, XLA
    revision, and available checksum. A cache hit checks for the expected files. Extracting an override archive replaces
    the entry for that configuration, so the path alone does not prove where a file came from.
-3. **A Verified Download:** Ryft checks the SHA-256 of a cached download or fetches a fresh copy and verifies it before
-   extraction. The static library and the CUDA and ROCm plugins come from [Ryft
-   releases](https://github.com/eaplatanios/ryft/releases) under `ryft-xla-sys-<XLA_COMMIT>`. Other plugins come from
-   the wheels listed in `build.rs`.
+3. **A Verified Download:** Ryft checks the SHA-256 of a cached download or fetches a fresh copy
+   and verifies it before extraction. The static library and the CUDA and ROCm plugins come from
+   [Ryft releases](https://github.com/eaplatanios/ryft/releases) under `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`.
+   Other plugins come from the wheels listed in `build.rs`.
 4. **A Source Build:** If the download is unavailable or fails, the script tries Bazel on supported configurations. It
    copies the native build inputs into Cargo's output directory and builds `//:ryft-xla-sys-archive` for the library or
    `//:pjrt-gpu-plugin` for a CUDA or ROCm plugin. This can take hours and requires network access,
@@ -345,10 +345,12 @@ standalone PJRT plugin archives and execution on GPU hardware untested.
 For each target the workflow builds `ryft-xla-sys-<os>-<arch>-<device>.tar.gz`. For each GPU target it also builds
 `pjrt-plugin-<os>-<arch>-<device>.tar.gz` with the same Bazel configuration.
 
-1. Commit and push the build inputs to a branch. Create and push the `ryft-xla-sys-<XLA_COMMIT>` tag at that exact Ryft
-   commit. The workflow checks the tag before the build and again before publication. Keep published tags fixed unless a
-   move is explicitly approved. Publish using the existing tag. Using `target_commitish` for a commit that changes
-   workflow files can require permission to write workflows.
+1. Set `XLA_BUILD` in [`MODULE.bazel`][bazel-module] to `1` for a new `XLA_COMMIT`, and increment it to rebuild
+   a published commit with different contents. Commit and push the build inputs to a branch. Create and push the
+   `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>` tag at that exact Ryft commit. The workflow checks the tag before the build
+   and again before publication. Keep published tags fixed unless a move is explicitly approved. Publish using the
+   existing tag. Using `target_commitish` for a commit that changes workflow files can require permission to write
+   workflows.
 2. Set `branch` to the pushed branch name and dispatch the build.
 
    ```sh
@@ -362,12 +364,13 @@ For each target the workflow builds `ryft-xla-sys-<os>-<arch>-<device>.tar.gz`. 
    gh run view "$run_id" --repo eaplatanios/ryft --json status,conclusion
    ```
 
-3. After publication, set `XLA_COMMIT` to the full OpenXLA pin. Confirm the release records the expected Ryft commit and
-   run. Download the final assets into a new directory and hash those exact bytes.
+3. After publication, set `XLA_COMMIT` and `XLA_BUILD` to their values in `MODULE.bazel`. Confirm the release records
+   the expected Ryft commit and run. Download the final assets into a new directory and hash those exact bytes.
 
    ```sh
    directory=$(mktemp -d)
-   gh release download "ryft-xla-sys-$XLA_COMMIT" --repo eaplatanios/ryft --pattern '*.tar.gz' --dir "$directory"
+   gh release download "ryft-xla-sys-$XLA_COMMIT-$XLA_BUILD" --repo eaplatanios/ryft --pattern '*.tar.gz' \
+     --dir "$directory"
    shasum -a 256 "$directory"/*.tar.gz
    ```
 

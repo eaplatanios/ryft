@@ -18,22 +18,23 @@ use ryft_core::{
     DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation, DimensionType,
     DimensionValue, DivOperation, DotOperation, DropoutOperation, DynamicBroadcastOperation, DynamicReshapeOperation,
     DynamicSliceOperation, DynamicUpdateSliceOperation, ErfOperation, ExpM1Operation, ExpOperation, FillLikeOperation,
-    FloorOperation, GatherOperation, GuardOperation, ImaginaryOperation, IotaLikeOperation, IotaOperation,
-    LiftedCustomRules, LinearCallOperation, Ln1pOperation, LogAddExpOperation, LogOperation, LogisticOperation,
-    MaxOperation, MinOperation, MulOperation, NegOperation, NotOperation, OneLikeOperation, OneOperation,
-    Operation as CoreOperation, OperationProvider, OrOperation, PadOperation, ParallelAllGatherOperation,
-    ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation,
-    ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation, ParallelVaryOperation,
-    PlaceOperation, PowOperation, PrintOperation, ProgramError, QrOperation, RaggedDotOperation, RealOperation,
-    ReduceOperation, ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessOperation,
-    ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
-    ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RemOperation, RematerializeOperation,
-    ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation, RsqrtOperation,
-    SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation, ScatterReductionKind,
-    SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation, SliceOperation,
-    SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation, TanOperation, TanhOperation,
-    TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, UnavailableCustomRules,
-    UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
+    FloorOperation, GatherOperation, GuardOperation, HermitianEigendecompositionOperation, ImaginaryOperation,
+    IotaLikeOperation, IotaOperation, LiftedCustomRules, LinearCallOperation, Ln1pOperation, LogAddExpOperation,
+    LogOperation, LogisticOperation, MaxOperation, MinOperation, MulOperation, NegOperation, NotOperation,
+    OneLikeOperation, OneOperation, Operation as CoreOperation, OperationProvider, OrOperation, PadOperation,
+    ParallelAllGatherOperation, ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation,
+    ParallelPermuteOperation, ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation,
+    ParallelVaryOperation, PlaceOperation, PowOperation, PrintOperation, ProgramError, QrOperation, RaggedDotOperation,
+    RealOperation, ReduceOperation, ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor,
+    ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation,
+    ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RemOperation,
+    RematerializeOperation, ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation,
+    RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation,
+    ScatterReductionKind, SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation,
+    SingularValueDecompositionOperation, SliceOperation, SortOperation, SqrtOperation, StopGradientOperation,
+    SubOperation, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
+    TriangularSolveOperation, UnavailableCustomRules, UpdateSliceOperation, Value, ValueProjection, WhileOperation,
+    XorOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::dialects::{stable_hlo, tensor};
@@ -485,7 +486,13 @@ impl Operation {
                 // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
                 Ok(())
             }
-            Self::Array(ArrayOperation::TriangularSolve(_) | ArrayOperation::Cholesky(_) | ArrayOperation::Qr(_)) => {
+            Self::Array(
+                ArrayOperation::TriangularSolve(_)
+                | ArrayOperation::Cholesky(_)
+                | ArrayOperation::Qr(_)
+                | ArrayOperation::HermitianEigendecomposition(_)
+                | ArrayOperation::SingularValueDecomposition(_),
+            ) => {
                 // Type inference rejects dynamic extents, so no input of these operations has physical padding.
                 Ok(())
             }
@@ -1022,6 +1029,8 @@ impl_from_for_array_operation!(ScaledDotOperation);
 impl_from_for_array_operation!(TriangularSolveOperation);
 impl_from_for_array_operation!(CholeskyOperation);
 impl_from_for_array_operation!(QrOperation);
+impl_from_for_array_operation!(HermitianEigendecompositionOperation);
+impl_from_for_array_operation!(SingularValueDecompositionOperation);
 impl_from_for_array_operation!(AxisIndexOperation);
 impl_from_for_array_operation!(ParallelReduceOperation);
 impl_from_for_array_operation!(ParallelVaryOperation);
@@ -1125,6 +1134,12 @@ where
             Self::TriangularSolve(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Cholesky(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Qr(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::HermitianEigendecomposition(operation) => {
+                operation.lower(context, input_values, input_types, output_types)
+            }
+            Self::SingularValueDecomposition(operation) => {
+                operation.lower(context, input_values, input_types, output_types)
+            }
             Self::AxisIndex(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelReduce(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelVary(operation) => operation.lower(context, input_values, input_types, output_types),
@@ -2528,6 +2543,14 @@ mod tests {
         assert_eq!(Operation::from(CholeskyOperation).validate_data_derived_dimension_use(), Ok(()));
         assert_eq!(
             Operation::from(QrOperation::new(FactorKind::Reduced)).validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(
+            Operation::from(HermitianEigendecompositionOperation::new(true)).validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(
+            Operation::from(SingularValueDecompositionOperation::new(None)).validate_data_derived_dimension_use(),
             Ok(()),
         );
         assert_eq!(

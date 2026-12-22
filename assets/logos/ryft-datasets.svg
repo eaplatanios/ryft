@@ -1,0 +1,93 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>ryft-datasets</title>
+  <desc>Three slices of one cube divide a batch across devices.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#FF8A6F"] { stop-color: #FFA082; }
+      [stop-color="#04AFF9"] { stop-color: #06C8FF; }
+      [stop-color="#00CFEB"] { stop-color: #11F4FF; }
+    }
+  </style>
+  <g transform="translate(10.752 10.752) scale(0.416)">
+    <defs>
+      <linearGradient id="RyftDatasets1" gradientUnits="userSpaceOnUse" x1="14" y1="130" x2="126" y2="160">
+        <stop offset="0" stop-color="#962FAD"/>
+        <stop offset="0.5" stop-color="#FF638F"/>
+        <stop offset="1" stop-color="#FF6DAF"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets2" gradientUnits="userSpaceOnUse" x1="51" y1="81" x2="152" y2="152">
+        <stop offset="0" stop-color="#673BF4"/>
+        <stop offset="1" stop-color="#3B19B6"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets3" gradientUnits="userSpaceOnUse" x1="18" y1="106" x2="129" y2="44">
+        <stop offset="0" stop-color="#962FAD"/>
+        <stop offset="0.5" stop-color="#FF638F"/>
+        <stop offset="1" stop-color="#FF6DAF"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets4" gradientUnits="userSpaceOnUse" x1="35" y1="86" x2="142" y2="12">
+        <stop offset="0" stop-color="#673BF4"/>
+        <stop offset="0.5" stop-color="#F366BF"/>
+        <stop offset="1" stop-color="#FF8A6F"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets5" gradientUnits="userSpaceOnUse" x1="14" y1="130" x2="126" y2="160">
+        <stop offset="0" stop-color="#5521B5"/>
+        <stop offset="0.5" stop-color="#673BF4"/>
+        <stop offset="1" stop-color="#585BFF"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets6" gradientUnits="userSpaceOnUse" x1="51" y1="81" x2="152" y2="152">
+        <stop offset="0" stop-color="#3B19B6"/>
+        <stop offset="1" stop-color="#5521B5"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets7" gradientUnits="userSpaceOnUse" x1="18" y1="106" x2="129" y2="44">
+        <stop offset="0" stop-color="#5521B5"/>
+        <stop offset="0.5" stop-color="#673BF4"/>
+        <stop offset="1" stop-color="#585BFF"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets8" gradientUnits="userSpaceOnUse" x1="35" y1="86" x2="142" y2="12">
+        <stop offset="0" stop-color="#AC58F4"/>
+        <stop offset="0.5" stop-color="#673BF4"/>
+        <stop offset="1" stop-color="#FF638F"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets9" gradientUnits="userSpaceOnUse" x1="14" y1="130" x2="126" y2="160">
+        <stop offset="0" stop-color="#281AB3"/>
+        <stop offset="0.5" stop-color="#2769FF"/>
+        <stop offset="1" stop-color="#04AFF9"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets10" gradientUnits="userSpaceOnUse" x1="51" y1="81" x2="152" y2="152">
+        <stop offset="0" stop-color="#673BF4"/>
+        <stop offset="0.5" stop-color="#2769FF"/>
+        <stop offset="1" stop-color="#00CFEB"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets11" gradientUnits="userSpaceOnUse" x1="18" y1="106" x2="129" y2="44">
+        <stop offset="0" stop-color="#281AB3"/>
+        <stop offset="0.5" stop-color="#2769FF"/>
+        <stop offset="1" stop-color="#04AFF9"/>
+      </linearGradient>
+      <linearGradient id="RyftDatasets12" gradientUnits="userSpaceOnUse" x1="35" y1="86" x2="142" y2="12">
+        <stop offset="0" stop-color="#585BFF"/>
+        <stop offset="0.5" stop-color="#04AFF9"/>
+        <stop offset="1" stop-color="#00CFEB"/>
+      </linearGradient>
+    </defs>
+    <g transform="translate(-11 1)">
+      <g transform="translate(0 0)">
+        <path fill="url(#RyftDatasets1)" d="M6 67L145 10L166 20V113Q166 128 155 134L60 188Q44 197 28 187L16 180Q6 174 6 162Z"/>
+        <path fill="url(#RyftDatasets2)" d="M44 85L158 18L166 20V113Q166 128 155 134L60 188Q52 192 44 192Z"/>
+        <path fill="url(#RyftDatasets3)" d="M6 67L136 14L166 20V53C118 108 76 63 6 148Z"/>
+        <path fill="url(#RyftDatasets4)" d="M12 60L112 3Q128 -6 144 3L161 13Q172 20 160 27L60 84Q44 93 28 84L12 74Q0 67 12 60Z"/>
+      </g>
+      <g transform="translate(53 31)">
+        <path fill="url(#RyftDatasets5)" d="M6 67L145 10L166 20V113Q166 128 155 134L60 188Q44 197 28 187L16 180Q6 174 6 162Z"/>
+        <path fill="url(#RyftDatasets6)" d="M44 85L158 18L166 20V113Q166 128 155 134L60 188Q52 192 44 192Z"/>
+        <path fill="url(#RyftDatasets7)" d="M6 67L136 14L166 20V53C118 108 76 63 6 148Z"/>
+        <path fill="url(#RyftDatasets8)" d="M12 60L112 3Q128 -6 144 3L161 13Q172 20 160 27L60 84Q44 93 28 84L12 74Q0 67 12 60Z"/>
+      </g>
+      <g transform="translate(106 62)">
+        <path fill="url(#RyftDatasets9)" d="M6 67L145 10L166 20V113Q166 128 155 134L60 188Q44 197 28 187L16 180Q6 174 6 162Z"/>
+        <path fill="url(#RyftDatasets10)" d="M44 85L158 18L166 20V113Q166 128 155 134L60 188Q52 192 44 192Z"/>
+        <path fill="url(#RyftDatasets11)" d="M6 67L136 14L166 20V53C118 108 76 63 6 148Z"/>
+        <path fill="url(#RyftDatasets12)" d="M12 60L112 3Q128 -6 144 3L161 13Q172 20 160 27L60 84Q44 93 28 84L12 74Q0 67 12 60Z"/>
+      </g>
+    </g>
+  </g>
+</svg>

@@ -3,6 +3,7 @@ exports_files([
     "jax-mosaic-gpu-mbarrier-serde.patch",
     "jax-mosaic-gpu-runtime-symbols.patch",
     "jax-mosaic-xla-target-lowering.patch",
+    "xla-eigh-rotation-threshold.patch",
     "xla-embedded-constants-target.patch",
     "xla-fp6-nan-predicate.patch",
     "xla-llvm-sharded-op-defs.patch",

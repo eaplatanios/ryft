@@ -116,6 +116,15 @@ pub(super) fn triangle_mask<V: Value<Type = ArrayType> + IotaLike + FillLike + S
     }
 }
 
+/// Returns a Boolean mask with the shape of `value` that selects the main diagonal of each matrix.
+/// Refer to [`triangle_mask`] for more information.
+pub(super) fn diagonal_mask<V: Value<Type = ArrayType> + IotaLike + Compare>(value: &V) -> Result<V, ProgramError> {
+    let rank = value.r#type().rank();
+    let rows = value.iota_like(rank - 2, DataType::I64)?;
+    let columns = value.iota_like(rank - 1, DataType::I64)?;
+    columns.compare(&rows, ComparisonDirection::Equal)
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
