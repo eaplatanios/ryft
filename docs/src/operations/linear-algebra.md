@@ -168,9 +168,6 @@ the GPU of a DGX Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries.
 first call for a new shape compiles a solver. On the Spark, compiling the decomposition of a matrix of shape
 `[512, 512]` with both factors took about 20 seconds for the GPU, and about 0.2 seconds for the CPU.
 
-With the current XLA build, compiled programs compute `F64` eigenvectors, and eigenvalues that are close together, only
-to about the precision of `F32`.
-
 Compared to JAX, Ryft does not have
 
 - pivoted QR and the selection of a part of the spectrum with `subset_by_index`,

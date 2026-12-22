@@ -283,9 +283,9 @@ before the approval of the `crates-io` environment can be repeated freely.
   `cargo release` neither publishes nor pushes.
 - **Moving or deleting a release tag.** Each published version names the commit of its tag, and a publishing run
   checks the tags before it publishes anything.
-- **Deleting a `ryft-xla-sys-<XLA commit>` release or its assets.** Every published version of `ryft-xla-sys`
-  downloads its native archives from the release of its XLA commit. Without them, each build from crates.io falls back
-  to building XLA from source.
+- **Deleting a `ryft-xla-sys-<XLA commit>-<build>` release or its assets.** Every published version of `ryft-xla-sys`
+  downloads its native archives from the release of its native build. The first build for a commit can lack the number.
+  Without the archives, each build from crates.io falls back to building XLA from source.
 - **Deleting or replacing the assets of a `v<version>` release.** Every deployment downloads the retained guides from
   them, and `docs/versions.toml` pins their digests. Readers of a retired guide and of the complete reference also
   download them from there.
