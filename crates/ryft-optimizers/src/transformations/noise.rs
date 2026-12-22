@@ -2,7 +2,7 @@
 //! rate to scale the perturbation along with the gradient. Add it last to control the variance of the perturbation
 //! applied directly to the parameters.
 
-use ryft_core::{Add, Concatenate, DataType, Mul, Parameter, Parameterized, Random};
+use ryft_core::{Add, Concatenate, DataType, Mul, Parameter, Parameterized, Random, RandomState};
 use ryft_macros::Parameterized;
 
 use crate::{
@@ -17,7 +17,8 @@ pub struct AddNoiseState<P: Parameter> {
     /// Number of completed updates as a rank-0 `i32` array.
     count: P,
 
-    /// ThreeFry state `[key, counter]` for the next update, stored as a `u64[2]` array.
+    /// ThreeFry state `[key, counter]` for the next update. Storing the `u64[2]` array directly keeps the checkpoint
+    /// path `$.random_state` unchanged.
     random_state: P,
 }
 
@@ -122,9 +123,8 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
         // Advance both the count and generator even when `eta` is zero. Skip the power and sampling in that case
         // because a large negative exponent can make the denominator underflow, turning zero variance into `0 / 0`.
         let count = state.count.increment_count()?;
-        let (_, mut keys) = state.random_state.split_rng_key(2)?;
-        let sampling_state = keys.remove(1);
-        let random_state = keys.remove(0);
+        let (_, [next_state, sampling_state]) = RandomState::new(state.random_state).split()?;
+        let random_state = next_state.into_value();
         if self.eta == 0.0 {
             return Ok((gradients, AddNoiseState { count, random_state }));
         }
@@ -197,21 +197,22 @@ mod tests {
         let state = noise.initialize(&gradients).unwrap();
 
         // Reserve the first key for the next step and split the second across parameters.
-        let (_, keys) = state.random_state().split_rng_key(2).unwrap();
+        let generator = RandomState::from_seed(RandomAlgorithm::ThreeFry, 7).unwrap();
+        let (_, [next_state, _]) = generator.split().unwrap();
         let (_, state) = noise.update(&gradients, gradients.clone(), state).unwrap();
-        assert_eq!(state.random_state(), &keys[0]);
+        assert_eq!(state.random_state(), next_state.value());
         assert_eq!(state.count(), &Array::scalar(1i32).unwrap());
 
         // Step `2` uses the advanced key and a standard deviation of `√(16 / 2²) = 2`.
         let (updates, _) = noise.update(&gradients, gradients.clone(), state).unwrap();
-        let (_, keys) = keys[0].split_rng_key(2).unwrap();
-        let (_, sampling_keys) = keys[1].split_rng_key(2).unwrap();
-        let (_, samples) = sampling_keys[0].random_normal(&ArrayType::new_static(DataType::F32, [2])).unwrap();
+        let (_, [_, sampling_state]) = next_state.split().unwrap();
+        let (_, [first, second]) = sampling_state.split().unwrap();
+        let (_, samples) = first.random_normal(&ArrayType::new_static(DataType::F32, [2])).unwrap();
         let samples = samples.elements::<f32>().unwrap();
         assert_eq!(updates.0, Array::vector(vec![1.0 + 2.0 * samples[0], -1.0 + 2.0 * samples[1]]).unwrap());
 
         // The second parameter has its own key and draws `f64` samples directly.
-        let (_, sample) = sampling_keys[1].random_normal(&ArrayType::scalar(DataType::F64)).unwrap();
+        let (_, sample) = second.random_normal(&ArrayType::scalar(DataType::F64)).unwrap();
         let expected = 2.0 * sample.elements::<f64>().unwrap()[0];
         let actual = updates.1.elements::<f64>().unwrap()[0];
         assert!((actual - expected).abs() <= 2.0 * f64::EPSILON * expected.abs());
@@ -223,15 +224,16 @@ mod tests {
         let noise = AddNoise::new(0.0, -200.0, 7).unwrap();
         let gradient = Array::scalar(1.0f32).unwrap();
         let state = noise.initialize(&gradient).unwrap();
-        let (_, first_keys) = state.random_state().split_rng_key(2).unwrap();
-        let (_, second_keys) = first_keys[0].split_rng_key(2).unwrap();
+        let generator = RandomState::from_seed(RandomAlgorithm::ThreeFry, 7).unwrap();
+        let (_, [first_state, _]) = generator.split().unwrap();
+        let (_, [second_state, _]) = first_state.split().unwrap();
 
         let (first, state) = noise.update(&gradient, gradient.clone(), state).unwrap();
         let (second, state) = noise.update(&gradient, gradient.clone(), state).unwrap();
         assert_eq!(first, gradient);
         assert_eq!(second, gradient);
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
-        assert_eq!(state.random_state(), &second_keys[0]);
+        assert_eq!(state.random_state(), second_state.value());
     }
 
     #[test]

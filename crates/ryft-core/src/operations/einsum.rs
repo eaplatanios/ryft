@@ -46,6 +46,7 @@ use ryft_macros::capability;
 use crate::arrays::{Array, ArrayIrType, ArrayType, DataType, Dimension, MeshAxisType, Sharding};
 use crate::axes::MeshContext;
 use crate::contexts::{Context, Domain, StagingContext};
+use crate::operations::Capability;
 use crate::operations::collectives::parallel_vary::{
     ManualVariationAlignment, ParallelVaryOperation, manual_variation_axes, vary_over_missing_manual_axes,
 };
@@ -63,10 +64,10 @@ use crate::operations::manipulation::conversions::{ConvertElementType, ConvertEl
 use crate::operations::manipulation::diagonal::Diagonal;
 use crate::operations::manipulation::reshaping::Reshape;
 use crate::operations::manipulation::transposition::Transpose;
+use crate::operations::random::{RandomAlgorithm, RandomState};
 use crate::operations::reductions::{Reduce, ReduceOperation, ReductionKind};
 use crate::operations::sharding::axis_types::{auto_axes, auto_axes_input_shardings};
 use crate::operations::sharding::reshard::{Reshard, ReshardOperation};
-use crate::operations::{Capability, Random, RandomAlgorithm};
 use crate::programs::{Operation, ProgramError, ProvenanceScope, TypeError, Typed, Value, ValueProjection};
 use crate::tracing::{DomainTracer, DomainTracingContext};
 
@@ -576,8 +577,8 @@ pub enum EinsumPathStrategy {
     /// Runs [`Self::Greedy`] and then the provided number of repetitions less one of a randomized variant of it,
     /// which perturbs the costs of the candidate contractions and chooses among the best ones at random, and keeps
     /// the path with the fewest scalar operations. This is the `"random-greedy"` strategy of `opt_einsum` with 32
-    /// repetitions and its `"random-greedy-128"` strategy with 128. Each randomized trial draws samples through
-    /// [`Random`] using [`RandomAlgorithm::ThreeFry`], with its repetition number as the key and a zero counter.
+    /// repetitions and its `"random-greedy-128"` strategy with 128. Each randomized trial starts with a [`RandomState`]
+    /// for [`RandomAlgorithm::ThreeFry`], with its repetition number as the key and a zero counter.
     /// The paths are deterministic here, while the choices of `opt_einsum` differ between processes, so they are not
     /// the paths that JAX selects.
     RandomGreedy(usize),
@@ -945,33 +946,33 @@ impl EinsumPathStrategy {
         output: &BTreeSet<char>,
         sizes: &BTreeMap<char, u128>,
     ) -> Result<Vec<(usize, usize)>, ProgramError> {
-        Self::noisy_greedy_ssa_path(inputs, output, sizes, None)
+        Ok(Self::noisy_greedy_ssa_path(inputs, output, sizes, None)?.1)
     }
 
     /// Returns the pairwise contractions of [`Self::greedy_ssa_path`], optionally randomized with `noise`, like the
     /// trials of the `RandomGreedy` optimizer of `opt_einsum` are. With `noise`, every candidate cost is perturbed by
     /// a factor drawn from a normal distribution around one, every candidate is kept rather than the best one of each
     /// input, and each contraction is chosen among the eight best candidates with Boltzmann weights of their costs.
-    /// Samples are drawn in batches through the eager [`Random`] capability of the generator state `noise`.
+    /// When provided, the [`RandomState`] advanced past all the draws precedes the path in the result.
     fn noisy_greedy_ssa_path(
         inputs: &[BTreeSet<char>],
         output: &BTreeSet<char>,
         sizes: &BTreeMap<char, u128>,
-        mut noise: Option<&mut Array>,
-    ) -> Result<Vec<(usize, usize)>, ProgramError> {
+        mut noise: Option<RandomState<Array>>,
+    ) -> Result<(Option<RandomState<Array>>, Vec<(usize, usize)>), ProgramError> {
         /// Candidate contraction of two remaining inputs, ordered by its cost and then by the identifiers
         /// of its inputs, which makes the order of the candidates total.
         type Candidate = (i128, usize, usize, BTreeSet<char>, BTreeSet<char>, BTreeSet<char>);
 
         // Each chosen candidate removes at least one input, so this batch covers every weighted choice in the trial.
-        let mut selection_samples = match noise.as_deref_mut() {
+        let mut selection_samples = match noise {
             Some(state) => {
                 let sample_type = ArrayType::new_static(DataType::F64, [inputs.len().saturating_sub(1)]);
                 let (advanced_state, samples) = state.random_uniform(&sample_type)?;
-                *state = advanced_state;
-                samples.elements::<f64>()?.into_iter()
+                noise = Some(advanced_state);
+                Some(samples.elements::<f64>()?.into_iter())
             }
-            None => Vec::new().into_iter(),
+            None => None,
         };
 
         // A label that every input contains can only be contracted in the last step, so it is treated like an output
@@ -1050,29 +1051,28 @@ impl EinsumPathStrategy {
 
         // Without noise only the best candidate of an input is kept. With noise all of them are, with perturbed costs.
         let mut normal_samples = Vec::new().into_iter();
-        let mut push = |queue: &mut BinaryHeap<Reverse<Candidate>>,
-                        candidates: Vec<Candidate>,
-                        noise: &mut Option<&mut Array>|
-         -> Result<(), ProgramError> {
-            match noise {
-                None => queue.extend(candidates.into_iter().min().map(Reverse)),
-                Some(state) => {
-                    for mut candidate in candidates {
-                        if normal_samples.len() == 0 {
-                            // Small batches amortize the array operations while bounding unused samples per trial.
-                            let sample_type = ArrayType::new_static(DataType::F64, [64]);
-                            let (advanced_state, samples) = state.random_normal(&sample_type)?;
-                            **state = advanced_state;
-                            normal_samples = samples.elements::<f64>()?.into_iter();
+        let mut push =
+            |queue: &mut BinaryHeap<Reverse<Candidate>>, candidates: Vec<Candidate>| -> Result<(), ProgramError> {
+                match noise.take() {
+                    None => queue.extend(candidates.into_iter().min().map(Reverse)),
+                    Some(mut state) => {
+                        for mut candidate in candidates {
+                            if normal_samples.len() == 0 {
+                                // Small batches amortize the array operations while bounding unused samples per trial.
+                                let sample_type = ArrayType::new_static(DataType::F64, [64]);
+                                let (advanced_state, samples) = state.random_normal(&sample_type)?;
+                                state = advanced_state;
+                                normal_samples = samples.elements::<f64>()?.into_iter();
+                            }
+                            let factor = 1.0 + 0.01 * normal_samples.next().unwrap();
+                            candidate.0 = (factor * candidate.0 as f64).round() as i128;
+                            queue.push(Reverse(candidate));
                         }
-                        let factor = 1.0 + 0.01 * normal_samples.next().unwrap();
-                        candidate.0 = (factor * candidate.0 as f64).round() as i128;
-                        queue.push(Reverse(candidate));
+                        noise = Some(state);
                     }
                 }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         let mut queue = BinaryHeap::new();
         for inputs in label_inputs.values() {
@@ -1087,7 +1087,7 @@ impl EinsumPathStrategy {
                     &shared_by_two,
                     &shared_by_three,
                 );
-                push(&mut queue, candidates, &mut noise)?;
+                push(&mut queue, candidates)?;
             }
         }
 
@@ -1097,13 +1097,13 @@ impl EinsumPathStrategy {
             // cost is to the best one, relative to the magnitude of that cost.
             let is_current =
                 |candidate: &Candidate| remaining.contains_key(&candidate.3) && remaining.contains_key(&candidate.4);
-            let (first, second, result) = match &mut noise {
+            let (first, second, result) = match &mut selection_samples {
                 None => match queue.pop() {
                     Some(Reverse(candidate)) if is_current(&candidate) => (candidate.3, candidate.4, candidate.5),
                     Some(_) => continue,
                     None => break,
                 },
-                Some(_) => {
+                Some(samples) => {
                     let mut choices = Vec::new();
                     while choices.len() < 8
                         && let Some(Reverse(candidate)) = queue.pop()
@@ -1119,7 +1119,7 @@ impl EinsumPathStrategy {
                         .iter()
                         .map(|candidate| (-(candidate.0 as f64 - best_cost) / temperature).exp())
                         .collect::<Vec<_>>();
-                    let target = selection_samples.next().unwrap() * weights.iter().sum::<f64>();
+                    let target = samples.next().unwrap() * weights.iter().sum::<f64>();
                     let mut cumulative = 0.0;
                     let choice = weights
                         .iter()
@@ -1187,7 +1187,7 @@ impl EinsumPathStrategy {
             if !others.is_empty() {
                 let candidates =
                     candidates(&result, &others, &remaining, &footprints, &shared_by_two, &shared_by_three);
-                push(&mut queue, candidates, &mut noise)?;
+                push(&mut queue, candidates)?;
             }
         }
 
@@ -1216,14 +1216,13 @@ impl EinsumPathStrategy {
             Reverse((_, first_identifier, first)) = queue.pop().unwrap();
         }
 
-        Ok(path)
+        Ok((noise, path))
     }
 
     /// Returns the pairwise contractions with the fewest scalar operations among those of [`Self::greedy_ssa_path`]
     /// and `repetitions - 1` variants of [`Self::noisy_greedy_ssa_path`], preferring a smaller largest intermediate
-    /// among equally cheap paths. Each variant draws samples through [`Random`] from a [`RandomAlgorithm::ThreeFry`]
-    /// state whose key is its repetition number and whose counter starts at zero, so the selected path is
-    /// deterministic.
+    /// among equally cheap paths. Each variant seeds a [`RandomAlgorithm::ThreeFry`] generator with its repetition
+    /// number, so the selected path is deterministic.
     fn random_greedy_ssa_path(
         inputs: &[BTreeSet<char>],
         output: &BTreeSet<char>,
@@ -1232,10 +1231,10 @@ impl EinsumPathStrategy {
     ) -> Result<Vec<(usize, usize)>, ProgramError> {
         let mut best = None::<((u128, u128), Vec<(usize, usize)>)>;
         for repetition in 0..repetitions {
-            let mut noise = (repetition > 0)
-                .then(|| Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[repetition as u64, 0]))
+            let noise = (repetition > 0)
+                .then(|| RandomState::from_seed(RandomAlgorithm::ThreeFry, repetition as u64))
                 .transpose()?;
-            let path = Self::noisy_greedy_ssa_path(inputs, output, sizes, noise.as_mut())?;
+            let (_, path) = Self::noisy_greedy_ssa_path(inputs, output, sizes, noise)?;
 
             // The cost of a path is its number of scalar operations and then the size of its largest result,
             // which are computed like `ssa_path_compute_cost` computes them.
@@ -5379,30 +5378,30 @@ mod tests {
         let sample_type = ArrayType::new_static(DataType::F64, [2]);
         let mut first_steps = BTreeSet::new();
         for seed in 1u64..=8 {
-            let mut state = Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[seed, 0]).unwrap();
-            let mut repeated_state = state.clone();
-            let (_, samples) = state.random_uniform(&sample_type).unwrap();
+            let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, seed).unwrap();
+            let (_, samples) = state.clone().random_uniform(&sample_type).unwrap();
             let first_sample = samples.elements::<f64>().unwrap()[0];
             let expected = [(0, 1), (0, 2), (1, 2)][(first_sample * 3.0) as usize];
-            let path = EinsumPathStrategy::noisy_greedy_ssa_path(&inputs, &output, &sizes, Some(&mut state)).unwrap();
+
+            let (advanced_state, path) =
+                EinsumPathStrategy::noisy_greedy_ssa_path(&inputs, &output, &sizes, Some(state.clone())).unwrap();
             assert_eq!(path.len(), 2);
             assert_eq!(path[0], expected);
             first_steps.insert(path[0]);
             assert_eq!(
-                EinsumPathStrategy::noisy_greedy_ssa_path(&inputs, &output, &sizes, Some(&mut repeated_state)),
-                Ok(path),
+                EinsumPathStrategy::noisy_greedy_ssa_path(&inputs, &output, &sizes, Some(state)),
+                Ok((advanced_state, path)),
             );
-            assert_eq!(state, repeated_state);
         }
 
         // The eight seeds select every pair first.
         assert_eq!(first_steps, BTreeSet::from([(0, 1), (0, 2), (1, 2)]));
 
         // Sampling errors are returned through planning instead of panicking or silently using another generator.
-        let mut invalid_state = Array::scalar(0u64).unwrap();
-        let expected = invalid_state.random_uniform(&sample_type).unwrap_err();
+        let invalid_state = RandomState::new(Array::scalar(0u64).unwrap());
+        let expected = invalid_state.clone().random_uniform(&sample_type).unwrap_err();
         assert_eq!(
-            EinsumPathStrategy::noisy_greedy_ssa_path(&inputs, &output, &sizes, Some(&mut invalid_state)),
+            EinsumPathStrategy::noisy_greedy_ssa_path(&inputs, &output, &sizes, Some(invalid_state)),
             Err(expected),
         );
     }

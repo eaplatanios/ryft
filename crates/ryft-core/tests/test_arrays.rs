@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ryft_core::{
     Add, Array, ArrayIrType, ArrayType, Broadcastable, DataType, Dimension, DimensionType, Div, EagerContext, Fill,
-    FillLike, Iota, Mul, RandomAlgorithm, RngBitGenerator, Select, Shape, Sin, Type,
+    FillLike, Iota, Mul, RandomAlgorithm, RandomState, Select, Shape, Sin, Type,
 };
 
 /// Allocator that counts the allocations made by this integration test binary.
@@ -202,7 +202,7 @@ fn test_array_rng_bit_generator_allocates_no_narrowing_buffer() {
     let small = measure_allocations(
         || {
             (
-                Array::vector(vec![42u64, 7]).unwrap(),
+                RandomState::new(Array::vector(vec![42u64, 7]).unwrap()),
                 ArrayType::new(DataType::U16, Shape::new(vec![Dimension::Static(1)])),
             )
         },
@@ -211,7 +211,7 @@ fn test_array_rng_bit_generator_allocates_no_narrowing_buffer() {
     let large = measure_allocations(
         || {
             (
-                Array::vector(vec![42u64, 7]).unwrap(),
+                RandomState::new(Array::vector(vec![42u64, 7]).unwrap()),
                 ArrayType::new(DataType::U16, Shape::new(vec![Dimension::Static(4096)])),
             )
         },

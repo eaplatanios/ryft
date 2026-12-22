@@ -2,7 +2,8 @@
 use ryft::checkpoints::{Context, SaveOptions};
 use ryft::{
     Array, ArrayOperations, ArrayType, DataType, FillLike, Parameter,
-    Parameterized, ProgramError, Random, RandomAlgorithm, differentiate_at,
+    Parameterized, ProgramError, RandomAlgorithm, RandomState,
+    differentiate_at,
 };
 use ryft_optimizers::{Adam, AdamState, Optimizable, Optimizer};
 // ANCHOR_END: imports
@@ -12,11 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create the initial state of the Checkpointing chapter.
     let optimizer = Adam::new(0.1);
     let point = Point { x: Array::scalar(0f32)?, y: Array::scalar(1f32)? };
-    let random_type = RandomAlgorithm::ThreeFry.state_type();
     let initial = TrainingState {
         optimizer: optimizer.initialize(&point)?,
         point,
-        random: Array::from_elements(random_type, &[42u64, 0])?,
+        random: RandomState::from_seed(RandomAlgorithm::ThreeFry, 42)?,
     };
 
     // Train for six steps without interruption, for comparison.

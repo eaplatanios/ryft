@@ -171,6 +171,10 @@ reports that it cannot find `top_k` on `&A`. Add [`ryft::TopK`](../api/ryft/trai
 `A: ArrayOperations + ryft::TopK`. For these samples the two largest values are `[3, 0]` at indices `[2, 1]`. To see
 both, include `("largest", largest)` and `("indices", indices)` in the vector that `families` returns.
 
+To draw samples in a generic function, take a [`RandomState<A>`](../api/ryft/struct.RandomState.html) by value and put
+the [`Random`](../api/ryft/trait.Random.html) bound on `A`. A call to `state.random_uniform(&sample_type)?` gives you
+the advanced `RandomState<A>` and the samples of type `A`.
+
 ## Where Each Family Lives
 
 Each row of this table links to the modules that document a family and to the chapter that teaches it. The XLA backend

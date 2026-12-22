@@ -1,8 +1,11 @@
 # Random Numbers
 
-To reproduce a random draw, keep its starting state. Ryft represents that state as an ordinary `u64` array, and a draw
-returns the advanced state along with its samples. This chapter splits one state into independent states, reproduces a
-draw, shows what happens when two layers reuse a state and builds a dropout mask. It assumes that you have read
+To draw a fresh sample, pass the state that the previous draw returned. To reproduce the previous sample, clone its
+starting state before the draw. Each draw consumes its [`RandomState`](../api/ryft/struct.RandomState.html), so Rust
+catches a second use of the same state.
+
+This chapter shows how to draw two vectors of samples, replay the first draw, give two layers independent initial
+weights and draw a new dropout mask at each step. It assumes that you have read
 [Quickstart](../getting-started/quickstart.md).
 
 ## Example
@@ -38,8 +41,8 @@ and copies each result back to the host to print it. Pick the backend you want t
 
 </div>
 
-In both programs, `again` reproduces `first`, and the counter at the end of each `next state` advances by two. Compare
-the two layers on the `reused key` and `split keys` lines.
+In both programs, `again` reproduces `first`, and each uniform draw advances the counter in `next state` by two. Compare
+the weights on the `cloned state` and `split states` lines.
 
 ```text
 {{#include ../../examples/random/output.txt}}
@@ -52,10 +55,11 @@ may draw a different mask even with the same state, shape and rate.
 
 ### A State Is a Key and a Counter
 
-[`RandomAlgorithm::ThreeFry`](../api/ryft/enum.RandomAlgorithm.html) selects the ThreeFry-2x32 generator, whose state
-type is `u64[2]` and holds a key followed by a counter. `Philox` selects the Philox-4x32 generator, whose `u64[3]` state
-holds a key followed by a 128-bit counter. Each function of [`Random`](../api/ryft/trait.Random.html) reads the
-algorithm from the type of the state it is called on.
+[`RandomState::from_seed`](../api/ryft/struct.RandomState.html#method.from_seed) uses the seed as the key and starts the
+counter at zero. [`RandomAlgorithm::ThreeFry`](../api/ryft/enum.RandomAlgorithm.html) selects the ThreeFry-2x32
+generator, whose `u64[2]` array holds the key followed by the counter. The example prints this array, `[42, 0]`, by
+borrowing it with `state.value()`. `Philox` selects the Philox-4x32 generator, whose `u64[3]` array holds the key
+followed by a 128-bit counter. Ryft can tell which generator to use from the type of the array.
 
 The generator turns the key and the counter into bits, and every draw advances the counter by the number of times it ran
 the generator. Each run of ThreeFry-2x32 produces two 32-bit words. The first uniform draw needs three 32-bit words, one
@@ -63,36 +67,47 @@ per `F32` sample, so it advances the counter from 0 to 2, and the second draw ad
 
 ### Splitting a State
 
-[`split_rng_key`](../api/ryft/trait.Random.html#tymethod.split_rng_key) draws one new key per requested state and pairs
-each key with a zero counter, which is why the samples key prints as `[5723167036595107001, 0]`. It also returns the
-parent state with its counter advanced, here to 3 after three 64-bit keys. Split once for each part of a program that
-needs its own random numbers, and pass each part its own state.
+[`split`](../api/ryft/struct.RandomState.html#method.split) consumes a state and returns the advanced parent state and
+an array of fresh states. Rust infers how many states to create from the pattern `[samples, layers, dropout]`. If you
+only know the count at runtime, [`split_rng_key(count)`](../api/ryft/struct.RandomState.html#method.split_rng_key)
+returns the advanced parent and a `Vec` of fresh states.
+
+Each fresh state starts with a new key and a zero counter, which is why `samples` prints as `[5723167036595107001, 0]`.
+ThreeFry generates one 64-bit key per run, so the parent advances to `[42, 3]`. The program saves that parent for
+another split.
+
+If a layer needs the same key regardless of the order in which you initialize the layers, reserve a separate state for
+[`fold_in_rng_key`](../api/ryft/struct.RandomState.html#method.fold_in_rng_key). A call such as
+`parent.clone().fold_in_rng_key(layer_id)?` consumes the clone and returns a single state. Use a distinct ID for each
+layer. Avoid drawing or splitting from this parent too. For ThreeFry, folding in 1 gives the same state as the second
+child of a split from the same parent.
 
 ### Drawing and Reproducing Samples
 
-[`random_uniform`](../api/ryft/trait.Random.html#tymethod.random_uniform) returns the advanced state and samples in
-$[0,1)$ of the requested type. The program passes the state that the first draw returns to the second draw. The third
-draw starts from the original samples key with its counter at zero, reproducing the first sample exactly. To replay a
-draw, keep the starting state and repeat the same call with the same shape and data type.
-[`random_normal`](../api/ryft/trait.Random.html#tymethod.random_normal) and
-[`random_categorical`](../api/ryft/trait.Random.html#method.random_categorical) follow the same pattern.
+[`random_uniform`](../api/ryft/struct.RandomState.html#method.random_uniform) returns the advanced state and samples in
+$[0,1)$ of the requested type. The first draw consumes `samples` and returns `next`. The second consumes `next` and
+binds its own advanced state to the same name.
+[`random_normal`](../api/ryft/struct.RandomState.html#method.random_normal) and
+[`random_categorical`](../api/ryft/struct.RandomState.html#method.random_categorical) follow the same pattern.
+
+The program saves `replay = samples.clone()` before the first draw. Cloning preserves both the key and the counter, so
+the third draw starts at counter 0 again. Repeating the same call with the same shape and data type reproduces all three
+elements of `first`.
 
 ## Reusing a State by Mistake
 
-The program initializes two layers from `layers_key` and discards the state that each draw returns. Both draws start
-from the same key and counter, so both layers receive the same initial weights, `[0.5521919, 1.7816848]`. Their weights
-can diverge during training if they receive different updates. Reusing a state for dropout with the same shape and rate
-repeats the mask at every step.
+Remove `.clone()` from `layers.clone().random_normal(&weights_type)?` and run the program again. Rust reports a use of
+the moved value `layers` on the next line. Even though the first call discards its advanced state with `_`, the call
+still consumes `layers`. The same rule applies to a split.
 
-The API makes the advanced state a return value, so reuse shows up in the code as a discarded state (`let (_, ...)`)
-followed by another draw from the same value. Ryft does not track which states a program has used, and every draw
-borrows its state, so the compiler cannot reject the second draw either. Unless you mean to repeat its numbers, use
-every state for exactly one draw or one split. Two habits keep to that rule:
+Restore the clone. Both layers get the weights `[0.5521919, 1.7816848]` because they start from the same key and
+counter. Their weights can diverge during training if they receive different updates. Recreating a state from the same
+seed at each step can also repeat samples. Rust checks ownership of a state, but two separately created states can hold
+the same numbers.
 
-- Pass the state that a draw returns to the next draw, as the two uniform draws do.
-- Split a fresh state once per consumer, as the fixed version does with `state.split_rng_key(2)`. It splits the advanced
-  state that the first split returned. Splitting `layers_key` instead would start from the same key and counter as the
-  two draws before it.
+For independent initializations, split the advanced parent into `[left, right]` and give each layer its own state. This
+is what the program does on the `split states` line. For successive draws in one sequence, pass the advanced state to
+the next draw, as the two uniform draws do.
 
 ## Building a Dropout Mask
 
@@ -100,9 +115,9 @@ For a drop rate $0 \le p < 1$, [`dropout`](../api/ryft/trait.Dropout.html#method
 probability $1 - p$ and scales kept elements by $1 / (1 - p)$. With $p = 0.5$, each 1 in the example becomes either 0 or
 2. The expected value stays 1. At $p = 1$, Ryft returns all zeros.
 
-Pass the advanced state to draw a fresh mask. Two fresh draws can still coincide. For example, with just one element and
-$p = 0.5$, there are only two possible masks. Repeating the same state, shape and rate on the same implementation
-reproduces the mask, which lets differentiation apply that mask to the derivatives.
+Pass `Some(dropout)` to supply a state. The first result is the array of activations after dropout and the second,
+`next`, is the optional advanced state. Pass `next` directly to the next call for a fresh draw. Two draws can still
+coincide. For example, with just one element and $p = 0.5$, there are only two possible masks.
 
 Without a state, the backends that Ryft provides draw the mask from a fixed state, so the program's two calls apply the
 same mask, as they would at every training step. The API also allows a backend to replace a dropout without a state by a
@@ -110,8 +125,26 @@ fused kernel that draws its own mask. Pass a state whenever each call needs a fr
 [`dropout_with_broadcast_axes`](../api/ryft/trait.Dropout.html#tymethod.dropout_with_broadcast_axes) shares one mask
 element along chosen axes, for example across a sequence.
 
+## Transforming a Function That Draws Samples
+
+A `RandomState<P>` is a [parameterized structure](../concepts/parameter-structures.md) with one leaf of type `P`. The
+XLA example passes the whole state to `session.place`, which replaces the host array with a device array. Pass the state
+as a dynamic input to a [compiled training step](../compilation/just-in-time-compilation.md) and return the advanced
+state with the updated model. Seeding the generator inside the step would restart the sequence on every call.
+
+When [batching](../batching/batching.md) a function that applies dropout, replicating the state gives every example the
+same mask. For independent draws, split one state per example and stack the arrays that `into_value()` returns. Wrap the
+result with `RandomState::new` and map over the new axis. Each example then draws from its own state and returns its own
+advanced state. Mapping over states requires a statically known batch size.
+
+When [differentiating](../differentiation/differentiation.md) the same function, Ryft uses the mask from the forward
+computation for the derivatives. For the matrix of ones above, a dropped element gets a derivative of 0 and a kept
+element gets a derivative of 2. Computing the derivative does not advance the state a second time.
+
 ## Further Examples
 
 - [Quickstart](../getting-started/quickstart.md) splits a state and draws initial weights for a linear model.
+- [Checkpointing](../training/checkpointing.md) saves a state so that a resumed run draws the same targets as an
+  uninterrupted run.
 - The rustdoc of the [random module](../api/ryft/operations/random/index.html) defines each distribution, including how
   many bits it uses for each data type.
