@@ -22,7 +22,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
-use crate::{CheckpointError, CheckpointOperationContext, MultiprocessingOptions};
+use ryft_core::{FileSystemError, TransferContext};
+
+use crate::contexts::CheckpointTransferContext;
+use crate::{CheckpointError, MultiprocessingOptions};
 
 /// Whether a cancellation request reached the worker in time. Call [`AsyncResponse::result`] or
 /// [`Checkpointer::wait`](crate::Checkpointer::wait) to collect the final outcome.
@@ -53,11 +56,11 @@ impl<T: 'static + Send> AsyncResponse<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] with `path` if the thread cannot be started.
-    pub(crate) fn spawn<F: 'static + Send + FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>>(
+    /// Returns [`CheckpointError::FileSystem`] with `path` if the thread cannot be started.
+    pub(crate) fn spawn<F: 'static + Send + FnOnce(&TransferContext) -> Result<T, CheckpointError>>(
         name: &str,
         path: &str,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
         run: F,
     ) -> Result<Self, CheckpointError> {
         // Buffer the one signal so the worker can finish even if the caller never waits on the channel.
@@ -114,7 +117,7 @@ pub(crate) struct Worker<T> {
     thread: Option<JoinHandle<Result<T, CheckpointError>>>,
 
     /// Shares the cancellation decision with the worker and its helper threads.
-    context: CheckpointOperationContext,
+    context: TransferContext,
 }
 
 impl<T: 'static + Send> Worker<T> {
@@ -122,11 +125,11 @@ impl<T: 'static + Send> Worker<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] with `path` if the thread cannot be started.
-    pub(crate) fn spawn<F: 'static + Send + FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>>(
+    /// Returns [`CheckpointError::FileSystem`] with `path` if the thread cannot be started.
+    pub(crate) fn spawn<F: 'static + Send + FnOnce(&TransferContext) -> Result<T, CheckpointError>>(
         name: &str,
         path: impl Display,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
         run: F,
     ) -> Result<Self, CheckpointError> {
         Self::spawn_with_completion(name, path, context, run, None)
@@ -137,12 +140,12 @@ impl<T: 'static + Send> Worker<T> {
     pub(crate) fn spawn_coordinated<F>(
         name: &str,
         path: impl Display,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
         processes: &MultiprocessingOptions,
         run: Result<F, CheckpointError>,
     ) -> Result<Self, CheckpointError>
     where
-        F: 'static + Send + FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>,
+        F: 'static + Send + FnOnce(&TransferContext) -> Result<T, CheckpointError>,
     {
         if !processes.is_shared() {
             return Self::spawn(name, path, context, run?);
@@ -165,10 +168,10 @@ impl<T: 'static + Send> Worker<T> {
     }
 
     /// Starts the operation and optionally signals timed waiters after the worker finishes reporting the outcome.
-    fn spawn_with_completion<F: 'static + Send + FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>>(
+    fn spawn_with_completion<F: 'static + Send + FnOnce(&TransferContext) -> Result<T, CheckpointError>>(
         name: &str,
         path: impl Display,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
         run: F,
         completion: Option<SyncSender<()>>,
     ) -> Result<Self, CheckpointError> {
@@ -190,7 +193,9 @@ impl<T: 'static + Send> Worker<T> {
                 }
                 result
             })
-            .map_err(|error| CheckpointError::Io { path: path.to_string(), message: error.to_string() })?;
+            .map_err(|error| {
+                CheckpointError::FileSystem(FileSystemError::Io { path: path.to_string(), message: error.to_string() })
+            })?;
 
         Ok(Self { thread: Some(thread), context: context.clone() })
     }
@@ -207,7 +212,7 @@ impl<T> Worker<T> {
         if self.is_finished() {
             return Cancellation::TooLate;
         }
-        self.context.cancel()
+        if self.context.cancel() { Cancellation::Requested } else { Cancellation::TooLate }
     }
 
     /// Waits for the worker to finish and returns the operation's result once.
@@ -243,8 +248,8 @@ mod tests {
 
     #[test]
     fn test_async_response_cancel() {
-        let context = CheckpointOperationContext::default();
-        let independent_context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
+        let independent_context = TransferContext::default();
         let (release, wait) = sync_channel(1);
         let mut response = AsyncResponse::spawn("test", "path", &context, move |_| {
             wait.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -261,7 +266,7 @@ mod tests {
         );
         assert_eq!(response.cancel(), Cancellation::Requested);
         assert_eq!(response.cancel(), Cancellation::Requested);
-        assert_eq!(context.validate_not_canceled(), Err(CheckpointError::Canceled));
+        assert_eq!(context.validate_not_canceled(), Err(FileSystemError::Canceled));
         assert_eq!(independent_context.validate_not_canceled(), Ok(()));
         release.send(()).unwrap();
         assert_eq!(response.result(None), Err(CheckpointError::Canceled));
@@ -273,15 +278,13 @@ mod tests {
         let consumed = Err(CheckpointError::InvalidArgument {
             message: "the result of this asynchronous operation was already returned".to_string(),
         });
-        let mut response =
-            AsyncResponse::spawn("test", "path", &CheckpointOperationContext::default(), |_| Ok(3)).unwrap();
+        let mut response = AsyncResponse::spawn("test", "path", &TransferContext::default(), |_| Ok(3)).unwrap();
         assert_eq!(response.result(None), Ok(3));
         assert_eq!(response.result(Some(Duration::ZERO)), consumed);
 
         // A panic disconnects the completion channel, but a timed wait must still report the panic.
         let mut panicking =
-            AsyncResponse::<i32>::spawn("test", "path", &CheckpointOperationContext::default(), |_| panic!("broken"))
-                .unwrap();
+            AsyncResponse::<i32>::spawn("test", "path", &TransferContext::default(), |_| panic!("broken")).unwrap();
         assert_eq!(
             panicking.result(Some(Duration::from_secs(10))),
             Err(CheckpointError::WorkerPanicked { message: "broken".to_string() }),
@@ -292,7 +295,7 @@ mod tests {
     #[test]
     fn test_async_response_result_timeout() {
         let (release, wait) = sync_channel(1);
-        let mut response = AsyncResponse::spawn("test", "path", &CheckpointOperationContext::default(), move |_| {
+        let mut response = AsyncResponse::spawn("test", "path", &TransferContext::default(), move |_| {
             wait.recv_timeout(Duration::from_secs(10)).unwrap();
             Ok("done")
         })
@@ -313,7 +316,7 @@ mod tests {
     #[test]
     fn test_worker_is_finished() {
         let (release, wait) = sync_channel(1);
-        let mut worker = Worker::spawn("test", "path", &CheckpointOperationContext::default(), move |_| {
+        let mut worker = Worker::spawn("test", "path", &TransferContext::default(), move |_| {
             wait.recv_timeout(Duration::from_secs(10)).unwrap();
             Ok(())
         })
@@ -328,12 +331,15 @@ mod tests {
     #[test]
     fn test_worker_cancel() {
         let (release, wait) = sync_channel(1);
-        let failure = CheckpointError::Io { path: "path".to_string(), message: "cleanup failed".to_string() };
+        let failure = CheckpointError::FileSystem(FileSystemError::Io {
+            path: "path".to_string(),
+            message: "cleanup failed".to_string(),
+        });
         let cleanup = failure.clone();
-        let mut worker = Worker::spawn("test", "path", &CheckpointOperationContext::default(), move |context| {
+        let mut worker = Worker::spawn("test", "path", &TransferContext::default(), move |context| {
             wait.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(context.validate_not_canceled(), Err(CheckpointError::Canceled));
-            context.begin_commit().map_err(|error| error.with_recovery(Err(cleanup)))
+            assert_eq!(context.validate_not_canceled(), Err(FileSystemError::Canceled));
+            context.begin_commit().map_err(|error| CheckpointError::from(error).with_recovery(Err(cleanup)))
         })
         .unwrap();
 
@@ -346,11 +352,11 @@ mod tests {
     fn test_worker_cancel_after_commit() {
         let (committed, ready) = sync_channel(1);
         let (release, wait) = sync_channel(1);
-        let mut worker = Worker::spawn("test", "path", &CheckpointOperationContext::default(), move |context| {
+        let mut worker = Worker::spawn("test", "path", &TransferContext::default(), move |context| {
             context.begin_commit()?;
             committed.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(10)).unwrap();
-            context.validate_not_canceled()
+            Ok(context.validate_not_canceled()?)
         })
         .unwrap();
 
@@ -364,14 +370,14 @@ mod tests {
     fn test_worker_cancel_helper_thread() {
         let (ready, started) = sync_channel(1);
         let (release, wait) = sync_channel(1);
-        let mut worker = Worker::spawn("test", "path", &CheckpointOperationContext::default(), move |context| {
+        let mut worker = Worker::spawn("test", "path", &TransferContext::default(), move |context| {
             let context = context.clone();
             let helper = thread::spawn(move || {
                 ready.send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(10)).unwrap();
                 context.validate_not_canceled()
             });
-            assert_eq!(helper.join().unwrap(), Err(CheckpointError::Canceled));
+            assert_eq!(helper.join().unwrap(), Err(FileSystemError::Canceled));
             Ok(())
         })
         .unwrap();
@@ -384,10 +390,13 @@ mod tests {
 
     #[test]
     fn test_worker_join() {
-        let error = CheckpointError::Io { path: "path".to_string(), message: "failed".to_string() };
+        let error = CheckpointError::FileSystem(FileSystemError::Io {
+            path: "path".to_string(),
+            message: "failed".to_string(),
+        });
         let failure = error.clone();
         let mut worker =
-            Worker::<()>::spawn("test", "path", &CheckpointOperationContext::default(), move |_| Err(failure)).unwrap();
+            Worker::<()>::spawn("test", "path", &TransferContext::default(), move |_| Err(failure)).unwrap();
         assert_eq!(worker.join(), Err(error));
         assert_eq!(
             worker.join(),

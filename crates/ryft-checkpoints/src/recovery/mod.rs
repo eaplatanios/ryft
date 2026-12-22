@@ -24,15 +24,19 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use ryft_core::filesystems::is_child_name;
+use ryft_core::{FileSystemError, FileSystemPath, TransferContext};
+
+use crate::contexts::CheckpointTransferContext;
 use crate::manifests::sha256_hex;
-use crate::paths::{TEMPORARY_DIRECTORY_SUFFIX, is_child_name, read_finalized_checkpoint_metadata};
+use crate::paths::{TEMPORARY_DIRECTORY_SUFFIX, copy_tree, copy_tree_until, read_finalized_checkpoint_metadata};
 use crate::recovery::manifest::{Inspection, Inventory, reject_symlink, validate_deadline, visit_files};
 use crate::synchronization::Worker;
 use crate::{
-    Cancellation, CheckpointError, CheckpointOperation, CheckpointOperationContext, CheckpointPath,
-    CheckpointableHandler, CheckpointableSaver, Checkpointables, Checkpointer, CheckpointerOptions, Context,
-    MultiprocessingOptions, OwnedCheckpointables, ParameterizedHandler, PersistedCheckpointMetadata,
-    STATE_CHECKPOINTABLE_NAME, SaveOptions, StepMetadata,
+    Cancellation, CheckpointDirectory, CheckpointError, CheckpointOperation, CheckpointableHandler,
+    CheckpointableSaver, Checkpointables, Checkpointer, CheckpointerOptions, Context, MultiprocessingOptions,
+    OwnedCheckpointables, ParameterizedHandler, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions,
+    StepMetadata,
 };
 
 mod manifest;
@@ -52,7 +56,7 @@ pub struct SnapshotOptions {
     run: String,
 
     /// Node names and their run directories, with the shared staging mount first.
-    nodes: Vec<(String, CheckpointPath)>,
+    nodes: Vec<(String, FileSystemPath)>,
 
     /// Maximum stored bytes per node for this run.
     capacity: u64,
@@ -79,7 +83,7 @@ impl SnapshotOptions {
     /// Ryft offers every step, keeps the latest local snapshot and allows a minute for replication.
     /// [`MultiTierCheckpointer::new`] validates these settings.
     #[inline]
-    pub fn new<N: Into<String>, P: Into<CheckpointPath>>(
+    pub fn new<N: Into<String>, P: Into<FileSystemPath>>(
         run: impl Into<String>,
         nodes: impl IntoIterator<Item = (N, P)>,
         capacity: u64,
@@ -131,7 +135,7 @@ impl SnapshotOptions {
     }
 
     /// Checks the failure domains and the directories before creating the durable checkpointer.
-    fn validate(&self, durable: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn validate(&self, durable: &FileSystemPath) -> Result<(), CheckpointError> {
         if !is_child_name(&self.run) {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("invalid snapshot run name `{}`", self.run),
@@ -173,7 +177,7 @@ impl SnapshotOptions {
 
     /// Reclaims interrupted writes before the first local save. The writer group owns these roots exclusively.
     /// Leave all announcements intact, even if a manifest is corrupt or only one mount received it.
-    fn cleanup_unannounced(&self, operation: &CheckpointOperationContext) -> Result<(), CheckpointError> {
+    fn cleanup_unannounced(&self, operation: &TransferContext) -> Result<(), CheckpointError> {
         for (_, root) in &self.nodes {
             let root = root.clone().with_context(operation);
             reject_symlink(&root)?;
@@ -201,7 +205,7 @@ impl SnapshotOptions {
         step: u64,
         checkpointables: &Checkpointables<'_>,
         options: &SaveOptions,
-        operation: &CheckpointOperationContext,
+        operation: &TransferContext,
         cleaned: &OnceLock<()>,
     ) -> Result<Option<StagedSnapshot>, CheckpointError> {
         let processes = context.multiprocessing_options();
@@ -227,7 +231,7 @@ impl SnapshotOptions {
             }
 
             let failure = match &error {
-                CheckpointError::Io { .. } => 1,
+                CheckpointError::FileSystem(FileSystemError::Io { .. }) => 1,
                 CheckpointError::Barrier { .. } => 0,
                 _ => 2,
             };
@@ -252,7 +256,7 @@ impl SnapshotOptions {
         &self,
         processes: &MultiprocessingOptions,
         step: u64,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         metadata: &mut PersistedCheckpointMetadata,
     ) -> Result<(), CheckpointError> {
         let inventory = Inventory::read(directory, metadata.checkpointable_handlers(), None, Inspection::Full)?;
@@ -261,7 +265,7 @@ impl SnapshotOptions {
     }
 
     /// Retires the generations found during the capacity check only after all nodes acknowledge the new copy.
-    fn prune(&self, root: &CheckpointPath, mut older: Vec<(u64, String)>) -> Result<(), CheckpointError> {
+    fn prune(&self, root: &FileSystemPath, mut older: Vec<(u64, String)>) -> Result<(), CheckpointError> {
         older.sort_unstable();
         for (_, name) in older.into_iter().rev().skip(self.max_to_keep - 1) {
             root.join(name).remove_checkpoint()?;
@@ -345,15 +349,15 @@ pub struct MultiTierCheckpointer<H = ParameterizedHandler> {
 }
 
 impl<H> MultiTierCheckpointer<H> {
-    /// Opens `directory/<run>` and loads readable durable steps. A malformed step record cannot prevent recovery
-    /// from another copy. The local directories are created on the first snapshot. Every node must expose its files
-    /// through a [`FileSystem`](crate::FileSystem) that supports conditional writes.
+    /// Opens `directory/<run>` and loads readable durable steps. A malformed step record cannot prevent recovery from
+    /// another copy. The local directories are created on the first snapshot. Every node must expose its files through
+    /// a [`FileSystem`](ryft_core::FileSystem) that supports conditional writes.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidArgument`] for overlapping directories, invalid snapshot limits, duplicate
     /// nodes or a distributed group without a primary. Propagates storage and coordination errors.
-    pub fn new<P: Into<CheckpointPath>>(
+    pub fn new<P: Into<FileSystemPath>>(
         directory: P,
         context: Context<H>,
         options: CheckpointerOptions,
@@ -737,7 +741,7 @@ impl<H> MultiTierCheckpointer<H> {
                     self.durable.directory(),
                     operation,
                     processes,
-                    Ok(move |operation: &CheckpointOperationContext| {
+                    Ok(move |operation: &TransferContext| {
                         let staged = settings.stage(&context, step, &borrow(&values), &options, operation, &cleaned)?;
 
                         // A local-only save needs no fallback. Release device buffers before copying files.
@@ -876,7 +880,7 @@ enum SavePlan {
     Replicate,
 
     /// Try the local tier when scheduled. Reuse a durable destination if the policy already selected one.
-    Save { local: bool, selected: Option<CheckpointPath> },
+    Save { local: bool, selected: Option<FileSystemPath> },
 }
 
 /// A completed first mount contains all the bytes the worker needs, even for a borrowed handler or loader.
@@ -899,7 +903,7 @@ struct StagedSnapshot {
 
 impl StagedSnapshot {
     /// Starts replication after a borrowed save has finished staging.
-    fn start(self, operation: &CheckpointOperationContext) -> Result<Worker<SaveOutcome>, CheckpointError> {
+    fn start(self, operation: &TransferContext) -> Result<Worker<SaveOutcome>, CheckpointError> {
         let source = self.snapshots.nodes[0].1.join(&self.name);
         let processes = self.processes.clone();
         Worker::spawn_coordinated(
@@ -907,7 +911,7 @@ impl StagedSnapshot {
             &source,
             operation,
             &processes,
-            Ok(move |operation: &CheckpointOperationContext| Self::finish_local(Some(self), operation)),
+            Ok(move |operation: &TransferContext| Self::finish_local(Some(self), operation)),
         )
         .map_err(|error| {
             if processes.is_primary() && processes.interruption().is_none() {
@@ -918,10 +922,7 @@ impl StagedSnapshot {
     }
 
     /// A skipped copy only makes the whole save a skip when the durable policy declined the step.
-    fn finish_local(
-        staged: Option<Self>,
-        operation: &CheckpointOperationContext,
-    ) -> Result<SaveOutcome, CheckpointError> {
+    fn finish_local(staged: Option<Self>, operation: &TransferContext) -> Result<SaveOutcome, CheckpointError> {
         if let Some(staged) = staged
             && staged.replicate(operation, false)?.is_some()
         {
@@ -932,11 +933,7 @@ impl StagedSnapshot {
     }
 
     /// Agrees on the outcome before any process starts a promotion or reports local success.
-    fn replicate(
-        self,
-        operation: &CheckpointOperationContext,
-        promoting: bool,
-    ) -> Result<Option<Promotion>, CheckpointError> {
+    fn replicate(self, operation: &TransferContext, promoting: bool) -> Result<Option<Promotion>, CheckpointError> {
         let processes = &self.processes;
         let recorder = operation.recorder();
         let paths = self
@@ -967,8 +964,8 @@ impl StagedSnapshot {
     /// consulting readers. After that, a partial announcement is already a safe recovery point.
     fn copy(
         &self,
-        paths: &[CheckpointPath],
-        operation: &CheckpointOperationContext,
+        paths: &[FileSystemPath],
+        operation: &TransferContext,
         promoting: bool,
     ) -> Result<Option<Snapshot>, CheckpointError> {
         let step = self.step;
@@ -1003,12 +1000,12 @@ impl StagedSnapshot {
                 older.push(usage.older);
             }
 
-            let mut transfer = |destination: &CheckpointPath, digests: Option<&mut HashMap<_, _>>| {
+            let mut transfer = |destination: &FileSystemPath, digests: Option<&mut HashMap<_, _>>| {
                 if destination.exists()? {
                     return Err(CheckpointError::ExistingCheckpoint { path: destination.to_string() });
                 }
                 created += 1;
-                source.copy_to_until(destination, deadline, digests)
+                copy_tree_until(source, destination, deadline, digests)
             };
 
             // SnapshotOptions requires at least one peer. Hash the source while sending it to that peer.
@@ -1045,7 +1042,7 @@ impl StagedSnapshot {
 
         let copied = if processes.is_primary() { copy() } else { Ok(None) };
         let result = match copied {
-            Err(CheckpointError::Timeout { .. } | CheckpointError::Io { .. }) => Ok(None),
+            Err(CheckpointError::Timeout { .. } | CheckpointError::FileSystem(FileSystemError::Io { .. })) => Ok(None),
             other => other,
         };
 
@@ -1057,7 +1054,7 @@ impl StagedSnapshot {
                 .synchronize("snapshot_verified", recorder)
                 .and_then(|()| {
                     let vote = if promoting { operation.validate_not_canceled() } else { operation.begin_commit() };
-                    processes.agree("snapshot_publish", vote, recorder)
+                    processes.agree("snapshot_publish", vote.map_err(CheckpointError::from), recorder)
                 })
                 .and(result)
         } else {
@@ -1110,7 +1107,7 @@ struct NodeUsage {
 impl NodeUsage {
     /// Recognizes announcements by their location so a damaged old manifest cannot block its replacement.
     fn read(
-        root: &CheckpointPath,
+        root: &FileSystemPath,
         current: &str,
         step: u64,
         deadline: Option<Instant>,
@@ -1147,7 +1144,7 @@ impl NodeUsage {
 /// Only the primary needs the full inventory. Every writer needs the same entry names for the save protocol.
 struct Promotion {
     /// Immutable source protected by the writer until the worker exits.
-    source: CheckpointPath,
+    source: FileSystemPath,
 
     /// Handler names as recorded when the local snapshot committed.
     metadata: PersistedCheckpointMetadata,
@@ -1161,7 +1158,7 @@ impl Promotion {
     fn promote(
         self,
         context: &Context<()>,
-        path: CheckpointPath,
+        path: FileSystemPath,
         options: &SaveOptions,
     ) -> Result<(), CheckpointError> {
         let source = self.source.with_context(path.context());
@@ -1192,16 +1189,16 @@ impl CheckpointableHandler for SavedEntry {
     }
 }
 
-impl CheckpointableSaver<CheckpointPath> for SavedEntry {
+impl CheckpointableSaver<FileSystemPath> for SavedEntry {
     fn save(
         &self,
-        directory: &CheckpointPath,
-        source: &CheckpointPath,
+        directory: &FileSystemPath,
+        source: &FileSystemPath,
         processes: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
         if processes.is_primary() {
             for entry in source.entries()? {
-                source.join(entry.name()).copy_to(&directory.join(entry.name()))?;
+                copy_tree(&source.join(entry.name()), &directory.join(entry.name()))?;
             }
         }
         Ok(())
@@ -1263,7 +1260,7 @@ impl Snapshot {
     /// Checks the identity before following any entry named in the checkpoint record.
     fn verify(
         &self,
-        path: &CheckpointPath,
+        path: &FileSystemPath,
         metadata: &PersistedCheckpointMetadata,
         deadline: Option<Instant>,
         inspection: Inspection,
@@ -1279,7 +1276,7 @@ impl Snapshot {
     }
 
     /// Bounds the allocation even if the file grows between inspection and reading.
-    fn read(path: &CheckpointPath) -> Result<Self, CheckpointError> {
+    fn read(path: &FileSystemPath) -> Result<Self, CheckpointError> {
         let manifest = path.join(SNAPSHOT);
         reject_symlink(&manifest)?;
         let size = manifest.size()?;
@@ -1310,7 +1307,7 @@ impl Snapshot {
     /// conditional write because its directory already contains a finalized checkpoint.
     fn write_durable(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         metadata: &mut PersistedCheckpointMetadata,
     ) -> Result<(), CheckpointError> {
         let bytes = self.bytes()?;
@@ -1322,7 +1319,7 @@ impl Snapshot {
     }
 
     /// Checks that the stored announcement matches the inventory the primary verified.
-    fn verify_write(manifest: &CheckpointPath, bytes: &[u8]) -> Result<(), CheckpointError> {
+    fn verify_write(manifest: &FileSystemPath, bytes: &[u8]) -> Result<(), CheckpointError> {
         let length = bytes.len() as u64;
         if manifest.size()? != length || manifest.read_range(0..length)? != bytes {
             return Err(CheckpointError::ManifestMismatch {
@@ -1350,7 +1347,7 @@ enum Identity {
 #[derive(Default)]
 struct Candidates {
     /// Paths grouped by the digest of the entire announcement.
-    paths: BTreeMap<Generation, Vec<CheckpointPath>>,
+    paths: BTreeMap<Generation, Vec<FileSystemPath>>,
 
     /// A failed read must not make a damaged run look like a fresh start.
     error: Option<CheckpointError>,
@@ -1358,7 +1355,7 @@ struct Candidates {
 
 impl Candidates {
     /// Discovers announced generations without requiring the original primary to be reachable.
-    fn list(&mut self, root: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn list(&mut self, root: &FileSystemPath) -> Result<(), CheckpointError> {
         if root.exists()? {
             for name in root.list()? {
                 if generation_step(&name).is_some() {
@@ -1373,7 +1370,7 @@ impl Candidates {
     }
 
     /// Checks the storage name against the manifest before allowing a step into the election.
-    fn add(&mut self, path: CheckpointPath, durable: Option<u64>) {
+    fn add(&mut self, path: FileSystemPath, durable: Option<u64>) {
         match generation(&path, durable) {
             Ok(id) => self.paths.entry(id).or_default().push(path),
             Err(error) => self.error = Some(error),
@@ -1425,7 +1422,7 @@ fn metadata_digest(metadata: &PersistedCheckpointMetadata) -> [u8; 32] {
 }
 
 /// Identifies the candidate without transferring array data.
-fn generation(path: &CheckpointPath, durable: Option<u64>) -> Result<Generation, CheckpointError> {
+fn generation(path: &FileSystemPath, durable: Option<u64>) -> Result<Generation, CheckpointError> {
     let metadata = read_finalized_checkpoint_metadata(path)?;
     let time = metadata.initialization_timestamp_nanoseconds();
     if let Some(step) = durable {
@@ -1460,13 +1457,13 @@ fn generation(path: &CheckpointPath, durable: Option<u64>) -> Result<Generation,
 
 /// Rechecks the elected identity when reading the contents so a changed record cannot inherit a previous vote.
 fn verify_candidate(
-    path: &CheckpointPath,
+    path: &FileSystemPath,
     generation: &Generation,
     run: &str,
     processes: &MultiprocessingOptions,
 ) -> Result<(StepMetadata, [u8; 32]), CheckpointError> {
     let metadata = read_finalized_checkpoint_metadata(path)?;
-    let detached = path.clone().with_context(&CheckpointOperationContext::detached());
+    let detached = path.clone().with_context(&TransferContext::default());
     let step = StepMetadata::from_persisted_metadata(generation.0, detached, &metadata);
     if let Identity::Checkpoint(expected) = generation.2 {
         let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&metadata).unwrap()).into();
@@ -1521,17 +1518,18 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use crate::filesystems::read_buffer;
+    use ryft_core::MemoryLimits;
+    use ryft_core::filesystems::read_buffer;
+
     use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
     use crate::tests::RecordingFileSystem;
     use crate::{
-        CheckpointOutcome, FixedIntervalPolicy, JsonHandler, LatestN, LocalProcessBarrier, MemoryLimits,
-        ProcessBarrier, PublicationMode, SaveDecisionContext, SaveDecisionPolicy, StatefulCheckpointable,
-        StatefulHandler,
+        CheckpointOutcome, FixedIntervalPolicy, JsonHandler, LatestN, LocalProcessBarrier, ProcessBarrier,
+        PublicationMode, SaveDecisionContext, SaveDecisionPolicy, StatefulCheckpointable, StatefulHandler,
     };
 
     #[cfg(feature = "object-store")]
-    use crate::filesystems::objects::tests::test_object_store_root;
+    use crate::tests::test_object_store_root;
 
     use super::*;
 
@@ -1555,7 +1553,7 @@ mod tests {
     }
 
     /// Returns the path to a copy in the initial attempt.
-    fn replica(root: &Path, node: &str, step: u64) -> CheckpointPath {
+    fn replica(root: &Path, node: &str, step: u64) -> FileSystemPath {
         root.join(node).join("run").join(generation_name(step, "")).into()
     }
 
@@ -1563,11 +1561,11 @@ mod tests {
     struct Cursor(u8);
 
     impl StatefulCheckpointable for Cursor {
-        fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-            directory.join("cursor").write(&[self.0])
+        fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+            Ok(directory.join("cursor").write(&[self.0])?)
         }
 
-        fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+        fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
             self.0 = directory.join("cursor").read()?[0];
             Ok(())
         }
@@ -1671,7 +1669,7 @@ mod tests {
         // Expire the copy deadline deterministically after staging, bypassing the constructor's positive limit.
         let settings = snapshots(root).with_timeout(Duration::ZERO);
         let context = Context::without_handler();
-        let operation = CheckpointOperationContext::detached();
+        let operation = TransferContext::default();
         let handler = JsonHandler::default();
         let state = json!(1);
         let entries = Checkpointables::new().with("state", &handler, &state);
@@ -1920,7 +1918,7 @@ mod tests {
         let root = directory.path();
         let mut settings = snapshots(root);
         let corrupt = RecordingFileSystem::default().with_corrupt_read("state/metadata");
-        settings.nodes[1].1 = CheckpointPath::new(Arc::new(corrupt), root.join("b/run"));
+        settings.nodes[1].1 = FileSystemPath::new(Arc::new(corrupt), root.join("b/run"));
         let mut writer = writer(root, settings);
 
         assert_eq!(writer.save(1, &json!(1), &SaveOptions::new()), Ok(SaveOutcome::Skipped));
@@ -1937,10 +1935,10 @@ mod tests {
         let root = directory.path();
         let mut settings = snapshots(root);
         let peer = RecordingFileSystem::default().with_failed_allocation("state/metadata");
-        settings.nodes[1].1 = CheckpointPath::new(Arc::new(peer), root.join("b/run"));
+        settings.nodes[1].1 = FileSystemPath::new(Arc::new(peer), root.join("b/run"));
         let mut writer = writer(root, settings);
         let path = replica(root, "b", 1).join("state/metadata");
-        let error = read_buffer(&path, usize::MAX).unwrap_err();
+        let error = CheckpointError::from(read_buffer(&path, usize::MAX).unwrap_err());
 
         assert_eq!(writer.save(1, &json!(1), &SaveOptions::new()), Err(error));
         assert_eq!(replica(root, "a", 1).exists(), Ok(false));
@@ -1954,7 +1952,7 @@ mod tests {
         let root = directory.path();
         let mut settings = snapshots(root);
         let full = Arc::new(RecordingFileSystem::default().with_failing_write("state"));
-        settings.nodes[0].1 = CheckpointPath::new(full, root.join("a/run"));
+        settings.nodes[0].1 = FileSystemPath::new(full, root.join("a/run"));
         let mut writer = writer(root, settings);
 
         assert_eq!(writer.save(2, &json!(2), &SaveOptions::new()), Ok(SaveOutcome::Durable));
@@ -1968,7 +1966,7 @@ mod tests {
         let root = directory.path();
         let mut settings = snapshots(root);
         let full = Arc::new(RecordingFileSystem::default().with_failing_write("state"));
-        settings.nodes[1].1 = CheckpointPath::new(full, root.join("b/run"));
+        settings.nodes[1].1 = FileSystemPath::new(full, root.join("b/run"));
         let mut writer = writer(root, settings);
 
         assert_eq!(writer.save(1, &json!(1), &SaveOptions::new()), Ok(SaveOutcome::Skipped));
@@ -1985,12 +1983,13 @@ mod tests {
 
         // This peer can store the checkpoint but cannot acknowledge a conditional write of the announcement.
         let mut settings = snapshots(root);
-        settings.nodes[1].1 = CheckpointPath::new(Arc::new(RecordingFileSystem::default()), root.join("b/run"));
+        settings.nodes[1].1 = FileSystemPath::new(Arc::new(RecordingFileSystem::default()), root.join("b/run"));
         let mut writer = writer(root, settings);
         let manifest = replica(root, "b", 3).join(SNAPSHOT);
         assert!(matches!(
             writer.save(3, &json!(3), &SaveOptions::new()),
-            Err(CheckpointError::Unsupported { path, message }) if path == manifest.to_string()
+            Err(CheckpointError::FileSystem(FileSystemError::Unsupported { path, message }))
+                if path == manifest.to_string()
                 && message == "the file system does not support conditional writes"
         ));
 
@@ -2023,7 +2022,7 @@ mod tests {
         let options = options().with_save_decision_policy(Policy(decisions.clone()));
         let mut settings = snapshots(root).with_async_replication(true);
         let full = Arc::new(RecordingFileSystem::default().with_failing_write("state"));
-        settings.nodes[1].1 = CheckpointPath::new(full, root.join("b/run"));
+        settings.nodes[1].1 = FileSystemPath::new(full, root.join("b/run"));
         let context = Context::new(JsonHandler::default());
         let mut writer = MultiTierCheckpointer::new(root.join("durable"), context, options, settings).unwrap();
         let save = SaveOptions::new();
@@ -2113,7 +2112,7 @@ mod tests {
         let root = directory.path();
         let mut settings = snapshots(root);
         let full = Arc::new(RecordingFileSystem::default().with_failing_write("state"));
-        settings.nodes[0].1 = CheckpointPath::new(full, root.join("a/run"));
+        settings.nodes[0].1 = FileSystemPath::new(full, root.join("a/run"));
         let mut writer = writer(root, settings);
 
         assert_eq!(writer.save_async(1, json!(1), SaveOptions::new()), Ok(SaveOutcome::Saving));
@@ -2216,7 +2215,7 @@ mod tests {
         let loader = StatefulHandler::per_process(context.multiprocessing_options());
         let mut settings = snapshots(root);
         let full = Arc::new(RecordingFileSystem::default().with_failing_write("model"));
-        settings.nodes[1].1 = CheckpointPath::new(full, root.join("b/run"));
+        settings.nodes[1].1 = FileSystemPath::new(full, root.join("b/run"));
         let mut writer = MultiTierCheckpointer::new(root.join("durable"), context, options(), settings).unwrap();
         let entries = OwnedCheckpointables::new().with("model", JsonHandler::default(), json!(42)).with(
             "loader",
@@ -2291,11 +2290,11 @@ mod tests {
         struct State(Arc<u8>);
 
         impl StatefulCheckpointable for State {
-            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-                directory.join("value").write(&[*self.0])
+            fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+                Ok(directory.join("value").write(&[*self.0])?)
             }
 
-            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+            fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
                 self.0 = Arc::new(directory.join("value").read()?[0]);
                 Ok(())
             }
@@ -2566,7 +2565,7 @@ mod tests {
                     if index == 1 {
                         storage = storage.with_corrupt_read("2/state/metadata");
                     }
-                    let durable = CheckpointPath::new(Arc::new(storage), root.join("durable"));
+                    let durable = FileSystemPath::new(Arc::new(storage), root.join("durable"));
                     let mut writer = MultiTierCheckpointer::new(durable, context, options(), snapshots(root)).unwrap();
                     assert_eq!(writer.recover().unwrap().unwrap().step(), 1);
                 });
@@ -2580,7 +2579,7 @@ mod tests {
         let root = directory.path();
 
         // Durable publication uses the normal checkpoint commit protocol even without conditional writes.
-        let durable = CheckpointPath::new(Arc::new(RecordingFileSystem::default()), root.join("durable"));
+        let durable = FileSystemPath::new(Arc::new(RecordingFileSystem::default()), root.join("durable"));
         let context = Context::new(JsonHandler::default());
         let mut writer =
             MultiTierCheckpointer::new(durable, context, options(), snapshots(root).with_interval(3)).unwrap();
@@ -2591,7 +2590,8 @@ mod tests {
         fs::remove_file(&manifest).unwrap();
         assert!(matches!(
             writer.recover(),
-            Err(CheckpointError::Io { path, .. }) if path == manifest.display().to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. }))
+                if path == manifest.display().to_string(),
         ));
     }
 
@@ -2651,7 +2651,7 @@ mod tests {
         let staging = replica(root, "a", 9);
         writer.context().save(&staging, &json!(9), &SaveOptions::new()).unwrap();
         assert_eq!(writer.recover().unwrap().unwrap().step(), 1);
-        replica(root, "b", 1).join(SNAPSHOT).copy_to(&staging.join(SNAPSHOT)).unwrap();
+        copy_tree(&replica(root, "b", 1).join(SNAPSHOT), &staging.join(SNAPSHOT)).unwrap();
         assert_eq!(writer.recover().unwrap().unwrap().step(), 1);
     }
 
@@ -2733,12 +2733,12 @@ mod tests {
         struct FailedCursor(CheckpointError);
 
         impl StatefulCheckpointable for FailedCursor {
-            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+            fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
                 let _ = directory;
                 Err(self.0.clone())
             }
 
-            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+            fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
                 let _ = directory;
                 Err(self.0.clone())
             }
@@ -2780,7 +2780,7 @@ mod tests {
     #[test]
     fn test_node_usage_read() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path().join("run"));
+        let directory = FileSystemPath::local(root.path().join("run"));
         assert_eq!(NodeUsage::read(&directory, "step", 1, None), Ok(NodeUsage::default()));
 
         directory.join("step/loader").create_directory().unwrap();
@@ -2801,7 +2801,7 @@ mod tests {
     #[test]
     fn test_node_usage_read_symlink() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path());
+        let directory = FileSystemPath::local(root.path());
         directory.join("loader").create_directory().unwrap();
         let link = directory.join("loader/parent");
         symlink(root.path(), link.path()).unwrap();
@@ -2818,7 +2818,7 @@ mod tests {
     #[test]
     fn test_snapshot_read_oversized() {
         let root = tempdir().unwrap();
-        let path = CheckpointPath::local(root.path());
+        let path = FileSystemPath::local(root.path());
         fs::File::create(root.path().join(SNAPSHOT)).unwrap().set_len(MAXIMUM_SNAPSHOT_BYTES + 1).unwrap();
         assert!(matches!(
             Snapshot::read(&path),

@@ -12,11 +12,15 @@ use std::marker::PhantomData;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use ryft_core::FileSystemPath;
+use ryft_core::filesystems::is_child_name;
+
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
 use crate::metadata::{read_json, write_json};
-use crate::paths::is_child_name;
-use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
+use crate::{CheckpointError, MultiprocessingOptions};
 
+#[cfg(feature = "xla")]
+use crate::contexts::CheckpointTransferContext;
 #[cfg(feature = "xla")]
 use crate::metadata::decode_json;
 
@@ -73,7 +77,7 @@ impl CheckpointableHandler for JsonHandler {
 impl<T: ?Sized + Serialize> CheckpointableSaver<T> for JsonHandler {
     fn save(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -88,7 +92,7 @@ impl<T: ?Sized + Serialize> CheckpointableSaver<T> for JsonHandler {
 impl CheckpointableLoader<()> for JsonHandler {
     type Output = serde_json::Value;
 
-    fn load(&self, directory: &CheckpointPath, input: ()) -> Result<Self::Output, CheckpointError> {
+    fn load(&self, directory: &FileSystemPath, input: ()) -> Result<Self::Output, CheckpointError> {
         let () = input;
         self.load(directory, PhantomData)
     }
@@ -97,7 +101,7 @@ impl CheckpointableLoader<()> for JsonHandler {
 impl<T: DeserializeOwned> CheckpointableLoader<PhantomData<T>> for JsonHandler {
     type Output = T;
 
-    fn load(&self, directory: &CheckpointPath, input: PhantomData<T>) -> Result<T, CheckpointError> {
+    fn load(&self, directory: &FileSystemPath, input: PhantomData<T>) -> Result<T, CheckpointError> {
         let _ = input;
         let path = directory.join(&self.filename);
 
@@ -118,8 +122,10 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
+    use ryft_core::FileSystemError;
+
     #[cfg(feature = "object-store")]
-    use crate::filesystems::objects::tests::test_object_store_root;
+    use crate::tests::test_object_store_root;
 
     use super::*;
 
@@ -150,7 +156,7 @@ mod tests {
         }
 
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = JsonHandler::new("state.json").unwrap();
         let checkpointable = Config { step: 3, names: &["a", "b"] };
 
@@ -181,12 +187,13 @@ mod tests {
     #[test]
     fn test_json_handler_load() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = JsonHandler::default();
         let path = temporary.path().join("metadata");
         assert!(matches!(
             handler.load(&directory, ()),
-            Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path: missing, .. }))
+                if missing == path.display().to_string(),
         ));
 
         fs::write(&path, "{").unwrap();
@@ -199,7 +206,7 @@ mod tests {
     #[test]
     fn test_json_handler_load_typed() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = JsonHandler::new("counter.json").unwrap();
         let path = directory.join("counter.json");
         path.write(u128::MAX.to_string().as_bytes()).unwrap();

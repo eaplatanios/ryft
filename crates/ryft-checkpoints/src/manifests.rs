@@ -259,8 +259,8 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths, malformed digests or a
-    /// missing record and [`CheckpointError::Io`] if the file cannot be opened, inspected or read. Returns
+    /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths, malformed digests or a missing record and
+    /// [`CheckpointError::FileSystem`] if the file cannot be opened, inspected or read. Returns
     /// [`CheckpointError::ManifestMismatch`] for a non-regular file or a difference in size or digest.
     pub fn validate_file<P: AsRef<Path>>(&self, release_path: &str, path: P) -> Result<(), CheckpointError> {
         self.validate_file_records()?;
@@ -457,7 +457,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::{Value, json};
 
-    use ryft_core::DataType;
+    use ryft_core::{DataType, FileSystemError};
 
     #[cfg(feature = "safetensors")]
     use crate::arrays::tests::test_checkpoint;
@@ -813,7 +813,7 @@ mod tests {
         let missing = directory.path().join("missing.safetensors");
         assert!(matches!(
             manifest.validate_file("model.safetensors", &missing),
-            Err(CheckpointError::Io { path, .. }) if path == missing.display().to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. })) if path == missing.display().to_string(),
         ));
     }
 

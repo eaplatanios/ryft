@@ -5,11 +5,11 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use ryft_core::{Array, ArrayAddressing, ArrayType, ConvertElementType, DataType};
+use ryft_core::filesystems::read_buffer;
+use ryft_core::{Array, ArrayAddressing, ArrayType, ConvertElementType, DataType, TransferContext};
 
 use crate::arrays::convert_byte_order;
-use crate::filesystems::read_buffer;
-use crate::{ArrayCheckpoint, ArrayDescriptor, CheckpointError, CheckpointOperationContext};
+use crate::{ArrayCheckpoint, ArrayDescriptor, CheckpointError};
 
 /// Returns the extra bytes needed per element while the destination is live. Conversion holds the source chunk
 /// and, when resizing, one flag per element to distinguish padding from stored values.
@@ -30,7 +30,7 @@ pub(crate) fn read_elements(
     fill: Option<&Array>,
     count: usize,
     ranges: &mut dyn Iterator<Item = Range<usize>>,
-    context: &CheckpointOperationContext,
+    context: &TransferContext,
 ) -> Result<Vec<u8>, CheckpointError> {
     context.validate_not_canceled()?;
     let name = descriptor.name();
@@ -210,12 +210,12 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
-    use ryft_core::{Layout, StridedLayout, TiledLayout, Typed};
+    use ryft_core::{FileSystemPath, Layout, StridedLayout, TiledLayout, Typed};
 
     use crate::arrays::tests::ShortReadCheckpoint;
     use crate::formats::tests::TestFormat;
     use crate::tests::RecordingFileSystem;
-    use crate::{ArrayFormat, ArraySpecification, CheckpointPath};
+    use crate::{ArrayFormat, ArraySpecification};
 
     use super::*;
 
@@ -231,7 +231,7 @@ mod tests {
     fn test_read_elements() {
         let temporary = tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let table = Array::matrix(3, 4, (1u16..=12).collect()).unwrap();
         let arrays = [ArraySpecification::new("table", table.r#type().into_owned())];
         TestFormat.write(&directory, &arrays, &mut |_| Ok(Cow::Borrowed(&table))).unwrap();
@@ -255,7 +255,7 @@ mod tests {
     fn test_read_elements_widen_rows() {
         let temporary = tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let table = Array::matrix(3, 2, (1u16..=6).collect()).unwrap();
         let arrays = [ArraySpecification::new("table", table.r#type().into_owned())];
         TestFormat.write(&directory, &arrays, &mut |_| Ok(Cow::Borrowed(&table))).unwrap();
@@ -290,7 +290,7 @@ mod tests {
     fn test_read_elements_short_read() {
         let checkpoint = ShortReadCheckpoint::new(ArrayDescriptor::new("table", DataType::U8, [2], 0..2));
         let array = checkpoint.array("table").unwrap();
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         let mut ranges = std::iter::once(0..2);
         assert_eq!(
             read_elements(&checkpoint, array, &array.array_type(), None, 2, &mut ranges, &context),

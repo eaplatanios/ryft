@@ -12,21 +12,21 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use ryft_core::{
-    Array as HostArray, ArrayAddressing, ArrayType, ConstantOperation, Device, DeviceId, DeviceMesh, LogicalMesh,
-    MeshAxis, MeshAxisType, ParallelBroadcast, ParameterPath, Parameterized, ParameterizedFamily, ProgramError,
-    ScalarOperand, ShardMapOptions, Sharding, Typed, UnreducedKind, shard_map,
+    Array as HostArray, ArrayAddressing, ArrayType, ConstantOperation, Device, DeviceId, DeviceMesh, FileSystemError,
+    FileSystemPath, LogicalMesh, MemoryReservation, MeshAxis, MeshAxisType, ParallelBroadcast, ParameterPath,
+    Parameterized, ParameterizedFamily, ProgramError, ScalarOperand, ShardMapOptions, Sharding, TransferContext, Typed,
+    UnreducedKind, shard_map,
 };
 use ryft_xla::{
     Array, ArrayError, CompilationOptions, CompiledFunction, Error as XlaError, ShardLayout, StagedFunction,
 };
 
+use crate::contexts::CheckpointTransferContext;
 use crate::loading::derived_loads;
-use crate::memory::Reservation;
 use crate::xla::XlaArrayHandler;
 use crate::{
-    ArrayDescriptor, AsyncResponse, CheckpointError, CheckpointOperation, CheckpointOperationContext, CheckpointPath,
-    CheckpointableLoader, CheckpointableLoads, Context, MultiprocessingOptions, ParameterizedHandler,
-    STATE_CHECKPOINTABLE_NAME,
+    ArrayDescriptor, AsyncResponse, CheckpointError, CheckpointOperation, CheckpointableLoader, CheckpointableLoads,
+    Context, MultiprocessingOptions, ParameterizedHandler, STATE_CHECKPOINTABLE_NAME,
 };
 
 impl Context<ParameterizedHandler<XlaArrayHandler>> {
@@ -46,7 +46,7 @@ impl Context<ParameterizedHandler<XlaArrayHandler>> {
     /// Propagates errors from [`Self::load`], coordination and device transfers. A failed device collective may require
     /// restarting the distributed runtime. The barrier timeout does not interrupt a running device operation.
     #[inline]
-    pub fn load_and_broadcast<P: Into<CheckpointPath>, S: Parameterized<ArrayType>>(
+    pub fn load_and_broadcast<P: Into<FileSystemPath>, S: Parameterized<ArrayType>>(
         &self,
         path: P,
         structure: S,
@@ -63,7 +63,7 @@ impl Context<ParameterizedHandler<XlaArrayHandler>> {
     /// # Errors
     ///
     /// Returns a worker startup error or reports the errors of [`Self::load_and_broadcast`] through the response.
-    pub fn load_and_broadcast_async<P: Into<CheckpointPath>, S: 'static + Send + Parameterized<ArrayType>>(
+    pub fn load_and_broadcast_async<P: Into<FileSystemPath>, S: 'static + Send + Parameterized<ArrayType>>(
         &self,
         path: P,
         structure: S,
@@ -107,7 +107,7 @@ impl<H> Context<H> {
     /// Propagates errors from [`Self::load_checkpointables`], coordination and device transfers. Restoring a mutable
     /// object can have effects that a later failure cannot undo.
     #[inline]
-    pub fn load_checkpointables_and_broadcast<P: Into<CheckpointPath>, R: CheckpointableLoads>(
+    pub fn load_checkpointables_and_broadcast<P: Into<FileSystemPath>, R: CheckpointableLoads>(
         &self,
         path: P,
         requests: R,
@@ -124,7 +124,7 @@ impl<H> Context<H> {
     ///
     /// Returns a worker startup error or reports the errors of [`Self::load_checkpointables_and_broadcast`] through
     /// the response.
-    pub fn load_checkpointables_and_broadcast_async<P: Into<CheckpointPath>, R: 'static + Send + CheckpointableLoads>(
+    pub fn load_checkpointables_and_broadcast_async<P: Into<FileSystemPath>, R: 'static + Send + CheckpointableLoads>(
         &self,
         path: P,
         requests: R,
@@ -154,7 +154,7 @@ impl MultiprocessingOptions {
     /// loaders carry the collective, so ordinary reads through the same handlers stay independent.
     pub(crate) fn broadcast<R: CheckpointableLoads>(
         &self,
-        path: CheckpointPath,
+        path: FileSystemPath,
         requests: R,
     ) -> Result<R::Output, CheckpointError> {
         if self.participant_count() == 1 {
@@ -180,8 +180,11 @@ impl MultiprocessingOptions {
             return result;
         }
 
-        let value =
-            self.agree("restore", result.and_then(|value| context.begin_commit().map(|_| value)), context.recorder())?;
+        let result = result.and_then(|value| {
+            context.begin_commit()?;
+            Ok(value)
+        });
+        let value = self.agree("restore", result, context.recorder())?;
 
         broadcast.negotiate_capacity(&[], &context)?;
 
@@ -211,7 +214,7 @@ impl CollectiveRestore {
 
     /// Checks a generation or entry boundary before opening payloads. A peer may be reporting an error, finishing
     /// a shorter request or starting another array, so all four paths use the same pair of agreements.
-    pub(crate) fn check_request(&self, path: &CheckpointPath, request: &str) -> Result<(), CheckpointError> {
+    pub(crate) fn check_request(&self, path: &FileSystemPath, request: &str) -> Result<(), CheckpointError> {
         let mut digest = Sha256::new();
         digest.update(path.to_string());
         digest.update([0]);
@@ -223,7 +226,7 @@ impl CollectiveRestore {
 
     /// Reads a JSON file once on the primary. Exchange bounded chunks because the coordination service limits
     /// message sizes. A short chunk ends the transfer, including an empty chunk after an exact multiple.
-    pub(crate) fn read_json(&self, path: &CheckpointPath) -> Result<Vec<u8>, CheckpointError> {
+    pub(crate) fn read_json(&self, path: &FileSystemPath) -> Result<Vec<u8>, CheckpointError> {
         const CHUNK_BYTES: usize = 1 << 20;
 
         self.check_request(path, "json")?;
@@ -240,10 +243,12 @@ impl CollectiveRestore {
                 if offset == 0 {
                     bytes = value;
                 } else {
-                    bytes.try_reserve(value.len()).map_err(|source| CheckpointError::Allocation {
-                        path: path.to_string(),
-                        bytes: offset + value.len(),
-                        source,
+                    bytes.try_reserve(value.len()).map_err(|source| {
+                        CheckpointError::FileSystem(FileSystemError::Allocation {
+                            path: path.to_string(),
+                            bytes: offset + value.len(),
+                            source,
+                        })
                     })?;
                     bytes.extend_from_slice(&value);
                 }
@@ -265,7 +270,7 @@ impl CollectiveRestore {
         r#type: &ArrayType,
         sharding: Option<&Sharding>,
         exchange_on_host: bool,
-        context: &'o CheckpointOperationContext,
+        context: &'o TransferContext,
     ) -> Result<ArrayRestore<'o>, XlaError> {
         let sharding = sharding
             .or(r#type.sharding())
@@ -340,7 +345,7 @@ impl CollectiveRestore {
         path: &ParameterPath,
         array: Array,
         groups: impl Iterator<Item = &'o ReplicaGroup>,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
     ) -> Result<Array, CheckpointError> {
         let conversion = |error: XlaError| CheckpointError::ParameterConversion {
             path: path.to_string(),
@@ -387,19 +392,15 @@ impl CollectiveRestore {
 
     /// Reports cancellation before any participant starts a parameter or enters a collective. A failed vote ends the
     /// load for every participant, so the enclosing load must skip its final agreement.
-    fn agree_to_continue(&self, context: &CheckpointOperationContext) -> Result<(), CheckpointError> {
+    fn agree_to_continue(&self, context: &TransferContext) -> Result<(), CheckpointError> {
         self.processes
-            .agree("restore", context.validate_not_canceled(), context.recorder())
+            .agree("restore", context.validate_not_canceled().map_err(CheckpointError::from), context.recorder())
             .inspect_err(|_| self.stopped.store(true, Ordering::Relaxed))
     }
 
     /// Compares request digests. Array requests append a chunk capacity in elements and use the smallest one.
     /// An empty request marks the end of the traversal so a shorter request cannot strand a peer on its next array.
-    fn negotiate_capacity(
-        &self,
-        request: &[u8],
-        context: &CheckpointOperationContext,
-    ) -> Result<usize, CheckpointError> {
+    fn negotiate_capacity(&self, request: &[u8], context: &TransferContext) -> Result<usize, CheckpointError> {
         let values = self.processes.exchange("restore-request", request, context.recorder())?;
         let mut capacity = usize::MAX;
         for value in values {
@@ -532,7 +533,7 @@ pub(super) struct ArrayRestore<'o> {
     next_group: usize,
 
     /// Cancellation and statistics for the load.
-    context: &'o CheckpointOperationContext,
+    context: &'o TransferContext,
 
     /// Identifies this parameter and its destination placement within the current entry.
     digest: Sha256,
@@ -638,7 +639,7 @@ impl ArrayRestore<'_> {
         mut self,
         path: &ParameterPath,
         array: Array,
-        reservation: Reservation,
+        reservation: MemoryReservation,
     ) -> Result<Array, CheckpointError> {
         self.skip_remote()?;
         if self.next_group != self.groups.len() {
@@ -693,22 +694,23 @@ mod tests {
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
     use ryft_xla::{DistributedRuntime, Platform, Session};
 
+    #[cfg(feature = "safetensors")]
+    use ryft_core::{MemoryBudget, MemoryLimits};
+
     use crate::contexts::tests::test_context;
     use crate::formats::tests::TestFormat;
     use crate::tests::RecordingFileSystem;
     use crate::xla::XlaProcessBarrier;
     use crate::xla::tests::with_two_processes;
     use crate::{
-        Cancellation, Checkpointable, CheckpointableSaver, Checkpointables, HostArrayHandler, JsonHandler,
-        LocalProcessBarrier, SaveOptions, StatefulCheckpointable, StatefulHandler,
+        Checkpointable, CheckpointableSaver, Checkpointables, HostArrayHandler, JsonHandler, LocalProcessBarrier,
+        SaveOptions, StatefulCheckpointable, StatefulHandler,
     };
 
     #[cfg(feature = "safetensors")]
-    use crate::memory::Budget;
-    #[cfg(feature = "safetensors")]
     use crate::xla::tests::with_processes;
     #[cfg(feature = "safetensors")]
-    use crate::{MemoryLimits, ParameterizedOptions, ProcessBarrier, SafetensorsFormat};
+    use crate::{Cancellation, ParameterizedOptions, ProcessBarrier, SafetensorsFormat};
 
     use super::*;
 
@@ -775,7 +777,7 @@ mod tests {
         let types = state.parameter_types().unwrap();
         with_two_processes(|index, runtime| {
             let filesystem = Arc::new(RecordingFileSystem::default());
-            let path = CheckpointPath::new(filesystem.clone(), &path);
+            let path = FileSystemPath::new(filesystem.clone(), &path);
             let context = safetensors_loader(runtime, 2);
             let independent = context.load(&path, types.clone()).unwrap();
             assert_eq!(independent.0.copy_to_host_bytes().unwrap(), (0u8..13).collect::<Vec<_>>());
@@ -825,7 +827,7 @@ mod tests {
             );
             let context = context.with_handler(handler);
             let filesystem = Arc::new(RecordingFileSystem::default());
-            let path = CheckpointPath::new(filesystem.clone(), &path);
+            let path = FileSystemPath::new(filesystem.clone(), &path);
             let result = context.load_and_broadcast(path, ArrayType::new_static(DataType::U16, [2, 6])).unwrap();
             assert_eq!(
                 result.copy_to_host().unwrap().elements::<u16>().unwrap(),
@@ -858,7 +860,7 @@ mod tests {
             let handler = XlaArrayHandler::new(session, mesh).with_chunk_byte_size(4);
             let context = context.with_handler(ParameterizedHandler::new(handler, Arc::new(SafetensorsFormat)));
             let filesystem = Arc::new(RecordingFileSystem::default());
-            let path = CheckpointPath::new(filesystem.clone(), &path);
+            let path = FileSystemPath::new(filesystem.clone(), &path);
             let result = context
                 .load_and_broadcast(&path, matrix.r#type().into_owned().with_sharding(sharding).unwrap())
                 .unwrap();
@@ -891,7 +893,7 @@ mod tests {
             let sharding = Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap();
             let target = values.r#type().into_owned().with_sharding(sharding).unwrap();
             let filesystem = Arc::new(RecordingFileSystem::default());
-            let checkpoint = CheckpointPath::new(filesystem.clone(), &path);
+            let checkpoint = FileSystemPath::new(filesystem.clone(), &path);
             let result = context.load_and_broadcast(checkpoint, target).unwrap();
             let expected = if index == 0 { vec![0, 1, 2, 3, 4] } else { vec![0; 5] };
             assert_eq!(result.addressable_shards().next().unwrap().copy_to_host_bytes().unwrap(), expected);
@@ -914,7 +916,7 @@ mod tests {
     fn test_context_load_and_broadcast_disjoint_groups() {
         /// Checks the transfer budget even when the current process has already uploaded its last local slice.
         #[derive(Debug)]
-        struct CheckedExchange(XlaProcessBarrier, CheckpointOperationContext);
+        struct CheckedExchange(XlaProcessBarrier, TransferContext);
 
         impl ProcessBarrier for CheckedExchange {
             fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
@@ -929,7 +931,7 @@ mod tests {
                 timeout: Option<Duration>,
             ) -> Result<Vec<Vec<u8>>, CheckpointError> {
                 if key == "restore-bytes" {
-                    assert_eq!(Budget::Upload.limit(&self.1), 0);
+                    assert_eq!(MemoryBudget::Upload.limit(&self.1), 0);
                 }
                 self.0.exchange(key, processes, value, timeout)
             }
@@ -942,7 +944,7 @@ mod tests {
         with_processes(4, |index, runtime| {
             // Two elements and their exchange buffers use the entire transfer budget.
             let limits = MemoryLimits::new().with_transfer_bytes(20);
-            let budget = CheckpointOperationContext::from(limits.clone());
+            let budget = TransferContext::from(limits.clone());
             let context = safetensors_loader(runtime, 1).with_memory_limits(limits);
             let barrier = CheckedExchange(XlaProcessBarrier::new(runtime.clone()), budget.clone());
             let processes = context.multiprocessing_options().clone().with_barrier(Arc::new(barrier));
@@ -959,12 +961,12 @@ mod tests {
             let handler = XlaArrayHandler::new(session, mesh).with_chunk_byte_size(2);
             let context = context.with_handler(ParameterizedHandler::new(handler, Arc::new(SafetensorsFormat)));
             let filesystem = Arc::new(RecordingFileSystem::default());
-            let path = CheckpointPath::new(filesystem.clone(), &path);
+            let path = FileSystemPath::new(filesystem.clone(), &path);
             let result = context
                 .load_and_broadcast(&path, values.r#type().into_owned().with_sharding(sharding).unwrap())
                 .unwrap();
             let expected = if index < 2 { vec![0, 1, 2, 3] } else { vec![4, 5, 6] };
-            assert_eq!(Budget::Upload.limit(&budget), 20);
+            assert_eq!(MemoryBudget::Upload.limit(&budget), 20);
             assert_eq!(result.addressable_shards().next().unwrap().copy_to_host_bytes().unwrap(), expected);
             let reads = filesystem.take_reads();
             assert_eq!(reads[2..].iter().map(|(_, range)| range.end - range.start).sum::<u64>(), [4, 0, 3, 0][index]);
@@ -983,12 +985,13 @@ mod tests {
         with_two_processes(|index, runtime| {
             let context = distributed_loader(runtime, 1);
             let filesystem = Arc::new(RecordingFileSystem::default().with_failed_allocation("array_1"));
-            let path = CheckpointPath::new(filesystem.clone(), &path);
+            let path = FileSystemPath::new(filesystem.clone(), &path);
             let result = context.load_and_broadcast(&path, state.parameter_types().unwrap());
             if index == 1 {
                 assert!(matches!(
                     result,
-                    Err(CheckpointError::Allocation { path, bytes: usize::MAX, .. }) if path.ends_with("array_1")
+                    Err(CheckpointError::FileSystem(FileSystemError::Allocation { path, bytes: usize::MAX, .. }))
+                        if path.ends_with("array_1")
                 ));
             } else {
                 assert!(matches!(result, Err(CheckpointError::Barrier { key, message })
@@ -1131,7 +1134,7 @@ mod tests {
             let processes = context.multiprocessing_options().clone().with_primary_process(Some(1)).unwrap();
             let context = context.with_multiprocessing_options(processes);
             let filesystem = Arc::new(RecordingFileSystem::default());
-            let checkpoint = CheckpointPath::new(filesystem.clone(), &path);
+            let checkpoint = FileSystemPath::new(filesystem.clone(), &path);
             let requests = (
                 ("model", context.handler(), model.r#type().into_owned()),
                 ("step", &json, ()),
@@ -1161,7 +1164,7 @@ mod tests {
         with_two_processes(|index, runtime| {
             let context = distributed_loader(runtime, 1);
             let filesystem = Arc::new(RecordingFileSystem::default());
-            let path = CheckpointPath::new(filesystem.clone(), &path);
+            let path = FileSystemPath::new(filesystem.clone(), &path);
             let disagreement = CheckpointError::InvalidArgument {
                 message: "participants requested different checkpoint generations, entries or handlers".to_string(),
             };
@@ -1243,9 +1246,10 @@ mod tests {
                     let error = context.load_checkpointables_and_broadcast(path, missing).unwrap_err();
                     let file = path.join("a/metadata").display().to_string();
                     if index == 0 {
-                        assert!(matches!(error, CheckpointError::Io { path, .. } if path == file));
+                        assert!(matches!(error, CheckpointError::FileSystem(FileSystemError::Io { path, .. })
+                            if path == file));
                     } else {
-                        let prefix = format!("process 0 failed: failed to access checkpoint file `{file}`");
+                        let prefix = format!("process 0 failed: failed to access `{file}`");
                         assert!(matches!(error, CheckpointError::Barrier { key, message }
                             if key == "restore" && message.starts_with(&prefix)));
                     }
@@ -1263,11 +1267,11 @@ mod tests {
         struct Cursor(Vec<u8>);
 
         impl StatefulCheckpointable for Cursor {
-            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+            fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
                 JsonHandler::default().save(directory, &self.0, &MultiprocessingOptions::default())
             }
 
-            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+            fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
                 self.0 = JsonHandler::default().load(directory, PhantomData)?;
                 Ok(())
             }
@@ -1387,7 +1391,7 @@ mod tests {
         let group = ReplicaGroup { devices: vec![devices[1], devices[0]], remaining: 0 };
         let restore = device_restore(MultiprocessingOptions::default());
 
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         let output = restore
             .broadcast_slices(&ParameterPath::root(), input.clone(), [&group].into_iter(), &context)
             .unwrap();
@@ -1420,14 +1424,14 @@ mod tests {
         let group = ReplicaGroup { devices, remaining: 0 };
         let restore = device_restore(MultiprocessingOptions::default());
 
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         let output = restore
             .broadcast_slices(&ParameterPath::root(), input.clone(), [&group].into_iter(), &context)
             .unwrap();
         assert_eq!(output.shards()[0].copy_to_host_bytes().unwrap(), [1]);
         assert_eq!(output.shards()[1].copy_to_host_bytes().unwrap(), [1]);
 
-        assert_eq!(context.cancel(), Cancellation::Requested);
+        assert!(context.cancel());
         assert!(matches!(
             restore.broadcast_slices(&ParameterPath::root(), input, [&group].into_iter(), &context),
             Err(CheckpointError::Canceled)
@@ -1463,7 +1467,7 @@ mod tests {
     #[test]
     fn test_array_restore_read_on_receiver() {
         let restore = device_restore(MultiprocessingOptions::new(1, 2).unwrap());
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         let axis = MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap();
         let logical = LogicalMesh::new(vec![axis]).unwrap();
         let mesh = DeviceMesh::new(logical, vec![Device::new(0, 0), Device::new(1, 1)]).unwrap();
@@ -1482,14 +1486,14 @@ mod tests {
         array.capacity = 2;
         assert_eq!(array.receivers(), HashSet::from([0]));
         assert_eq!(array.read(2, || Ok(vec![1; 4])), Ok(vec![1; 4]));
-        assert_eq!(context.cancel(), Cancellation::Requested);
+        assert!(context.cancel());
         assert_eq!(array.read(1, || unreachable!()), Err(CheckpointError::Canceled));
     }
 
     #[test]
     fn test_array_restore_skip_remote() {
         let restore = device_restore(MultiprocessingOptions::new(0, 2).unwrap());
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         let logical = LogicalMesh::new(vec![
             MeshAxis::new("row", 2, MeshAxisType::Explicit).unwrap(),
             MeshAxis::new("copy", 2, MeshAxisType::Explicit).unwrap(),
@@ -1513,7 +1517,7 @@ mod tests {
 
     #[test]
     fn test_collective_restore_array_restore() {
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         let axis = MeshAxis::new("x", 3, MeshAxisType::Explicit).unwrap();
         let logical = LogicalMesh::new(vec![axis]).unwrap();
         let mesh = DeviceMesh::new(logical, vec![Device::new(2, 1), Device::new(1, 0), Device::new(0, 0)]).unwrap();

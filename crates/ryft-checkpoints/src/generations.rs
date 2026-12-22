@@ -1,10 +1,12 @@
 //! Publish all the entries of an edit by replacing the checkpoint record once. Readers that opened the old record can
 //! keep using its files until the caller stops readers and writers for explicit cleanup.
 
+use ryft_core::FileSystemPath;
+
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
-use crate::paths::{COMMIT_SUCCESS_FILE_NAME, read_finalized_checkpoint_metadata};
+use crate::paths::{COMMIT_SUCCESS_FILE_NAME, checkpoint_name, copy_tree, read_finalized_checkpoint_metadata};
 use crate::saving::validate_checkpointable_name;
-use crate::{CheckpointError, CheckpointPath, PersistedCheckpointMetadata};
+use crate::{CheckpointError, PersistedCheckpointMetadata};
 
 /// Reserved child of a checkpoint root. Each generation owns one directory named by its attempt digest.
 pub(crate) const GENERATIONS: &str = "_ryft_generations";
@@ -26,12 +28,12 @@ pub(crate) fn is_generation_id(id: &str) -> bool {
 /// Rejects unsafe paths, an already claimed generation, a conflicting edit or a storage failure. A failed conditional
 /// write can mean that the writer lost the reply after publication. Leave both versions in place for [`cleanup`].
 pub(crate) fn publish(
-    destination: &CheckpointPath,
+    destination: &FileSystemPath,
     expected: Option<&[u8]>,
     metadata: PersistedCheckpointMetadata,
-    data: &CheckpointPath,
+    data: &FileSystemPath,
     id: &str,
-) -> Result<CheckpointPath, CheckpointError> {
+) -> Result<FileSystemPath, CheckpointError> {
     validate_root(destination)?;
     validate_not_link(data)?;
 
@@ -67,7 +69,7 @@ pub(crate) fn publish(
     if destination.filesystem().supports_atomic_renames() {
         data.rename(&target)?;
     } else {
-        data.copy_to(&target)?;
+        copy_tree(data, &target)?;
     }
 
     record.compare_and_swap(expected, &replacement)?;
@@ -82,7 +84,7 @@ pub(crate) fn publish(
 ///
 /// Returns an error if the checkpoint is unpublished, a path or record is invalid, or storage cannot list or remove an
 /// entry.
-pub(crate) fn cleanup(path: &CheckpointPath) -> Result<(), CheckpointError> {
+pub(crate) fn cleanup(path: &FileSystemPath) -> Result<(), CheckpointError> {
     validate_root(path)?;
     let current = read_finalized_checkpoint_metadata(path)?;
     if current.generation().is_some() {
@@ -106,7 +108,7 @@ pub(crate) fn cleanup(path: &CheckpointPath) -> Result<(), CheckpointError> {
 }
 
 /// Removes only the direct entries recorded at the first edit. Later generations can have different handlers.
-fn remove_original_entries(path: &CheckpointPath, data: &CheckpointPath) -> Result<(), CheckpointError> {
+fn remove_original_entries(path: &FileSystemPath, data: &FileSystemPath) -> Result<(), CheckpointError> {
     let marker = claim(data)?;
     if !data.is_directory()? {
         return Err(CheckpointError::InvalidFile {
@@ -140,12 +142,12 @@ fn remove_original_entries(path: &CheckpointPath, data: &CheckpointPath) -> Resu
     }
 
     // A subsequent cleanup must leave a newly created directory with a former entry's name alone.
-    marker.compare_and_swap(Some(&bytes), b"[]")
+    Ok(marker.compare_and_swap(Some(&bytes), b"[]")?)
 }
 
 /// Checks every shared ancestor and publication marker before changing the tree.
-fn validate_root(path: &CheckpointPath) -> Result<(), CheckpointError> {
-    path.checkpoint_name()?;
+fn validate_root(path: &FileSystemPath) -> Result<(), CheckpointError> {
+    checkpoint_name(path)?;
     validate_not_link(path)?;
     validate_not_link(&path.join(CHECKPOINT_METADATA_FILE_NAME))?;
     validate_not_link(&path.join(COMMIT_SUCCESS_FILE_NAME))?;
@@ -153,7 +155,7 @@ fn validate_root(path: &CheckpointPath) -> Result<(), CheckpointError> {
 }
 
 /// Resolves the writer's claim beside a validated generation data path.
-fn claim(data: &CheckpointPath) -> Result<CheckpointPath, CheckpointError> {
+fn claim(data: &FileSystemPath) -> Result<FileSystemPath, CheckpointError> {
     let directory = data.parent().unwrap();
     validate_not_link(&directory)?;
     validate_not_link(data)?;
@@ -163,7 +165,7 @@ fn claim(data: &CheckpointPath) -> Result<CheckpointPath, CheckpointError> {
 }
 
 /// Prevents edits and cleanup from following a link to another checkpoint.
-fn validate_not_link(path: &CheckpointPath) -> Result<(), CheckpointError> {
+fn validate_not_link(path: &FileSystemPath) -> Result<(), CheckpointError> {
     if path.filesystem().is_symlink(path.path())? {
         return Err(CheckpointError::InvalidArgument {
             message: format!("cannot edit a checkpoint through symbolic link `{path}`"),
@@ -183,15 +185,19 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use ryft_core::FileSystemError;
+
     use crate::tests::RecordingFileSystem;
 
     #[cfg(feature = "object-store")]
-    use crate::filesystems::objects::tests::test_object_store_root;
+    use crate::CheckpointDirectory;
+    #[cfg(feature = "object-store")]
+    use crate::tests::test_object_store_root;
 
     use super::*;
 
     /// Stages a single entry with distinct bytes for each version.
-    fn stage(root: &CheckpointPath, name: &str, value: &[u8]) -> CheckpointPath {
+    fn stage(root: &FileSystemPath, name: &str, value: &[u8]) -> FileSystemPath {
         let data = root.join(name);
         data.join("state").create_directory().unwrap();
         data.join("state/value").write(value).unwrap();
@@ -215,7 +221,7 @@ mod tests {
     #[test]
     fn test_publish() {
         let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(directory.path());
+        let root = FileSystemPath::local(directory.path());
         let path = stage(&root, "checkpoint", b"old");
         metadata().write(&path).unwrap();
 
@@ -235,7 +241,7 @@ mod tests {
         let other = stage(&root, "second", b"second");
         assert_eq!(
             publish(&path, Some(&same), metadata(), &other, &id),
-            Err(CheckpointError::Conflict { path: claim(&current).unwrap().to_string() }),
+            Err(CheckpointError::FileSystem(FileSystemError::Conflict { path: claim(&current).unwrap().to_string() })),
         );
         assert_eq!(record.read().unwrap(), same);
         assert_eq!(current.join("state/value").read().unwrap(), b"first");
@@ -245,7 +251,7 @@ mod tests {
     #[test]
     fn test_publish_concurrent_edits() {
         let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(directory.path());
+        let root = FileSystemPath::local(directory.path());
         let path = stage(&root, "checkpoint", b"old");
         metadata().write(&path).unwrap();
 
@@ -265,7 +271,7 @@ mod tests {
             (Ok(winner), Err(error)) | (Err(error), Ok(winner)) => (winner, error),
             results => panic!("expected exactly one successful publication, got {results:?}"),
         };
-        assert_eq!(loser, CheckpointError::Conflict { path: record.to_string() });
+        assert_eq!(loser, CheckpointError::FileSystem(FileSystemError::Conflict { path: record.to_string() }));
         assert_eq!(read_finalized_checkpoint_metadata(&path).unwrap().entry_directory(&path), Ok(winner));
         assert_eq!(path.join("state/value").read().unwrap(), b"old");
 
@@ -295,7 +301,7 @@ mod tests {
     #[test]
     fn test_cleanup() {
         let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(directory.path());
+        let root = FileSystemPath::local(directory.path());
         let path = stage(&root, "checkpoint", b"old");
         path.join("loader").create_directory().unwrap();
         let original = BTreeMap::from([("state".into(), "test".into()), ("loader".into(), "test".into())]);
@@ -329,7 +335,7 @@ mod tests {
     #[test]
     fn test_cleanup_interrupted() {
         let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(directory.path());
+        let root = FileSystemPath::local(directory.path());
         let path = stage(&root, "checkpoint", b"old");
         path.join("state/state").write(b"partial").unwrap();
         metadata().write(&path).unwrap();
@@ -339,11 +345,11 @@ mod tests {
 
         let filesystem = Arc::new(RecordingFileSystem::default().with_interrupted_removal("state"));
         assert_eq!(
-            cleanup(&CheckpointPath::new(filesystem, path.path())),
-            Err(CheckpointError::Io {
+            cleanup(&FileSystemPath::new(filesystem, path.path())),
+            Err(CheckpointError::FileSystem(FileSystemError::Io {
                 path: path.join("state").to_string(),
                 message: "interrupted removal".to_string(),
-            }),
+            })),
         );
         assert_eq!(current.join("state/value").read().unwrap(), b"new");
         assert_eq!(cleanup(&path), Ok(()));
@@ -354,7 +360,7 @@ mod tests {
     #[test]
     fn test_cleanup_missing_generation_data() {
         let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(directory.path());
+        let root = FileSystemPath::local(directory.path());
         let path = stage(&root, "checkpoint", b"old");
         metadata().write(&path).unwrap();
         let previous = path.join(CHECKPOINT_METADATA_FILE_NAME).read().unwrap();
@@ -375,7 +381,7 @@ mod tests {
     #[test]
     fn test_cleanup_invalid_entry_name() {
         let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(directory.path());
+        let root = FileSystemPath::local(directory.path());
         let path = root.join("checkpoint");
         let data = stage(&root, "staged", b"new");
         let current = publish(&path, None, metadata(), &data, &"a".repeat(64)).unwrap();
@@ -396,7 +402,7 @@ mod tests {
     #[test]
     fn test_cleanup_symlink() {
         let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(directory.path());
+        let root = FileSystemPath::local(directory.path());
         let path = stage(&root, "checkpoint", b"old");
         metadata().write(&path).unwrap();
         let unrelated = stage(&root, &"a".repeat(64), b"outside");

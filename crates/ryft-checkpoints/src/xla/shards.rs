@@ -10,19 +10,22 @@ use std::ops::Range;
 use serde_json::to_vec;
 use sha2::{Digest, Sha256};
 
-use ryft_core::{ArrayAddressing, ParameterPath, Parameterized};
+use ryft_core::filesystems::read_buffer;
+use ryft_core::{
+    ArrayAddressing, FileSystemPath, MemoryBudget, MemoryReservation, ParameterPath, Parameterized, TransferContext,
+};
 use ryft_pjrt::{Client, DmaMappedBuffer, Error as PjrtError, Event, Layout};
 use ryft_xla::{Array, ArrayShard};
 
 use crate::arrays::{array_byte_count, convert_byte_order_in_place};
-use crate::filesystems::{SHARDS_DIRECTORY_NAME, read_buffer};
+use crate::contexts::CheckpointTransferContext;
 use crate::formats::{read_array_range, validate_chunk, write_chunks};
-use crate::memory::{Budget, Reservation};
+use crate::paths::SHARDS_DIRECTORY_NAME;
 use crate::xla::XlaArrayHandler;
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperationContext,
-    CheckpointPath, CheckpointableSaver, Checkpointables, Checkpointer, MultiprocessingOptions, ParameterMetadata,
-    ParameterizedHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, ShardWriter,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointableSaver,
+    Checkpointables, Checkpointer, MultiprocessingOptions, ParameterMetadata, ParameterizedHandler,
+    ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, ShardWriter,
 };
 
 impl Checkpointer<ParameterizedHandler<XlaArrayHandler>> {
@@ -31,9 +34,9 @@ impl Checkpointer<ParameterizedHandler<XlaArrayHandler>> {
     ///
     /// All writers must use this function together. They assign slices as in [`XlaArrayHandler`] before the caller
     /// downloads any data. Each writer keeps only its assigned pieces, even for replicated arrays. Higher scores go
-    /// first, ties follow parameter order and zero leaves the download to the worker. A parameter is staged only if
-    /// all its assigned bytes fit within the remaining staging space. Half of a finite
-    /// [write limit](crate::MemoryLimits::with_write_bytes) stays available for transfers and storage.
+    /// first, ties follow parameter order and zero leaves the download to the worker. A parameter is
+    /// staged only if all its assigned bytes fit within the remaining staging space. Half of a finite
+    /// [write limit](ryft_core::MemoryLimits::with_write_bytes) stays available for transfers and storage.
     ///
     /// The worker shares device buffers only for local tiles it still needs to download. Staged bytes count
     /// against the write limit until the worker releases them. Choose a limit that also accommodates the
@@ -69,7 +72,7 @@ impl Checkpointer<ParameterizedHandler<XlaArrayHandler>> {
 /// For a shared save, the participants agree on the parameters, slice boundaries and available replicas before
 /// opening a writer. They check the resulting storage layout before downloading any tiles.
 pub(super) fn save(
-    directory: &CheckpointPath,
+    directory: &FileSystemPath,
     format: &dyn ArrayFormat,
     parameters: &[(ParameterMetadata, &Array)],
     handler: &XlaArrayHandler,
@@ -89,14 +92,14 @@ struct StagedSave {
     metadata: ParameterizedMetadata,
 
     /// One charge per staged parameter. Drop these after the checkpoint releases its buffers.
-    _reservations: Vec<Reservation>,
+    _reservations: Vec<MemoryReservation>,
 }
 
 impl StagedSave {
     /// Assigns tiles across participants and stages local copies in priority order. The worker startup vote propagates
     /// any failure after assignment.
     fn new<S: Parameterized<Array>>(
-        path: &CheckpointPath,
+        path: &FileSystemPath,
         handler: &ParameterizedHandler<XlaArrayHandler>,
         state: &S,
         processes: &MultiprocessingOptions,
@@ -129,7 +132,7 @@ impl StagedSave {
             }
 
             // Charge the retained bytes before allocating any tile and keep the charge through the worker handoff.
-            let Some(reservation) = Budget::Retained.try_reserve(context, bytes)? else { continue };
+            let Some(reservation) = MemoryBudget::Retained.try_reserve(context, bytes)? else { continue };
             reservations.push(reservation);
 
             for tile in tiles {
@@ -160,7 +163,7 @@ impl StagedSave {
 impl CheckpointableSaver<StagedSave> for ParameterizedHandler<XlaArrayHandler> {
     fn save(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         staged: &StagedSave,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -184,7 +187,7 @@ struct ShardPlan<'o> {
 impl<'o> ShardPlan<'o> {
     /// Finds one addressable replica per slice on this process, without reading any device data.
     fn new(
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
         parameters: &[(ParameterMetadata, &'o Array)],
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
@@ -418,7 +421,7 @@ impl ShardedCheckpoint {
         &self,
         handler: &XlaArrayHandler,
         staged: &[usize],
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
     ) -> Result<(), CheckpointError> {
         for &index in staged {
             let array = &self.arrays[index];
@@ -461,7 +464,7 @@ impl ShardedCheckpoint {
             }
 
             // The writer can allocate its encoding buffers while the current download is still live.
-            let limit = Budget::Write.capacity(context).saturating_sub(writer.write_scratch_bytes(index));
+            let limit = MemoryBudget::Write.capacity(context).saturating_sub(writer.write_scratch_bytes(index));
             let chunk_byte_size = chunk_byte_size.min(limit);
             let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
             for tile in &self.tiles[array.name()].1 {
@@ -503,7 +506,7 @@ struct TileFiles<'o> {
     checkpoint: &'o ShardedCheckpoint,
 
     /// Directory containing the dense tile files.
-    directory: &'o CheckpointPath,
+    directory: &'o FileSystemPath,
 }
 
 impl ArrayCheckpoint for TileFiles<'_> {
@@ -543,11 +546,11 @@ impl ArrayCheckpoint for TileFiles<'_> {
             let contiguous = length <= tile.block_bytes - start as usize % tile.block_bytes;
             let file = self.directory.join(&tile.file);
             let context = file.context();
-            let part = if contiguous || Budget::Staging.capacity(context) != usize::MAX {
+            let part = if contiguous || MemoryBudget::Staging.capacity(context) != usize::MAX {
                 None
             } else {
                 // Pair the guard with the tile buffer so it stays accounted for until we copy the last block.
-                Some((Budget::Staging.reserve(context, length)?, file.read_range(start..end)?))
+                Some((MemoryBudget::Staging.reserve(context, length)?, file.read_range(start..end)?))
             };
 
             let mut copied = 0;
@@ -583,7 +586,7 @@ impl TileSource {
     /// Streams the assigned interval or lends the caller's completed download directly to the writer.
     fn read(
         &self,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
         handler: &XlaArrayHandler,
         array: &ArrayDescriptor,
         source: Range<usize>,
@@ -675,19 +678,19 @@ struct DownloadBuffer {
     length: usize,
 
     /// Keeps the whole allocation charged until the final write or a failed transfer.
-    _reservation: Reservation,
+    _reservation: MemoryReservation,
 }
 
 impl DownloadBuffer {
     /// Reserves space before allocating, then requests a DMA mapping if the caller supplied a client.
     fn new(
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
         path: &str,
         length: usize,
         client: Option<&'static Client<'static>>,
     ) -> Result<Self, CheckpointError> {
         // The transfer owns the charge until PJRT releases the buffer, including on failure.
-        let reservation = Budget::Download.reserve(context, length)?;
+        let reservation = MemoryBudget::Download.reserve(context, length)?;
         let mut bytes = read_buffer(path, length)?;
         let mapping = client.and_then(|client| {
             // SAFETY: The allocation never grows or moves. PJRT retains the destination until its event completes, and
@@ -700,7 +703,7 @@ impl DownloadBuffer {
     /// Waits for submission and completion errors before honoring cancellation. The event owns the reservation
     /// until the device has finished with the buffer.
     fn wait(
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
         path: &str,
         copy: Result<Event<Self>, PjrtError>,
     ) -> Result<Self, CheckpointError> {
@@ -722,7 +725,7 @@ impl AsMut<[u8]> for DownloadBuffer {
 
 /// Chooses the source of each tile without opening files or downloading data.
 fn plan(
-    directory: &CheckpointPath,
+    directory: &FileSystemPath,
     format: &dyn ArrayFormat,
     parameters: &[(ParameterMetadata, &Array)],
     handler: &XlaArrayHandler,
@@ -761,7 +764,7 @@ fn plan(
 
 /// Writes the assigned tiles and removes temporary files after all participants finish reading them.
 fn write(
-    directory: &CheckpointPath,
+    directory: &FileSystemPath,
     format: &dyn ArrayFormat,
     checkpoint: &ShardedCheckpoint,
     handler: &XlaArrayHandler,
@@ -839,7 +842,10 @@ fn write(
 
     // Direct writes need neither a temporary directory nor a rendezvous to make tile files visible to their readers.
     if !staged.is_empty() {
-        let result = staging.create_directory().and_then(|()| checkpoint.stage_tiles(handler, &staged, &staging));
+        let result = staging
+            .create_directory()
+            .map_err(CheckpointError::from)
+            .and_then(|()| checkpoint.stage_tiles(handler, &staged, &staging));
         multiprocessing.agree(&format!("staged:{staging}"), result, recorder)?;
     }
 
@@ -848,7 +854,7 @@ fn write(
     let chunk_byte_size = if directory.filesystem().supports_shared_writes() {
         chunk_byte_size
     } else {
-        chunk_byte_size.min(Budget::Write.capacity(context) / 2)
+        chunk_byte_size.min(MemoryBudget::Write.capacity(context) / 2)
     };
 
     let written = if let Some(whole) = whole {
@@ -918,7 +924,7 @@ fn direct_owner(array: &ArrayDescriptor, tiles: &[Tile]) -> Option<usize> {
 /// relative to that interval and the little-endian bytes of one completed copy. Cancellation waits for the
 /// outstanding copy before discarding its result.
 fn read_tile(
-    context: &CheckpointOperationContext,
+    context: &TransferContext,
     handler: &XlaArrayHandler,
     shard: &ArrayShard,
     array: &ArrayDescriptor,
@@ -930,7 +936,7 @@ fn read_tile(
     let data_type = array.data_type();
     let shape = shard.shape();
     let width = ArrayAddressing::element_byte_width_for_data_type(data_type);
-    let chunk_byte_size = chunk_byte_size.min(Budget::Download.limit(context));
+    let chunk_byte_size = chunk_byte_size.min(MemoryBudget::Download.limit(context));
     if chunk_byte_size < width {
         return Err(CheckpointError::ParameterConversion {
             path: path.to_string(),
@@ -979,7 +985,7 @@ fn read_tile(
 
         // Another save can retain tiles after the first limit check. Request at least one element and let the
         // reservation below reject it if the remaining budget can no longer hold one.
-        let limit = chunk_byte_size.min(Budget::Download.transfer_limit(context, width));
+        let limit = chunk_byte_size.min(MemoryBudget::Download.transfer_limit(context, width));
         source_range.len().min((limit / width).max(1) * width)
     };
 
@@ -1015,15 +1021,17 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array as HostArray, ArrayType, DataType, MeshAxis, MeshAxisType, Sharding, ShardingDimension};
+    use ryft_core::{
+        Array as HostArray, ArrayType, DataType, MemoryLimits, MeshAxis, MeshAxisType, Sharding, ShardingDimension,
+    };
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
     use ryft_xla::{Platform, Session};
 
     use crate::formats::tests::TestFormat;
     use crate::xla::tests::with_two_processes;
     use crate::{
-        Cancellation, CheckpointerOptions, Context, FixedIntervalPolicy, LocalProcessBarrier, MemoryLimits,
-        ParameterizedOptions, ProcessBarrier, PublicationMode,
+        Cancellation, CheckpointerOptions, Context, FixedIntervalPolicy, LocalProcessBarrier, ParameterizedOptions,
+        ProcessBarrier, PublicationMode,
     };
 
     #[cfg(feature = "safetensors")]
@@ -1033,7 +1041,7 @@ mod tests {
     #[cfg(feature = "zarr")]
     use crate::ZarrFormat;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
-    use crate::filesystems::objects::tests::test_object_store_root;
+    use crate::tests::test_object_store_root;
 
     use super::*;
 
@@ -1083,7 +1091,7 @@ mod tests {
         assert_eq!(reports.try_recv(), Ok(16));
         assert_eq!(writer.save_staged_async(2, &state, SaveOptions::new(), priority), Ok(false));
         assert_eq!(calls, 1);
-        assert_eq!(Budget::Write.limit(&limits.into()), 16);
+        assert_eq!(MemoryBudget::Write.limit(&limits.into()), 16);
         let restored = writer.load(None, vector).unwrap();
         assert_eq!(restored.sharding(), state.sharding());
         assert_eq!(restored.copy_to_host(), Ok(HostArray::vector(values).unwrap()));
@@ -1098,7 +1106,7 @@ mod tests {
         let buffer = Arc::downgrade(state.shards()[0].buffer().unwrap());
         let handler = XlaArrayHandler::new(&session, mesh);
         let limits = MemoryLimits::new().with_write_bytes(8).with_transfer_bytes(4);
-        let other = CheckpointOperationContext::from(limits.clone());
+        let other = TransferContext::from(limits.clone());
         let timeout = Some(Duration::from_secs(10));
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let reader = barrier.clone();
@@ -1118,19 +1126,19 @@ mod tests {
         barrier.wait("reading", timeout).unwrap();
         assert_eq!(writer.save_staged_async(2, &state, SaveOptions::new(), |_, _| 1), Ok(true));
         assert_eq!(buffer.strong_count(), 1);
-        assert_eq!(Budget::Write.limit(&other), 4);
-        assert_eq!(Budget::Download.try_reserve(&other, 4).unwrap().map(drop), Some(()));
+        assert_eq!(MemoryBudget::Write.limit(&other), 4);
+        assert_eq!(MemoryBudget::Download.try_reserve(&other, 4).unwrap().map(drop), Some(()));
         assert_eq!(writer.cancel(2), Cancellation::Requested);
         barrier.wait("release", timeout).unwrap();
         load.result(timeout).unwrap();
         assert_eq!(writer.wait(), Err(CheckpointError::Canceled));
-        assert_eq!(Budget::Write.limit(&other), 8);
+        assert_eq!(MemoryBudget::Write.limit(&other), 8);
         assert!(!root.path().join("2").exists());
 
         // A canceled attempt does not consume the step or its staging space.
         assert_eq!(writer.save_staged_async(2, &state, SaveOptions::new(), |_, _| 1), Ok(true));
         assert_eq!(writer.wait(), Ok(()));
-        assert_eq!(Budget::Write.limit(&other), 8);
+        assert_eq!(MemoryBudget::Write.limit(&other), 8);
     }
 
     #[cfg(feature = "zarr")]
@@ -1155,7 +1163,7 @@ mod tests {
                 message: "writing array `$` needs 114 bytes but the write limit allows 100".to_string(),
             })
         );
-        assert_eq!(Budget::Write.limit(&limits.into()), 120);
+        assert_eq!(MemoryBudget::Write.limit(&limits.into()), 120);
         assert!(!root.path().join("1").exists());
         assert_eq!(writer.save_staged_async(1, &state, SaveOptions::new(), |_, _| 0), Ok(true));
         assert_eq!(writer.wait(), Ok(()));
@@ -1193,7 +1201,7 @@ mod tests {
                 assert_eq!(result, Err(error));
             }
             assert_eq!(writer.wait(), Ok(()));
-            assert_eq!(Budget::Write.capacity(&limits.into()), 8);
+            assert_eq!(MemoryBudget::Write.capacity(&limits.into()), 8);
         };
         thread::scope(|scope| {
             scope.spawn(|| run(1));
@@ -1233,9 +1241,9 @@ mod tests {
                 run(3);
             });
             // Three-row shards are direct. A two-row shard crosses the split and uses temporary tile files.
-            let checkpoint = format.open(&CheckpointPath::from(directory.join("1/state"))).unwrap();
+            let checkpoint = format.open(&FileSystemPath::from(directory.join("1/state"))).unwrap();
             assert_eq!(checkpoint.read_bytes("$", 0..20), Ok(values.clone()));
-            assert_eq!(Budget::Write.limit(&limits.clone().into()), 140);
+            assert_eq!(MemoryBudget::Write.limit(&limits.clone().into()), 140);
         }
     }
 
@@ -1253,8 +1261,8 @@ mod tests {
             .map(|value| Array::from_host_buffer(&session, vector.clone(), mesh.clone(), None, [value; 4]).unwrap())
             .collect::<Vec<_>>();
         let handler = ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Arc::new(TestFormat));
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(16).with_transfer_bytes(2));
-        let path = CheckpointPath::local("step").with_context(&context);
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(16).with_transfer_bytes(2));
+        let path = FileSystemPath::local("step").with_context(&context);
         let staged = StagedSave::new(&path, &handler, &state, &MultiprocessingOptions::default(), |path, _| match path
             .to_string()
             .as_str()
@@ -1266,7 +1274,7 @@ mod tests {
         .unwrap();
 
         // Two distinct values fit. The highest priority and the first tie release both local replicas.
-        assert_eq!(Budget::Write.limit(&context), 8);
+        assert_eq!(MemoryBudget::Write.limit(&context), 8);
         for (index, array) in state.iter().enumerate() {
             let tiles = &staged.checkpoint.tiles[&format!("$[{index}]")].1;
             assert_eq!(tiles.len(), 1);
@@ -1285,7 +1293,7 @@ mod tests {
 
         // Release both the host charges and the two remaining device references.
         drop(staged);
-        assert_eq!(Budget::Write.limit(&context), 16);
+        assert_eq!(MemoryBudget::Write.limit(&context), 16);
         assert!(
             state
                 .iter()
@@ -1307,8 +1315,8 @@ mod tests {
             let handler = XlaArrayHandler::new(&session, mesh.clone()).with_replica_split_threshold(threshold);
             let handler = ParameterizedHandler::new(handler, Arc::new(TestFormat));
             let limits = MemoryLimits::new().with_write_bytes(20).with_transfer_bytes(transfer);
-            let context = CheckpointOperationContext::from(limits);
-            let path = CheckpointPath::local("step").with_context(&context);
+            let context = TransferContext::from(limits);
+            let path = FileSystemPath::local("step").with_context(&context);
             let staged = StagedSave::new(&path, &handler, &state, &processes, |_, _| 1).unwrap();
             let mut local = Vec::new();
             for tile in &staged.checkpoint.tiles["$"].1 {
@@ -1317,7 +1325,7 @@ mod tests {
                     local.extend_from_slice(bytes);
                 }
             }
-            assert_eq!(Budget::Write.limit(&context), 20 - local.len());
+            assert_eq!(MemoryBudget::Write.limit(&context), 20 - local.len());
             local
         };
 
@@ -1343,8 +1351,8 @@ mod tests {
         let arrays = vec![Array::from_host_buffer(&session, matrix, mesh.clone(), None, &values).unwrap()];
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::from(temporary.path());
-        let run = |index, threshold, path: &CheckpointPath, state: &Vec<Array>| {
+        let root = FileSystemPath::from(temporary.path());
+        let run = |index, threshold, path: &FileSystemPath, state: &Vec<Array>| {
             let processes = participants(index, &barrier);
             let handler = XlaArrayHandler::new(&session, mesh.clone()).with_replica_split_threshold(threshold);
             let (send, reports) = sync_channel(1);
@@ -1404,9 +1412,9 @@ mod tests {
         // The same path resolves to different storage on each process. Only the local file supports direct writes.
         // The primary must detect that mismatch before staging its tile on the object store.
         let temporary = tempfile::tempdir().unwrap();
-        let local = CheckpointPath::from(temporary.path());
-        let remote = CheckpointPath::new(test_object_store_root().filesystem().clone(), temporary.path());
-        let run = |index, directory: &CheckpointPath| {
+        let local = FileSystemPath::from(temporary.path());
+        let remote = FileSystemPath::new(test_object_store_root().filesystem().clone(), temporary.path());
+        let run = |index, directory: &FileSystemPath| {
             save(directory, &SafetensorsFormat, &parameters, &handler, &participants(index, &barrier))
         };
         thread::scope(|scope| {
@@ -1423,7 +1431,7 @@ mod tests {
     #[test]
     fn test_save_partial_mesh() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::from(temporary.path());
+        let root = FileSystemPath::from(temporary.path());
         with_two_processes(|index, runtime| {
             let options = CpuClientOptions { device_count: Some(1), ..Default::default() };
             let session = Session::builder()
@@ -1481,7 +1489,7 @@ mod tests {
         let root = test_object_store_root();
         let format = IndexedSafetensorsFormat::new();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
-        let run = |index, path: &CheckpointPath, threshold| {
+        let run = |index, path: &FileSystemPath, threshold| {
             let handler = XlaArrayHandler::new(&session, mesh.clone()).with_replica_split_threshold(threshold);
             let (send, reports) = sync_channel(1);
             let context = Context::new(ParameterizedHandler::new(handler, Arc::new(format)))
@@ -1565,7 +1573,7 @@ mod tests {
         let format = IndexedSafetensorsFormat::new();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(temporary.path());
+        let root = FileSystemPath::local(temporary.path());
         let run = |index| {
             // Only the second participant holds data. Neither empty array should require the first to write a file.
             let tile = Tile {
@@ -1615,7 +1623,7 @@ mod tests {
         let parameters = [(ParameterMetadata::new(ParameterPath::root(), DataType::U8, []), &array)];
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
+        let directory = FileSystemPath::local(temporary.path());
         let run = |index| {
             let format = IndexedSafetensorsFormat::new().with_shard_byte_size(index as u64);
             save(&directory, &format, &parameters, &handler, &participants(index, &barrier))
@@ -1642,7 +1650,7 @@ mod tests {
         let handler = XlaArrayHandler::new(&session, mesh).with_replica_split_threshold(Some(0));
         let temporary = tempfile::tempdir().unwrap();
         let check = |rows, expected| {
-            let path = CheckpointPath::from(temporary.path()).join(format!("rows-{rows}"));
+            let path = FileSystemPath::from(temporary.path()).join(format!("rows-{rows}"));
             let format = ZarrFormat::new().with_chunk_shape("$", [1, 2]).with_shard_shape("$", [rows, 4]);
             #[cfg(feature = "zstd")]
             let format = format.with_zstd(1);
@@ -1779,7 +1787,7 @@ mod tests {
     fn test_download_buffer_wait() {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let client = session.client();
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(8));
+        let context = TransferContext::from(MemoryLimits::new().with_transfer_bytes(8));
 
         // The same allocation must remain usable even if the CPU plugin declines DMA registration.
         let buffer = DownloadBuffer::new(&context, "weights", 4, Some(client)).unwrap();
@@ -1788,18 +1796,18 @@ mod tests {
         let (failed, failure) = client.event(other).unwrap();
 
         // Cancellation while both copies are pending must preserve a device error and discard a successful result.
-        assert_eq!(context.cancel(), Cancellation::Requested);
-        assert_eq!(Budget::Download.limit(&context), 0);
+        assert!(context.cancel());
+        assert_eq!(MemoryBudget::Download.limit(&context), 0);
         let error = PjrtError::internal("copy failed");
         failure.set(Some(error.clone())).unwrap();
         assert_eq!(
             DownloadBuffer::wait(&context, "weights", Ok(failed)).map(|_| ()),
             Err(CheckpointError::ParameterConversion { path: "weights".to_string(), message: error.to_string() }),
         );
-        assert_eq!(Budget::Download.limit(&context), 4);
+        assert_eq!(MemoryBudget::Download.limit(&context), 4);
         completion.set(None).unwrap();
         assert_eq!(DownloadBuffer::wait(&context, "weights", Ok(copy)).map(|_| ()), Err(CheckpointError::Canceled));
-        assert_eq!(Budget::Download.limit(&context), 8);
+        assert_eq!(MemoryBudget::Download.limit(&context), 8);
     }
 
     #[test]
@@ -1807,7 +1815,7 @@ mod tests {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let handler = XlaArrayHandler::new(&session, mesh.clone()).with_pinned_staging(true);
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(3));
+        let context = TransferContext::from(MemoryLimits::new().with_transfer_bytes(3));
         let vector = ArrayType::new_static(DataType::U8, [9]);
         let values = (0u8..9).collect::<Vec<_>>();
         let array = Array::from_host_buffer(&session, vector, mesh, None, &values).unwrap();
@@ -1818,14 +1826,14 @@ mod tests {
         let mut allocation = None;
         let mut chunks = Vec::new();
         read_tile(&context, &handler, &array.shards()[0], &descriptor, 1..8, 9, |offset, bytes| {
-            assert_eq!(Budget::Download.limit(&context), 0);
+            assert_eq!(MemoryBudget::Download.limit(&context), 0);
             assert_eq!(*allocation.get_or_insert(bytes.as_ptr()), bytes.as_ptr());
             chunks.push((offset, bytes.to_vec()));
             Ok(())
         })
         .unwrap();
         assert_eq!(chunks, vec![(0, vec![1, 2, 3]), (3, vec![4, 5, 6]), (6, vec![7])]);
-        assert_eq!(Budget::Download.limit(&context), 3);
+        assert_eq!(MemoryBudget::Download.limit(&context), 3);
     }
 
     #[test]
@@ -1839,18 +1847,18 @@ mod tests {
         let descriptor = ArrayDescriptor::new("weights", DataType::U16, [3], 0..6);
 
         // A staged save leaves three bytes available. Each transfer must contain exactly one complete element.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(5));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(5));
 
         // Keep both staged bytes charged through the last transfer.
-        let _retained = Budget::Retained.try_reserve(&context, 2).unwrap().unwrap();
+        let _retained = MemoryBudget::Retained.try_reserve(&context, 2).unwrap().unwrap();
         let mut chunks = Vec::new();
         read_tile(&context, &handler, &array.shards()[0], &descriptor, 0..6, 6, |offset, bytes| {
-            assert_eq!(Budget::Download.limit(&context), 1);
+            assert_eq!(MemoryBudget::Download.limit(&context), 1);
             chunks.push((offset, bytes.to_vec()));
             Ok(())
         })
         .unwrap();
         assert_eq!(chunks, vec![(0, vec![1, 0]), (2, vec![2, 0]), (4, vec![3, 0])]);
-        assert_eq!(Budget::Download.limit(&context), 3);
+        assert_eq!(MemoryBudget::Download.limit(&context), 3);
     }
 }

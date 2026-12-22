@@ -700,6 +700,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use ryft_core::FileSystemError;
+
     use super::*;
 
     #[test]
@@ -871,7 +873,7 @@ mod tests {
             }
         }
 
-        let recorder = StatisticsRecorder::default();
+        let recorder = StatisticsRecorder::disabled();
         let options =
             MultiprocessingOptions::default().with_barrier(Arc::new(ExpectedTimeout(DEFAULT_BARRIER_TIMEOUT)));
         assert_eq!(options.synchronize("phase", &recorder), Ok(()));
@@ -925,7 +927,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_synchronize() {
-        let recorder = StatisticsRecorder::default();
+        let recorder = StatisticsRecorder::disabled();
 
         // A shared directory requires a barrier. Independent directories can omit it.
         let options = MultiprocessingOptions::new(1, 3).unwrap();
@@ -950,7 +952,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_exchange() {
-        let recorder = StatisticsRecorder::default();
+        let recorder = StatisticsRecorder::disabled();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let [first, second] = [0, 1].map(|index| {
             MultiprocessingOptions::new(index, 2)
@@ -975,7 +977,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_exchange_different_participants() {
-        let recorder = StatisticsRecorder::default();
+        let recorder = StatisticsRecorder::disabled();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
 
         // Both writers claim the same primary and fill distinct slots, but only one expects process 2.
@@ -1000,7 +1002,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_exchange_restart() {
-        let recorder = StatisticsRecorder::default();
+        let recorder = StatisticsRecorder::disabled();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let first = MultiprocessingOptions::new(0, 2)
             .unwrap()
@@ -1032,7 +1034,7 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_agree() {
-        let recorder = StatisticsRecorder::default();
+        let recorder = StatisticsRecorder::disabled();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let [first, second] = [1, 3].map(|index| {
             MultiprocessingOptions::new(index, 4)
@@ -1046,7 +1048,10 @@ mod tests {
         });
         thread::scope(|scope| {
             let peer = scope.spawn(|| {
-                let error = CheckpointError::Io { path: "model".to_string(), message: "full".to_string() };
+                let error = CheckpointError::FileSystem(FileSystemError::Io {
+                    path: "model".to_string(),
+                    message: "full".to_string(),
+                });
                 assert_eq!(first.agree::<()>("write", Err(error.clone()), &recorder), Err(error));
                 assert_eq!(first.agree("cancel", Ok(()), &recorder), Err(CheckpointError::Canceled));
             });
@@ -1054,7 +1059,7 @@ mod tests {
                 second.agree("write", Ok(()), &recorder),
                 Err(CheckpointError::Barrier {
                     key: "write".to_string(),
-                    message: "process 1 failed: failed to access checkpoint file `model`: full".to_string(),
+                    message: "process 1 failed: failed to access `model`: full".to_string(),
                 }),
             );
             let canceled = second.agree::<()>("cancel", Err(CheckpointError::Canceled), &recorder);
@@ -1070,7 +1075,7 @@ mod tests {
         assert!(options.is_primary());
         assert!(options.barrier().is_none());
         assert_eq!(options.barrier_timeout(), None);
-        assert_eq!(options.synchronize("key", &StatisticsRecorder::default()), Ok(()));
+        assert_eq!(options.synchronize("key", &StatisticsRecorder::disabled()), Ok(()));
     }
 
     #[test]
