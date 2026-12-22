@@ -2281,7 +2281,7 @@ pub(crate) fn select_kernels(
                             .iter()
                             .map(|atom| region.atoms()[atom.index()].r#type().into_owned())
                             .collect::<Vec<_>>();
-                        operation.output_types_for(&actual_input_types)?;
+                        let output_types = operation.output_types_for(&actual_input_types)?;
 
                         // Kernel parameter types omit placement. Validate the placement of the values that the call
                         // receives, preserving original input indices for diagnostics.
@@ -2297,7 +2297,7 @@ pub(crate) fn select_kernels(
                         // declared for the placement of the values that the call receives and must give its outputs
                         // the types that the kernel call gave them, since the instruction keeps its output atoms.
                         let compiled = binding.compile(&definition, &facts, &mut calls, cache)?;
-                        let compiled = placed_custom_call(operation, &compiled, &actual_input_types)?;
+                        let compiled = placed_custom_call(&compiled, &actual_input_types, &output_types)?;
                         let compiled = with_kernel_provenance(&definition, compiled)?;
 
                         return Ok(Instruction::new(
@@ -8310,18 +8310,24 @@ mod tests {
         )
         .unwrap();
 
+        let admissions = Arc::new(AtomicUsize::new(0));
         let compilations = Arc::new(AtomicUsize::new(0));
+        let target =
+            FixtureTarget::Counting { admissions: Arc::clone(&admissions), compilations: Arc::clone(&compilations) };
         let adapter = Arc::new(ImageAdapter::default());
-        let binding = image_binding(FixtureTarget::Counting(Arc::clone(&compilations)), 1, &adapter);
+        let binding = image_binding(target, 1, &adapter);
         let select = |cache| {
             select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), cache, facts)
                 .unwrap()
                 .unwrap()
         };
 
-        // Both copies use the same code. Only the first has a source location and only the last has a placed input.
+        // The compiler must admit all three calls, even though both copies use the same code.
         let selected = select(None);
+        assert_eq!(admissions.load(Ordering::Relaxed), 3);
         assert_eq!(compilations.load(Ordering::Relaxed), 2);
+
+        // Only the first copy has a source location and only the last has a placed input.
         let [first, squared, last] = selected.instructions() else { panic!("expected three calls") };
         let (Operation::CustomCall(first), Operation::CustomCall(squared), Operation::CustomCall(last)) =
             (first.operation(), squared.operation(), last.operation())
@@ -8346,7 +8352,11 @@ mod tests {
         let cache = DiskCache::open(directory.path()).unwrap();
         assert_eq!(select(Some(&cache)).to_string(), expected);
         assert_eq!(compilations.load(Ordering::Relaxed), 6);
+
+        // A warm selection loads each image once. The second copy reuses the already validated image.
+        let validations = adapter.validations();
         assert_eq!(select(Some(&cache)).to_string(), expected);
+        assert_eq!(adapter.validations() - validations, 2);
         assert_eq!(compilations.load(Ordering::Relaxed), 6);
     }
 
@@ -8366,7 +8376,7 @@ mod tests {
         let compilations = Arc::new(AtomicUsize::new(0));
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<0>>(
             Compiler,
-            FixtureTarget::Counting(Arc::clone(&compilations)),
+            FixtureTarget::Counting { admissions: Arc::default(), compilations: Arc::clone(&compilations) },
             1,
             KernelSchedule::default(),
             Adapter::new("fixture"),

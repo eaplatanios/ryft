@@ -618,7 +618,11 @@ mod tests {
     use ryft_core::DataType;
 
     #[cfg(feature = "cuda-13")]
+    use ryft_core::{Array as CoreArray, bf16};
+    #[cfg(feature = "cuda-13")]
     use ryft_kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
+    #[cfg(feature = "cuda-13")]
+    use ryft_macros::kernel;
     #[cfg(feature = "cuda-13")]
     use ryft_xla::Session;
 
@@ -767,6 +771,75 @@ mod tests {
             assert_eq!(output[0].copy_to_host().unwrap().elements::<f32>(), Ok(values[start..start + 8].to_vec()));
             binding.shutdown().unwrap();
         }
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_cu_tile_binding_submit_independent_sums() {
+        #[kernel(crate = "ryft_kernels")]
+        fn sum_products(
+            #[input(data_type = BF16, rank = 2)] first_left: &Array,
+            #[input(data_type = BF16, rank = 2)] first_right: &Array,
+            #[input(data_type = BF16, rank = 2)] second_left: &Array,
+            #[input(data_type = BF16, rank = 2)] second_right: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = BF16, shape = [64, 512])] first: &mut Array,
+            #[output(data_type = BF16, shape = [64, 512])] second: &mut Array,
+        ) {
+            let first_rows = first_left.tiles([64, 16]);
+            let first_columns = first_right.tiles([16, 512]);
+            let second_rows = second_left.tiles([64, 16]);
+            let second_columns = second_right.tiles([16, 512]);
+            let count = limit.load();
+            let mut first_sum = zeros::<f32>([64, 512]);
+            let mut second_sum = zeros::<f32>([64, 512]);
+            let mut index = 0u32;
+
+            #[bound(2)]
+            while index < count {
+                second_sum += second_rows.load([index, 0]).dot::<f32>(second_columns.load([index, 0]));
+                first_sum += first_rows.load([index, 0]).dot::<f32>(first_columns.load([index, 0]));
+                index += 1u32;
+            }
+
+            first.store(first_sum as bf16);
+            second.store(second_sum as bf16);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 512]);
+        let limit = ArrayType::scalar(DataType::U32);
+        let definition = sum_products::definition(&left, &right, &left, &right, &limit).unwrap();
+
+        // On a B200, an earlier kernel mixed the two sums in columns 256 through 511 of the second output. Vary the
+        // first product by iteration and the second by column. The sums are exactly 48 and either −32 or −64.
+        let values = [bf16::ONE, bf16::from_f32(2.0)];
+        let inputs = vec![
+            CoreArray::from_fn_elements(left.clone(), |_| Ok(bf16::ONE)).unwrap(),
+            CoreArray::from_fn_elements(right.clone(), |index| Ok(values[index / (16 * 512)])).unwrap(),
+            CoreArray::from_fn_elements(left, |_| Ok(bf16::NEG_ONE)).unwrap(),
+            CoreArray::from_fn_elements(right, |index| Ok(values[index % 512 / 256])).unwrap(),
+            CoreArray::scalar(2u32).unwrap(),
+        ];
+
+        let bytes = inputs.iter().map(CoreArray::logical_bytes).collect();
+        let Some(mut binding) = binding_for(&definition, &Options::default(), bytes) else { return };
+
+        let expected = definition.interpret(inputs, 1).unwrap();
+        let outputs = binding.submit().unwrap().r#await().unwrap();
+        assert_eq!(outputs.len(), expected.len());
+        for (output, (actual, expected)) in outputs.iter().zip(expected).enumerate() {
+            let actual = actual.copy_to_host().unwrap();
+            assert_eq!(actual.r#type(), expected.r#type(), "output {output}");
+
+            let actual = actual.elements::<bf16>().unwrap();
+            let expected = expected.elements::<bf16>().unwrap();
+            for (index, value) in actual.into_iter().enumerate() {
+                assert_eq!(value, expected[index], "output {output}, row {}, column {}", index / 512, index % 512);
+            }
+        }
+
+        binding.shutdown().unwrap();
     }
 
     #[cfg(feature = "cuda-13")]

@@ -256,6 +256,7 @@ rules][xla-accelerators].
   results. Run it with `--fused` to see how one kernel can do both steps without storing intermediate arrays.
 - The [StableHLO matrix multiplication example][stablehlo-matmul] builds a matrix product operation directly in MLIR,
   compiles it through PJRT and checks the result on the CPU.
+- The [tile size example][tile-sizes] compares several cuTile kernels with an XLA matrix product on one NVIDIA GPU.
 
 ## Why "Ryft"?
 
@@ -310,6 +311,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
 [stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/mlir/stable_hlo_matmul.rs
+[tile-sizes]: https://docs.rs/crate/ryft/latest/source/examples/kernels/tile_sizes.rs
 [tokenizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-tokenizers/README.md#example
 [transformer-benchmark]: https://docs.rs/crate/ryft/latest/source/examples/models/transformer_benchmark.rs
 [xla-accelerators]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#running-on-an-accelerator

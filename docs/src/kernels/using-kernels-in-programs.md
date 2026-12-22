@@ -97,7 +97,10 @@ and change the compiler, target, options and adapter types. Triton uses `ryft::t
 If a program calls `square_samples` on two signals with the same array type, Ryft compiles the kernel once. Both calls
 run, each with its own inputs, placement and source locations. During one compilation Ryft shares code across calls with
 the same [semantic key](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.semantic_key). The key covers the
-kernel body, grid and parameter mappings. A kernel without an exact key is compiled at every call.
+kernel body, grid and parameter mappings.
+
+When a kernel has no exact key, Ryft skips reuse in memory and on disk. It submits each call separately to the compiler.
+cuTile, Triton and Mosaic GPU require an exact key and reject such kernels.
 
 A session with a [disk cache](../compilation/compilation-cache.md) can reuse compiled kernels across
 programs and processes. The adapter must be able to validate the cached code, and the binding must provide a

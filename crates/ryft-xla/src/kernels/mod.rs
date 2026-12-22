@@ -302,8 +302,8 @@ const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 ///
 /// Both [`KernelCustomCall`] and [`KernelCompilerBinding`] check the logical signature, aliases and effects after the
 /// adapter returns. They record the compiler configuration and the kernel's semantic digest. A binding can reuse the
-/// same operation across calls with the same semantic key in one program. For a kernel without a key, it omits the
-/// digest and compiles each call separately.
+/// same operation across calls with the same semantic key in one program. Without an exact key, the binding submits
+/// each call separately to the compiler and omits the digest if compilation succeeds.
 ///
 /// An adapter must preserve the kernel's logical inputs and outputs. The XLA integration discharges only the reference
 /// state that the definition proves local. An adapter implementing native checked assertions must return precisely
@@ -461,8 +461,9 @@ impl<Extension: PortableKernelExtension> KernelCustomCall<Extension> {
     where
         C: Context<Type = Type, Operation: From<CustomCallOperation>>,
     {
-        let actual = inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
-        let operation = placed_custom_call(self.definition.operation(), &self.operation, &actual)?;
+        let input_types = inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
+        let output_types = self.definition.operation().output_types_for(&input_types)?;
+        let operation = placed_custom_call(&self.operation, &input_types, &output_types)?;
         context.bind(operation, Vec::new(), inputs)
     }
 
@@ -808,28 +809,23 @@ fn with_kernel_provenance<Extension: PortableKernelExtension>(
     Ok(call)
 }
 
-/// Returns the custom call for `operation` adapted to the placement of `input_types`. The output of a read-write
-/// parameter is the storage of its input, and a custom call requires an aliased output to have exactly the type of the
-/// input that it aliases. A kernel call types that output accordingly, so the returned call declares every aliased
-/// output with the type of its input. Every other output keeps its original declaration, from which a custom call
-/// infers the same type as the kernel call. The returned call is checked by inferring its outputs on `input_types` and
-/// comparing them with those of the kernel call, so a selected call always has the output types of the call that it
-/// replaces.
+/// Adapts `custom_call` to the placement of `input_types`. The caller supplies the `expected_output_types` inferred by
+/// [`KernelCallOperation::output_types_for`] for the inputs. A read-write parameter shares its input's storage, so its
+/// aliased output must have exactly the input's type. Other outputs keep their original declarations and inherit the
+/// inputs' manual variation during custom call inference.
 ///
 /// # Errors
 ///
-/// Returns the [`TypeError`] of [`KernelCallOperation::output_types_for`] for inputs that the kernel call rejects, and
-/// a [`TypeError`] when the custom call infers other output types than the kernel call.
+/// Returns a [`TypeError`] if the custom call rejects the inputs or infers different output types than the kernel call.
 fn placed_custom_call(
-    operation: &KernelCallOperation,
     custom_call: &CustomCallOperation,
     input_types: &[Type],
+    expected_output_types: &[Type],
 ) -> Result<CustomCallOperation, TypeError> {
-    let logical = operation.output_types_for(input_types)?;
     let mut output_types = custom_call.output_types().to_vec();
     for alias in custom_call.input_output_aliases() {
         if let (Some(output), Some(Type::Array(r#type))) =
-            (output_types.get_mut(alias.output_index()), logical.get(alias.output_index()))
+            (output_types.get_mut(alias.output_index()), expected_output_types.get(alias.output_index()))
         {
             // Keep the physical layout declared by the adapter. Inference below rejects any layout mismatch against
             // the aliased input type.
@@ -858,17 +854,12 @@ fn placed_custom_call(
         }
     };
 
-    let array_types = |types: &[Type]| {
-        types
-            .iter()
-            .filter_map(|r#type| match r#type {
-                Type::Array(r#type) => Some(r#type.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-
-    if placed.infer_output_types(&array_types(input_types), &[])? != array_types(&logical) {
+    let array_input_types = input_types
+        .iter()
+        .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
+        .collect::<Result<Vec<_>, _>>()?;
+    let inferred = placed.infer_output_types(&array_input_types, &[])?;
+    if inferred.into_iter().map(Type::Array).ne(expected_output_types.iter().cloned()) {
         return Err(TypeError::invalid(
             "selected kernel custom call does not have the output types of the kernel call that it replaces",
         ));
@@ -1048,9 +1039,18 @@ pub(crate) mod tests {
             schedule: &KernelSchedule,
         ) -> Result<(), KernelCompilationError<io::Error>> {
             let _ = schedule;
-            if matches!(target, FixtureTarget::Unavailable) {
-                return Err(KernelCompilationError::Unavailable { message: "fixture target unavailable".to_owned() });
+            match target {
+                FixtureTarget::Available => {}
+                FixtureTarget::Unavailable => {
+                    return Err(KernelCompilationError::Unavailable {
+                        message: "fixture target unavailable".to_owned(),
+                    });
+                }
+                FixtureTarget::Counting { admissions, .. } => {
+                    admissions.fetch_add(1, Ordering::Relaxed);
+                }
             }
+
             if *options == Self::REJECT_INSTRUCTION {
                 let body = kernel.definition().body();
                 let id = InstructionId::new(body.entry_region_ref().id(), 2);
@@ -1075,7 +1075,7 @@ pub(crate) mod tests {
             schedule: &KernelSchedule,
         ) -> Result<(), KernelCompilationError<io::Error>> {
             self.admit(kernel, target, options, schedule)?;
-            if let FixtureTarget::Counting(compilations) = target {
+            if let FixtureTarget::Counting { compilations, .. } = target {
                 compilations.fetch_add(1, Ordering::Relaxed);
             }
             if *options == u32::MAX {
@@ -1089,7 +1089,7 @@ pub(crate) mod tests {
     pub(super) enum FixtureTarget {
         Available,
         Unavailable,
-        Counting(Arc<AtomicUsize>),
+        Counting { admissions: Arc<AtomicUsize>, compilations: Arc<AtomicUsize> },
     }
 
     impl KernelTarget for FixtureTarget {
@@ -1131,17 +1131,25 @@ pub(crate) mod tests {
         }
     }
 
-    /// Produces an inert image and counts calls that actually consumed a compiler output.
+    /// Produces an inert image and counts how often the adapter builds or validates a call.
     #[derive(Default)]
     pub(super) struct ImageAdapter {
         /// The warm path validates the existing image without consuming a new output.
         builds: AtomicUsize,
+
+        /// Both storing and loading an image require validation.
+        validations: AtomicUsize,
     }
 
     impl ImageAdapter {
         /// Returns how many compiler outputs were used to construct a new call.
         pub(super) fn builds(&self) -> usize {
             self.builds.load(Ordering::Relaxed)
+        }
+
+        /// Returns how often the disk cache asked the adapter to validate an image.
+        pub(super) fn validations(&self) -> usize {
+            self.validations.load(Ordering::Relaxed)
         }
     }
 
@@ -1166,6 +1174,7 @@ pub(crate) mod tests {
 
         fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_>, call: &CustomCallOperation) -> bool {
             let _ = kernel;
+            self.validations.fetch_add(1, Ordering::Relaxed);
             call.target_name() == ORDERED_IO_RUNTIME_IDENTIFIER && call.has_kernel_attribute()
         }
     }
@@ -2259,35 +2268,16 @@ pub(crate) mod tests {
     #[test]
     fn test_placed_custom_call() {
         let scalar = ArrayType::scalar(DataType::I32);
-        let operation = KernelCallOperation::new(
-            Grid::empty(),
-            vec![
-                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
-            ],
-        )
-        .unwrap();
         let custom_call = CustomCallOperation::new("ryft.test.copy", vec![scalar.clone()]);
+        let scalar_types = [Type::Array(scalar)];
 
         // Non-aliased write-only output preserves its declaration and matches the kernel call's inferred output.
-        let placed = placed_custom_call(&operation, &custom_call, &[Type::Array(scalar.clone())]).unwrap();
-        assert_eq!(placed, custom_call);
+        assert_eq!(placed_custom_call(&custom_call, &scalar_types, &scalar_types), Ok(custom_call));
 
         // Adapting an aliased output for placed inputs preserves input layouts, batching, attributes, aliases, and
         // effect class on the reconstructed custom call.
         let vector = ArrayType::new_static(DataType::I32, [2]);
         let row_major = Layout::Tiled(TiledLayout::new(vec![0], vec![]));
-        let aliased_operation = KernelCallOperation::new(
-            Grid::empty(),
-            vec![
-                KernelParameter::whole_array(
-                    vector.clone().with_layout(row_major.clone()),
-                    KernelParameterAccess::ReadWrite,
-                )
-                .unwrap(),
-            ],
-        )
-        .unwrap();
         let aliased_call =
             CustomCallOperation::new("ryft.test.placed", vec![vector.clone().with_layout(row_major.clone())])
                 .with_input_layouts([Some(row_major.clone())])
@@ -2298,8 +2288,8 @@ pub(crate) mod tests {
                 .with_effect_class(EffectClass::OrderedAssertion);
         let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let placed_vector = vector.with_layout(row_major.clone()).with_sharding(Sharding::replicated(mesh, 1)).unwrap();
-        let reconstructed =
-            placed_custom_call(&aliased_operation, &aliased_call, &[Type::Array(placed_vector.clone())]).unwrap();
+        let vector_types = [Type::Array(placed_vector.clone())];
+        let reconstructed = placed_custom_call(&aliased_call, &vector_types, &vector_types).unwrap();
         assert_eq!(reconstructed.output_types(), std::slice::from_ref(&placed_vector));
         assert_eq!(reconstructed.input_layouts(), &[Some(row_major)]);
         assert_eq!(reconstructed.batching(), CustomCallBatching::Sequential { unroll: CustomCallUnrolling::default() });
@@ -2310,7 +2300,7 @@ pub(crate) mod tests {
         // Mismatched custom call output type is rejected explicitly.
         let wrong_output = CustomCallOperation::new("ryft.test.copy", vec![ArrayType::scalar(DataType::F32)]);
         assert_eq!(
-            placed_custom_call(&operation, &wrong_output, &[Type::Array(scalar)]),
+            placed_custom_call(&wrong_output, &scalar_types, &scalar_types),
             Err(TypeError::invalid(
                 "selected kernel custom call does not have the output types of the kernel call that it replaces",
             )),

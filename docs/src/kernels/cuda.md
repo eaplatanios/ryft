@@ -101,6 +101,34 @@ accumulator. This lets the assembler keep the sum in tensor memory. The product 
 the result can differ from the interpreter. Using the product elsewhere or scaling the total first keeps the product
 separate. Check the assembler remarks to see which instructions the target uses.
 
+### Checking Compiled Kernels
+
+Run the kernel on the target GPU and compare every output with
+[`KernelDefinition::interpret`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.interpret) on the same
+inputs. For example, on an NVIDIA B200 a kernel that accumulated two independent sums of matrix products compiled
+without an error. The first output was correct, but columns 256 through 511 of the second were close to the sum of both
+expected outputs. Telling `tileiras` that each buffer starts on a 16-byte boundary avoided this error. Ryft supplies
+that information for every array. Repeat the check when you change the kernel, compiler or GPU.
+
+Try zero, one and several iterations. Choose inputs that make the sums easy to tell apart. For example, let each dot
+product have 16 terms. If every term is 1 on the first iteration and 2 on the second, the first sum is 48 everywhere.
+For the second sum, use −1 in the first 256 columns and −2 in the remaining columns on both iterations. Expect −32 and
+−64 in the two halves. These integers are exact in both `BF16` and `F32`, even when the assembler fuses the products and
+additions. Also try representative inputs with the rounding tolerance your application allows.
+
+When [choosing a tile size](tuning-and-ahead-of-time-bundles.md#choosing-a-tile-size),
+[`KernelTuner::prepare_contract`](../api/ryft_xla/kernels/tuning/struct.KernelTuner.html#method.prepare_contract) runs
+an ordinary XLA implementation as the reference. Supply a complete set of inputs, called a _seed_, for each case you
+want to check. The tuner rejects a candidate before timing it if any output differs from the reference beyond the
+contract's tolerance on any seed.
+
+To check the reference itself, call
+[`with_expected`](../api/ryft_xla/kernels/selection/struct.KernelSelectionOptions.html#method.with_expected) on
+`KernelSelectionOptions`. Pass one vector of host arrays per seed, in output order. For two seeds and two sums, pass
+`vec![vec![first_a, second_a], vec![first_b, second_b]]` with the answers from the interpreter or an independent
+calculation. If the reference fails this check, the search stops. A cache hit checks the reference and the winner again.
+Use `with_refresh(true)` to repeat the full search.
+
 ### The Toolchain
 
 The second program compiles the kernel and saves the result. It needs `tileiras` from CUDA 13.3 or newer, with the

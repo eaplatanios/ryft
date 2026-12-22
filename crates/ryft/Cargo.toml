@@ -171,6 +171,11 @@ name = "kernels_square_samples"
 path = "examples/kernels/square_samples.rs"
 
 [[example]]
+name = "kernels_tile_sizes"
+path = "examples/kernels/tile_sizes.rs"
+required-features = ["cutile"]
+
+[[example]]
 name = "mlir_stable_hlo_matmul"
 path = "examples/mlir/stable_hlo_matmul.rs"
 required-features = ["ryft-mlir", "ryft-pjrt"]

@@ -18,6 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   limits each such index to its valid range, and the compiler report lists it as `Emulated`.
 - The cuTile compiler report now has a `partition[i]` setting for each array parameter that the kernel accesses.
   It tells whether all accesses use partition views, and otherwise which access does not and why.
+- The CUDA guide now shows how to check compiled kernels against the interpreter and how to check the tuner's reference
+  against independent results.
 
 ### Changed
 

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added the `kernels_tile_sizes` example, which filters tile sizes using the cuTile compiler report and measures the
+  remaining kernels against an XLA matrix product on one GPU.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added
