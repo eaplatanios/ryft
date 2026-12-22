@@ -1869,10 +1869,8 @@ dependencies = [
 name = "ryft-checkpoints"
 version = "0.0.1"
 dependencies = [
- "futures-util",
  "hex",
  "indoc",
- "libc",
  "object_store",
  "pretty_assertions",
  "ryft-core",
@@ -1884,7 +1882,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
- "tokio",
  "zstd",
 ]
 
@@ -1897,11 +1894,14 @@ dependencies = [
  "dyn-eq",
  "dyn-hash",
  "flate2",
+ "futures-util",
  "half",
  "hex",
  "indoc",
+ "libc",
  "lru",
  "num-complex",
+ "object_store",
  "paste",
  "pretty_assertions",
  "ryft-macros",
@@ -1910,6 +1910,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

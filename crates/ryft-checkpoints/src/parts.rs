@@ -7,13 +7,14 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use ryft_core::{ArrayType, Parameter, ParameterError, ParameterPath, Parameterized};
+use ryft_core::{ArrayType, FileSystemPath, Parameter, ParameterError, ParameterPath, Parameterized};
 
+use crate::contexts::CheckpointTransferContext;
 use crate::handlers::parameterized::resolve_array;
 use crate::metadata::PARAMETERIZED_METADATA_FILE_NAME;
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, CheckpointError, CheckpointPath, MultiprocessingOptions,
-    ParameterMetadata, ParameterizedMetadata,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, CheckpointError, MultiprocessingOptions, ParameterMetadata,
+    ParameterizedMetadata,
 };
 
 /// The parts of one entry, in the order the session accepted them.
@@ -35,7 +36,7 @@ impl<'o> ParameterParts<'o> {
     }
 
     /// Returns the staging directory for an exact prefix, including a part with no parameters.
-    pub(crate) fn directory(&self, prefix: &ParameterPath) -> Option<&CheckpointPath> {
+    pub(crate) fn directory(&self, prefix: &ParameterPath) -> Option<&FileSystemPath> {
         self.parts.iter().find(|part| &part.prefix == prefix).map(|part| &part.directory)
     }
 
@@ -45,7 +46,7 @@ impl<'o> ParameterParts<'o> {
         &mut self,
         prefix: ParameterPath,
         format: &dyn ArrayFormat,
-        directory: CheckpointPath,
+        directory: FileSystemPath,
         value: &impl Parameterized<P>,
         processes: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -58,7 +59,7 @@ impl<'o> ParameterParts<'o> {
     }
 
     /// Validates the staged entries and streams their arrays into the unpublished destination on the primary process.
-    pub(crate) fn assemble(&self, destination: &CheckpointPath) -> Result<(), CheckpointError> {
+    pub(crate) fn assemble(&self, destination: &FileSystemPath) -> Result<(), CheckpointError> {
         let mut arrays = PartArrays::default();
         let mut parameters = Vec::with_capacity(self.names.len());
         let mut containers = Vec::new();
@@ -151,7 +152,7 @@ struct ParameterPart {
     prefix: ParameterPath,
 
     /// Directory the handler wrote using paths relative to the subtree.
-    directory: CheckpointPath,
+    directory: FileSystemPath,
 
     /// Expected parameter paths in save order, including when the subtree is empty.
     paths: Vec<ParameterPath>,
@@ -232,13 +233,10 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
-    use ryft_core::{Array, DataType, LogicalMesh, Sharding};
+    use ryft_core::{Array, DataType, FileSystemError, LogicalMesh, MemoryLimits, Sharding, TransferContext};
 
     use crate::formats::tests::TestFormat;
-    use crate::{
-        CheckpointOperationContext, CheckpointableLoader, CheckpointableSaver, HostArrayHandler, MemoryLimits,
-        ParameterizedHandler,
-    };
+    use crate::{CheckpointableLoader, CheckpointableSaver, HostArrayHandler, ParameterizedHandler};
 
     #[cfg(feature = "zarr")]
     use crate::ZarrFormat;
@@ -252,7 +250,7 @@ mod tests {
         parts: &mut ParameterParts<'_>,
         handler: &ParameterizedHandler,
         prefix: ParameterPath,
-        directory: CheckpointPath,
+        directory: FileSystemPath,
         value: &impl Parameterized<Array>,
     ) {
         let processes = MultiprocessingOptions::default();
@@ -264,7 +262,7 @@ mod tests {
     /// Compares staged assembly with saving the same complete parameterized structure.
     fn compare_assembly(format: Arc<dyn ArrayFormat>, read_limit: usize) {
         let temporary = tempdir().unwrap();
-        let root = CheckpointPath::from(temporary.path());
+        let root = FileSystemPath::from(temporary.path());
         let handler = ParameterizedHandler::new(HostArrayHandler, format);
         let state = (
             Array::vector(vec![1.5f32, -2.0]).unwrap(),
@@ -281,7 +279,7 @@ mod tests {
         stage(&mut parts, &handler, second.clone().tuple_index(0), root.join("second"), &state.1.0);
         stage(&mut parts, &handler, second.tuple_index(1), root.join("empty"), &state.1.1);
 
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(read_limit));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(read_limit));
         let staged = root.join("staged").with_context(&context);
         staged.create_directory().unwrap();
         assert_eq!(parts.assemble(&staged), Ok(()));
@@ -293,7 +291,7 @@ mod tests {
     #[test]
     fn test_parameter_parts_add() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path()).join("empty");
+        let directory = FileSystemPath::from(temporary.path()).join("empty");
         let processes = MultiprocessingOptions::default();
         let mut parts = ParameterParts::new(&TestFormat);
         let root = ParameterPath::root();
@@ -332,7 +330,7 @@ mod tests {
         }
 
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let processes = MultiprocessingOptions::default();
         let mut parts = ParameterParts::new(&TestFormat);
         let root = ParameterPath::root();
@@ -372,7 +370,7 @@ mod tests {
         let mut parts = ParameterParts::new(&original);
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
         assert_eq!(
-            parts.add(ParameterPath::root(), &format, CheckpointPath::local("unused"), &1u8, &processes),
+            parts.add(ParameterPath::root(), &format, FileSystemPath::local("unused"), &1u8, &processes),
             Err(CheckpointError::InvalidArgument {
                 message: "all parts of a checkpointable must use the same array format and layout".to_string(),
             }),
@@ -401,7 +399,7 @@ mod tests {
     #[test]
     fn test_parameter_parts_assemble_placement() {
         let temporary = tempdir().unwrap();
-        let destination = CheckpointPath::from(temporary.path());
+        let destination = FileSystemPath::from(temporary.path());
         let directory = destination.join("part");
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
         let mut parts = ParameterParts::new(handler.format());
@@ -420,7 +418,7 @@ mod tests {
     #[test]
     fn test_parameter_parts_assemble_missing_part() {
         let temporary = tempdir().unwrap();
-        let destination = CheckpointPath::from(temporary.path());
+        let destination = FileSystemPath::from(temporary.path());
         let directory = destination.join("missing");
         let processes = MultiprocessingOptions::default();
         let mut parts = ParameterParts::new(&TestFormat);
@@ -430,7 +428,7 @@ mod tests {
         let missing = directory.join(PARAMETERIZED_METADATA_FILE_NAME);
         assert!(matches!(
             parts.assemble(&destination),
-            Err(CheckpointError::Io { path, .. }) if path == missing.to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. })) if path == missing.to_string(),
         ));
         assert_eq!(destination.list(), Ok(Vec::new()));
     }
@@ -438,7 +436,7 @@ mod tests {
     #[test]
     fn test_parameter_parts_assemble_changed_paths() {
         let temporary = tempdir().unwrap();
-        let root = CheckpointPath::from(temporary.path());
+        let root = FileSystemPath::from(temporary.path());
         let source = root.join("part");
         let destination = root.join("assembled");
         destination.create_directory().unwrap();

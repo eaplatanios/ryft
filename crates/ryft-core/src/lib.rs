@@ -74,6 +74,9 @@
 //!     transposition fit together.
 //!   - [`errors`] defines the crate-wide [`Error`] enum, [`CustomError`] for the typed errors of new operations and
 //!     transforms, and [`MaybeFallible`], which lets entry points accept both plain and fallible closures.
+//!   - [`filesystems`] reads and writes files on local disks and object stores. A [`FileSystemPath`] pairs a path with
+//!     its [`FileSystem`], and [`TransferContext`] applies memory limits and cancellation to all transfers of one
+//!     operation.
 //!   - [`interpretation`] replays a staged [`Program`] in a chosen context through [`Program::interpret`] and
 //!     [`Program::interpret_in_context`]. Eager execution, restaging and transforms share this walk.
 //!   - [`macros`] holds declarative macros for implementing operations, such as elementwise operations and their
@@ -113,6 +116,7 @@ pub mod compilation;
 pub mod contexts;
 pub mod differentiation;
 pub mod errors;
+pub mod filesystems;
 pub mod interpretation;
 pub mod macros;
 pub mod operations;
@@ -197,6 +201,11 @@ pub use differentiation::{
     differentiate_in_parent_at, rematerialize, saved_residuals, unary_elementwise_jvp,
 };
 pub use errors::{CustomError, Error, MaybeFallible};
+pub use filesystems::{
+    DirectoryEntry, FileReader, FileSystem, FileSystemError, FileSystemPath, FileWriter, ListingMode,
+    LocalFileSynchronization, LocalFileSystem, MemoryBudget, MemoryLimits, MemoryReservation, SeekableFileWriter,
+    StorageLocation, TransferContext, TransferObserver,
+};
 pub use interpretation::{
     EagerInterpretationDriver, InterpretableOperation, InterpretationDriver, MemberInterpretableOperation,
     RegionInterpreter, interpret_projected_operation,
@@ -373,6 +382,9 @@ pub use tracing::{
     DomainTracer, DomainTracingContext, NestedTracer, NestedTracingContext, Trace, Tracer, TracerState, TracingContext,
     TracingScope, infer_output_type, trace,
 };
+
+#[cfg(feature = "object-store")]
+pub use filesystems::ObjectStoreFileSystem;
 
 #[cfg(test)]
 pub(crate) mod tests {

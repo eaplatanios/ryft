@@ -13,11 +13,11 @@ use object_store::{ObjectStoreScheme, parse_url_opts};
 use pretty_assertions::assert_eq;
 
 use ryft_checkpoints::{
-    ArrayFormat, CheckpointError, CheckpointOperation, CheckpointOutcome, CheckpointPath, CheckpointStatistics,
-    Context, HostArrayHandler, IndexedSafetensorsFormat, MemoryLimits, ObjectStoreFileSystem, ParameterizedHandler,
-    ParameterizedOptions, SafetensorsFormat, SaveOptions,
+    ArrayFormat, CheckpointError, CheckpointOperation, CheckpointOutcome, CheckpointStatistics, Context,
+    HostArrayHandler, IndexedSafetensorsFormat, ParameterizedHandler, ParameterizedOptions, SafetensorsFormat,
+    SaveOptions,
 };
-use ryft_core::{Array, Parameterized};
+use ryft_core::{Array, FileSystemPath, MemoryLimits, ObjectStoreFileSystem, Parameterized};
 
 #[cfg(feature = "zarr")]
 use ryft_checkpoints::ZarrFormat;
@@ -58,7 +58,7 @@ fn live_store(destination: &str) -> Result<ObjectStoreFileSystem, Box<dyn Error>
 /// Measures a single round trip under a fresh child of the benchmark prefix. Cleanup runs even if a save or restore
 /// returns an error. Result comparisons and cleanup are outside the reported operation times.
 fn round_trip(
-    root: &CheckpointPath,
+    root: &FileSystemPath,
     format: Arc<dyn ArrayFormat>,
     state: &Vec<Array>,
 ) -> Result<[CheckpointStatistics; 3], CheckpointError> {
@@ -88,9 +88,10 @@ fn round_trip(
     let (full, partial) = match (result, cleanup) {
         (Ok(arrays), Ok(())) => arrays,
         (Err(source), Err(recovery)) => {
-            return Err(CheckpointError::Recovery { source: Box::new(source), recovery: Box::new(recovery) });
+            return Err(CheckpointError::Recovery { source: Box::new(source), recovery: Box::new(recovery.into()) });
         }
-        (Err(error), _) | (_, Err(error)) => return Err(error),
+        (Err(error), _) => return Err(error),
+        (_, Err(error)) => return Err(error.into()),
     };
     assert!(full == *state, "full restore changed the saved arrays");
     assert!(partial == state[..1], "partial restore changed the first array");
@@ -114,7 +115,7 @@ fn benchmark(store: ObjectStoreFileSystem, array_bytes: usize, samples: usize) -
         for format in &formats {
             // Give each sample its own random prefix so cleanup stays local to this run.
             let temporary = tempfile::Builder::new().prefix("ryft-benchmark-").rand_bytes(16).tempdir()?;
-            let root = CheckpointPath::new(store.clone(), temporary.path().file_name().unwrap());
+            let root = FileSystemPath::new(store.clone(), temporary.path().file_name().unwrap());
             let reports = round_trip(&root, format.clone(), &state)?;
             if sample == 0 {
                 continue;
@@ -171,7 +172,7 @@ fn test_live_store_rejects_invalid_destinations() {
 #[test]
 fn test_round_trip() {
     let store = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
-    let root = CheckpointPath::new(Arc::new(store), "run");
+    let root = FileSystemPath::new(Arc::new(store), "run");
     let state = vec![Array::vector(vec![1u8; 4096]).unwrap(), Array::vector(vec![2u8; 4096]).unwrap()];
     let [save, full, partial] = round_trip(&root, Arc::new(SafetensorsFormat), &state).unwrap();
 
@@ -195,7 +196,7 @@ fn test_round_trip() {
 #[test]
 fn test_round_trip_cleanup() {
     let store = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
-    let root = CheckpointPath::new(Arc::new(store), "run");
+    let root = FileSystemPath::new(Arc::new(store), "run");
     let state = vec![Array::scalar(7u8).unwrap()];
     let invalid = IndexedSafetensorsFormat::new().with_shard_byte_size(0);
     assert_eq!(
@@ -215,7 +216,7 @@ fn test_round_trip_cleanup() {
 #[test]
 fn test_benchmark() {
     let store = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("bench").unwrap();
-    let root = CheckpointPath::new(Arc::new(store.clone()), "");
+    let root = FileSystemPath::new(Arc::new(store.clone()), "");
     root.join("existing").write(b"keep").unwrap();
     benchmark(store, 4096, 2).unwrap();
     assert_eq!(root.list().unwrap(), ["existing"]);

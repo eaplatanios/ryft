@@ -380,8 +380,8 @@ Use the `checkpoints` feature and `tempfile` as in the [example](#example). Repl
 blocks and run `cargo run`.
 
 ```rust
-use ryft::checkpoints::{CheckpointError, CheckpointPath, Context, SaveOptions, StatefulCheckpointable};
-use ryft::{Array, Checkpointable, Parameter, Parameterized};
+use ryft::checkpoints::{CheckpointError, Context, SaveOptions, StatefulCheckpointable};
+use ryft::{Array, Checkpointable, FileSystemPath, Parameter, Parameterized};
 
 /// A single weight, saved as an array under the model's name.
 #[derive(Clone, Parameterized)]
@@ -401,11 +401,13 @@ struct Loader {
 }
 
 impl StatefulCheckpointable for Loader {
-    fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-        directory.join("cursor").write(&self.cursor)
+    fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+        directory.join("cursor").write(&self.cursor)?;
+
+        Ok(())
     }
 
-    fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         self.cursor = directory.join("cursor").read()?;
 
         Ok(())
@@ -494,7 +496,7 @@ the same checkpoint, call `context.inspect_checkpointables(&path, (("model", han
 shared reference to a `ParameterizedHandler`. The result contains a pair in request order. Each handler must implement
 `CheckpointableInspector`. With `JsonHandler` the entire value is in one file, so load it directly.
 
-Standalone functions use the operation attached to a `CheckpointPath`. A plain path has default memory limits and no
+Standalone functions use the operation attached to a `FileSystemPath`. A plain path has default memory limits and no
 statistics reporter. Use the context functions above for
 [shared limits and reporting](#limiting-and-measuring-transfers).
 
@@ -612,9 +614,9 @@ or checkpointers separately.
 `context.with_handler(other)` to change the handler while keeping the same process and publication settings. The path
 selects the file system for every checkpoint.
 
-If you implement `FileSystem`, use `storage_location` to pair a normalized path with a shared handle to its storage. A
-wrapper can delegate this to the underlying file system. Implement `list` to return sorted `DirectoryEntry` values.
-`CheckpointPath::list()` uses `ListingMode::Discovery` to find checkpoint names among unrelated files. Staging and
+If you implement `FileSystem`, use `storage_location` to pair a normalized path with a shared handle to its storage.
+A wrapper can delegate this to the underlying file system. Implement `list` to return sorted `DirectoryEntry` values.
+`FileSystemPath::list()` uses `ListingMode::Discovery` to find checkpoint names among unrelated files. Staging and
 copying use `ListingMode::Strict`, which must fail if any child would be lost. Include file sizes when available so Ryft
 can validate a directory without querying each file separately.
 
@@ -632,8 +634,8 @@ With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFor
   `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) is available under the same name and enables
   `xla`.
 - `object-store` adds a dependency on [`object_store`](https://docs.rs/object_store) and a file system for S3, GCS,
-  Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time. To
-  use a cloud backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
+  Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time.
+  To use a cloud backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
 - `zarr` stores each structure in a [Zarr](https://zarr.dev/) version 3 group with one array per parameter. You can
   choose a chunk shape for each array and group several chunks into one indexed storage shard.
 - `zstd` enables `zarr` and adds Zstandard compression. The writer leaves chunks uncompressed unless you call
@@ -659,18 +661,19 @@ lose the rename that publishes a checkpoint. To synchronize directory entries to
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ryft::checkpoints::{CheckpointPath, LocalFileSynchronization, LocalFileSystem};
+use ryft::{FileSystemPath, LocalFileSynchronization, LocalFileSystem};
 
-fn durable_path(path: impl Into<PathBuf>) -> CheckpointPath {
+fn durable_path(path: impl Into<PathBuf>) -> FileSystemPath {
     let filesystem = LocalFileSystem.with_synchronization(LocalFileSynchronization::FilesAndDirectories);
-    CheckpointPath::new(Arc::new(filesystem), path)
+    FileSystemPath::new(Arc::new(filesystem), path)
 }
 ```
 
 Directory synchronization requires Unix and support from the underlying file system. A failure may leave a visible
-checkpoint. Call `is_checkpoint_finalized()?` on the returned path before retrying. On Apple platforms, Ryft uses
-`fsync`, which can leave data in the drive cache. For disposable snapshots, `LocalFileSynchronization::None` skips
-synchronization while retaining buffered writes, locks and atomic publication. A crash can then lose file contents too.
+checkpoint. Import `CheckpointDirectory` and call `is_checkpoint_finalized()?` on the returned path before retrying. On
+Apple platforms, Ryft uses `fsync`, which can leave data in the drive cache. For disposable snapshots,
+`LocalFileSynchronization::None` skips synchronization while retaining buffered writes, locks and atomic publication. A
+crash can then lose file contents too.
 
 When you delete a checkpoint, Ryft removes its commit marker and `_CHECKPOINT_METADATA` before deleting the arrays. On
 an object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a
@@ -681,13 +684,13 @@ batch and object copies per rename. The default is eight. Set it to one for sequ
 its own limit, even when several calls share the same store.
 
 For nearby ranges on a remote store, you can trade a few extra bytes for fewer requests. With
-`ObjectStoreFileSystem::with_maximum_extra_read_bytes(4096)`, `CheckpointPath::read_ranges_into` can fetch up to 4 KiB
+`ObjectStoreFileSystem::with_maximum_extra_read_bytes(4096)`, `FileSystemPath::read_ranges_into` can fetch up to 4 KiB
 of gaps across all batches in one call. Safetensors uses this same allowance for a whole gather. Ryft counts the extra
 bytes in the transfer report and charges the combined buffer to the read budget. If the buffer would exceed the budget,
 Ryft reads the requested ranges directly. Leave the allowance at zero for sparse access.
 
 When called from Tokio, the object store backend uses one helper thread per file system operation, even for a whole
-batch of reads. `CheckpointPath::read_ranges_into` requires a `Send` iterator. `ArrayCheckpoint::read_ranges_into` also
+batch of reads. `FileSystemPath::read_ranges_into` requires a `Send` iterator. `ArrayCheckpoint::read_ranges_into` also
 accepts iterators that borrow data local to the calling thread.
 
 ## Writing Indexed Safetensors
@@ -766,7 +769,8 @@ it, or pass clones of the same `MemoryLimits` to several contexts. For example, 
 for reads and writes. Device transfers also count against a shared 64 MiB limit.
 
 ```rust
-use ryft::checkpoints::{Context, MemoryLimits};
+use ryft::MemoryLimits;
+use ryft::checkpoints::Context;
 
 let limits = MemoryLimits::new()
     .with_read_bytes(128 << 20)
@@ -801,8 +805,8 @@ and waiting workers to size later transfers. A lone worker can grow back toward 
 one upload under the fixed limits still uses one upload, even if the adaptive target is smaller.
 
 If you write a custom handler, manage its buffers and derive file paths from the directory Ryft gives you. These paths
-share its `CheckpointOperationContext`, so transfers on helper threads count toward the same report. Between chunks,
-call `directory.context().validate_not_canceled()?`. Join any helpers before returning. Starting a separate save or load
+share its `TransferContext`, so transfers on helper threads count toward the same report. Between chunks, call
+`directory.context().validate_not_canceled()?`. Join any helpers before returning. Starting a separate save or load
 inside the handler gives it its own report and cancellation decision, even on the same thread. Use
 `CheckpointError::custom(error)` to preserve a typed failure. Recover it with `error.downcast_custom::<E>()`.
 
@@ -1066,7 +1070,7 @@ publication, so check the recovered history before deciding which step to repeat
 `with_cleanup_temporary_directories(true)` only when the old writers have stopped.
 
 To inspect a run without creating or cleaning any directories, call `options.step_name_format().find_latest(&root)?`
-with a `CheckpointPath`. Ryft checks step numbers from highest to lowest and stops at the first finalized checkpoint.
+with a `FileSystemPath`. Ryft checks step numbers from highest to lowest and stops at the first finalized checkpoint.
 Use `find_step(&root, step)` for a known step or `history(&root)` for all finalized steps. Opening a `Checkpointer`
 loads the full history so its policies can consider earlier steps.
 
@@ -1181,18 +1185,18 @@ use std::sync::Arc;
 
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 
-use ryft::checkpoints::{CheckpointPath, ObjectStoreFileSystem};
+use ryft::{FileSystemPath, ObjectStoreFileSystem};
 
-fn node(endpoint: &str) -> Result<CheckpointPath, Box<dyn std::error::Error>> {
+fn node(endpoint: &str) -> Result<FileSystemPath, Box<dyn std::error::Error>> {
     let store = AmazonS3Builder::from_env()
         .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
         .with_bucket_name("snapshots")
         .build()?;
     let filesystem = ObjectStoreFileSystem::new(Arc::new(store))?.with_storage_id(format!("{endpoint}/snapshots"));
-    Ok(CheckpointPath::new(Arc::new(filesystem), "training"))
+    Ok(FileSystemPath::new(Arc::new(filesystem), "training"))
 }
 
-fn snapshot_nodes() -> Result<[(&'static str, CheckpointPath); 2], Box<dyn std::error::Error>> {
+fn snapshot_nodes() -> Result<[(&'static str, FileSystemPath); 2], Box<dyn std::error::Error>> {
     Ok([("a", node("https://node-a:9000")?), ("b", node("https://node-b:9000")?)])
 }
 ```

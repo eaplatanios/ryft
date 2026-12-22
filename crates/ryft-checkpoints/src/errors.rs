@@ -4,14 +4,13 @@
 //! not match the stored arrays, or a failure in storage or synchronization.
 
 use std::any::Any;
-use std::collections::TryReserveError;
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
 
 use thiserror::Error;
 
-use ryft_core::{ParameterError, ProgramError};
+use ryft_core::{FileSystemError, ParameterError, ProgramError};
 
 use crate::CodecError;
 
@@ -19,25 +18,19 @@ use crate::CodecError;
 /// thread or at a process barrier.
 ///
 /// A save can fail after publication, for example in
-/// [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize).
-/// Use [`CheckpointPath::is_checkpoint_finalized`](crate::CheckpointPath::is_checkpoint_finalized) to check whether
-/// readers can see the checkpoint. If cleanup or reloading also fails, [`Self::Recovery`] retains both errors.
+/// [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize). Use
+/// [`CheckpointDirectory::is_checkpoint_finalized`](crate::CheckpointDirectory::is_checkpoint_finalized) to check
+/// whether readers can see the checkpoint. If cleanup or reloading also fails, [`Self::Recovery`] retains both errors.
+///
+/// [`Self::FileSystem`] wraps a failure to access storage. Conditions that can also occur elsewhere, such as
+/// [`Self::Canceled`] and [`Self::InvalidArgument`], keep their own variant even if a transfer reported them.
 ///
 /// Extensions can preserve a typed cause with [`Self::custom`]. Two [`Self::Custom`] errors compare equal only when
 /// they share the same payload, as they do after cloning.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum CheckpointError {
-    #[error("failed to access checkpoint file `{path}`: {message}")]
-    Io { path: String, message: String },
-
-    #[error("cannot allocate {bytes} bytes to read `{path}`: {source}")]
-    Allocation { path: String, bytes: usize, source: TryReserveError },
-
-    #[error("checkpoint file `{path}` changed before the conditional write")]
-    Conflict { path: String },
-
-    #[error("unsupported checkpoint operation at `{path}`: {message}")]
-    Unsupported { path: String, message: String },
+    #[error(transparent)]
+    FileSystem(FileSystemError),
 
     #[error("{source} (recovery also failed: {recovery})")]
     Recovery {
@@ -128,12 +121,10 @@ impl CheckpointError {
         Self::from_stream_error(path.display(), error)
     }
 
-    /// Recovers a checkpoint error such as [`Self::Canceled`] carried through [`std::io::Read`] or [`std::io::Write`].
-    /// For other errors [`Self::Io`] identifies the source or destination.
+    /// Recovers a checkpoint or file system error carried through [`std::io::Read`] or [`std::io::Write`]. For other
+    /// errors [`FileSystemError::Io`] identifies the source or destination.
     pub(crate) fn from_stream_error(path: impl Display, error: std::io::Error) -> Self {
-        error
-            .downcast::<Self>()
-            .unwrap_or_else(|error| Self::Io { path: path.to_string(), message: error.to_string() })
+        error.downcast::<Self>().unwrap_or_else(|error| FileSystemError::from_io_error(path, error).into())
     }
 
     /// Converts a worker's panic payload to [`Self::WorkerPanicked`]. The message comes from the `String` or `&str`
@@ -151,6 +142,27 @@ impl CheckpointError {
         match recovery {
             Ok(()) => self,
             Err(error) => Self::Recovery { source: Box::new(self), recovery: Box::new(error) },
+        }
+    }
+}
+
+impl From<FileSystemError> for CheckpointError {
+    /// Converts conditions that both types describe, such as [`Self::Canceled`], to the variant with the same name. A
+    /// caller can then match one variant regardless of which part of the operation failed. Wraps all other errors in
+    /// [`Self::FileSystem`].
+    fn from(error: FileSystemError) -> Self {
+        match error {
+            FileSystemError::Io { .. }
+            | FileSystemError::Allocation { .. }
+            | FileSystemError::Conflict { .. }
+            | FileSystemError::Unsupported { .. } => Self::FileSystem(error),
+            FileSystemError::Recovery { source, recovery } => {
+                Self::from(*source).with_recovery(Err(Self::from(*recovery)))
+            }
+            FileSystemError::InvalidFile { path, message } => Self::InvalidFile { path, message },
+            FileSystemError::InvalidArgument { message } => Self::InvalidArgument { message },
+            FileSystemError::WorkerPanicked { message } => Self::WorkerPanicked { message },
+            FileSystemError::Canceled => Self::Canceled,
         }
     }
 }
@@ -208,7 +220,10 @@ mod tests {
         let error = CheckpointError::from_io_error(Path::new("weights.safetensors"), io::Error::other("read failed"));
         assert_eq!(
             error,
-            CheckpointError::Io { path: "weights.safetensors".to_string(), message: "read failed".to_string() },
+            CheckpointError::FileSystem(FileSystemError::Io {
+                path: "weights.safetensors".to_string(),
+                message: "read failed".to_string(),
+            }),
         );
     }
 
@@ -216,9 +231,35 @@ mod tests {
     fn test_checkpoint_error_from_stream_error() {
         let error = io::Error::other(CheckpointError::Canceled);
         assert_eq!(CheckpointError::from_stream_error("weights", error), CheckpointError::Canceled);
+        let error = io::Error::other(FileSystemError::Canceled);
+        assert_eq!(CheckpointError::from_stream_error("weights", error), CheckpointError::Canceled);
         assert_eq!(
             CheckpointError::from_stream_error("weights", io::Error::other("write failed")),
-            CheckpointError::Io { path: "weights".to_string(), message: "write failed".to_string() },
+            CheckpointError::FileSystem(FileSystemError::Io {
+                path: "weights".to_string(),
+                message: "write failed".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_error_from_file_system_error() {
+        let error = FileSystemError::Conflict { path: "state".to_string() };
+        assert_eq!(CheckpointError::from(error.clone()), CheckpointError::FileSystem(error.clone()));
+        assert_eq!(CheckpointError::from(error.clone()).to_string(), error.to_string());
+        assert_eq!(CheckpointError::from(FileSystemError::Canceled), CheckpointError::Canceled);
+
+        // Cleanup errors keep both causes, each with its own variant.
+        let recovery = FileSystemError::Recovery {
+            source: Box::new(FileSystemError::Canceled),
+            recovery: Box::new(error.clone()),
+        };
+        assert_eq!(
+            CheckpointError::from(recovery),
+            CheckpointError::Recovery {
+                source: Box::new(CheckpointError::Canceled),
+                recovery: Box::new(CheckpointError::FileSystem(error)),
+            },
         );
     }
 
@@ -239,10 +280,16 @@ mod tests {
 
     #[test]
     fn test_checkpoint_error_with_recovery() {
-        let source = CheckpointError::Io { path: "state".to_string(), message: "write failed".to_string() };
+        let source = CheckpointError::FileSystem(FileSystemError::Io {
+            path: "state".to_string(),
+            message: "write failed".to_string(),
+        });
         assert_eq!(source.clone().with_recovery(Ok(())), source);
 
-        let recovery = CheckpointError::Io { path: "state".to_string(), message: "cleanup failed".to_string() };
+        let recovery = CheckpointError::FileSystem(FileSystemError::Io {
+            path: "state".to_string(),
+            message: "cleanup failed".to_string(),
+        });
         let error = source.clone().with_recovery(Err(recovery.clone()));
         assert_eq!(error.source().unwrap().to_string(), source.to_string());
         assert_eq!(error, CheckpointError::Recovery { source: Box::new(source), recovery: Box::new(recovery) });

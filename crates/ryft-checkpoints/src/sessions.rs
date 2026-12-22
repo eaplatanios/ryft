@@ -19,18 +19,19 @@ use std::fmt::{Debug, Formatter};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use ryft_core::{ParameterPath, Parameterized};
+use ryft_core::filesystems::local::{LOCK_SUFFIX, PENDING_SUFFIX};
+use ryft_core::{FileSystemPath, ParameterPath, Parameterized};
 
-use crate::filesystems::{LOCK_SUFFIX, PENDING_SUFFIX};
+use crate::contexts::CheckpointTransferContext;
 use crate::generations::{cleanup, publish};
 use crate::manifests::sha256_hex;
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::parts::ParameterParts;
-use crate::paths::{COMMIT_SUCCESS_FILE_NAME, TEMPORARY_DIRECTORY_SUFFIX};
+use crate::paths::{COMMIT_SUCCESS_FILE_NAME, TEMPORARY_DIRECTORY_SUFFIX, checkpoint_name, copy_tree, file_size};
 use crate::saving::{timestamp_nanoseconds, validate_checkpointable_name};
 use crate::statistics::Scope;
 use crate::{
-    CheckpointError, CheckpointOperation, CheckpointPath, CheckpointableHandler, CheckpointableLoader,
+    CheckpointDirectory, CheckpointError, CheckpointOperation, CheckpointableHandler, CheckpointableLoader,
     CheckpointableSaver, Context, MultiprocessingOptions, ParameterHandler, ParameterizedHandler,
     PersistedCheckpointMetadata, PublicationMode, SaveOptions,
 };
@@ -44,7 +45,7 @@ impl<H> Context<H> {
     /// Returns an error for an existing destination, an invalid name, overwrite mode, inconsistent writers or a
     /// file system that cannot claim the staging directory with a conditional write.
     #[inline]
-    pub fn begin_save<'o, P: Into<CheckpointPath>>(
+    pub fn begin_save<'o, P: Into<FileSystemPath>>(
         &self,
         path: P,
         attempt_id: &str,
@@ -65,7 +66,7 @@ impl<H> Context<H> {
     ///
     /// Propagates errors from opening the source and starting the session, including unsupported conditional writes.
     #[inline]
-    pub fn begin_edit<'o, P: Into<CheckpointPath>, Q: Into<CheckpointPath>>(
+    pub fn begin_edit<'o, P: Into<FileSystemPath>, Q: Into<FileSystemPath>>(
         &self,
         source: P,
         destination: Q,
@@ -82,7 +83,7 @@ impl<H> Context<H> {
     /// # Errors
     ///
     /// Returns an error for an invalid path or attempt identifier, a failed collective or a storage failure.
-    pub fn cleanup_session<P: Into<CheckpointPath>>(&self, path: P, attempt_id: &str) -> Result<(), CheckpointError> {
+    pub fn cleanup_session<P: Into<FileSystemPath>>(&self, path: P, attempt_id: &str) -> Result<(), CheckpointError> {
         self.measure(CheckpointOperation::Delete, None, |context| {
             let destination = path.into().with_context(context);
             let processes = self.multiprocessing_options();
@@ -100,7 +101,7 @@ impl<H> Context<H> {
     ///
     /// Returns an error if the current generation cannot be identified, coordination fails or removal fails.
     /// Retry after resolving the failure.
-    pub fn cleanup_generations<P: Into<CheckpointPath>>(&self, path: P) -> Result<(), CheckpointError> {
+    pub fn cleanup_generations<P: Into<FileSystemPath>>(&self, path: P) -> Result<(), CheckpointError> {
         self.measure(CheckpointOperation::Delete, None, |context| {
             let path = path.into().with_context(context);
             let processes = self.multiprocessing_options();
@@ -112,8 +113,8 @@ impl<H> Context<H> {
     /// Agrees on a source snapshot before the primary claims storage for the session.
     fn begin_session<'o>(
         &self,
-        source: Option<CheckpointPath>,
-        destination: CheckpointPath,
+        source: Option<FileSystemPath>,
+        destination: FileSystemPath,
         attempt_id: &str,
         mut options: SaveOptions,
     ) -> Result<CheckpointSession<'o>, CheckpointError> {
@@ -181,7 +182,7 @@ impl<H> Context<H> {
                 staging.create_directory()?;
                 staging.join("attempt").compare_and_swap(None, id.as_bytes())?;
                 staging.join("manifest").write(b"[]")?;
-                staging.join("data").create_directory()
+                Ok(staging.join("data").create_directory()?)
             })?;
 
             Ok(CheckpointSession {
@@ -214,10 +215,10 @@ impl<H> Context<H> {
 #[must_use = "call finalize to publish the checkpoint or abort to discard staged data"]
 pub struct CheckpointSession<'o> {
     /// Logical checkpoint path with this operation's memory limits and statistics.
-    destination: CheckpointPath,
+    destination: FileSystemPath,
 
     /// Private sibling containing the manifest, complete entries and individual parameter subtrees.
-    staging: CheckpointPath,
+    staging: FileSystemPath,
 
     /// Digest of the destination name and attempt identifier.
     id: String,
@@ -383,7 +384,7 @@ impl<'o> CheckpointSession<'o> {
         let context = self.destination.context();
         self.processes.agree(
             &format!("session_commit:{}", self.staging),
-            context.begin_commit(),
+            context.begin_commit().map_err(CheckpointError::from),
             context.recorder(),
         )?;
 
@@ -473,7 +474,7 @@ impl<'o> CheckpointSession<'o> {
         &mut self,
         contribution: Contribution,
         handler: &'o dyn CheckpointableHandler,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         save: impl FnOnce(&MultiprocessingOptions) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
         let name = &contribution.name;
@@ -516,7 +517,7 @@ impl<'o> CheckpointSession<'o> {
 
             let previous = serde_json::to_vec(&self.manifest[..self.manifest.len() - 1]).unwrap();
             let current = serde_json::to_vec(&self.manifest).unwrap();
-            self.staging.join("manifest").compare_and_swap(Some(&previous), &current)
+            Ok(self.staging.join("manifest").compare_and_swap(Some(&previous), &current)?)
         })?;
         self.state = SessionState::Open;
         Ok(())
@@ -554,7 +555,7 @@ impl<'o> CheckpointSession<'o> {
         if let Some(source) = &self.source {
             for (name, handler) in source.metadata.checkpointable_handlers() {
                 if !names.contains_key(name) && !self.removed.contains(name) {
-                    source.entries.join(name).copy_to(&data.join(name))?;
+                    copy_tree(&source.entries.join(name), &data.join(name))?;
                     names.insert(name.clone(), handler.clone());
                 }
             }
@@ -630,7 +631,7 @@ impl Debug for CheckpointSession<'_> {
 /// Captures both the logical record and its exact bytes for conditional replacement.
 struct Source {
     /// Directory selected by the source record.
-    entries: CheckpointPath,
+    entries: FileSystemPath,
 
     /// Original handler names and metadata.
     metadata: PersistedCheckpointMetadata,
@@ -644,7 +645,7 @@ struct Source {
 
 impl Source {
     /// Reads the exact file bytes, including any insignificant whitespace, for a later comparison under the lock.
-    fn open(path: CheckpointPath, in_place: bool) -> Result<Self, CheckpointError> {
+    fn open(path: FileSystemPath, in_place: bool) -> Result<Self, CheckpointError> {
         let record = path.join(CHECKPOINT_METADATA_FILE_NAME);
         if path.has_temporary_suffix() || !path.is_directory()? || !record.exists()? {
             return Err(CheckpointError::UnfinalizedCheckpoint { path: path.to_string() });
@@ -707,7 +708,7 @@ enum Change {
 
 /// Checks a handler's entire directory without reading array contents. Sorted listings give the same traversal order on
 /// every pass. Include empty directories because a handler may use them to represent state.
-fn entry_inventory(directory: &CheckpointPath) -> Result<[u8; 32], CheckpointError> {
+fn entry_inventory(directory: &FileSystemPath) -> Result<[u8; 32], CheckpointError> {
     let mut digest = Sha256::new();
     let mut pending = vec![(directory.clone(), None)];
     while let Some((path, size)) = pending.pop() {
@@ -722,7 +723,7 @@ fn entry_inventory(directory: &CheckpointPath) -> Result<[u8; 32], CheckpointErr
         // width.
         digest.update(path.path().strip_prefix(directory.path()).unwrap().as_os_str().as_encoded_bytes());
         digest.update([0]);
-        if let Some(size) = path.file_size(size)? {
+        if let Some(size) = file_size(&path, size)? {
             digest.update([0]);
             digest.update(size.to_le_bytes());
         } else {
@@ -737,8 +738,8 @@ fn entry_inventory(directory: &CheckpointPath) -> Result<[u8; 32], CheckpointErr
 }
 
 /// Derives one sibling name without embedding untrusted path components from an attempt identifier.
-fn session_path(destination: &CheckpointPath, attempt_id: &str) -> Result<(String, CheckpointPath), CheckpointError> {
-    let name = destination.checkpoint_name()?;
+fn session_path(destination: &FileSystemPath, attempt_id: &str) -> Result<(String, FileSystemPath), CheckpointError> {
+    let name = checkpoint_name(destination)?;
     if attempt_id.is_empty() || destination.has_temporary_suffix() {
         return Err(CheckpointError::InvalidArgument {
             message: "a session needs a non-empty attempt identifier and a non-temporary destination".to_string(),
@@ -750,7 +751,7 @@ fn session_path(destination: &CheckpointPath, attempt_id: &str) -> Result<(Strin
 }
 
 /// Removes a stopped attempt. Before the claim completes, only the lock and unfinished marker can exist.
-fn remove_staging(staging: &CheckpointPath, id: &str) -> Result<(), CheckpointError> {
+fn remove_staging(staging: &FileSystemPath, id: &str) -> Result<(), CheckpointError> {
     let filesystem = staging.filesystem();
     if !staging.exists()? {
         return Ok(());
@@ -802,13 +803,13 @@ fn remove_staging(staging: &CheckpointPath, id: &str) -> Result<(), CheckpointEr
         }
     }
 
-    staging.remove()
+    Ok(staging.remove()?)
 }
 
 /// All changes use the same round key so disagreement about the next action fails before a collective handler runs.
 fn agree_plan(
     processes: &MultiprocessingOptions,
-    path: &CheckpointPath,
+    path: &FileSystemPath,
     plan: &impl Serialize,
 ) -> Result<(), CheckpointError> {
     if processes.is_shared() {
@@ -826,7 +827,7 @@ fn agree_plan(
 /// Runs a storage operation on the primary and propagates its result to all writers.
 fn primary(
     processes: &MultiprocessingOptions,
-    path: &CheckpointPath,
+    path: &FileSystemPath,
     phase: &str,
     run: impl FnOnce() -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
@@ -850,26 +851,27 @@ mod tests {
     #[cfg(feature = "object-store")]
     use object_store::memory::InMemory;
 
-    use ryft_core::{Array, ArrayType, DataType};
+    use ryft_core::{Array, ArrayType, DataType, FileSystemError, LocalFileSystem};
+
+    #[cfg(feature = "zarr")]
+    use ryft_core::MemoryLimits;
+    #[cfg(feature = "object-store")]
+    use ryft_core::ObjectStoreFileSystem;
 
     use crate::contexts::tests::test_context;
     use crate::metadata::PARAMETERIZED_METADATA_FILE_NAME;
     use crate::tests::RecordingFileSystem;
-    use crate::{
-        CheckpointOutcome, JsonHandler, LocalFileSystem, LocalProcessBarrier, StepNameFormat, load_checkpointable,
-    };
+    use crate::{CheckpointOutcome, JsonHandler, LocalProcessBarrier, StepNameFormat, load_checkpointable};
 
-    #[cfg(feature = "object-store")]
-    use crate::ObjectStoreFileSystem;
     #[cfg(feature = "zarr")]
-    use crate::{HostArrayHandler, MemoryLimits, ZarrFormat};
+    use crate::{HostArrayHandler, ZarrFormat};
 
     use super::*;
 
     #[test]
     fn test_context_begin_save() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let context = Context::without_handler();
         let session = context.begin_save(&path, "attempt", SaveOptions::new()).unwrap();
         assert!(!path.exists().unwrap());
@@ -892,8 +894,8 @@ mod tests {
     #[test]
     fn test_context_begin_edit() {
         let root = tempfile::tempdir().unwrap();
-        let source = CheckpointPath::local(root.path().join("1"));
-        let destination = CheckpointPath::local(root.path().join("2"));
+        let source = FileSystemPath::local(root.path().join("1"));
+        let destination = FileSystemPath::local(root.path().join("2"));
         let context = Context::new(JsonHandler::default());
         let options = SaveOptions::new()
             .with_custom_metadata(json!("v1"))
@@ -920,12 +922,12 @@ mod tests {
     fn test_context_begin_edit_nested_destination() {
         let root = tempfile::tempdir().unwrap();
         let context = Context::new(JsonHandler::default());
-        let source = CheckpointPath::local(root.path().join("source"));
+        let source = FileSystemPath::local(root.path().join("source"));
         context.save(&source, &json!(1), &SaveOptions::new()).unwrap();
         let before = source.list().unwrap();
 
         // A second local handle and a different spelling still point inside the published checkpoint.
-        let nested = CheckpointPath::new(Arc::new(LocalFileSystem), root.path().join("source/../source/new/child"));
+        let nested = FileSystemPath::new(Arc::new(LocalFileSystem), root.path().join("source/../source/new/child"));
         assert!(matches!(
             context.begin_edit(&source, &nested, "nested"),
             Err(CheckpointError::InvalidArgument { message })
@@ -938,9 +940,9 @@ mod tests {
     #[test]
     fn test_context_begin_edit_nested_object_prefix() {
         let store = Arc::new(InMemory::new());
-        let source = CheckpointPath::new(Arc::new(ObjectStoreFileSystem::new(store.clone()).unwrap()), "run/1");
+        let source = FileSystemPath::new(Arc::new(ObjectStoreFileSystem::new(store.clone()).unwrap()), "run/1");
         let nested = ObjectStoreFileSystem::new(store).unwrap().with_prefix("run").unwrap();
-        let destination = CheckpointPath::new(Arc::new(nested), "./1/child");
+        let destination = FileSystemPath::new(Arc::new(nested), "./1/child");
         let context = Context::new(JsonHandler::default());
         context.save(&source, &json!(1), &SaveOptions::new()).unwrap();
         assert!(matches!(
@@ -960,8 +962,8 @@ mod tests {
             .with_storage_id("models")
             .with_prefix("run/1")
             .unwrap();
-        let source = CheckpointPath::new(Arc::new(first), "run/1");
-        let destination = CheckpointPath::new(Arc::new(second), "child");
+        let source = FileSystemPath::new(Arc::new(first), "run/1");
+        let destination = FileSystemPath::new(Arc::new(second), "child");
         let context = Context::new(JsonHandler::default());
         context.save(&source, &json!(1), &SaveOptions::new()).unwrap();
         assert!(matches!(
@@ -976,7 +978,7 @@ mod tests {
     #[test]
     fn test_context_begin_edit_different_source_records() {
         let root = tempfile::tempdir().unwrap();
-        let destination = CheckpointPath::local(root.path().join("copy"));
+        let destination = FileSystemPath::local(root.path().join("copy"));
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         thread::scope(|scope| {
             for index in 0..2 {
@@ -988,7 +990,7 @@ mod tests {
                 scope.spawn(move || {
                     // Each writer sees the same logical source directory but a different set of entries.
                     let store = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
-                    let source = CheckpointPath::new(Arc::new(store), "source");
+                    let source = FileSystemPath::new(Arc::new(store), "source");
                     let handlers = BTreeMap::from([(format!("state{index}"), "JsonHandler".to_string())]);
                     PersistedCheckpointMetadata::new(handlers, 1)
                         .with_commit_timestamp_nanoseconds(2)
@@ -1024,7 +1026,9 @@ mod tests {
         assert_eq!(first.finalize(), Ok(()));
         assert_eq!(
             second.finalize(),
-            Err(CheckpointError::Conflict { path: path.join(CHECKPOINT_METADATA_FILE_NAME).display().to_string() }),
+            Err(CheckpointError::FileSystem(FileSystemError::Conflict {
+                path: path.join(CHECKPOINT_METADATA_FILE_NAME).display().to_string(),
+            })),
         );
         assert_eq!(Context::new(JsonHandler::default()).load(&path, ()), Ok(json!(2)));
     }
@@ -1032,7 +1036,7 @@ mod tests {
     #[test]
     fn test_context_begin_edit_interrupted_publication() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let context = Context::new(JsonHandler::default());
         context.save(&path, &json!(1), &SaveOptions::new()).unwrap();
 
@@ -1042,7 +1046,10 @@ mod tests {
         // Block replacement of the record after the new files have moved into their generation.
         let pending = path.join(format!("{CHECKPOINT_METADATA_FILE_NAME}{PENDING_SUFFIX}"));
         pending.create_directory().unwrap();
-        assert!(matches!(edit.finalize(), Err(CheckpointError::Io { path, .. }) if path == pending.to_string()));
+        assert!(matches!(
+            edit.finalize(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. })) if path == pending.to_string(),
+        ));
         assert_eq!(context.load(&path, ()), Ok(json!(1)));
 
         assert_eq!(context.cleanup_generations(&path), Ok(()));
@@ -1053,17 +1060,17 @@ mod tests {
     #[test]
     fn test_context_begin_edit_unsupported() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::new(Arc::new(RecordingFileSystem::default()), root.path().join("1"));
+        let path = FileSystemPath::new(Arc::new(RecordingFileSystem::default()), root.path().join("1"));
         let context = Context::new(JsonHandler::default());
         context.save(&path, &json!(1), &SaveOptions::new()).unwrap();
 
         let (_, staging) = session_path(&path, "attempt").unwrap();
         assert_eq!(
             context.begin_edit(&path, &path, "attempt").unwrap_err(),
-            CheckpointError::Unsupported {
+            CheckpointError::FileSystem(FileSystemError::Unsupported {
                 path: staging.join("attempt").to_string(),
                 message: "the file system does not support conditional writes".to_string(),
-            },
+            }),
         );
         assert_eq!(context.load(&path, ()), Ok(json!(1)));
     }
@@ -1071,7 +1078,7 @@ mod tests {
     #[test]
     fn test_context_cleanup_session() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let context = Context::new(JsonHandler::default());
         let mut stale = context.begin_save(&path, "../first", SaveOptions::new()).unwrap();
         stale.save("state", context.handler(), &json!(1)).unwrap();
@@ -1092,7 +1099,7 @@ mod tests {
     #[test]
     fn test_context_cleanup_session_interrupted_claim() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let context = Context::without_handler();
         let (id, staging) = session_path(&path, "first").unwrap();
 
@@ -1126,7 +1133,7 @@ mod tests {
     #[test]
     fn test_context_cleanup_session_claim_lock() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let context = Context::without_handler();
         let (id, staging) = session_path(&path, "first").unwrap();
         let lock = staging.join("attempt.ryft-lock");
@@ -1167,12 +1174,12 @@ mod tests {
     #[test]
     fn test_context_cleanup_session_claim_lock_symlink() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let context = Context::without_handler();
         let (_, staging) = session_path(&path, "first").unwrap();
         staging.create_directory().unwrap();
         let lock = staging.join("attempt.ryft-lock");
-        let other = CheckpointPath::local(root.path().join("other"));
+        let other = FileSystemPath::local(root.path().join("other"));
         other.write(&[]).unwrap();
         symlink(other.path(), lock.path()).unwrap();
         assert_eq!(
@@ -1188,7 +1195,7 @@ mod tests {
     #[test]
     fn test_context_cleanup_session_interrupted_removal() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let context = Context::new(JsonHandler::default());
         let mut session = context.begin_save(&path, "first", SaveOptions::new()).unwrap();
         session.save("state", context.handler(), &json!(1)).unwrap();
@@ -1200,13 +1207,13 @@ mod tests {
         drop(session);
 
         let filesystem = Arc::new(RecordingFileSystem::default().with_interrupted_removal("data"));
-        let interrupted = CheckpointPath::new(filesystem, path.path());
+        let interrupted = FileSystemPath::new(filesystem, path.path());
         assert_eq!(
             context.cleanup_session(&interrupted, "first"),
-            Err(CheckpointError::Io {
+            Err(CheckpointError::FileSystem(FileSystemError::Io {
                 path: staging.join("data").to_string(),
                 message: "interrupted removal".to_string(),
-            }),
+            })),
         );
         assert_eq!(staging.join("data/state").exists(), Ok(false));
         assert_eq!(marker.read(), Ok(id));
@@ -1218,7 +1225,7 @@ mod tests {
     #[test]
     fn test_context_cleanup_generations() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let context = Context::new(JsonHandler::default());
         context.save(&path, &json!(1), &SaveOptions::new()).unwrap();
 
@@ -1424,23 +1431,23 @@ mod tests {
 
     #[test]
     fn test_checkpoint_session_finalize() {
-        struct Hook(CheckpointPath);
+        struct Hook(FileSystemPath);
 
         impl CheckpointableHandler for Hook {
             fn name(&self) -> String {
                 "Hook".to_string()
             }
 
-            fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+            fn finalize(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
                 assert!(self.0.is_checkpoint_finalized()?);
-                directory.join("done").write(b"ready")
+                Ok(directory.join("done").write(b"ready")?)
             }
         }
 
         impl CheckpointableSaver<()> for Hook {
             fn save(
                 &self,
-                directory: &CheckpointPath,
+                directory: &FileSystemPath,
                 value: &(),
                 processes: &MultiprocessingOptions,
             ) -> Result<(), CheckpointError> {
@@ -1450,7 +1457,7 @@ mod tests {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let handler = Hook(path.clone());
         let mut session = Context::without_handler().begin_save(&path, "one", SaveOptions::new()).unwrap();
         session.save("first", &handler, &()).unwrap();
@@ -1469,7 +1476,7 @@ mod tests {
     #[test]
     fn test_checkpoint_session_finalize_commit_file() {
         let root = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path());
+        let directory = FileSystemPath::local(root.path());
         let path = directory.join("1");
         let context = Context::new(JsonHandler::default()).with_publication_mode(PublicationMode::CommitFile);
         let mut session = context.begin_save(&path, "one", SaveOptions::new()).unwrap();
@@ -1494,7 +1501,8 @@ mod tests {
         part.remove().unwrap();
         assert!(matches!(
             session.finalize(),
-            Err(CheckpointError::Io { path, .. }) if path == part.join(PARAMETERIZED_METADATA_FILE_NAME).to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. }))
+                if path == part.join(PARAMETERIZED_METADATA_FILE_NAME).to_string(),
         ));
         assert_eq!(session.destination.exists(), Ok(false));
     }
@@ -1558,7 +1566,7 @@ mod tests {
     #[test]
     fn test_checkpoint_session_finalize_shared() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("1"));
+        let path = FileSystemPath::local(root.path().join("1"));
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         thread::scope(|scope| {
             for index in 0..2 {
@@ -1596,7 +1604,7 @@ mod tests {
     #[test]
     fn test_checkpoint_session_finalize_ambiguous_object() {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
-        let path = CheckpointPath::new(Arc::new(filesystem), "run/1");
+        let path = FileSystemPath::new(Arc::new(filesystem), "run/1");
         let context = Context::new(JsonHandler::default());
         context.save(&path, &json!(1), &SaveOptions::new()).unwrap();
         let object = path.join("state/a");
@@ -1620,7 +1628,7 @@ mod tests {
     #[test]
     fn test_checkpoint_session_finalize_object_store() {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
-        let path = CheckpointPath::new(Arc::new(filesystem), "run/1");
+        let path = FileSystemPath::new(Arc::new(filesystem), "run/1");
         let context = Context::new(JsonHandler::default());
         let mut session = context.begin_save(&path, "one", SaveOptions::new()).unwrap();
         session.save("state", context.handler(), &json!(1)).unwrap();
@@ -1654,7 +1662,7 @@ mod tests {
     #[test]
     fn test_source_open() {
         let root = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(root.path().join("source"));
+        let path = FileSystemPath::local(root.path().join("source"));
         let record = path.join(CHECKPOINT_METADATA_FILE_NAME);
         assert!(matches!(
             Source::open(path.clone(), false),
@@ -1688,7 +1696,7 @@ mod tests {
     #[test]
     fn test_entry_inventory_symlink() {
         let root = tempfile::tempdir().unwrap();
-        let entry = CheckpointPath::local(root.path().join("entry"));
+        let entry = FileSystemPath::local(root.path().join("entry"));
         entry.create_directory().unwrap();
         let link = entry.join("link");
         symlink(root.path(), link.path()).unwrap();

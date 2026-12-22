@@ -161,11 +161,12 @@
 //!
 //! # When a Save Becomes Visible
 //!
-//! A [`CheckpointPath`] pairs the destination with a [`FileSystem`]. A [`Path`](std::path::Path),
-//! [`PathBuf`](std::path::PathBuf) or string selects [`struct@LocalFileSystem`]. By default, it synchronizes each file
-//! before publication. Use [`LocalFileSystem::with_synchronization`] to choose a different policy. On file systems with
-//! atomic renames, Ryft writes to a temporary directory and renames it when the checkpoint is complete
-//! (i.e., [`PublicationMode::AtomicRename`]).
+//! A [`FileSystemPath`](ryft_core::FileSystemPath) pairs the destination with a [`FileSystem`](ryft_core::FileSystem).
+//! A [`Path`](std::path::Path), [`PathBuf`](std::path::PathBuf) or string selects
+//! [`LocalFileSystem`](struct@ryft_core::LocalFileSystem). By default, it synchronizes each file before publication.
+//! Use [`LocalFileSystem::with_synchronization`](ryft_core::LocalFileSystem::with_synchronization) to choose a
+//! different policy. On file systems with atomic renames, Ryft writes to a temporary directory and renames it when the
+//! checkpoint is complete (i.e., [`PublicationMode::AtomicRename`]).
 //!
 //! With the `object-store` feature, `ObjectStoreFileSystem` can write to S3, GCS, Azure Blob Storage and other stores
 //! supported by [`object_store`](https://docs.rs/object_store). Here Ryft writes directly to the destination and
@@ -200,8 +201,9 @@
 //! published its checkpoint.
 //!
 //! Use [`Context::with_statistics_reporter`] to compare the time on the calling thread with the time until completion.
-//! If workers compete for host memory, share a [`MemoryLimits`] value across them. Each save, load or deletion has its
-//! own [`CheckpointOperationContext`]. Handlers can check for cancellation through [`CheckpointPath::context`].
+//! If workers compete for host memory, share a [`MemoryLimits`](ryft_core::MemoryLimits) value across them. Each save,
+//! load or deletion has its own [`TransferContext`](ryft_core::TransferContext). Handlers can check for cancellation
+//! through [`FileSystemPath::context`](ryft_core::FileSystemPath::context).
 //!
 //! With the `xla` feature, you can save a clone of the training state while the next step runs. The clone shares device
 //! buffers with that step. Ryft skips buffer donation for shared arrays, so overlapping the two operations can increase
@@ -262,14 +264,12 @@ pub mod arrays;
 pub mod codecs;
 pub mod contexts;
 pub mod errors;
-pub mod filesystems;
 pub mod formats;
 pub mod handlers;
 pub mod importers;
 pub mod loading;
 pub mod management;
 pub mod manifests;
-pub mod memory;
 pub mod metadata;
 pub mod multiprocessing;
 pub mod paths;
@@ -296,12 +296,8 @@ pub use ryft_macros::Checkpointable;
 
 pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
-pub use contexts::{CheckpointOperationContext, Context};
+pub use contexts::Context;
 pub use errors::{CheckpointError, CustomCheckpointError};
-pub use filesystems::{
-    CheckpointPath, DirectoryEntry, FileReader, FileSystem, FileWriter, ListingMode, LocalFileSynchronization,
-    LocalFileSystem, SeekableFileWriter, StorageLocation,
-};
 pub use formats::{ArrayFormat, ShardWriter, WholeArrayWriter};
 pub use handlers::{
     CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver, HostArrayHandler,
@@ -319,10 +315,9 @@ pub use management::{
     PreserveAll, RootMetadata, SaveDecisionContext, SaveDecisionPolicy, SpecificStepsPolicy, StepMetadata,
 };
 pub use manifests::{FileRecord, Manifest};
-pub use memory::MemoryLimits;
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, PersistedCheckpointMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
-pub use paths::{PublicationMode, StepNameFormat};
+pub use paths::{CheckpointDirectory, PublicationMode, StepNameFormat};
 pub use recovery::{MultiTierCheckpointer, SaveOutcome, SnapshotOptions};
 pub use saving::{Checkpointable, Checkpointables, OwnedCheckpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
 pub use sessions::CheckpointSession;
@@ -334,9 +329,6 @@ pub use safetensors::{
     IndexedSafetensorsCheckpoint, IndexedSafetensorsFormat, SafetensorsCheckpoint, SafetensorsFormat,
     stream_safetensors, write_safetensors,
 };
-
-#[cfg(feature = "object-store")]
-pub use filesystems::ObjectStoreFileSystem;
 
 #[cfg(feature = "zarr")]
 pub use zarr::{ZarrCheckpoint, ZarrFormat};
@@ -351,12 +343,33 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(feature = "object-store")]
+    use std::sync::Arc;
+
     #[cfg(feature = "zarr")]
     use std::thread::{self, ThreadId};
 
-    use crate::filesystems::read_buffer;
+    #[cfg(feature = "object-store")]
+    use object_store::memory::InMemory;
+
+    use ryft_core::filesystems::read_buffer;
+    use ryft_core::{
+        DirectoryEntry, FileSystem, FileSystemError, FileWriter, ListingMode, LocalFileSystem, SeekableFileWriter,
+        StorageLocation, TransferContext,
+    };
+
+    #[cfg(feature = "object-store")]
+    use ryft_core::{FileSystemPath, ObjectStoreFileSystem};
 
     use super::*;
+
+    /// Returns the path `run` under the `checkpoints` prefix of a fresh in-memory store.
+    #[cfg(feature = "object-store")]
+    pub(crate) fn test_object_store_root() -> FileSystemPath {
+        let filesystem =
+            ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("checkpoints").unwrap();
+        FileSystemPath::new(Arc::new(filesystem), "run")
+    }
 
     /// Records reads and simulates failures after writes and during deletion. It inherits the default rejection of
     /// conditional writes. With the `zarr` feature it also records which threads write each file.
@@ -427,9 +440,9 @@ mod tests {
         }
 
         /// Reports a disk space error after the file or directory becomes visible.
-        fn validate_write(&self, path: &Path) -> Result<(), CheckpointError> {
+        fn validate_write(&self, path: &Path) -> Result<(), FileSystemError> {
             if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
-                return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
+                return Err(FileSystemError::Io { path: path.display().to_string(), message: "full".to_string() });
             }
             Ok(())
         }
@@ -444,35 +457,35 @@ mod tests {
             true
         }
 
-        fn storage_location(&self, path: &Path) -> Result<StorageLocation, CheckpointError> {
+        fn storage_location(&self, path: &Path) -> Result<StorageLocation, FileSystemError> {
             LocalFileSystem.storage_location(path)
         }
 
-        fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
+        fn exists(&self, path: &Path) -> Result<bool, FileSystemError> {
             LocalFileSystem.exists(path)
         }
 
-        fn is_directory(&self, path: &Path) -> Result<bool, CheckpointError> {
+        fn is_directory(&self, path: &Path) -> Result<bool, FileSystemError> {
             LocalFileSystem.is_directory(path)
         }
 
-        fn is_symlink(&self, path: &Path) -> Result<bool, CheckpointError> {
+        fn is_symlink(&self, path: &Path) -> Result<bool, FileSystemError> {
             LocalFileSystem.is_symlink(path)
         }
 
-        fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, CheckpointError> {
+        fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, FileSystemError> {
             LocalFileSystem.list(path, mode)
         }
 
-        fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
+        fn create_directory(&self, path: &Path) -> Result<(), FileSystemError> {
             LocalFileSystem.create_directory(path)?;
             self.validate_write(path)
         }
 
-        fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
+        fn remove(&self, path: &Path) -> Result<(), FileSystemError> {
             if self.interrupted_removal.lock().unwrap().take_if(|suffix| path.ends_with(*suffix)).is_some() {
                 LocalFileSystem.remove(&path.join(STATE_CHECKPOINTABLE_NAME))?;
-                return Err(CheckpointError::Io {
+                return Err(FileSystemError::Io {
                     path: path.display().to_string(),
                     message: "interrupted removal".to_string(),
                 });
@@ -480,17 +493,17 @@ mod tests {
             LocalFileSystem.remove(path)
         }
 
-        fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
+        fn rename(&self, from: &Path, to: &Path) -> Result<(), FileSystemError> {
             LocalFileSystem.rename(from, to)?;
             self.validate_write(to)
         }
 
-        fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {
+        fn read(&self, path: &Path) -> Result<Vec<u8>, FileSystemError> {
             self.whole_read_count.fetch_add(1, Ordering::Relaxed);
             LocalFileSystem.read(path)
         }
 
-        fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
+        fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, FileSystemError> {
             self.reads.lock().unwrap().push((path.to_path_buf(), range.clone()));
             if self.failed_allocation.is_some_and(|suffix| path.ends_with(suffix)) {
                 return read_buffer(path.display(), usize::MAX);
@@ -504,16 +517,11 @@ mod tests {
             Ok(bytes)
         }
 
-        fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
+        fn size(&self, path: &Path) -> Result<u64, FileSystemError> {
             LocalFileSystem.size(path)
         }
 
-        fn write(
-            &self,
-            path: &Path,
-            bytes: &[u8],
-            context: &CheckpointOperationContext,
-        ) -> Result<(), CheckpointError> {
+        fn write(&self, path: &Path, bytes: &[u8], context: &TransferContext) -> Result<(), FileSystemError> {
             LocalFileSystem.write(path, bytes, context)?;
             self.validate_write(path)?;
             #[cfg(feature = "zarr")]
@@ -521,19 +529,15 @@ mod tests {
             Ok(())
         }
 
-        fn writer(
-            &self,
-            path: &Path,
-            context: &CheckpointOperationContext,
-        ) -> Result<Box<dyn FileWriter>, CheckpointError> {
+        fn writer(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn FileWriter>, FileSystemError> {
             LocalFileSystem.writer(path, context)
         }
 
         fn shared_writer(
             &self,
             path: &Path,
-            context: &CheckpointOperationContext,
-        ) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
+            context: &TransferContext,
+        ) -> Result<Box<dyn SeekableFileWriter>, FileSystemError> {
             LocalFileSystem.shared_writer(path, context)
         }
     }

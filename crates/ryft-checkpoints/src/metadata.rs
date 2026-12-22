@@ -11,9 +11,9 @@
 //! parameter's path, shape and data type. It can also describe the containers and the logical mesh that partitioned
 //! each parameter when it was saved.
 //!
-//! These queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and return
-//! [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. The corresponding queries on a
-//! [`Checkpointer`](crate::Checkpointer) return [`StepMetadata`](crate::StepMetadata), which adds the step number.
+//! These queries check that the checkpoint is [finalized](crate::CheckpointDirectory::is_checkpoint_finalized) and
+//! return [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. The corresponding queries on
+//! a [`Checkpointer`](crate::Checkpointer) return [`StepMetadata`](crate::StepMetadata), which adds the step number.
 //! [`RootMetadata`](crate::RootMetadata) describes the whole run.
 
 use std::collections::{BTreeMap, HashSet};
@@ -23,11 +23,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::de::{DeserializeOwned, Error as DeserializationError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use ryft_core::{DataType, Parameter, ParameterPath, Parameterized, Sharding};
+use ryft_core::{DataType, FileSystemPath, Parameter, ParameterPath, Parameterized, Sharding};
 
+use crate::CheckpointError;
 use crate::generations::{GENERATIONS, is_generation_id};
 use crate::saving::validate_checkpointable_name;
-use crate::{CheckpointError, CheckpointPath};
 
 /// Name of the file that holds [`PersistedCheckpointMetadata`] at the root of a checkpoint.
 pub const CHECKPOINT_METADATA_FILE_NAME: &str = "_CHECKPOINT_METADATA";
@@ -45,7 +45,7 @@ pub const PARAMETERIZED_METADATA_FILE_NAME: &str = "_METADATA";
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckpointMetadata<M> {
     /// Path of the checkpoint.
-    path: CheckpointPath,
+    path: FileSystemPath,
 
     /// Information specific to the query, such as the list of parameters in `state`.
     metadata: M,
@@ -65,7 +65,7 @@ pub struct CheckpointMetadata<M> {
 
 impl CheckpointMetadata<()> {
     /// Describes a proposed or pending save before the writer has created a [`PersistedCheckpointMetadata`] record.
-    pub(crate) fn pending(path: CheckpointPath, initialization_timestamp_nanoseconds: u64) -> Self {
+    pub(crate) fn pending(path: FileSystemPath, initialization_timestamp_nanoseconds: u64) -> Self {
         Self {
             path,
             metadata: (),
@@ -81,7 +81,7 @@ impl<M> CheckpointMetadata<M> {
     /// Combines the result `metadata` for `path` with the timestamps, custom metadata and metrics from `persisted`.
     /// This function reads no files.
     #[inline]
-    pub fn new(path: CheckpointPath, metadata: M, persisted: &PersistedCheckpointMetadata) -> Self {
+    pub fn new(path: FileSystemPath, metadata: M, persisted: &PersistedCheckpointMetadata) -> Self {
         Self {
             path,
             metadata,
@@ -127,7 +127,7 @@ impl<M> CheckpointMetadata<M> {
 
     /// Returns the path of the checkpoint.
     #[inline]
-    pub fn path(&self) -> &CheckpointPath {
+    pub fn path(&self) -> &FileSystemPath {
         &self.path
     }
 
@@ -170,7 +170,9 @@ impl<M> CheckpointMetadata<M> {
     }
 
     /// Returns the recorded commit time, if any. A checkpoint published with a commit file returns [`None`] even after
-    /// publication. Use [`CheckpointPath::is_checkpoint_finalized`] to check whether the checkpoint is ready to read.
+    /// publication. Use
+    /// [`CheckpointDirectory::is_checkpoint_finalized`](crate::CheckpointDirectory::is_checkpoint_finalized) to check
+    /// whether the checkpoint is ready to read.
     #[inline]
     pub fn commit_time(&self) -> Option<SystemTime> {
         self.commit_timestamp_nanoseconds.map(|nanoseconds| UNIX_EPOCH + Duration::from_nanos(nanoseconds))
@@ -325,7 +327,8 @@ impl PersistedCheckpointMetadata {
 
     /// Returns the recorded commit time in nanoseconds since the Unix epoch. A missing timestamp can mean that a commit
     /// file marks publication. Use
-    /// [`CheckpointPath::is_checkpoint_finalized`](crate::CheckpointPath::is_checkpoint_finalized) to check both modes.
+    /// [`CheckpointDirectory::is_checkpoint_finalized`](crate::CheckpointDirectory::is_checkpoint_finalized) to check
+    /// both modes.
     #[inline]
     pub fn commit_timestamp_nanoseconds(&self) -> Option<u64> {
         self.commit_timestamp_nanoseconds
@@ -339,7 +342,9 @@ impl PersistedCheckpointMetadata {
     }
 
     /// Returns the recorded commit time, if any. A checkpoint published with a commit file returns [`None`] even after
-    /// publication. Use [`CheckpointPath::is_checkpoint_finalized`] to check whether the checkpoint is ready to read.
+    /// publication. Use
+    /// [`CheckpointDirectory::is_checkpoint_finalized`](crate::CheckpointDirectory::is_checkpoint_finalized) to check
+    /// whether the checkpoint is ready to read.
     #[inline]
     pub fn commit_time(&self) -> Option<SystemTime> {
         self.commit_timestamp_nanoseconds.map(|nanoseconds| UNIX_EPOCH + Duration::from_nanos(nanoseconds))
@@ -364,7 +369,7 @@ impl PersistedCheckpointMetadata {
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidFile`] for an invalid generation identifier.
-    pub fn entry_directory(&self, path: &CheckpointPath) -> Result<CheckpointPath, CheckpointError> {
+    pub fn entry_directory(&self, path: &FileSystemPath) -> Result<FileSystemPath, CheckpointError> {
         let Some(id) = &self.generation else {
             return Ok(path.clone());
         };
@@ -390,9 +395,9 @@ impl PersistedCheckpointMetadata {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its contents
-    /// cannot be decoded as checkpoint metadata.
-    pub fn read(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
+    /// Returns [`CheckpointError::FileSystem`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its
+    /// contents cannot be decoded as checkpoint metadata.
+    pub fn read(directory: &FileSystemPath) -> Result<Self, CheckpointError> {
         read_json(&directory.join(CHECKPOINT_METADATA_FILE_NAME))
     }
 
@@ -401,9 +406,9 @@ impl PersistedCheckpointMetadata {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::Io`] if the file cannot be
-    /// written.
-    pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::FileSystem`] if the file
+    /// cannot be written.
+    pub fn write(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         write_json(&directory.join(CHECKPOINT_METADATA_FILE_NAME), self)
     }
 }
@@ -566,9 +571,9 @@ impl ParameterizedMetadata {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its contents
-    /// cannot be decoded as parameter metadata, including an unrecognized [`DataType`] variant.
-    pub fn read(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
+    /// Returns [`CheckpointError::FileSystem`] if the file cannot be read or [`CheckpointError::InvalidFile`] if its
+    /// contents cannot be decoded as parameter metadata, including an unrecognized [`DataType`] variant.
+    pub fn read(directory: &FileSystemPath) -> Result<Self, CheckpointError> {
         read_json(&directory.join(PARAMETERIZED_METADATA_FILE_NAME))
     }
 
@@ -577,9 +582,9 @@ impl ParameterizedMetadata {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::Io`] if the file cannot be
-    /// written.
-    pub fn write(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    /// Returns [`CheckpointError::InvalidFile`] if serialization fails or [`CheckpointError::FileSystem`] if the file
+    /// cannot be written.
+    pub fn write(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         write_json(&directory.join(PARAMETERIZED_METADATA_FILE_NAME), self)
     }
 }
@@ -667,22 +672,22 @@ fn deserialize_handlers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BT
 }
 
 /// Decodes the JSON file at `path` as `T` and includes the path in any parse error.
-pub(crate) fn read_json<T: DeserializeOwned>(path: &CheckpointPath) -> Result<T, CheckpointError> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &FileSystemPath) -> Result<T, CheckpointError> {
     decode_json(path, &path.read()?)
 }
 
 /// Decodes local or broadcast JSON bytes with the same file diagnostics.
-pub(crate) fn decode_json<T: DeserializeOwned>(path: &CheckpointPath, bytes: &[u8]) -> Result<T, CheckpointError> {
+pub(crate) fn decode_json<T: DeserializeOwned>(path: &FileSystemPath, bytes: &[u8]) -> Result<T, CheckpointError> {
     serde_json::from_slice(bytes)
         .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })
 }
 
 /// Serializes `value` as pretty-printed JSON before replacing the file at `path` so a serialization failure leaves the
 /// old file intact.
-pub(crate) fn write_json<T: Serialize + ?Sized>(path: &CheckpointPath, value: &T) -> Result<(), CheckpointError> {
+pub(crate) fn write_json<T: Serialize + ?Sized>(path: &FileSystemPath, value: &T) -> Result<(), CheckpointError> {
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })?;
-    path.write(&bytes)
+    Ok(path.write(&bytes)?)
 }
 
 #[cfg(test)]
@@ -692,7 +697,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use ryft_core::{LogicalMesh, MeshAxis, MeshAxisType};
+    use ryft_core::{FileSystemError, LogicalMesh, MeshAxis, MeshAxisType};
 
     use super::*;
 
@@ -701,9 +706,9 @@ mod tests {
         let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10)
             .with_commit_timestamp_nanoseconds(20)
             .with_custom_metadata(json!("note"));
-        let metadata = CheckpointMetadata::new(CheckpointPath::local("root/1"), 3, &persisted);
+        let metadata = CheckpointMetadata::new(FileSystemPath::local("root/1"), 3, &persisted);
 
-        assert_eq!(metadata.path(), &CheckpointPath::local("root/1"));
+        assert_eq!(metadata.path(), &FileSystemPath::local("root/1"));
         assert_eq!(metadata.metadata(), &3);
         assert_eq!(metadata.initialization_timestamp_nanoseconds(), 10);
         assert_eq!(metadata.commit_timestamp_nanoseconds(), Some(20));
@@ -713,7 +718,7 @@ mod tests {
 
     #[test]
     fn test_checkpoint_metadata_with_metadata() {
-        let path = CheckpointPath::local("layer");
+        let path = FileSystemPath::local("layer");
         let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10)
             .with_metrics(Some(BTreeMap::from([("loss".to_string(), 0.5)])))
             .with_commit_timestamp_nanoseconds(20)
@@ -727,14 +732,14 @@ mod tests {
     fn test_checkpoint_metadata_with_metrics() {
         let metrics = BTreeMap::from([("loss".to_string(), 0.5)]);
         let metadata =
-            CheckpointMetadata::pending(CheckpointPath::local("layer"), 10).with_metrics(Some(metrics.clone()));
+            CheckpointMetadata::pending(FileSystemPath::local("layer"), 10).with_metrics(Some(metrics.clone()));
         assert_eq!(metadata.metrics(), Some(&metrics));
         assert_eq!(metadata.with_metrics(None).metrics(), None);
     }
 
     #[test]
     fn test_checkpoint_metadata_with_commit_timestamp_nanoseconds() {
-        let metadata = CheckpointMetadata::pending(CheckpointPath::local("layer"), 10);
+        let metadata = CheckpointMetadata::pending(FileSystemPath::local("layer"), 10);
         let committed = metadata.with_commit_timestamp_nanoseconds(20);
         assert_eq!(committed.initialization_timestamp_nanoseconds(), 10);
         assert_eq!(committed.commit_timestamp_nanoseconds(), Some(20));
@@ -743,7 +748,7 @@ mod tests {
     #[test]
     fn test_checkpoint_metadata_with_custom_metadata() {
         let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10).with_custom_metadata(json!({"epoch": 1}));
-        let metadata = CheckpointMetadata::new(CheckpointPath::local("layer"), (), &persisted);
+        let metadata = CheckpointMetadata::new(FileSystemPath::local("layer"), (), &persisted);
         let updated = metadata.with_custom_metadata(json!({"epoch": 2}));
         assert_eq!(updated.custom_metadata(), &json!({"epoch": 2}));
         assert_eq!(persisted.custom_metadata(), &json!({"epoch": 1}));
@@ -753,7 +758,7 @@ mod tests {
     fn test_checkpoint_metadata_metric() {
         let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10)
             .with_metrics(Some(BTreeMap::from([("loss".to_string(), 0.5)])));
-        let metadata = CheckpointMetadata::new(CheckpointPath::local("layer"), (), &persisted);
+        let metadata = CheckpointMetadata::new(FileSystemPath::local("layer"), (), &persisted);
         assert_eq!(metadata.metric("loss"), Some(0.5));
         assert_eq!(metadata.metric("accuracy"), None);
         assert_eq!(metadata.with_metrics(None).metric("loss"), None);
@@ -761,13 +766,13 @@ mod tests {
 
     #[test]
     fn test_checkpoint_metadata_initialization_time() {
-        let metadata = CheckpointMetadata::pending(CheckpointPath::local("layer"), 1_250_000_000);
+        let metadata = CheckpointMetadata::pending(FileSystemPath::local("layer"), 1_250_000_000);
         assert_eq!(metadata.initialization_time(), UNIX_EPOCH + Duration::from_millis(1250));
     }
 
     #[test]
     fn test_checkpoint_metadata_commit_time() {
-        let metadata = CheckpointMetadata::pending(CheckpointPath::local("layer"), 1_000_000_000);
+        let metadata = CheckpointMetadata::pending(FileSystemPath::local("layer"), 1_000_000_000);
         assert_eq!(metadata.commit_time(), None);
         let committed = metadata.with_commit_timestamp_nanoseconds(2_500_000_000);
         assert_eq!(committed.commit_time(), Some(UNIX_EPOCH + Duration::from_millis(2500)));
@@ -776,7 +781,7 @@ mod tests {
     #[test]
     fn test_checkpoint_metadata_time() {
         let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10_000_000_000);
-        let metadata = CheckpointMetadata::new(CheckpointPath::local("layer"), (), &persisted);
+        let metadata = CheckpointMetadata::new(FileSystemPath::local("layer"), (), &persisted);
         assert_eq!(metadata.time(), metadata.initialization_time());
 
         let committed = metadata.with_commit_timestamp_nanoseconds(20_000_000_000);
@@ -842,7 +847,7 @@ mod tests {
 
     #[test]
     fn test_persisted_checkpoint_metadata_entry_directory() {
-        let root = CheckpointPath::local("model");
+        let root = FileSystemPath::local("model");
         let record = PersistedCheckpointMetadata::new(BTreeMap::new(), 10);
         assert_eq!(record.entry_directory(&root), Ok(root.clone()));
         let id = "a".repeat(64);
@@ -860,7 +865,7 @@ mod tests {
     fn test_persisted_checkpoint_metadata_read() {
         // Other writers may supply only the required fields.
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let path = temporary.path().join(CHECKPOINT_METADATA_FILE_NAME);
         fs::write(&path, r#"{"checkpointable_handlers": {}, "initialization_timestamp_nanoseconds": 5}"#).unwrap();
         assert_eq!(
@@ -880,14 +885,15 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(matches!(
             PersistedCheckpointMetadata::read(&directory),
-            Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path: missing, .. }))
+                if missing == path.display().to_string(),
         ));
     }
 
     #[test]
     fn test_persisted_checkpoint_metadata_read_invalid_names() {
         let root = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path());
+        let directory = FileSystemPath::local(root.path());
         let path = directory.join(CHECKPOINT_METADATA_FILE_NAME);
         for entries in [r#""../other":"x""#, r#""state":"x","State":"y""#, r#""state":"x","state":"y""#] {
             let record =
@@ -903,7 +909,7 @@ mod tests {
     #[test]
     fn test_persisted_checkpoint_metadata_read_non_finite_metrics() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let path = temporary.path().join(CHECKPOINT_METADATA_FILE_NAME);
 
         // A diverging loss must survive the round trip without turning into a missing metric.
@@ -947,7 +953,7 @@ mod tests {
     #[test]
     fn test_persisted_checkpoint_metadata_write() {
         let directory = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(directory.path());
+        let directory = FileSystemPath::from(directory.path());
 
         // A one-bit loss of precision here can change which steps a metric-based policy keeps.
         let loss = 1.0000000000000007f64;
@@ -1016,7 +1022,7 @@ mod tests {
     #[test]
     fn test_parameterized_metadata_read() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let path = directory.join(PARAMETERIZED_METADATA_FILE_NAME);
         path.write(br#"{"format":"raw","parameters":[]}"#).unwrap();
         assert_eq!(ParameterizedMetadata::read(&directory), Ok(ParameterizedMetadata::new("raw", Vec::new())));
@@ -1043,7 +1049,7 @@ mod tests {
         assert_eq!(metadata.parameters(), &parameters);
         assert_eq!(metadata.custom_metadata(), &json!("note"));
 
-        let directory = CheckpointPath::from(directory.path());
+        let directory = FileSystemPath::from(directory.path());
         assert_eq!(metadata.write(&directory), Ok(()));
         assert_eq!(
             read_json::<serde_json::Value>(&directory.join(PARAMETERIZED_METADATA_FILE_NAME)).unwrap(),
@@ -1062,7 +1068,7 @@ mod tests {
     #[test]
     fn test_write_json_serialization_failure() {
         let temporary = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::from(temporary.path()).join("metadata");
+        let path = FileSystemPath::from(temporary.path()).join("metadata");
         path.write(b"{}").unwrap();
 
         // JSON cannot represent a tuple as an object key. Keep the previous file intact.

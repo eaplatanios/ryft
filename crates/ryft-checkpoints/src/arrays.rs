@@ -24,15 +24,13 @@ use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, Parameter};
 use ryft_core::Typed;
 #[cfg(any(feature = "zarr", test))]
 use ryft_core::decode_logical_bytes;
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+use ryft_core::{MemoryBudget, TransferContext};
 
 use crate::CheckpointError;
 
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
-use crate::CheckpointOperationContext;
-#[cfg(any(feature = "safetensors", feature = "zarr"))]
 use crate::formats::for_each_chunk_range;
-#[cfg(any(feature = "safetensors", feature = "zarr"))]
-use crate::memory::Budget;
 
 /// Describes one array as stored in an [`ArrayCheckpoint`], including its name, element [`DataType`], shape and byte
 /// range. The range locates the array in the checkpoint's logical data section. A format that splits arrays across
@@ -274,8 +272,8 @@ pub trait ArrayCheckpoint {
     /// # Errors
     ///
     /// Returns [`CheckpointError::UnknownArray`] for an unknown name, [`CheckpointError::InvalidArray`] for a reversed
-    /// or out-of-bounds range or a length that exceeds the host buffer limit, and [`CheckpointError::Io`] if the read
-    /// fails.
+    /// or out-of-bounds range or a length that exceeds the host buffer limit, and [`CheckpointError::FileSystem`] if
+    /// the read fails.
     fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError>;
 
     /// Copies ranges of the named array into `bytes` in iterator order. Offsets start at the array's first byte.
@@ -423,7 +421,7 @@ pub(crate) fn little_endian_bytes(array: &Array) -> Result<Cow<'_, [u8]>, Checkp
 /// Streams the entire array to a sequential writer in logical row-major order.
 #[cfg(any(feature = "safetensors", all(test, feature = "zarr")))]
 pub(crate) fn write_little_endian_bytes(
-    context: &CheckpointOperationContext,
+    context: &TransferContext,
     array: &Array,
     write: impl FnMut(u64, &[u8]) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
@@ -436,7 +434,7 @@ pub(crate) fn write_little_endian_bytes(
 /// for the writer's scratch space and any multipart upload.
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
 pub(crate) fn write_little_endian_chunks(
-    context: &CheckpointOperationContext,
+    context: &TransferContext,
     array: &Array,
     chunk_shape: &[usize],
     writer_scratch: usize,
@@ -458,10 +456,10 @@ pub(crate) fn write_little_endian_chunks(
     let limit = if dense {
         MAXIMUM_CHUNK_BYTES
     } else {
-        Budget::Write
+        MemoryBudget::Write
             .limit(context)
             .saturating_sub(writer_scratch)
-            .min(Budget::Write.capacity(context).div_ceil(2))
+            .min(MemoryBudget::Write.capacity(context).div_ceil(2))
             .min(MAXIMUM_CHUNK_BYTES)
     };
 
@@ -469,7 +467,7 @@ pub(crate) fn write_little_endian_chunks(
     let scratch = if dense { 0 } else { elements * width };
 
     // Hold space for one scratch buffer across all writes. Each iteration refills the same allocation.
-    let _reservation = Budget::Write.reserve(context, scratch)?;
+    let _reservation = MemoryBudget::Write.reserve(context, scratch)?;
     let mut buffer = Vec::with_capacity(scratch);
     for_each_chunk_range(&addressing, chunk_shape, |_, range| {
         let range = range.start as usize / width..range.end as usize / width;
@@ -554,16 +552,15 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use ryft_core::FileSystemPath;
     #[cfg(feature = "safetensors")]
     use ryft_core::bf16;
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
-    use ryft_core::{Layout, StridedLayout};
+    use ryft_core::{Layout, MemoryLimits, StridedLayout};
 
+    use crate::ArrayFormat;
     use crate::formats::tests::TestFormat;
-    use crate::{ArrayFormat, CheckpointPath};
 
-    #[cfg(any(feature = "safetensors", feature = "zarr"))]
-    use crate::MemoryLimits;
     #[cfg(feature = "safetensors")]
     use crate::{SafetensorsCheckpoint, write_safetensors};
 
@@ -683,7 +680,7 @@ pub(crate) mod tests {
     #[test]
     fn test_array_checkpoint_read_ranges_into() {
         let directory = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(directory.path());
+        let path = FileSystemPath::local(directory.path());
         let values = Array::vector(vec![0f32, 1.0, 2.0]).unwrap();
         let specification = ArraySpecification::new("stack", ArrayType::new_static(DataType::F32, [3]));
         TestFormat.write(&path, &[specification], &mut |_| Ok(Cow::Borrowed(&values))).unwrap();
@@ -777,14 +774,14 @@ pub(crate) mod tests {
             ArrayType::new_static(DataType::U16, [5]).with_layout(Layout::Strided(StridedLayout::new(vec![4])));
         let array = Array::from_elements(r#type, &[1u16, 2, 3, 4, 5]).unwrap();
         let mut chunks = Vec::new();
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(8));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(8));
         write_little_endian_bytes(&context, &array, |offset, bytes| {
-            assert_eq!(Budget::Write.limit(&context), 4);
+            assert_eq!(MemoryBudget::Write.limit(&context), 4);
             chunks.push((offset, bytes.to_vec()));
             Ok(())
         })
         .unwrap();
-        assert_eq!(Budget::Write.limit(&context), 8);
+        assert_eq!(MemoryBudget::Write.limit(&context), 8);
         assert_eq!(chunks, vec![(0, vec![1, 0, 2, 0]), (4, vec![3, 0, 4, 0]), (8, vec![5, 0])]);
 
         // Cancellation during the first write must release the buffer before gathering another chunk.
@@ -794,15 +791,15 @@ pub(crate) mod tests {
             Ok(())
         });
         assert_eq!(result, Err(CheckpointError::Canceled));
-        assert_eq!(Budget::Write.limit(&context), 8);
+        assert_eq!(MemoryBudget::Write.limit(&context), 8);
 
         // A single element cannot be gathered if the scratch space only fits one of its bytes.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(1));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(1));
         let result = write_little_endian_bytes(&context, &array, |_, _| panic!("wrote a partial element"));
         assert_eq!(
             result,
             Err(CheckpointError::InvalidArgument {
-                message: "the checkpoint buffer needs 2 bytes but its limit allows 1".to_string(),
+                message: "the buffer needs 2 bytes but its limit allows 1".to_string(),
             }),
         );
     }
@@ -810,7 +807,7 @@ pub(crate) mod tests {
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     #[test]
     fn test_write_little_endian_chunks() {
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(16));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(16));
         let dense = ArrayType::new_static(DataType::U16, [3, 4]);
         let strided = dense.clone().with_layout(Layout::Strided(StridedLayout::new(vec![10, -2])));
         let values = (1u16..=12).collect::<Vec<_>>();
@@ -821,7 +818,7 @@ pub(crate) mod tests {
             let mut writes = Vec::new();
             write_little_endian_chunks(&context, &array, &[2, 3], 10, |offset, bytes| {
                 // Keep the writer's ten bytes live while copying the gathered elements.
-                let _reservation = Budget::Write.reserve(&context, 10)?;
+                let _reservation = MemoryBudget::Write.reserve(&context, 10)?;
                 writes.push((offset, bytes.to_vec()));
                 Ok(())
             })
@@ -838,7 +835,7 @@ pub(crate) mod tests {
                     (22, vec![12, 0]),
                 ],
             );
-            assert_eq!(Budget::Write.limit(&context), 16);
+            assert_eq!(MemoryBudget::Write.limit(&context), 16);
         }
     }
 }

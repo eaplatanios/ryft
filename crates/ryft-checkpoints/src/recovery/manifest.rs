@@ -8,13 +8,15 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use ryft_core::filesystems::read_buffer;
+use ryft_core::{FileSystemPath, MemoryBudget};
+
 use crate::arrays::array_byte_count;
-use crate::filesystems::read_buffer;
 use crate::manifests::sha256_hex;
-use crate::memory::Budget;
+use crate::paths::file_size;
 use crate::recovery::SNAPSHOT;
 use crate::saving::validate_checkpointable_name;
-use crate::{ArrayDescriptor, CheckpointError, CheckpointPath, FileRecord, ParameterizedMetadata};
+use crate::{ArrayDescriptor, CheckpointError, FileRecord, ParameterizedMetadata};
 
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
 use crate::ArrayFormat;
@@ -56,7 +58,7 @@ pub(super) struct Inventory {
 impl Inventory {
     /// Discovers files from the handler table and the storage backend. Only the entry names come from metadata.
     pub(super) fn read(
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         handlers: &BTreeMap<String, String>,
         deadline: Option<Instant>,
         inspection: Inspection,
@@ -139,7 +141,7 @@ impl Inventory {
     /// Identical entry files include the parameter tables, chunks and process directories checked at the source.
     pub(super) fn matches(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         handlers: &BTreeMap<String, String>,
         deadline: Option<Instant>,
         inspection: Inspection,
@@ -196,7 +198,7 @@ impl Inventory {
 /// A full replica covers each array from its first element through its last. The physical files can store padding,
 /// compression and shard indexes, so their sizes alone cannot establish the logical ranges.
 fn parameter_ranges(
-    directory: &CheckpointPath,
+    directory: &FileSystemPath,
     deadline: Option<Instant>,
 ) -> Result<Vec<ArrayDescriptor>, CheckpointError> {
     validate_deadline(deadline)?;
@@ -271,12 +273,12 @@ fn parameter_ranges(
 }
 
 /// Hashes even a large shard in bounded reads. Empty files have a digest too.
-fn sha256(path: &CheckpointPath, size: u64, deadline: Option<Instant>) -> Result<[u8; 32], CheckpointError> {
+fn sha256(path: &FileSystemPath, size: u64, deadline: Option<Instant>) -> Result<[u8; 32], CheckpointError> {
     let context = path.context();
-    let length = size.min(Budget::Read.limit(context).clamp(1, 8 << 20) as u64) as usize;
+    let length = size.min(MemoryBudget::Read.limit(context).clamp(1, 8 << 20) as u64) as usize;
 
     // Hold space in the read budget for one buffer reused across all chunks of the file.
-    let _reservation = Budget::Read.reserve(context, length)?;
+    let _reservation = MemoryBudget::Read.reserve(context, length)?;
 
     let mut buffer = read_buffer(path, length)?;
     let mut hasher = Sha256::new();
@@ -295,9 +297,9 @@ fn sha256(path: &CheckpointPath, size: u64, deadline: Option<Instant>) -> Result
 
 /// Uses strict listings so an unrepresentable name cannot make a replica look complete or a node look empty.
 pub(super) fn visit_files(
-    root: &CheckpointPath,
+    root: &FileSystemPath,
     deadline: Option<Instant>,
-    mut visit: impl FnMut(&CheckpointPath, &str, u64) -> Result<(), CheckpointError>,
+    mut visit: impl FnMut(&FileSystemPath, &str, u64) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
     let mut pending = vec![(root.clone(), String::new())];
     while let Some((directory, prefix)) = pending.pop() {
@@ -309,7 +311,7 @@ pub(super) fn visit_files(
             let path = directory.join(entry.name());
             reject_symlink(&path)?;
             let relative = format!("{prefix}{}", entry.name());
-            if let Some(size) = path.file_size(entry.size())? {
+            if let Some(size) = file_size(&path, entry.size())? {
                 visit(&path, &relative, size)?;
             } else {
                 pending.push((path, format!("{relative}/")));
@@ -320,7 +322,7 @@ pub(super) fn visit_files(
 }
 
 /// A snapshot must remain self-contained when copied to another node.
-pub(super) fn reject_symlink(path: &CheckpointPath) -> Result<(), CheckpointError> {
+pub(super) fn reject_symlink(path: &FileSystemPath) -> Result<(), CheckpointError> {
     if path.filesystem().is_symlink(path.path())? {
         return Err(CheckpointError::InvalidFile {
             path: path.to_string(),
@@ -345,11 +347,15 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
-    use ryft_core::{Array, DataType};
+    use ryft_core::{Array, DataType, MemoryLimits, TransferContext};
+
+    #[cfg(feature = "zarr")]
+    use ryft_core::FileSystemError;
 
     use crate::contexts::tests::test_context;
+    use crate::paths::copy_tree_until;
     use crate::tests::RecordingFileSystem;
-    use crate::{CheckpointOperationContext, MemoryLimits, PersistedCheckpointMetadata, SaveOptions};
+    use crate::{PersistedCheckpointMetadata, SaveOptions};
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::Context;
@@ -357,14 +363,17 @@ mod tests {
     #[cfg(any(feature = "zarr", feature = "safetensors"))]
     use crate::{HostArrayHandler, ParameterizedHandler};
 
+    #[cfg(feature = "zarr")]
+    use crate::paths::copy_tree;
+
     use super::*;
 
     #[test]
     fn test_inventory_read() {
         let root = tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(2));
-        let directory = CheckpointPath::new(filesystem.clone(), root.path()).with_context(&context);
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(2));
+        let directory = FileSystemPath::new(filesystem.clone(), root.path()).with_context(&context);
         directory.join("loader/nested").create_directory().unwrap();
         let cursor = directory.join("loader/nested/cursor");
         cursor.write(b"hello").unwrap();
@@ -395,7 +404,7 @@ mod tests {
     #[test]
     fn test_inventory_read_parameters() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path().join("step"));
+        let directory = FileSystemPath::local(root.path().join("step"));
         let state = (Array::vector(vec![1.0f32, 2.0]).unwrap(), Array::scalar(3u8).unwrap());
         test_context().save(&directory, &state, &SaveOptions::new()).unwrap();
         let metadata = PersistedCheckpointMetadata::read(&directory).unwrap();
@@ -415,7 +424,7 @@ mod tests {
     #[test]
     fn test_inventory_read_indexed_safetensors() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path().join("step"));
+        let directory = FileSystemPath::local(root.path().join("step"));
         let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1);
         let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
         let state = (Array::scalar(1u8).unwrap(), Array::scalar(2i32).unwrap());
@@ -449,7 +458,7 @@ mod tests {
     #[test]
     fn test_inventory_read_inconsistent_parameters() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path().join("step"));
+        let directory = FileSystemPath::local(root.path().join("step"));
         let state = Array::scalar(5u8).unwrap();
         Context::default().save(&directory, &state, &SaveOptions::new()).unwrap();
         let metadata = PersistedCheckpointMetadata::read(&directory).unwrap();
@@ -468,7 +477,7 @@ mod tests {
     #[test]
     fn test_inventory_read_missing_chunk() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path().join("step"));
+        let directory = FileSystemPath::local(root.path().join("step"));
         let format = ZarrFormat::new().with_chunk_shape("$", [2]);
         let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
         let state = Array::vector(vec![1u8, 2, 3]).unwrap();
@@ -482,14 +491,14 @@ mod tests {
         chunk.remove().unwrap();
         assert!(matches!(
             Inventory::read(&directory, handlers, None, Inspection::Full),
-            Err(CheckpointError::Io { path, .. }) if path == chunk.to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. })) if path == chunk.to_string(),
         ));
     }
 
     #[test]
     fn test_inventory_read_invalid_name() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path());
+        let directory = FileSystemPath::local(root.path());
         let handlers = BTreeMap::from([("..".to_string(), "StatefulHandler".to_string())]);
         assert_eq!(
             Inventory::read(&directory, &handlers, None, Inspection::Full),
@@ -510,7 +519,7 @@ mod tests {
     #[test]
     fn test_inventory_read_deadline() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path());
+        let directory = FileSystemPath::local(root.path());
         assert_eq!(
             Inventory::read(&directory, &BTreeMap::new(), Some(Instant::now()), Inspection::Full),
             Err(CheckpointError::Timeout { message: "snapshot replication exceeded its deadline".to_string() }),
@@ -521,9 +530,9 @@ mod tests {
     fn test_inventory_matches() {
         let root = tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let source = CheckpointPath::new(filesystem.clone(), root.path().join("source"));
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(2));
-        let peer = CheckpointPath::new(filesystem.clone(), root.path().join("peer")).with_context(&context);
+        let source = FileSystemPath::new(filesystem.clone(), root.path().join("source"));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(2));
+        let peer = FileSystemPath::new(filesystem.clone(), root.path().join("peer")).with_context(&context);
         source.join("loader").create_directory().unwrap();
         let cursor = source.join("loader/cursor");
         cursor.write(b"abc").unwrap();
@@ -531,7 +540,7 @@ mod tests {
         let handlers = BTreeMap::from([("loader".to_string(), "StatefulHandler".to_string())]);
 
         let mut digests = HashMap::new();
-        source.copy_to_until(&peer, None, Some(&mut digests)).unwrap();
+        copy_tree_until(&source, &peer, None, Some(&mut digests)).unwrap();
         let inventory = Inventory::read(&source, &handlers, None, Inspection::Source(&digests)).unwrap();
         let path = cursor.path().to_path_buf();
         assert_eq!(filesystem.take_reads(), vec![(path.clone(), 0..2), (path, 2..3)]);
@@ -551,7 +560,7 @@ mod tests {
     #[test]
     fn test_inventory_matches_zarr() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path().join("step"));
+        let directory = FileSystemPath::local(root.path().join("step"));
         let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(ZarrFormat::new())));
         context.save(&directory, &Array::vector(vec![1u8, 2, 3]).unwrap(), &SaveOptions::new()).unwrap();
         let metadata = PersistedCheckpointMetadata::read(&directory).unwrap();
@@ -560,8 +569,8 @@ mod tests {
 
         // A promotion reads back each physical chunk once without reopening the array.
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let peer = CheckpointPath::new(filesystem.clone(), root.path().join("peer"));
-        directory.copy_to(&peer).unwrap();
+        let peer = FileSystemPath::new(filesystem.clone(), root.path().join("peer"));
+        copy_tree(&directory, &peer).unwrap();
         assert_eq!(inventory.matches(&peer, handlers, None, Inspection::Replica), Ok(true));
         assert_eq!(filesystem.whole_read_count(), 0);
         let chunk = peer.join("state/$/c/0");
@@ -576,7 +585,7 @@ mod tests {
     #[test]
     fn test_inventory_validate_participants() {
         let root = tempdir().unwrap();
-        let directory = CheckpointPath::local(root.path());
+        let directory = FileSystemPath::local(root.path());
         let handlers = BTreeMap::from([("loader".to_string(), "CustomHandler".to_string())]);
         let first = directory.join("loader/process-1-of-4");
         let second = directory.join("loader/process-3-of-4");

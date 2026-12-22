@@ -24,7 +24,9 @@
 //! [`ArrayFormat`](crate::ArrayFormat) can store both a model and its optimizer state when both implement
 //! [`Parameterized`](ryft_core::Parameterized).
 
-use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
+use ryft_core::FileSystemPath;
+
+use crate::{CheckpointError, MultiprocessingOptions};
 
 pub mod json;
 pub mod parameterized;
@@ -51,7 +53,7 @@ pub trait CheckpointableHandler {
     /// An error leaves the checkpoint published. The primary still calls the remaining handlers and reports the first
     /// error.
     #[inline]
-    fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn finalize(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         let _ = directory;
         Ok(())
     }
@@ -64,7 +66,7 @@ impl<H: ?Sized + CheckpointableHandler> CheckpointableHandler for &H {
     }
 
     #[inline]
-    fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn finalize(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         (*self).finalize(directory)
     }
 }
@@ -80,7 +82,7 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     /// [`ParameterizedHandler`] can also coordinate distributed writes through [`ParameterHandler::save_shards`].
     /// See [`multiprocessing`](crate::multiprocessing) for the order of operations.
     ///
-    /// Use [`CheckpointPath::context`] to check for cancellation between writes. Derive paths from `directory` so
+    /// Use [`FileSystemPath::context`] to check for cancellation between writes. Derive paths from `directory` so
     /// helper threads contribute to this save's statistics and respect its memory limits.
     ///
     /// # Errors
@@ -88,7 +90,7 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     /// Returns a [`CheckpointError`] if the handler cannot convert or write the value.
     fn save(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError>;
@@ -98,7 +100,7 @@ impl<T: ?Sized, H: ?Sized + CheckpointableSaver<T>> CheckpointableSaver<T> for &
     #[inline]
     fn save(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -115,20 +117,20 @@ pub trait CheckpointableLoader<Input>: CheckpointableHandler {
     type Output;
 
     /// Reads the value from its `directory` using the supplied `input`. Ordinary loads require a finalized checkpoint.
-    /// A [session](crate::CheckpointSession::load) can also read its own completed writes before finalization.
-    /// For a long read, use [`CheckpointPath::context`] to check for cancellation between chunks.
+    /// A [session](crate::CheckpointSession::load) can also read its own completed writes before finalization. For a
+    /// long read, use [`FileSystemPath::context`] to check for cancellation between chunks.
     ///
     /// # Errors
     ///
     /// Returns a [`CheckpointError`] if the handler cannot read the value or the stored data does not match `input`.
-    fn load(&self, directory: &CheckpointPath, input: Input) -> Result<Self::Output, CheckpointError>;
+    fn load(&self, directory: &FileSystemPath, input: Input) -> Result<Self::Output, CheckpointError>;
 }
 
 impl<Input, H: ?Sized + CheckpointableLoader<Input>> CheckpointableLoader<Input> for &H {
     type Output = H::Output;
 
     #[inline]
-    fn load(&self, directory: &CheckpointPath, input: Input) -> Result<Self::Output, CheckpointError> {
+    fn load(&self, directory: &FileSystemPath, input: Input) -> Result<Self::Output, CheckpointError> {
         (*self).load(directory, input)
     }
 }
@@ -146,14 +148,14 @@ pub trait CheckpointableInspector: CheckpointableHandler {
     /// # Errors
     ///
     /// Returns a [`CheckpointError`] if the metadata cannot be read or decoded.
-    fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError>;
+    fn metadata(&self, directory: &FileSystemPath) -> Result<Self::Metadata, CheckpointError>;
 }
 
 impl<H: ?Sized + CheckpointableInspector> CheckpointableInspector for &H {
     type Metadata = H::Metadata;
 
     #[inline]
-    fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError> {
+    fn metadata(&self, directory: &FileSystemPath) -> Result<Self::Metadata, CheckpointError> {
         (*self).metadata(directory)
     }
 }
@@ -173,13 +175,13 @@ mod tests {
                 "Handler".to_string()
             }
 
-            fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-                directory.join("ready").write(b"done")
+            fn finalize(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+                Ok(directory.join("ready").write(b"done")?)
             }
         }
 
         let directory = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::from(directory.path());
+        let path = FileSystemPath::from(directory.path());
         let handler = &&Handler;
         assert_eq!(handler.name(), "Handler");
         assert_eq!(handler.finalize(&path), Ok(()));
@@ -189,7 +191,7 @@ mod tests {
     #[test]
     fn test_checkpointable_saver_save_borrowed() {
         let directory = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::from(directory.path());
+        let path = FileSystemPath::from(directory.path());
         let handler: &dyn CheckpointableSaver<str> = &&JsonHandler::default();
         assert_eq!(handler.save(&path, "value", &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(path.join(JsonHandler::DEFAULT_FILENAME).read(), Ok(br#""value""#.to_vec()));

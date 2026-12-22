@@ -121,12 +121,12 @@ jobs:
   windows:
     name: Check Conditional Writes on Windows
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - *checkout
       - name: Check Locking, Publication and Process Exit
         run: >-
-          cargo test --locked -p ryft-checkpoints --lib --test test_locking --
+          cargo test --locked -p ryft-core -p ryft-checkpoints --lib --test test_locking --
           test_local_file_system_compare_and_swap test_lock_record_process_exit test_lock_error
           test_publish_concurrent_edits
 

@@ -7,9 +7,9 @@
 //! open that file with [`IndexedSafetensorsCheckpoint`] to use the same functions across shards.
 //!
 //! On remote storage, one request for two nearby rows can cost less than two exact reads. The file system can
-//! [limit the extra bytes](crate::FileSystem::maximum_extra_read_bytes) allowed per call. The reader uses the
-//! [read budget](crate::MemoryLimits) for the combined buffer and copies only the requested bytes to the destination.
-//! By default, the reader skips every gap.
+//! [limit the extra bytes](ryft_core::FileSystem::maximum_extra_read_bytes) allowed per call. The reader uses the
+//! [read budget](ryft_core::MemoryLimits) for the combined buffer and copies only the requested bytes to the
+//! destination. By default, the reader skips every gap.
 //!
 //! The first eight bytes encode the JSON header's length as an unsigned little-endian integer. The header maps array
 //! names to data type tags, shapes and byte ranges relative to the data section that follows. The reserved key
@@ -22,7 +22,7 @@
 //! If you already have all the arrays, call [`write_safetensors`]. To produce one array at a time, pass their names and
 //! types to [`stream_safetensors`] so it can write the header before requesting any data. [`SafetensorsFormat`] uses
 //! the same layout for a checkpointable in a Ryft checkpoint directory. It writes dense little-endian data directly
-//! from the array and gathers other layouts in pieces that fit the [write budget](crate::MemoryLimits).
+//! from the array and gathers other layouts in pieces that fit the [write budget](ryft_core::MemoryLimits).
 //!
 //! Choose [`IndexedSafetensorsFormat`] to spread complete arrays across files. Each writer streams one shard at a time.
 //! A shared save needs a [barrier](MultiprocessingOptions::with_barrier) so the primary can verify that every shard
@@ -44,15 +44,15 @@ use std::os::unix::fs::FileExt;
 use serde::de::{Error as DeserializationError, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use ryft_core::{Array, Typed};
+use ryft_core::filesystems::{is_child_name, read_buffer, read_range_batches, read_ranges};
+use ryft_core::{Array, FileReader, FileSystemError, FileSystemPath, SeekableFileWriter, TransferContext, Typed};
 
 use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, write_little_endian_bytes};
-use crate::filesystems::{read_buffer, read_range_batches, read_ranges};
+use crate::contexts::CheckpointTransferContext;
 use crate::formats::{read_array_range, validate_shard_write};
-use crate::paths::is_child_name;
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperationContext,
-    CheckpointPath, FileReader, MultiprocessingOptions, SeekableFileWriter, ShardWriter, WholeArrayWriter,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, MultiprocessingOptions,
+    ShardWriter, WholeArrayWriter,
 };
 
 /// Header key reserved for the file's string metadata.
@@ -67,7 +67,7 @@ const MAXIMUM_JSON_BYTE_COUNT: u64 = 100_000_000;
 /// directly to the requested range. Keep the file unchanged while using the checkpoint because the offsets come from
 /// the original header.
 ///
-/// Threads can share the checkpoint when `R` implements [`Send`]. A [`CheckpointPath`] lets the file system read ranges
+/// Threads can share the checkpoint when `R` implements [`Send`]. A [`FileSystemPath`] lets the file system read ranges
 /// independently. On Unix, [`Self::open`] also reads at explicit offsets on the original file handle. With a shared
 /// cursor, a lock keeps each seek and read together.
 #[derive(Debug)]
@@ -93,16 +93,17 @@ pub struct SafetensorsCheckpoint<R> {
 
 impl SafetensorsCheckpoint<File> {
     /// Opens a local file and validates its safetensors header and layout. Use
-    /// [`SafetensorsCheckpoint::from_checkpoint_path`] for a path on a custom file system.
+    /// [`SafetensorsCheckpoint::from_file_system_path`] for a path on a custom file system.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the file cannot be opened. Propagates read and validation errors from
+    /// Returns [`CheckpointError::FileSystem`] if the file cannot be opened. Propagates read and validation errors from
     /// [`Self::from_reader`].
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, CheckpointError> {
         let source = path.as_ref().display().to_string();
-        let file = File::open(path.as_ref())
-            .map_err(|error| CheckpointError::Io { path: source.clone(), message: error.to_string() })?;
+        let file = File::open(path.as_ref()).map_err(|error| {
+            CheckpointError::FileSystem(FileSystemError::Io { path: source.clone(), message: error.to_string() })
+        })?;
 
         #[cfg(unix)]
         {
@@ -117,16 +118,16 @@ impl SafetensorsCheckpoint<File> {
 }
 
 impl SafetensorsCheckpoint<FileReader> {
-    /// Opens a safetensors file with [`CheckpointPath::reader`] and validates its header and layout. Each subsequent
+    /// Opens a safetensors file with [`FileSystemPath::reader`] and validates its header and layout. Each subsequent
     /// read of a non-empty array uses one range request. For a strided slice, [`ArrayCheckpoint::read_ranges_into`]
-    /// passes batches of offsets to [`CheckpointPath::read_ranges_into`]. The file system can process them on another
+    /// passes batches of offsets to [`FileSystemPath::read_ranges_into`]. The file system can process them on another
     /// thread while the original array iterator stays on the calling thread.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the file cannot be accessed. Propagates read and validation errors from
-    /// [`Self::from_reader`].
-    pub fn from_checkpoint_path(path: &CheckpointPath) -> Result<Self, CheckpointError> {
+    /// Returns [`CheckpointError::FileSystem`] if the file cannot be accessed. Propagates read and validation errors
+    /// from [`Self::from_reader`].
+    pub fn from_file_system_path(path: &FileSystemPath) -> Result<Self, CheckpointError> {
         Self::parse(path.reader()?, path.to_string(), |_| SafetensorsReader::Path(path.clone()))
     }
 }
@@ -143,7 +144,7 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if a seek or read fails. [`CheckpointError::InvalidHeader`] indicates a
+    /// Returns [`CheckpointError::FileSystem`] if a seek or read fails. [`CheckpointError::InvalidHeader`] indicates a
     /// truncated or malformed header, a header larger than 100 MB, a repeated top-level key or a mismatch between the
     /// total array size and the data section.
     ///
@@ -281,7 +282,7 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
         bytes: &mut [u8],
     ) -> Result<(), CheckpointError> {
         match &self.reader {
-            SafetensorsReader::Path(path) => path.read_validated_ranges_into(ranges, bytes),
+            SafetensorsReader::Path(path) => path.try_read_ranges_into(ranges, bytes),
             #[cfg(unix)]
             SafetensorsReader::File(file) => read_range_batches(ranges, bytes, |batch, destination| {
                 for request in read_ranges(Path::new(&self.source), &mut batch.iter().cloned(), destination) {
@@ -375,10 +376,10 @@ impl IndexedSafetensorsCheckpoint {
     ///
     /// # Errors
     ///
-    /// Propagates file and validation errors from [`Self::from_checkpoint_path`].
+    /// Propagates file and validation errors from [`Self::from_file_system_path`].
     #[inline]
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, CheckpointError> {
-        Self::from_checkpoint_path(&CheckpointPath::local(path.as_ref()))
+        Self::from_file_system_path(&FileSystemPath::local(path.as_ref()))
     }
 
     /// Opens an index on the file system of `path`. Each value of `weight_map` must be a file name in the index's
@@ -389,8 +390,8 @@ impl IndexedSafetensorsCheckpoint {
     ///
     /// Returns [`CheckpointError::InvalidFile`] for an invalid index or one larger than 100 MB. An array that disagrees
     /// with the index returns [`CheckpointError::InvalidArray`]. Propagates read and shard validation errors from
-    /// [`SafetensorsCheckpoint::from_checkpoint_path`].
-    pub fn from_checkpoint_path(path: &CheckpointPath) -> Result<Self, CheckpointError> {
+    /// [`SafetensorsCheckpoint::from_file_system_path`].
+    pub fn from_file_system_path(path: &FileSystemPath) -> Result<Self, CheckpointError> {
         let directory = path.parent().ok_or_else(|| CheckpointError::InvalidFile {
             path: path.to_string(),
             message: "the index must have a parent directory".to_string(),
@@ -433,7 +434,7 @@ impl IndexedSafetensorsCheckpoint {
                 });
             }
 
-            let shard = SafetensorsCheckpoint::from_checkpoint_path(&directory.join(file))?;
+            let shard = SafetensorsCheckpoint::from_file_system_path(&directory.join(file))?;
             for array in shard.arrays() {
                 if index.weight_map.get(array.name()) != Some(file) {
                     return Err(CheckpointError::InvalidArray {
@@ -555,7 +556,7 @@ pub fn write_safetensors<W: Write>(
 ///
 /// Once writing starts, any failure can leave a partial file. Errors from `produce` propagate unchanged. A type
 /// mismatch returns [`CheckpointError::InvalidArray`], an invalid element encoding returns [`CheckpointError::Program`]
-/// and a write or flush failure returns [`CheckpointError::Io`].
+/// and a write or flush failure returns [`CheckpointError::FileSystem`].
 #[inline]
 pub fn stream_safetensors<'o, W: Write, F: FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>>(
     mut writer: W,
@@ -563,20 +564,13 @@ pub fn stream_safetensors<'o, W: Write, F: FnMut(usize) -> Result<Cow<'o, Array>
     metadata: &BTreeMap<String, String>,
     mut produce: F,
 ) -> Result<(), CheckpointError> {
-    write_arrays(
-        &CheckpointOperationContext::detached(),
-        "safetensors stream",
-        &mut writer,
-        specifications,
-        metadata,
-        &mut produce,
-    )
+    write_arrays(&TransferContext::default(), "safetensors stream", &mut writer, specifications, metadata, &mut produce)
 }
 
 /// An [`ArrayFormat`] that stores all arrays of a checkpointable in one file named [`Self::FILE_NAME`].
 ///
-/// The format writes through a [`FileWriter`](crate::FileWriter) and opens the result with
-/// [`SafetensorsCheckpoint::from_checkpoint_path`] on the same file system. If the file system supports shared writes,
+/// The format writes through a [`FileWriter`](ryft_core::FileWriter) and opens the result with
+/// [`SafetensorsCheckpoint::from_file_system_path`] on the same file system. If the file system supports shared writes,
 /// the primary process writes the header and processes can then fill disjoint ranges of the data section independently.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SafetensorsFormat;
@@ -593,25 +587,25 @@ impl ArrayFormat for SafetensorsFormat {
     }
 
     #[inline]
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
-        Ok(Box::new(SafetensorsCheckpoint::from_checkpoint_path(&directory.join(Self::FILE_NAME))?))
+    fn open(&self, directory: &FileSystemPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
+        Ok(Box::new(SafetensorsCheckpoint::from_file_system_path(&directory.join(Self::FILE_NAME))?))
     }
 
     fn write<'o>(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         specifications: &[ArraySpecification],
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError> {
         let path = directory.join(Self::FILE_NAME);
         let mut writer = path.writer()?;
         write_arrays(directory.context(), &path, &mut writer, specifications, &BTreeMap::new(), produce)?;
-        writer.finish()
+        Ok(writer.finish()?)
     }
 
     fn shard_writer(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         arrays: &[ArrayDescriptor],
         shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
@@ -655,7 +649,7 @@ impl ArrayFormat for SafetensorsFormat {
 
     fn write_from_checkpoint(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpoint: &dyn ArrayCheckpoint,
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
@@ -677,7 +671,7 @@ impl ArrayFormat for SafetensorsFormat {
             })?;
         }
 
-        writer.finish()
+        Ok(writer.finish()?)
     }
 }
 
@@ -801,13 +795,13 @@ impl ArrayFormat for IndexedSafetensorsFormat {
         "indexed-safetensors"
     }
 
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
-        Ok(Box::new(IndexedSafetensorsCheckpoint::from_checkpoint_path(&directory.join(Self::INDEX_FILE_NAME))?))
+    fn open(&self, directory: &FileSystemPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
+        Ok(Box::new(IndexedSafetensorsCheckpoint::from_file_system_path(&directory.join(Self::INDEX_FILE_NAME))?))
     }
 
     fn write<'o>(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         specifications: &[ArraySpecification],
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError> {
@@ -838,7 +832,7 @@ impl ArrayFormat for IndexedSafetensorsFormat {
 
     fn write_from_checkpoint(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpoint: &dyn ArrayCheckpoint,
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
@@ -879,7 +873,7 @@ impl ArrayFormat for IndexedSafetensorsFormat {
 impl WholeArrayWriter for IndexedSafetensorsFormat {
     fn write_assigned(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         specifications: &[ArraySpecification],
         owners: &[usize],
         multiprocessing: &MultiprocessingOptions,
@@ -891,7 +885,7 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
             writer: &'o mut dyn Write,
 
             /// Numbered file to identify in errors. The callback knows only the checkpoint directory.
-            path: &'o CheckpointPath,
+            path: &'o FileSystemPath,
 
             /// Bytes accepted since the start of this array, including partial writes.
             bytes: u64,
@@ -988,8 +982,8 @@ struct SafetensorsShard {
 /// Specifies how a [`SafetensorsCheckpoint`] reads array bytes after validating the header.
 #[derive(Debug)]
 enum SafetensorsReader<R> {
-    /// Reads ranges through a [`CheckpointPath`] using explicit file offsets, so callers do not share a cursor.
-    Path(CheckpointPath),
+    /// Reads ranges through a [`FileSystemPath`] using explicit file offsets, so callers do not share a cursor.
+    Path(FileSystemPath),
 
     /// Reads a local file at explicit offsets without moving its cursor or reopening the path.
     #[cfg(unix)]
@@ -1074,7 +1068,7 @@ struct SafetensorsIndex {
 
 impl SafetensorsIndex {
     /// Applies the reader's index size limit before publishing the file.
-    fn write(&self, path: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn write(&self, path: &FileSystemPath) -> Result<(), CheckpointError> {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| CheckpointError::InvalidFile { path: path.to_string(), message: error.to_string() })?;
         if bytes.len() as u64 > MAXIMUM_JSON_BYTE_COUNT {
@@ -1087,7 +1081,7 @@ impl SafetensorsIndex {
                 ),
             });
         }
-        path.write(&bytes)
+        Ok(path.write(&bytes)?)
     }
 }
 
@@ -1101,7 +1095,7 @@ struct IndexMetadata {
 /// Writes one process's shards into their assigned ranges of the shared safetensors file.
 struct SafetensorsShardWriter {
     /// Shared path from which peers read the header length.
-    path: CheckpointPath,
+    path: FileSystemPath,
 
     /// Writer with its own cursor.
     writer: Box<dyn SeekableFileWriter>,
@@ -1144,7 +1138,7 @@ impl ShardWriter for SafetensorsShardWriter {
 
     #[inline]
     fn finish(self: Box<Self>) -> Result<(), CheckpointError> {
-        self.writer.finish()
+        Ok(self.writer.finish()?)
     }
 }
 
@@ -1179,7 +1173,7 @@ fn deserialize_weight_map<'de, D: serde::Deserializer<'de>>(
 
 /// Streams one file in specification order, using the checkpoint's memory limits when called by [`SafetensorsFormat`].
 fn write_arrays<'o>(
-    context: &CheckpointOperationContext,
+    context: &TransferContext,
     destination: impl Display,
     writer: &mut dyn Write,
     specifications: &[ArraySpecification],
@@ -1225,7 +1219,7 @@ fn array_layout(specification: &ArraySpecification) -> Result<(&'static str, Vec
 /// Checks the specifications and padded header size before writing the length and JSON. Returns the file offset of the
 /// data section.
 fn write_header<'o>(
-    context: &CheckpointOperationContext,
+    context: &TransferContext,
     destination: impl Display,
     writer: &mut dyn Write,
     specifications: impl IntoIterator<Item = &'o ArraySpecification>,
@@ -1304,22 +1298,21 @@ mod tests {
     #[cfg(feature = "object-store")]
     use object_store::memory::InMemory;
 
-    use ryft_core::{ArrayType, DataType, ProgramError, TypeError, f4e2m1fn};
+    use ryft_core::{ArrayType, DataType, MemoryLimits, ProgramError, TypeError, f4e2m1fn};
 
+    #[cfg(feature = "object-store")]
+    use ryft_core::{MemoryBudget, ObjectStoreFileSystem};
+
+    use crate::LocalProcessBarrier;
     use crate::arrays::tests::test_checkpoint;
     use crate::tests::RecordingFileSystem;
-    use crate::{LocalProcessBarrier, MemoryLimits};
 
     #[cfg(feature = "object-store")]
-    use crate::filesystems::RANGE_BATCH_SIZE;
-    #[cfg(feature = "object-store")]
-    use crate::filesystems::objects::tests::test_object_store_root;
-    #[cfg(feature = "object-store")]
-    use crate::memory::Budget;
+    use crate::CheckpointOperation;
     #[cfg(feature = "object-store")]
     use crate::statistics::StatisticsReporter;
     #[cfg(feature = "object-store")]
-    use crate::{CheckpointOperation, ObjectStoreFileSystem};
+    use crate::tests::test_object_store_root;
 
     use super::*;
 
@@ -1351,7 +1344,7 @@ mod tests {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new()))
             .unwrap()
             .with_maximum_extra_read_bytes(maximum_extra_read_bytes);
-        let path = CheckpointPath::new(Arc::new(filesystem), "model.safetensors");
+        let path = FileSystemPath::new(Arc::new(filesystem), "model.safetensors");
         let header = r#"{"a":{"dtype":"U8","shape":[16],"data_offsets":[0,16]}}"#;
         path.write(&file_bytes(header, b"0123456789abcdef")).unwrap();
 
@@ -1361,9 +1354,9 @@ mod tests {
         let mut bytes = vec![0; expected.len()];
         let offset = statistics
             .measure(CheckpointOperation::Load, None, &limits, |context| {
-                let checkpoint = SafetensorsCheckpoint::from_checkpoint_path(&path.with_context(context))?;
+                let checkpoint = SafetensorsCheckpoint::from_file_system_path(&path.with_context(context))?;
                 checkpoint.read_ranges_into("a", &mut ranges, &mut bytes)?;
-                assert_eq!(Budget::Read.limit(context), read_budget);
+                assert_eq!(MemoryBudget::Read.limit(context), read_budget);
                 Ok(checkpoint.data_offset())
             })
             .unwrap();
@@ -1399,22 +1392,22 @@ mod tests {
         let missing = directory.path().join("missing.safetensors");
         assert!(matches!(
             SafetensorsCheckpoint::open(&missing),
-            Err(CheckpointError::Io { path, .. }) if path == missing.display().to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. })) if path == missing.display().to_string(),
         ));
     }
 
     #[test]
-    fn test_safetensors_checkpoint_from_checkpoint_path() {
+    fn test_safetensors_checkpoint_from_file_system_path() {
         let directory = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
         let file = directory.path().join("model.safetensors");
-        let path = CheckpointPath::new(filesystem.clone(), &file);
+        let path = FileSystemPath::new(filesystem.clone(), &file);
         let header = r#"{"weights":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#;
         let start = 8 + header.len() as u64;
         path.write(&file_bytes(header, &[1, 2, 3, 4])).unwrap();
 
         // Opening stops at the end of the header. A partial read needs just one request for the selected bytes.
-        let checkpoint = SafetensorsCheckpoint::from_checkpoint_path(&path).unwrap();
+        let checkpoint = SafetensorsCheckpoint::from_file_system_path(&path).unwrap();
         assert_eq!(checkpoint.source(), path.to_string());
         assert_eq!(filesystem.take_reads(), vec![(file.clone(), 0..8), (file.clone(), 8..start)]);
         assert_eq!(checkpoint.read_bytes("weights", 1..3), Ok(vec![2, 3]));
@@ -1422,8 +1415,8 @@ mod tests {
 
         let missing = path.join("missing");
         assert!(matches!(
-            SafetensorsCheckpoint::from_checkpoint_path(&missing),
-            Err(CheckpointError::Io { path, .. }) if path == missing.to_string(),
+            SafetensorsCheckpoint::from_file_system_path(&missing),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. })) if path == missing.to_string(),
         ));
     }
 
@@ -1574,13 +1567,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
         let file = directory.path().join("model.safetensors");
-        let path = CheckpointPath::new(filesystem.clone(), &file);
+        let path = FileSystemPath::new(filesystem.clone(), &file);
         let header = concat!(
             r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"#,
             r#""b":{"dtype":"U8","shape":[2,3],"data_offsets":[1,7]}}"#,
         );
         path.write(&file_bytes(header, b"0123456")).unwrap();
-        let checkpoint = SafetensorsCheckpoint::from_checkpoint_path(&path).unwrap();
+        let checkpoint = SafetensorsCheckpoint::from_file_system_path(&path).unwrap();
         filesystem.take_reads();
 
         let start = checkpoint.data_offset() + 1;
@@ -1622,8 +1615,8 @@ mod tests {
         assert_eq!(measure_remote_read(3, 11, ranges.clone().into_iter(), expected), (4, 11, 11));
         assert_eq!(measure_remote_read(3, 9, ranges.into_iter(), expected), (5, 9, 0));
 
-        // The second batch cannot spend the first batch's allowance again.
-        let count = RANGE_BATCH_SIZE + 2;
+        // The second batch of ranges cannot spend the first batch's allowance again. Each batch holds 256 ranges.
+        let count = 258;
         let ranges = [0..1, 2..3].into_iter().cycle().take(count);
         let expected = b"02".repeat(count / 2);
         assert_eq!(measure_remote_read(1, 512, ranges, &expected), (257, 259, 257));
@@ -1648,7 +1641,7 @@ mod tests {
     #[test]
     fn test_indexed_safetensors_checkpoint_open() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
+        let directory = FileSystemPath::local(temporary.path());
         let index = directory.join("model.safetensors.index.json");
         index.write(br#"{"weight_map":{"a":"second","b":"first","empty":"second"}}"#).unwrap();
         let header = r#"{"b":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#;
@@ -1687,10 +1680,10 @@ mod tests {
     }
 
     #[test]
-    fn test_indexed_safetensors_checkpoint_from_checkpoint_path() {
+    fn test_indexed_safetensors_checkpoint_from_file_system_path() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let index = directory.join("model.safetensors.index.json");
         let first = directory.join("first");
         let second = directory.join("second");
@@ -1703,7 +1696,7 @@ mod tests {
         let second_start = 8 + header.len() as u64;
         second.write(&file_bytes(header, b"2345")).unwrap();
 
-        let checkpoint = IndexedSafetensorsCheckpoint::from_checkpoint_path(&index).unwrap();
+        let checkpoint = IndexedSafetensorsCheckpoint::from_file_system_path(&index).unwrap();
         assert_eq!(
             filesystem.take_reads(),
             vec![
@@ -1731,13 +1724,13 @@ mod tests {
     }
 
     #[test]
-    fn test_indexed_safetensors_checkpoint_from_checkpoint_path_invalid_index() {
+    fn test_indexed_safetensors_checkpoint_from_file_system_path_invalid_index() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
+        let directory = FileSystemPath::local(temporary.path());
         let index = directory.join("model.safetensors.index.json");
         index.write(br#"[{},{}]"#).unwrap();
         assert!(matches!(
-            IndexedSafetensorsCheckpoint::from_checkpoint_path(&index),
+            IndexedSafetensorsCheckpoint::from_file_system_path(&index),
             Err(CheckpointError::InvalidFile { path, message })
                 if path == index.to_string() && message == "the safetensors index must be a JSON object",
         ));
@@ -1745,29 +1738,30 @@ mod tests {
         // Deserializing straight into a map would accept the second assignment and discard the first.
         index.write(br#"{"weight_map":{"a":"first","a":"second"}}"#).unwrap();
         assert!(matches!(
-            IndexedSafetensorsCheckpoint::from_checkpoint_path(&index),
+            IndexedSafetensorsCheckpoint::from_file_system_path(&index),
             Err(CheckpointError::InvalidFile { path, message })
                 if path == index.to_string() && message.starts_with("array name `a` appears more than once"),
         ));
 
         index.write(br#"{"weight_map":{"a":"../other"}}"#).unwrap();
         assert!(matches!(
-            IndexedSafetensorsCheckpoint::from_checkpoint_path(&index),
+            IndexedSafetensorsCheckpoint::from_file_system_path(&index),
             Err(CheckpointError::InvalidFile { path, message })
                 if path == index.to_string() && message == "expected a shard file name but got `../other`",
         ));
 
         index.write(br#"{"weight_map":{"a":"missing"}}"#).unwrap();
         assert!(matches!(
-            IndexedSafetensorsCheckpoint::from_checkpoint_path(&index),
-            Err(CheckpointError::Io { path, .. }) if path == directory.join("missing").to_string(),
+            IndexedSafetensorsCheckpoint::from_file_system_path(&index),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. }))
+                if path == directory.join("missing").to_string(),
         ));
     }
 
     #[test]
-    fn test_indexed_safetensors_checkpoint_from_checkpoint_path_inconsistent_shards() {
+    fn test_indexed_safetensors_checkpoint_from_file_system_path_inconsistent_shards() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
+        let directory = FileSystemPath::local(temporary.path());
         let index = directory.join("model.safetensors.index.json");
         let header = r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
         directory.join("first").write(&file_bytes(header, &[1])).unwrap();
@@ -1776,34 +1770,34 @@ mod tests {
         // An extra copy on another shard violates the assignment even if the named shard holds the array.
         index.write(br#"{"weight_map":{"a":"first","b":"second"}}"#).unwrap();
         assert!(matches!(
-            IndexedSafetensorsCheckpoint::from_checkpoint_path(&index),
+            IndexedSafetensorsCheckpoint::from_file_system_path(&index),
             Err(CheckpointError::InvalidArray { name, message })
                 if name == "a" && message == "the index does not assign this array to shard `second`",
         ));
 
         index.write(br#"{"weight_map":{"a":"first","b":"first"}}"#).unwrap();
         assert!(matches!(
-            IndexedSafetensorsCheckpoint::from_checkpoint_path(&index),
+            IndexedSafetensorsCheckpoint::from_file_system_path(&index),
             Err(CheckpointError::InvalidArray { name, message })
                 if name == "b" && message == "the index assigns this array to shard `first` but it is missing",
         ));
 
         index.write(br#"{"metadata":{"total_size":2},"weight_map":{"a":"first"}}"#).unwrap();
         assert!(matches!(
-            IndexedSafetensorsCheckpoint::from_checkpoint_path(&index),
+            IndexedSafetensorsCheckpoint::from_file_system_path(&index),
             Err(CheckpointError::InvalidFile { path, message })
                 if path == index.to_string() && message == "expected `total_size` to equal 1 but got 2",
         ));
     }
 
     #[test]
-    fn test_indexed_safetensors_checkpoint_from_checkpoint_path_oversized_index() {
+    fn test_indexed_safetensors_checkpoint_from_file_system_path_oversized_index() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let index = CheckpointPath::new(filesystem.clone(), temporary.path().join("model.safetensors.index.json"));
+        let index = FileSystemPath::new(filesystem.clone(), temporary.path().join("model.safetensors.index.json"));
         File::create(index.path()).unwrap().set_len(MAXIMUM_JSON_BYTE_COUNT + 1).unwrap();
         assert!(matches!(
-            IndexedSafetensorsCheckpoint::from_checkpoint_path(&index),
+            IndexedSafetensorsCheckpoint::from_file_system_path(&index),
             Err(CheckpointError::InvalidFile { path, message })
                 if path == index.to_string()
                     && message == "index size 100000001 exceeds the maximum supported size 100000000",
@@ -1917,7 +1911,7 @@ mod tests {
         // A writer that only fits the length field must fail before the first array request.
         assert!(matches!(
             stream_safetensors(&mut [0; 8][..], &entries, &BTreeMap::new(), |_| panic!("unexpected array request")),
-            Err(CheckpointError::Io { path, .. }) if path == "safetensors stream",
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. })) if path == "safetensors stream",
         ));
 
         // A type mismatch comes from the writer. The producer's own error must propagate unchanged.
@@ -1953,7 +1947,7 @@ mod tests {
     #[test]
     fn test_safetensors_format_write() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let weights = Array::vector(vec![1.5f32, -2.0]).unwrap();
         let specifications = [ArraySpecification::new("weights", weights.r#type().into_owned())];
 
@@ -1965,7 +1959,7 @@ mod tests {
     #[test]
     fn test_safetensors_format_shard_writer() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
+        let directory = FileSystemPath::local(temporary.path());
         let arrays =
             [ArrayDescriptor::new("x", DataType::U8, [3], 5..8), ArrayDescriptor::new("y", DataType::U8, [], 8..9)];
 
@@ -2008,7 +2002,7 @@ mod tests {
     #[test]
     fn test_safetensors_format_write_from_checkpoint() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let header = r#"{"mask":{"dtype":"BOOL","shape":[3],"data_offsets":[0,3]}}"#;
         let primary = MultiprocessingOptions::new(0, 2).unwrap();
         let peer = MultiprocessingOptions::new(1, 2).unwrap();
@@ -2035,7 +2029,7 @@ mod tests {
     #[cfg(feature = "object-store")]
     #[test]
     fn test_safetensors_format_write_from_checkpoint_with_memory_limit() {
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(8));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(8));
         let directory = test_object_store_root().with_context(&context);
         let checkpoint = test_checkpoint();
         let format = SafetensorsFormat;
@@ -2062,7 +2056,7 @@ mod tests {
     #[test]
     fn test_indexed_safetensors_format_write() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(temporary.path());
+        let root = FileSystemPath::local(temporary.path());
         let format = IndexedSafetensorsFormat::new().with_shard_byte_size(4);
         let arrays = [
             ("z", Array::vector(vec![1u8, 2, 3]).unwrap()),
@@ -2097,7 +2091,7 @@ mod tests {
                 "weight_map": {"z": first, "a": first, "empty": first, "large": second, "tail": third},
             })
         );
-        let file = SafetensorsCheckpoint::from_checkpoint_path(&root.join(first)).unwrap();
+        let file = SafetensorsCheckpoint::from_file_system_path(&root.join(first)).unwrap();
         assert_eq!(file.array("z").unwrap().byte_range(), 0..3);
         assert_eq!(file.array("a").unwrap().byte_range(), 3..4);
         assert_eq!(file.array("empty").unwrap().byte_range(), 4..4);
@@ -2111,7 +2105,7 @@ mod tests {
     #[test]
     fn test_indexed_safetensors_format_write_empty() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(temporary.path());
+        let root = FileSystemPath::local(temporary.path());
         let format = IndexedSafetensorsFormat::new();
         assert_eq!(format.write(&root, &[], &mut |_| panic!("unexpected array")), Ok(()));
         assert_eq!(root.list().unwrap(), [IndexedSafetensorsFormat::INDEX_FILE_NAME]);
@@ -2128,7 +2122,7 @@ mod tests {
     #[test]
     fn test_indexed_safetensors_format_write_invalid() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(temporary.path());
+        let root = FileSystemPath::local(temporary.path());
         let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1);
         let first = ArraySpecification::new("a", ArrayType::scalar(DataType::U8));
         let second = ArraySpecification::new("b", ArrayType::scalar(DataType::U8));
@@ -2182,7 +2176,7 @@ mod tests {
     #[test]
     fn test_indexed_safetensors_format_write_overflow() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(temporary.path());
+        let root = FileSystemPath::local(temporary.path());
         let r#type = ArrayType::new_static(DataType::F32, [1usize << 61]);
         let specifications = [ArraySpecification::new("a", r#type.clone()), ArraySpecification::new("b", r#type)];
         assert_eq!(
@@ -2198,7 +2192,7 @@ mod tests {
     fn test_indexed_safetensors_format_write_from_checkpoint() {
         let temporary = tempfile::tempdir().unwrap();
         let limits = MemoryLimits::new().with_read_bytes(3).with_write_bytes(5);
-        let root = CheckpointPath::local(temporary.path()).with_context(&limits.into());
+        let root = FileSystemPath::local(temporary.path()).with_context(&limits.into());
         let format = IndexedSafetensorsFormat::new().with_shard_byte_size(8);
         let source = test_checkpoint();
 
@@ -2224,7 +2218,7 @@ mod tests {
     #[test]
     fn test_indexed_safetensors_format_write_from_checkpoint_shared() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(temporary.path());
+        let root = FileSystemPath::local(temporary.path());
         let format = IndexedSafetensorsFormat::new();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let run = |process| {
@@ -2270,7 +2264,7 @@ mod tests {
         );
         let source = SafetensorsCheckpoint::from_reader(Cursor::new(file_bytes(header, &[3, 7])), "memory").unwrap();
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(temporary.path());
+        let root = FileSystemPath::local(temporary.path());
         let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1);
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let run = |process| {
@@ -2301,7 +2295,7 @@ mod tests {
     fn test_indexed_safetensors_format_write_from_checkpoint_index_failure() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = RecordingFileSystem::default().with_failing_write(IndexedSafetensorsFormat::INDEX_FILE_NAME);
-        let root = CheckpointPath::new(Arc::new(filesystem), temporary.path());
+        let root = FileSystemPath::new(Arc::new(filesystem), temporary.path());
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let run = |process| {
             let options = MultiprocessingOptions::new(process, 2)
@@ -2312,10 +2306,10 @@ mod tests {
         };
         thread::scope(|scope| {
             let peer = scope.spawn(|| run(1));
-            let error = CheckpointError::Io {
+            let error = CheckpointError::FileSystem(FileSystemError::Io {
                 path: root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME).to_string(),
                 message: "full".to_string(),
-            };
+            });
             assert_eq!(run(0), Err(error.clone()));
             assert_eq!(
                 peer.join().unwrap(),
@@ -2339,7 +2333,7 @@ mod tests {
         // Check each boundary before starting the next array, even if both streams together could fill the file.
         for count in [0, 1, 3] {
             let temporary = tempfile::tempdir().unwrap();
-            let root = CheckpointPath::local(temporary.path());
+            let root = FileSystemPath::local(temporary.path());
             let result = format.write_assigned(&root, &specifications, &[0, 0], &options, &mut |index, writer| {
                 assert_eq!(index, 0);
                 for _ in 0..count {
@@ -2361,7 +2355,7 @@ mod tests {
     #[test]
     fn test_indexed_safetensors_format_write_assigned_failure() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::local(temporary.path());
+        let root = FileSystemPath::local(temporary.path());
         let format = IndexedSafetensorsFormat::new();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let run = |process| {
@@ -2399,10 +2393,11 @@ mod tests {
 
     #[test]
     fn test_write_header_io_error() {
-        let path = CheckpointPath::local("run/state/parameters.safetensors");
+        let path = FileSystemPath::local("run/state/parameters.safetensors");
         assert!(matches!(
             write_header(path.context(), &path, &mut [0; 8].as_mut_slice(), &[], &BTreeMap::new()),
-            Err(CheckpointError::Io { path: destination, .. }) if destination == path.to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path: destination, .. }))
+                if destination == path.to_string(),
         ));
     }
 }
