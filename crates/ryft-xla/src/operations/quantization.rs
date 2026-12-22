@@ -494,8 +494,8 @@ mod tests {
         BlockScaleRule, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledGlobalScaling,
         ConvertElementType, Device, DeviceMesh, DimensionBounds, DimensionVariable, DotDimensionNumbers, EagerContext,
         Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder as ArrayIrProgramBuilder,
-        ProjectedContext, RandomAlgorithm, ScaledDot, Sharding, Typed, block_scaled_dot, differentiate_at, f4e2m1fn,
-        f8e4m3fn,
+        ProjectedContext, RandomAlgorithm, RandomState, ScaledDot, Sharding, Typed, block_scaled_dot, differentiate_at,
+        f4e2m1fn, f8e4m3fn,
     };
     use ryft_mlir::Context as MlirContext;
 
@@ -1256,7 +1256,7 @@ mod tests {
             let stochastic = configuration.stochastic_gradient_rounding();
             let function = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(configuration.clone())?;
             let compiled: CompiledFunction<
-                (ArrayType, ArrayType, ArrayType, ArrayType),
+                (ArrayType, ArrayType, ArrayType, RandomState<ArrayType>),
                 (ArrayType, ArrayType, ArrayType),
             > = compile(
                 // The traced function cannot return errors, so it panics on the errors of the operations it stages.
@@ -1274,7 +1274,7 @@ mod tests {
                     placed(DataType::F32, &[32, 32])?,
                     placed(DataType::F32, &[16, 32])?,
                     placed(DataType::F32, &[32, 16])?,
-                    placed(DataType::U64, &[2])?,
+                    RandomState::new(placed(DataType::U64, &[2])?),
                 ),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -1285,7 +1285,7 @@ mod tests {
                     device(DataType::F32, &[32, 32], values_to_bytes(&left))?,
                     device(DataType::F32, &[16, 32], values_to_bytes(&right))?,
                     device(DataType::F32, &[32, 16], values_to_bytes(&seed))?,
-                    device(DataType::U64, &[2], values_to_bytes(&[7u64, 0]))?,
+                    RandomState::new(device(DataType::U64, &[2], values_to_bytes(&[7u64, 0]))?),
                 ),
             )?;
             let read =
@@ -1296,7 +1296,7 @@ mod tests {
             let host = |shape: [usize; 2], values: &[f32]| {
                 CoreArray::from_elements::<f32>(ArrayType::new_static(DataType::F32, shape), values)
             };
-            let state = CoreArray::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[7u64, 0])?;
+            let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 7)?;
             let (reference_output, pullback) = differentiate_at((host([32, 32], &left)?, host([16, 32], &right)?))
                 .with_captures(state)
                 .vjp(|(left, right), state| {

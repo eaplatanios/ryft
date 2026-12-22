@@ -484,7 +484,7 @@ mod tests {
         DomainTracingContext, Dot, DotDimensionNumbers, DynamicBroadcastOperation, DynamicSlice, DynamicUpdateSlice,
         EagerContext, Error as CoreError, Exp, Fill, FlatProgram, Iota, Logistic, MeshAxisType, Mul, NegOperation,
         OneLike, OneLikeOperation, OneOperation, Placeholder, PrintOperation, ProgramBuilder, ProjectedValue, Random,
-        Reduce, Reshape, Select, Shape, Sharding, ShardingDimension, Sub, SubOperation, Tanh, TopK, Typed,
+        RandomState, Reduce, Reshape, Select, Shape, Sharding, ShardingDimension, Sub, SubOperation, Tanh, TopK, Typed,
         Value as CoreValue, ValueProjection, WhileOptions, ZeroLike, batch, r#while,
     };
     use ryft_mlir::{Context as MlirContext, Location};
@@ -612,7 +612,7 @@ mod tests {
         let position = state[0].clone();
         let token = state[1].clone();
         let tokens = state[4].clone();
-        let generator = state[5].clone();
+        let generator = RandomState::new(state[5].clone());
         let embeddings = &state[6];
         let query_weights = &state[7];
         let key_weights = &state[8];
@@ -687,7 +687,7 @@ mod tests {
             cache_keys,
             cache_values,
             tokens,
-            generator,
+            generator.into_value(),
             embeddings.clone(),
             query_weights.clone(),
             key_weights.clone(),

@@ -88,9 +88,10 @@ remain on disk. Saving steps 5 and 6 displaces both of them.
 `Parameterized`, Ryft can save and load all of it as one parameterized structure, whose leaves are the two coordinates,
 the Adam statistics and counts, and the generator state.
 
-Ryft represents the ThreeFry generator state as an array of two `U64` values. `random_uniform` returns the advanced
-state together with the sample. Repeating the same draw from the same state reproduces the sample. Saving `random`
-therefore records the position in the sequence of targets.
+The `random` field holds a [`RandomState<P>`](../api/ryft/struct.RandomState.html), itself a parameterized structure.
+Its only leaf is an array of two `U64` values, the key and counter of the ThreeFry generator. Each call to
+`random_uniform` consumes the state and returns the advanced state with the sample. Saving the advanced state records
+exactly where to resume in the sequence of targets.
 
 Try each of these changes separately in the [Reference program](#reference), just after `checkpointer.load` returns.
 
@@ -153,7 +154,12 @@ checkpoint/
 `parameters.safetensors` holds the arrays. `state/_METADATA` lists the path, data type and shape of each leaf, which
 [`state_metadata`](../api/ryft_checkpoints/contexts/struct.Context.html#method.state_metadata) reads without touching
 the arrays. Each path comes from the field names. The first moment of `x` is at `$.optimizer.adam.first_moments.x`
-because `TrainingState` keeps Adam's state in the field `optimizer`.
+because `TrainingState` keeps Adam's state in the field `optimizer`. The generator array is at `$.random.value` because
+the `random` field holds a `RandomState` whose leaf is named `value`.
+
+If an existing checkpoint stores the array directly at `$.random`, keep the field type `P` to preserve that path. Wrap
+the loaded array with `RandomState::new` before drawing and use `into_value()` to extract the advanced array before
+saving.
 
 To load, pass the same structure with an array type in place of each array, which is what `parameter_types` returns.
 Ryft finds each array by its path and checks its data type and shape. Loading only the point fails because `Point` on

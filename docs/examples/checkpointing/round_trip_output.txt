@@ -6,6 +6,6 @@ $.optimizer.adam.first_moments.y   F32 []
 $.optimizer.adam.second_moments.x  F32 []
 $.optimizer.adam.second_moments.y  F32 []
 $.optimizer.learning_rate.count    I32 []
-$.random                           U64 [2]
+$.random.value                     U64 [2]
 error: invalid checkpoint array `$.x`: the checkpoint has no array for parameter `$.x`
 point = [0.1955, 1.1913]

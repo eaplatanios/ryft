@@ -1,8 +1,8 @@
 // ANCHOR: imports
 use ryft::xla::{CompilationOptions, PlacementOptions, Session, jit};
 use ryft::{
-    Array, ArrayType, BatchAxis, DataType, Mul, ProgramError, Random,
-    RandomAlgorithm, Reduce, Sub, Typed, batch, differentiate_at,
+    Array, ArrayType, BatchAxis, DataType, Mul, ProgramError, RandomAlgorithm,
+    RandomState, Reduce, Sub, Typed, batch, differentiate_at,
 };
 // ANCHOR_END: imports
 
@@ -25,19 +25,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         targets.copy_to_host()?.elements::<f32>()?
     );
 
-    // Draw the initial weights from an explicit random state. Splitting the
-    // state gives independent keys, and a key always draws the same numbers.
-    let state = Array::from_elements(
-        RandomAlgorithm::ThreeFry.state_type(),
-        &[42u64, 0],
-    )?;
+    // Split a random state into two independent states, one for each set of
+    // weights. ThreeFry starts with the key 42 and the counter 0.
+    let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 42)?;
     let state = session.place(state, placement.clone())?;
-    let (_, keys) = state.split_rng_key(2)?;
+    let (_, [initial, other]) = state.split()?;
+
+    // Draw the weights from a standard normal distribution. A draw consumes its
+    // state, so keep a clone to replay it.
     let weights_type = ArrayType::new_static(DataType::F32, [3]);
-    let (_, weights) = keys[0].random_normal(&weights_type)?;
+    let replay = initial.clone();
+    let (_, weights) = initial.random_normal(&weights_type)?;
     let host_weights = weights.copy_to_host()?;
     println!("weights = {:.4?}", host_weights.elements::<f32>()?);
-    let (_, again) = keys[0].random_normal(&weights_type)?;
+    let (_, again) = replay.random_normal(&weights_type)?;
     assert_eq!(again.copy_to_host()?, host_weights);
 
     // Call the function with an example that has two features instead of
@@ -101,9 +102,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Run the compiled function with the weights from above and then with
-    // weights drawn from the second key. Both calls have the same input
+    // weights drawn from the second state. Both calls have the same input
     // types, so the second call reuses the executable.
-    let (_, other_weights) = keys[1].random_normal(&weights_type)?;
+    let (_, other_weights) = other.random_normal(&weights_type)?;
     let mut outputs = Vec::new();
     for weights in [weights, other_weights] {
         let example = (features.clone(), targets.clone());

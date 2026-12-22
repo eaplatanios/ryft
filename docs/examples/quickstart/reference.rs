@@ -1,7 +1,7 @@
 // ANCHOR: imports
 use ryft::{
-    Array, ArrayType, BatchAxis, DataType, Mul, ProgramError, Random,
-    RandomAlgorithm, Reduce, Sub, Typed, batch, differentiate_at,
+    Array, ArrayType, BatchAxis, DataType, Mul, ProgramError, RandomAlgorithm,
+    RandomState, Reduce, Sub, Typed, batch, differentiate_at,
 };
 // ANCHOR_END: imports
 
@@ -21,18 +21,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ANCHOR_END: arrays
 
     // ANCHOR: random
-    // Draw the initial weights from an explicit random state. Splitting the
-    // state gives independent keys, and a key always draws the same numbers.
-    let state = Array::from_elements(
-        RandomAlgorithm::ThreeFry.state_type(),
-        &[42u64, 0],
-    )?;
-    let (_, keys) = state.split_rng_key(2)?;
+    // Split a random state into two independent states, one for each set of
+    // weights. ThreeFry starts with the key 42 and the counter 0.
+    let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 42)?;
+    let (_, [initial, other]) = state.split()?;
+
+    // Draw the weights from a standard normal distribution. A draw consumes its
+    // state, so keep a clone to replay it.
     let weights_type = ArrayType::new_static(DataType::F32, [3]);
-    let (_, weights) = keys[0].random_normal(&weights_type)?;
+    let replay = initial.clone();
+    let (_, weights) = initial.random_normal(&weights_type)?;
     println!("weights = {:.4?}", weights.elements::<f32>()?);
-    assert_eq!(keys[0].random_normal(&weights_type)?.1, weights);
-    assert_ne!(keys[1].random_normal(&weights_type)?.1, weights);
+    assert_eq!(replay.random_normal(&weights_type)?.1, weights);
+    assert_ne!(other.random_normal(&weights_type)?.1, weights);
     // ANCHOR_END: random
 
     // ANCHOR: error

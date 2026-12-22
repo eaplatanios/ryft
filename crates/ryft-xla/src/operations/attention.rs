@@ -1177,7 +1177,7 @@ mod tests {
         Array as CoreArray, ArrayOperation, DOT_PRODUCT_ATTENTION_COMPOSITE_VERSION,
         DOT_PRODUCT_ATTENTION_DIFFERENTIABLE_COMPOSITE_NAME, DeviceMesh, Differentiate, DimensionBounds,
         DimensionVariable, DomainTracingContext, EagerContext, FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, Mul,
-        ProjectedContext, Reduce, Shape, Sharding, ShardingDimension, Typed, Value,
+        ProjectedContext, RandomState, Reduce, Shape, Sharding, ShardingDimension, Typed, Value,
         differentiable_dot_product_attention, dot_product_attention,
     };
 
@@ -1417,7 +1417,7 @@ mod tests {
 
         // Calls with a dropout state always lower their body, because the fused kernels cannot reproduce its mask.
         let dropout = configuration.with_dropout(0.5);
-        let stateful = AttentionInputs { dropout_state: Some(Placeholder), ..input_structure };
+        let stateful = AttentionInputs { dropout_state: Some(RandomState::new(Placeholder)), ..input_structure };
         let stateful_types = forward_types.iter().cloned().chain([state_type]).collect::<Vec<_>>();
         assert!(matches!(
             select(AttentionImplementation::Automatic, dropout, stateful, &stateful_types, Some("cuda")),
@@ -1537,7 +1537,7 @@ mod tests {
         let (input_structure, input_types) = extended_input_types(DataType::BF16, 2, 2, false, false);
         let state_type = ArrayType::from_dimensions(DataType::U64, &[2]);
         let stateful_types = input_types.into_iter().chain([state_type]).collect::<Vec<_>>();
-        let stateful = AttentionInputs { dropout_state: Some(Placeholder), ..input_structure };
+        let stateful = AttentionInputs { dropout_state: Some(RandomState::new(Placeholder)), ..input_structure };
         let program = forward_program(fused.with_dropout(0.5), stateful, false, stateful_types, 1);
         assert!(matches!(
             lower(&program, Some("cuda")),

@@ -192,7 +192,7 @@ pub use quantization::{
 };
 pub use random::{
     CategoricalSamplingMode, DROPOUT_OPERATION_NAME, Dropout, DropoutOperation, DynamicRngBitGenerator,
-    RNG_BIT_GENERATOR_OPERATION_NAME, Random, RandomAlgorithm, RngBitGenerator, RngBitGeneratorOperation,
+    RNG_BIT_GENERATOR_OPERATION_NAME, Random, RandomAlgorithm, RandomState, RngBitGenerator, RngBitGeneratorOperation,
     SerializedRngBitGeneratorOperation,
 };
 pub use reductions::{

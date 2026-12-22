@@ -4,6 +4,6 @@
 struct TrainingState<P: Parameter> {
     point: Point<P>,
     optimizer: AdamState<P, Point<P>>,
-    random: P,
+    random: RandomState<P>,
 }
 // ANCHOR_END: state

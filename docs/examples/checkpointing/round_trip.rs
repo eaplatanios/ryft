@@ -4,7 +4,8 @@ use ryft::checkpoints::{
 };
 use ryft::{
     Array, ArrayOperations, ArrayType, DataType, FillLike, Parameter,
-    Parameterized, ProgramError, Random, RandomAlgorithm, differentiate_at,
+    Parameterized, ProgramError, RandomAlgorithm, RandomState,
+    differentiate_at,
 };
 use ryft_optimizers::{Adam, AdamState, Optimizable, Optimizer};
 // ANCHOR_END: imports
@@ -14,11 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create the initial state and train for two steps.
     let optimizer = Adam::new(0.1);
     let point = Point { x: Array::scalar(0f32)?, y: Array::scalar(1f32)? };
-    let random_type = RandomAlgorithm::ThreeFry.state_type();
     let mut state = TrainingState {
         optimizer: optimizer.initialize(&point)?,
         point,
-        random: Array::from_elements(random_type, &[42u64, 0])?,
+        random: RandomState::from_seed(RandomAlgorithm::ThreeFry, 42)?,
     };
     for _ in 0..2 {
         state = train_step(&optimizer, state)?;
@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load the state into its own parameter types.
     let restored = context.load(&path, state.parameter_types()?)?;
     assert_eq!(restored.point.coordinates()?, state.point.coordinates()?);
-    assert!(restored.random == state.random);
+    assert_eq!(restored.random, state.random);
 
     // Try to load only the point. Its root paths lack the `$.point` prefix.
     let point_types = state.point.parameter_types()?;

@@ -32,9 +32,8 @@ loss, gradient = jax.value_and_grad(squared_error)(weights, first)
 losses = jax.vmap(squared_error, in_axes=(None, 0))(weights, (features, targets))
 ```
 
-The Ryft program of the [Quickstart](quickstart.md#example) takes the same three steps. The random state is an array
-that you create from the seed, and each call returns the state that the next draw would use, which the program discards
-with `_`:
+The Ryft program of the [Quickstart](quickstart.md#example) takes the same three steps. It splits a seeded state into
+two states, draws weights from the first one and checks that a clone reproduces the weights.
 
 ```rust
 {{#include ../../examples/quickstart/reference.rs:random}}
@@ -107,9 +106,10 @@ Each entry names the JAX tool, the Ryft function or type that does its job, what
   [`map_parameters`](../api/ryft/trait.Parameterized.html#method.map_parameters) take the place of `jax.tree.map`.
 - `x.at[i].get()` and `x.at[i].set(v)` are `get` and `set` on `x.at(&index![i])`, whose options choose what happens to
   out-of-range indices. See [Indexing and Manipulation](../arrays/indexing-and-manipulation.md).
-- `jax.random` is the [`Random`](../api/ryft/trait.Random.html) capability on a `u64` state array of a
-  [`RandomAlgorithm`](../api/ryft/enum.RandomAlgorithm.html). Every draw returns the advanced state together with its
-  samples. See [Random Numbers](../operations/random-numbers.md).
+- The counterpart of `jax.random.key` is
+  [`RandomState::from_seed`](../api/ryft/struct.RandomState.html#method.from_seed), which takes a
+  [`RandomAlgorithm`](../api/ryft/enum.RandomAlgorithm.html) and a seed. Every draw consumes the state and returns the
+  advanced state with its samples. See [Random Numbers](../operations/random-numbers.md).
 - `jax.lax.cond` and `jnp.where` are [`condition`](../api/ryft/trait.Condition.html) and
   [`select`](../api/ryft/trait.Select.html). See [Control Flow](../operations/control-flow.md).
 - `jax.lax.while_loop` is [`r#while`](../api/ryft/fn.while.html) with
@@ -203,13 +203,15 @@ so both must implement `Eq` and `Hash`. A model that only derives `Clone` and `P
 passed to `jit`, as [When a Structure Cannot Be a
 Key](../compilation/just-in-time-compilation.md#when-a-structure-cannot-be-a-key) shows.
 
-### Random State Is an Array You Thread
+### Each Draw Consumes Its State
 
-JAX returns only samples from a draw, and you split a key to get another. A Ryft draw returns the next state with its
-samples, and `split_rng_key` returns an advanced parent as well as the new keys. Nothing tracks which states a program
-has used, so drawing twice from one state silently repeats the samples. Unless you mean to repeat its numbers, use every
-state for exactly one draw or one split. [Random Numbers](../operations/random-numbers.md#reusing-a-state-by-mistake)
-shows the repeated draw and the fix.
+JAX returns only samples from a draw, and you split a key to get another. In Ryft, pass the advanced state from one draw
+to the next to continue a sequence. Use `split` when separate parts of the program need their own sequences. The split
+also returns an advanced parent state, so you can derive more states later.
+
+Both calls take ownership of the state. Rust rejects a second use of the same value. Clone the state before a draw to
+replay it deliberately. [Random Numbers](../operations/random-numbers.md#reusing-a-state-by-mistake) shows how cloning a
+state for two layers gives them identical weights.
 
 ### Data Types Follow Rust Types
 
