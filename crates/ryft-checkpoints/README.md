@@ -44,10 +44,10 @@ For a step-by-step introduction, read [Checkpointing][guide-checkpointing] in th
 
 Suppose a layer has two weights and one bias. After saving both, can we read back just the weights?
 
-Ryft includes checkpointing by default. This example uses only host arrays, so you can skip XLA. Run
-`cargo add ryft --no-default-features --features checkpoints` and `cargo add tempfile` in a Rust project. Put the
-following code in `src/main.rs` and run `cargo run`. The temporary directory lets you run it again without overwriting
-any data.
+The `checkpoints` feature of `ryft` exposes this crate as `ryft::checkpoints`. This example uses only host arrays, so
+you can skip XLA. Run `cargo add ryft --no-default-features --features checkpoints` and `cargo add tempfile` in a Rust
+project. Put the following code in `src/main.rs` and run `cargo run`. The temporary directory lets you run it again
+without overwriting any data.
 
 ```rust
 use ryft::checkpoints::{Context, ParameterizedHandler, ParameterizedOptions, SaveOptions};
@@ -641,9 +641,10 @@ With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFor
 - `zstd` enables `zarr` and adds Zstandard compression. The writer leaves chunks uncompressed unless you call
   `ZarrFormat::with_zstd`. Reading compressed chunks also requires this feature.
 
-The `ryft` crate enables `checkpoints` and `xla` by default. Together they expose `ryft::checkpoints` with safetensors
-support, the XLA array handler and the process barrier. The `object-store`, `zarr` and `zstd` features have the same
-names in both crates.
+The `checkpoints` feature of the `ryft` crate exposes `ryft::checkpoints` with safetensors support. With `xla`, which
+`ryft` enables by default, it includes the XLA array handler and the process barrier. The `object-store`, `zarr` and
+`zstd` features have the same names in both crates. In `ryft`, `zarr` and `zstd` enable `checkpoints`, but
+`object-store` does not.
 
 On local disks, Ryft publishes a checkpoint by renaming a temporary directory in one step (i.e.,
 `PublicationMode::AtomicRename`). Object stores cannot rename directories atomically, so Ryft writes a commit file last
@@ -1175,10 +1176,10 @@ supply credentials through the environment. Allow listing, reading ranges, writi
 multipart uploads under the run prefix. Require consistent reads and listings after writes and conditional creation
 that rejects an existing key. Keep the services running across worker restarts and disable expiry of active snapshots.
 
-Enable `object-store` on `ryft` and `aws` on `object_store` 0.14. Create a bucket named `snapshots` on each server. In
-[the schedule example](#choosing-the-two-schedules), replace the `let nodes` line with `let nodes = snapshot_nodes()?;`
-and add these functions. Use the same server order, bucket and prefix on every process. Set the storage identifier to
-the endpoint and bucket so independent clients of one bucket agree on its identity.
+Enable `checkpoints` and `object-store` on `ryft` and `aws` on `object_store` 0.14. Create a bucket named `snapshots` on
+each server. In [the schedule example](#choosing-the-two-schedules), replace the `let nodes` line with
+`let nodes = snapshot_nodes()?;` and add these functions. Use the same server order, bucket and prefix on every process.
+Set the storage identifier to the endpoint and bucket so independent clients of one bucket agree on its identity.
 
 ```rust
 use std::sync::Arc;

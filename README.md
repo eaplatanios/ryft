@@ -106,8 +106,8 @@ element type on the same device can [reuse the compiled code][xla-example].
 
 Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
-transformations, and macros. It enables XLA, checkpointing, and optimizers by default. You can also depend directly on
-the published crates below.
+transformations, and macros. It enables XLA by default, and other features add checkpointing, optimizers and kernel
+compilers. You can also depend directly on the published crates below.
 
 ### Transform a Function
 
@@ -171,17 +171,19 @@ checks the examples in the guide and the crate READMEs.
 ## Feature Flags
 
 The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros`, and `ryft::kernels`. It also re-exports the core
-APIs and macros at the crate root. By default, Ryft enables `xla`, `checkpoints`, and `optimizers`. Set
-`default-features = false` if you only need the built-in arrays and transformations. The [core example][core-example]
-runs `energy` this way.
+APIs and macros at the crate root. By default, Ryft enables only `xla`. Set `default-features = false` if you only need
+the built-in arrays and transformations. The [core example][core-example] runs `energy` this way. To train a model and
+save its state, run `cargo add ryft --features checkpoints,optimizers`.
 
 - **`xla`** adds [`ryft::xla`][ryft-xla] for placement and compilation, [`ryft::mlir`][ryft-mlir] for building and
   transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt] for device access and execution.
 - **`checkpoints`** exposes [`ryft::checkpoints`][ryft-checkpoints] with safetensors support. With `xla`, you can save
   device arrays and restore them with a different sharding.
 - **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
-- **`object-store` and `zarr`** enable `checkpoints` and add object storage and Zarr support, respectively.
-  **`zstd`** enables `zarr` and adds optional Zstandard compression for individual chunks.
+- **`zarr`** enables `checkpoints` and adds Zarr support. **`zstd`** enables `zarr` and adds optional Zstandard
+  compression for individual chunks.
+- **`object-store`** exposes `ryft::ObjectStoreFileSystem` for S3, GCS, Azure Blob Storage and other object stores.
+  Enable `checkpoints` as well to save checkpoints there.
 - **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
   Disable default features to use either launcher on its own. With `xla`, each launcher also provides an XLA adapter.
 - **`cuda-12` and `cuda-13`** enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.

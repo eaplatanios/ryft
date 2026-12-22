@@ -53,7 +53,7 @@ denied-lints = [
 # `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
 [[packages]]
 name = "ryft"
-features = ["cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = ["checkpoints", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 pages = true
 gated-texts = [{ page = "ryft/index.html", text = "../ryft_cuda/index.html" }]
 
