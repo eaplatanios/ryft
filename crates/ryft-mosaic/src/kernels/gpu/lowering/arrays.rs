@@ -950,7 +950,7 @@ fn is_float(data_type: DataType) -> bool {
 }
 
 /// Zero-extends the little-endian logical bytes of one element, which every admitted data type keeps within 8 bytes.
-fn element_bits(bytes: &[u8]) -> u64 {
+pub(super) fn element_bits(bytes: &[u8]) -> u64 {
     let mut encoding = [0u8; 8];
     encoding[..bytes.len()].copy_from_slice(bytes);
     u64::from_le_bytes(encoding)

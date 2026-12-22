@@ -1140,11 +1140,11 @@ mod tests {
         KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{BlockArgumentRef, Context, Operation};
+    use ryft_mlir::{BlockArgumentRef, Context, MemRefTypeRef, Operation};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, lowering, producer};
-    use crate::kernels::gpu::lowering::{Plan, module, serialize};
+    use crate::kernels::gpu::lowering::{Plan, SharedMemory, module, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
@@ -1429,22 +1429,27 @@ mod tests {
             .module(&mlir_context, &kernel, &target, &Options::default(), &KernelSchedule::default())
             .unwrap();
 
+        let mut counted = None;
         let mut sequence = Vec::new();
         for operation in operations(&module) {
-            match operation.name().as_str().unwrap() {
+            let step = match operation.name().as_str().unwrap() {
                 "scf.for"
                     if operation.operand_value(0).unwrap().r#type().unwrap()
                         == mlir_context.signless_integer_type(64).as_ref() =>
                 {
-                    sequence.push("loop")
+                    counted = Some(operation);
+                    continue;
                 }
-                "nvvm.tcgen05.alloc" => sequence.push("allocate"),
-                "llvm.call_intrinsic" => sequence.push("mma"),
-                "nvvm.tcgen05.dealloc" => sequence.push("release"),
-                _ => {}
-            }
+                "nvvm.tcgen05.alloc" => "allocate",
+                "llvm.call_intrinsic" => "mma",
+                "nvvm.tcgen05.dealloc" => "release",
+                _ => continue,
+            };
+            let guard = operation.parent_operation().unwrap().unwrap();
+            assert_eq!(guard.parent_operation().unwrap().unwrap(), counted.unwrap());
+            sequence.push(step);
         }
-        assert_eq!(sequence, ["loop", "allocate", "mma", "release"]);
+        assert_eq!(sequence, ["allocate", "mma", "release"]);
         assert_serializes(&module);
     }
 
@@ -1692,7 +1697,7 @@ mod tests {
         // One pair of swizzled operands, two alternating input pairs and a single reinitialized barrier.
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         assert_eq!(plan.instruction_scratch.len(), 1);
-        assert_eq!(plan.shared_memory_bytes, 15_872);
+        assert_eq!(plan.shared_memory.bytes, 15_872);
 
         for warps in 0..=3 {
             let schedule = match NonZeroUsize::new(warps) {
@@ -1773,13 +1778,13 @@ mod tests {
         let taller_right = ArrayType::new_static(DataType::BF16, [32, 32]);
         let mixed = series::definition(&left, &right, &wider_left, &taller_right).unwrap();
         let mixed = mixed.verify().unwrap();
-        let larger = target.clone().with_maximum_shared_memory_bytes(52_704).unwrap();
+        let larger = target.clone().with_maximum_shared_memory_bytes(51_696).unwrap();
         let plan = Plan::new(&mixed, &larger, &options, &schedule).unwrap();
         assert_eq!(plan.instruction_scratch.len(), 3);
-        assert_eq!(plan.shared_memory_bytes, 52_704);
+        assert_eq!(plan.shared_memory.bytes, 51_696);
         assert!(matches!(
             Plan::new(&mixed, &target, &options, &schedule),
-            Err(Error::SharedMemory { required: 52_704, maximum: 49_152 }),
+            Err(Error::SharedMemory { required: 51_696, maximum: 49_152 }),
         ));
     }
 
@@ -1820,8 +1825,9 @@ mod tests {
                 // A collective left read starts at `(block_id % 2) * 128`. All other reads enumerate the tiles.
                 if name == "memref.load"
                     && scale_tiles.len() < 2
-                    && operation.operand_value(0).unwrap().is::<BlockArgumentRef>()
                     && operation.result_type(0).unwrap().to_string() == "i8"
+                    && let Some(input) = operation.operand_value(0).unwrap().r#type().unwrap().cast::<MemRefTypeRef>()
+                    && input.memory_space().unwrap().is_some()
                 {
                     let index = producer(operation.operand_value(1).unwrap());
                     let row_start = producer(index.operand_value(0).unwrap());
@@ -2177,8 +2183,11 @@ mod tests {
             &target,
             "prefetch",
             &[(0, input.clone())],
-            &[input.clone(), ArrayType::new_static(DataType::BF16, [2048])],
-            &[16, 256],
+            &SharedMemory::new(
+                vec![(input.clone(), 16), (ArrayType::new_static(DataType::BF16, [2048]), 256)],
+                target.maximum_shared_memory_bytes(),
+            )
+            .unwrap(),
             &[],
             [1, 1, 1],
             |block, globals, shared, _| {
@@ -2256,7 +2265,7 @@ mod tests {
 
                 let gathered =
                     operations(&module).into_iter().any(|operation| operation.name().as_str() == Ok("nvvm.mapa"));
-                (plan.shared_memory_bytes, gathered)
+                (plan.shared_memory.bytes, gathered)
             };
             let (complete, gathered) = lower(mapped::definition::<ROWS, 96>(&left, &right).unwrap());
 
@@ -2280,8 +2289,7 @@ mod tests {
             &target,
             "matrix_window",
             &[(0, matrix.clone())],
-            &[],
-            &[],
+            &SharedMemory::default(),
             &[],
             [1, 1, 1],
             |block, globals, _, _| {

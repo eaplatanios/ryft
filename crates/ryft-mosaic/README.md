@@ -317,9 +317,10 @@ elements. Negative indices count once from the end of the current view before cl
 non-empty axis.
 
 Bounded loops update their carried arrays simultaneously. When the compiler proves a unit-step range, it emits `scf.for`
-and keeps the `I64` induction variable and uniform index arithmetic in registers. Other loops retain the predicate and
-bound checks in `scf.while`. An elementwise sum can update an accumulator in place when its old value feeds only that
-sum and the result returns only to the same position. A swap snapshots both old values first.
+and keeps the induction variable and uniform index arithmetic in registers. A pipelined loop can also use `scf.for` with
+a runtime limit. Other loops retain the predicate and bound checks in `scf.while`. An elementwise sum can update an
+accumulator in place when its old value feeds only that sum and the result returns only to the same position. A swap
+snapshots both old values first.
 
 An invalid scalar-to-dimension conversion triggers a device trap. XLA preserves these ordered assertions with a token
 chain. The compiler rejects dimension arithmetic requiring other runtime checks before generating native code.
@@ -335,20 +336,36 @@ To overlap a tile's computation with the next transfer, use two alternating scra
 publishes the first tile while the next transfer still reserves its destination. The default depth of one drains the
 previous group before issuing another. With `Options::with_tma(true)`, each token has its own completion barrier.
 
+To overlap tile loads across iterations, set `KernelSchedule::with_pipeline_stages` to at least two. The compiler
+considers loops directly in the entry region with one block per cluster, no nested control flow and no explicit
+asynchronous copies. A counted loop can start at any nonnegative index. A runtime loop must start at zero,
+compare an `I64` or `U32` counter with an unchanged exclusive limit and increment the counter by one.
+
+Each complete, aligned tile from a read-only parameter can use `cp.async` if the compiler can compute its address from
+the future counter, constants and unchanged dimensions. A load indexed by the running sum stays in place. Check
+`Compiler::report` for the source location of each such load. Each prefetched load reserves one shared tile per stage,
+up to eight stages or the maximum trip count, whichever is smaller. With one stage the compiler leaves all loads in
+place.
+
 The compiler simulates the recorded transfers, waits, selected scratch reads and barriers. See the [GPU module][gpu] for
 the conditions on TMA, loop copies, atomic accumulation and cluster communication.
 
 ### Resource Limits and Scheduling
 
-The compiler accounts for private allocations, temporary arrays and alignment gaps when checking the shared memory
-budget. The XLA integration admits at most 48 KiB per block and checks the device, kernel identity and native buffer
-layout. The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache keys.
+The default limit is 48 KiB of shared memory per block. To request more, set `Target::with_maximum_shared_memory_bytes`
+to a capacity that every selected device supports. XLA checks this limit against each device's opt-in capacity before
+execution. If PJRT omits that capacity, the limit remains 48 KiB. A smaller scratch budget in the schedule still
+applies.
 
-The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count for
-warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups. A warpgroup product
-with a contraction of 32 elements issues two groups of 16. Requesting more than two stages for that product leaves the
-generated waits unchanged, so the compiler reports two effective stages. To vary the launch itself, the comparison also
-tries `Target::with_threads_per_block(64)`. The compiler still enforces each operation's thread requirements.
+Small launches use static shared memory. Above 48 KiB the compiler packs the buffers into one dynamic allocation and
+requests the required bytes at launch. The budget includes temporary arrays, copy slots, barriers and alignment gaps.
+The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache keys.
+
+The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Pipeline stages also control warpgroup
+matrix products. A product with a contraction of 32 elements issues two groups of 16. Requesting more than two stages
+for that product leaves the generated waits unchanged, so the compiler reports two effective stages. To vary the launch
+itself, the comparison also tries `Target::with_threads_per_block(64)`. The compiler still enforces each operation's
+thread requirements.
 
 ### Verification and Execution
 

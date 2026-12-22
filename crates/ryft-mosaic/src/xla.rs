@@ -8,7 +8,8 @@
 //! compiler and LLVM support before selecting their common PTX ISA. Native compilation and loading remain responsible
 //! for driver compatibility because PJRT does not expose those provider or driver versions here. The `10.1` target
 //! spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.4 runtime and
-//! PTX 9.0. The target must match the exact compute capability of every selected device.
+//! PTX 9.0. The target must match the exact compute capability of every selected device. Shared memory budgets above
+//! 48 KiB require each device to report sufficient capacity through PJRT's `shared_memory_per_block_optin` attribute.
 //!
 //! [`GpuOperation`] converts to and from the erased [`KernelExtension`](ryft_xla::KernelExtension) carrier.
 //! Stage kernels that use GPU extensions with [`call_kernel`](ryft_kernels::KernelCallContext::call_kernel) and compile
@@ -34,7 +35,7 @@ use ryft_xla_sys::mlir::dialects::mosaic::gpu::{
     MOSAIC_GPU_FFI_TARGET, MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION,
 };
 
-use crate::kernels::gpu::{CompiledKernel, GpuOperation, Target};
+use crate::kernels::gpu::{CompiledKernel, GpuOperation, STATIC_SHARED_MEMORY_BYTES, Target};
 
 /// Adapts checked Mosaic GPU source using the pinned native schemas for binary sources and resources.
 #[derive(Copy, Clone, Debug, Default)]
@@ -152,18 +153,26 @@ impl KernelTarget for Target {
             });
         }
 
-        if self.maximum_shared_memory_bytes() > 48 * 1024 {
-            return Err(KernelCallError::Invalid {
-                message: "Mosaic GPU execution admission supports at most 48 KiB shared memory".to_owned(),
-            });
-        }
-
         let (major, minor) = self.compute_capability();
         let expected = PjrtValue::String(format!("{major}.{minor}"));
+        let requested = self.maximum_shared_memory_bytes();
         for device in facts.devices() {
             if device.attributes().get("compute_capability") != Some(&expected) {
                 return Err(KernelCallError::Invalid {
                     message: format!("Mosaic GPU requires exact device compute capability `{major}.{minor}`"),
+                });
+            }
+
+            // CUDA guarantees the static budget even when PJRT omits the device's opt-in limit.
+            let available = match device.attributes().get("shared_memory_per_block_optin") {
+                Some(PjrtValue::I64(bytes)) if *bytes > 0 => *bytes as usize,
+                _ => STATIC_SHARED_MEMORY_BYTES,
+            };
+            if requested > available {
+                return Err(KernelCallError::Invalid {
+                    message: format!(
+                        "Mosaic GPU requests {requested} shared memory bytes per block but only {available} fit",
+                    ),
                 });
             }
         }
@@ -418,17 +427,31 @@ mod tests {
                     if message == "Mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI",
             ));
         }
+    }
 
-        target
-            .clone()
-            .with_maximum_shared_memory_bytes(48 * 1024 - 1)
-            .unwrap()
-            .admit_execution(&cuda)
-            .unwrap();
+    #[test]
+    fn test_target_admit_execution_shared_memory() {
+        let target = Target::new(10, 0).unwrap();
+        let cuda = execution_facts("cuda 13040", PJRT_VERSION, true, &["10.0"]);
+        target.admit_execution(&cuda).unwrap();
         assert!(matches!(
-            target.with_maximum_shared_memory_bytes(48 * 1024 + 1).unwrap().admit_execution(&cuda),
+            target.clone().with_maximum_shared_memory_bytes(48 * 1024 + 1).unwrap().admit_execution(&cuda),
             Err(KernelCallError::Invalid { message })
-                if message == "Mosaic GPU execution admission supports at most 48 KiB shared memory",
+                if message == "Mosaic GPU requests 49153 shared memory bytes per block but only 49152 fit",
+        ));
+
+        // The first device offers more memory than the second. Every block must fit on both.
+        let devices = [227, 225].map(|kib| {
+            let mut attributes = cuda.devices()[0].attributes().clone();
+            attributes.insert("shared_memory_per_block_optin".to_owned(), PjrtValue::I64(kib * 1024));
+            KernelDeviceFacts::new("fixture GPU", attributes)
+        });
+        let cuda = KernelExecutionFacts::new("CUDA", "cuda 13040", PJRT_VERSION, true, BTreeMap::new(), devices.into());
+        target.clone().with_maximum_shared_memory_bytes(225 * 1024).unwrap().admit_execution(&cuda).unwrap();
+        assert!(matches!(
+            target.with_maximum_shared_memory_bytes(225 * 1024 + 1).unwrap().admit_execution(&cuda),
+            Err(KernelCallError::Invalid { message })
+                if message == "Mosaic GPU requests 230401 shared memory bytes per block but only 230400 fit",
         ));
     }
 

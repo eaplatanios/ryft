@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and release it in each iteration.
 - Added `TmemOperation::Store` to write a whole array into tensor memory and `TmemOperation::AllocateInput` and
   `TmemOperation::MmaFromTmem` to reuse a left input there across products.
+- Added support for dynamic shared memory above 48 KiB per block. XLA checks the target limit against each selected
+  device.
+- Added prefetching of complete tiles from read-only inputs across loop iterations. The compiler report identifies
+  loads that must stay in their original iteration.
 
 ## [0.0.1] - 2026-12-21
 

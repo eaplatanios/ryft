@@ -216,9 +216,20 @@ PY
 export RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer=
 ```
 
-The [loop test](kernels/tensor_memory.rs) keeps the left matrix and accumulator in tensor memory. Each iteration doubles
-the accumulator between two products. The same executable must match the host reference for zero, one and three
-iterations and preserve every input.
+The [shared memory test](kernels/tensor_memory.rs) transposes a 192 × 150 `F32` matrix. The two shared arrays require
+exactly 225 KiB per block. The test checks the compiler's byte count and compares the reloaded executable's output with
+the host transpose.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_dynamic_shared_memory_on_cuda
+```
+
+The [loop test](kernels/tensor_memory.rs) keeps the left matrix and accumulator in tensor memory. Each iteration reads
+two different tiles and doubles the accumulator between products. The test compares one and three pipeline stages with
+the same host reference for runtime limits −1, 0, 1, 3, 7 and 8. The negative limit skips the loop. Seven iterations
+reuse every slot. The last limit exceeds the bound and must still execute only seven iterations. Each reloaded
+executable must preserve all five inputs.
 
 ```sh
 CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \

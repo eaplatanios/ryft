@@ -1,6 +1,7 @@
 //! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
 //! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. Separate device
-//! tests check accumulation across loop iterations and two-block `MXFP8` and `NVFP4` products.
+//! tests check opt-in shared memory, pipelined products across loop iterations and two-block `MXFP8` and `NVFP4`
+//! products.
 
 use std::env;
 use std::num::NonZeroUsize;
@@ -10,7 +11,7 @@ use serde_json::json;
 use ryft::kernels::KernelOperation::Extension;
 use ryft::kernels::{
     Grid, KernelCallContext, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
-    KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule,
+    KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
 };
 use ryft::mosaic::kernels::gpu::GpuOperation::Tmem;
 use ryft::mosaic::kernels::gpu::{
@@ -20,8 +21,8 @@ use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::KernelCompilerBinding;
 use ryft::{
     Add, Array, ArrayElement, ArrayIrType, ArrayType, Compare, Context, DataType, Dot, DotDimensionNumbers,
-    ParameterProjection, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer, Typed,
-    bf16, f4e2m1fn, f8e4m3fn, f16, kernel,
+    ParameterProjection, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer,
+    Transpose, Typed, ValueProjection, bf16, f4e2m1fn, f8e4m3fn, f16, kernel,
 };
 
 use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
@@ -31,6 +32,7 @@ use super::qualification::Sample;
 const ROWS: usize = 128;
 const CONTRACTION: usize = 16;
 const COLUMNS: usize = 32;
+const LOOP_ITERATIONS: usize = 7;
 
 /// A projected matrix in the enclosing kernel trace.
 type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
@@ -208,7 +210,7 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     }
 }
 
-/// Compile and reload one native product before checking it on successive inputs.
+/// Compile and reload a native matrix kernel before checking it on the device.
 fn compile_product(
     runner: &DeviceRunner,
     name: &str,
@@ -256,7 +258,7 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
     }
 }
 
-/// Each product reads whole inputs and writes one result.
+/// Give each matrix kernel read-only inputs and one write-only result.
 fn product_call(sample: &Sample) -> KernelCallOperation {
     let mut parameters = sample
         .inputs()
@@ -298,19 +300,23 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
 
         let state = vec![context.scalar::<i64>(0)?, limit.read()?, accumulator, operand, first.clone(), second.clone()];
         let results = context.while_loop(
-            4,
+            LOOP_ITERATIONS,
             state,
             |_, state| state[0].less_than(&state[1]),
             |body, mut state| {
-                let [_, _, accumulator, left, first, second] = state.as_slice() else { unreachable!() };
+                let [index, _, accumulator, left, first, second] = state.as_slice() else { unreachable!() };
+                let indices = [index.clone(), body.scalar::<i64>(0)?];
+                let first = body.tile_load(first, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
                 let product = TmemOperation::MmaFromTmem { accumulate: true };
-                issue_and_wait(product, &[left.clone(), first.read()?, accumulator.clone()])?;
+                issue_and_wait(product, &[left.clone(), first, accumulator.clone()])?;
 
                 let sum = body
                     .bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(accumulator))?
                     .remove(0);
                 body.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[sum.add(&sum)?, accumulator.clone()])?;
-                issue_and_wait(product, &[left.clone(), second.read()?, accumulator.clone()])?;
+
+                let second = body.tile_load(second, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
+                issue_and_wait(product, &[left.clone(), second, accumulator.clone()])?;
 
                 state[0] = state[0].add(&body.scalar::<i64>(1)?)?;
                 Ok(state)
@@ -327,31 +333,36 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
     .unwrap()
 }
 
-/// The first product copies the left matrix and the second subtracts its columns rotated by one. All values are small
-/// integers, so every intermediate sum is exact in `F32`.
+/// Different column rotations in each iteration expose stale tiles after a slot wraps. The first product rotates by the
+/// iteration number and the second subtracts a rotation by one more column. All sums are exact integers in `F32`.
 fn loop_sample(limit: i64) -> Sample {
     let left = (0..ROWS * COLUMNS).map(|i| bf16::from_f32((i % 251) as f32 - 125.0)).collect::<Vec<_>>();
-    let mut first = vec![bf16::ZERO; COLUMNS * COLUMNS];
+    let rows = LOOP_ITERATIONS * COLUMNS;
+    let mut first = vec![bf16::ZERO; rows * COLUMNS];
     let mut second = first.clone();
-    for column in 0..COLUMNS {
-        first[column * COLUMNS + column] = bf16::ONE;
-        second[(column + 1) % COLUMNS * COLUMNS + column] = -bf16::ONE;
+    for iteration in 0..LOOP_ITERATIONS {
+        let offset = iteration * COLUMNS * COLUMNS;
+        for column in 0..COLUMNS {
+            first[offset + (column + iteration) % COLUMNS * COLUMNS + column] = bf16::ONE;
+            second[offset + (column + iteration + 1) % COLUMNS * COLUMNS + column] = -bf16::ONE;
+        }
     }
 
     let initial = (1..=ROWS * COLUMNS).map(|i| i as f32).collect::<Vec<_>>();
     let mut expected = initial.clone();
-    for _ in 0..limit {
+    for iteration in 0..limit.clamp(0, LOOP_ITERATIONS as i64) as usize {
         for (row, input) in expected.chunks_exact_mut(COLUMNS).zip(left.chunks_exact(COLUMNS)) {
             for (column, sum) in row.iter_mut().enumerate() {
-                *sum = 2.0 * (*sum + input[column].to_f32()) - input[(column + 1) % COLUMNS].to_f32();
+                let index = (column + iteration) % COLUMNS;
+                *sum = 2.0 * (*sum + input[index].to_f32()) - input[(index + 1) % COLUMNS].to_f32();
             }
         }
     }
 
     let inputs = vec![
         Array::matrix(ROWS, COLUMNS, left).unwrap(),
-        Array::matrix(COLUMNS, COLUMNS, first).unwrap(),
-        Array::matrix(COLUMNS, COLUMNS, second).unwrap(),
+        Array::matrix(rows, COLUMNS, first).unwrap(),
+        Array::matrix(rows, COLUMNS, second).unwrap(),
         Array::matrix(ROWS, COLUMNS, initial).unwrap(),
         Array::scalar(limit).unwrap(),
     ];
@@ -466,17 +477,66 @@ fn scaled_sample(scale_type: DataType, mixed: bool) -> Sample {
 }
 
 #[test]
+#[ignore = "requires a CUDA 13 device with 225 KiB of shared memory per block"]
+fn test_dynamic_shared_memory_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        // Two shared arrays of 28,800 `F32` elements require exactly 225 KiB. The transpose exchanges data across
+        // threads and exercises the end of both allocations.
+        let bytes = 225 * 1024;
+        let target = runner.mosaic_target().with_maximum_shared_memory_bytes(bytes).unwrap();
+        let input = Array::matrix(192, 150, (0..28_800).map(|index| index as f32).collect()).unwrap();
+        let expected = input.matrix_transpose().unwrap();
+        let sample = Sample::new(vec![input], vec![expected]);
+        let definition = KernelDefinition::<GpuOperation>::trace(product_call(&sample), |(references, _)| {
+            let input = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+            references[1].write(input.matrix_transpose()?.value())
+        })
+        .unwrap();
+
+        let schedule = KernelSchedule::default();
+        let compiled =
+            Compiler.compile(&definition.verify().unwrap(), &target, &Options::default(), &schedule).unwrap();
+        assert_eq!(compiled.shared_memory_bytes(), bytes);
+
+        let program = compile_product(runner, "transpose", &definition, target, schedule);
+        check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for dynamic shared memory");
+}
+
+#[test]
 #[ignore = "requires a CUDA 13 device with tensor memory"]
 fn test_tensor_memory_loop_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
-        let samples = [0, 1, 3].map(loop_sample);
+        let target = runner
+            .mosaic_target()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(64 * 1024)
+            .unwrap();
+        let samples = [-1, 0, 1, 3, 7, 8].map(loop_sample);
         let definition = loop_product(&samples[0]);
-        let program = compile_product(runner, "loop", &definition, target, KernelSchedule::default());
+        let kernel = definition.verify().unwrap();
+        for stages in [1, 3] {
+            let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+            if stages > 1 {
+                let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
+                report.require_applied("pipeline_stages").unwrap();
+                let copies = report
+                    .settings()
+                    .values()
+                    .filter(|setting| matches!(setting, KernelSetting::Applied(name) if name == "cp.async"))
+                    .count();
+                assert_eq!(copies, 2);
+            }
 
-        for sample in samples {
-            check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+            let program = compile_product(runner, "loop", &definition, target.clone(), schedule);
+            for sample in &samples {
+                check_product(&program, &program.upload_inputs(sample.inputs()), sample);
+            }
         }
         launched = true;
     });

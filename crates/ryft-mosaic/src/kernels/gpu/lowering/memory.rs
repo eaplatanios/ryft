@@ -17,13 +17,14 @@ use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, AsyncCopyOperation, Grid, KernelExtension, KernelOperation, KernelParameter,
     KernelParameterAccess, VerifiedKernel,
 };
-use ryft_mlir::dialects::{arith, llvm, nvgpu, nvvm};
-use ryft_mlir::{Attribute, Block, DetachedBlock};
+use ryft_mlir::dialects::{arith, llvm, memref, nvgpu, nvvm, scf};
+use ryft_mlir::{Attribute, Block, DetachedBlock, TypeRef, UnknownLocationRef};
 
-use crate::kernels::gpu::lowering::module::TMA_DESCRIPTOR_BYTES;
+use crate::kernels::gpu::lowering::module::{TMA_DESCRIPTOR_BYTES, memref_type};
+use crate::kernels::gpu::lowering::pipeline::{Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::validation::validate_array;
 use crate::kernels::gpu::lowering::{
-    KernelValue, Lowered, Lowering, Participants, Reference, Storage, append, element_count,
+    Buffer, KernelValue, Lowered, Lowering, Participants, Reference, Storage, append, element_count,
     is_whole_reference_transforms, is_whole_slice, shape,
 };
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
@@ -74,22 +75,23 @@ impl<'c, 't> Lowering<'c, 't> {
     /// destination remains reserved even for aliases and dynamic selections. Deferred tile views and additive updates
     /// rely on the portable verifier's reservation checks.
     pub(super) fn record_copy_read(&mut self, reference: &Reference<'c, 't>) -> Result<(), Error> {
-        let value = reference.buffer.owner;
-        if !self.copy_destinations.contains(&value) {
+        if !self.copy_destinations.contains(&reference.buffer.owner) {
             return Ok(());
         }
 
-        let shape = shape(&reference.buffer.r#type)?;
-        let axes = shape.into_iter().map(|size| ArraySliceAxis::new(0, size, 1)).collect();
+        self.record_tile_read(&reference.buffer, element_count(&reference.shape))
+    }
+
+    /// Reserves the whole copied tile for the threads participating in a read of `count` elements.
+    fn record_tile_read(&mut self, tile: &Buffer<'c, 't>, count: usize) -> Result<(), Error> {
+        let axes = shape(&tile.r#type)?.into_iter().map(|size| ArraySliceAxis::new(0, size, 1)).collect();
         let event = SynchronizationEvent::Access {
-            value,
+            value: tile.owner,
             transform: ArrayReferenceTransform::Slice { axes },
             mode: ReferenceAccessMode::Read,
         };
 
         let participants = self.synchronization[0].participants().get();
-
-        let count = element_count(&reference.shape);
         if count >= participants as usize {
             return self.record_uniform_synchronization(event);
         }
@@ -189,8 +191,60 @@ impl<'c, 't> Lowering<'c, 't> {
             self.wait_groups(block, self.copy_depth - 1)?;
         }
 
+        self.copy_vectors(block, source, destination, width, matrix_producers)?;
+
+        if !count.is_multiple_of(width) {
+            // Do not round the physical read up to another pair. The same publication barrier that follows the wait
+            // makes this disjoint scalar write visible to all consumers.
+            for (owner, transform, mode) in [
+                (source.buffer.owner, copy_element(count - 1, from, 1), ReferenceAccessMode::Read),
+                (destination.buffer.owner, copy_element(count - 1, to, 1), ReferenceAccessMode::Write),
+            ] {
+                self.record_synchronization(None, 0, SynchronizationEvent::Access { value: owner, transform, mode })?;
+            }
+
+            self.with_participants(block, Participants::FirstThread, |lowering, body| {
+                let index = lowering.index(body, count - 1)?;
+                let (source_offset, _) = lowering.address(body, source, index)?;
+                let (destination_offset, _) = lowering.address(body, destination, index)?;
+                let value = lowering.load(body, &source.buffer, source_offset)?;
+                lowering.store(body, &destination.buffer, destination_offset, value)
+            })?;
+        }
+
+        if transfers == 0 {
+            // A purely scalar selection needs publication at its lexical wait, but no hardware group.
+            return Ok(CopyToken::Group(token));
+        }
+
+        // Commit outside the strided loop, including on threads with no copies. PTX `commit_group` captures every
+        // preceding uncommitted transfer in the issuing thread.
+        self.record_uniform_synchronization(SynchronizationEvent::CommitGroup)?;
+        let group = append(block, nvgpu::device_async_create_group(&[], self.location)?)?;
+        self.copy_groups.push((token, group));
+
+        Ok(CopyToken::Group(token))
+    }
+
+    /// Issues the aligned part of a transfer. The caller chooses which transfers to commit as a group.
+    fn copy_vectors(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        destination: &Reference<'c, 't>,
+        width: usize,
+        producers: Option<u32>,
+    ) -> Result<(), Error> {
+        let Some(ArrayReferenceTransform::Slice { axes: from }) = source.static_transform.as_ref() else {
+            unreachable!()
+        };
+        let Some(ArrayReferenceTransform::Slice { axes: to }) = destination.static_transform.as_ref() else {
+            unreachable!()
+        };
+
+        let transfers = element_count(&source.shape) / width;
         let participants = self.synchronization[0].participants().get();
-        let producers = matrix_producers.unwrap_or(participants);
+        let producers = producers.unwrap_or(participants);
         let start = participants - producers;
         for thread in start..participants {
             for index in ((thread - start) as usize..transfers).step_by(producers as usize) {
@@ -248,37 +302,100 @@ impl<'c, 't> Lowering<'c, 't> {
             })?;
         }
 
-        if !count.is_multiple_of(width) {
-            // Do not round the physical read up to another pair. The same publication barrier that
-            // follows the wait makes this disjoint scalar write visible to all consumers.
-            for (owner, transform, mode) in [
-                (source.buffer.owner, copy_element(count - 1, from, 1), ReferenceAccessMode::Read),
-                (destination.buffer.owner, copy_element(count - 1, to, 1), ReferenceAccessMode::Write),
-            ] {
-                self.record_synchronization(None, 0, SynchronizationEvent::Access { value: owner, transform, mode })?;
-            }
+        Ok(())
+    }
 
-            self.with_participants(block, Participants::FirstThread, |lowering, body| {
-                let index = lowering.index(body, count - 1)?;
-                let (source_offset, _) = lowering.address(body, source, index)?;
-                let (destination_offset, _) = lowering.address(body, destination, index)?;
-                let value = lowering.load(body, &source.buffer, source_offset)?;
-                lowering.store(body, &destination.buffer, destination_offset, value)
-            })?;
+    /// Issues one copy group for a future iteration. Empty groups keep the wait depth constant in a short loop and at
+    /// its tail. The guard encloses the address computation as well as the transfer.
+    pub(super) fn issue_pipeline(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
+        carries: &[Lowered<'c, 't>],
+        index: KernelValue<'c, 't>,
+        upper: KernelValue<'c, 't>,
+        distance: usize,
+    ) -> Result<(), Error> {
+        let distance_value = self.index(block, distance)?;
+        let future = append(block, arith::addi(index, distance_value, self.location)?)?;
+        let active = append(
+            block,
+            arith::cmpi(future, upper, arith::IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
+        )?;
+
+        let mut issue = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+        for load in pipeline.loads() {
+            let parent = self.current_instruction.replace(load.instruction());
+            let starts = self.pipeline_starts(&mut issue, load, carries, future)?;
+            let dimensions = shape(load.tile())?;
+            let mut source = self.window(&mut issue, carries[load.source()].reference(), &starts, &dimensions)?;
+            let tile = self.pipeline_slot(&mut issue, load, pipeline.stages(), future)?;
+            let mut destination = self.reference(&mut issue, tile)?;
+
+            // The source is immutable, so tile zero represents every verified address. Simulate one full ring with the
+            // current tile at slot zero. Subsequent iterations rotate the same disjoint ranges.
+            source.static_transform = destination.static_transform.clone();
+            let Some(ArrayReferenceTransform::Slice { axes }) = &mut destination.static_transform else {
+                unreachable!()
+            };
+            axes[0] = ArraySliceAxis::new(distance * dimensions[0], dimensions[0], 1);
+            self.copy_vectors(&mut issue, &source, &destination, load.width(), None)?;
+            self.current_instruction = parent;
         }
 
-        if transfers == 0 {
-            // A purely scalar selection needs publication at its lexical wait, but no hardware group.
-            return Ok(CopyToken::Group(token));
-        }
+        issue.append_operation(scf::r#yield(&[], self.location)?)?;
+        block.append_operation(scf::r#if(active, &[], issue.try_into()?, None, self.location)?)?;
 
-        // Commit outside the strided loop, including on threads with no copies. PTX `commit_group` captures every
-        // preceding uncommitted transfer in the issuing thread.
         self.record_uniform_synchronization(SynchronizationEvent::CommitGroup)?;
-        let group = append(block, nvgpu::device_async_create_group(&[], self.location)?)?;
-        self.copy_groups.push((token, group));
 
-        Ok(CopyToken::Group(token))
+        block.append_operation(nvvm::cp_async_commit_group(&[], &[], &[], false, self.location)?)?;
+
+        Ok(())
+    }
+
+    /// Waits for the prefix through the current tile and publishes it to all readers. A final wait with depth zero also
+    /// drains any empty groups committed outside the runtime range.
+    pub(super) fn wait_pipeline(&mut self, block: &mut DetachedBlock<'c, 't>, remaining: usize) -> Result<(), Error> {
+        let depth = self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(32), remaining as i64);
+        self.record_uniform_synchronization(SynchronizationEvent::WaitGroup { remaining })?;
+        block.append_operation(nvvm::cp_async_wait_group(&[], &[], &[("n", depth.as_ref())], false, self.location)?)?;
+        self.pipeline_groups = remaining;
+        self.barrier(block)
+    }
+
+    /// Returns a typed view of a single tile in the shared byte buffer reserved for this load.
+    fn pipeline_slot(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        load: &PipelineLoad,
+        stages: usize,
+        index: KernelValue<'c, 't>,
+    ) -> Result<Buffer<'c, 't>, Error> {
+        let owner = load.output();
+        let ring = self.storage[&owner].memref();
+        let count = self.index(block, stages)?;
+        let slot = append(block, arith::remui(index, count, self.location)?)?;
+        let bytes = self.index(block, ArrayAddressing::new(load.tile().clone())?.storage_byte_len())?;
+        let offset = append(block, arith::muli(slot, bytes, self.location)?)?;
+        let (tile, _) = memref_type(self.mlir_context, load.tile(), true)?;
+        let view = append(block, memref::view(ring, offset, &[], tile, self.location)?)?;
+        Ok(Buffer { owner, storage: Storage::Shared(view), r#type: load.tile().clone() })
+    }
+
+    /// Binds the current tiles after all future copies have taken their addresses from the full rings. Each planned
+    /// body has a single caller, so no other region needs those bindings.
+    pub(super) fn pipeline_inputs(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
+        index: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        for load in pipeline.loads() {
+            let tile = self.pipeline_slot(block, load, pipeline.stages(), index)?;
+            self.record_tile_read(&tile, tile.r#type.element_count()?.unwrap())?;
+            self.storage.insert(tile.owner, tile);
+        }
+        Ok(())
     }
 
     /// Orders each thread's shared memory accesses before the asynchronous proxy reads or reuses the tile.
@@ -842,11 +959,11 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Module, Operation, Type, Value};
 
-    use crate::kernels::gpu::Compiler;
     use crate::kernels::gpu::lowering::tests::{assert_serializes, lowering, rejection, render_module, tma_definition};
-    use crate::kernels::gpu::lowering::{Buffer, Plan, module};
+    use crate::kernels::gpu::lowering::{Buffer, Plan, SharedMemory, module};
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
     use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::{Compiler, STATIC_SHARED_MEMORY_BYTES};
 
     use super::*;
 
@@ -862,9 +979,9 @@ mod tests {
         ) -> Result<(), Error>,
     ) -> Result<Module<'c, 't>, Error> {
         let r#type = ArrayType::new_static(DataType::F32, [if tma { 128 } else { 3 }]);
-        let mut shared_types = vec![r#type.clone()];
+        let mut buffers = vec![(r#type.clone(), if tma { 128 } else { 16 })];
         if tma {
-            shared_types.push(ArrayType::scalar(DataType::U64));
+            buffers.push((ArrayType::scalar(DataType::U64), 16));
         }
 
         module::build(
@@ -872,8 +989,7 @@ mod tests {
             &Target::new(9, 0)?,
             "copy",
             &[(0, r#type.clone())],
-            &shared_types,
-            if tma { &[128, 16] } else { &[16] },
+            &SharedMemory::new(buffers, STATIC_SHARED_MEMORY_BYTES)?,
             if tma { &[0] } else { &[] },
             [1, 1, 1],
             |block, globals, shared, descriptors| {

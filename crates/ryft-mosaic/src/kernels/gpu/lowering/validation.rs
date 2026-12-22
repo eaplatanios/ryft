@@ -28,10 +28,10 @@ use crate::kernels::gpu::lowering::dimensions::validate_dimension;
 use crate::kernels::gpu::lowering::memory::{
     plan_tma_copies, validate_async_copies, validate_copy, validate_copy_source, validate_source_window,
 };
-use crate::kernels::gpu::lowering::{MatrixPlan, Plan, arrays, copy_depth, mma, shape, tmem};
+use crate::kernels::gpu::lowering::{MatrixPlan, Plan, SharedMemory, arrays, copy_depth, mma, pipeline, shape, tmem};
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
-use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS, Mma, Options, Target};
+use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS, Mma, Options, STATIC_SHARED_MEMORY_BYTES, Target};
 
 impl Plan {
     /// Plans storage and scheduling before module construction or a cache lookup. Checks source support, compilation
@@ -114,10 +114,12 @@ impl Plan {
         let mut plan = Self {
             storage: Vec::new(),
             counted_loops: HashMap::new(),
+            pipelines: HashMap::new(),
+            pipeline_loads: HashMap::new(),
             accumulators: HashMap::new(),
             buffer_types,
             buffer_indices,
-            shared_memory_bytes: 0,
+            shared_memory: SharedMemory::default(),
             grid_extents: logical.grid().static_extents().unwrap(),
             parallel_count,
             tma_copies: Vec::new(),
@@ -142,7 +144,12 @@ impl Plan {
         plan.instruction_scratch.retain(|(id, _)| !plan.matrix.transports.contains_key(id));
 
         let maximum = schedule.maximum_scratch_bytes().unwrap_or(usize::MAX).min(target.maximum_shared_memory_bytes());
-        plan.shared_memory_bytes = plan.validate_shared_memory(maximum)?;
+        let storage = plan.storage.iter().map(|(owner, r#type)| {
+            let alignment = if plan.tma_copies.iter().any(|copy| copy.destination() == *owner) { 128 } else { 16 };
+            (r#type.clone(), alignment)
+        });
+        let scratch = plan.instruction_scratch.iter().flat_map(|(_, types)| types).map(|r#type| (r#type.clone(), 256));
+        plan.shared_memory = SharedMemory::new(storage.chain(scratch).collect(), maximum)?;
 
         if (!options.tma() || !plan.matrix.prefetches.is_empty()) && copy_depth(schedule) > MAXIMUM_COPY_GROUPS {
             return Err(Error::CopyDepth);
@@ -160,14 +167,14 @@ impl Plan {
         Ok(plan)
     }
 
-    /// Returns shared array types and byte alignments in launch argument order.
-    pub(super) fn shared_layout(&self) -> impl Iterator<Item = (&ArrayType, usize)> {
-        let storage = self.storage.iter().map(|(owner, r#type)| {
-            let alignment = if self.tma_copies.iter().any(|copy| copy.destination() == *owner) { 128 } else { 16 };
-            (r#type, alignment)
-        });
-        let scratch = self.instruction_scratch.iter().flat_map(|(_, types)| types).map(|r#type| (r#type, 256));
-        storage.chain(scratch)
+    /// Returns the deepest copy pipeline used by this kernel, or zero for ordinary loops.
+    pub(crate) fn pipeline_stages(&self) -> usize {
+        self.pipelines.values().map(|pipeline| pipeline.stages()).max().unwrap_or(0)
+    }
+
+    /// Returns the decision for a loop tile load when the caller requested lookahead.
+    pub(crate) fn pipelines_load(&self, id: InstructionId) -> Option<bool> {
+        self.pipeline_loads.get(&id).copied()
     }
 
     /// Returns the snapshots that use copy groups even when TMA handles explicit copies.
@@ -225,7 +232,7 @@ impl Plan {
         let body = kernel.definition().body();
         let mut loop_bodies = vec![false; body.regions().len()];
         let mut uses = vec![0usize; body.regions().len()];
-        let mut counted = vec![None; body.regions().len()];
+        let mut loops = Vec::new();
         for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
             if let Some(operation) = tmem_operation(instruction) {
                 if !self.uses_tmem {
@@ -246,10 +253,54 @@ impl Plan {
 
             if matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
                 loop_bodies[instruction.regions()[1].index()] = true;
-                if let Some((position, range)) = kernel.counted_loop(id) {
-                    self.counted_loops.insert(id, (position, range));
+                loops.push((id, instruction));
+            }
+        }
+
+        // The loop owns the full copy queue. Only a single caller can establish the physical source and counter.
+        let stages = schedule.pipeline_stages().map_or(1, |stages| stages.get());
+        let mut counted = vec![None; body.regions().len()];
+        for (id, instruction) in loops {
+            let region = instruction.regions()[1];
+            let bounds = if stages > 1
+                && target.blocks_per_cluster() == 1
+                && id.region() == body.entry_region_ref().id()
+                && uses[region.index()] == 1
+                && let Some(pipeline) = pipeline::plan_loop(kernel, id, stages)
+            {
+                let bounds = (pipeline.counter(), pipeline.range());
+                self.pipelines.insert(region, pipeline);
+                Some(bounds)
+            } else {
+                kernel.counted_loop(id)
+            };
+
+            if let Some((position, range)) = bounds {
+                self.counted_loops.insert(id, (position, range));
+                for nested in instruction.regions() {
+                    counted[nested.index()] = Some(position);
+                }
+            }
+        }
+
+        // Include ordinary loads in nested branches in the report. The arena stores each region before its callers,
+        // so a reverse pass visits each caller before propagating loop membership to its children.
+        if stages > 1 {
+            let mut in_loop = loop_bodies.clone();
+            for index in (0..in_loop.len()).rev() {
+                if !in_loop[index] {
+                    continue;
+                }
+
+                let region = body.region_ref(RegionId::new(index))?;
+                for (position, instruction) in region.instructions().iter().enumerate() {
                     for nested in instruction.regions() {
-                        counted[nested.index()] = Some(position);
+                        in_loop[nested.index()] = true;
+                    }
+
+                    if matches!(instruction.operation(), KernelOperation::TileLoad(_)) {
+                        let id = InstructionId::new(region.id(), position);
+                        self.pipeline_loads.insert(id, false);
                     }
                 }
             }
@@ -257,7 +308,7 @@ impl Plan {
 
         let mut unreleased = None;
         if self.uses_tmem {
-            unreleased = plan_tensor_allocations(kernel, target, &uses, &mut self.matrix)?;
+            unreleased = plan_tensor_allocations(kernel, target, &uses, &self.counted_loops, &mut self.matrix)?;
             plan_matrix_parameters(kernel, target, &mut self.matrix);
         }
 
@@ -288,7 +339,19 @@ impl Plan {
                 )?;
             }
 
-            let skip_storage = omitted_storage(kernel, region, loop_bodies[region_index]);
+            let mut skip_storage = omitted_storage(kernel, region, loop_bodies[region_index]);
+            if let Some(pipeline) = self.pipelines.get(&region.id()) {
+                for load in pipeline.loads() {
+                    let bytes = ArrayAddressing::new(load.tile().clone())?.storage_byte_len();
+                    let size = bytes.checked_mul(pipeline.stages()).ok_or_else(|| Error::Invalid {
+                        message: "loop copy storage exceeds the native address range".to_owned(),
+                    })?;
+                    self.storage.push((load.output(), ArrayType::new_static(DataType::U8, [size])));
+                    self.pipeline_loads.insert(load.instruction(), true);
+                    skip_storage[load.output().atom().index()] = true;
+                }
+            }
+
             for (atom_index, atom) in region.atoms().iter().enumerate() {
                 let atom_type = atom.r#type();
                 if let ArrayIrType::Array(r#type) = atom_type.as_ref() {
@@ -409,15 +472,22 @@ impl Plan {
 
         Ok(())
     }
+}
 
-    /// Counts the complete layout so a rejected kernel reports the budget needed to admit it.
-    fn validate_shared_memory(&self, maximum: usize) -> Result<usize, Error> {
+impl SharedMemory {
+    /// Computes the byte budget and, for a dynamic allocation, the byte offset of each shared buffer.
+    pub(super) fn new(buffers: Vec<(ArrayType, usize)>, maximum: usize) -> Result<Self, Error> {
         let mut required = 0usize;
-        for (r#type, alignment) in self.shared_layout() {
-            let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
+        for &(ref r#type, alignment) in &buffers {
+            if !matches!(alignment, 16 | 128 | 256) {
+                return Err(Error::Invalid {
+                    message: "shared memory alignment must be 16, 128, or 256 bytes".to_owned(),
+                });
+            }
 
             // Outlining can reorder globals. After rounding each allocation up to its own alignment, the preceding end
             // is always a multiple of 16, so the worst remaining gap is the new alignment minus 16 bytes.
+            let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
             required = bytes
                 .checked_next_multiple_of(alignment)
                 .and_then(|rounded| rounded.checked_add(alignment - 16))
@@ -425,11 +495,31 @@ impl Plan {
                 .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
         }
 
+        let mut offsets = Vec::new();
+        if required > STATIC_SHARED_MEMORY_BYTES {
+            // Dynamic views have fixed offsets. NVVM guarantees a 16-byte aligned base, so a stronger alignment needs
+            // padding only once, before the first view.
+            required = 0;
+            let mut base_alignment = 16;
+            for &(ref r#type, alignment) in &buffers {
+                base_alignment = base_alignment.max(alignment);
+                let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
+                let offset = required
+                    .checked_next_multiple_of(alignment)
+                    .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
+                offsets.push(offset);
+                required = offset.checked_add(bytes).ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
+            }
+            required = required
+                .checked_add(base_alignment - 16)
+                .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
+        }
+
         if required > maximum {
             return Err(Error::SharedMemory { required, maximum });
         }
 
-        Ok(required)
+        Ok(Self { buffers, offsets, bytes: required })
     }
 }
 
@@ -449,9 +539,9 @@ pub(super) fn overlaps_tensor_memory<Extension: KernelExtension + Into<GpuOperat
         && commit.inputs() == wait.inputs()
 }
 
-/// Returns whether a literal has the scalar `I64` type used for uniform indices.
+/// Returns whether a literal has one of the scalar types used for uniform indices.
 pub(super) fn index_literal(value: &Array) -> bool {
-    value.r#type().data_type() == DataType::I64 && value.r#type().rank() == 0
+    matches!(value.r#type().data_type(), DataType::I64 | DataType::U32) && value.r#type().rank() == 0
 }
 
 /// Returns the flat element count after checking the native layout and index limits without constructing MLIR.
@@ -872,6 +962,7 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
     kernel: &VerifiedKernel<'_, Extension>,
     target: &Target,
     uses: &[usize],
+    counted_loops: &HashMap<InstructionId, (usize, Range<usize>)>,
     matrix: &mut MatrixPlan,
 ) -> Result<Option<InstructionId>, Error> {
     let entry = kernel.definition().body().entry_region_ref();
@@ -882,7 +973,8 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
         .zip(grid.static_extents().unwrap())
         .any(|(axis, extent)| axis.execution() == GridExecution::Sequential && extent > 1);
 
-    let mut live = HashMap::new();
+    // At most 16 allocations of at least 32 columns fit. Keep them in execution order across region boundaries.
+    let mut live = Vec::new();
     let mut aliases = HashMap::new();
     let mut previous_columns = None;
     let mut regions = HashSet::new();
@@ -906,7 +998,7 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
                 let mut carried = HashSet::new();
                 for (position, &input) in instruction.inputs().iter().enumerate() {
                     let allocation = owner(input, &aliases);
-                    if !live.contains_key(&allocation) {
+                    if !live.iter().any(|&(value, _)| value == allocation) {
                         continue;
                     }
                     if uses[body.id().index()] != 1 {
@@ -930,9 +1022,10 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
                 }
 
                 if uses[body.id().index()] == 1 {
-                    let repeats = operation.iteration_bound().is_some_and(|bound| bound > 1);
+                    let iterations =
+                        counted_loops.get(&id).map_or(operation.iteration_bound().unwrap(), |(_, range)| range.len());
                     pending.push((region, index + 1, sequence));
-                    pending.push((body, 0, sequence.or(repeats.then_some(body.id()))));
+                    pending.push((body, 0, sequence.or((iterations > 1).then_some(body.id()))));
                     break;
                 }
                 continue;
@@ -955,7 +1048,8 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
                         .map_err(|error| error.at_instruction(id, instruction.provenance()))?
                 }
                 TmemOperation::Release => {
-                    live.remove(&owner(instruction.inputs()[0], &aliases));
+                    let allocation = owner(instruction.inputs()[0], &aliases);
+                    live.retain(|&(value, _)| value != allocation);
                     continue;
                 }
                 _ => continue,
@@ -973,8 +1067,8 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
             }
             previous_columns = Some((columns, sequence));
             matrix.columns.insert(result, columns);
-            live.insert(result, id);
-            if live.keys().map(|value| matrix.columns[value]).sum::<usize>() > 512 {
+            live.push((result, id));
+            if live.iter().map(|(value, _)| matrix.columns[value]).sum::<usize>() > 512 {
                 return Err(unsupported("live tensor memory allocations exceed 512 columns per CTA"));
             }
         }
@@ -1007,7 +1101,7 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
         matrix.columns.insert(alias, matrix.columns[&owner]);
     }
 
-    Ok(live.values().min().copied())
+    Ok(live.first().map(|&(_, id)| id))
 }
 
 /// Plans address slots, shared transports and completion barriers. Each loop iteration must drain its own operations.
@@ -1335,7 +1429,7 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
     }
 }
 
-/// Identifies scalar `I64` expressions that can remain in SSA. Literals, induction variables and dimension values agree
+/// Identifies scalar index expressions that can remain in SSA. Literals, induction variables and dimension values agree
 /// across the block, so indexing with them needs no shared stores or barriers.
 fn uniform_indices<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -1544,12 +1638,12 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArraySliceAxis, AssertOperation, CastOperation, ComparisonDirection, ConditionOperation, ConstantOperation,
-        Context, Dimension, DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType,
-        DimensionValue, DimensionVariable, EffectClasses, ExpOperation, FillLikeOperation, GuardOperation, Layout,
-        LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType, NestedTracingContext, Placeholder, ProgramBuilder,
-        ProgramError, ProvenanceScope, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
-        ReferenceWriteOperation, Shape, Sharding, TiledLayout,
+        Add, ArraySliceAxis, AssertOperation, CastOperation, Compare, ComparisonDirection, ConditionOperation,
+        ConstantOperation, Context, Dimension, DimensionBounds, DimensionFromScalarOperation,
+        DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, EffectClasses, ExpOperation,
+        FillLikeOperation, GuardOperation, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType,
+        NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ProvenanceScope, ReferenceAtomicAddUpdate,
+        ReferenceRead, ReferenceWrite, ReferenceWriteOperation, Shape, Sharding, TiledLayout,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
@@ -1598,8 +1692,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Copies the scales and optionally decodes a dimension while the copy is pending. Omit the release to test how the
-    /// compiler locates an allocation still live on exit.
+    /// Copies the scales and optionally decodes a dimension while the copy is pending. Omitting the release leaves
+    /// allocations live in both the entry region and a loop body.
     fn scale_definition(
         data_type: DataType,
         release: bool,
@@ -1632,6 +1726,17 @@ mod tests {
             context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
             if release {
                 context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[destination])?;
+            } else {
+                // The body has a lower region ID even though its allocation comes second.
+                context.for_loop(0..1, vec![references[0].clone()], |index, state| {
+                    let body = index.context();
+                    let local = body.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
+                    let copy =
+                        body.bind(Extension(Tmem(TmemOperation::CopyScales)), vec![], &[state[0].read()?, local])?;
+                    body.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &copy)?;
+                    body.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &copy)?;
+                    Ok(state)
+                })?;
             }
             Ok(())
         })
@@ -1783,7 +1888,7 @@ mod tests {
         assert_eq!(plan.buffer_indices, [1]);
         assert!(plan.grid_extents.is_empty());
         assert_eq!(plan.storage, [(snapshot, scalar)]);
-        assert_eq!(plan.shared_memory_bytes, 16);
+        assert_eq!(plan.shared_memory.bytes, 16);
 
         assert!(matches!(
             Plan::new(&kernel, &target, &options, &schedule.with_maximum_scratch_bytes(15)),
@@ -1890,7 +1995,7 @@ mod tests {
         let options = Options::default().with_tma(true);
         let plan = Plan::new(&kernel, &Target::new(12, 1).unwrap(), &options, &KernelSchedule::default()).unwrap();
         assert_eq!(plan.tma_copies.len(), 1);
-        assert_eq!(plan.shared_memory_bytes, 384);
+        assert_eq!(plan.shared_memory.bytes, 384);
         assert_eq!(
             plan.storage,
             [
@@ -1898,7 +2003,7 @@ mod tests {
                 (plan.tma_copies[0].token(), ArrayType::scalar(DataType::U64)),
             ],
         );
-        assert_eq!(plan.shared_layout().map(|(_, alignment)| alignment).collect::<Vec<_>>(), [128, 16]);
+        assert_eq!(plan.shared_memory.buffers.iter().map(|&(_, alignment)| alignment).collect::<Vec<_>>(), [128, 16]);
 
         assert!(matches!(
             Plan::new(
@@ -1918,7 +2023,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert!(plan.uses_tmem);
-        assert_eq!(plan.shared_memory_bytes, 32);
+        assert_eq!(plan.shared_memory.bytes, 32);
         assert_eq!(
             plan.storage.iter().map(|(_, value)| value.clone()).collect::<Vec<_>>(),
             vec![ArrayType::scalar(DataType::U32), ArrayType::scalar(DataType::U32)],
@@ -1975,15 +2080,19 @@ mod tests {
                 let context = references[0].context();
                 let allocate = TmemOperation::Allocate { rows: 128, columns: outer };
                 let allocation = context.bind(Extension(Tmem(allocate)), vec![], &[])?;
-                context.for_loop(0..iterations, vec![], |index, state| {
-                    let body = index.context();
-                    for columns in [64, 32] {
-                        let allocate = TmemOperation::Allocate { rows: 128, columns };
-                        let local = body.bind(Extension(Tmem(allocate)), vec![], &[])?;
-                        body.bind(Extension(Tmem(TmemOperation::Release)), vec![], &local)?;
-                    }
-                    Ok(state)
-                })?;
+                context.while_loop(
+                    4,
+                    vec![context.scalar::<i64>(0)?],
+                    |condition, state| state[0].less_than(&condition.scalar::<i64>(iterations)?),
+                    |body, state| {
+                        for columns in [64, 32] {
+                            let allocate = TmemOperation::Allocate { rows: 128, columns };
+                            let local = body.bind(Extension(Tmem(allocate)), vec![], &[])?;
+                            body.bind(Extension(Tmem(TmemOperation::Release)), vec![], &local)?;
+                        }
+                        Ok(vec![state[0].add(&body.scalar::<i64>(1)?)?])
+                    },
+                )?;
                 context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &allocation)?;
                 Ok(())
             })
@@ -1992,7 +2101,7 @@ mod tests {
             Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).map_err(Error::into_cause)
         };
 
-        // Decreasing widths are legal once. A second iteration would start by increasing the width again.
+        // The predicate proves one iteration despite the bound of four. A second would increase the width again.
         plan(128, 1).unwrap();
         assert!(matches!(
             plan(128, 2),
@@ -2225,7 +2334,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert!(plan.uses_tmem);
-        assert_eq!(plan.shared_memory_bytes, 912);
+        assert_eq!(plan.shared_memory.bytes, 912);
         assert_eq!(
             plan.instruction_scratch.iter().map(|(_, types)| types.clone()).collect::<Vec<_>>(),
             vec![vec![ArrayType::new_static(DataType::U8, [512])]],
@@ -2241,8 +2350,11 @@ mod tests {
 
         let signs = ArrayType::new_static(DataType::U8, [128, 1]);
         let transport = ArrayType::new_static(DataType::U8, [512]);
-        assert_eq!(plan.shared_memory_bytes, 1408);
-        assert_eq!(plan.shared_layout().map(|(_, alignment)| alignment).collect::<Vec<_>>(), [16, 16, 16, 256, 256],);
+        assert_eq!(plan.shared_memory.bytes, 1408);
+        assert_eq!(
+            plan.shared_memory.buffers.iter().map(|&(_, alignment)| alignment).collect::<Vec<_>>(),
+            [16, 16, 16, 256, 256],
+        );
         assert_eq!(
             plan.instruction_scratch.iter().map(|(_, types)| types.clone()).collect::<Vec<_>>(),
             vec![vec![signs], vec![transport]],
@@ -2317,7 +2429,7 @@ mod tests {
             Plan::new(&kernel, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(plan.grid_extents, [2, 0]);
         assert_eq!(plan.parallel_count(), 0);
-        assert_eq!(plan.shared_memory_bytes, 0);
+        assert_eq!(plan.shared_memory.bytes, 0);
     }
 
     #[test]
@@ -2442,7 +2554,16 @@ mod tests {
         // The reference read publishes its result and the checked conversion consumes that shared slot. The coordinate
         // and its scalar representation stay in registers.
         assert_eq!(drains, [true, true, false, false]);
-        assert_eq!(plan.shared_memory_bytes, 16);
+        assert_eq!(plan.shared_memory.bytes, 16);
+    }
+
+    #[test]
+    fn test_shared_memory_new_rejects_invalid_alignment() {
+        let buffers = vec![(ArrayType::scalar(DataType::F32), 32)];
+        assert!(matches!(
+            SharedMemory::new(buffers, STATIC_SHARED_MEMORY_BYTES),
+            Err(Error::Invalid { message }) if message == "shared memory alignment must be 16, 128, or 256 bytes",
+        ));
     }
 
     #[test]

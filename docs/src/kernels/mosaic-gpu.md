@@ -124,6 +124,22 @@ with `accumulate` set to `true`. Commit and wait for the product, then return bo
 load the accumulator, write it to the output and release both allocations. A false initial predicate leaves the initial
 sum intact.
 
+### Prefetching Tiles Across Iterations
+
+Suppose the right-hand side input contains seven `BF16` tiles of shape `[64, 32]`, stacked along the first axis. Load
+tile `[index, 0]` from this read-only input in the loop above. Start `index` at zero, advance it by one and stop at a
+runtime limit with an iteration bound of seven. Pass `NonZeroUsize::new(3).unwrap()` to
+`KernelSchedule::with_pipeline_stages` to request three stages. The three shared tiles occupy 12 KiB.
+
+The compiler issues copies for the first two tiles before entering the loop. In each iteration, the block issues a copy
+two iterations ahead, waits for the current tile and computes the product. All readers finish before the next copy can
+reuse that slot. Each copy checks the actual trip count before computing its source address. A limit of one reads just
+the first tile, and a limit of zero reads none.
+
+Inspect `Compiler::report` to see which loads use `cp.async`. If a tile depends on the accumulator, the compiler reports
+the source location and loads it in its original iteration. Set the stage count to one to disable prefetching across
+iterations.
+
 ## Running on a GPU
 
 The second program compiles `square_samples` for the first CUDA device and runs it. It needs Linux, a Hopper or
@@ -147,9 +163,14 @@ this guide it ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1),
 [`MosaicGpuCustomCallAdapter`](../api/ryft_mosaic/xla/struct.MosaicGpuCustomCallAdapter.html) embeds the bytecode in a
 `mosaic_gpu_v2` custom call. The CUDA PJRT plugin registers the handler for that call, so the session needs no
 additional launcher and the program contains no `unsafe` code. Ryft's XLA integration checks the device, the kernel
-identity and the native buffer layout and admits at most 48 KiB of shared memory per block. The plugin then compiles the
-bytecode to device code and launches it. In the run on the DGX Spark, the result of the program that XLA executed was a
-`mosaic_gpu_v2` custom call, so the squares that the assertion compares with the interpreter came from the GPU.
+identity and the native buffer layout. The plugin then compiles the bytecode to device code and launches it. In the run
+on the DGX Spark, the result of the program that XLA executed was a `mosaic_gpu_v2` custom call, so the squares that the
+assertion compares with the interpreter came from the GPU.
+
+For kernels that need more than 48 KiB per block, raise the target limit with `with_maximum_shared_memory_bytes`. For
+example, pass `225 * 1024` for a 225 KiB budget on a B200. XLA checks that every selected device reports at least that
+much opt-in shared memory. Devices without a reported capacity retain the 48 KiB limit. The launch requests only the
+storage required by the kernel, including alignment gaps and barriers.
 
 ## Further Examples
 

@@ -361,9 +361,14 @@ impl Operation for TmemOperation {
                     return Ok(vec![]);
                 }
 
-                if matches!(self, Self::Release)
-                    && matches!(array.data_type(), DataType::F8E8M0FNU | DataType::F8E4M3FN)
+                if !matches!(self, Self::Load) && matches!(array.data_type(), DataType::F8E8M0FNU | DataType::F8E4M3FN)
                 {
+                    if matches!(self, Self::Store) {
+                        return Err(TypeError::invalid(format!(
+                            "use `{}` to write tensor memory scales",
+                            Self::CopyScales.name(),
+                        )));
+                    }
                     return Ok(vec![]);
                 }
 
@@ -779,10 +784,11 @@ mod tests {
         );
 
         let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
+        let copy = [scale_left.clone().into(), ReferenceType::new(scale_left.clone()).into()];
+        assert_eq!(TmemOperation::CopyScales.infer_output_types(&copy, &[]), Ok(vec![token.clone()]));
         assert_eq!(
-            TmemOperation::CopyScales
-                .infer_output_types(&[scale_left.clone().into(), ReferenceType::new(scale_left.clone()).into()], &[]),
-            Ok(vec![token.clone()]),
+            TmemOperation::Store.infer_output_types(&copy, &[]),
+            Err(TypeError::invalid("use `mosaic_gpu.tmem.copy_scales` to write tensor memory scales")),
         );
 
         let mut inputs = [
