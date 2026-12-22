@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added tensor memory operations in bounded loop bodies. A loop can keep an accumulator across iterations or allocate
+  and release it in each iteration.
+- Added `TmemOperation::Store` to write a whole array into tensor memory and `TmemOperation::AllocateInput` and
+  `TmemOperation::MmaFromTmem` to reuse a left input there across products.
+
 ## [0.0.1] - 2026-12-21
 
 ### Added

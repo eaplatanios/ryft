@@ -95,7 +95,8 @@ plugin compiles the bytecode to device code only when a program runs on a compat
 For packed `E2M1` inputs and signed `E4M3` block scales, `nvfp4_matmul` takes the two inputs, their two scale arrays, an
 `F32` addend and an `F32` tensor scale, in that order. It multiplies the product by the tensor scale before adding the
 addend. Both helpers can trace inside conditionals and loops. The [GPU target checks][gpu] allow native tensor memory
-operations only in the entry region.
+operations in the entry region and bounded loop bodies. They reject those operations in loop predicates and conditional
+branches.
 
 With `extension = GpuOperation` the macro generates a definition only. For XLA, import
 `ryft::kernels::KernelCallContext` and use `context.call_kernel(&definition, &inputs)` or
@@ -196,8 +197,15 @@ positive multiple of 16 and `N` is a power of two from 32 through 256. Native lo
 10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10 at compute capability 12.1
 rejects this protocol.
 
-For explicit operations, see the [GPU module][gpu] for allocation order, scale placement and the rules governing
-two-block clusters.
+A call to `tmem_matmul` inside a loop creates a fresh accumulator each iteration. To keep one sum across iterations, use
+`KernelDefinition::trace` and pass the initialized accumulator reference to `KernelContextExtension::while_loop`. Return
+the same reference in the same slot each time. Commit and wait for each product in the body, then load the result and
+release the allocation after the loop. If the loop runs zero times, the load returns the initial sum.
+
+Use [`TmemOperation::Store`][tmem] to initialize the accumulator from an `F32` array or to write back a rescaled sum.
+To reuse a left input, create it with `AllocateInput`, store an `F16` or `BF16` array into it and pass the reference
+to `MmaFromTmem`. See the [GPU module][gpu] for allocation order, scale placement and the rules governing two-block
+clusters.
 
 ## Running a Kernel on CUDA
 
@@ -377,6 +385,7 @@ upstream ABI remains experimental.
 [results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
 [schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
+[tmem]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/tmem.rs
 [xla-sys-mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#mosaic-gpu-contract
 
 #### License

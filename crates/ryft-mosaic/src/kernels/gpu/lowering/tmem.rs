@@ -9,24 +9,33 @@
 //! `32x128b.warpx4` copy replicates the scales across all four warps within the CTA. They become readable after the
 //! explicit completion wait.
 //!
-//! Operand packing uses atoms of eight 32-byte rows with a 32-byte swizzle and 256-byte base alignment. The descriptors
-//! follow [PTX ISA 8.8] §9.7.16.4.1–2. Cross-thread ordering and shared memory proxy fences follow §9.7.16.6.4–5.
+//! Shared inputs use atoms of eight 32-byte rows with a 32-byte swizzle and 256-byte base alignment. A left-hand
+//! side input in tensor memory packs two consecutive `F16` or `BF16` elements into each 32-bit column. Shared memory
+//! descriptors follow [PTX ISA 8.8] §9.7.16.4.1–2 and the tensor memory layout follows §9.7.16.10.2–5. Cross-thread
+//! ordering and shared memory proxy fences follow §9.7.16.6.4-5.
 //!
 //! [PTX ISA 8.8]: https://docs.nvidia.com/cuda/archive/12.9.1/parallel-thread-execution/index.html
 
-use ryft_core::{ArrayAddressing, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, ValueId};
+use ryft_core::{
+    ArrayAddressing, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, InstructionId, ValueId,
+};
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef, Value};
 
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::module::element_type;
-use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Participants, Reference, Storage, append, shape};
+use crate::kernels::gpu::lowering::{
+    Buffer, KernelValue, Lowered, Lowering, Participants, Reference, Storage, append, shape,
+};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Target};
 
 /// Number of bytes in one native scale tile of 128 rows by four scale blocks.
 const SCALE_TILE_BYTES: usize = 128 * 4;
+
+/// Number of 32-bit columns that each thread transfers per tensor memory load or store.
+const TRANSFER_WIDTH: usize = 16;
 
 /// A native tensor memory allocation, kept separate from ordinary memrefs and their address calculations.
 #[derive(Clone)]
@@ -168,46 +177,52 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(Tmem { owner, address, columns, scale_signs })
     }
 
-    /// Packs immutable operands, initializes the completion barrier, and issues native asynchronous matrix products.
+    /// Packs shared inputs, initializes the completion barrier, and issues native asynchronous matrix products.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tmem_mma(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        operands: &[Reference<'c, 't>; 2],
+        left: &Lowered<'c, 't>,
+        right: &Reference<'c, 't>,
         destination: &Tmem<'c, 't>,
         owner: ValueId,
         barrier_slot: KernelValue<'c, 't>,
-        transport: &[KernelValue<'c, 't>; 2],
+        transport: InstructionId,
         accumulate: bool,
         scales: Option<&[Tmem<'c, 't>; 2]>,
     ) -> Result<TmemToken<'c, 't>, Error> {
-        let data_type = operands[0].buffer.r#type.data_type();
+        let data_type = right.buffer.r#type.data_type();
         let packed = data_type == DataType::U8;
         let element_bytes = if scales.is_some() { 1 } else { 2 };
-        let rows = operands[0].shape[0];
-        let contraction = operands[0].shape[1];
-        let columns = destination.columns;
         let collective = self.cluster_rank.is_some();
+        let rows = if collective { 256 } else { 128 };
+        let contraction = right.shape[usize::from(packed)];
+        let columns = destination.columns;
 
-        // Partition the left input by row and the right input by column. The packed right input is transposed.
-        let major_axes = [0, usize::from(!packed)];
-        for (index, window) in operands.iter().enumerate() {
-            let signs = scales.and_then(|scales| scales[index].scale_signs.as_ref());
-            if packed && signs.is_none() {
-                return Err(Error::Unsupported {
-                    operation: "mosaic_gpu.tmem",
-                    reason: "`NVFP4` multiplication requires signed scale storage on the allocation".to_owned(),
-                });
-            }
-            self.tmem_pack(block, window, transport[index], major_axes[index], element_bytes, signs)?;
+        let signs = [0, 1].map(|index| scales.and_then(|scales| scales[index].scale_signs.as_ref()));
+        if packed && signs.iter().any(Option::is_none) {
+            return Err(Error::Unsupported {
+                operation: "mosaic_gpu.tmem",
+                reason: "`NVFP4` multiplication requires signed scale storage on the allocation".to_owned(),
+            });
         }
 
+        // Partition the left input by row and the right input by column. The packed right input is transposed.
+        let right_axis = usize::from(!packed);
+        let (left_base, right_transport) = match self.instruction_scratch[&transport][..] {
+            [right] => {
+                let Lowered::Tmem(input) = left else { unreachable!() };
+                (input.address, right)
+            }
+            [left_transport, right] => {
+                self.tmem_pack(block, left.reference(), left_transport, 0, element_bytes, signs[0])?;
+                (self.tmem_descriptor(block, left_transport, contraction * element_bytes)?, right)
+            }
+            _ => unreachable!(),
+        };
+        self.tmem_pack(block, right, right_transport, right_axis, element_bytes, signs[1])?;
+        let right_base = self.tmem_descriptor(block, right_transport, contraction * element_bytes)?;
         let barrier = self.tmem_issue_barrier(block, barrier_slot)?;
-
-        let descriptors = [
-            self.tmem_descriptor(block, transport[0], contraction * element_bytes)?,
-            self.tmem_descriptor(block, transport[1], contraction * element_bytes)?,
-        ];
 
         // Both instruction descriptors encode N in units of 8 and M in units of 16. Bits 7 and 10 select the two input
         // formats. Bit 4 selects `F32` accumulation in the ordinary form. The scaled form uses bit 23 for `UE8M0` and
@@ -220,18 +235,25 @@ impl<'c, 't> Lowering<'c, 't> {
         };
         let descriptor = formats | ((columns as u64 / 8) << 17) | ((rows as u64 / 16) << 24);
 
+        let tensor_left = matches!(left, Lowered::Tmem(_));
         self.with_participants(block, Participants::ClusterLeader, |lowering, body| {
             for group in 0..contraction / (32 / element_bytes) {
                 let scale_index = if scales.is_some() && !packed { group as u64 % 4 } else { 0 };
                 let descriptor = lowering.integer(body, 32, descriptor | (scale_index << 4) | (scale_index << 29))?;
+
+                // Each issue advances by 32 bytes per row, or eight packed tensor memory columns.
                 let offset = lowering.integer(body, 64, (group * 16) as u64)?;
-                let left = append(body, arith::addi(descriptors[0], offset, lowering.location)?)?;
-                let right = append(body, arith::addi(descriptors[1], offset, lowering.location)?)?;
+                let left_input = if tensor_left {
+                    lowering.tmem_offset(body, left_base, group * 8)?
+                } else {
+                    append(body, arith::addi(left_base, offset, lowering.location)?)?
+                };
+                let right_input = append(body, arith::addi(right_base, offset, lowering.location)?)?;
                 let enabled = lowering.integer(body, 1, u64::from(accumulate || group != 0))?;
 
                 // The pinned Mosaic deserializer cannot reconstruct the NVVM MMA enum attributes. Use the
                 // corresponding LLVM intrinsics with explicit CTA count and discard both operand collectors.
-                let mut arguments = vec![destination.address, left, right, descriptor, enabled];
+                let mut arguments = vec![destination.address, left_input, right_input, descriptor, enabled];
                 let intrinsic = if let Some(scales) = scales {
                     let scale_group = if packed { group } else { group / 4 };
                     let left_scale = lowering.tmem_offset(body, scales[0].address, scale_group * scale_stride(rows))?;
@@ -246,7 +268,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else {
                     // The `F16` instruction kind also handles `BF16`, selected by the instruction descriptor.
                     arguments.push(lowering.integer(body, 32, 0)?);
-                    "llvm.nvvm.tcgen05.mma.shared"
+                    if tensor_left { "llvm.nvvm.tcgen05.mma.tensor" } else { "llvm.nvvm.tcgen05.mma.shared" }
                 };
 
                 arguments.push(lowering.integer(body, 32, if collective { 2 } else { 1 })?);
@@ -271,10 +293,20 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
 
+        let left_slice = |rank: Option<usize>| {
+            if let Lowered::Tmem(input) = left {
+                let rows = ArraySliceAxis::new(rank.unwrap_or(0) * 128, 128, 1);
+                let columns = ArraySliceAxis::new(0, contraction, 1);
+                (input.owner, ArrayReferenceTransform::Slice { axes: vec![rows, columns] })
+            } else {
+                operand_slice(left.reference(), 0, rank)
+            }
+        };
+
         let scales = scales.map(|scales| scales.iter().map(|scale| scale.owner).collect()).unwrap_or_default();
         if collective {
-            let left = [0, 1].map(|rank| operand_slice(&operands[0], major_axes[0], Some(rank)));
-            let right = [0, 1].map(|rank| operand_slice(&operands[1], major_axes[1], Some(rank)));
+            let left = [0, 1].map(|rank| left_slice(Some(rank)));
+            let right = [0, 1].map(|rank| operand_slice(right, right_axis, Some(rank)));
             self.record_synchronization(
                 Some(0),
                 0,
@@ -293,8 +325,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 SynchronizationEvent::IssueTensorMemory {
                     token: owner,
                     destination: destination.owner,
-                    left: operand_slice(&operands[0], major_axes[0], None),
-                    right: operand_slice(&operands[1], major_axes[1], None),
+                    left: left_slice(None),
+                    right: operand_slice(right, right_axis, None),
                     accumulate,
                     scales,
                 },
@@ -544,9 +576,6 @@ impl<'c, 't> Lowering<'c, 't> {
         source: &Tmem<'c, 't>,
         output: &Reference<'c, 't>,
     ) -> Result<(), Error> {
-        // Every admitted tile has a multiple of 32 columns. Group loads to amortize the per-thread wait.
-        const WIDTH: usize = 16;
-
         for rank in 0..self.synchronization.len() {
             for thread in 0..128 {
                 self.record_synchronization(
@@ -566,37 +595,14 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let integer = self.mlir_context.signless_integer_type(32);
-        let dimensions = [VectorTypeDimension::Fixed(WIDTH)];
+        let dimensions = [VectorTypeDimension::Fixed(TRANSFER_WIDTH)];
         let vector = self.mlir_context.vector_type(integer, &dimensions, self.location)?;
         let floats = self.mlir_context.vector_type(self.mlir_context.float32_type(), &dimensions, self.location)?;
-
-        let width = self.index(block, output.strides[0])?;
-        let row = if let Some(rank) = self.cluster_rank {
-            let rows = self.index(block, 128)?;
-            let offset = append(block, arith::muli(rank, rows, self.location)?)?;
-            append(block, arith::addi(self.thread, offset, self.location)?)?
-        } else {
-            self.thread
-        };
-        let row_start = append(block, arith::muli(row, width, self.location)?)?;
-        let row_start = append(block, arith::addi(output.offset, row_start, self.location)?)?;
-
-        // The high 16 bits select a tensor memory lane. Each warp advances by 32 lanes at the same column.
-        let warp_size = self.index(block, 32)?;
-        let warp = append(block, arith::divui(self.thread, warp_size, self.location)?)?;
-        let warp = append(block, arith::index_castui(warp, integer, self.location)?)?;
-        let row_stride = self.integer(block, 32, 32 << 16)?;
-        let warp_offset = append(block, arith::muli(warp, row_stride, self.location)?)?;
-        let base = append(block, llvm::ptrtoint(source.address, integer, self.location)?)?;
-        let base = append(block, arith::addi(base, warp_offset, self.location)?)?;
-
         let shape = self.mlir_context.nvvm_tcgen05_ld_st_shape_attribute(nvvm::Tcgen05LdStShape::Shape32x32b)?;
         let wait = self.mlir_context.nvvm_tcgen05_wait_kind_attribute(nvvm::Tcgen05WaitKind::Load)?;
-        for column in (0..source.columns).step_by(WIDTH) {
-            let column_offset = self.integer(block, 32, column as u64)?;
-            let address = append(block, arith::addi(base, column_offset, self.location)?)?;
-            let address =
-                append(block, llvm::inttoptr(address, self.mlir_context.llvm_pointer_type(6)?, self.location)?)?;
+        let (row_start, base) = self.tmem_row(block, output, source)?;
+        for column in (0..source.columns).step_by(TRANSFER_WIDTH) {
+            let address = self.tmem_address(block, base, column)?;
             let values = append(
                 block,
                 nvvm::tcgen05_ld(&[address], &[vector.as_ref()], &[("shape", shape.as_ref())], false, self.location)?,
@@ -627,6 +633,66 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             self.barrier(block)
         }
+    }
+
+    /// Stores one row per thread, with two consecutive `F16` or `BF16` inputs or one `F32` accumulator per column.
+    pub(super) fn tmem_store(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        destination: &Tmem<'c, 't>,
+    ) -> Result<(), Error> {
+        self.record_copy_read(source)?;
+        self.record_uniform_synchronization(SynchronizationEvent::StoreTensorMemory { value: destination.owner })?;
+
+        let data_type = source.buffer.r#type.data_type();
+        let elements_per_column = if data_type == DataType::F32 { 1 } else { 2 };
+        let width = TRANSFER_WIDTH * elements_per_column;
+        let element = element_type(self.mlir_context, data_type)?;
+        let values = self.mlir_context.vector_type(element, &[VectorTypeDimension::Fixed(width)], self.location)?;
+        let integer = self.mlir_context.signless_integer_type(32);
+        let dimensions = [VectorTypeDimension::Fixed(TRANSFER_WIDTH)];
+        let words = self.mlir_context.vector_type(integer, &dimensions, self.location)?;
+        let shape = self.mlir_context.nvvm_tcgen05_ld_st_shape_attribute(nvvm::Tcgen05LdStShape::Shape32x32b)?;
+        let (row_start, base) = self.tmem_row(block, source, destination)?;
+
+        // Order the overwrite after earlier readers. The smallest packed input uses only half of its allocation.
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+        for start in (0..source.shape[1]).step_by(width) {
+            let offset = self.index(block, start)?;
+            let index = append(block, arith::addi(row_start, offset, self.location)?)?;
+            let source = append(
+                block,
+                vector::load(
+                    vector::LoadArguments {
+                        base: source.buffer.memref(),
+                        indices: vec![index],
+                        result_type: values.as_ref(),
+                        non_temporal: None,
+                        alignment: None,
+                    },
+                    self.location,
+                )?,
+            )?;
+            let bits = append(
+                block,
+                vector::bit_cast(vector::BitCastArguments { source, result_type: words.as_ref() }, self.location)?,
+            )?;
+            let address = self.tmem_address(block, base, start / elements_per_column)?;
+            block.append_operation(nvvm::tcgen05_st(
+                &[address, bits],
+                &[],
+                &[("shape", shape.as_ref())],
+                false,
+                self.location,
+            )?)?;
+        }
+
+        // The wait covers all disjoint stores by this thread. Publish them before any warp can use the tile.
+        let wait = self.mlir_context.nvvm_tcgen05_wait_kind_attribute(nvvm::Tcgen05WaitKind::Store)?;
+        block.append_operation(nvvm::tcgen05_wait(&[], &[], &[("kind", wait.as_ref())], false, self.location)?)?;
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+        self.barrier(block)
     }
 
     /// Releases the allocation collectively after every thread has completed its tensor memory loads.
@@ -964,6 +1030,37 @@ impl<'c, 't> Lowering<'c, 't> {
         self.mma_descriptor(block, value, ((row_bytes as u64 / 2) << 32) | (1 << 46) | (6 << 61))
     }
 
+    /// Returns the first array element for this thread and the tensor memory base shared by its warp.
+    fn tmem_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        array: &Reference<'c, 't>,
+        tensor: &Tmem<'c, 't>,
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+        let width = self.index(block, array.strides[0])?;
+        let row = if let Some(rank) = self.cluster_rank {
+            let rows = self.index(block, 128)?;
+            let offset = append(block, arith::muli(rank, rows, self.location)?)?;
+            append(block, arith::addi(self.thread, offset, self.location)?)?
+        } else {
+            self.thread
+        };
+        let row_start = append(block, arith::muli(row, width, self.location)?)?;
+        let row_start = append(block, arith::addi(array.offset, row_start, self.location)?)?;
+
+        // The high 16 bits select a tensor memory lane. Each warp advances by 32 lanes at the same column.
+        let integer = self.mlir_context.signless_integer_type(32);
+        let warp_size = self.index(block, 32)?;
+        let warp = append(block, arith::divui(self.thread, warp_size, self.location)?)?;
+        let warp = append(block, arith::index_castui(warp, integer, self.location)?)?;
+        let row_stride = self.integer(block, 32, 32 << 16)?;
+        let warp_offset = append(block, arith::muli(warp, row_stride, self.location)?)?;
+        let base = append(block, llvm::ptrtoint(tensor.address, integer, self.location)?)?;
+        let base = append(block, arith::addi(base, warp_offset, self.location)?)?;
+
+        Ok((row_start, base))
+    }
+
     /// Adds a native tensor memory column offset without applying ordinary pointer element arithmetic.
     fn tmem_offset(
         &self,
@@ -973,6 +1070,16 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         let integer = self.mlir_context.signless_integer_type(32);
         let address = append(block, llvm::ptrtoint(address, integer, self.location)?)?;
+        self.tmem_address(block, address, columns)
+    }
+
+    /// Converts a 32-bit tensor memory base plus a column offset to an NVVM tensor memory pointer.
+    fn tmem_address(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        address: KernelValue<'c, 't>,
+        columns: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
         let columns = self.integer(block, 32, columns as u64)?;
         let address = append(block, arith::addi(address, columns, self.location)?)?;
         append(block, llvm::inttoptr(address, self.mlir_context.llvm_pointer_type(6)?, self.location)?)
@@ -1023,14 +1130,14 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayOperation, AtomId, Context as CoreContext,
-        InstructionId, MulOperation, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, RegionId,
+        Add, AddOperation, Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayOperation, AtomId, Compare,
+        Context as CoreContext, MulOperation, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, RegionId,
         StagingContext, Tracer as CoreTracer, Transpose, ValueProjection, bf16, f16,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameterAccess,
-        KernelSchedule, MappingExpression, ParameterWindow,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelOperation,
+        KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::{BlockArgumentRef, Context, Operation};
@@ -1297,7 +1404,52 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_tmem_allocate_nested() {
+    fn test_lowering_tmem_allocate_loop() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn products(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[inout(data_type = F32, rank = 2)] output: &mut Array,
+        ) {
+            for _index in 0..2 {
+                output.store(tmem_matmul(left.load(), right.load()));
+            }
+        }
+
+        let definition = products::definition(
+            &ArrayType::new_static(DataType::BF16, [128, 16]),
+            &ArrayType::new_static(DataType::BF16, [16, 32]),
+            &ArrayType::new_static(DataType::F32, [128, 32]),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let mlir_context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let module = Compiler
+            .module(&mlir_context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+            .unwrap();
+
+        let mut sequence = Vec::new();
+        for operation in operations(&module) {
+            match operation.name().as_str().unwrap() {
+                "scf.for"
+                    if operation.operand_value(0).unwrap().r#type().unwrap()
+                        == mlir_context.signless_integer_type(64).as_ref() =>
+                {
+                    sequence.push("loop")
+                }
+                "nvvm.tcgen05.alloc" => sequence.push("allocate"),
+                "llvm.call_intrinsic" => sequence.push("mma"),
+                "nvvm.tcgen05.dealloc" => sequence.push("release"),
+                _ => {}
+            }
+        }
+        assert_eq!(sequence, ["loop", "allocate", "mma", "release"]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_tmem_allocate_conditional() {
         let definition = nested_product::definition(
             &ArrayType::new_static(DataType::BF16, [128, 16]),
             &ArrayType::new_static(DataType::BF16, [16, 32]),
@@ -1342,7 +1494,7 @@ mod tests {
         assert!(matches!(
             *source,
             Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason }
-                if reason == "tensor memory operations must remain in the kernel entry region",
+                if reason == "tensor memory operations require the entry region or a loop body with a single caller",
         ));
     }
 
@@ -1404,6 +1556,124 @@ mod tests {
             );
             let destination = products[0].0;
             assert_eq!(products, [(destination, false), (destination, true)]);
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
+    fn test_lowering_tmem_mma_from_tmem() {
+        let mlir_context = Context::new();
+        for (data_type, rows, columns) in [(DataType::BF16, 128, 32), (DataType::F16, 256, 64)] {
+            let output = ArrayType::new_static(DataType::F32, [rows, 32]);
+            let inputs = [
+                ArrayType::new_static(data_type, [rows, columns]),
+                ArrayType::new_static(data_type, [columns, 32]),
+                output.clone(),
+                ArrayType::scalar(DataType::I64),
+            ];
+            let call = KernelCallOperation::from_windows(
+                Grid::empty(),
+                inputs
+                    .into_iter()
+                    .map(|input| (input, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray))
+                    .chain([(output, KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray)])
+                    .collect(),
+                vec![],
+            )
+            .unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let [left, right, initial, limit, output] = references.as_slice() else { unreachable!() };
+                let context = left.context();
+                let input = TmemOperation::AllocateInput { rows: rows as u16, columns: columns as u16, data_type };
+                let allocation = TmemOperation::Allocate { rows: rows as u16, columns: 32 };
+                let operand = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
+                let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+                context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[left.read()?, operand.clone()])?;
+                context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[initial.read()?, accumulator.clone()])?;
+
+                let state = vec![context.scalar::<i64>(0)?, limit.read()?, operand, right.clone(), accumulator];
+                let results = context.while_loop(
+                    4,
+                    state,
+                    |_, state| state[0].less_than(&state[1]),
+                    |body, mut state| {
+                        let product = TmemOperation::MmaFromTmem { accumulate: true };
+                        let inputs = [state[2].clone(), state[3].read()?, state[4].clone()];
+                        let token = body.bind(Extension(Tmem(product)), vec![], &inputs)?;
+                        body.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
+                        body.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
+                        state[0] = state[0].add(&body.scalar::<i64>(1)?)?;
+                        Ok(state)
+                    },
+                )?;
+
+                let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &results[4..5])?;
+                output.write(&result[0])?;
+                context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &results[4..5])?;
+                context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &results[2..3])?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let target = Target::new(10, 0)
+                .unwrap()
+                .with_threads_per_block(128)
+                .unwrap()
+                .with_blocks_per_cluster((rows / 128) as u32)
+                .unwrap();
+            let options = Options::default();
+            let schedule = KernelSchedule::default();
+
+            // Only the right input needs a shared transport. Both addresses survive even a zero-trip loop.
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(plan.instruction_scratch.len(), 1);
+            assert_eq!(plan.instruction_scratch[0].1, [ArrayType::new_static(data_type, [columns * 32 * 128 / rows])]);
+            let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+            let mut sequence = Vec::new();
+            for operation in operations(&module) {
+                match operation.name().as_str().unwrap() {
+                    "nvvm.tcgen05.alloc" => sequence.push("allocate"),
+                    "nvvm.tcgen05.st" => sequence.push("store"),
+                    "nvvm.tcgen05.wait" => {
+                        let kind = operation
+                            .attribute("kind")
+                            .unwrap()
+                            .unwrap()
+                            .cast::<nvvm::Tcgen05WaitKindAttributeRef>()
+                            .unwrap();
+                        sequence.push(match kind.value().unwrap() {
+                            nvvm::Tcgen05WaitKind::Load => "wait::ld",
+                            nvvm::Tcgen05WaitKind::Store => "wait::st",
+                        });
+                    }
+                    "scf.while" => sequence.push("loop"),
+                    "llvm.call_intrinsic" => {
+                        let guard = operation.parent_operation().unwrap().unwrap();
+                        assert_eq!(guard.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.while"));
+                        assert_eq!(
+                            operation.string_attribute("intrin").unwrap().string().as_str(),
+                            Ok("llvm.nvvm.tcgen05.mma.tensor"),
+                        );
+                        assert_ne!(integer_constant(operation.operand_value(4).unwrap()), 0);
+                        sequence.push("mma");
+                    }
+                    "nvvm.tcgen05.commit" => sequence.push("commit"),
+                    "nvvm.mbarrier.try_wait.parity" => sequence.push("complete"),
+                    "nvvm.tcgen05.ld" => sequence.push("load"),
+                    "nvvm.tcgen05.dealloc" => {
+                        let guard = operation.parent_operation().unwrap().unwrap();
+                        assert_eq!(guard.parent_operation().unwrap().unwrap().name().as_str(), Ok("gpu.launch"));
+                        sequence.push("release");
+                    }
+                    _ => {}
+                }
+            }
+            let mut expected = vec!["allocate", "allocate"];
+            expected.extend(vec!["store"; columns / 32]);
+            expected.extend(["wait::st", "store", "store", "wait::st", "loop"]);
+            expected.extend(vec!["mma"; columns / 16]);
+            expected.extend(["commit", "complete", "load", "wait::ld", "load", "wait::ld", "release", "release"]);
+            assert_eq!(sequence, expected);
             assert_serializes(&module);
         }
     }

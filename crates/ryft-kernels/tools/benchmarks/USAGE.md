@@ -196,8 +196,8 @@ between kernels. Inspect the `kernels` list for launch shapes and resources.
 
 ### Check Tensor Memory on B200
 
-Two optional checks run independently of the timed comparisons. Build the benchmark target once from the working tree in
-a private directory. Keep `build` set for later commands that use the CUDA benchmark binary `$build/test-A`. Here A uses
+Run these checks separately from the timed comparisons. Build the benchmark target once from the working tree in a
+private directory. Keep `build` set for later commands that use the CUDA benchmark binary `$build/test-A`. Here A uses
 the working source tree because the snapshot takes `run.ROOT` as its baseline. Set `first` and, for the gather, `second`
 to the full UUIDs of the assigned GPUs. When running tests with `--exact`, check that one test passed. A stale name can
 match zero tests and still return success.
@@ -214,6 +214,15 @@ run.snapshot(build, None, run.ROOT)
 run.build(build, "A", False, run.workloads.features(["tensor_memory"]))
 PY
 export RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer=
+```
+
+The [loop test](kernels/tensor_memory.rs) keeps the left matrix and accumulator in tensor memory. Each iteration doubles
+the accumulator between two products. The same executable must match the host reference for zero, one and three
+iterations and preserve every input.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_tensor_memory_loop_on_cuda
 ```
 
 On one GPU, the [two-block products](kernels/tensor_memory.rs) use `MXFP8` at K=64 and `NVFP4` at K=128. The first input

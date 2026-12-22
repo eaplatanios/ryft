@@ -990,9 +990,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// For example, `ryft_mosaic::kernels::gpu` provides `nvfp4_matmul` and `tmem_matmul` for `GpuOperation`. Both helpers
 /// can trace inside staged conditions and loops. The compiler checks operation, region and device support separately.
 /// `tmem_matmul(left, right)` manages its tensor memory allocation and completion protocol within the call. Its native
-/// lowering requires the entry region of a kernel targeting a supported tensor memory architecture. To reuse one
-/// allocation for several products, call `with_tmem_accumulator` from a Rust helper. Use `KernelDefinition::trace`
-/// for custom signatures and resource lifetimes beyond the scope of the helper.
+/// lowering supports the entry region and bounded loop bodies on compatible architectures. To reuse one allocation
+/// for several products, call `with_tmem_accumulator` from a Rust helper. Use `KernelDefinition::trace` for custom
+/// signatures and resource lifetimes beyond the scope of the helper.
 ///
 /// # Scalar Literals
 ///

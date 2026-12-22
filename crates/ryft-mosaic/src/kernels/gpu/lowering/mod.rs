@@ -169,18 +169,13 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     .insert(ValueId::new(region.id(), region.input_ids()[index]), parameter.r#type().into_owned());
             }
 
-            for instruction in region.instructions() {
-                if let KernelOperation::Extension(extension) = instruction.operation()
-                    && let GpuOperation::Tmem(TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. }) =
-                        extension.clone().into()
-                {
-                    let owner = instruction.outputs()[0];
-                    let r#type = region.atoms()[owner.index()].r#type();
-                    let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
-
-                    // The address slot and the logical tensor memory share a source owner.
-                    synchronization_storage.insert(ValueId::new(region.id(), owner), reference.referent().clone());
-                }
+            // The address slot and the logical tensor memory share a source owner, including in loop bodies.
+            for &owner in plan.matrix.columns.keys() {
+                let Some(storage) = synchronization_storage.get_mut(&owner) else { continue };
+                let region = kernel.definition().body().region(owner.region())?;
+                let r#type = region.atoms()[owner.atom().index()].r#type();
+                let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
+                *storage = reference.referent().clone();
             }
 
             let synchronization =
@@ -283,6 +278,9 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
 /// Matrix transfers and physical operand placement. Other values retain separate storage.
 #[derive(Default)]
 struct MatrixPlan {
+    /// Physical width of each tensor memory allocation and its loop aliases, including packing and padding.
+    columns: HashMap<ValueId, usize>,
+
     /// Left scale allocations whose rows are split between both blocks of a collective product.
     partitioned: HashSet<ValueId>,
 
@@ -1219,6 +1217,14 @@ impl<'c, 't> Lowering<'c, 't> {
             })
         };
 
+        let mut matrix_input = |index: usize| {
+            let id = ValueId::new(region.id(), instruction.inputs()[index]);
+            match plan.matrix.direct.get(&id) {
+                Some(input) => Ok(values[input.index()].as_ref().unwrap().reference().clone()),
+                None => self.reference(block, inputs[index].array().clone()),
+            }
+        };
+
         let results = match operation {
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(constant)))
                 if validation::index_literal(constant.value()) =>
@@ -1400,29 +1406,30 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             KernelOperation::Extension(extension) => match extension.clone().into() {
                 GpuOperation::Tmem(operation) => match operation {
-                    TmemOperation::Allocate { columns, .. } => vec![Lowered::Tmem(self.tmem_allocate(
-                        block,
-                        output_ids[0],
-                        usize::from(columns),
-                        output.unwrap().memref(),
-                        None,
-                    )?)],
-                    TmemOperation::AllocateScales { rows, blocks, data_type } => {
-                        let scale_signs = if data_type == DataType::F8E4M3FN {
-                            Some(Buffer {
-                                owner: output_ids[0],
-                                storage: Storage::Shared(
-                                    self.instruction_scratch[&self.current_instruction.unwrap()][0],
-                                ),
-                                r#type: ArrayType::new_static(DataType::U8, [usize::from(rows), usize::from(blocks)]),
-                            })
-                        } else {
-                            None
-                        };
+                    TmemOperation::Allocate { .. }
+                    | TmemOperation::AllocateInput { .. }
+                    | TmemOperation::AllocateScales { .. } => {
+                        let scale_signs =
+                            if let TmemOperation::AllocateScales { rows, blocks, data_type: DataType::F8E4M3FN } =
+                                operation
+                            {
+                                Some(Buffer {
+                                    owner: output_ids[0],
+                                    storage: Storage::Shared(
+                                        self.instruction_scratch[&self.current_instruction.unwrap()][0],
+                                    ),
+                                    r#type: ArrayType::new_static(
+                                        DataType::U8,
+                                        [usize::from(rows), usize::from(blocks)],
+                                    ),
+                                })
+                            } else {
+                                None
+                            };
                         vec![Lowered::Tmem(self.tmem_allocate(
                             block,
                             output_ids[0],
-                            tmem::scale_columns(usize::from(rows), usize::from(blocks))?,
+                            plan.matrix.columns[&output_ids[0]],
                             output.unwrap().memref(),
                             scale_signs,
                         )?)]
@@ -1439,9 +1446,11 @@ impl<'c, 't> Lowering<'c, 't> {
                         )?)]
                     }
                     TmemOperation::Mma { accumulate }
+                    | TmemOperation::MmaFromTmem { accumulate }
                     | TmemOperation::MmaBlockScaled { accumulate }
                     | TmemOperation::MmaNvfp4 { accumulate } => {
-                        let scaled = !matches!(operation, TmemOperation::Mma { .. });
+                        let scaled =
+                            matches!(operation, TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. });
                         let Lowered::Tmem(destination) = &inputs[if scaled { 4 } else { 2 }] else { unreachable!() };
                         let scales = if scaled {
                             let (Lowered::Tmem(left), Lowered::Tmem(right)) = (&inputs[2], &inputs[3]) else {
@@ -1452,24 +1461,21 @@ impl<'c, 't> Lowering<'c, 't> {
                             None
                         };
                         let id = self.current_instruction.unwrap();
-                        let transport = plan.matrix.transports.get(&id).unwrap_or(&id);
-                        let scratch = &self.instruction_scratch[transport];
-                        let scratch = [scratch[0], scratch[1]];
-                        let mut operand = |index: usize| {
-                            let id = ValueId::new(region.id(), instruction.inputs()[index]);
-                            match plan.matrix.direct.get(&id) {
-                                Some(input) => Ok(values[input.index()].as_ref().unwrap().reference().clone()),
-                                None => self.reference(block, inputs[index].array().clone()),
-                            }
+                        let transport = plan.matrix.transports.get(&id).copied().unwrap_or(id);
+                        let left = if matches!(operation, TmemOperation::MmaFromTmem { .. }) {
+                            &inputs[0]
+                        } else {
+                            &Lowered::Reference(matrix_input(0)?)
                         };
-                        let operands = [operand(0)?, operand(1)?];
+                        let right = matrix_input(1)?;
                         vec![Lowered::TmemToken(self.tmem_mma(
                             block,
-                            &operands,
+                            left,
+                            &right,
                             destination,
                             output_ids[0],
                             output.unwrap().memref(),
-                            &scratch,
+                            transport,
                             accumulate,
                             scales.as_ref(),
                         )?)]
@@ -1493,6 +1499,12 @@ impl<'c, 't> Lowering<'c, 't> {
                         };
                         self.tmem_load(block, source, &destination)?;
                         vec![Lowered::Array(output.clone())]
+                    }
+                    TmemOperation::Store => {
+                        let Lowered::Tmem(destination) = &inputs[1] else { unreachable!() };
+                        let source = matrix_input(0)?;
+                        self.tmem_store(block, &source, destination)?;
+                        Vec::new()
                     }
                     TmemOperation::Release => {
                         let Lowered::Tmem(source) = &inputs[0] else { unreachable!() };

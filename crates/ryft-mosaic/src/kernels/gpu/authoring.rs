@@ -1,8 +1,8 @@
 //! Array helpers that stage Mosaic operations in the caller's kernel region.
 //!
 //! Each helper uses the caller's [`StagingContext`] to stage a [`GpuOperation`]. A kernel can stage a product in its
-//! entry region or a nested trace. The compiler checks the target and region when it admits the kernel. Native tensor
-//! memory operations require the entry region.
+//! entry region or a nested trace. The compiler checks the target and region when it admits the kernel. It can lower
+//! tensor memory operations in the entry region and in bounded loop bodies.
 //!
 //! Use [`nvfp4_matmul`] with packed inputs or [`tmem_matmul`] with `F16` or `BF16` matrices. To sum several products
 //! in a single tensor memory allocation, pass input references to [`tmem_matmul_sum`] or control the reads and waits
@@ -52,8 +52,9 @@ where
 /// multiplication, loads the result, then releases the accumulator before returning. A staging error must abort the
 /// enclosing trace. Use [`with_tmem_accumulator`] to sum several products in the same allocation.
 ///
-/// The native lowering requires the kernel entry region, compute capability 10.0, 10.1 or 11.0, 128 threads per block
-/// and one block per 128 rows in each cluster.
+/// Use this helper in the kernel entry region or in a bounded loop body. Each iteration gets its own accumulator.
+/// Native lowering requires compute capability 10.0, 10.1 or 11.0, 128 threads per block and one block per 128 rows in
+/// each cluster.
 ///
 /// # Errors
 ///
@@ -110,10 +111,10 @@ where
 /// [`TmemAccumulator::accumulate`] waits before issuing the next product. On success, this function waits for the final
 /// product, loads the sum once, releases the allocation and returns the resulting immutable array.
 ///
-/// With one block per cluster, the compiler can prefetch the next pair of inputs while the previous product runs.
-/// Immediately after a commit, load two complete windows directly from read-only parameters in left-to-right order.
-/// Each row must start on a four-byte boundary. Pass both values immediately to [`TmemAccumulator::accumulate`] to
-/// enable prefetch. Reusing either input later keeps its snapshot live.
+/// In the entry region with one block per cluster, the compiler can prefetch the next pair of inputs while the
+/// previous product runs. Immediately after a commit, load two complete windows directly from read-only parameters
+/// in left-to-right order. Each row must start on a four-byte boundary. Pass both values immediately to
+/// [`TmemAccumulator::accumulate`] to enable prefetch. Reusing either input later keeps its snapshot live.
 ///
 /// On one or two blocks, a single independent array operation such as transposing a previously loaded input can run
 /// between a commit and its wait. Call [`TmemAccumulator::wait`] before work that needs its own block barrier,
@@ -187,7 +188,8 @@ where
 /// # }
 /// ```
 ///
-/// A nested region must own its own scope. Values from a staged loop cannot update an outer accumulator.
+/// A staged loop body cannot borrow this handle from its enclosing trace. To update one allocation across iterations,
+/// carry its reference explicitly as described under [matrix resources](crate::kernels::gpu#matrix-resources).
 ///
 /// ```compile_fail,E0308
 /// # use ryft_core::{ArrayType, ProgramError, ProjectedValue, ValueProjection};

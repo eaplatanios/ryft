@@ -107,6 +107,23 @@ default. The [`ryft-mosaic`
 README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations) shows how to
 call an extension kernel from a traced program, where its definition is all you have.
 
+### Reusing Tensor Memory in a Loop
+
+A call to `tmem_matmul` in a bounded loop starts a fresh product each iteration. To accumulate across iterations,
+use [`KernelDefinition::trace`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.trace) and stage the
+[tensor memory operations](../api/ryft_mosaic/kernels/gpu/tmem/enum.TmemOperation.html) explicitly.
+
+For example, suppose the left matrix stays fixed and each iteration adds a product to an initial sum. A `BF16` left
+matrix of shape `[128, 64]` occupies 32 physical columns because each column holds two elements per row. An `F32`
+accumulator of shape `[128, 32]` also occupies 32 columns.
+
+Allocate the left input with `AllocateInput` and the accumulator with `Allocate`. Initialize each with `Store` and pass
+both references to [`while_loop`](../api/ryft_kernels/authoring/trait.KernelContextExtension.html#method.while_loop).
+In the body, pass the left reference, a `BF16` array of shape `[64, 32]` and the accumulator reference to `MmaFromTmem`
+with `accumulate` set to `true`. Commit and wait for the product, then return both references unchanged. After the loop,
+load the accumulator, write it to the output and release both allocations. A false initial predicate leaves the initial
+sum intact.
+
 ## Running on a GPU
 
 The second program compiles `square_samples` for the first CUDA device and runs it. It needs Linux, a Hopper or

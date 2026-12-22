@@ -1,25 +1,27 @@
 //! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
-//! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. A separate device
-//! test checks two-block `MXFP8` and `NVFP4` products.
+//! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. Separate device
+//! tests check accumulation across loop iterations and two-block `MXFP8` and `NVFP4` products.
 
 use std::env;
 use std::num::NonZeroUsize;
 
 use serde_json::json;
 
+use ryft::kernels::KernelOperation::Extension;
 use ryft::kernels::{
-    Grid, KernelCallContext, KernelCallOperation, KernelCompiler, KernelDefinition, KernelOperation, KernelParameter,
-    KernelParameterAccess, KernelSchedule,
+    Grid, KernelCallContext, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
+    KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule,
 };
+use ryft::mosaic::kernels::gpu::GpuOperation::Tmem;
 use ryft::mosaic::kernels::gpu::{
     Compiler, GpuOperation, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::KernelCompilerBinding;
 use ryft::{
-    Add, Array, ArrayElement, ArrayIrType, ArrayType, Context, DataType, Dot, DotDimensionNumbers, ParameterProjection,
-    ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer, Typed, bf16, f4e2m1fn,
-    f8e4m3fn, f16, kernel,
+    Add, Array, ArrayElement, ArrayIrType, ArrayType, Compare, Context, DataType, Dot, DotDimensionNumbers,
+    ParameterProjection, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer, Typed,
+    bf16, f4e2m1fn, f8e4m3fn, f16, kernel,
 };
 
 use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
@@ -254,8 +256,8 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
     }
 }
 
-/// Trace the two scale copies and the product with a separate completion wait for each operation.
-fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
+/// Each product reads whole inputs and writes one result.
+fn product_call(sample: &Sample) -> KernelCallOperation {
     let mut parameters = sample
         .inputs()
         .iter()
@@ -265,19 +267,102 @@ fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
         .collect::<Vec<_>>();
     let output = sample.expected()[0].r#type().into_owned();
     parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
-    let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+    KernelCallOperation::new(Grid::empty(), parameters).unwrap()
+}
 
-    KernelDefinition::trace(call, |(references, _)| {
+/// Publish a product or scale copy before the next tensor memory access.
+fn issue_and_wait<C>(operation: TmemOperation, inputs: &[Tracer<C>]) -> Result<(), ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    let context = inputs[0].context();
+    let token = context.bind(Extension(Tmem(operation)), vec![], inputs)?;
+    context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
+    context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
+    Ok(())
+}
+
+/// Keep the left-hand side input and accumulator in tensor memory across a runtime number of iterations.
+fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
+    KernelDefinition::trace(product_call(sample), |(references, _)| {
+        let [left, first, second, initial, limit, output] = references.as_slice() else { unreachable!() };
+        let context = left.context();
+        let input =
+            TmemOperation::AllocateInput { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::BF16 };
+        let allocation = TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16 };
+        let operand = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
+        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+
+        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[left.read()?, operand.clone()])?;
+        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[initial.read()?, accumulator.clone()])?;
+
+        let state = vec![context.scalar::<i64>(0)?, limit.read()?, accumulator, operand, first.clone(), second.clone()];
+        let results = context.while_loop(
+            4,
+            state,
+            |_, state| state[0].less_than(&state[1]),
+            |body, mut state| {
+                let [_, _, accumulator, left, first, second] = state.as_slice() else { unreachable!() };
+                let product = TmemOperation::MmaFromTmem { accumulate: true };
+                issue_and_wait(product, &[left.clone(), first.read()?, accumulator.clone()])?;
+
+                let sum = body
+                    .bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(accumulator))?
+                    .remove(0);
+                body.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[sum.add(&sum)?, accumulator.clone()])?;
+                issue_and_wait(product, &[left.clone(), second.read()?, accumulator.clone()])?;
+
+                state[0] = state[0].add(&body.scalar::<i64>(1)?)?;
+                Ok(state)
+            },
+        )?;
+
+        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &results[2..3])?;
+        output.write(&result[0])?;
+        for allocation in &results[2..4] {
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], std::slice::from_ref(allocation))?;
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// The first product copies the left matrix and the second subtracts its columns rotated by one. All values are small
+/// integers, so every intermediate sum is exact in `F32`.
+fn loop_sample(limit: i64) -> Sample {
+    let left = (0..ROWS * COLUMNS).map(|i| bf16::from_f32((i % 251) as f32 - 125.0)).collect::<Vec<_>>();
+    let mut first = vec![bf16::ZERO; COLUMNS * COLUMNS];
+    let mut second = first.clone();
+    for column in 0..COLUMNS {
+        first[column * COLUMNS + column] = bf16::ONE;
+        second[(column + 1) % COLUMNS * COLUMNS + column] = -bf16::ONE;
+    }
+
+    let initial = (1..=ROWS * COLUMNS).map(|i| i as f32).collect::<Vec<_>>();
+    let mut expected = initial.clone();
+    for _ in 0..limit {
+        for (row, input) in expected.chunks_exact_mut(COLUMNS).zip(left.chunks_exact(COLUMNS)) {
+            for (column, sum) in row.iter_mut().enumerate() {
+                *sum = 2.0 * (*sum + input[column].to_f32()) - input[(column + 1) % COLUMNS].to_f32();
+            }
+        }
+    }
+
+    let inputs = vec![
+        Array::matrix(ROWS, COLUMNS, left).unwrap(),
+        Array::matrix(COLUMNS, COLUMNS, first).unwrap(),
+        Array::matrix(COLUMNS, COLUMNS, second).unwrap(),
+        Array::matrix(ROWS, COLUMNS, initial).unwrap(),
+        Array::scalar(limit).unwrap(),
+    ];
+
+    Sample::new(inputs, vec![Array::matrix(ROWS, COLUMNS, expected).unwrap()])
+}
+
+/// Trace the two scale copies and the product with a separate completion wait for each operation.
+fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
+    KernelDefinition::trace(product_call(sample), |(references, _)| {
         let context = references[0].context();
-        let bind = |operation, inputs: &[_]| {
-            context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation)), vec![], inputs)
-        };
-        let complete = |operation, inputs: &[_]| -> Result<(), ProgramError> {
-            let token = bind(operation, inputs)?.remove(0);
-            bind(TmemOperation::Commit, std::slice::from_ref(&token))?;
-            bind(TmemOperation::Wait, &[token])?;
-            Ok(())
-        };
 
         let mut operands = vec![references[0].read()?, references[1].read()?];
         let scale_type = sample.inputs()[2].r#type();
@@ -286,24 +371,24 @@ fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
         for (index, rows) in [(2, 2 * ROWS), (3, COLUMNS)] {
             let source = references[index].read()?;
             let allocation = TmemOperation::AllocateScales { rows: rows as u16, blocks, data_type };
-            let scales = bind(allocation, &[])?.remove(0);
-            complete(TmemOperation::CopyScales, &[source, scales.clone()])?;
+            let scales = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+            issue_and_wait(TmemOperation::CopyScales, &[source, scales.clone()])?;
             operands.push(scales);
         }
 
         let allocation = TmemOperation::Allocate { rows: (2 * ROWS) as u16, columns: COLUMNS as u16 };
-        operands.push(bind(allocation, &[])?.remove(0));
+        operands.push(context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0));
         let product = if data_type == DataType::F8E4M3FN {
             TmemOperation::MmaNvfp4 { accumulate: false }
         } else {
             TmemOperation::MmaBlockScaled { accumulate: false }
         };
-        complete(product, &operands)?;
+        issue_and_wait(product, &operands)?;
 
-        let result = bind(TmemOperation::Load, &operands[4..])?.remove(0);
+        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &operands[4..])?.remove(0);
         references[4].write(&result)?;
         for allocation in &operands[2..] {
-            bind(TmemOperation::Release, std::slice::from_ref(allocation))?;
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], std::slice::from_ref(allocation))?;
         }
         Ok(())
     })
@@ -378,6 +463,24 @@ fn scaled_sample(scale_type: DataType, mixed: bool) -> Sample {
     }
     let output = Array::matrix(2 * ROWS, COLUMNS, expected).unwrap();
     Sample::new(vec![left, right, left_scales, right_scales], vec![output])
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with tensor memory"]
+fn test_tensor_memory_loop_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+        let samples = [0, 1, 3].map(loop_sample);
+        let definition = loop_product(&samples[0]);
+        let program = compile_product(runner, "loop", &definition, target, KernelSchedule::default());
+
+        for sample in samples {
+            check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+        }
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
 }
 
 #[test]

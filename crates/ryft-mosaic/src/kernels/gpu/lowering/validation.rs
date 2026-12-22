@@ -228,14 +228,6 @@ impl Plan {
         let mut counted = vec![None; body.regions().len()];
         for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
             if let Some(operation) = tmem_operation(instruction) {
-                if id.region() != body.entry_region_ref().id() {
-                    return Err(Error::Unsupported {
-                        operation: operation.name(),
-                        reason: "tensor memory operations must remain in the kernel entry region".to_owned(),
-                    }
-                    .at_instruction(id, instruction.provenance()));
-                }
-
                 if !self.uses_tmem {
                     tmem::admit(target).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
                     self.uses_tmem = true;
@@ -263,7 +255,9 @@ impl Plan {
             }
         }
 
+        let mut unreleased = None;
         if self.uses_tmem {
+            unreleased = plan_tensor_allocations(kernel, target, &uses, &mut self.matrix)?;
             plan_matrix_parameters(kernel, target, &mut self.matrix);
         }
 
@@ -282,9 +276,9 @@ impl Plan {
 
             let depths = deferred_depths(region, options);
             let indices = uniform_indices(region, induction, &self.counted_loops);
-            if self.uses_tmem && region.id() == body.entry_region_ref().id() {
+            if self.uses_tmem {
                 plan_tensor_memory(
-                    kernel,
+                    region,
                     target,
                     &self.matrix,
                     &indices,
@@ -322,6 +316,16 @@ impl Plan {
                 self.plan_instruction(region, id, target, options, schedule, &mut work)
                     .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
             }
+        }
+
+        // Report invalid uses at the instruction before diagnosing missing releases at kernel exit.
+        if let Some(id) = unreleased {
+            let instruction = body.instruction(id)?;
+            return Err(Error::Unsupported {
+                operation: instruction.operation().name(),
+                reason: "every tensor memory allocation must be explicitly released before kernel exit".to_owned(),
+            }
+            .at_instruction(id, instruction.provenance()));
         }
 
         Ok(())
@@ -861,18 +865,16 @@ fn tmem_operation<Extension: KernelExtension + Into<GpuOperation>>(
     }
 }
 
-/// Plans allocations and completion barriers in entry region order. The portable verifier checks token pairing.
-/// Native placement also requires direct inputs and ordered physical allocations.
-fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
+/// Walks loop bodies at their point of use, so their local allocations count against the columns still live in the
+/// enclosing region. Returns the first allocation still live at exit. The portable verifier checks initialization,
+/// reference identity and use after release.
+fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
     kernel: &VerifiedKernel<'_, Extension>,
     target: &Target,
-    matrix: &MatrixPlan,
-    indices: &[bool],
-    depths: &[u8],
-    storage: &mut Vec<(ValueId, ArrayType)>,
-    scratch: &mut Vec<(InstructionId, Vec<ArrayType>)>,
-) -> Result<(), Error> {
-    let region = kernel.definition().body().entry_region_ref();
+    uses: &[usize],
+    matrix: &mut MatrixPlan,
+) -> Result<Option<InstructionId>, Error> {
+    let entry = kernel.definition().body().entry_region_ref();
     let grid = kernel.definition().operation().grid();
     let repeated = grid
         .axes()
@@ -880,10 +882,145 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
         .zip(grid.static_extents().unwrap())
         .any(|(axis, extent)| axis.execution() == GridExecution::Sequential && extent > 1);
 
-    let mut allocations = HashMap::<ValueId, (usize, InstructionId)>::new();
-    let mut pending = None;
+    let mut live = HashMap::new();
+    let mut aliases = HashMap::new();
     let mut previous_columns = None;
+    let mut regions = HashSet::new();
+    let mut pending = vec![(entry, 0, repeated.then_some(entry.id()))];
+    while let Some((region, start, sequence)) = pending.pop() {
+        regions.insert(region.id());
+        for (index, instruction) in region.instructions().iter().enumerate().skip(start) {
+            let id = InstructionId::new(region.id(), index);
+            let unsupported = |reason: &str| {
+                Error::Unsupported { operation: instruction.operation().name(), reason: reason.to_owned() }
+                    .at_instruction(id, instruction.provenance())
+            };
+            let owner = |input, aliases: &HashMap<ValueId, ValueId>| {
+                let value = ValueId::new(region.id(), input);
+                aliases.get(&value).copied().unwrap_or(value)
+            };
 
+            if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() {
+                let condition = region.with_id(instruction.regions()[0])?;
+                let body = region.with_id(instruction.regions()[1])?;
+                let mut carried = HashSet::new();
+                for (position, &input) in instruction.inputs().iter().enumerate() {
+                    let allocation = owner(input, &aliases);
+                    if !live.contains_key(&allocation) {
+                        continue;
+                    }
+                    if uses[body.id().index()] != 1 {
+                        return Err(unsupported("tensor memory carries require a loop body with a single caller"));
+                    }
+
+                    carried.insert(condition.input_ids()[position]);
+                    aliases.insert(ValueId::new(body.id(), body.input_ids()[position]), allocation);
+                    aliases.insert(ValueId::new(region.id(), instruction.outputs()[position]), allocation);
+                }
+
+                // The condition shares the same input list but must not access the allocation.
+                if !carried.is_empty()
+                    && condition
+                        .instructions()
+                        .iter()
+                        .flat_map(Instruction::inputs)
+                        .any(|input| carried.contains(input))
+                {
+                    return Err(unsupported("loop conditions cannot access tensor memory"));
+                }
+
+                if uses[body.id().index()] == 1 {
+                    let repeats = operation.iteration_bound().is_some_and(|bound| bound > 1);
+                    pending.push((region, index + 1, sequence));
+                    pending.push((body, 0, sequence.or(repeats.then_some(body.id()))));
+                    break;
+                }
+                continue;
+            }
+
+            let Some(operation) = tmem_operation(instruction) else { continue };
+            let columns = match operation {
+                TmemOperation::Allocate { rows, columns } | TmemOperation::AllocateInput { rows, columns, .. } => {
+                    if u32::from(rows) != 128 * target.blocks_per_cluster() {
+                        return Err(unsupported("tensor memory rows must equal 128 times the blocks per cluster"));
+                    }
+                    if matches!(operation, TmemOperation::AllocateInput { .. }) {
+                        usize::from(columns / 2).max(32)
+                    } else {
+                        usize::from(columns)
+                    }
+                }
+                TmemOperation::AllocateScales { rows, blocks, .. } => {
+                    tmem::scale_columns(usize::from(rows), usize::from(blocks))
+                        .map_err(|error| error.at_instruction(id, instruction.provenance()))?
+                }
+                TmemOperation::Release => {
+                    live.remove(&owner(instruction.inputs()[0], &aliases));
+                    continue;
+                }
+                _ => continue,
+            };
+
+            // Widths cannot increase even across releases. Each allocation in the outermost repeated sequence must
+            // therefore have the same width to satisfy this constraint across its back edge.
+            let result = ValueId::new(region.id(), instruction.outputs()[0]);
+            if let Some((previous, previous_sequence)) = previous_columns
+                && (columns > previous || sequence.is_some() && sequence == previous_sequence && columns != previous)
+            {
+                return Err(unsupported(
+                    "tensor memory allocation widths must not increase across instructions or iterations",
+                ));
+            }
+            previous_columns = Some((columns, sequence));
+            matrix.columns.insert(result, columns);
+            live.insert(result, id);
+            if live.keys().map(|value| matrix.columns[value]).sum::<usize>() > 512 {
+                return Err(unsupported("live tensor memory allocations exceed 512 columns per CTA"));
+            }
+        }
+    }
+
+    for (id, instruction) in entry.instructions_in_closure() {
+        if !regions.contains(&id.region())
+            && let Some(operation) = tmem_operation(instruction)
+        {
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "tensor memory operations require the entry region or a loop body with a single caller"
+                    .to_owned(),
+            }
+            .at_instruction(id, instruction.provenance()));
+        }
+    }
+
+    // All aliases of a left scale use the same physical partition, even when copied before the loop.
+    for (alias, owner) in &aliases {
+        if matrix.partitioned.contains(alias) {
+            matrix.partitioned.insert(*owner);
+        }
+    }
+
+    for (alias, owner) in aliases {
+        if matrix.partitioned.contains(&owner) {
+            matrix.partitioned.insert(alias);
+        }
+        matrix.columns.insert(alias, matrix.columns[&owner]);
+    }
+
+    Ok(live.values().min().copied())
+}
+
+/// Plans address slots, shared transports and completion barriers. Each loop iteration must drain its own operations.
+fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    target: &Target,
+    matrix: &MatrixPlan,
+    indices: &[bool],
+    depths: &[u8],
+    storage: &mut Vec<(ValueId, ArrayType)>,
+    scratch: &mut Vec<(InstructionId, Vec<ArrayType>)>,
+) -> Result<(), Error> {
+    let mut pending = None;
     let mut validate = |index: usize| {
         let instruction = &region.instructions()[index];
         let id = InstructionId::new(region.id(), index);
@@ -909,10 +1046,12 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
         }
 
         let Some(operation) = operation else {
-            if instruction.inputs().iter().any(|input| {
-                let owner = ValueId::new(region.id(), *input);
-                allocations.contains_key(&owner) || pending == Some(owner)
-            }) {
+            if !matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+                && instruction.inputs().iter().any(|input| {
+                    let owner = ValueId::new(region.id(), *input);
+                    matrix.columns.contains_key(&owner) || pending == Some(owner)
+                })
+            {
                 return Err(Error::Unsupported {
                     operation: instruction.operation().name(),
                     reason: "only tensor memory operations may use their allocations and completion tokens".to_owned(),
@@ -922,57 +1061,20 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
         };
 
         match operation {
-            TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. } => {
-                let columns = match operation {
-                    TmemOperation::Allocate { rows, columns } => {
-                        if u32::from(rows) != 128 * target.blocks_per_cluster() {
-                            return Err(Error::Unsupported {
-                                operation: operation.name(),
-                                reason: "tensor memory accumulator rows must equal 128 times the blocks per cluster"
-                                    .to_owned(),
-                            });
-                        }
-                        usize::from(columns)
-                    }
-                    TmemOperation::AllocateScales { rows, blocks, data_type } => {
-                        if data_type == DataType::F8E4M3FN {
-                            scratch.push((
-                                id,
-                                vec![ArrayType::new_static(DataType::U8, [usize::from(rows), usize::from(blocks)])],
-                            ));
-                        }
-                        tmem::scale_columns(usize::from(rows), usize::from(blocks))?
-                    }
-                    _ => unreachable!(),
-                };
-
-                let result = ValueId::new(region.id(), instruction.outputs()[0]);
-
-                // Widths cannot increase even across releases. A repeated sequence must also satisfy this on the
-                // back-edge, which makes every allocation in it the same width.
-                if let Some(previous) = previous_columns
-                    && (columns > previous || repeated && columns != previous)
-                {
-                    return Err(Error::Unsupported {
-                        operation: operation.name(),
-                        reason: "tensor memory allocation widths must not increase, including across sequential grid \
-                                 iterations"
-                            .to_owned(),
-                    });
+            TmemOperation::Allocate { .. }
+            | TmemOperation::AllocateInput { .. }
+            | TmemOperation::AllocateScales { .. } => {
+                if let TmemOperation::AllocateScales { rows, blocks, data_type: DataType::F8E4M3FN } = operation {
+                    scratch.push((
+                        id,
+                        vec![ArrayType::new_static(DataType::U8, [usize::from(rows), usize::from(blocks)])],
+                    ));
                 }
-                previous_columns = Some(columns);
-                if allocations.values().map(|(columns, _)| *columns).sum::<usize>() + columns > 512 {
-                    return Err(Error::Unsupported {
-                        operation: operation.name(),
-                        reason: "live tensor memory allocations exceed 512 columns per CTA".to_owned(),
-                    });
-                }
-                allocations.insert(result, (columns, id));
-                storage.push((result, ArrayType::scalar(DataType::U32)));
+                storage.push((ValueId::new(region.id(), instruction.outputs()[0]), ArrayType::scalar(DataType::U32)));
             }
             TmemOperation::CopyScales => {
                 let destination = ValueId::new(region.id(), instruction.inputs()[1]);
-                if !allocations.contains_key(&destination) {
+                if !matrix.columns.contains_key(&destination) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
                         reason: "scale destination must be a live direct tensor memory allocation".to_owned(),
@@ -986,10 +1088,13 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                 storage.push((result, ArrayType::scalar(DataType::U64)));
                 pending = Some(result);
             }
-            TmemOperation::Mma { .. } | TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. } => {
-                let scaled = !matches!(operation, TmemOperation::Mma { .. });
+            TmemOperation::Mma { .. }
+            | TmemOperation::MmaFromTmem { .. }
+            | TmemOperation::MmaBlockScaled { .. }
+            | TmemOperation::MmaNvfp4 { .. } => {
+                let scaled = matches!(operation, TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. });
                 let destination = ValueId::new(region.id(), instruction.inputs()[if scaled { 4 } else { 2 }]);
-                if !allocations.contains_key(&destination) {
+                if !matrix.columns.contains_key(&destination) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
                         reason: "matrix destination must be a live direct tensor memory allocation".to_owned(),
@@ -999,7 +1104,7 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                 if scaled {
                     let [left_scale, right_scale] =
                         [2, 3].map(|index| ValueId::new(region.id(), instruction.inputs()[index]));
-                    if !allocations.contains_key(&left_scale) || !allocations.contains_key(&right_scale) {
+                    if !matrix.columns.contains_key(&left_scale) || !matrix.columns.contains_key(&right_scale) {
                         return Err(Error::Unsupported {
                             operation: operation.name(),
                             reason: "matrix scales must be live direct tensor memory allocations".to_owned(),
@@ -1016,8 +1121,22 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                 }
 
                 let result = ValueId::new(region.id(), instruction.outputs()[0]);
-                let inputs = [0, 1].map(|index| array_type(region, instruction.inputs()[index]));
-                scratch.push((id, tmem::requirements(inputs)?.into()));
+                if matches!(operation, TmemOperation::MmaFromTmem { .. }) {
+                    let left = ValueId::new(region.id(), instruction.inputs()[0]);
+                    if !matrix.columns.contains_key(&left) {
+                        return Err(Error::Unsupported {
+                            operation: operation.name(),
+                            reason: "matrix left input must be a live tensor memory allocation".to_owned(),
+                        });
+                    }
+
+                    let right = array_type(region, instruction.inputs()[1]);
+                    let count = right.element_count()?.unwrap() / target.blocks_per_cluster() as usize;
+                    scratch.push((id, vec![ArrayType::new_static(right.data_type(), [count])]));
+                } else {
+                    let inputs = [0, 1].map(|index| array_type(region, instruction.inputs()[index]));
+                    scratch.push((id, tmem::requirements(inputs)?.into()));
+                }
                 storage.push((result, ArrayType::scalar(DataType::U64)));
                 pending = Some(result);
             }
@@ -1025,18 +1144,13 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
             TmemOperation::Wait => {
                 pending = None;
             }
-            TmemOperation::Load | TmemOperation::Release => {
-                let allocation = ValueId::new(region.id(), instruction.inputs()[0]);
-
-                if !allocations.contains_key(&allocation) {
+            TmemOperation::Load | TmemOperation::Store | TmemOperation::Release => {
+                let allocation = ValueId::new(region.id(), *instruction.inputs().last().unwrap());
+                if !matrix.columns.contains_key(&allocation) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
                         reason: "tensor memory access requires a live direct allocation".to_owned(),
                     });
-                }
-
-                if operation == TmemOperation::Release {
-                    allocations.remove(&allocation);
                 }
             }
         }
@@ -1047,16 +1161,6 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
     for (index, instruction) in region.instructions().iter().enumerate() {
         let id = InstructionId::new(region.id(), index);
         validate(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
-    }
-
-    // Identify the first outstanding allocation in program order, independent of hash iteration order.
-    if let Some(id) = allocations.values().map(|(_, id)| *id).min() {
-        let instruction = &region.instructions()[id.index()];
-        return Err(Error::Unsupported {
-            operation: instruction.operation().name(),
-            reason: "every tensor memory allocation must be explicitly released before kernel exit".to_owned(),
-        }
-        .at_instruction(id, instruction.provenance()));
     }
 
     Ok(())
@@ -1078,10 +1182,17 @@ fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
         for input in instruction.inputs() {
             uses[input.index()] += 1;
         }
-        if let Some(TmemOperation::Mma { .. } | TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. }) =
-            tmem_operation(instruction)
-        {
-            matrix_inputs.extend(instruction.inputs()[..2].iter().copied());
+        match tmem_operation(instruction) {
+            Some(TmemOperation::Mma { .. } | TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. }) => {
+                matrix_inputs.extend(instruction.inputs()[..2].iter().copied());
+            }
+            Some(TmemOperation::MmaFromTmem { .. }) => {
+                matrix_inputs.insert(instruction.inputs()[1]);
+            }
+            Some(TmemOperation::Store) => {
+                matrix_inputs.insert(instruction.inputs()[0]);
+            }
+            _ => {}
         }
     }
 
@@ -1836,7 +1947,7 @@ mod tests {
             let kernel = definition.verify().unwrap();
             Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).map_err(Error::into_cause)
         };
-        let reason = "tensor memory allocation widths must not increase, including across sequential grid iterations";
+        let reason = "tensor memory allocation widths must not increase across instructions or iterations";
 
         plan(Grid::empty(), &[64, 32]).unwrap();
         assert!(matches!(
@@ -1849,6 +1960,51 @@ mod tests {
         assert!(matches!(
             plan(repeated, &[64, 32]),
             Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason: actual }) if actual == reason,
+        ));
+    }
+
+    #[test]
+    fn test_plan_new_tmem_loop_allocations() {
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let plan = |outer, iterations| {
+            let parameter =
+                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly)
+                    .unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+            let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let allocate = TmemOperation::Allocate { rows: 128, columns: outer };
+                let allocation = context.bind(Extension(Tmem(allocate)), vec![], &[])?;
+                context.for_loop(0..iterations, vec![], |index, state| {
+                    let body = index.context();
+                    for columns in [64, 32] {
+                        let allocate = TmemOperation::Allocate { rows: 128, columns };
+                        let local = body.bind(Extension(Tmem(allocate)), vec![], &[])?;
+                        body.bind(Extension(Tmem(TmemOperation::Release)), vec![], &local)?;
+                    }
+                    Ok(state)
+                })?;
+                context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &allocation)?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).map_err(Error::into_cause)
+        };
+
+        // Decreasing widths are legal once. A second iteration would start by increasing the width again.
+        plan(128, 1).unwrap();
+        assert!(matches!(
+            plan(128, 2),
+            Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
+                if reason == "tensor memory allocation widths must not increase across instructions or iterations",
+        ));
+
+        // Live outer allocations count against the budget even when the body does not reference them.
+        assert!(matches!(
+            plan(512, 1),
+            Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
+                if reason == "live tensor memory allocations exceed 512 columns per CTA",
         ));
     }
 
@@ -1883,7 +2039,7 @@ mod tests {
         assert!(matches!(
             Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
-                if reason == "tensor memory accumulator rows must equal 128 times the blocks per cluster",
+                if reason == "tensor memory rows must equal 128 times the blocks per cluster",
         ));
     }
 
@@ -1909,13 +2065,46 @@ mod tests {
                 if reason == "tensor memory access requires a live direct allocation",
         ));
 
-        // Conversely, an ordinary reference write cannot target a tensor memory accumulator.
+        // The predicate receives the same loop state as the body but cannot access its tensor memory.
+        let definition = KernelDefinition::<GpuOperation>::trace(call.clone(), |(references, _)| {
+            let context = references[0].context();
+            let allocate = TmemOperation::Allocate { rows: 128, columns: 32 };
+            let allocation = context.bind(Extension(Tmem(allocate)), vec![], &[])?;
+            context.bind(
+                Extension(Tmem(TmemOperation::Store)),
+                vec![],
+                &[references[0].read()?, allocation[0].clone()],
+            )?;
+            let result = context.while_loop(
+                2,
+                allocation,
+                |condition, state| {
+                    state[0].read()?;
+                    condition.lift(ArrayIrValue::Array(Array::scalar(false)?))
+                },
+                |_, state| Ok(state),
+            )?;
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &result)?;
+            Ok(())
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        assert!(matches!(
+            Plan::new(&kernel, &target, &options, &schedule).map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "while", reason })
+                if reason == "loop conditions cannot access tensor memory",
+        ));
+
+        // An ordinary write cannot target a tensor memory accumulator, even through a loop carry.
         let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
             let context = references[0].context();
             let allocate = TmemOperation::Allocate { rows: 128, columns: 32 };
             let destination = context.bind(Extension(Tmem(allocate)), vec![], &[])?;
-            destination[0].write(&references[0].read()?)?;
-            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &destination)?;
+            let state = context.for_loop(0..2, vec![destination[0].clone(), references[0].clone()], |_, state| {
+                state[0].write(&state[1].read()?)?;
+                Ok(state)
+            })?;
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &state[..1])?;
             Ok(())
         })
         .unwrap();

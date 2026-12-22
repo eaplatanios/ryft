@@ -27,7 +27,8 @@
 //! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and compiler
 //! selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper calls. Use
 //! [`tmem_matmul_sum`] for a fixed series of products or [`with_tmem_accumulator`] to stage custom work between them.
-//! Native tensor memory operations require the entry region.
+//! Native tensor memory operations can run in the entry region and in bounded loop bodies with a single caller. The
+//! compiler rejects them in loop predicates and conditional branches.
 //!
 //! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an `F32` scalar to a naturally
 //! aligned global `F32` scalar. Declare `total` as an in-bounds read-write parameter and access it only through
@@ -78,11 +79,20 @@
 //! WGMMA uses [`KernelSchedule::pipeline_stages`] to bound the number of outstanding groups between one and eight.
 //! Each group contracts 16 elements, so the compiler reports at most as many stages as the longest product can use.
 //!
-//! Release tensor memory references after committing and waiting for their tokens. Physical widths, including
-//! rounded scale storage, cannot increase within a block, even across releases. A repeated sequential grid therefore
-//! requires equal widths. For two-block scaled products, each block packs its own 128 rows of left scales and all
-//! right scales. Use separate allocations for the two scale arrays. The compiler checks the communication events
-//! recorded during lowering through [`synchronization`].
+//! To accumulate across iterations, use [`KernelDefinition::trace`](ryft_kernels::KernelDefinition::trace). Initialize
+//! the accumulator before [`while_loop`](ryft_kernels::KernelContextExtension::while_loop) so that a loop with zero
+//! iterations still has a result. Pass the reference in the loop state and return it unchanged in the same slot. Commit
+//! and wait for each product in the body. Load the final result and release the allocation after the loop. Release any
+//! allocation created in the body before that iteration ends.
+//!
+//! [`TmemOperation::Store`] writes a whole array into an accumulator or a left-hand side input created by
+//! [`TmemOperation::AllocateInput`]. Use [`TmemOperation::MmaFromTmem`] to multiply that input by an ordinary array.
+//! Each physical column holds two `F16` or `BF16` elements per row, with a minimum allocation of 32 columns.
+//!
+//! Physical allocation widths, including rounded scale storage, cannot increase within a block, even across releases.
+//! Allocations repeated by a loop or sequential grid must therefore have equal widths. For two-block scaled products,
+//! each block packs its own 128 rows of left scales and all right scales. Use separate allocations for the two scale
+//! arrays. The compiler checks the communication events recorded during lowering through [`synchronization`].
 
 use std::num::NonZeroUsize;
 

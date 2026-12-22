@@ -1213,9 +1213,9 @@ tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the 
   it with a compatible compiler. For XLA, use `context.call_kernel` with
   [`KernelCompilerBinding::new_with_extensions`][xla-staging]. The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul`
   and `tmem_matmul` in the `GpuOperation` family can trace in nested regions. The compiler checks target support
-  separately. For example, it can lower the tensor memory protocol of `tmem_matmul` only in the entry region on a
-  supported architecture. Use `with_tmem_accumulator` to sum several products before loading the result. An inline
-  helper selects the same family with `#[kernel(inline, extension = E)]`.
+  separately. On a supported architecture it can lower `tmem_matmul` in the entry region and in bounded loop bodies.
+  Use `with_tmem_accumulator` to sum several products before loading the result. An inline helper selects the same
+  family with `#[kernel(inline, extension = E)]`.
 - For direct control over the grid, parameter mappings and tracing context, construct a `KernelCallOperation` and pass
   it to [`KernelDefinition::trace`][calls]. The resulting definition uses the same verification checks.
 
