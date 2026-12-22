@@ -685,8 +685,8 @@ pub struct InvocationMetadata {
     /// Canonical runtime contracts resolved against the invoking session.
     runtime_requirements: Arc<[RuntimeRequirement]>,
 
-    /// Authority for a locally selected kernel. Decoding an invocation never reconstructs this from its requirements.
-    kernel_runtime: Option<KernelRuntime>,
+    /// Private providers in identifier order. Decoding an invocation never reconstructs them from its requirements.
+    kernel_runtimes: Vec<KernelRuntime>,
 
     /// Donation declaration of each public input. Captures are never donatable.
     donation_flags: Arc<[bool]>,
@@ -780,7 +780,7 @@ impl InvocationMetadata {
             reference_states,
             boundary_mapping,
             runtime_requirements,
-            kernel_runtime: None,
+            kernel_runtimes: Vec::new(),
             donation_flags,
             automatic_input_layouts: Arc::default(),
             automatic_output_layouts: Arc::default(),
@@ -790,9 +790,9 @@ impl InvocationMetadata {
         }
     }
 
-    /// Carries a locally selected runtime through compilation, without changing the portable contract.
-    pub(crate) fn with_kernel_runtime(mut self, runtime: Option<KernelRuntime>) -> Self {
-        self.kernel_runtime = runtime;
+    /// Carries locally selected runtimes through compilation without changing the portable contract.
+    pub(crate) fn with_kernel_runtimes(mut self, runtimes: Vec<KernelRuntime>) -> Self {
+        self.kernel_runtimes = runtimes;
         self
     }
 
@@ -908,10 +908,17 @@ impl InvocationMetadata {
         &self.runtime_requirements
     }
 
-    /// Returns the program's private runtime for the registry's per-invocation provider lookup.
+    /// Returns the first private kernel runtime in [identifier order](Self::kernel_runtimes), if any.
     #[inline]
     pub fn kernel_runtime(&self) -> Option<&KernelRuntime> {
-        self.kernel_runtime.as_ref()
+        self.kernel_runtimes.first()
+    }
+
+    /// Returns the invocation's private kernel runtimes in provider identifier order. Providers installed explicitly in
+    /// the session are excluded.
+    #[inline]
+    pub fn kernel_runtimes(&self) -> &[KernelRuntime] {
+        &self.kernel_runtimes
     }
 
     /// Returns the default donation flag of each public input.
@@ -1133,8 +1140,11 @@ impl InvocationMetadata {
             Some("executable signature")
         } else if self.runtime_requirements != other.runtime_requirements {
             Some("runtime requirements")
-        } else if self.kernel_runtime().map(|runtime| runtime.provider().identifier())
-            != other.kernel_runtime().map(|runtime| runtime.provider().identifier())
+        } else if self
+            .kernel_runtimes()
+            .iter()
+            .map(|runtime| runtime.provider().identifier())
+            .ne(other.kernel_runtimes().iter().map(|runtime| runtime.provider().identifier()))
         {
             Some("kernel runtime")
         } else if self.donation_flags != other.donation_flags {
@@ -1334,6 +1344,7 @@ mod tests {
     use crate::compilation::authentication::{CacheKey, Purpose};
     use crate::compilation::functions::{compile_statefully, stage};
     use crate::lowering::programs::BoundaryMapping;
+    use crate::operations::assertions::assertion_runtime_provider;
     use crate::sessions::tests::{domain_mesh, f32_vector, two_device_mesh};
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
     use crate::{
@@ -1399,7 +1410,7 @@ mod tests {
             reference_states: [].into(),
             boundary_mapping: BoundaryMapping::new(&[], &[]),
             runtime_requirements: [].into(),
-            kernel_runtime: None,
+            kernel_runtimes: Vec::new(),
             donation_flags: [].into(),
             automatic_input_layouts: [].into(),
             automatic_output_layouts: [].into(),
@@ -1456,30 +1467,42 @@ mod tests {
         let ordinary = lowered.lowered_program();
         let managed = || {
             let mut program = ordinary.clone();
-            // SAFETY: This CPU program has no custom calls. The provider only identifies a private runtime, and
-            // neither unit type can compile kernels or produce a custom call.
-            let runtime = unsafe { KernelRuntime::new::<(), ()>(ordered_io_runtime_provider(["cpu"])) };
-            program.invocation_metadata.kernel_runtime = Some(runtime);
+            // SAFETY: This CPU program has no custom calls. The providers only identify private runtimes, and neither
+            // unit type can compile kernels or produce a custom call.
+            program.invocation_metadata.kernel_runtimes = unsafe {
+                vec![
+                    KernelRuntime::new::<(), ()>(assertion_runtime_provider()),
+                    KernelRuntime::new::<(), ()>(ordered_io_runtime_provider(["cpu"])),
+                ]
+            };
             program
         };
 
         let source = managed();
+        let mut single = source.clone();
+        single.invocation_metadata.kernel_runtimes.truncate(1);
         assert!(writer.supports_artifact_exchange(ordinary));
         assert!(!writer.supports_artifact_exchange(&source));
-        assert_ne!(source.compilation_key().unwrap(), ordinary.compilation_key().unwrap());
-        assert_ne!(source.persistent_compilation_key().unwrap(), ordinary.persistent_compilation_key().unwrap());
+        assert_ne!(single.compilation_key().unwrap(), ordinary.compilation_key().unwrap());
+        assert_ne!(source.compilation_key().unwrap(), single.compilation_key().unwrap());
+        assert_ne!(source.persistent_compilation_key().unwrap(), single.persistent_compilation_key().unwrap());
+        assert_eq!(source.invocation().incompatible_field(single.invocation()), Some("kernel runtime"));
+
         let compiled = writer.compilation_cache().compile(&writer, &source).unwrap();
         assert_eq!(writer.compilation_cache().statistics().compilations, 1);
 
-        // A fresh session can recover the executable but must use its own provider.
+        // A fresh session can recover the executable but must use its own providers.
         let reader = session();
         let request = managed();
         let restored = reader.compilation_cache().compile(&reader, &request).unwrap();
         let statistics = reader.compilation_cache().statistics();
         assert_eq!((statistics.persistent_hits, statistics.compilations), (1, 0));
-        let provider = restored.invocation().kernel_runtime().unwrap().provider();
-        assert!(Arc::ptr_eq(provider, request.invocation().kernel_runtime().unwrap().provider()));
-        assert!(!Arc::ptr_eq(provider, source.invocation().kernel_runtime().unwrap().provider()));
+        let runtimes = restored.invocation().kernel_runtimes();
+        assert_eq!(runtimes.len(), 2);
+        for (index, runtime) in runtimes.iter().enumerate() {
+            assert!(Arc::ptr_eq(runtime.provider(), request.invocation().kernel_runtimes()[index].provider()));
+            assert!(!Arc::ptr_eq(runtime.provider(), source.invocation().kernel_runtimes()[index].provider()));
+        }
 
         // An external envelope, a valid record for another request and a modified executable must all miss.
         let bytes = writer.serialize_program(&compiled).unwrap().unwrap();

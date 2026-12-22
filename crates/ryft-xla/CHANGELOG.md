@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when the mesh axes of its type split the batch evenly.
 - Added the lowering of `HermitianEigendecompositionOperation` to XLA's `Eigh` custom call, with outputs of `NaN` for
   matrices whose decomposition does not converge.
+- Added `KernelCompilerBinding::with_kernel` to assign a compiler to one kernel definition. Calls with the same semantic
+  key use the same binding. Each selected binding can reuse its own disk cache entries, and bindings with the same
+  runtime identifier share one private runtime.
 - Added the lowering of `SingularValueDecompositionOperation` to a loop of one-sided Jacobi rotations, with outputs of
   `NaN` for matrices whose decomposition does not converge.
 

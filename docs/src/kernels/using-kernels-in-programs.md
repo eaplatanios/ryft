@@ -92,6 +92,29 @@ and change the compiler, target, options and adapter types. Triton uses `ryft::t
 `ryft::mosaic::xla::MosaicGpuCustomCallAdapter`. The [CUDA](cuda.md), [Triton](triton.md) and
 [Mosaic GPU](mosaic-gpu.md) chapters cover what each compiler admits and which environment it needs.
 
+### Choosing a Compiler for One Kernel
+
+Suppose a program uses cuTile for most calls, has a PTX implementation of a copy and
+uses Mosaic GPU for `square_samples`. Add the `mosaic` feature to the cuTile dependency above.
+Use [`with_kernel`](../api/ryft_xla/kernels/staging/struct.KernelCompilerBinding.html#method.with_kernel)
+to assign each exception to the default binding. The following function takes the copy definition and a trusted
+[`PtxKernel`](../api/ryft_cuda/kernels/cutile/ptx/struct.PtxKernel.html) already bound to it. For `square`, pass
+`&square_samples::definition(&samples.r#type())?` with [`Typed`](../api/ryft/trait.Typed.html) in scope.
+
+```rust
+{{#include ../../examples/kernels/compilers.rs:compilers}}
+```
+
+Pass the result to `with_kernel_compiler_binding` as above. Only the copy uses
+[`Options::with_ptx`](../api/ryft_cuda/kernels/cutile/struct.Options.html#method.with_ptx). It shares the default
+cuTile binding's private runtime. The CUDA PJRT plugin launches the Mosaic GPU call. Neither needs a provider installed
+by hand.
+
+Assignments match the definition's semantic key. For example, changing the length of `samples` changes the definition
+of `square_samples`, so assign the new definition too if it should use Mosaic GPU. A later assignment for the same key
+replaces the earlier one. Assigning a definition without an exact key fails. If the selected compiler rejects a call,
+Ryft reports its error without trying another compiler.
+
 ### Reusing Compiled Kernels
 
 If a program calls `square_samples` on two signals with the same array type, Ryft compiles the kernel once. Both calls

@@ -371,7 +371,11 @@ impl LoweredProgram {
             )?,
             invocation: PersistentInvocationMetadata::encode(invocation, positional_devices)?,
             identity,
-            kernel_runtime: invocation.kernel_runtime().map(|runtime| runtime.provider().identifier()),
+            kernel_runtimes: invocation
+                .kernel_runtimes()
+                .iter()
+                .map(|runtime| runtime.provider().identifier())
+                .collect(),
         };
         serde_json::to_vec(&key).map_err(|error| {
             Error::Compilation(CompilationError::EncodingFailed {
@@ -663,10 +667,10 @@ struct PersistentKey<'o> {
     /// Identity of the target and of the compiler that the executable is compiled for.
     identity: &'o TargetIdentity,
 
-    /// Separates a private launcher from an identical hand-authored module in memory and on disk. The identifier
-    /// cannot supply the launcher, which comes only from the requesting lowering.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kernel_runtime: Option<&'o str>,
+    /// Separates private launchers from identical hand-authored modules in memory and on disk. Only the requesting
+    /// lowering can supply the launchers themselves.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kernel_runtimes: Vec<&'o str>,
 }
 
 /// Encodes one boundary's input and output types using the canonical numbering of dimension variables of the persistent
@@ -2135,7 +2139,7 @@ mod tests {
             .unwrap(),
             invocation: PersistentInvocationMetadata::encode(invocation, positional_devices).unwrap(),
             identity,
-            kernel_runtime: None,
+            kernel_runtimes: Vec::new(),
         })
         .unwrap();
         assert_eq!(lowered.persistent_compilation_key().unwrap(), expected);
