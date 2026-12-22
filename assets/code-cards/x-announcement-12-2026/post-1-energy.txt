@@ -1,0 +1,29 @@
+title: One function: run it, trace it, differentiate it, compile it
+footer: Excerpt of the example in the README. The full program is at github.com/eaplatanios/ryft
+
+===== rust
+/// Computes the energy of one signal.
+fn energy<A: Mul + Reduce>(samples: A) -> Result<A, ProgramError> {
+    samples.mul(&samples)?.sum(&[0])
+}
+
+// Run it on an array.
+let samples = Array::vector(vec![-2.0f32, 0.0, 3.0])?;
+assert_eq!(energy(samples.clone())?, Array::scalar(13.0f32)?);
+
+// Trace once, then replay the program on different samples.
+let (_, program) = trace(energy, samples.clone())?;
+assert_eq!(program.interpret(next)?, Array::scalar(9.0f32)?);
+
+// Differentiate with respect to every sample in the first signal.
+let gradient = differentiate_at(samples).gradient(energy)?;
+assert_eq!(gradient.elements::<f32>()?, vec![-4.0, 0.0, 6.0]);
+
+// Compile a version that computes one energy per row.
+let energies = jit::<_, ArrayType, ArrayType, _>(
+    |(), signals| Ok(batch(energy, signals, rows, rows, None)?),
+    &session,
+    options,
+);
+let output = energies.execute((), input)?;
+assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![13.0, 9.0]);

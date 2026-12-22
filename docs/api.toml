@@ -41,10 +41,10 @@ denied-lints = [
 # Each `features` list must equal the `package.metadata.docs.rs.features` of the package's manifest, so that docs.rs
 # documents what this reference documents.
 #
-# The plugin features (i.e., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`) follow step 3 of
-# "Documentation mode and native code" in section 8 of `plan-documentation.md`. They only make the gated APIs visible.
-# In documentation mode the native build script gives each enabled plugin a path that does not exist, so a documentation
-# build neither fetches nor loads a plugin.
+# The plugin features (i.e., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`) only make the gated
+# APIs visible. Listing one here does not claim that its platform or a combination of plugins works at runtime.
+# In documentation mode the native build script gives each enabled plugin a path that does not exist,
+# so a documentation build neither fetches nor loads a plugin.
 #
 # TODO(eaplatanios): Check on a supported runner that a real build with each plugin feature, without `DOCS_RS`, still
 #  selects and loads its actual plugin, including after a documentation build in the same target directory.

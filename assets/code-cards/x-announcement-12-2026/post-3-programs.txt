@@ -1,0 +1,32 @@
+title: Transforms produce programs you can read
+footer: From the Transforms and Programs chapter of the guide. CI runs both and checks this output.
+
+===== rust
+// Trace `energy` into a program that you can print, transform and replay.
+let (_, program) = trace(energy, samples.clone())?;
+println!("{program}");
+===== prints
+lambda %0:f32[3] .
+let %1:f32[3] = mul %0 %0
+    %2:f32[] = reduce [kind=sum, axes=[0]] %1
+in (%2)
+===== rust
+// Trace its forward mode derivative. The tangent is a second input.
+let (_, program) = trace(
+    |(samples, tangent)| {
+        let (value, derivative) =
+            differentiate_at(samples).jvp(tangent, energy)?;
+        Ok((value, derivative))
+    },
+    (samples, tangent.clone()),
+)?;
+println!("{program}");
+===== prints
+lambda %0:f32[3], %1:f32[3] .
+let %2:f32[3] = mul %0 %0
+    %3:f32[3] = mul %0 %1
+    %4:f32[3] = mul %0 %1
+    %5:f32[3] = add %3 %4
+    %6:f32[] = reduce [kind=sum, axes=[0]] %2
+    %7:f32[] = reduce [kind=sum, axes=[0]] %5
+in (%6, %7)

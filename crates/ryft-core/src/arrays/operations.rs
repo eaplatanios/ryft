@@ -16,37 +16,38 @@ use crate::operations::{
     AbsOperation, Add, AddOperation, AndOperation, ArgMaxOperation, ArgMinOperation, ArithmeticOperations, Assert,
     AssertOperation, Atan2Operation, AxisIndexOperation, BroadcastLikeOperation, BroadcastOperation,
     COMPOSITE_TRANSPOSE_OPERATION_NAME, CallOperation, CallOperationKey, Capability, CastOperation, CeilOperation,
-    ClampOperation, CollectiveOperations, Compare, CompareOperation, ComplexOperation, ComplexOperations,
-    CompositeConversion, CompositeOperation, CompositeOperationKey, CompositeTransposeOperation, ConcatenateOperation,
-    ConditionOperation, ConjugateOperation, ConstantOperation, ConstantOperations, ConstrainShardingOperation,
-    ConvertElementTypeOperation, CosOperation, Cumulative, CumulativeOperation, CustomCall, CustomCallOperation,
-    CustomCallOperationKey, DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation, DimensionFromScalar,
-    DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation, DimensionMinimum,
-    DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
+    CholeskyOperation, ClampOperation, CollectiveOperations, Compare, CompareOperation, ComplexOperation,
+    ComplexOperations, CompositeConversion, CompositeOperation, CompositeOperationKey, CompositeTransposeOperation,
+    ConcatenateOperation, ConditionOperation, ConjugateOperation, ConstantOperation, ConstantOperations,
+    ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation, Cumulative, CumulativeOperation, CustomCall,
+    CustomCallOperation, CustomCallOperationKey, DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation,
+    DimensionFromScalar, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation,
+    DimensionMinimum, DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
     DimensionSizeOperation, DimensionSubOperation, DimensionToScalar, DimensionToScalarOperation, Div, DivOperation,
     DotOperation, DotOperations, Dropout, DropoutOperation, DynamicBroadcastOperation, DynamicManipulationOperations,
     DynamicReshapeOperation, DynamicRngBitGenerator, DynamicSliceOperation, DynamicUpdateSliceOperation, Einsum, Erf,
     ErfOperation, ExpM1Operation, ExpOperation, ExponentialOperations, ExtremaOperations, FillLikeOperation,
     FloorOperation, GatherOperation, GuardOperation, GuardOperationKey, ImaginaryOperation, IotaLikeOperation,
-    IotaOperation, LiftedCustomRules, LinearCallOperation, Ln1pOperation, LogAddExpOperation, LogOperation,
-    LogicalOperations, LogisticOperation, ManipulationOperations, MaxOperation, MinOperation, Mul, MulOperation,
-    NegOperation, NotOperation, OneLikeOperation, OneOperation, OrOperation, PadOperation, ParallelAllGatherOperation,
-    ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation,
-    ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation, ParallelVaryOperation,
-    Place, PlaceOperation, Placed, PowOperation, Print, PrintOperation, REMATERIALIZE_OPERATION_NAME,
-    RaggedDotOperation, RealOperation, ReduceOperation, ReducePrecisionOperation, ReductionOperations,
-    ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
-    ReferenceOperations, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Rem, RemOperation,
-    RematerializeOperation, ReshapeOperation, ReshardOperation, ReverseOperation, RngBitGenerator,
-    RngBitGeneratorOperation, RoundOperation, RoundingOperations, RsqrtOperation, SaturatingSub,
-    SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterOperation, Select, SelectOperation,
-    SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherOperation, SerializedIotaOperation,
-    SerializedReshapeOperation, SerializedRngBitGeneratorOperation, SerializedScanOperation,
+    IotaOperation, LiftedCustomRules, LinearAlgebraOperations, LinearCallOperation, Ln1pOperation, LogAddExpOperation,
+    LogOperation, LogicalOperations, LogisticOperation, ManipulationOperations, MaxOperation, MinOperation, Mul,
+    MulOperation, NegOperation, NotOperation, OneLikeOperation, OneOperation, OrOperation, PadOperation,
+    ParallelAllGatherOperation, ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation,
+    ParallelPermuteOperation, ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation,
+    ParallelVaryOperation, Place, PlaceOperation, Placed, PowOperation, Print, PrintOperation, QrOperation,
+    REMATERIALIZE_OPERATION_NAME, RaggedDotOperation, RealOperation, ReduceOperation, ReducePrecisionOperation,
+    ReductionOperations, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation,
+    ReferenceNewOperation, ReferenceOperations, ReferenceReadOperation, ReferenceSwapOperation,
+    ReferenceWriteOperation, Rem, RemOperation, RematerializeOperation, ReshapeOperation, ReshardOperation,
+    ReverseOperation, RngBitGenerator, RngBitGeneratorOperation, RoundOperation, RoundingOperations, RsqrtOperation,
+    SaturatingSub, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterOperation, Select,
+    SelectOperation, SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherOperation,
+    SerializedIotaOperation, SerializedReshapeOperation, SerializedRngBitGeneratorOperation, SerializedScanOperation,
     SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation, ShardingOperations, SignOperation,
     SinOperation, SliceOperation, Softmax, Sort, SortOperation, SqrtOperation, StopGradient, StopGradientOperation,
     Sub, SubOperation, Tag, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
-    TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
-    decode_dimension_arithmetic, encode_dimension_arithmetic, encode_dimension_arithmetic_key,
+    TriangularSolveOperation, TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation,
+    ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic, encode_dimension_arithmetic,
+    encode_dimension_arithmetic_key,
 };
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
@@ -119,6 +120,9 @@ pub enum ArrayOperation<V: Value<Type = ArrayType>> {
     Dot(DotOperation),
     RaggedDot(RaggedDotOperation),
     ScaledDot(ScaledDotOperation),
+    TriangularSolve(TriangularSolveOperation),
+    Cholesky(CholeskyOperation),
+    Qr(QrOperation),
     #[ryft(collective, lockstep)]
     AxisIndex(AxisIndexOperation),
     #[ryft(collective, lockstep)]
@@ -303,6 +307,9 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 encoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 SerializedArrayOperation::ScaledDot(Box::new(inner.clone()))
             }
+            Self::TriangularSolve(inner) => SerializedArrayOperation::TriangularSolve(*inner),
+            Self::Cholesky(_) => SerializedArrayOperation::Cholesky,
+            Self::Qr(inner) => SerializedArrayOperation::Qr(*inner),
             Self::AxisIndex(inner) => {
                 validate_encoded_collective(&[inner.axis_name()], None, inner.mesh(), encoder)?;
                 SerializedArrayOperation::AxisIndex(inner.clone())
@@ -539,6 +546,9 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 decoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 Self::ScaledDot(*operation)
             }
+            SerializedArrayOperation::TriangularSolve(operation) => Self::TriangularSolve(operation),
+            SerializedArrayOperation::Cholesky => Self::Cholesky(CholeskyOperation),
+            SerializedArrayOperation::Qr(operation) => Self::Qr(operation),
             SerializedArrayOperation::AxisIndex(operation) => {
                 validate_decoded_collective(1, None, operation.mesh(), decoder)?;
                 Self::AxisIndex(operation)
@@ -759,6 +769,9 @@ pub enum SerializedArrayOperation {
     Dot(Box<DotOperation>),
     RaggedDot(Box<RaggedDotOperation>),
     ScaledDot(Box<ScaledDotOperation>),
+    TriangularSolve(TriangularSolveOperation),
+    Cholesky,
+    Qr(QrOperation),
     AxisIndex(AxisIndexOperation),
     ParallelReduce(Box<ParallelReduceOperation>),
     ParallelVary(ParallelVaryOperation),
@@ -847,6 +860,7 @@ pub trait ArrayOperations<T = <Self as Capability>::Universe>:
     + Sort<T>
     + DotOperations<T>
     + Einsum<T>
+    + LinearAlgebraOperations<T>
     + CollectiveOperations<T>
     + Compare<Self, T>
     + Select<T>
@@ -883,6 +897,7 @@ impl<
         + Sort<T>
         + DotOperations<T>
         + Einsum<T>
+        + LinearAlgebraOperations<T>
         + CollectiveOperations<T>
         + Compare<V, T>
         + Select<T>
@@ -2124,11 +2139,11 @@ mod tests {
         CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, CumulativeKind, CustomRuleDefinition,
         CustomRuleRegistration, DimensionAddOperation, DimensionFromScalarOperation, DimensionMulOperation,
         DimensionSizeOperation, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotPrecision,
-        DynamicBroadcastOperation, DynamicReshapeOperation, GatherDimensionNumbers, MulOperation, NamedComposite,
-        ParallelAllGatherOutputVariance, ParallelCastTarget, RaggedDotDimensionNumbers, RandomAlgorithm,
-        ReduceOperation, ReductionKind, RematerializationOptimizationBarrier, RoundingMethod, ScanOperation,
-        ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance, WhileOperation,
-        ZeroOperation,
+        DynamicBroadcastOperation, DynamicReshapeOperation, FactorKind, GatherDimensionNumbers, MulOperation,
+        NamedComposite, ParallelAllGatherOutputVariance, ParallelCastTarget, RaggedDotDimensionNumbers,
+        RandomAlgorithm, ReduceOperation, ReductionKind, RematerializationOptimizationBarrier, RoundingMethod,
+        ScanOperation, ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance,
+        TriangleKind, TriangularSolveOptions, WhileOperation, ZeroOperation,
     };
     use crate::parameters::Placeholder;
     use crate::partial::{PartialEvaluationContext, PartialValue, ResidualPolicyReference};
@@ -2472,6 +2487,26 @@ mod tests {
                         "has_rhs_scale": false,
                     },
                 }),
+            ),
+            (
+                ArrayOperation::TriangularSolve(TriangularSolveOperation::new(TriangularSolveOptions::new(
+                    TriangleKind::Lower,
+                ))),
+                serde_json::json!({
+                    "TriangularSolve": {
+                        "options": {
+                            "side": "Left",
+                            "triangle": "Lower",
+                            "unit_diagonal": false,
+                            "transposition": "None",
+                        },
+                    },
+                }),
+            ),
+            (ArrayOperation::Cholesky(CholeskyOperation), serde_json::json!("Cholesky")),
+            (
+                ArrayOperation::Qr(QrOperation::new(FactorKind::Reduced)),
+                serde_json::json!({ "Qr": { "factors": "Reduced" } }),
             ),
             (
                 ArrayOperation::AxisIndex(AxisIndexOperation::new("x".to_string()).with_mesh(mesh)),
