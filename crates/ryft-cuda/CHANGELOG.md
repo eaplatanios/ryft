@@ -8,6 +8,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `CudaKernelArtifact::with_pointer_alignment`. Launches and command buffers reject device pointers that do not
+  have the declared alignment.
+- Added cuTile `Options::with_remarks` and `CompiledKernel::remarks`, which return the optimization remarks of
+  `tileiras`.
+- Added cuTile `Options::with_clamped_indices` to compile kernels with indices that need a runtime check. The kernel
+  limits each such index to its valid range, and the compiler report lists it as `Emulated`.
+- The cuTile compiler report now has a `partition[i]` setting for each array parameter that the kernel accesses.
+  It tells whether all accesses use partition views, and otherwise which access does not and why.
+
+### Changed
+
+- cuTile kernels now assume that every array starts at a multiple of 16 bytes, which lets `tileiras` load and store
+  tiles with the Tensor Memory Accelerator. Buffers from XLA and CUDA allocations qualify. A direct launch with a
+  misaligned pointer (e.g., to a subview) returns an error.
+- `CuTileBinding::new` now accepts kernels with runtime checks that compilation has proven or replaced by limiting the
+  index.
+- cuTile kernels now use partition views for complete tiles of arrays of any rank, for tiles with an extent of 1 and for
+  tiles of slices that start at a multiple of the tile.
+- `Options::with_pointer_loads` now accepts read-only arrays of any rank.
+
+### Fixed
+
+- Fixed the error for a counted loop whose index selects a tile inside a nested condition or loop.
+
 ## [0.0.1] - 2026-12-21
 
 ### Added

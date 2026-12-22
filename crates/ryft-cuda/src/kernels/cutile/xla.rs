@@ -396,18 +396,18 @@ mod tests {
 
     #[test]
     fn test_cu_tile_custom_call_adapter_custom_call_cache_update() {
-        // Although both checked tile coordinates are constant, the custom call must still sequence assertion effects
-        // and alias its result to the cache, retaining elements outside the selected dynamic row.
+        // The custom call must alias its result to the cache to retain elements outside the selected dynamic row.
+        // The constant tile coordinates need no assertion.
         let definition = cache_update();
         let verified = definition.verify().unwrap();
         let output = fixture_output_for(&verified);
         let raw = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
 
-        assert_eq!(raw.effect_class(), Some(EffectClass::OrderedAssertion));
+        assert_eq!(raw.effect_class(), None);
         assert_eq!(raw.input_output_aliases(), &[CustomCallInputOutputAlias::new(2, 0)]);
 
         let (decoded, artifact) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap();
-        assert!(decoded.assertions());
+        assert!(!decoded.assertions());
         assert_eq!(decoded.parameters(), output.arguments());
         assert_eq!(&artifact, output.artifact());
     }

@@ -50,8 +50,9 @@ pub trait KernelRead<V> {
     /// Returns the Boolean mask of valid elements in this view of the current window.
     fn window_mask(&self) -> Result<V, ProgramError>;
 
-    /// Loads a tile with the shape and padding declared by the caller. Each index is a non-negative rank-0 integer
-    /// array counting tiles along one axis. A tile view without padding only supports stores.
+    /// Loads a tile with the shape and optional padding declared by the caller. Each index is a non-negative rank-0
+    /// integer array counting tiles along one axis. In a tile view without padding, every index must select a complete
+    /// tile, and an invalid index is an error at execution.
     fn tile_load(&self, indices: &[V]) -> Result<V, ProgramError>;
 }
 
@@ -263,11 +264,12 @@ where
 
     #[inline]
     fn tile_load(&self, indices: &[ArrayTracer<C>]) -> Result<ArrayTracer<C>, ProgramError> {
-        let Some((shape, Some(padding))) = &self.tile else {
-            return Err(TypeError::invalid("kernel helper tile loads require a padded tile view").into());
+        let Some((shape, padding)) = &self.tile else {
+            return Err(TypeError::invalid("kernel helper tile loads require a tile view").into());
         };
         let indices = indices.iter().map(|index| self.array(index)).collect::<Result<Vec<_>, _>>()?;
-        kernel_input(self.context, self.context.tile_load(&self.view, shape.clone(), &indices, Padding(padding))?)
+        let padding = padding.as_ref().map(Padding);
+        kernel_input(self.context, self.context.tile_load(&self.view, shape.clone(), &indices, padding)?)
     }
 }
 
@@ -514,15 +516,15 @@ mod tests {
             handle.tile_store(&[], &value),
             Err(ProgramError::Type(TypeError::invalid("kernel helper tile stores require a tile view"))),
         );
+        assert_eq!(
+            handle.tile_load(&[]).map(|_| ()),
+            Err(ProgramError::Type(TypeError::invalid("kernel helper tile loads require a tile view"))),
+        );
 
         let mut tiles = handle.tiles([3], None::<i32>).unwrap();
         let expected = Err(ProgramError::Type(TypeError::invalid("kernel helper tile views require a tile access")));
         assert_eq!(tiles.load().map(|_| ()), expected);
         assert_eq!(tiles.store(&value), expected);
-        assert_eq!(
-            tiles.tile_load(&[]).map(|_| ()),
-            Err(ProgramError::Type(TypeError::invalid("kernel helper tile loads require a padded tile view"))),
-        );
         assert!(context.builder().borrow().instructions().is_empty());
     }
 
@@ -660,6 +662,20 @@ mod tests {
 
         let input = Array::vector(vec![4i32, 6]).unwrap();
         assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::vector(vec![6i32, -3]).unwrap()]));
+
+        // Without padding, index zero selects the only complete tile of the same input.
+        let operation = copy_call(ArrayType::new_static(DataType::I32, [2]));
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+            let context = references[0].context();
+            let source = KernelReference::new(context, &references[0], BoundaryPolicy::InBounds, false)?
+                .tiles([2], None::<i32>)?;
+            let zero = kernel_input(context, context.lift(ArrayIrValue::Array(Array::scalar(0i32)?))?)?;
+            references[1].write(source.tile_load(&[zero])?.value())
+        })
+        .unwrap();
+
+        let input = Array::vector(vec![4i32, 6]).unwrap();
+        assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
 
     #[test]
@@ -693,7 +709,7 @@ mod tests {
         let forged = ProjectedValue::new(value.into_value(), ArrayType::scalar(DataType::F32));
         assert_eq!(
             target.store(&forged),
-            Err(ProgramError::Type(TypeError::invalid("kernel helper result type does not match its staged array"))),
+            Err(ProgramError::Type(TypeError::invalid("kernel helper result type does not match its staged value"))),
         );
         assert!(context.builder().borrow().instructions().is_empty());
     }

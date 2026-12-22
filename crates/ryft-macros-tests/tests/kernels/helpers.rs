@@ -4,8 +4,8 @@ use std::cell::Cell;
 
 use pretty_assertions::assert_eq;
 use ryft_core::{
-    Array, ArrayIrValue, ArrayType, Context, DataType, DimensionValue, Div, EXP_OPERATION_NAME, EffectClass,
-    EffectClasses, Exp, InstructionId, Operation, Print, ProgramError, ProjectedValue, Reduce, ReductionKind,
+    Add, Array, ArrayIrValue, ArrayType, Context, DataType, DimensionValue, Div, EXP_OPERATION_NAME, EffectClass,
+    EffectClasses, Exp, InstructionId, Mul, Operation, Print, ProgramError, ProjectedValue, Reduce, ReductionKind,
     ReferenceRoot, Reshape, Sub, TracerState, TracingContext, TypeError, Typed, ValueProjection,
 };
 use ryft_kernels::{
@@ -605,7 +605,7 @@ fn test_kernel_helper_discarded_result() {
     }
 
     assert_eq!(poison::definition().map(|_| ()), Err(KernelError::Program(ProgramError::PoisonedValue)));
-    let error = TypeError::invalid("kernel helper result type does not match its staged array");
+    let error = TypeError::invalid("kernel helper result type does not match its staged value");
     assert_eq!(mismatched_member::definition().map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
     assert_eq!(
         discarded_member::definition().map(|_| ()),
@@ -657,4 +657,39 @@ fn test_kernel_helper_tuple_results() {
     let right = Array::scalar(7i32).unwrap();
     assert_eq!(rotate(&Array::scalar(false).unwrap()), Ok((right.clone(), left.clone())));
     assert_eq!(rotate(&Array::scalar(true).unwrap()), Ok((left, right)));
+}
+
+/// Computes the position of a window from the index of its group.
+fn window_index<V: Add + Mul>(group: &V, size: &V, window: &V) -> Result<V, ProgramError> {
+    group.mul(size)?.add(window)
+}
+
+#[test]
+fn test_kernel_helper_dimensions() {
+    /// Uses one result of a helper as a tile index and an annotated result in further arithmetic.
+    #[kernel(crate = "ryft_kernels", grid(group = 2))]
+    fn windows(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [2], block = [1], index = [group])] output: &mut Array,
+    ) {
+        let tiles = input.tiles([1]).pad(0);
+        let size: Dimension = 2;
+        let first = window_index(group, size, group);
+        let next: Dimension = window_index(group, size, group);
+        identity(next);
+        output.store(tiles.load([first]) * 10 + tiles.load([next + 1]));
+    }
+
+    let input = Array::vector((1..=6).collect::<Vec<i32>>()).unwrap();
+    assert_eq!(windows(&input), Ok(Array::vector(vec![12i32, 45]).unwrap()));
+
+    /// Declares an array as a dimension.
+    #[kernel(crate = "ryft_kernels")]
+    fn mismatched(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        let index: Dimension = identity(1);
+        output.store(index as i32);
+    }
+
+    let error = TypeError::invalid("expected dimension type but got array type");
+    assert_eq!(mismatched::definition().map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
 }

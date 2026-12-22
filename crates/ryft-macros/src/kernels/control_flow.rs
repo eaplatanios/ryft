@@ -881,7 +881,8 @@ mod tests {
                     output.store(row);
                 }
             }),
-            "unrolled kernel indices require `scalar::<T>(index)` as staged values",
+            "unrolled kernel indices are only staged in dimension arithmetic and tile indices, so use \
+             `scalar::<T>(index)` in array arithmetic",
         );
         assert_eq!(
             error(parse_quote! {

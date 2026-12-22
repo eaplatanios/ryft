@@ -518,9 +518,15 @@ order conflicting accesses across blocks.
 
 #### Tuning the Launch
 
-Dense row-major storage has no internal element aliases. Ordinary local Tile IR programs assume one-byte address
-alignment. CUDA Tile uses launch block dimensions `(1,1,1)`. The assembler chooses the physical thread allocation,
-optionally guided by `Options::with_worker_warps` and `Options::with_occupancy`.
+Dense row-major storage has no internal element aliases. Every Tile IR program assumes that its arrays start at
+multiples of 16 bytes, because the assembler only copies tiles in bulk from and to aligned arrays. Buffers from XLA and
+CUDA allocations qualify. Direct launches and command buffers return an error for any other pointer, so copy a subview
+that starts at an arbitrary element to an aligned allocation first.
+
+CUDA Tile uses launch block dimensions `(1,1,1)`. The assembler chooses the physical thread allocation, optionally
+guided by `Options::with_worker_warps` and `Options::with_occupancy`. Use `Options::with_remarks(true)` to keep its
+optimization remarks, and read them with `CompiledKernel::remarks` to learn which tiles it copies in bulk and which
+instructions compute the matrix products.
 
 Use `Options::with_static_shapes(true)` to encode the verified dimensions directly in tensor views. The physical
 argument list stays the same. Use `Options::with_cluster_size(Some(2))` to request two cooperating thread blocks per
@@ -566,6 +572,8 @@ before the shard offset.
 Before calling unsafe `PtxKernel::bind` for local execution or `PtxKernel::bind_peer` for a peer definition, check the
 implementation against the entire kernel definition. A matching signature alone cannot establish that the implementation
 respects the declared ABI, memory accesses, alignment, synchronization and numerical semantics for every admitted input.
+If the entry assumes aligned pointers, declare the alignment with `CudaKernelArtifact::with_pointer_alignment` before
+binding, so that launches check it.
 
 Pass the binding to `Options::with_ptx`. Keep Tile IR as a separate candidate for qualification and tuning in case the
 device lacks the required instructions or another schedule performs better. To restore the native artifact, pass the
@@ -645,8 +653,9 @@ bounds. It checks the element type, recognizes a constant or uses a signed `i64`
 strict upper test and a safe unit increment. It also accepts `step * stride + offset` with constant `i64` coefficients
 when the product and sum both fit at each end of the range. The proof accounts for an optional upper clamp after the
 arithmetic. The compiler rejects unproved conversions and standalone assertions because native code cannot reliably
-propagate failure. XLA preserves ordered assertion tokens even for proved conversions. These tokens do not consume CUDA
-kernel arguments.
+propagate failure. With `Options::with_clamped_indices(true)`, it limits an unproved coordinate to its valid range
+instead of rejecting it. An invalid coordinate then selects a different tile without an error. XLA preserves ordered
+assertion tokens even for proved conversions. These tokens do not consume CUDA kernel arguments.
 
 Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
 and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.

@@ -230,7 +230,19 @@ fn unborrowed_token(
 
 #[kernel(crate = "ryft_kernels", grid(i = 1))]
 fn dimension(#[output(data_type = I32, shape = [1], block = [1], index = [i])] output: &mut Array) {
-    identity(i);
+    identity(&i);
+}
+
+#[kernel(crate = "ryft_kernels", grid(i = 1))]
+fn unannotated_dimension(#[output(data_type = I32, shape = [1], block = [1], index = [i])] output: &mut Array) {
+    let index = identity(i);
+    output.store(((index * WIDTH) as i32).broadcast([1], []));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn annotated_array(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    let value: Array = identity(1);
+    output.store(value);
 }
 
 fn main() {}

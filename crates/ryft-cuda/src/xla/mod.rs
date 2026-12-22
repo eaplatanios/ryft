@@ -462,6 +462,7 @@ impl CudaKernelCustomCallAdapter {
             grid: launch.grid(),
             block: launch.block(),
             shared_memory_bytes: launch.dynamic_shared_memory_bytes(),
+            pointer_alignment: output.pointer_alignment(),
             parameters: self.parameters.clone(),
             row_major_layouts: self.row_major_layouts,
             assertions: self.assertions,
@@ -661,6 +662,10 @@ struct CudaEnvelope {
 
     /// Dynamic shared memory byte count.
     shared_memory_bytes: u32,
+
+    /// Byte alignment required of every device pointer. Calls saved before this field existed accept any address.
+    #[serde(default = "CudaEnvelope::default_pointer_alignment")]
+    pointer_alignment: u64,
 
     /// Physical argument sources, with array indices in logical declaration order.
     parameters: Vec<CudaKernelParameterBinding>,
@@ -915,7 +920,13 @@ impl CudaEnvelope {
             self.architecture.clone(),
             launch,
             abi,
-        )?)
+        )?
+        .with_pointer_alignment(self.pointer_alignment)?)
+    }
+
+    /// Returns the alignment of an envelope that does not record one.
+    fn default_pointer_alignment() -> u64 {
+        1
     }
 
     /// Checks buffer counts and trailing assertion tokens before [`CudaCallSite::arguments`] reads any array buffers.
@@ -2556,7 +2567,7 @@ pub(crate) mod tests {
         let (metadata, image, digest) = printed_payload(custom_call.operation());
 
         // Keep the wire bytes and adapter identity pinned together. Revisit PAYLOAD_SCHEMA if the metadata changes.
-        assert_eq!(digest, "8f7b6870b7cc8538f15ce37da6e7cfb71ac2c0700cd4c9cb02b906c5bc81c99a");
+        assert_eq!(digest, "91596df0faa442113c7cb609e5c54fef03bd59c9dd903a6c0bc5dc53b064f412");
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
         let configuration = "3e940bb7e0269a9f6a982c4f9a79bdff29738b16cf745541ab0fb5ed119597af";
 
@@ -3074,6 +3085,11 @@ pub(crate) mod tests {
         let mut missing = metadata.clone();
         assert_eq!(missing.as_object_mut().unwrap().remove("snapshot_inputs"), Some(JsonValue::Bool(false)));
         assert!(matches!(decode(&missing), Err(KernelCallError::Payload(error)) if error.is_data()));
+
+        // Calls saved before the alignment was recorded accept any address.
+        let mut unaligned = metadata.clone();
+        assert_eq!(unaligned.as_object_mut().unwrap().remove("pointer_alignment"), Some(1.into()));
+        assert_eq!(decode(&unaligned).unwrap().artifact, artifact);
 
         let mut extra = metadata.clone();
         extra["argument_bindings"][0]["ReadWrite"]["unexpected"] = true.into();

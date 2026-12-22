@@ -329,6 +329,7 @@ impl CudaKernelLauncher {
     /// actual signature exactly, including parameter count, sizes, and representations. Artifact and launch validation
     /// cannot prove this correspondence or the memory safety of executable device code. Every argument must satisfy the
     /// kernel's requirements for allocation bounds, alignment, access permissions, aliasing, and cross-stream ordering.
+    /// Validation covers only the [alignment](CudaKernelArtifact::pointer_alignment) that the artifact declares.
     /// For automatically split maps, use the compiler's artifact and a single virtual mapping of any shared bytes.
     /// Distinct addresses for the same physical storage can hide overlap. Prevent concurrent submissions from inserting
     /// conflicting work on this stream throughout all copies and sections. Keep all asynchronously accessed resources

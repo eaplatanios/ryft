@@ -521,7 +521,8 @@ impl<'o> CudaKernelLaunch<'o> {
         self.arguments.as_ref()
     }
 
-    /// Validates the number, types, and bit encodings of the frame's arguments against the artifact ABI.
+    /// Validates the number, types, and bit encodings of the frame's arguments against the artifact ABI, and the
+    /// addresses of device pointers against its [alignment](CudaKernelArtifact::pointer_alignment).
     pub(crate) fn validate(&self, artifact: &CudaKernelArtifact) -> Result<(), Error> {
         let expected = artifact.abi().parameters();
         if expected.len() != self.arguments.len() {
@@ -545,8 +546,19 @@ impl<'o> CudaKernelLaunch<'o> {
                 )));
             }
 
-            if let CudaKernelArgument::Scalar(value) = argument {
-                value.validate()?;
+            match argument {
+                CudaKernelArgument::DevicePointer(value) => {
+                    let alignment = artifact.pointer_alignment();
+                    if !(value.pointer.addr().get() as u64).is_multiple_of(alignment) {
+                        return Err(Error::invalid_argument(format!(
+                            "CUDA kernel `{}` parameter {} requires a device pointer aligned to {} bytes",
+                            artifact.symbol(),
+                            index,
+                            alignment,
+                        )));
+                    }
+                }
+                CudaKernelArgument::Scalar(value) => value.validate()?,
             }
         }
 
@@ -863,11 +875,11 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// Adds two vectors whose starts lie one element to either side of the output. Both need snapshots.
+    /// Adds two vectors whose starts lie two elements to either side of the output. Both need snapshots.
     #[cfg(feature = "cutile")]
     pub(crate) fn shifted_sum() -> (CompiledKernel, CudaKernelLaunch<'static>) {
         let output = fixture_output_for(&split_sum(4097, true).verify().unwrap());
-        let arguments = [0x1000000, 0x1000010, 0x1000008]
+        let arguments = [0x1000000, 0x1000020, 0x1000010]
             .into_iter()
             .flat_map(|address| [CudaKernelArgument::from(test_device_pointer(address)), 4097i32.into(), 1i32.into()])
             .collect::<Vec<_>>();
@@ -1312,6 +1324,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_cuda_kernel_launch_validate_pointer_alignment() {
+        let artifact = test_artifact(vec![
+            CudaKernelParameterType::Scalar(CudaScalarType::I32),
+            CudaKernelParameterType::DevicePointer,
+        ]);
+        let launch = CudaKernelLaunch::new(test_stream(16), [1i32.into(), test_device_pointer(0x1004).into()]);
+        assert_eq!(launch.validate(&artifact), Ok(()));
+        assert_eq!(launch.validate(&artifact.clone().with_pointer_alignment(4).unwrap()), Ok(()));
+        assert!(matches!(
+            launch.validate(&artifact.with_pointer_alignment(16).unwrap()),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA kernel `test_kernel` parameter 1 requires a device pointer aligned to 16 bytes",
+        ));
+    }
+
+    #[test]
     fn test_cuda_kernel_launch_clone_equality_hash_and_debug() {
         let launch = CudaKernelLaunch::new(test_stream(16), [CudaKernelArgument::from(f32::NAN)]);
         let cloned = launch.clone();
@@ -1336,8 +1364,8 @@ pub(crate) mod tests {
 
         // Copy in reverse order for a right shift, and skip the copy at exactly one section of displacement.
         for (input, destination, order, scratch) in [
-            (base, base + 8, [3, 2, 1, 0], size),
-            (base + size - 8, base, [0, 1, 2, 3], size),
+            (base, base + 16, [3, 2, 1, 0], size),
+            (base + size - 16, base, [0, 1, 2, 3], size),
             (base, base + size, [3, 2, 1, 0], 0),
         ] {
             let launch = shifted_copy(1 << 20, input, destination);
@@ -1362,7 +1390,7 @@ pub(crate) mod tests {
 
         // A caller-supplied grid no longer proves the original correspondence between blocks and addresses.
         let dimensions = artifact.launch_dimensions().with_grid([512, 1, 1]).unwrap();
-        let launch = shifted_copy(1 << 20, base, base + 8);
+        let launch = shifted_copy(1 << 20, base, base + 16);
         let parameters = CudaLaunchParameters::new(&artifact.with_launch_dimensions(dimensions), &launch).unwrap();
         assert_eq!(parameters.section_count(), 1);
         assert_eq!(parameters.scratch_bytes(), 4 * size);
@@ -1382,7 +1410,7 @@ pub(crate) mod tests {
         assert_eq!(parameters.scratch_bytes(), bytes + 248 + bytes);
         assert_eq!(
             parameters.bind(0x100000, 0).collect::<Vec<_>>(),
-            [(0x100000, 0x1000000, bytes), (second, 0x1000010, bytes)],
+            [(0x100000, 0x1000000, bytes), (second, 0x1000020, bytes)],
         );
 
         // SAFETY: The two input slots point to live host storage for the bound device addresses.

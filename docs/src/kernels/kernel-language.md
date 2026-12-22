@@ -65,8 +65,26 @@ At grid point 2 only one sample remains. `.pad(0.0)` supplies a zero for the mis
 works for every tile. When the kernel stores the result, `boundary = masked` skips the write past the end of the array.
 The dash in the diagram marks that skipped write.
 
+Leave out `.pad(...)` if every index selects a complete tile, for example to load the rows of a table. Tracing then
+rejects an array that is too small for one complete tile. An index read from an array is checked when the kernel runs,
+and the interpreter returns an error for a negative index or one past the last complete tile. In `square_samples` the
+padding is necessary, because the last tile of five samples is incomplete.
+
 With a sixth sample of `-2.0`, the grid would still have three points. The last program would load `[5, -2]` and
 store both `25` and `4`. A seventh sample would require a fourth program.
+
+### Computing Tile Indices
+
+The coordinate `i` is a _dimension_, an index whose bounds Ryft knows. Arithmetic keeps it a dimension if the other
+values are dimensions too or are known while Ryft traces the kernel. Those are integer literals, constants, const
+parameters, array extents and the indices of `#[unroll]` loops. For example, `tiles.load([i * N + window])` loads tile
+`window` of group `i` if `N` is a const parameter and `window` is an unrolled index. A whole index can be static as
+well, as in `tiles.load([0])`. A compiler can use the bounds to prove that a tile lies inside the array and load it with
+one instruction, so prefer dimensions to integer arrays as tile indices.
+
+Specialized branches and unrolled loops can update a dimension declared outside them. Rust helpers and inline kernels
+accept and return dimensions as well. Declare the result with `let tile: Dimension = helper(i);` to use it in further
+arithmetic, because the macro cannot see what a helper returns. In array arithmetic, write `scalar::<i32>(window)`.
 
 ### The Definition Behind the Call
 

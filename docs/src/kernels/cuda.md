@@ -70,10 +70,23 @@ verified kernel, target, set of options and schedule, how the compiler would tre
 `layout` and `element_type` entries describe the two buffers of `square_samples`, the `f32` input and the `f32` output,
 both dense and row-major. `Applied("2")` means that the compiler will use the requested cluster size.
 
+The `partition` entries tell how the kernel accesses each buffer. A _partition view_ divides an array into complete
+tiles, and the assembler can copy such a tile in bulk. If one access does not qualify, the compiler computes a pointer
+for each element instead. The results are the same, but the copy can be much slower. Here both entries are `Emulated`,
+because the last tile of five samples is incomplete. Each entry names the first such access, its line in the program and
+the reason. With `8` samples, both entries would be `Applied`. Call `report.require_applied("partition[0]")?` to stop
+your program if a change to the kernel makes it lose the partition view of its first buffer.
+
 Change the target to `Target::new(8, 0)?` and run the program again. The first line becomes `target: sm_80`, and the
 cluster size is now `Rejected` with the reason "cooperative CTAs require compute capability 9.0 or newer". The other
 settings do not change. A report does not admit or compile the kernel. It says how the settings would be handled if
 compilation succeeds. Admission and compilation check the whole body, the target and the toolchain.
+
+A running cuTile kernel cannot report an invalid index. Compilation therefore rejects a kernel whose index needs a
+check at runtime, such as a tile load without padding at an index read from an array. If you know that all indices are
+valid, `with_clamped_indices(true)` compiles the kernel and limits each such index to its valid range. An invalid index
+then selects the wrong tile without an error, so check your indices with the interpreter first. The report lists each
+limited index as `Emulated`.
 
 ### The Toolchain
 
@@ -113,6 +126,28 @@ order. Each array contributes its device pointer followed by its shape extents a
 integers, which is the calling convention of kernels exported by cuTile Python. On the DGX Spark the program printed
 `architecture: sm_121`, `grid: [3, 1, 1]`, one block for each grid point of `square_samples`, and these arguments:
 `Array(0)`, `Scalar(I32(5))` and `Scalar(I32(1))` for the samples, then the same for the squares with `Array(1)`.
+
+The compiled code assumes that every array starts at a multiple of 16 bytes. The assembler needs that guarantee to copy
+whole tiles with the Tensor Memory Accelerator (TMA), the hardware unit that moves tiles in bulk. Buffers from XLA and
+ordinary CUDA allocations always qualify. If you launch the artifact yourself with a pointer into the middle of an
+allocation, the launcher returns an error for a misaligned address. Copy such a subview to its own allocation first.
+
+To learn what the assembler did with each tile, compile with `Options::new().with_remarks(true)` and print
+[`CompiledKernel::remarks`](../api/ryft_cuda/kernels/cutile/struct.CompiledKernel.html#method.remarks). For a product of
+two 32 by 32 matrices, `tileiras` 13.3 prints entries like this one:
+
+```text
+remark[passed]: Load operation successfully optimized to use TMA
+  --> loc(unknown)
+   |
+   = name: RemarkMemoryLoadOptimized
+   = note: Instruction = TMA Load instruction
+   = note: Shape = [32, 32]
+```
+
+Other entries name the instruction that computes each matrix product and, if it does not run on the tensor cores, the
+reason. The remarks do not change the compiled code or its configuration key. The manifest does not store them, so a
+restored kernel has none.
 
 The manifest records the versions of `tileiras` and `ptxas`, the SHA-256 digest of `libnvvm` and a _configuration key_.
 The key identifies the lowering, the digests of the three installed files, the target and the code generation options,

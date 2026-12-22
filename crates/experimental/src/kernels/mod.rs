@@ -3012,6 +3012,165 @@ mod cutile {
         cases
     }
 
+    /// Creates kernels whose arrays all use partition views, which cover ranks 1, 3 and 4, narrow data types, tiles of
+    /// one row, slices and tile indices inside nested loops and conditions.
+    fn complete_tile_cases() -> Vec<KernelCase> {
+        #[kernel(grid(i = 4))]
+        fn copy_vector(
+            #[input(data_type = Boolean, rank = 1)] input: &Array,
+            #[output(data_type = Boolean, shape = [16], block = [4], index = [i])] output: &mut Array,
+        ) {
+            let tiles = input.tiles([4]);
+            output.store(tiles.load([i]));
+        }
+
+        #[kernel(grid(i = 2, j = 3))]
+        fn copy_volume(
+            #[input(data_type = F8E4M3FN, rank = 3)] input: &Array,
+            #[output(data_type = F8E4M3FN, shape = [4, 3, 4], block = [2, 1, 4], index = [i, j, 0])] output: &mut Array,
+        ) {
+            let tiles = input.tiles([2, 1, 4]);
+            output.store(tiles.load([i, j, 1]));
+        }
+
+        #[kernel(grid(group = 2, head = 3))]
+        fn copy_heads(
+            #[input(data_type = BF16, rank = 4)] input: &Array,
+            #[output(data_type = BF16, shape = [4, 3, 1, 4], block = [2, 1, 1, 4], index = [group, head, 0, 0])]
+            output: &mut Array,
+        ) {
+            let tiles = input.tiles([2, 1, 1, 4]);
+            output.store(tiles.load([group, head, 1, 0]));
+        }
+
+        #[kernel]
+        fn select_row(
+            #[input(data_type = F32, rank = 2)] rows: &Array,
+            #[input(data_type = U8, rank = 0)] row: &Array,
+            #[output(data_type = F32, shape = [1, 16])] output: &mut Array,
+        ) {
+            let tiles = rows.tiles([1, 16]);
+            output.store(tiles.load([row.load(), 0]));
+        }
+
+        #[kernel]
+        fn sum_slice(
+            #[input(data_type = F32, rank = 2)] input: &Array,
+            #[output(data_type = F32, shape = [16, 16])] output: &mut Array,
+        ) {
+            let tiles = input.slice([16..48, ..]).tiles([16, 16]);
+            let mut total = zeros::<f32>([16, 16]);
+            for row in 0..2 {
+                for column in 0..2 {
+                    if row == column {
+                        total += tiles.load([row, column]);
+                    }
+                }
+            }
+            output.store(total);
+        }
+
+        let vector = (0..16).map(|index| index % 3 == 0).collect::<Vec<_>>();
+        let volume = (0..96).map(|index| f8e4m3fn::from_f32((index % 32) as f32 - 16.0).unwrap()).collect::<Vec<_>>();
+        let heads = (0..96).map(|index| bf16::from_f32(index as f32)).collect::<Vec<_>>();
+        let rows = (0..256 * 16).map(|index| index as f32).collect::<Vec<_>>();
+        let matrix = (0..48 * 32).map(|index| index as f32).collect::<Vec<_>>();
+
+        let positions = |scale: usize| (0..48).map(move |index| (index / 4 * 2 + 1) * scale + index % 4);
+        let moved_volume = positions(4).map(|index| volume[index]).collect::<Vec<_>>();
+        let moved_heads = positions(4).map(|index| heads[index]).collect::<Vec<_>>();
+        let sums = (0..256)
+            .map(|index| {
+                let position = (16 + index / 16) * 32 + index % 16;
+                matrix[position] + matrix[position + 16 * 32 + 16]
+            })
+            .collect::<Vec<_>>();
+
+        let array = |shape: &[usize], values: &[f32]| {
+            Array::from_elements(ArrayType::new_static(DataType::F32, shape.to_vec()), values).unwrap()
+        };
+        let boolean = Array::vector(vector).unwrap();
+        let volume_type = |shape: [usize; 3]| ArrayType::new_static(DataType::F8E4M3FN, shape);
+        let heads_type = |shape: [usize; 4]| ArrayType::new_static(DataType::BF16, shape);
+        [
+            (
+                "complete_tiles_vector",
+                copy_vector::definition(&boolean.r#type()).unwrap(),
+                vec![boolean.clone()],
+                boolean.clone(),
+            ),
+            (
+                "complete_tiles_volume",
+                copy_volume::definition(&volume_type([4, 3, 8])).unwrap(),
+                vec![Array::from_elements(volume_type([4, 3, 8]), &volume).unwrap()],
+                Array::from_elements(volume_type([4, 3, 4]), &moved_volume).unwrap(),
+            ),
+            (
+                "complete_tiles_heads",
+                copy_heads::definition(&heads_type([4, 3, 2, 4])).unwrap(),
+                vec![Array::from_elements(heads_type([4, 3, 2, 4]), &heads).unwrap()],
+                Array::from_elements(heads_type([4, 3, 1, 4]), &moved_heads).unwrap(),
+            ),
+            (
+                "complete_tiles_row",
+                select_row::definition(
+                    &ArrayType::new_static(DataType::F32, [256, 16]),
+                    &ArrayType::scalar(DataType::U8),
+                )
+                .unwrap(),
+                vec![array(&[256, 16], &rows), Array::scalar(200u8).unwrap()],
+                array(&[1, 16], &rows[200 * 16..201 * 16]),
+            ),
+            (
+                "complete_tiles_slice",
+                sum_slice::definition(&ArrayType::new_static(DataType::F32, [48, 32])).unwrap(),
+                vec![array(&[48, 32], &matrix)],
+                array(&[16, 16], &sums),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, definition, inputs, expected)| KernelCase {
+            name,
+            definition,
+            inputs,
+            expected,
+            comparison: Comparison::ExactBits,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn test_complete_tiles() {
+        let compiler = Compiler::new(PathBuf::from("/non-existent/ryft/tileiras"));
+        let target = Target::new(12, 1).unwrap();
+        for case in complete_tile_cases() {
+            assert_eq!(case.definition.interpret(case.inputs.clone(), 1024), Ok(vec![case.expected.clone()]));
+
+            let verified = case.definition.verify().unwrap();
+            let report = compiler.report(&verified, &target, &CuTileOptions::default(), &KernelSchedule::default());
+            for parameter in 0..=case.inputs.len() {
+                report.require_applied(&format!("partition[{parameter}]")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_complete_tiles_on_cuda() {
+        if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let mut executed = false;
+        test_for_each_platform(|_plugin, client, platform| {
+            if matches!(platform, TestPlatform::Cuda13) {
+                for case in complete_tile_cases() {
+                    execute_case(client, case, false).unwrap();
+                }
+                executed = true;
+            }
+        });
+        assert!(executed, "enabled complete tile qualification did not execute CUDA");
+    }
+
     #[test]
     fn test_checked_dimension_admission() {
         let r#type = ArrayType::scalar(DataType::I64);
@@ -3043,7 +3202,9 @@ mod cutile {
         assert!(matches!(
             result,
             Err(KernelCompilationError::Unsupported { operation: "dimension_from_scalar", requested, .. })
-                if requested == "checked dimension decoding requires a qualified failure path",
+                if requested
+                    == "a running kernel cannot report an invalid index, so prove that the index is valid or limit it \
+                        with `Options::with_clamped_indices`",
         ));
     }
 

@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Kernel bodies can now pass dimensions to Rust helpers and use the dimensions that they return.
+
+### Changed
+
+- `KernelContextExtension::tile_load` now takes its padding as an `Option`. With `None`, every index must select
+  a complete tile. Tracing rejects an index that can never do so, and other indices are checked at runtime.
+
 ## [0.0.2] - 2026-12-21
 
 ### Added

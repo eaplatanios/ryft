@@ -14,18 +14,18 @@ use super::{
 
 /// Result contract imposed by the surrounding kernel syntax.
 pub(super) enum CallResults {
-    /// Validate and discard either unit or one array.
+    /// Validate and discard either unit or one staged value.
     Statement,
 
-    /// Use one array as a staged expression.
+    /// Use one array or dimension as a staged expression.
     Single,
 
-    /// Destructure a flat tuple of arrays, including any discarded members.
+    /// Destructure a flat tuple of arrays and dimensions, including any discarded members.
     Tuple(usize),
 }
 
 impl KernelCodeGenerator {
-    /// Generates a call that introduces fresh array bindings. Collect the names before extending the scope so the
+    /// Generates a call that introduces fresh bindings. Collect the names before extending the scope so the
     /// initializer sees only the bindings that precede the declaration.
     pub(super) fn generate_tuple_local(
         &self,
@@ -118,8 +118,9 @@ impl KernelCodeGenerator {
         Some(path)
     }
 
-    /// Calls a Rust function once with borrowed projected arrays. Evaluate the arguments in order, then check every
-    /// result before destructuring it, even when the caller discards the whole call or an individual tuple member.
+    /// Calls a Rust function once with borrowed projected arrays and dimensions. Evaluate the arguments in order, then
+    /// check every result before destructuring it, even when the caller discards the whole call or an individual tuple
+    /// member. The kind of a result stays unknown because the macro cannot see the signature of the function.
     pub(super) fn generate_function(
         &self,
         path: &syn::Path,
@@ -210,11 +211,13 @@ impl KernelCodeGenerator {
             }
 
             let value = self.generate_value(argument, scope)?;
-            if value.kind != ValueKind::Other {
-                return Err(self.invalid_function_argument(argument, value.kind));
-            }
+            let projection = match value.kind {
+                ValueKind::Dimension => quote!(kernel_dimension_input),
+                ValueKind::Other => quote!(kernel_input),
+                kind => return Err(self.invalid_function_argument(argument, kind)),
+            };
 
-            inputs.extend(quote!(let #name = #kernels::__private::kernel_input(&__kernel_context, #value)?;));
+            inputs.extend(quote!(let #name = #kernels::__private::#projection(&__kernel_context, #value)?;));
             arguments.push(quote_spanned!(argument.span()=> &#name));
         }
 
@@ -309,13 +312,9 @@ impl KernelCodeGenerator {
                 format!("a copy token is not a kernel helper argument, complete the copy with `{token}.wait()`")
             }
             (ValueKind::Token, None) => "complete the copy with `.wait()` before calling a helper".to_owned(),
-            (ValueKind::Dimension, Some(name)) => {
-                format!("kernel helper argument is a dimension, cast it to a scalar array with `{name} as i64`")
+            (ValueKind::Dimension | ValueKind::Other, _) => {
+                "kernel borrows require a parameter, scratch allocation, or view".to_owned()
             }
-            (ValueKind::Dimension, None) => {
-                "cast the dimension to a scalar array with `as i64` before calling a helper".to_owned()
-            }
-            (ValueKind::Other, _) => "kernel borrows require a parameter, scratch allocation, or view".to_owned(),
         };
         syn::Error::new_spanned(argument, message)
     }
@@ -327,7 +326,7 @@ mod tests {
     use syn::parse_quote;
 
     use crate::kernels::KernelParser;
-    use crate::kernels::tests::{generator, scope, scoped};
+    use crate::kernels::tests::{generator, mapped_generator, mapped_scope, scope, scoped};
 
     use super::*;
 
@@ -433,6 +432,16 @@ mod tests {
         assert_eq!(
             error(parse_quote!(helper(pending))),
             "a copy token is not a kernel helper argument, complete the copy with `pending.wait()`",
+        );
+
+        // The projection of each argument follows its kind, while the kind of the result is unknown.
+        let scope = mapped_scope();
+        let value = mapped_generator().generate_unscoped_value(&parse_quote!(helper(offset, i)), &scope).unwrap();
+        assert_eq!(value.kind, ValueKind::Other);
+        let tokens = value.tokens.to_string();
+        assert!(tokens.contains("__kernel_input_0 = kernels :: __private :: kernel_input (& __kernel_context ,"));
+        assert!(
+            tokens.contains("__kernel_input_1 = kernels :: __private :: kernel_dimension_input (& __kernel_context ,")
         );
 
         let shared = "kernel helper reference arrays require shared borrows such as `&input`";

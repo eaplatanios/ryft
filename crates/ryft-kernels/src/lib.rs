@@ -169,13 +169,14 @@
 //! and shape arithmetic. In a tiled kernel, the statement `let [row, column] = output.tile_index();` outside loops and
 //! conditions binds the coordinates of the current tile. A tile view is declared as a `let` initializer such as
 //! `let tiles = input.tiles([width]).pad(0.0);` and loaded with `tiles.load([index])`, where the index counts tiles.
-//! Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding value. For a writable
-//! view, `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`] that
-//! clips the tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate on a
-//! subarray. Dynamic stores can update an initialized `inout` array but cannot establish output coverage.
-//! `output.store(value)` writes the window of the current program. Use `window_mask()` on a reference or view to
-//! identify its valid elements. The functions `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where`
-//! take explicit masks. Allocate local storage with `scratch` or `scratch_aligned`. To copy between views, write
+//! Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding value. Without `pad`,
+//! every index must select a complete tile, and an index that may not do so is checked at runtime. For a writable view,
+//! `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`] that clips
+//! the tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate on a subarray.
+//! Dynamic stores can update an initialized `inout` array but cannot establish output coverage. `output.store(value)`
+//! writes the window of the current program. Use `window_mask()` on a reference or view to identify its valid elements.
+//! The functions `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where` take explicit masks. Allocate
+//! local storage with `scratch` or `scratch_aligned`. To copy between views, write
 //! `let token = input.slice([0..2]).copy_to(buffer.slice([2..4]));` and call `token.wait();` in the same region before
 //! accessing the destination or modifying the source. The [initialization analysis](initialization) tracks the selected
 //! storage through aliases. A compiler can impose further restrictions on copies.
@@ -597,11 +598,13 @@ pub use validation::{
 /// The generated code needs the core crate at a path derived from the kernel namespace, because a procedural attribute
 /// cannot see which path its caller uses to reach other crates. Generated kernel bodies use
 /// [`ScalarLiteral`](authoring::ScalarLiteral) to convert unsuffixed numeric literals to the inferred element type.
-/// Calls to Rust helpers use [`kernel_input`](authoring::kernel_input) and [`kernel_output`](authoring::kernel_output)
-/// to check and convert staged arrays. [`KernelStatementResult`](authoring::KernelStatementResult) checks discarded
-/// results. [`KernelReference`](authoring::references::KernelReference) preserves the selected view and access
-/// permissions of each borrowed reference. Static branches and unrolled loops use `kernel_input` to ensure that only
-/// staged arrays leave their scope. Each unrolled iteration calls
+/// Calls to Rust helpers use [`kernel_input`](authoring::kernel_input) for staged arrays,
+/// [`kernel_dimension_input`](authoring::kernel_dimension_input) for dimensions and
+/// [`kernel_output`](authoring::kernel_output) for results of both kinds.
+/// [`KernelStatementResult`](authoring::KernelStatementResult) checks discarded results.
+/// [`KernelReference`](authoring::references::KernelReference) preserves the selected view and access permissions of
+/// each borrowed reference. Static branches and unrolled loops use `kernel_input` to ensure that only staged arrays
+/// leave their scope, apart from values that are known to be dimensions. Each unrolled iteration calls
 /// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
 /// [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static decisions have been made.
 /// [`KernelSignature`](authoring::KernelSignature) checks new bindings against a kernel specialization.
@@ -613,8 +616,8 @@ pub mod __private {
 
     pub use crate::authoring::references::KernelReference;
     pub use crate::authoring::{
-        CyclicAxis, GroupedAxis, KernelSignature, KernelStatementResult, ScalarLiteral, kernel_input, kernel_output,
-        kernel_unroll_iteration,
+        CyclicAxis, GroupedAxis, KernelSignature, KernelStatementResult, ScalarLiteral, kernel_dimension_input,
+        kernel_input, kernel_output, kernel_unroll_iteration,
     };
     pub use crate::calls::trace_kernel;
 }

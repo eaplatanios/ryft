@@ -1619,8 +1619,10 @@ fn test_kernel_tiled_matmul() {
             ];
             let values = context.for_loop(0..1, state, |depth, mut values| {
                 let context = depth.context();
-                let left = context.tile_load(&values[0], vec![32, 32], &[values[2].clone(), depth.clone()], 0.0f32)?;
-                let right = context.tile_load(&values[1], vec![32, 32], &[depth.clone(), values[3].clone()], 0.0f32)?;
+                let left =
+                    context.tile_load(&values[0], vec![32, 32], &[values[2].clone(), depth.clone()], Some(0.0f32))?;
+                let right =
+                    context.tile_load(&values[1], vec![32, 32], &[depth.clone(), values[3].clone()], Some(0.0f32))?;
                 let product = left.dot(&right, &DotDimensionNumbers::matmul())?;
                 let operation = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
                 values[4] = context.bind(operation, vec![], &[values[4].clone(), product])?.remove(0);
@@ -2459,6 +2461,110 @@ fn test_kernel_coordinate_arithmetic() {
 
     let error = TypeError::invalid("expected array type but got dimension type");
     assert_eq!(power::definition().map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
+}
+
+#[test]
+fn test_kernel_coordinate_arithmetic_static_inputs() {
+    /// Combines each grid coordinate with a const parameter, an extent, a named constant and an unrolled index.
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(group = 2))]
+    fn windows<const N: usize>(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [2], block = [1], index = [group])] output: &mut Array,
+        #[output(data_type = I32, shape = [2], block = [1], index = [group])] offsets: &mut Array,
+    ) {
+        let tiles = input.tiles([1]).pad(0);
+        let mut total = zeros::<i32>([1]);
+        #[unroll]
+        for window in 0..N {
+            total = total * 10 + tiles.load([group * N + window]);
+        }
+        output.store(total);
+        let offset = (N - 1 + group * 4u8) * COORDINATE_BLOCK + input.shape()[0].div_ceil(4) - (2 * N + 1) / 4;
+        offsets.store((offset.minimum(N * 4) as i32).broadcast([1], []));
+    }
+
+    let input = Array::vector((1..=6).collect::<Vec<i32>>()).unwrap();
+    assert_eq!(
+        windows::<3, _>(&input),
+        Ok((Array::vector(vec![123i32, 456]).unwrap(), Array::vector(vec![5i32, 12]).unwrap())),
+    );
+
+    /// Subtracts a static expression that is negative for small values of `N`.
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 2))]
+    fn checked<const N: usize>(#[output(data_type = I32, shape = [2], block = [1], index = [i])] output: &mut Array) {
+        output.store(((i + (N - 2)) as i32).broadcast([1], []));
+    }
+
+    assert_eq!(checked::<3, Array>(), Ok(Array::vector(vec![1i32, 2]).unwrap()));
+    assert_eq!(
+        checked::definition::<1>().map(|_| ()).unwrap_err().to_string(),
+        "kernel shape metadata arithmetic `1 - 2` overflows",
+    );
+    assert_eq!(
+        checked::definition::<{ usize::MAX }>().map(|_| ()).unwrap_err().to_string(),
+        "dimension extent 18446744073709551613 exceeds backend maximum 9223372036854775807",
+    );
+}
+
+#[test]
+fn test_kernel_static_tile_indices() {
+    /// Loads and stores tiles whose indices are known during tracing.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn selected<const N: usize>(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [6])] output: &mut Array,
+    ) {
+        let tiles = input.tiles([2]).pad(0);
+        let destination = output.tiles([2]);
+        output.store(zeros::<i32>([6]));
+        destination.store([0u32], tiles.load([N]));
+        #[unroll]
+        for window in 1..3 {
+            destination.store([window], tiles.load([(window - 1) * 2]));
+        }
+    }
+
+    let input = Array::vector((1..=6).collect::<Vec<i32>>()).unwrap();
+    assert_eq!(selected::<1, _>(&input), Ok(Array::vector(vec![3i32, 4, 1, 2, 5, 6]).unwrap()));
+    assert_eq!(selected::<7, _>(&input), Ok(Array::vector(vec![0i32, 0, 1, 2, 5, 6]).unwrap()));
+
+    /// Combines literals of a narrow element type, which is array arithmetic and wraps.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn wrapped(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [1])] output: &mut Array,
+    ) {
+        let tiles = input.tiles([1]).pad(-1);
+        output.store(tiles.load([200u8 + 60u8]));
+    }
+
+    assert_eq!(wrapped(&input), Ok(Array::vector(vec![5i32]).unwrap()));
+}
+
+#[test]
+fn test_kernel_static_scopes_with_dimensions() {
+    /// Carries a dimension out of a specialized branch and through unrolled iterations.
+    #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 3))]
+    fn coordinates<const SHIFT: usize>(
+        #[output(data_type = I32, shape = [3], block = [1], index = [i])] output: &mut Array,
+    ) {
+        #[specialize]
+        let mut tile = if SHIFT > 0 { i + SHIFT } else { i };
+        #[unroll]
+        for step in 0..2 {
+            tile = tile * 2;
+            tile += step;
+        }
+        #[specialize]
+        if SHIFT == 2 {
+            tile = tile - 1;
+        }
+        output.store(((tile + i) as i32).broadcast([1], []));
+    }
+
+    assert_eq!(coordinates::<0, Array>(), Ok(Array::vector(vec![1i32, 6, 11]).unwrap()));
+    assert_eq!(coordinates::<1, Array>(), Ok(Array::vector(vec![5i32, 10, 15]).unwrap()));
+    assert_eq!(coordinates::<2, Array>(), Ok(Array::vector(vec![8i32, 13, 18]).unwrap()));
 }
 
 #[test]

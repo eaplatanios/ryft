@@ -1,6 +1,6 @@
 //! Inline kernels use the body language of an ordinary kernel but stage directly into a caller's trace. Only projected
-//! arrays cross this boundary. The first input supplies the active context, including inside a nested region.
-//! Helpers that use operations from a specific family can require that family without fixing the context.
+//! arrays and dimensions cross this boundary. The first input supplies the active context, including inside a nested
+//! region. Helpers that use operations from a specific family can require that family without fixing the context.
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -9,8 +9,9 @@ use crate::helpers::idents::same_name;
 use crate::kernels::{Binding, KernelCodeGenerator, KernelParser, Scope, ValueKind, unparen, unparen_type};
 
 impl KernelParser {
-    /// Checks the array-only signature and collects the bindings. No launch metadata is involved, and all paths stay
-    /// relative to the containing module because an inline helper generates just one function.
+    /// Checks that the signature only uses arrays and dimensions and collects the bindings. No launch metadata is
+    /// involved, and all paths stay relative to the containing module because an inline helper generates just one
+    /// function.
     pub(super) fn extract_inline(mut self, function: &syn::ItemFn) -> syn::Result<KernelCodeGenerator> {
         let signature = &function.sig;
         if let Some(grid) = self.grid.take() {
@@ -27,10 +28,13 @@ impl KernelParser {
         }
 
         if signature.inputs.is_empty() {
-            self.add_error(&signature.ident, "inline kernel functions require at least one `&Array` input");
+            self.add_error(
+                &signature.ident,
+                "inline kernel functions require at least one `&Array` or `&Dimension` input",
+            );
         }
 
-        let mut inputs = Vec::new();
+        let mut inputs = Vec::<Binding>::new();
         for argument in &signature.inputs {
             let syn::FnArg::Typed(argument) = argument else {
                 self.add_error(argument, "kernel functions cannot take `self`");
@@ -43,17 +47,21 @@ impl KernelParser {
             }
 
             match Self::extract_array_binding(argument, true) {
-                Ok((name, _)) => {
-                    if inputs.iter().any(|input| same_name(input, name)) {
+                Ok((name, reference)) => {
+                    if inputs.iter().any(|input| same_name(&input.name, name)) {
                         self.add_error(name, "kernel parameter names must be unique");
                     }
-                    inputs.push(name.clone());
+                    inputs.push(if Self::is_marker(&reference.elem, "Dimension") {
+                        Binding::dimension(name.clone())
+                    } else {
+                        Binding::local(name.clone(), false)
+                    });
                 }
                 Err(error) => self.errors.push(error),
             }
         }
 
-        self.validate_generics(signature, inputs.iter());
+        self.validate_generics(signature, inputs.iter().map(|input| &input.name));
         self.errors.extend(Self::validate_body(function).err());
         if let Some(error) = self.combined_error() {
             return Err(error);
@@ -69,15 +77,15 @@ impl KernelParser {
 }
 
 impl KernelCodeGenerator {
-    /// Generates a fallible helper with the same projected array arguments as an ordinary Rust helper. The helper
+    /// Generates a fallible helper with the same projected arguments as an ordinary Rust helper. The helper
     /// infers the caller's `KernelExtension` family unless `extension = E` fixes it. It checks inputs even for direct
     /// calls from Rust and keeps their metadata available to nested shape expressions.
-    pub(super) fn generate_inline(&self, function: &syn::ItemFn, inputs: &[syn::Ident]) -> syn::Result<TokenStream> {
+    pub(super) fn generate_inline(&self, function: &syn::ItemFn, inputs: &[Binding]) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         let name = &function.sig.ident;
         let visibility = &function.vis;
         let attributes = &function.attrs;
-        let first = &inputs[0];
+        let first = &inputs[0].name;
         let parameters = self.generics.params.iter();
         let constraints = self.generics.where_clause.iter().flat_map(|clause| &clause.predicates);
 
@@ -90,9 +98,13 @@ impl KernelCodeGenerator {
         });
 
         let array = quote!(#core::ProjectedValue<#core::ArrayType, #core::Tracer<__KernelContext>>);
+        let dimension = quote!(#core::ProjectedValue<#core::DimensionType, #core::Tracer<__KernelContext>>);
 
         let syn::ReturnType::Type(_, output) = &function.sig.output else {
-            return Err(syn::Error::new_spanned(name, "inline kernel functions require an array result"));
+            return Err(syn::Error::new_spanned(
+                name,
+                "inline kernel functions require an `Array` or `Dimension` result",
+            ));
         };
 
         let Some((syn::Stmt::Expr(tail, None), statements)) = function.block.stmts.split_last() else {
@@ -102,18 +114,29 @@ impl KernelCodeGenerator {
             ));
         };
 
-        let mut scope = Scope::new(inputs.iter().map(|name| Binding::local(name.clone(), false)).collect());
+        let mut scope = Scope::new(inputs.to_vec());
         let body = self.generate_statements(statements, &mut scope)?;
-        let result = |expression: &syn::Expr| -> syn::Result<TokenStream> {
+        let result = |expression: &syn::Expr, r#type: &syn::Type| -> syn::Result<(&TokenStream, TokenStream)> {
+            if KernelParser::is_marker(r#type, "Dimension") {
+                let value = self.generate_dimension(expression, &scope)?;
+                let value = quote!(#kernels::__private::kernel_dimension_input(&__kernel_context, #value)?);
+                return Ok((&dimension, value));
+            }
+
             let value = self.generate_value(expression, &scope)?;
             if value.kind != ValueKind::Other {
-                return Err(syn::Error::new_spanned(expression, "inline kernel results must be arrays"));
+                return Err(syn::Error::new_spanned(
+                    expression,
+                    "inline kernel results declared as `Array` must be arrays",
+                ));
             }
-            Ok(quote!(#kernels::__private::kernel_input(&__kernel_context, #value)?))
+            Ok((&array, quote!(#kernels::__private::kernel_input(&__kernel_context, #value)?)))
         };
 
+        let is_result =
+            |r#type: &syn::Type| ["Array", "Dimension"].iter().any(|name| KernelParser::is_marker(r#type, name));
         let (result_type, value) = match unparen_type(output) {
-            syn::Type::Tuple(types) if types.elems.len() >= 2 && types.elems.iter().all(KernelParser::is_array) => {
+            syn::Type::Tuple(types) if types.elems.len() >= 2 && types.elems.iter().all(is_result) => {
                 let syn::Expr::Tuple(tuple) = unparen(tail) else {
                     return Err(syn::Error::new_spanned(tail, "expected a tuple of inline kernel results"));
                 };
@@ -125,19 +148,30 @@ impl KernelCodeGenerator {
                     ));
                 }
 
-                let types = types.elems.iter().map(|_| &array);
-                let values = tuple.elems.iter().map(result).collect::<syn::Result<Vec<_>>>()?;
+                let (types, values) = tuple
+                    .elems
+                    .iter()
+                    .zip(&types.elems)
+                    .map(|(expression, r#type)| result(expression, r#type))
+                    .collect::<syn::Result<(Vec<_>, Vec<_>)>>()?;
 
                 (quote!((#(#types),*)), quote!((#(#values),*)))
             }
-            element if KernelParser::is_array(element) => (array.clone(), result(tail)?),
+            r#type if is_result(r#type) => {
+                let (r#type, value) = result(tail, r#type)?;
+                (r#type.clone(), value)
+            }
             _ => {
                 return Err(syn::Error::new_spanned(
                     output,
-                    "inline kernel functions must return `Array` or a flat tuple of arrays",
+                    "inline kernel functions must return `Array`, `Dimension` or a flat tuple of them",
                 ));
             }
         };
+
+        let names = inputs.iter().map(|input| &input.name).collect::<Vec<_>>();
+        let input_types =
+            inputs.iter().map(|input| if input.kind == ValueKind::Dimension { &dimension } else { &array });
 
         let metadata = self.generate_metadata_bindings(&scope);
         let context_import = scope.context_import(core);
@@ -147,7 +181,7 @@ impl KernelCodeGenerator {
         Ok(quote! {
             #(#attributes)*
             #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
-            #visibility fn #name<#(#parameters,)* __KernelContext #family_parameter>(#(#inputs: &#array),*)
+            #visibility fn #name<#(#parameters,)* __KernelContext #family_parameter>(#(#names: &#input_types),*)
                 -> ::core::result::Result<#result_type, #core::ProgramError>
             where
                 __KernelContext: #core::StagingContext<
@@ -166,7 +200,7 @@ impl KernelCodeGenerator {
 
                 #(
                     #[allow(unused_variables)]
-                    let #inputs = #kernels::__private::kernel_output(&__kernel_context, #inputs.clone())?;
+                    let #names = #kernels::__private::kernel_output(&__kernel_context, #names.clone())?;
                 )*
 
                 #body
@@ -182,6 +216,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use syn::parse_quote;
 
+    use crate::kernels::tests::{scoped, scoped_dimension};
+
     use super::*;
 
     #[test]
@@ -192,12 +228,22 @@ mod tests {
             }
         };
         let generator = KernelParser::new(quote!(inline)).extract_inline(&function).unwrap();
-        assert_eq!(generator.inline, Some(vec![parse_quote!(x), parse_quote!(y)]));
+        let array = |name| Binding::local(name, false);
+        assert_eq!(generator.inline, Some(vec![array(parse_quote!(x)), array(parse_quote!(y))]));
         assert_eq!(generator.generics, function.sig.generics);
         assert!(generator.parameters.is_empty());
         assert!(generator.grid.is_none());
         assert!(generator.extension.is_none());
         assert!(generator.requirement.is_none());
+
+        let function = parse_quote!(
+            fn shift(x: &Array, i: &Dimension) -> Dimension {
+                i
+            }
+        );
+        let generator = KernelParser::new(quote!(inline)).extract_inline(&function).unwrap();
+        let inputs = vec![array(parse_quote!(x)), Binding::dimension(parse_quote!(i))];
+        assert_eq!(generator.inline, Some(inputs));
     }
 
     #[test]
@@ -253,6 +299,41 @@ mod tests {
                 T: super::ArrayElement,
         );
         assert_eq!(helper.sig, signature);
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_inline_dimensions() {
+        let output = KernelCodeGenerator::generate(
+            quote!(inline, crate = "kernels"),
+            quote!(
+                fn shift(i: &Dimension, x: &Array) -> (Dimension, Array, Dimension) {
+                    (i, x, 1)
+                }
+            ),
+        )
+        .unwrap();
+        let helper: syn::ItemFn = syn::parse2(output).unwrap();
+        let core = quote!(kernels::__private::core);
+        let array = quote!(#core::ProjectedValue<#core::ArrayType, #core::Tracer<__KernelContext>>);
+        let dimension = quote!(#core::ProjectedValue<#core::DimensionType, #core::Tracer<__KernelContext>>);
+        let inputs: syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]> = parse_quote!(i: &#dimension, x: &#array);
+        assert_eq!(helper.sig.inputs, inputs);
+        assert_eq!(
+            helper.sig.output,
+            parse_quote!(-> ::core::result::Result<(#dimension, #array, #dimension), #core::ProgramError>),
+        );
+        let Some(syn::Stmt::Expr(result, None)) = helper.block.stmts.last() else { panic!("expected a result") };
+        let [i, x, one] = [scoped(quote!(i.clone())), scoped(quote!(x.clone())), scoped_dimension(1)];
+        assert_eq!(
+            result,
+            &parse_quote! {
+                ::core::result::Result::Ok((
+                    kernels::__private::kernel_dimension_input(&__kernel_context, #i)?,
+                    kernels::__private::kernel_input(&__kernel_context, #x)?,
+                    kernels::__private::kernel_dimension_input(&__kernel_context, #one)?
+                ))
+            },
+        );
     }
 
     #[test]
@@ -323,7 +404,19 @@ mod tests {
         for result in [quote!(()), quote!((Array,)), quote!(&Array), quote!((Array, usize)), quote!(Array<f32>)] {
             let error = KernelCodeGenerator::generate(quote!(inline), quote!(fn invalid(x: &Array) -> #result { x }))
                 .unwrap_err();
-            assert_eq!(error.to_string(), "inline kernel functions must return `Array` or a flat tuple of arrays");
+            assert_eq!(
+                error.to_string(),
+                "inline kernel functions must return `Array`, `Dimension` or a flat tuple of them",
+            );
+        }
+
+        for (result, value, message) in [
+            (quote!(Array), quote!(i), "inline kernel results declared as `Array` must be arrays"),
+            (quote!(Dimension), quote!(scratch::<i32>([])), "expected a kernel dimension"),
+            (quote!(Dimension), quote!(i.shape()[0]), "unknown shape metadata input"),
+        ] {
+            let function = quote!(fn invalid(i: &Dimension) -> #result { #value });
+            assert_eq!(KernelCodeGenerator::generate(quote!(inline), function).unwrap_err().to_string(), message);
         }
     }
 }

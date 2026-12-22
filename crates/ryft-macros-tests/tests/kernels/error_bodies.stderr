@@ -144,11 +144,11 @@ error: cannot store through a read-only tile view
 190 |     tiles.store([0], ones::<i32>([2]));
     |           ^^^^^
 
-error: tile loads require a view declared with `pad(scalar)`
-   --> tests/kernels/error_bodies.rs:200:24
+error: tile accesses through `tiles` require `1` index
+   --> tests/kernels/error_bodies.rs:200:29
     |
-200 |     output.store(tiles.load([0]));
-    |                        ^^^^
+200 |     output.store(tiles.load([0, 0]));
+    |                             ^^^^^^
 
 error: `load` cannot read the padding of the masked window of `input`, so use `load_or(fill)` instead
    --> tests/kernels/error_bodies.rs:209:34

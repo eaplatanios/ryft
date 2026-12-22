@@ -614,7 +614,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `param.slice([a..b, ..])`                           | static sub-window (see below)                         |
 ///   | `param.index(axis, index)`                          | select a static index and remove the axis             |
 ///   | `param.dynamic_index(axis, scalar)`                 | select a runtime index and remove the axis            |
-///   | `tiles.load([indices])`                             | load a tile with padding at the edges                 |
+///   | `tiles.load([indices])`                             | load a tile, padded at the edges if declared so       |
 ///   | `tiles.store([indices], value)`                     | store a tile clipped to the selected view             |
 ///   | `scratch::<T>(shape)`                               | uninitialized scratch storage aligned for `T`         |
 ///   | `scratch_aligned::<T>(shape, alignment)`            | uninitialized scratch storage aligned to `alignment`  |
@@ -660,9 +660,19 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// parameter, removes that axis, and returns `i32` indices. The axis must be non-empty. Ties select the first maximum,
 /// and any NaN selects the first NaN.
 ///
-/// Grid and tile coordinates are dimensions. Arithmetic with other dimensions and non-negative integer literals
-/// supports `+`, `-`, `*`, `/`, `%`, `minimum`, `maximum`, and `saturating_sub`. Casting a dimension first produces a
-/// signed 64-bit scalar array and then converts its element type. The target `usize` is available only for a dimension.
+/// Grid and tile coordinates are dimensions. Arithmetic with other dimensions and static expressions supports `+`,
+/// `-`, `*`, `/`, `%`, `minimum`, `maximum`, and `saturating_sub`. Casting a dimension first produces a signed 64-bit
+/// scalar array and then converts its element type. The target `usize` is available only for a dimension.
+///
+/// A static expression combines integer literals, constants, `usize` const parameters, array extents and indices of
+/// fully unrolled loops with the arithmetic of [shape metadata](#shape-metadata). Next to a dimension, it becomes
+/// a constant dimension. For example, `group * N` and `group * 4 + window` are dimensions if `group` is a grid
+/// coordinate, `N` is a const parameter and `window` is an unrolled index. The definition reports a negative or
+/// overflowing constant as an error. Next to an array, use `scalar::<T>(N)` instead.
+///
+/// The annotation in `let tile: Dimension = value;` declares a local as a dimension. Use it to start from a static
+/// expression, as in `let tile: Dimension = 0;`, or for the result of a [Rust helper](#rust-helpers). The macro
+/// recognizes the type by its name, and no other type annotation is available. Tracing fails if the value is an array.
 ///
 /// # Bounded While Loops
 ///
@@ -728,9 +738,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// `total::<3, 0, _>(&samples, &bias)` still takes a bias argument. Its body contains three additions and no bias load.
 /// Both attributes accept [shape metadata](#shape-metadata), including indices of enclosing fully unrolled loops.
-/// A fully unrolled index is a `usize`. Use it in static selections or materialize it with `scalar::<T>(i)` for array
-/// arithmetic. A specialized initializer requires an `else` and an array result in each arm. Assignments to outer array
-/// locals persist. Keep scratch, views and copy tokens local to the branch or iteration that creates them.
+/// A fully unrolled index is a `usize`. Use it in static selections, tile indices and arithmetic with dimensions, or
+/// materialize it with `scalar::<T>(i)` for array arithmetic. A specialized initializer requires an `else` and an array
+/// or dimension result in each arm. Assignments to outer array and dimension locals persist. Keep scratch, views and
+/// copy tokens local to the branch or iteration that creates them.
 ///
 /// Use `#[unroll(N)]` to trace up to `N` consecutive steps inside a staged loop. The factor must be a positive
 /// [static size](#shape-metadata), such as a `usize` const parameter. The index remains an absolute `I64` scalar array,
@@ -843,11 +854,21 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// can lower.
 ///
 /// To access fixed-size tiles at runtime positions, declare a tile view with `let tiles = source.tiles([4]).pad(0.0);`.
-/// A call to `tiles.load([i])` starts at element `4 * i` and fills missing elements with the padding literal. For
-/// stores, the padding is optional. For example, `let tiles = cache.dynamic_index(0, row).tiles([4]);` followed by
-/// `tiles.store([i], value);` updates up to four elements in the chosen row, clipping at its edge. Supply one
-/// non-negative dimension or rank-0 integer array per tile axis. An index past the last tile produces only padding
-/// on a load and writes nothing on a store.
+/// A call to `tiles.load([i])` starts at element `4 * i` and fills missing elements with the padding literal. An index
+/// past the last tile produces only padding. Supply one non-negative dimension or rank-0 integer array per tile axis.
+///
+/// Leave out `pad` if every index selects a complete tile, as in `let rows = table.tiles([1, 8]);` followed by
+/// `rows.load([row, 0])`. Tracing rejects the kernel if an axis has no complete tile. An index whose type does not
+/// prove that it is valid is checked when the kernel runs, and an invalid index is an error. A compiler whose kernels
+/// cannot report errors rejects a kernel that needs such a check.
+///
+/// Stores never need padding. For example, `let tiles = cache.dynamic_index(0, row).tiles([4]);` followed by
+/// `tiles.store([i], value);` updates up to four elements in the chosen row, clipping at its edge. An index past the
+/// last tile writes nothing.
+///
+/// An integer literal or a static expression such as `N` or `window * 4` is also a valid index and becomes a constant
+/// dimension. Prefer dimensions to arrays, because their bounds can let a compiler prove that a tile is complete.
+/// Arithmetic on literals alone, such as `2u8 + 1u8`, remains array arithmetic in the element type of the literals.
 ///
 /// Padding applies beyond the edge of the selected view. Verification requires the entire source view of a tile load
 /// to be initialized and free of padding from the parameter window. A tile store clips at both the view and the valid
@@ -880,16 +901,21 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// Pass one or more staged arguments. The macro evaluates them once from left to right and passes each array by
-/// reference as a projected array tracer. Generic capability bounds let a helper work both in the outer body and
+/// Pass one or more staged arguments. The macro evaluates them once from left to right and passes each array or
+/// dimension by reference as a projected tracer. Generic capability bounds let a helper work both in the outer body and
 /// in nested conditions and loops.
 ///
+/// Helpers can share the computation of tile indices, because a generic helper returns a dimension for dimensions. The
+/// result can be used as a tile index directly. The macro cannot see its type, so arithmetic with the result needs the
+/// annotation in `let tile: Dimension = helper(group);`. The tile functions of `KernelRead` and `KernelWrite` only
+/// accept arrays as indices.
+///
 /// A standalone call such as `record(value);` can return `Result<(), ProgramError>` or `Result<V, ProgramError>`, with
-/// or without reference arguments. Use the call in an expression to keep a single array result. To return several
-/// arrays, wrap a flat tuple in the `Result`. A tuple assignment such as `(x, y) = combine(x, y);` evaluates the whole
+/// or without reference arguments. Use the call in an expression to keep a single result. To return several
+/// values, wrap a flat tuple in the `Result`. A tuple assignment such as `(x, y) = combine(x, y);` evaluates the whole
 /// call before updating the distinct mutable locals. Use a `let` pattern to introduce new names. Even when discarding
 /// all the results, destructure the tuple explicitly, as in `let (_, _) = combine(x, y);`. The macro propagates errors
-/// and checks that every result, including each discarded array, is a live array in the current trace.
+/// and checks that every result, including each discarded one, is a live array or dimension in the current trace.
 ///
 /// A helper can also borrow references and views. In `update(&source, &mut destination, value)`, use
 /// `&impl KernelRead<V>` and `&mut impl KernelWrite<V>` from the [kernel namespace](#kernel-namespace) for the first
@@ -912,7 +938,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// # Inline Helpers
 ///
-/// Use `#[kernel(inline)]` to write a reusable function over staged arrays in kernel syntax. For example, the same
+/// Use `#[kernel(inline)]` to write a reusable function over staged values in kernel syntax. For example, the same
 /// butterfly computation can call this helper with `let (sum, difference) = combine(left.load(), right.load());`.
 ///
 /// ```rust,ignore
@@ -924,10 +950,12 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// Declare one or more immutable `&Array` arguments without parameter annotations. Use a trailing expression that
-/// produces one `Array` or explicitly lists a flat tuple of arrays. The generated function takes its context from the
-/// first argument and adds operations directly to the current body, even inside a condition or loop. An inline helper
-/// has no independent definition or launch. The caller's grid, window mappings and target family still apply.
+/// Declare one or more immutable `&Array` or `&Dimension` arguments without parameter annotations. Use a trailing
+/// expression that produces one `Array` or `Dimension` or explicitly lists a flat tuple of them. The generated function
+/// takes its context from the first argument and adds operations directly to the current body, even inside a condition
+/// or loop. An inline helper has no independent definition or launch. The caller's grid, window mappings and target
+/// family still apply. As for a Rust helper, the caller needs `let tile: Dimension = helper(group);` for further
+/// arithmetic with a returned dimension.
 ///
 /// An inline helper can declare the same element type and size parameters as a kernel. List the helper in
 /// the caller's `inline_helpers` option to supply just those arguments. For example, a kernel annotated with

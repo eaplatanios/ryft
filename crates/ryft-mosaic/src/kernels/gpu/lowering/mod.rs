@@ -3276,7 +3276,7 @@ mod tests {
 
         // A single `BF16` page of 64 rows would consume the entire budget if materialized.
         let target = Target::new(12, 1).unwrap().with_maximum_shared_memory_bytes(16_384).unwrap();
-        for (rows, expected_bytes) in [(16, 1904), (32, 2688), (64, 4256)] {
+        for (rows, expected_bytes) in [(16, 1872), (32, 2656), (64, 4224)] {
             let definition = product::definition(
                 &ArrayType::new_static(DataType::BF16, [4, 128]),
                 &ArrayType::new_static(DataType::BF16, [3, rows, 128]),
@@ -3387,8 +3387,8 @@ mod tests {
             )
             .unwrap();
 
-            // The assertion token precedes the output. The cache parameter uses its aliased output buffer.
-            assert_eq!(slots, vec![0, 1, 4]);
+            // The constant tile indices need no assertion token. The cache parameter uses its aliased output buffer.
+            assert_eq!(slots, vec![0, 1, 3]);
 
             // Shared buffers are launch block arguments. Only global stores count toward the two clipped tiles.
             let mut stores = 0;
