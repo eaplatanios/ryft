@@ -16,13 +16,13 @@ use crate::operations::{
     AbsOperation, Add, AddOperation, AndOperation, ArgMaxOperation, ArgMinOperation, ArithmeticOperations, Assert,
     AssertOperation, Atan2Operation, AxisIndexOperation, BroadcastLikeOperation, BroadcastOperation,
     COMPOSITE_TRANSPOSE_OPERATION_NAME, CallOperation, CallOperationKey, Capability, CastOperation, CeilOperation,
-    ClampOperation, CollectiveOperations, Compare, CompareOperation, ComplexOperation, ComplexOperations,
-    CompositeConversion, CompositeOperation, CompositeOperationKey, CompositeTransposeOperation, ConcatenateOperation,
-    ConditionOperation, ConjugateOperation, ConstantOperation, ConstantOperations, ConstrainShardingOperation,
-    ConvertElementTypeOperation, CosOperation, Cumulative, CumulativeOperation, CustomCall, CustomCallOperation,
-    CustomCallOperationKey, DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation, DimensionFromScalar,
-    DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation, DimensionMinimum,
-    DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
+    CholeskyOperation, ClampOperation, CollectiveOperations, Compare, CompareOperation, ComplexOperation,
+    ComplexOperations, CompositeConversion, CompositeOperation, CompositeOperationKey, CompositeTransposeOperation,
+    ConcatenateOperation, ConditionOperation, ConjugateOperation, ConstantOperation, ConstantOperations,
+    ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation, Cumulative, CumulativeOperation, CustomCall,
+    CustomCallOperation, CustomCallOperationKey, DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation,
+    DimensionFromScalar, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation,
+    DimensionMinimum, DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
     DimensionSizeOperation, DimensionSubOperation, DimensionToScalar, DimensionToScalarOperation, Div, DivOperation,
     DotOperation, DotOperations, Dropout, DropoutOperation, DynamicBroadcastOperation, DynamicManipulationOperations,
     DynamicReshapeOperation, DynamicRngBitGenerator, DynamicSliceOperation, DynamicUpdateSliceOperation, Einsum, Erf,
@@ -121,6 +121,7 @@ pub enum ArrayOperation<V: Value<Type = ArrayType>> {
     RaggedDot(RaggedDotOperation),
     ScaledDot(ScaledDotOperation),
     TriangularSolve(TriangularSolveOperation),
+    Cholesky(CholeskyOperation),
     #[ryft(collective, lockstep)]
     AxisIndex(AxisIndexOperation),
     #[ryft(collective, lockstep)]
@@ -306,6 +307,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 SerializedArrayOperation::ScaledDot(Box::new(inner.clone()))
             }
             Self::TriangularSolve(inner) => SerializedArrayOperation::TriangularSolve(*inner),
+            Self::Cholesky(_) => SerializedArrayOperation::Cholesky,
             Self::AxisIndex(inner) => {
                 validate_encoded_collective(&[inner.axis_name()], None, inner.mesh(), encoder)?;
                 SerializedArrayOperation::AxisIndex(inner.clone())
@@ -543,6 +545,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 Self::ScaledDot(*operation)
             }
             SerializedArrayOperation::TriangularSolve(operation) => Self::TriangularSolve(operation),
+            SerializedArrayOperation::Cholesky => Self::Cholesky(CholeskyOperation),
             SerializedArrayOperation::AxisIndex(operation) => {
                 validate_decoded_collective(1, None, operation.mesh(), decoder)?;
                 Self::AxisIndex(operation)
@@ -764,6 +767,7 @@ pub enum SerializedArrayOperation {
     RaggedDot(Box<RaggedDotOperation>),
     ScaledDot(Box<ScaledDotOperation>),
     TriangularSolve(TriangularSolveOperation),
+    Cholesky,
     AxisIndex(AxisIndexOperation),
     ParallelReduce(Box<ParallelReduceOperation>),
     ParallelVary(ParallelVaryOperation),
@@ -2495,6 +2499,7 @@ mod tests {
                     },
                 }),
             ),
+            (ArrayOperation::Cholesky(CholeskyOperation), serde_json::json!("Cholesky")),
             (
                 ArrayOperation::AxisIndex(AxisIndexOperation::new("x".to_string()).with_mesh(mesh)),
                 serde_json::json!({ "AxisIndex": { "axis_name": "x", "mesh": mesh_json } }),

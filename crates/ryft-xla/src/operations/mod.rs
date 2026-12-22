@@ -10,7 +10,7 @@ use ryft_core::{
     AbsOperation, Accuracy as CoreAccuracy, AddOperation, AndOperation, ArgMaxOperation, ArgMinOperation, Array,
     ArrayIrOperation, ArrayOperation, ArrayReferenceTransform, ArrayType, AssertOperation, Atan2Operation,
     AxisIndexOperation, BroadcastLikeOperation, BroadcastOperation, CallOperation, CastOperation, CeilOperation,
-    ClampOperation, CompareOperation, ComplexOperation, CompositeConversion, CompositeOperation,
+    CholeskyOperation, ClampOperation, CompareOperation, ComplexOperation, CompositeConversion, CompositeOperation,
     CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, ConjugateOperation, ConstantOperation,
     ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation, CumulativeOperation, CustomCallOperation,
     DataType, Dimension, DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation,
@@ -485,8 +485,8 @@ impl Operation {
                 // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
                 Ok(())
             }
-            Self::Array(ArrayOperation::TriangularSolve(_)) => {
-                // Type inference rejects dynamic extents, so no input of a solve has physical padding.
+            Self::Array(ArrayOperation::TriangularSolve(_) | ArrayOperation::Cholesky(_)) => {
+                // Type inference rejects dynamic extents, so no input of these operations has physical padding.
                 Ok(())
             }
             Self::Array(ArrayOperation::ParallelRaggedAllToAll(_)) => {
@@ -1020,6 +1020,7 @@ impl_from_for_array_operation!(DotOperation);
 impl_from_for_array_operation!(RaggedDotOperation);
 impl_from_for_array_operation!(ScaledDotOperation);
 impl_from_for_array_operation!(TriangularSolveOperation);
+impl_from_for_array_operation!(CholeskyOperation);
 impl_from_for_array_operation!(AxisIndexOperation);
 impl_from_for_array_operation!(ParallelReduceOperation);
 impl_from_for_array_operation!(ParallelVaryOperation);
@@ -1121,6 +1122,7 @@ where
             Self::RaggedDot(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ScaledDot(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::TriangularSolve(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Cholesky(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::AxisIndex(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelReduce(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelVary(operation) => operation.lower(context, input_values, input_types, output_types),
@@ -2521,6 +2523,7 @@ mod tests {
                 .validate_data_derived_dimension_use(),
             Ok(()),
         );
+        assert_eq!(Operation::from(CholeskyOperation).validate_data_derived_dimension_use(), Ok(()));
         assert_eq!(
             Operation::Array(ArrayOperation::RngBitGenerator(RngBitGeneratorOperation::new(
                 RandomAlgorithm::ThreeFry,

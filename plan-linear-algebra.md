@@ -74,7 +74,7 @@ These decisions apply to every operation below.
 - **Shapes:** Require static extents and reject dynamic ones during type inference with a clear diagnostic. Define the
   result for empty matrices per operation.
 - **Failures:** Report invalid shapes as errors during type inference. Fill the outputs of a matrix with NaN when its
-  factorization fails, and leave the other matrices in the batch intact. JAX and XLA's Cholesky expansion do the same.
+  factorization fails, and leave the other matrices in the batch intact, as JAX does.
 - **Hermitian Inputs:** Cholesky and eigendecomposition average the input with its conjugate transpose, as JAX does by
   default. Their operations then read only the lower triangle. Derivatives follow the same path.
 - **Derivatives:** Compute primal outputs in instructions that take no tangents. Otherwise, partial evaluation defers
@@ -108,10 +108,10 @@ These decisions apply to every operation below.
 
 ### 3. Cholesky
 
-- [ ] Factor symmetric or Hermitian positive-definite matrices into a lower triangular factor. Zero the unused triangle
+- [x] Factor symmetric or Hermitian positive-definite matrices into a lower triangular factor. Zero the unused triangle
       explicitly, because [`stablehlo.cholesky`][cholesky] leaves it unspecified. Callers can take the conjugate
       transpose for an upper factor.
-- [ ] Express derivatives with triangular solves and matrix products. Test reconstruction, positive real diagonal,
+- [x] Express derivatives with triangular solves and matrix products. Test reconstruction, positive real diagonal,
       ill-conditioned valid inputs and a batch that mixes valid and invalid matrices.
 
 ### 4. QR

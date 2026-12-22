@@ -4,6 +4,8 @@
 //!
 //!   - **Triangles:** [`Triangle`] keeps the lower or upper triangle of each matrix and sets other elements to zero.
 //!   - **Triangular Solves:** [`TriangularSolve`] solves linear systems whose coefficients are triangular matrices.
+//!   - **Cholesky Decomposition:** [`Cholesky`] factors symmetric or Hermitian positive definite matrices into a lower
+//!     triangular matrix and its conjugate transpose.
 //!
 //! Matrix products are contractions, and are supported via [`Dot`] and [`Einsum`](crate::Einsum).
 //!
@@ -25,31 +27,36 @@
 
 use crate::arrays::{ArrayType, DataType, ShardingDimension};
 use crate::operations::Capability;
+use crate::operations::arithmetic::{Add, Mul};
 use crate::operations::complex::Conjugate;
+use crate::operations::constants::fill_like::FillLike;
 use crate::operations::dot::{Dot, DotDimensionNumbers};
+use crate::operations::manipulation::transposition::Transpose;
 use crate::programs::{ProgramError, TypeError, Value};
 
+pub mod cholesky;
 pub mod triangle;
 pub mod triangular_solve;
 
+pub use cholesky::{CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation};
 pub use triangle::{Triangle, TriangleKind};
 pub use triangular_solve::{
     TRIANGULAR_SOLVE_OPERATION_NAME, TriangularSolve, TriangularSolveOperation, TriangularSolveOptions,
     TriangularSolveSide, TriangularSolveTransposition,
 };
 
-/// Group of the linear algebra capabilities [`Triangle`] and [`TriangularSolve`]. It is implemented automatically for
-/// every type that implements all of its members.
+/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`] and [`Cholesky`]. It is implemented
+/// automatically for every type that implements all of its members.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this bundle for [`ArrayType`] and array IR values implement it for
 /// [`ArrayIrType`](crate::ArrayIrType).
 pub trait LinearAlgebraOperations<T = <Self as Capability>::Universe>:
-    Capability + Triangle<T> + TriangularSolve<T>
+    Capability + Triangle<T> + TriangularSolve<T> + Cholesky<T>
 {
 }
 
-impl<T, V: Triangle<T> + TriangularSolve<T>> LinearAlgebraOperations<T> for V {}
+impl<T, V: Triangle<T> + TriangularSolve<T> + Cholesky<T>> LinearAlgebraOperations<T> for V {}
 
 /// Validates that `type` describes matrices that the linear algebra operation `operation_name` supports, and returns
 /// their numbers of rows and columns. Matrices need `f32` or `f64` elements and static extents. Both matrix axes must
@@ -93,6 +100,18 @@ fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usi
     Ok((*rows, *columns))
 }
 
+/// Validates that `type` describes square matrices that the linear algebra operation `operation_name` supports,
+/// and returns their number of rows. Refer to [`validate_matrix_type`] for the other requirements.
+fn validate_square_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<usize, TypeError> {
+    let (rows, columns) = validate_matrix_type(operation_name, r#type)?;
+    if rows != columns {
+        return Err(TypeError::invalid(format!(
+            "`{operation_name}` inputs must be square matrices but got an input of type `{type}`",
+        )));
+    }
+    Ok(rows)
+}
+
 /// Returns the product of two batches of matrices with equal batch axes. `transposes_lhs` and `transposes_rhs` select
 /// the transpose of the corresponding matrices, without conjugating them.
 fn matrix_product<V: Value<Type = ArrayType> + Dot>(
@@ -120,6 +139,18 @@ fn matrix_product<V: Value<Type = ArrayType> + Dot>(
 /// Returns the elementwise complex conjugate of `value`, which is `value` itself when its elements are real.
 fn conjugate<V: Value<Type = ArrayType> + Conjugate>(value: &V) -> Result<V, ProgramError> {
     if value.r#type().data_type().is_complex() { value.conjugate() } else { Ok(value.clone()) }
+}
+
+/// Returns the average of each matrix in `value` and its conjugate transpose, which is the matrix itself when it is
+/// already Hermitian. `value` must be a valid input of the linear algebra operation `operation_name`, which is
+/// validated first so that errors refer to that operation.
+fn hermitian_part<V: Value<Type = ArrayType> + Add + Conjugate + FillLike + Mul + Transpose>(
+    operation_name: &str,
+    value: &V,
+) -> Result<V, ProgramError> {
+    validate_square_matrix_type(operation_name, &value.r#type())?;
+    let sum = value.add(&conjugate(&value.matrix_transpose()?)?)?;
+    sum.mul(&value.fill_like(0.5)?)
 }
 
 #[cfg(test)]
@@ -202,6 +233,19 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_square_matrix_type() {
+        assert_eq!(validate_square_matrix_type("test", &ArrayType::new_static(DataType::F32, [4, 3, 3])), Ok(3));
+        assert_eq!(
+            validate_square_matrix_type("test", &ArrayType::new_static(DataType::F32, [3, 2])),
+            Err(TypeError::invalid("`test` inputs must be square matrices but got an input of type `f32[3, 2]`")),
+        );
+        assert_eq!(
+            validate_square_matrix_type("test", &ArrayType::new_static(DataType::I32, [3, 3])),
+            Err(TypeError::invalid("`test` supports only `f32` and `f64` inputs but got `i32`")),
+        );
+    }
+
+    #[test]
     fn test_matrix_product() {
         // The two products are `[[1, 2, 3], [4, 5, 6]] [1, 0, 2]ᵀ = [7, 16]ᵀ` and
         // `[[1, 0, 0], [0, 1, 1]] [2, 3, 4]ᵀ = [2, 7]ᵀ`. Storing the transpose of an input and selecting its transpose
@@ -235,6 +279,24 @@ mod tests {
         assert_eq!(
             conjugate(&Array::vector(vec![Complex::new(1.0, 2.0), Complex::new(-3.0, -4.0)]).unwrap()),
             Ok(Array::vector(vec![Complex::new(1.0, -2.0), Complex::new(-3.0, 4.0)]).unwrap()),
+        );
+    }
+
+    #[test]
+    fn test_hermitian_part() {
+        // Every matrix of a batch is averaged with its own transpose, and a symmetric matrix is unchanged.
+        let matrices =
+            |elements: &[f64]| Array::from_elements(ArrayType::new_static(DataType::F64, [2, 2, 2]), elements).unwrap();
+        assert_eq!(
+            hermitian_part("test", &matrices(&[1.0, 2.0, 4.0, 3.0, 0.1, 0.2, 0.2, 0.3])),
+            Ok(matrices(&[1.0, 3.0, 3.0, 3.0, 0.1, 0.2, 0.2, 0.3])),
+        );
+
+        // The operation that requested the average reports invalid inputs.
+        assert_eq!(
+            hermitian_part("test", &Array::matrix(1, 2, vec![1.0, 2.0]).unwrap()),
+            Err(TypeError::invalid("`test` inputs must be square matrices but got an input of type `f64[1, 2]`",)
+                .into()),
         );
     }
 }

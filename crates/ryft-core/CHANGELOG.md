@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `Triangle` for keeping the lower or upper triangle of each matrix, with an optional diagonal offset.
 - Added `TriangularSolve` and `TriangularSolveOperation` for solving batches of `f32` and `f64` triangular systems,
   with derivative and batching rules.
-- Added the `LinearAlgebraOperations` bundle which bundles together `Triangle` and `TriangularSolveOperation`,
+- Added `Cholesky` and `CholeskyOperation` for factoring batches of symmetric positive definite `f32` and `f64`
+  matrices, with derivative and batching rules.
+- Added the `LinearAlgebraOperations` bundle which bundles together `Triangle`, `TriangularSolve` and `Cholesky`,
   and which `ArrayOperations` includes.
 
 ## [0.0.4] - 2026-12-21
