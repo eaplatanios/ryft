@@ -264,9 +264,9 @@ pub trait FileSystem: Debug + Send + Sync {
         false
     }
 
-    /// Returns the total number of gap bytes [a path](FileSystemPath::read_ranges_into) may fetch to combine
-    /// nearby ranges in one call. The default of zero reads exact ranges. Allowing gaps can save requests on
-    /// remote storage. The combined buffer must fit the read budget.
+    /// Returns the total number of gap bytes [a path](FileSystemPath::read_ranges_into) may fetch to combine nearby
+    /// ranges in one call. The default of zero reads exact ranges. Allowing gaps can save requests on remote storage.
+    /// The combined buffer must fit the read budget.
     #[inline]
     fn maximum_extra_read_bytes(&self) -> usize {
         0
@@ -351,8 +351,8 @@ pub trait FileSystem: Debug + Send + Sync {
     /// # Errors
     ///
     /// Returns [`FileSystemError::InvalidArgument`] if the ranges do not exactly fill `buffer`. Invalid ranges and
-    /// failed reads return [`FileSystemError::Io`]. A canceled read returns [`FileSystemError::Canceled`].
-    /// Failure can leave the buffer partially filled.
+    /// failed reads return [`FileSystemError::Io`]. A canceled read returns [`FileSystemError::Canceled`]. Failure can
+    /// leave the buffer partially filled.
     fn read_ranges_into(
         &self,
         path: &Path,
@@ -491,8 +491,8 @@ impl Seek for FileReader {
 }
 
 /// Streams bytes to one file on a [`FileSystem`]. Call [`Self::finish`] after the last write so you can handle errors
-/// before publishing the file. Even after [`Write::flush`], the object store writer keeps the final part buffered
-/// until you finish the upload. Dropping an unfinished writer can leave a partial local file or discard an upload.
+/// before publishing the file. Even after [`Write::flush`], the object store writer keeps the final part buffered until
+/// you finish the upload. Dropping an unfinished writer can leave a partial local file or discard an upload.
 pub trait FileWriter: Send + Write {
     /// Consumes the writer and completes its writes. Local writers flush the file and apply the configured
     /// [synchronization policy](LocalFileSynchronization). Object store writers publish the buffered object
@@ -541,8 +541,9 @@ impl FileSystemPath {
         Self::new(LOCAL_FILE_SYSTEM.clone(), path)
     }
 
-    /// Attaches this path, and all paths later derived from it, to the operation that owns `context`. Its memory limits,
-    /// cancellation and observer replace those of any earlier operation. The path still compares equal to the original.
+    /// Attaches this path, and all paths later derived from it, to the operation that owns `context`. Its memory
+    /// limits, cancellation and observer replace those of any earlier operation. The path still compares equal to the
+    /// original.
     #[inline]
     pub fn with_context(mut self, context: &TransferContext) -> Self {
         self.context = context.clone();
@@ -629,8 +630,8 @@ impl FileSystemPath {
     ///
     /// # Errors
     ///
-    /// Returns [`FileSystemError::InvalidFile`] if a child cannot be identified by its name. Propagates other errors from
-    /// [`FileSystem::list`], such as [`FileSystemError::Io`] for a missing directory.
+    /// Returns [`FileSystemError::InvalidFile`] if a child cannot be identified by its name. Propagates other errors
+    /// from [`FileSystem::list`], such as [`FileSystemError::Io`] for a missing directory.
     pub fn entries(&self) -> Result<Vec<DirectoryEntry>, FileSystemError> {
         let children = self.filesystem.list(&self.path, ListingMode::Strict)?;
         for entry in &children {
@@ -760,13 +761,13 @@ impl FileSystemPath {
         Ok(())
     }
 
-    /// [Atomically replaces](FileSystem::compare_and_swap) this small file with `replacement` if its current bytes equal
-    /// `expected`. Pass [`None`] to require that the file does not exist.
+    /// [Atomically replaces](FileSystem::compare_and_swap) this small file with `replacement` if its current bytes
+    /// equal `expected`. Pass [`None`] to require that the file does not exist.
     ///
     /// # Errors
     ///
-    /// Returns [`FileSystemError::Conflict`] if the file differs from `expected` and [`FileSystemError::Unsupported`] if
-    /// the file system does not support conditional writes. Propagates other errors from the file system.
+    /// Returns [`FileSystemError::Conflict`] if the file differs from `expected` and [`FileSystemError::Unsupported`]
+    /// if the file system does not support conditional writes. Propagates other errors from the file system.
     pub fn compare_and_swap(&self, expected: Option<&[u8]>, replacement: &[u8]) -> Result<(), FileSystemError> {
         let observer = self.context.observer();
         if let Some(observer) = observer {
@@ -987,11 +988,11 @@ pub fn is_child_name(name: &str) -> bool {
     !name.contains(['/', '\\', '\0']) && matches!(Path::new(name).components().next(), Some(Component::Normal(_)))
 }
 
-/// Passes bounded batches of file ranges and their exact output slices to `read`. The iterator advances between calls to
-/// `read`, so `read` can hold a lock on the file without blocking the code that computes the ranges.
+/// Passes bounded batches of file ranges and their exact output slices to `read`. The iterator advances between calls
+/// to `read`, so `read` can hold a lock on the file without blocking the code that computes the ranges.
 ///
-/// [`FileSystemPath::try_read_ranges_into`] reads from a path in the same way. Use this function for other sources, such
-/// as an open file. Each range must satisfy `start <= end`.
+/// [`FileSystemPath::try_read_ranges_into`] reads from a path in the same way. Use this function for other sources,
+/// such as an open file. Each range must satisfy `start <= end`.
 ///
 /// # Errors
 ///
@@ -1133,8 +1134,8 @@ pub fn read_ranges<'o>(
     })
 }
 
-/// Allocates a zeroed buffer of `length` bytes to read from `source`, which only identifies the data in errors.
-/// Use this for sizes that come from a file, where a corrupt size must not abort the process.
+/// Allocates a zeroed buffer of `length` bytes to read from `source`, which only identifies the data in errors. Use
+/// this for sizes that come from a file, where a corrupt size must not abort the process.
 ///
 /// # Errors
 ///
@@ -1190,9 +1191,10 @@ pub(crate) mod tests {
     use std::sync::{Barrier, Mutex};
     use std::thread;
 
+    use pretty_assertions::assert_eq;
+
     #[cfg(feature = "object-store")]
     use object_store::memory::InMemory;
-    use pretty_assertions::assert_eq;
 
     use super::*;
 

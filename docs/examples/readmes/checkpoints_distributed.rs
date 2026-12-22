@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ryft::checkpoints::{
-    CheckpointError, CheckpointPath, Context, JsonHandler,
-    MultiprocessingOptions, ParameterizedHandler, SafetensorsFormat,
-    SaveOptions, StatefulCheckpointable, XlaArrayHandler, XlaProcessBarrier,
+    CheckpointError, Context, JsonHandler, MultiprocessingOptions,
+    ParameterizedHandler, SafetensorsFormat, SaveOptions,
+    StatefulCheckpointable, XlaArrayHandler, XlaProcessBarrier,
 };
 use ryft::xla::{self, DistributedRuntime, Session};
-use ryft::{Checkpointable, DeviceMesh, Parameter, Parameterized};
+use ryft::{
+    Checkpointable, DeviceMesh, FileSystemPath, Parameter, Parameterized,
+};
 // ANCHOR_END: imports
 
 // ANCHOR: save

@@ -203,10 +203,10 @@ These were not run for this chapter.
   [`IndexedSafetensorsFormat`](../api/ryft_checkpoints/safetensors/struct.IndexedSafetensorsFormat.html) splits a
   structure across several safetensors files with an index.
 - **Object storage.** The run directory can be any
-  [`FileSystem`](../api/ryft_checkpoints/filesystems/trait.FileSystem.html). With the `object-store` feature,
-  [`ObjectStoreFileSystem`](../api/ryft_checkpoints/filesystems/objects/struct.ObjectStoreFileSystem.html) writes to S3,
-  GCS, Azure Blob Storage and other stores. A local save becomes visible by renaming a temporary directory, and an
-  object store save becomes visible when Ryft writes a commit file last.
+  [`FileSystem`](../api/ryft_core/filesystems/trait.FileSystem.html). With the `object-store` feature,
+  [`ObjectStoreFileSystem`](../api/ryft_core/filesystems/objects/struct.ObjectStoreFileSystem.html) writes to S3, GCS,
+  Azure Blob Storage and other stores. A local save becomes visible by renaming a temporary directory, and an object
+  store save becomes visible when Ryft writes a commit file last.
 - **Weight import.** Released weights often use names that differ from the paths of your model. An
   [`Importer`](../api/ryft_checkpoints/importers/trait.Importer.html) maps stored array names to parameters and can
   split, combine or initialize them, and a [`Manifest`](../api/ryft_checkpoints/manifests/struct.Manifest.html) checks

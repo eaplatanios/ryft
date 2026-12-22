@@ -64,12 +64,13 @@ pages = true
 gated-pages = [
   "ryft_checkpoints/xla/index.html",
   "ryft_checkpoints/zarr/index.html",
-  "ryft_checkpoints/filesystems/objects/index.html",
 ]
 
 [[packages]]
 name = "ryft-core"
+features = ["object-store"]
 pages = true
+gated-pages = ["ryft_core/filesystems/objects/index.html"]
 
 [[packages]]
 name = "ryft-cuda"

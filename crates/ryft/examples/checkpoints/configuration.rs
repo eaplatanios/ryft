@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use ryft::checkpoints::{
     AnySavePolicy, Checkpointer, CheckpointerOptions, Context, FixedIntervalPolicy, HostArrayHandler,
-    IndexedSafetensorsFormat, MemoryLimits, ParameterizedHandler, PreemptionCheckpointingPolicy, PreemptionSignal,
-    SaveOptions, ZarrFormat,
+    IndexedSafetensorsFormat, ParameterizedHandler, PreemptionCheckpointingPolicy, PreemptionSignal, SaveOptions,
+    ZarrFormat,
 };
-use ryft::{Array, Parameter, Parameterized};
+use ryft::{Array, MemoryLimits, Parameter, Parameterized};
 
 /// A layer with one weight matrix, so that its only parameter has the path `$.weights`.
 #[derive(Clone, Debug, PartialEq, Parameterized)]

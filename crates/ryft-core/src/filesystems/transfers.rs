@@ -36,15 +36,15 @@ pub trait TransferObserver: Any + Debug + Send + Sync {
     /// Records an attempt to replace the contents of `path` or to open a writer for it. The attempt can still fail.
     fn record_write_started(&self, path: &Path);
 
-    /// Records that `path` holds the complete contents of one write. The total of a streamed write includes bytes
-    /// that it wrote more than once after a seek.
+    /// Records that `path` holds the complete contents of one write. The total of a streamed write includes bytes that
+    /// it wrote more than once after a seek.
     fn record_write_finished(&self, path: &Path, bytes: u64);
 
     /// Records that a temporary buffer of `bytes` bytes is in use.
     fn record_memory_reserved(&self, bytes: usize);
 
-    /// Records the release of a buffer that [`Self::record_memory_reserved`] reported. Another operation cannot
-    /// reuse the buffer's share of [`MemoryLimits`] before this function returns.
+    /// Records the release of a buffer that [`Self::record_memory_reserved`] reported. Another operation cannot reuse
+    /// the buffer's share of [`MemoryLimits`] before this function returns.
     fn record_memory_released(&self, bytes: usize);
 }
 

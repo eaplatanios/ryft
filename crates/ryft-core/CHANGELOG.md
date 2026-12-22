@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   matrices with any shape, with derivative and batching rules.
 - Added the `LinearAlgebraOperations` bundle which bundles together `Triangle`, `TriangularSolve`, `Cholesky` and `Qr`,
   and which `ArrayOperations` includes.
+- Added the `filesystems` module, which `ryft-checkpoints` contained previously. `FileSystemPath` reads and
+  writes files through a `FileSystem`, which can be a `LocalFileSystem` or, with the new `object-store` feature, an
+  `ObjectStoreFileSystem`. `TransferContext` applies `MemoryLimits` and cancellation to the transfers of one operation
+  and reports them to a `TransferObserver`. `MemoryBudget` reserves space for temporary buffers.
 
 ## [0.0.4] - 2026-12-21
 
