@@ -1,15 +1,13 @@
 use ryft_core::macros::check_count;
-use ryft_core::{ArrayType, DataType, QrOperation, ReductionKind};
+use ryft_core::{ArrayType, QrOperation};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::operations::extrema::FloatExtremumForm;
-use crate::operations::reductions::build_reduce_body_region;
 use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
-use super::{lower_batch, lower_index_mask};
+use super::{lower_batch, lower_index_mask, lower_scaling};
 
 impl LowerableOperation for QrOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -59,48 +57,12 @@ fn lower_factors<'b, 'c: 'b, 't: 'c>(
     let strides = vec![1; rank];
 
     // XLA squares the elements of each column without scaling them, which overflows or underflows for elements with
-    // extreme magnitudes. Each column is therefore divided by its largest magnitude, which only scales the same column
-    // of `R`. Rounding the scales to powers of two keeps this from introducing rounding errors. Their bounds are such
-    // powers as well, and the lower one replaces zeros. No magnitude is negative, so the order of signed zeros does not
-    // matter for the maximum.
-    let (exponent_bits, smallest) = match data_type {
-        DataType::F32 => (8, f64::from(f32::MIN_POSITIVE)),
-        _ => (11, f64::MIN_POSITIVE),
-    };
-    let scale_type = ArrayType::new_static(data_type, [batch_dimensions, &[columns]].concat());
-    let magnitudes = block.append_operation(stable_hlo::abs(input, location)?)?;
-    let zero = ArrayType::scalar(data_type).lower_f64_splat(0.0, block, location)?;
-    let maximum =
-        build_reduce_body_region(ReductionKind::Max, data_type, FloatExtremumForm::Native, mlir_context, location)?;
-    let scale = block.append_operation(stable_hlo::reduce(
-        &[magnitudes.result(0)?.as_ref()],
-        &[zero],
-        &[row_axis],
-        maximum,
-        location,
-    )?)?;
-    let scale =
-        block.append_operation(stable_hlo::reduce_precision(scale.result(0)?.as_ref(), exponent_bits, 0, location)?)?;
-    let smallest_scale = scale_type.lower_f64_splat(smallest, block, location)?;
-    let largest_scale = scale_type.lower_f64_splat(1.0 / smallest, block, location)?;
-    let scale = block.append_operation(stable_hlo::clamp(
-        smallest_scale,
-        scale.result(0)?.as_ref(),
-        largest_scale,
-        location,
-    )?)?;
-    let scale = scale.result(0)?.as_ref();
-    let scale_axes = (0..row_axis).chain([column_axis]).collect::<Vec<_>>();
-    let input_scale = block.append_operation(stable_hlo::broadcast(
-        scale,
-        input_type.lower(mlir_context, location)?,
-        &scale_axes,
-        location,
-    )?)?;
-    let input = block.append_operation(stable_hlo::divide(input, input_scale.result(0)?.as_ref(), location)?)?;
+    // extreme magnitudes. Scaling a column of the input only scales the same column of `R`, so every column has its
+    // own scale.
+    let (input, scale) = lower_scaling(input, input_type, &[row_axis], block, location)?;
 
-    // The first result holds `R` in its upper triangle and the vectors of the Householder reflections below it. The
-    // second one holds the coefficients of the reflections.
+    // The first result holds `R` in its upper triangle and the vectors of the Householder reflections below it.
+    // The second one holds the coefficients of the reflections.
     let custom_call = |target: &str, inputs: &[ValueRef<'b, 'c, 't>], output_types: &[ArrayType]| {
         let output_types = output_types
             .iter()
@@ -125,7 +87,7 @@ fn lower_factors<'b, 'c: 'b, 't: 'c>(
     coefficient_dimensions.push(rows.min(columns));
     let decomposition = block.append_operation(custom_call(
         "Qr",
-        &[input.result(0)?.as_ref()],
+        &[input],
         &[input_type.clone(), ArrayType::new_static(data_type, coefficient_dimensions)],
     )?)?;
     let factors = decomposition.result(0)?.as_ref();
@@ -143,6 +105,7 @@ fn lower_factors<'b, 'c: 'b, 't: 'c>(
     } else if columns < order {
         let mut padding = vec![0; rank];
         padding[column_axis] = (order - columns) as i64;
+        let zero = ArrayType::scalar(data_type).lower_f64_splat(0.0, block, location)?;
         block
             .append_operation(stable_hlo::pad(factors, zero, &vec![0; rank], &padding, &vec![0; rank], location)?)?
             .result(0)?
@@ -169,7 +132,7 @@ fn lower_factors<'b, 'c: 'b, 't: 'c>(
     let r_scale = block.append_operation(stable_hlo::broadcast(
         scale,
         r_type.lower(mlir_context, location)?,
-        &scale_axes,
+        &(0..row_axis).chain([column_axis]).collect::<Vec<_>>(),
         location,
     )?)?;
 
@@ -187,26 +150,21 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array as CoreArray, ConvertElementType, Device, DeviceMesh, Dot, DotDimensionNumbers, FactorKind, LogicalMesh,
-        MeshAxis, MeshAxisType, Mul, Placeholder, Qr, Reshard, ShardMapOptions, Sharding, ShardingDimension, Slice,
-        Transpose, Typed, shard_map,
+        Array as CoreArray, ConvertElementType, DataType, Device, DeviceMesh, Dot, DotDimensionNumbers, FactorKind,
+        LogicalMesh, MeshAxis, MeshAxisType, Mul, Placeholder, Qr, Reshard, ShardMapOptions, Sharding,
+        ShardingDimension, Slice, Transpose, Typed, shard_map,
     };
 
     use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
+    use crate::operations::linear_algebra::tests::{assert_close, assert_no_collectives, test_array};
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array};
     use crate::{
         Array, ArrayCompilationTracer, ArrayConstant, CompilationOptions, CompiledFunction, FromPjrt, LoweringOptions,
-        OptimizedProgram, ProgramLoweringExtension, Session, compile, stage,
+        ProgramLoweringExtension, Session, compile, stage,
     };
 
     use super::*;
-
-    /// Returns an `f64` array with the provided shape, whose elements have no structure.
-    fn test_array(shape: &[usize]) -> CoreArray {
-        let elements = (1..=shape.iter().product()).map(|index| ((index * index) as f64).sin()).collect::<Vec<_>>();
-        CoreArray::from_elements(ArrayType::new_static(DataType::F64, shape.to_vec()), &elements).unwrap()
-    }
 
     /// Returns the factors of `matrices` that XLA computes in the data type of `matrices`, converted to `f64`.
     fn compiled_factors(matrices: &CoreArray, factors: FactorKind) -> Result<(CoreArray, CoreArray), Error> {
@@ -222,26 +180,6 @@ mod tests {
         let (q, r) = matrices.qr(factors)?;
         let to_host = |factor: Array| Ok::<_, Error>(factor.copy_to_host()?.convert_element_type(DataType::F64)?);
         Ok((to_host(q)?, to_host(r)?))
-    }
-
-    /// Asserts that the elements of `actual` and `expected` differ by at most `tolerance`.
-    fn assert_close(actual: &CoreArray, expected: &CoreArray, tolerance: f64) {
-        assert_eq!(actual.r#type(), expected.r#type());
-        let (actual, expected) = (actual.elements::<f64>().unwrap(), expected.elements::<f64>().unwrap());
-        assert!(
-            actual.iter().zip(&expected).all(|(actual, expected)| (actual - expected).abs() <= tolerance),
-            "expected {expected:?} but got {actual:?}",
-        );
-    }
-
-    /// Asserts that `program` contains no collective. A serialized program names the opcode of every instruction.
-    fn assert_no_collectives(program: &OptimizedProgram) {
-        let names_opcode =
-            |opcode: &str| program.bytes().windows(opcode.len()).any(|window| window == opcode.as_bytes());
-        assert!(names_opcode("parameter"));
-        for opcode in ["all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter"] {
-            assert!(!names_opcode(opcode), "the optimized program contains a `{opcode}`");
-        }
     }
 
     #[test]

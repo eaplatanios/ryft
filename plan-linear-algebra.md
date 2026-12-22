@@ -129,15 +129,16 @@ These decisions apply to every operation below.
 
 ### 5. Hermitian Eigendecomposition
 
-- [ ] Implement Jacobi rotations for eager arrays. Verify eigenpair residuals, orthonormal columns and ascending order.
-- [ ] Lower through the `Eigh` custom call. Patch its rotation threshold to use the epsilon of the input's data type.
-      Rebuild and verify the native artifacts through the [upgrade workflow][upgrade], and propose the change upstream.
-      Until patched artifacts are available, document the limited accuracy of `f64` eigenvectors.
-- [ ] Detect failed convergence in compiled programs. XLA's expansion stops after a fixed number of sweeps and does not
+- [x] Implement Jacobi rotations for eager arrays. Verify eigenpair residuals, orthonormal columns and ascending order.
+- [x] Lower through the `Eigh` custom call. Add a patch that makes its rotation threshold use the epsilon of the input's
+      data type. Until patched artifacts are available, document the limited accuracy for `f64`.
+- [ ] Rebuild and verify the native artifacts with the patch through the [upgrade workflow][upgrade], and propose the
+      change upstream. Then tighten the tests and remove the documented limitation for `f64`.
+- [x] Detect failed convergence in compiled programs. XLA's expansion stops after a fixed number of sweeps and does not
       report whether it converged, so the NaN contract needs an explicit check.
-- [ ] Add the path that returns only eigenvalues. XLA's expansion updates the eigenvectors in both cases, so measure
-      whether this path saves any work before documenting a benefit.
-- [ ] Check derivatives for separated eigenvalues and define behavior at repeated eigenvalues. Compare invariant
+- [x] Add the path that returns only eigenvalues. XLA's expansion updates the eigenvectors in both cases. This path
+      saves no measurable work on CPU or CUDA, so no benefit is documented.
+- [x] Check derivatives for separated eigenvalues and define behavior at repeated eigenvalues. Compare invariant
       subspaces with projectors when a basis is not unique.
 
 ### 6. Singular Value Decomposition

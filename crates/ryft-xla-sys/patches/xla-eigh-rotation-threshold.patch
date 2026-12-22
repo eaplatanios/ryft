@@ -1,0 +1,26 @@
+diff --git a/xla/hlo/transforms/expanders/eigh_expander.cc b/xla/hlo/transforms/expanders/eigh_expander.cc
+--- a/xla/hlo/transforms/expanders/eigh_expander.cc
++++ b/xla/hlo/transforms/expanders/eigh_expander.cc
+@@ -16,7 +16,6 @@
+ #include "xla/hlo/transforms/expanders/eigh_expander.h"
+ 
+ #include <cstdint>
+-#include <limits>
+ #include <string>
+ #include <tuple>
+ #include <vector>
+@@ -127,9 +126,12 @@
+   auto t = Sqrt(one + Square(tau));
+   t = Reciprocal(tau + Select(Ge(tau, zero), t, Neg(t)));
+ 
++  // Rotations are skipped only for elements that are negligible at the precision
++  // of the input. The epsilon of `float` would limit the accuracy for `double`.
+   constexpr float kFudgeFactor = 0.1f;
+-  auto tiny =
+-      ScalarLike(w_tr, kFudgeFactor * std::numeric_limits<float>::epsilon());
++  ABSL_ASSIGN_OR_RETURN(Shape w_tr_shape, w_tr.builder()->GetShape(w_tr));
++  auto tiny = ScalarLike(w_tr, kFudgeFactor) *
++              Epsilon(w_tr.builder(), w_tr_shape.element_type());
+   auto off_diag_is_tiny = Le(Abs(w_tr), Mul(tiny, Min(Abs(w_tl), Abs(w_br))));
+   t = Select(off_diag_is_tiny, ZerosLike(t), t);
+   auto c = Rsqrt(one + Square(t));

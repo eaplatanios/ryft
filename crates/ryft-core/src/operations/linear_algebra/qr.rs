@@ -34,7 +34,7 @@ use crate::programs::{
 
 use super::triangle::{TriangleKind, triangle_mask};
 use super::triangular_solve::{TriangularSolve, TriangularSolveOptions, TriangularSolveSide};
-use super::{conjugate, matrix_product, validate_matrix_type};
+use super::{conjugate, largest_magnitude, matrix_product, validate_matrix_type};
 
 /// Selects how many basis vectors the factors of a matrix hold. A matrix with `m` rows and `n` columns needs only
 /// `min(m, n)` of them to be reconstructed.
@@ -425,14 +425,7 @@ impl<T: RealFloatingPointArrayElement + NumericArrayElement<Magnitude = T> + Par
 
         // The reflection does not depend on the scale of the vector. Dividing the vector by its largest magnitude keeps
         // the intermediate results from overflowing or underflowing.
-        let mut largest = zero;
-        for element in &vector {
-            let magnitude = element.abs()?;
-            if magnitude > largest {
-                largest = magnitude;
-            }
-        }
-
+        let largest = largest_magnitude(&vector)?;
         let mut sum = zero;
         for element in &mut vector {
             *element = element.div(largest)?;
@@ -488,6 +481,7 @@ mod tests {
         check_operation_type_inference,
     };
     use crate::operations::linear_algebra::Triangle;
+    use crate::operations::linear_algebra::tests::{assert_close, assert_orthonormal_columns};
     use crate::operations::manipulation::conversions::ConvertElementType;
     use crate::operations::reductions::Reduce;
     use crate::tracing::{DomainTracingContext, Trace, Tracer, TracingContext};
@@ -500,15 +494,6 @@ mod tests {
         Array::from_elements(ArrayType::new_static(DataType::F64, [2, rows, columns]), &elements).unwrap()
     }
 
-    /// Asserts that the elements of `actual` and `expected` differ by at most `tolerance`.
-    fn assert_close(actual: &Array, expected: &Array, tolerance: f64) {
-        let differences = actual.sub(expected).unwrap().convert_element_type(DataType::F64).unwrap();
-        assert!(
-            differences.elements::<f64>().unwrap().iter().all(|difference| difference.abs() <= tolerance),
-            "expected {expected:?} but got {actual:?}",
-        );
-    }
-
     /// Returns the factors of `matrix`, after asserting that `R` is upper triangular, that `Q` has orthonormal columns
     /// up to `tolerance`, and that their product is `matrix` up to `tolerance` times `scale`.
     fn check_factors(matrix: &Array, factors: FactorKind, scale: f64, tolerance: f64) -> (Array, Array) {
@@ -516,10 +501,7 @@ mod tests {
         assert_close(&matrix_product(&q, false, &r, false).unwrap(), matrix, tolerance * scale);
         assert_eq!(r.triangle(TriangleKind::Upper, 0), Ok(r.clone()));
 
-        let product = matrix_product(&q, true, &q, false).unwrap();
-        let ones = product.one_like().unwrap();
-        let identity = ones.triangle(TriangleKind::Lower, 0).unwrap().triangle(TriangleKind::Upper, 0).unwrap();
-        assert_close(&product, &identity, tolerance);
+        assert_orthonormal_columns(&q, tolerance);
         (q, r)
     }
 

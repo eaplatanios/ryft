@@ -8,6 +8,8 @@
 //!     triangular matrix and its conjugate transpose.
 //!   - **QR Decomposition:** [`Qr`] factors matrices of any shape into a matrix with orthonormal columns and an upper
 //!     triangular matrix.
+//!   - **Hermitian Eigendecomposition:** [`HermitianEigendecomposition`] computes the eigenvalues and, optionally,
+//!     the eigenvectors of symmetric or Hermitian matrices.
 //!
 //! Matrix products are contractions, and are supported via [`Dot`] and [`Einsum`](crate::Einsum).
 //!
@@ -27,7 +29,7 @@
 //! # }
 //! ```
 
-use crate::arrays::{ArrayType, DataType, ShardingDimension};
+use crate::arrays::{ArrayType, DataType, NumericArrayElement, ShardingDimension};
 use crate::operations::Capability;
 use crate::operations::arithmetic::{Add, Mul};
 use crate::operations::complex::Conjugate;
@@ -37,11 +39,15 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::programs::{ProgramError, TypeError, Value};
 
 pub mod cholesky;
+pub mod hermitian_eigendecomposition;
 pub mod qr;
 pub mod triangle;
 pub mod triangular_solve;
 
 pub use cholesky::{CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation};
+pub use hermitian_eigendecomposition::{
+    HERMITIAN_EIGENDECOMPOSITION_OPERATION_NAME, HermitianEigendecomposition, HermitianEigendecompositionOperation,
+};
 pub use qr::{FactorKind, QR_OPERATION_NAME, Qr, QrOperation};
 pub use triangle::{Triangle, TriangleKind};
 pub use triangular_solve::{
@@ -49,18 +55,21 @@ pub use triangular_solve::{
     TriangularSolveSide, TriangularSolveTransposition,
 };
 
-/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`], [`Cholesky`] and [`Qr`]. It is
-/// implemented automatically for every type that implements all of its members.
+/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`], [`Cholesky`], [`Qr`] and
+/// [`HermitianEigendecomposition`]. It is implemented automatically for every type that implements all of its members.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this bundle for [`ArrayType`] and array IR values implement it for
 /// [`ArrayIrType`](crate::ArrayIrType).
 pub trait LinearAlgebraOperations<T = <Self as Capability>::Universe>:
-    Capability + Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T>
+    Capability + Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T> + HermitianEigendecomposition<T>
 {
 }
 
-impl<T, V: Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T>> LinearAlgebraOperations<T> for V {}
+impl<T, V: Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T> + HermitianEigendecomposition<T>>
+    LinearAlgebraOperations<T> for V
+{
+}
 
 /// Validates that `type` describes matrices that the linear algebra operation `operation_name` supports, and returns
 /// their numbers of rows and columns. Matrices need `f32` or `f64` elements and static extents. Both matrix axes must
@@ -157,16 +166,48 @@ fn hermitian_part<V: Value<Type = ArrayType> + Add + Conjugate + FillLike + Mul 
     sum.mul(&value.fill_like(0.5)?)
 }
 
+/// Returns the largest magnitude of `elements`, ignoring `NaN` elements, or zero when there are none.
+fn largest_magnitude<T: NumericArrayElement<Magnitude = T> + PartialOrd>(elements: &[T]) -> Result<T, ProgramError> {
+    let mut largest = T::zero()?;
+    for element in elements {
+        let magnitude = element.abs()?;
+        if magnitude > largest {
+            largest = magnitude;
+        }
+    }
+    Ok(largest)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use num_complex::Complex;
     use pretty_assertions::assert_eq;
 
     use crate::arrays::{
         Array, Dimension, DimensionBounds, DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding,
     };
+    use crate::operations::arithmetic::Sub;
+    use crate::operations::constants::one_like::OneLike;
+    use crate::operations::manipulation::conversions::ConvertElementType;
 
     use super::*;
+
+    /// Asserts that the elements of `actual` and `expected` differ by at most `tolerance`.
+    pub(crate) fn assert_close(actual: &Array, expected: &Array, tolerance: f64) {
+        let differences = actual.sub(expected).unwrap().convert_element_type(DataType::F64).unwrap();
+        assert!(
+            differences.elements::<f64>().unwrap().iter().all(|difference| difference.abs() <= tolerance),
+            "expected {expected:?} but got {actual:?}",
+        );
+    }
+
+    /// Asserts that the columns of each matrix in `matrices` are orthonormal up to `tolerance`.
+    pub(crate) fn assert_orthonormal_columns(matrices: &Array, tolerance: f64) {
+        let product = matrix_product(matrices, true, matrices, false).unwrap();
+        let ones = product.one_like().unwrap();
+        let identity = ones.triangle(TriangleKind::Lower, 0).unwrap().triangle(TriangleKind::Upper, 0).unwrap();
+        assert_close(&product, &identity, tolerance);
+    }
 
     #[test]
     fn test_validate_matrix_type() {
@@ -302,5 +343,12 @@ mod tests {
             Err(TypeError::invalid("`test` inputs must be square matrices but got an input of type `f64[1, 2]`",)
                 .into()),
         );
+    }
+
+    #[test]
+    fn test_largest_magnitude() {
+        assert_eq!(largest_magnitude(&[1.0, -3.0, f64::NAN, 2.0]), Ok(3.0));
+        assert_eq!(largest_magnitude(&[f32::NEG_INFINITY, 1.0]), Ok(f32::INFINITY));
+        assert_eq!(largest_magnitude::<f64>(&[]), Ok(0.0));
     }
 }

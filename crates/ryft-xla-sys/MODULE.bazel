@@ -28,6 +28,7 @@ archive_override(
     module_name = "xla",
     patch_strip = 1,
     patches = [
+        "//patches:xla-eigh-rotation-threshold.patch",
         "//patches:xla-embedded-constants-target.patch",
         "//patches:xla-fp6-nan-predicate.patch",
         "//patches:xla-llvm-sharded-op-defs.patch",

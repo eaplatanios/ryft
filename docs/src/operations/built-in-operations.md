@@ -117,7 +117,12 @@ each matrix. [`triangular_solve`](../api/ryft/trait.TriangularSolve.html) solves
 $A$ is triangular. [`cholesky`](../api/ryft/trait.Cholesky.html) factors a symmetric positive definite matrix as
 $A = L L^\top$, where $L$ is lower triangular, and fills the lower triangle of $L$ with `NaN` when $A$ is not positive
 definite. [`qr`](../api/ryft/trait.Qr.html) factors a matrix of any shape as $A = Q R$, where $Q$ has orthonormal
-columns and $R$ is upper triangular. Solves and factorizations accept `F32` and `F64` matrices with static shapes.
+columns and $R$ is upper triangular.
+[`hermitian_eigendecomposition`](../api/ryft/trait.HermitianEigendecomposition.html) factors a symmetric matrix as
+$A = V \operatorname{diag}(w) V^\top$, where $w$ holds the eigenvalues in ascending order and the columns of $V$ are
+orthonormal eigenvectors, and `hermitian_eigenvalues` returns only $w$. JAX calls these functions `eigh` and `eigvalsh`.
+With the current XLA build, compiled programs compute `F64` eigenvectors, and eigenvalues that are close together, only
+to about the precision of `F32`. Solves and factorizations accept `F32` and `F64` matrices with static shapes.
 
 ### Shape Manipulation
 

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the lowering of `CholeskyOperation` to `stablehlo.cholesky`.
 - Added the lowering of `QrOperation` to XLA's Householder custom calls. Each device decomposes only its own matrices
   when the mesh axes of its type split the batch evenly.
+- Added the lowering of `HermitianEigendecompositionOperation` to XLA's `Eigh` custom call, with outputs of `NaN` for
+  matrices whose decomposition does not converge. Eigenvectors, and eigenvalues that are close together, have errors of
+  about `1e-8` relative to the matrix for `f64` until the native artifacts contain a patch for the threshold of XLA's
+  rotations.
 
 ## [0.0.2] - 2026-12-21
 

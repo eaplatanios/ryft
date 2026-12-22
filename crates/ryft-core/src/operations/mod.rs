@@ -155,7 +155,8 @@ pub use extrema::{
     MaxOperation, Maximum, MinOperation, Minimum,
 };
 pub use linear_algebra::{
-    CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation, FactorKind, LinearAlgebraOperations, QR_OPERATION_NAME, Qr,
+    CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation, FactorKind, HERMITIAN_EIGENDECOMPOSITION_OPERATION_NAME,
+    HermitianEigendecomposition, HermitianEigendecompositionOperation, LinearAlgebraOperations, QR_OPERATION_NAME, Qr,
     QrOperation, TRIANGULAR_SOLVE_OPERATION_NAME, Triangle, TriangleKind, TriangularSolve, TriangularSolveOperation,
     TriangularSolveOptions, TriangularSolveSide, TriangularSolveTransposition,
 };

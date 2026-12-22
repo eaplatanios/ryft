@@ -27,27 +27,27 @@ use crate::operations::{
     DotOperation, DotOperations, Dropout, DropoutOperation, DynamicBroadcastOperation, DynamicManipulationOperations,
     DynamicReshapeOperation, DynamicRngBitGenerator, DynamicSliceOperation, DynamicUpdateSliceOperation, Einsum, Erf,
     ErfOperation, ExpM1Operation, ExpOperation, ExponentialOperations, ExtremaOperations, FillLikeOperation,
-    FloorOperation, GatherOperation, GuardOperation, GuardOperationKey, ImaginaryOperation, IotaLikeOperation,
-    IotaOperation, LiftedCustomRules, LinearAlgebraOperations, LinearCallOperation, Ln1pOperation, LogAddExpOperation,
-    LogOperation, LogicalOperations, LogisticOperation, ManipulationOperations, MaxOperation, MinOperation, Mul,
-    MulOperation, NegOperation, NotOperation, OneLikeOperation, OneOperation, OrOperation, PadOperation,
-    ParallelAllGatherOperation, ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation,
-    ParallelPermuteOperation, ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation,
-    ParallelVaryOperation, Place, PlaceOperation, Placed, PowOperation, Print, PrintOperation, QrOperation,
-    REMATERIALIZE_OPERATION_NAME, RaggedDotOperation, RealOperation, ReduceOperation, ReducePrecisionOperation,
-    ReductionOperations, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation,
-    ReferenceNewOperation, ReferenceOperations, ReferenceReadOperation, ReferenceSwapOperation,
-    ReferenceWriteOperation, Rem, RemOperation, RematerializeOperation, ReshapeOperation, ReshardOperation,
-    ReverseOperation, RngBitGenerator, RngBitGeneratorOperation, RoundOperation, RoundingOperations, RsqrtOperation,
-    SaturatingSub, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterOperation, Select,
-    SelectOperation, SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherOperation,
-    SerializedIotaOperation, SerializedReshapeOperation, SerializedRngBitGeneratorOperation, SerializedScanOperation,
-    SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation, ShardingOperations, SignOperation,
-    SinOperation, SliceOperation, Softmax, Sort, SortOperation, SqrtOperation, StopGradient, StopGradientOperation,
-    Sub, SubOperation, Tag, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
-    TriangularSolveOperation, TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation,
-    ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic, encode_dimension_arithmetic,
-    encode_dimension_arithmetic_key,
+    FloorOperation, GatherOperation, GuardOperation, GuardOperationKey, HermitianEigendecompositionOperation,
+    ImaginaryOperation, IotaLikeOperation, IotaOperation, LiftedCustomRules, LinearAlgebraOperations,
+    LinearCallOperation, Ln1pOperation, LogAddExpOperation, LogOperation, LogicalOperations, LogisticOperation,
+    ManipulationOperations, MaxOperation, MinOperation, Mul, MulOperation, NegOperation, NotOperation,
+    OneLikeOperation, OneOperation, OrOperation, PadOperation, ParallelAllGatherOperation, ParallelAllToAllOperation,
+    ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation, ParallelRaggedAllToAllOperation,
+    ParallelReduceOperation, ParallelSumScatterOperation, ParallelVaryOperation, Place, PlaceOperation, Placed,
+    PowOperation, Print, PrintOperation, QrOperation, REMATERIALIZE_OPERATION_NAME, RaggedDotOperation, RealOperation,
+    ReduceOperation, ReducePrecisionOperation, ReductionOperations, ReferenceAddUpdateOperation,
+    ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceOperations,
+    ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Rem, RemOperation, RematerializeOperation,
+    ReshapeOperation, ReshardOperation, ReverseOperation, RngBitGenerator, RngBitGeneratorOperation, RoundOperation,
+    RoundingOperations, RsqrtOperation, SaturatingSub, SaturatingSubOperation, ScaledDotOperation, ScanOperation,
+    ScatterOperation, Select, SelectOperation, SerializedBroadcastOperation, SerializedCastOperation,
+    SerializedGatherOperation, SerializedIotaOperation, SerializedReshapeOperation, SerializedRngBitGeneratorOperation,
+    SerializedScanOperation, SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation,
+    ShardingOperations, SignOperation, SinOperation, SliceOperation, Softmax, Sort, SortOperation, SqrtOperation,
+    StopGradient, StopGradientOperation, Sub, SubOperation, Tag, TagOperation, TanOperation, TanhOperation,
+    TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, TrigonometricOperations,
+    UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic,
+    encode_dimension_arithmetic, encode_dimension_arithmetic_key,
 };
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
@@ -123,6 +123,7 @@ pub enum ArrayOperation<V: Value<Type = ArrayType>> {
     TriangularSolve(TriangularSolveOperation),
     Cholesky(CholeskyOperation),
     Qr(QrOperation),
+    HermitianEigendecomposition(HermitianEigendecompositionOperation),
     #[ryft(collective, lockstep)]
     AxisIndex(AxisIndexOperation),
     #[ryft(collective, lockstep)]
@@ -310,6 +311,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             Self::TriangularSolve(inner) => SerializedArrayOperation::TriangularSolve(*inner),
             Self::Cholesky(_) => SerializedArrayOperation::Cholesky,
             Self::Qr(inner) => SerializedArrayOperation::Qr(*inner),
+            Self::HermitianEigendecomposition(inner) => SerializedArrayOperation::HermitianEigendecomposition(*inner),
             Self::AxisIndex(inner) => {
                 validate_encoded_collective(&[inner.axis_name()], None, inner.mesh(), encoder)?;
                 SerializedArrayOperation::AxisIndex(inner.clone())
@@ -549,6 +551,9 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             SerializedArrayOperation::TriangularSolve(operation) => Self::TriangularSolve(operation),
             SerializedArrayOperation::Cholesky => Self::Cholesky(CholeskyOperation),
             SerializedArrayOperation::Qr(operation) => Self::Qr(operation),
+            SerializedArrayOperation::HermitianEigendecomposition(operation) => {
+                Self::HermitianEigendecomposition(operation)
+            }
             SerializedArrayOperation::AxisIndex(operation) => {
                 validate_decoded_collective(1, None, operation.mesh(), decoder)?;
                 Self::AxisIndex(operation)
@@ -772,6 +777,7 @@ pub enum SerializedArrayOperation {
     TriangularSolve(TriangularSolveOperation),
     Cholesky,
     Qr(QrOperation),
+    HermitianEigendecomposition(HermitianEigendecompositionOperation),
     AxisIndex(AxisIndexOperation),
     ParallelReduce(Box<ParallelReduceOperation>),
     ParallelVary(ParallelVaryOperation),
@@ -2507,6 +2513,10 @@ mod tests {
             (
                 ArrayOperation::Qr(QrOperation::new(FactorKind::Reduced)),
                 serde_json::json!({ "Qr": { "factors": "Reduced" } }),
+            ),
+            (
+                ArrayOperation::HermitianEigendecomposition(HermitianEigendecompositionOperation::new(true)),
+                serde_json::json!({ "HermitianEigendecomposition": { "computes_eigenvectors": true } }),
             ),
             (
                 ArrayOperation::AxisIndex(AxisIndexOperation::new("x".to_string()).with_mesh(mesh)),
