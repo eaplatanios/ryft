@@ -22,13 +22,14 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 use std::{array, env, fs};
 
+use tempfile::tempdir;
+
 use ryft::checkpoints::{
-    CheckpointError, CheckpointPath, Checkpointables, Checkpointer, CheckpointerOptions, Context, FixedIntervalPolicy,
+    CheckpointError, Checkpointables, Checkpointer, CheckpointerOptions, Context, FixedIntervalPolicy,
     MultiTierCheckpointer, OwnedCheckpointables, SaveOptions, SaveOutcome, SnapshotOptions, StatefulCheckpointable,
     StatefulHandler,
 };
-use ryft::{Array, ArrayType, Concretizable, DataType, Typed};
-use tempfile::tempdir;
+use ryft::{Array, ArrayType, Concretizable, DataType, FileSystemPath, Typed};
 
 /// Each process cycles through its own samples. The cursor identifies the next sample to read.
 #[derive(Clone, Default)]
@@ -46,11 +47,11 @@ impl Loader {
 }
 
 impl StatefulCheckpointable for Loader {
-    fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-        directory.join("cursor").write(&[self.0])
+    fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+        Ok(directory.join("cursor").write(&[self.0])?)
     }
 
-    fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         let path = directory.join("cursor");
         let bytes = path.read()?;
         let [position @ 0..=16] = bytes.as_slice() else {

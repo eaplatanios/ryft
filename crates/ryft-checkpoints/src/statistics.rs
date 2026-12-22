@@ -3,7 +3,7 @@
 //! Register a callback with [`Context::with_statistics_reporter`](crate::Context::with_statistics_reporter) to receive
 //! one [report](CheckpointStatistics) per operation. A [`Checkpointer`](crate::Checkpointer) includes the save
 //! decision, publication and retention in the same report. Paths and workers share counters through the
-//! [`CheckpointOperationContext`]. A nested save or load gets its own counters, even on the same thread.
+//! [`TransferContext`] of the operation. A nested save or load gets its own counters, even on the same thread.
 //!
 //! The callback runs once the caller and any worker have finished their work. Either thread may finish last. Keep the
 //! callback short, for example by sending the report to a channel. If the callback unwinds, Ryft catches the panic
@@ -35,10 +35,15 @@
 
 use std::fmt::{Debug, Formatter};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use crate::{CheckpointError, CheckpointOperationContext, MemoryLimits};
+use ryft_core::{MemoryLimits, TransferContext};
+
+use crate::CheckpointError;
+use crate::contexts::CheckpointObserver;
+use crate::paths::{SHARDS_DIRECTORY_NAME, TEMPORARY_DIRECTORY_SUFFIX};
 
 /// Work requested from a [context](crate::Context) or [checkpointer](crate::Checkpointer).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -71,7 +76,7 @@ pub enum CheckpointOutcome {
 
 /// Measurements for one operation on this process. Times can overlap. For example, retention can include a barrier.
 ///
-/// The counters describe data requests through [checkpoint paths](crate::CheckpointPath). An upload counts as one
+/// The counters describe data requests through [checkpoint paths](ryft_core::FileSystemPath). An upload counts as one
 /// write even if the file system sends several parts. File size queries, directory listings and retries inside the file
 /// system do not count as transfers. Failed transfers count as requests but contribute no bytes. A batch contributes
 /// bytes only when all its reads succeed.
@@ -248,13 +253,15 @@ impl StatisticsReporter {
         operation: CheckpointOperation,
         step: Option<u64>,
         limits: &MemoryLimits,
-        run: impl FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>,
+        run: impl FnOnce(&TransferContext) -> Result<T, CheckpointError>,
     ) -> Result<T, CheckpointError> {
         let Some(callback) = &self.0 else {
-            return run(&CheckpointOperationContext::new(limits.clone(), StatisticsRecorder::default()));
+            return run(&TransferContext::from(limits.clone()));
         };
+
         let measurement = Measurement::new(callback.clone(), operation, step, Instant::now);
-        let context = CheckpointOperationContext::new(limits.clone(), StatisticsRecorder(Arc::downgrade(&measurement)));
+        let recorder = StatisticsRecorder(Arc::downgrade(&measurement));
+        let context = TransferContext::from(limits.clone()).with_observer(Arc::new(CheckpointObserver::new(recorder)));
         measurement.run(true, || run(&context))
     }
 }
@@ -267,10 +274,15 @@ impl Debug for StatisticsReporter {
 
 /// Records work against one operation. Keeping a path or a context after the operation finishes must not delay the
 /// report, so only the caller and its workers hold the measurement alive.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct StatisticsRecorder(Weak<Measurement>);
 
 impl StatisticsRecorder {
+    /// Creates a recorder that ignores all updates.
+    pub(crate) const fn disabled() -> Self {
+        Self(Weak::new())
+    }
+
     /// Keeps a staged save open between calls. Abandoning the session reports a failed save.
     pub(crate) fn session(&self) -> Option<Scope> {
         self.0.upgrade().map(|measurement| Scope {
@@ -278,11 +290,6 @@ impl StatisticsRecorder {
             caller: true,
             failure: Some(CheckpointOutcome::Failed),
         })
-    }
-
-    /// Returns whether this operation is collecting statistics.
-    pub(crate) fn enabled(&self) -> bool {
-        self.0.strong_count() != 0
     }
 
     /// Takes a strong reference before starting the thread. Dropping the closure after a failed spawn releases it.
@@ -323,37 +330,42 @@ impl StatisticsRecorder {
     }
 
     /// Records attempted data requests and the number of bytes returned to the caller.
-    pub(crate) fn record_read(&self, requests: u64, bytes: usize) {
+    pub(crate) fn record_read(&self, requests: u64, bytes: u64) {
         self.update(|report| {
             report.read_requests += requests;
-            report.bytes_read += bytes as u64;
+            report.bytes_read += bytes;
         });
     }
 
     /// Counts one logical file write when it starts, even if the upload later fails.
-    pub(crate) fn record_write(&self) {
+    pub(crate) fn record_write_started(&self) {
         self.update(|report| report.write_requests += 1);
     }
 
-    /// Commits the byte count once a complete file or writer succeeds.
-    pub(crate) fn record_written(&self, bytes: u64, temporary: bool) {
+    /// Commits the byte count of `path` once a complete file or writer succeeds.
+    pub(crate) fn record_write_finished(&self, path: &Path, bytes: u64) {
         self.update(|report| {
             report.bytes_written += bytes;
-            if temporary {
+            if is_temporary(path) {
                 report.temporary_bytes_written += bytes;
             }
         });
     }
 
-    /// Counts these bytes toward the operation's memory usage until the returned guard is dropped.
-    pub(crate) fn reserve(&self, bytes: usize) -> StatisticsReservation {
+    /// Counts these bytes toward the operation's memory usage until [`Self::record_memory_released`] subtracts them.
+    pub(crate) fn record_memory_reserved(&self, bytes: usize) {
         if let Some(measurement) = self.0.upgrade() {
             let mut counters = measurement.counters();
             counters.reserved_bytes += bytes;
             counters.report.peak_reserved_bytes = counters.report.peak_reserved_bytes.max(counters.reserved_bytes);
         }
+    }
 
-        StatisticsReservation { recorder: self.clone(), bytes }
+    /// Removes a buffer from the operation's live byte count.
+    pub(crate) fn record_memory_released(&self, bytes: usize) {
+        if let Some(measurement) = self.0.upgrade() {
+            measurement.counters().reserved_bytes -= bytes;
+        }
     }
 
     /// Updates a counter while the operation is active.
@@ -371,36 +383,6 @@ impl StatisticsRecorder {
         let elapsed = (measurement.now)().duration_since(start);
         change(&mut measurement.counters().report, elapsed);
         result
-    }
-}
-
-/// Keeps a temporary buffer in the current operation's total until its owner releases it.
-#[derive(Debug)]
-pub(crate) struct StatisticsReservation {
-    /// Records the release against the operation that reserved these bytes.
-    recorder: StatisticsRecorder,
-
-    /// Number of bytes this reservation contributed.
-    bytes: usize,
-}
-
-impl StatisticsReservation {
-    /// Removes the buffer from the operation's live byte count and returns its size. A second release is a no-op.
-    pub(crate) fn release(&mut self) -> usize {
-        let bytes = std::mem::take(&mut self.bytes);
-        if bytes != 0
-            && let Some(measurement) = self.recorder.0.upgrade()
-        {
-            measurement.counters().reserved_bytes -= bytes;
-        }
-
-        bytes
-    }
-}
-
-impl Drop for StatisticsReservation {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -514,6 +496,14 @@ struct Counters {
     reserved_bytes: usize,
 }
 
+/// Recognizes writes to an unpublished sibling directory or staged array shards.
+fn is_temporary(path: &Path) -> bool {
+    path.iter().any(|part| {
+        part == SHARDS_DIRECTORY_NAME
+            || part.to_str().is_some_and(|name| name.to_ascii_lowercase().ends_with(TEMPORARY_DIRECTORY_SUFFIX))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -523,7 +513,10 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use crate::CheckpointPath;
+    use ryft_core::{FileSystemError, FileSystemPath, MemoryBudget};
+
+    use crate::CheckpointDirectory;
+    use crate::contexts::CheckpointTransferContext;
     use crate::synchronization::Worker;
     use crate::tests::RecordingFileSystem;
 
@@ -540,7 +533,7 @@ mod tests {
     }
 
     /// Measures a synchronous request with a deterministic clock.
-    fn measure(run: impl FnOnce(&CheckpointOperationContext)) -> CheckpointStatistics {
+    fn measure(run: impl FnOnce(&TransferContext)) -> CheckpointStatistics {
         let (sender, receiver) = channel();
         let measurement = Measurement::new(
             Arc::new(move |report| sender.send(report).unwrap()),
@@ -548,8 +541,8 @@ mod tests {
             None,
             clock,
         );
-        let context =
-            CheckpointOperationContext::new(MemoryLimits::new(), StatisticsRecorder(Arc::downgrade(&measurement)));
+        let recorder = StatisticsRecorder(Arc::downgrade(&measurement));
+        let context = TransferContext::default().with_observer(Arc::new(CheckpointObserver::new(recorder)));
         measurement
             .run(true, || {
                 run(&context);
@@ -567,7 +560,7 @@ mod tests {
             nested_reporter
                 .measure(CheckpointOperation::Load, Some(4), &MemoryLimits::new(), |inner_context| {
                     inner_context.recorder().record_read(1, 10);
-                    outer_context.recorder().record_write();
+                    outer_context.recorder().record_write_started();
                     Ok(())
                 })
                 .unwrap();
@@ -637,7 +630,7 @@ mod tests {
         let work = measurement.run(true, || Ok(recorder.background(|| Ok(1)))).unwrap();
         assert_eq!(receiver.try_iter().count(), 0);
         assert_eq!(work(), Ok(1));
-        assert!(!recorder.enabled());
+        assert_eq!(recorder.0.strong_count(), 0);
 
         let report = receiver.try_recv().unwrap();
         assert_eq!(report.blocking_time(), Duration::from_millis(1));
@@ -668,7 +661,7 @@ mod tests {
     fn test_checkpoint_statistics_retention_time() {
         let report = measure(|context| {
             let recorder = context.recorder();
-            recorder.retention(|| assert!(recorder.enabled()));
+            recorder.retention(|| assert_ne!(recorder.0.strong_count(), 0));
         });
         assert_eq!(report.retention_time(), Duration::from_millis(1));
     }
@@ -677,7 +670,7 @@ mod tests {
     fn test_checkpoint_statistics_read_requests() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let path = CheckpointPath::new(filesystem.clone(), temporary.path().join("numbers"));
+        let path = FileSystemPath::new(filesystem.clone(), temporary.path().join("numbers"));
         path.write(b"01234567").unwrap();
 
         let mut bytes = [0; 6];
@@ -695,13 +688,19 @@ mod tests {
     fn test_checkpoint_statistics_write_requests() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default().with_failing_write("failed"));
-        let path = CheckpointPath::new(filesystem, temporary.path().join("failed"));
+        let path = FileSystemPath::new(filesystem, temporary.path().join("failed"));
         let (sender, receiver) = channel();
         let statistics_reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
         let result = statistics_reporter.measure(CheckpointOperation::Save, None, &MemoryLimits::new(), |context| {
-            path.clone().with_context(context).write(b"incomplete")
+            Ok(path.clone().with_context(context).write(b"incomplete")?)
         });
-        assert_eq!(result, Err(CheckpointError::Io { path: path.to_string(), message: "full".to_string() }));
+        assert_eq!(
+            result,
+            Err(CheckpointError::FileSystem(FileSystemError::Io {
+                path: path.to_string(),
+                message: "full".to_string(),
+            })),
+        );
 
         let report = receiver.try_recv().unwrap();
         assert_eq!(report.write_requests(), 1);
@@ -712,7 +711,7 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_bytes_read() {
         let temporary = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(temporary.path().join("numbers"));
+        let path = FileSystemPath::local(temporary.path().join("numbers"));
         path.write(b"1234").unwrap();
 
         // Only reads made through the operation's path contribute, even when a helper thread reads the file.
@@ -732,7 +731,7 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_bytes_written() {
         let temporary = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(temporary.path().join("numbers"));
+        let path = FileSystemPath::local(temporary.path().join("numbers"));
         let report = measure(|context| {
             let path = path.clone().with_context(context);
             let mut writer = path.writer().unwrap();
@@ -754,7 +753,7 @@ mod tests {
     #[test]
     fn test_checkpoint_statistics_temporary_bytes_written() {
         let temporary = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::local(temporary.path());
+        let path = FileSystemPath::local(temporary.path());
         let report = measure(|context| {
             let path = path.with_context(context);
             path.join("state").write(b"12").unwrap();
@@ -770,16 +769,16 @@ mod tests {
     fn test_checkpoint_statistics_peak_reserved_bytes() {
         let report = measure(|context| {
             // The first two buffers overlap, so both count toward the peak.
-            let first = context.recorder().reserve(10);
+            let first = MemoryBudget::Read.reserve(context, 10).unwrap();
 
             // Keep the second buffer live when the first one is replaced.
-            let _second = context.recorder().reserve(20);
+            let _second = MemoryBudget::Read.reserve(context, 20).unwrap();
 
             // Release the first buffer before allocating its replacement.
             drop(first);
 
             // The replacement brings current usage to 24 bytes, below the earlier peak of 30.
-            let _third = context.recorder().reserve(4);
+            let _third = MemoryBudget::Read.reserve(context, 4).unwrap();
         });
         assert_eq!(report.peak_reserved_bytes(), 30);
     }
@@ -798,24 +797,14 @@ mod tests {
             .measure(CheckpointOperation::Load, None, &MemoryLimits::new(), |context| Ok(context.clone()))
             .unwrap();
         assert_eq!(receiver.try_recv().unwrap().step(), Some(7));
-        assert!(!saved_context.recorder().enabled());
+        assert_eq!(saved_context.recorder().0.strong_count(), 0);
     }
 
     #[test]
-    fn test_statistics_reservation_release() {
-        let report = measure(|context| {
-            let measurement = context.recorder().0.upgrade().unwrap();
-            let mut buffer = context.recorder().reserve(12);
-            assert_eq!(buffer.release(), 12);
-            assert_eq!(measurement.counters().reserved_bytes, 0);
-
-            // Keep the replacement live while testing the old guard's destructor.
-            let _replacement = context.recorder().reserve(8);
-
-            // Dropping the first guard after an explicit release must leave its replacement's bytes intact.
-            drop(buffer);
-            assert_eq!(measurement.counters().reserved_bytes, 8);
-        });
-        assert_eq!(report.peak_reserved_bytes(), 12);
+    fn test_is_temporary() {
+        assert!(is_temporary(Path::new("run/1.ryft-checkpoint-tmp/file")));
+        assert!(is_temporary(Path::new("run/2.RYFT-CHECKPOINT-TMP/file")));
+        assert!(is_temporary(Path::new("run/3/_shards/file")));
+        assert!(!is_temporary(Path::new("run/4/not_shards/file")));
     }
 }

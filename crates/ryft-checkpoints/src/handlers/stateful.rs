@@ -18,20 +18,20 @@
 //! advances to `page-3`, passing `&mut loader` to [`Context::load`](crate::Context::load) moves it back to `page-2`.
 //!
 //! ```rust
-//! # use ryft_checkpoints::{
-//! #     CheckpointError, CheckpointPath, Context, SaveOptions, StatefulCheckpointable, StatefulHandler,
-//! # };
+//! # use ryft_checkpoints::{CheckpointError, Context, SaveOptions, StatefulCheckpointable, StatefulHandler};
+//! # use ryft_core::FileSystemPath;
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! struct Loader {
 //!     cursor: Vec<u8>,
 //! }
 //!
 //! impl StatefulCheckpointable for Loader {
-//!     fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-//!         directory.join("cursor").write(&self.cursor)
+//!     fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+//!         directory.join("cursor").write(&self.cursor)?;
+//!         Ok(())
 //!     }
 //!
-//!     fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+//!     fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
 //!         self.cursor = directory.join("cursor").read()?;
 //!         Ok(())
 //!     }
@@ -53,9 +53,14 @@
 //! # }
 //! ```
 
+use ryft_core::FileSystemPath;
+
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
 use crate::multiprocessing::validate_process_index;
-use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
+use crate::{CheckpointError, MultiprocessingOptions};
+
+#[cfg(feature = "xla")]
+use crate::contexts::CheckpointTransferContext;
 
 /// An object that can save its state and restore it in place. For example, a data loader can write its cursor to a
 /// file and read it back without reopening its network connections. Pair the object with [`StatefulHandler`] in
@@ -67,14 +72,14 @@ pub trait StatefulCheckpointable {
     /// # Errors
     ///
     /// Returns a [`CheckpointError`] if the object cannot write its state.
-    fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError>;
+    fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError>;
 
     /// Reads the state written by [`Self::save`] in `directory` and updates this object in place.
     ///
     /// # Errors
     ///
     /// Returns a [`CheckpointError`] if the object cannot read or restore its state.
-    fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError>;
+    fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError>;
 }
 
 /// Saves a [`StatefulCheckpointable`] and restores it in place. Use the same variant on every process when saving
@@ -126,7 +131,7 @@ impl CheckpointableHandler for StatefulHandler {
 impl<T: ?Sized + StatefulCheckpointable> CheckpointableSaver<T> for StatefulHandler {
     fn save(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -166,7 +171,7 @@ impl<T: ?Sized + StatefulCheckpointable> CheckpointableSaver<T> for StatefulHand
 impl<T: ?Sized + StatefulCheckpointable> CheckpointableLoader<&mut T> for StatefulHandler {
     type Output = ();
 
-    fn load(&self, directory: &CheckpointPath, checkpointable: &mut T) -> Result<(), CheckpointError> {
+    fn load(&self, directory: &FileSystemPath, checkpointable: &mut T) -> Result<(), CheckpointError> {
         let path = match *self {
             Self::Replicated => directory.clone(),
             Self::PerProcess { process_index, process_count } => {
@@ -204,7 +209,7 @@ impl<T: ?Sized + StatefulCheckpointable> CheckpointableLoader<&mut T> for Statef
 }
 
 /// Include the count because the same index can refer to a different shard when the number of processes changes.
-fn process_directory(directory: &CheckpointPath, index: usize, count: usize) -> CheckpointPath {
+fn process_directory(directory: &FileSystemPath, index: usize, count: usize) -> FileSystemPath {
     directory.join(format!("process-{index}-of-{count}"))
 }
 
@@ -217,10 +222,11 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
-    use crate::{Checkpointables, Context, LocalProcessBarrier, SaveOptions, load_checkpointable};
+    use ryft_core::FileSystemError;
 
     #[cfg(feature = "object-store")]
-    use crate::filesystems::objects::tests::test_object_store_root;
+    use crate::tests::test_object_store_root;
+    use crate::{Checkpointables, Context, LocalProcessBarrier, SaveOptions, load_checkpointable};
 
     use super::*;
 
@@ -229,11 +235,11 @@ mod tests {
     struct Counter(u64);
 
     impl StatefulCheckpointable for Counter {
-        fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-            directory.join("counter").write(self.0.to_string().as_bytes())
+        fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+            Ok(directory.join("counter").write(self.0.to_string().as_bytes())?)
         }
 
-        fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+        fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
             let bytes = directory.join("counter").read()?;
             let text = String::from_utf8_lossy(&bytes);
             self.0 = text.parse().map_err(|_| CheckpointError::InvalidFile {
@@ -256,7 +262,7 @@ mod tests {
     #[test]
     fn test_stateful_handler_save() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = StatefulHandler::Replicated;
         let primary = MultiprocessingOptions::new(1, 2).unwrap().with_primary_process(Some(1)).unwrap();
         let secondary = MultiprocessingOptions::new(0, 2).unwrap().with_primary_process(Some(1)).unwrap();
@@ -271,14 +277,15 @@ mod tests {
         let missing = directory.join("missing");
         assert!(matches!(
             handler.save(&missing, &Counter(8), &primary),
-            Err(CheckpointError::Io { path, .. }) if path == missing.join("counter").to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. }))
+                if path == missing.join("counter").to_string(),
         ));
     }
 
     #[test]
     fn test_stateful_handler_save_per_process() {
         let temporary = tempdir().unwrap();
-        let path = CheckpointPath::from(temporary.path().join("step"));
+        let path = FileSystemPath::from(temporary.path().join("step"));
         let barrier = Arc::new(LocalProcessBarrier::new(2));
 
         thread::scope(|scope| {
@@ -324,7 +331,7 @@ mod tests {
     #[test]
     fn test_stateful_handler_save_mismatched_process() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = StatefulHandler::PerProcess { process_index: 0, process_count: 2 };
 
         // A handler from a different context must not overwrite a peer's state.
@@ -362,12 +369,12 @@ mod tests {
         struct EmptyState;
 
         impl StatefulCheckpointable for EmptyState {
-            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+            fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
                 let _ = directory;
                 Ok(())
             }
 
-            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+            fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
                 let _ = directory;
                 Ok(())
             }
@@ -393,7 +400,7 @@ mod tests {
     #[test]
     fn test_stateful_handler_load() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = StatefulHandler::Replicated;
         handler.save(&directory, &Counter(7), &MultiprocessingOptions::default()).unwrap();
 
@@ -415,7 +422,7 @@ mod tests {
     #[test]
     fn test_stateful_handler_load_invalid_process_index() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let mut counter = Counter(12);
 
         // Even a readable directory cannot make an out-of-range process index valid.
@@ -444,7 +451,7 @@ mod tests {
     #[test]
     fn test_stateful_handler_load_changed_process_count() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let processes = MultiprocessingOptions::new(0, 2).unwrap();
         StatefulHandler::per_process(&processes).save(&directory, &Counter(7), &processes).unwrap();
 

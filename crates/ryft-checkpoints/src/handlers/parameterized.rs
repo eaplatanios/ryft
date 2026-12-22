@@ -30,18 +30,18 @@ use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
+use ryft_core::filesystems::read_buffer;
 use ryft_core::{
-    Array, ArrayAddressing, ArrayType, Parameter, ParameterError, ParameterPath, Parameterized, ParameterizedFamily,
-    Sharding, Typed,
+    Array, ArrayAddressing, ArrayType, FileSystemPath, MemoryBudget, Parameter, ParameterError, ParameterPath,
+    Parameterized, ParameterizedFamily, Sharding, TransferContext, Typed,
 };
 
-use crate::filesystems::read_buffer;
+use crate::contexts::CheckpointTransferContext;
 use crate::handlers::{CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver};
-use crate::memory::Budget;
 use crate::resizing::{conversion_bytes_per_element, read_elements};
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperationContext,
-    CheckpointPath, MultiprocessingOptions, ParameterMetadata, ParameterizedMetadata,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, MultiprocessingOptions,
+    ParameterMetadata, ParameterizedMetadata,
 };
 
 #[cfg(feature = "safetensors")]
@@ -83,7 +83,7 @@ pub trait ParameterHandler {
         &self,
         path: &ParameterPath,
         parameter: &'o Self::Parameter,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
     ) -> Result<Cow<'o, Array>, CheckpointError>;
 
     /// Takes ownership of the host `array` and converts it to the parameter at `path`. For example, a device handler
@@ -107,7 +107,7 @@ pub trait ParameterHandler {
     /// Returns a [`CheckpointError`] if converting, synchronizing, or writing the shards fails.
     fn save_shards(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         format: &dyn ArrayFormat,
         parameters: &[(ParameterMetadata, &Self::Parameter)],
         multiprocessing: &MultiprocessingOptions,
@@ -122,7 +122,7 @@ pub trait ParameterHandler {
     /// the conversion policy for all parameters before loading any of them.
     ///
     /// The default reads the array, converts its elements and layout as needed, then calls [`Self::deserialize`]. When
-    /// a conversion would exceed the [read limit](crate::MemoryLimits::with_read_bytes) of `context`, it converts
+    /// a conversion would exceed the [read limit](ryft_core::MemoryLimits::with_read_bytes) of `context`, it converts
     /// smaller chunks into the final buffer. A sharded handler can use [`ArrayCheckpoint::read_bytes`] to read only
     /// local shards.
     ///
@@ -138,7 +138,7 @@ pub trait ParameterHandler {
         name: &str,
         r#type: ArrayType,
         fill: Option<&Array>,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
     ) -> Result<Self::Parameter, CheckpointError> {
         let descriptor = resolve_array(checkpoint, name, path, &r#type, true, fill)?;
         let fill = fill.filter(|_| r#type.static_dimensions().as_deref() != Some(descriptor.shape()));
@@ -153,7 +153,7 @@ pub trait ParameterHandler {
 
         let bytes = count.saturating_mul(scratch);
         let decoding = checkpoint.read_scratch_bytes(name);
-        let limit = Budget::Read.limit(context).saturating_sub(decoding);
+        let limit = MemoryBudget::Read.limit(context).saturating_sub(decoding);
         if bytes > limit {
             let array = load_chunks(checkpoint, descriptor, addressing, fill, limit, decoding, context)?;
             return self.deserialize(path, array);
@@ -161,7 +161,7 @@ pub trait ParameterHandler {
 
         let array = {
             // Release the dense intermediate and its reservation before a custom handler starts deserializing.
-            let _reservation = Budget::Read.reserve_with_read_scratch(context, bytes, decoding)?;
+            let _reservation = MemoryBudget::Read.reserve_with_read_scratch(context, bytes, decoding)?;
 
             let mut ranges = std::iter::once(0..count);
             let data = read_elements(checkpoint, descriptor, &r#type, fill, count, &mut ranges, context)?;
@@ -195,7 +195,7 @@ impl ParameterHandler for HostArrayHandler {
         &self,
         path: &ParameterPath,
         array: &'o Array,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
     ) -> Result<Cow<'o, Array>, CheckpointError> {
         let _ = (path, context);
         Ok(Cow::Borrowed(array))
@@ -399,7 +399,7 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
     /// Resolves names and static shapes and checks that peers can enter the handler's collectives together.
     pub(crate) fn prepare_save<'o, T: Parameterized<H::Parameter>>(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpointable: &'o T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(Vec<(ParameterMetadata, &'o H::Parameter)>, Vec<ArraySpecification>), CheckpointError> {
@@ -462,7 +462,7 @@ impl<H: ParameterHandler> ParameterizedHandler<H> {
     /// Uses the final parameter names for layout choices while keeping staged array names local to the subtree.
     pub(crate) fn save_with_format<T: Parameterized<H::Parameter>>(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
         format: &dyn ArrayFormat,
@@ -519,7 +519,7 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
     #[inline]
     fn save(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -533,7 +533,7 @@ where
 {
     type Output = S::To<H::Parameter>;
 
-    fn load(&self, directory: &CheckpointPath, structure: S) -> Result<Self::Output, CheckpointError> {
+    fn load(&self, directory: &FileSystemPath, structure: S) -> Result<Self::Output, CheckpointError> {
         #[cfg(feature = "xla")]
         if let Some(broadcast) = directory.context().broadcast() {
             broadcast.check_request(directory, &format!("arrays {} {}", type_name::<H>(), self.format.name()))?;
@@ -624,7 +624,7 @@ impl<H: ParameterHandler> CheckpointableInspector for ParameterizedHandler<H> {
     /// Reads the saved parameter descriptions from `_METADATA` without opening the arrays. The result describes the
     /// original parameter paths and data types even if the handler renames or converts them on load.
     #[inline]
-    fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError> {
+    fn metadata(&self, directory: &FileSystemPath) -> Result<Self::Metadata, CheckpointError> {
         ParameterizedMetadata::read(directory)
     }
 }
@@ -679,7 +679,7 @@ fn load_chunks(
     fill: Option<&Array>,
     limit: usize,
     decoding: usize,
-    context: &CheckpointOperationContext,
+    context: &TransferContext,
 ) -> Result<Array, CheckpointError> {
     let target_width = addressing.element_byte_width();
     let scratch =
@@ -688,7 +688,7 @@ fn load_chunks(
     let size = (limit / scratch).max(1).min(count);
 
     // Hold space for one source chunk and its conversion throughout the loop. The final array has its own storage.
-    let _reservation = Budget::Read.reserve_with_read_scratch(context, size * scratch, decoding)?;
+    let _reservation = MemoryBudget::Read.reserve_with_read_scratch(context, size * scratch, decoding)?;
 
     let mut storage = read_buffer(descriptor.name(), addressing.storage_byte_len())?;
     for start in (0..count).step_by(size) {
@@ -771,17 +771,19 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
-    use ryft_core::{DataType, DimensionBounds, DimensionVariable, Layout, Memory, Shape, StridedLayout, bf16};
+    use ryft_core::{
+        DataType, DimensionBounds, DimensionVariable, Layout, Memory, MemoryLimits, Shape, StridedLayout, bf16,
+    };
 
+    use crate::LocalProcessBarrier;
     use crate::formats::tests::TestFormat;
-    use crate::{LocalProcessBarrier, MemoryLimits};
 
     #[cfg(feature = "zarr")]
     use crate::ZarrFormat;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
-    use crate::filesystems::objects::tests::test_object_store_root;
-    #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::metadata::PARAMETERIZED_METADATA_FILE_NAME;
+    #[cfg(all(feature = "safetensors", feature = "object-store"))]
+    use crate::tests::test_object_store_root;
 
     use super::*;
 
@@ -816,7 +818,7 @@ mod tests {
             &self,
             path: &ParameterPath,
             values: &'o Values,
-            context: &CheckpointOperationContext,
+            context: &TransferContext,
         ) -> Result<Cow<'o, Array>, CheckpointError> {
             let _ = (path, context);
             Ok(Cow::Owned(Array::from_elements(values.0.clone(), &values.1)?))
@@ -845,7 +847,7 @@ mod tests {
     }
 
     /// Saves [`test_state`] into `directory` with the [`TestFormat`].
-    fn save_test_state(directory: &CheckpointPath) {
+    fn save_test_state(directory: &FileSystemPath) {
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
         handler.save(directory, &test_state(), &MultiprocessingOptions::default()).unwrap();
     }
@@ -869,7 +871,7 @@ mod tests {
         let path = ParameterPath::root();
         let array = Array::scalar(7u8).unwrap();
         assert!(matches!(
-            HostArrayHandler.serialize(&path, &array, &CheckpointOperationContext::default()),
+            HostArrayHandler.serialize(&path, &array, &TransferContext::default()),
             Ok(Cow::Borrowed(value)) if ptr::eq(value, &array),
         ));
     }
@@ -883,11 +885,11 @@ mod tests {
     #[test]
     fn test_host_array_handler_load_parameter() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         save_test_state(&directory);
         let checkpoint = TestFormat.open(&directory).unwrap();
         let path = ParameterPath::root().field("weight");
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
 
         // A direct call permits conversion and applies the requested placement without an explicit layout.
         let target = ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: true });
@@ -911,7 +913,7 @@ mod tests {
     #[test]
     fn test_host_array_handler_load_parameter_memory_limit() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let values = Array::vector(vec![1i32, -2, 3, 4, 5]).unwrap();
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
         handler.save(&directory, &values, &MultiprocessingOptions::default()).unwrap();
@@ -920,7 +922,7 @@ mod tests {
         let target = ArrayType::new_static(DataType::I16, [5]);
 
         // Two source elements and their converted values fit together. The last chunk has just one element.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(12));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(12));
         let dense = HostArrayHandler
             .load_parameter(&path, checkpoint.as_ref(), "$", target.clone(), None, &context)
             .unwrap();
@@ -931,10 +933,10 @@ mod tests {
             .load_parameter(&path, checkpoint.as_ref(), "$", reversed.clone(), None, &context)
             .unwrap();
         assert_eq!(array, Array::from_elements(reversed, &[1i16, -2, 3, 4, 5]).unwrap());
-        assert_eq!(Budget::Read.limit(&context), 12);
+        assert_eq!(MemoryBudget::Read.limit(&context), 12);
 
         // The final host allocation is exempt. Converting even one element still requires both encodings.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(5));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(5));
         let original = values.r#type().into_owned();
         assert_eq!(
             HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", original, None, &context),
@@ -943,7 +945,7 @@ mod tests {
         assert!(matches!(
             HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$", target, None, &context),
             Err(CheckpointError::InvalidArgument { message })
-                if message == "the checkpoint buffer needs 6 bytes but its limit allows 5",
+                if message == "the buffer needs 6 bytes but its limit allows 5",
         ));
     }
 
@@ -951,7 +953,7 @@ mod tests {
     #[test]
     fn test_host_array_handler_load_parameter_read_scratch() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
+        let directory = FileSystemPath::local(temporary.path());
         let values = Array::vector(vec![1i32, -2, 3, 4, 5]).unwrap();
         let format = ZarrFormat::new().with_chunk_shape("$", [2]).with_shard_shape("$", [4]);
         let specification = ArraySpecification::new("$", values.r#type().into_owned());
@@ -959,28 +961,28 @@ mod tests {
 
         // The source fits on its own, but decoding a shard leaves room to convert just two elements at a time.
         let scratch = format.open(&directory).unwrap().read_scratch_bytes("$");
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(scratch + 12));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(scratch + 12));
         let checkpoint = format.open(&directory.with_context(&context)).unwrap();
         let target = ArrayType::new_static(DataType::I16, [5]);
         assert_eq!(
             HostArrayHandler.load_parameter(&ParameterPath::root(), checkpoint.as_ref(), "$", target, None, &context),
             Ok(Array::vector(vec![1i16, -2, 3, 4, 5]).unwrap()),
         );
-        assert_eq!(Budget::Read.limit(&context), scratch + 12);
+        assert_eq!(MemoryBudget::Read.limit(&context), scratch + 12);
     }
 
     #[cfg(feature = "zarr")]
     #[test]
     fn test_host_array_handler_load_parameter_empty_source() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
+        let directory = FileSystemPath::local(temporary.path());
         let empty = Array::vector(Vec::<u8>::new()).unwrap();
         let format = ZarrFormat::new().with_shard_shape("$", [8]);
         let specification = ArraySpecification::new("$", empty.r#type().into_owned());
         format.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&empty))).unwrap();
 
         // Leave room for conversion and the padding flags, but no index or chunk data.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(8));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(8));
         let checkpoint = format.open(&directory.with_context(&context)).unwrap();
         let target = ArrayType::new_static(DataType::I32, [4]);
         let fill = Array::scalar(-1i32).unwrap();
@@ -1102,7 +1104,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_save() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let options = ParameterizedOptions::new().with_prefix("$.9");
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat)).with_options(options);
         assert_eq!(handler.save(&directory, &test_state(), &MultiprocessingOptions::new(0, 2).unwrap()), Ok(()));
@@ -1136,7 +1138,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_save_shared_validation() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let barrier = Arc::new(LocalProcessBarrier::new(2));
         let [primary, peer] = [0, 1].map(|index| {
             MultiprocessingOptions::new(index, 2)
@@ -1200,7 +1202,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_save_dynamic_shape() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = ParameterizedHandler::new(ValuesHandler, Arc::new(TestFormat));
         let size = DimensionVariable::new("n", DimensionBounds::unbounded());
         let state = [
@@ -1222,7 +1224,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_save_duplicate_paths() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
         let mut state = BTreeMap::from([
             (Key("a"), BTreeMap::from([(Key("b][c"), Array::scalar(7u8).unwrap())])),
@@ -1250,7 +1252,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         save_test_state(&directory);
 
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
@@ -1274,7 +1276,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_duplicate_paths() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         save_test_state(&directory);
 
         // A custom mapping can share an array between distinct parameters, but the original paths must be unique.
@@ -1296,7 +1298,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_layout() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
         let r#type = ArrayType::new_static(DataType::U8, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![2])));
         let state = Array::new(r#type.clone(), vec![10, 0, 20]).unwrap();
@@ -1313,7 +1315,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_mismatch() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         save_test_state(&directory);
 
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
@@ -1355,7 +1357,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_names() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         save_test_state(&directory);
 
         let state = test_state();
@@ -1385,7 +1387,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_prefix() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         save_test_state(&directory);
         let state = test_state();
 
@@ -1413,7 +1415,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_data_type_conversion() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         save_test_state(&directory);
 
         let options = ParameterizedOptions::new().with_partial_load(true).with_prefix("$.0");
@@ -1447,7 +1449,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_shape_adjustment() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
         let table = Array::matrix(2, 3, vec![1i8, 2, 3, 4, 5, 6]).unwrap();
         handler
@@ -1474,19 +1476,19 @@ mod tests {
 
         // The limit fits one stored byte, one padding flag and one converted element. The explicit layout
         // reverses the columns and leaves a gap between rows.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(6));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(6));
         let target = tall.with_layout(Layout::Strided(StridedLayout::new(vec![12, -4])));
         assert_eq!(
             handler.load(&directory.with_context(&context), target.clone()),
             Ok(Array::from_elements(target, &[1f32, 2.0, 4.0, 5.0, 0.5, 0.5]).unwrap()),
         );
-        assert_eq!(Budget::Read.limit(&context), 6);
+        assert_eq!(MemoryBudget::Read.limit(&context), 6);
     }
 
     #[test]
     fn test_parameterized_handler_load_shape_adjustment_fn() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
         handler
             .save(&directory, &Array::vector(vec![1f32]).unwrap(), &MultiprocessingOptions::default())
@@ -1534,7 +1536,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_shape_adjustment_empty_arrays() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let options = ParameterizedOptions::new().with_shape_adjustment(Array::scalar(-1i32).unwrap());
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat)).with_options(options);
         let scalar = Array::scalar(7u8).unwrap();
@@ -1556,7 +1558,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_shape_adjustment_errors() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         save_test_state(&directory);
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
         let options = ParameterizedOptions::new().with_partial_load(true).with_prefix("$.0");
@@ -1596,7 +1598,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_load_custom_parameter() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let handler = ParameterizedHandler::new(ValuesHandler, Arc::new(TestFormat));
         let first = ArrayType::new_static(DataType::F32, [2]);
         let second = ArrayType::new_static(DataType::F32, [1]);
@@ -1609,7 +1611,7 @@ mod tests {
     #[test]
     fn test_parameterized_handler_metadata() {
         let temporary = tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let metadata = ParameterizedMetadata::new(
             "other",
             vec![ParameterMetadata::new(ParameterPath::root(), DataType::F32, [2])],

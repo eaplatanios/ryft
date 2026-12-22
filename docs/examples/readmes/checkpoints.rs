@@ -1,9 +1,8 @@
 // ANCHOR: imports
 use ryft::checkpoints::{
-    CheckpointError, CheckpointPath, Context, SaveOptions,
-    StatefulCheckpointable,
+    CheckpointError, Context, SaveOptions, StatefulCheckpointable,
 };
-use ryft::{Array, Checkpointable, Parameter, Parameterized};
+use ryft::{Array, Checkpointable, FileSystemPath, Parameter, Parameterized};
 // ANCHOR_END: imports
 
 // ANCHOR: state
@@ -25,13 +24,15 @@ struct Loader {
 }
 
 impl StatefulCheckpointable for Loader {
-    fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-        directory.join("cursor").write(&self.cursor)
+    fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+        directory.join("cursor").write(&self.cursor)?;
+
+        Ok(())
     }
 
     fn load(
         &mut self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
     ) -> Result<(), CheckpointError> {
         self.cursor = directory.join("cursor").read()?;
 

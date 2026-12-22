@@ -31,29 +31,23 @@ ryft-core.workspace = true
 ryft-macros.workspace = true
 ryft-pjrt = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
-object_store = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
-
-# Apple platforms synchronize files with a plain `fsync`, which the standard library does not expose there.
-[target.'cfg(target_vendor = "apple")'.dependencies]
-libc.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
+object_store.workspace = true
 pretty_assertions.workspace = true
 tempfile.workspace = true
 
 [features]
 default = ["safetensors"]
 safetensors = []
-object-store = ["dep:futures-util", "dep:object_store", "dep:tokio"]
+object-store = ["ryft-core/object-store"]
 zarr = []
 zstd = ["zarr", "dep:zstd"]
 xla = ["dep:hex", "dep:ryft-pjrt", "dep:ryft-xla"]

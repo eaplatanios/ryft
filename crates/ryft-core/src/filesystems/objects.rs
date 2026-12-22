@@ -1,17 +1,17 @@
-//! Use [`ObjectStoreFileSystem`] to save and load checkpoints through an [`ObjectStore`]. Enable `object-store` on
-//! `ryft-checkpoints` and the feature for your provider on [`object_store`] (e.g., `aws` for Amazon S3, `gcp` for
-//! Google Cloud Storage or `azure` for Azure Blob Storage).
+//! Use [`ObjectStoreFileSystem`] to read and write files through an [`ObjectStore`]. Enable the `object-store` feature
+//! and the feature for your provider on [`object_store`] (e.g., `aws` for Amazon S3, `gcp` for Google Cloud Storage or
+//! `azure` for Azure Blob Storage).
 //!
 //! # Paths and Publication
 //!
-//! Each file becomes one object. [`ObjectStoreFileSystem::with_prefix`] lets you keep a run under a key
-//! such as `team/checkpoints`. Each path component adds one percent-encoded segment, so `run/a%b` becomes
-//! `team/checkpoints/run/a%25b`. Listings decode names and skip keys that cannot be reopened as a single child.
+//! Each file becomes one object. [`ObjectStoreFileSystem::with_prefix`] lets you keep a run under a key such as
+//! `team/runs`. Each path component adds one percent-encoded segment, so `1/a%b` becomes `team/runs/1/a%25b`. Listings
+//! decode names and skip keys that cannot be reopened as a single child.
 //!
 //! Creating a directory only checks the path. The root always exists. For other paths, [`FileSystem::is_directory`]
-//! stops at the first object below the prefix. [`FileSystem::list`] returns only immediate children. For staged
-//! saves and edits, [`ListingMode::Strict`] rejects keys that cannot round-trip through a child name and
-//! objects that share a key with a directory. This keeps copies from silently dropping files.
+//! stops at the first object below the prefix. [`FileSystem::list`] returns only immediate children. With
+//! [`ListingMode::Strict`], it rejects keys that cannot round-trip through a child name and objects that share a key
+//! with a directory. This keeps copies from silently dropping files.
 //!
 //! Before removing or renaming a path, Ryft checks for an object at that exact key and collects all descendant keys,
 //! including those that listings skip. A failed listing leaves the store untouched. Ryft passes the keys to the store
@@ -20,13 +20,12 @@
 //! A rename copies several objects concurrently and deletes the originals only after every copy succeeds.
 //! A failed copy can leave a partial destination, and a failed deletion can leave part of the source behind.
 //!
-//! Because a rename spans many requests, Ryft publishes checkpoints with
-//! [`PublicationMode::CommitFile`](crate::PublicationMode::CommitFile). Readers skip unfinished checkpoints
-//! even if individual files are already visible.
+//! Because a rename spans many requests, readers can see part of it. To publish a directory, write its files in place
+//! and add a marker file last. Readers can then skip a directory without the marker even if other files are already
+//! visible.
 //!
-//! Editing a published checkpoint requires conditional writes. [`FileSystem::compare_and_swap`] passes the version
-//! and `ETag` from the same response that supplied the old metadata. If the provider cannot enforce that condition,
-//! the edit fails.
+//! [`FileSystem::compare_and_swap`] passes the version and `ETag` from the same response that supplied the current
+//! bytes. If the provider cannot enforce that condition, the write fails.
 //!
 //! Ryft compares storage handles and key prefixes to detect nested destinations. For separate clients of one store,
 //! set the same [storage identifier](ObjectStoreFileSystem::with_storage_id) on both views.
@@ -38,9 +37,9 @@
 //! once. As soon as one request finishes, the next can start. Use [`ObjectStoreFileSystem::with_concurrency`] to set
 //! the limit. Each call has its own limit, even when several calls share the same store.
 //!
-//! A checkpoint path can combine nearby ranges when the cost of another request outweighs the cost of fetching a few
-//! extra bytes. Set [`ObjectStoreFileSystem::with_maximum_extra_read_bytes`] to limit the total size of the gaps it can
-//! read in one call. Leave it at zero for sparse reads.
+//! A [`FileSystemPath`](crate::filesystems::FileSystemPath) can combine nearby ranges when the cost of another request
+//! outweighs the cost of fetching a few extra bytes. Set [`ObjectStoreFileSystem::with_maximum_extra_read_bytes`] to
+//! limit the total size of the gaps it can read in one call. Leave it at zero for sparse reads.
 //!
 //! # Completing an Upload
 //!
@@ -48,20 +47,20 @@
 //! For a larger file, the writer starts a [`MultipartUpload`] and waits for each part before buffering the next.
 //! Only `finish` publishes the object. Dropping an unfinished writer attempts to abort any multipart upload.
 //!
-//! A [write budget](crate::MemoryLimits) limits the writer's part size to half the budget, leaving room for a
-//! concurrent transfer or layout conversion. Writing a file in one call uses its existing source bytes and can use the
-//! remaining budget for one part. Choose a budget that allows the provider's minimum part size. For example, a store
-//! with a 5 MiB minimum needs a budget of at least 10 MiB for streamed multipart uploads. Encoding a storage object
-//! can require additional space while the input buffer and upload are both live.
+//! A [write budget](crate::filesystems::memory::MemoryLimits) limits the writer's part size to half the budget, leaving
+//! room for a concurrent transfer or layout conversion. Writing a file in one call uses its existing source bytes and
+//! can use the remaining budget for one part. Choose a budget that allows the provider's minimum part size. For
+//! example, a store with a 5 MiB minimum needs a budget of at least 10 MiB for streamed multipart uploads. Encoding a
+//! storage object can require additional space while the input buffer and upload are both live.
 //!
 //! # Calling From Async Code
 //!
 //! [`FileSystem`] calls are synchronous. The file system drives the asynchronous object store on a private
 //! single-threaded [Tokio](https://tokio.rs) runtime shared with its writers. Each operation enters that runtime at
 //! most once, even when it needs several requests. Inside another Tokio runtime, one scoped helper thread runs the
-//! whole operation to avoid nesting blocking runtime calls, which could panic. The caller waits for that thread.
-//! In async code, move checkpointing to a blocking task so other tasks can keep running. A panic while polling
-//! the operation becomes [`CheckpointError::WorkerPanicked`] on either thread.
+//! whole operation to avoid nesting blocking runtime calls, which could panic. The caller waits for that thread. In
+//! async code, move file system calls to a blocking task so other tasks can keep running. A panic while polling the
+//! operation becomes [`FileSystemError::WorkerPanicked`] on either thread.
 
 use std::fmt::{Debug, Formatter};
 use std::io::Write;
@@ -78,16 +77,16 @@ use object_store::{
 };
 use tokio::runtime::{Builder, Handle, Runtime};
 
+use crate::filesystems::memory::{MemoryBudget, MemoryReservation};
+use crate::filesystems::transfers::TransferContext;
 use crate::filesystems::{
-    DirectoryEntry, FileSystem, FileWriter, ListingMode, StorageLocation, buffer_range, read_ranges, validate_range,
-    validate_read_length,
+    DirectoryEntry, FileSystem, FileSystemError, FileWriter, ListingMode, StorageLocation, buffer_range, read_ranges,
+    validate_range, validate_read_length,
 };
-use crate::memory::{Budget, Reservation};
-use crate::{CheckpointError, CheckpointOperationContext};
 
 /// Adapts an [`ObjectStore`] to [`FileSystem`]. Clones share the store and runtime but can use different key prefixes
-/// and concurrency limits. See the [module documentation](self) for how paths map to keys, how readers recognize a
-/// complete checkpoint and when calls block.
+/// and concurrency limits. See the [module documentation](self) for how paths map to keys, how to publish a directory
+/// and when calls block.
 #[derive(Clone)]
 pub struct ObjectStoreFileSystem {
     /// Shared client for all object requests, including uploads that outlive the original file system handle.
@@ -96,13 +95,13 @@ pub struct ObjectStoreFileSystem {
     /// Identifies the store across clients that do not share an allocation.
     storage_id: Option<Arc<str>>,
 
-    /// Base key for checkpoint paths. Defaults to the store root.
+    /// Base key for all paths. Defaults to the store root.
     prefix: ObjectPath,
 
     /// Maximum number of simultaneous range reads per batch or object copies per rename.
     concurrency: usize,
 
-    /// Total size of the gaps a checkpoint path can include in a single gather.
+    /// Total size of the gaps a path can include in a single gather.
     maximum_extra_read_bytes: usize,
 
     /// Clones and writers share this runtime. The last owner takes it during shutdown.
@@ -114,12 +113,12 @@ impl ObjectStoreFileSystem {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the runtime cannot be created.
-    pub fn new(store: Arc<dyn ObjectStore>) -> Result<Self, CheckpointError> {
+    /// Returns [`FileSystemError::Io`] if the runtime cannot be created.
+    pub fn new(store: Arc<dyn ObjectStore>) -> Result<Self, FileSystemError> {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|error| CheckpointError::Io { path: store.to_string(), message: error.to_string() })?;
+            .map_err(|error| FileSystemError::Io { path: store.to_string(), message: error.to_string() })?;
         Ok(Self {
             store,
             storage_id: None,
@@ -142,14 +141,14 @@ impl ObjectStoreFileSystem {
         self
     }
 
-    /// Replaces the key prefix. For example, with prefix `team/checkpoints`, writing `run/1/state` creates the object
-    /// `team/checkpoints/run/1/state`.
+    /// Replaces the key prefix. For example, with prefix `team/runs`, writing `1/state` creates the object
+    /// `team/runs/1/state`.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] for an invalid key prefix, such as `a//b` with an empty segment.
-    pub fn with_prefix(mut self, prefix: &str) -> Result<Self, CheckpointError> {
-        self.prefix = ObjectPath::parse(prefix).map_err(|error| CheckpointError::InvalidArgument {
+    /// Returns [`FileSystemError::InvalidArgument`] for an invalid key prefix, such as `a//b` with an empty segment.
+    pub fn with_prefix(mut self, prefix: &str) -> Result<Self, FileSystemError> {
+        self.prefix = ObjectPath::parse(prefix).map_err(|error| FileSystemError::InvalidArgument {
             message: format!("`{prefix}` is not a valid object key prefix: {error}"),
         })?;
         Ok(self)
@@ -164,12 +163,12 @@ impl ObjectStoreFileSystem {
         self
     }
 
-    /// Lets a checkpoint path fetch up to `bytes` in gaps between successive ranges in a single
-    /// [`read_ranges_into`](crate::CheckpointPath::read_ranges_into) call. For example, a limit of two lets it read
-    /// `0..4` and `6..10` in one request for `0..10`. The default of zero reads only the requested bytes.
+    /// Lets a path fetch up to `bytes` in gaps between successive ranges in a single
+    /// [`read_ranges_into`](crate::filesystems::FileSystemPath::read_ranges_into) call. For example, a limit of two
+    /// lets it read `0..4` and `6..10` in one request for `0..10`. The default of zero reads only the requested bytes.
     ///
-    /// The combined buffer counts against the [read budget](crate::MemoryLimits). When space is tight, the reader
-    /// can combine fewer ranges or read directly into the destination.
+    /// The combined buffer counts against the [read budget](crate::filesystems::memory::MemoryLimits). When space is
+    /// tight, the reader can combine fewer ranges or read directly into the destination.
     #[inline]
     pub fn with_maximum_extra_read_bytes(mut self, bytes: usize) -> Self {
         self.maximum_extra_read_bytes = bytes;
@@ -196,7 +195,7 @@ impl ObjectStoreFileSystem {
 
     /// Appends one encoded segment to the prefix per normal path component. Ignore the root and `.` so that an absolute
     /// path still starts below the prefix. Reject `..`, platform prefixes and names that are not valid Unicode.
-    fn key(&self, path: &Path) -> Result<ObjectPath, CheckpointError> {
+    fn key(&self, path: &Path) -> Result<ObjectPath, FileSystemError> {
         let mut key = self.prefix.clone();
         for component in path.components() {
             match component {
@@ -237,7 +236,7 @@ impl ObjectStoreFileSystem {
 
     /// Collects raw keys before removal or rename so a listing error leaves the store untouched. An object such as
     /// `run` can coexist with `run/state`, but the recursive listing only returns descendants.
-    async fn keys_for_path(&self, path: &Path, key: &ObjectPath) -> Result<Vec<ObjectPath>, CheckpointError> {
+    async fn keys_for_path(&self, path: &Path, key: &ObjectPath) -> Result<Vec<ObjectPath>, FileSystemError> {
         let prefix = (!key.is_root()).then_some(key);
         let descendants = self.store.list(prefix).map_ok(|object| object.location).try_collect::<Vec<_>>();
 
@@ -257,7 +256,7 @@ impl ObjectStoreFileSystem {
     }
 
     /// Lets the store batch deletes and checks every result without collecting the returned keys.
-    async fn delete_keys(&self, path: &Path, keys: Vec<ObjectPath>) -> Result<(), CheckpointError> {
+    async fn delete_keys(&self, path: &Path, keys: Vec<ObjectPath>) -> Result<(), FileSystemError> {
         let keys = stream::iter(keys.into_iter().map(Ok)).boxed();
         self.store
             .delete_stream(keys)
@@ -268,7 +267,7 @@ impl ObjectStoreFileSystem {
     }
 
     /// Checks an empty range against the object size because the store rejects empty requests.
-    async fn validate_empty_range(&self, path: &Path, key: &ObjectPath, offset: u64) -> Result<(), CheckpointError> {
+    async fn validate_empty_range(&self, path: &Path, key: &ObjectPath, offset: u64) -> Result<(), FileSystemError> {
         let size = self.store.head(key).await.map_err(|error| self.error(path, error))?.size;
         if offset > size {
             return Err(
@@ -285,8 +284,8 @@ impl ObjectStoreFileSystem {
         key: &ObjectPath,
         range: Range<u64>,
         buffer: &mut [u8],
-        context: &CheckpointOperationContext,
-    ) -> Result<(), CheckpointError> {
+        context: &TransferContext,
+    ) -> Result<(), FileSystemError> {
         context.validate_not_canceled()?;
         if buffer.is_empty() {
             return self.validate_empty_range(path, key, range.start).await;
@@ -314,8 +313,8 @@ impl ObjectStoreFileSystem {
     /// the two runtimes never nest on one thread.
     fn block_on<T: Send>(
         &self,
-        future: impl Future<Output = Result<T, CheckpointError>> + Send,
-    ) -> Result<T, CheckpointError> {
+        future: impl Future<Output = Result<T, FileSystemError>> + Send,
+    ) -> Result<T, FileSystemError> {
         let runtime = self.runtime.as_ref().unwrap();
         let result = if Handle::try_current().is_ok() {
             std::thread::scope(|scope| scope.spawn(|| runtime.block_on(future)).join())
@@ -324,12 +323,12 @@ impl ObjectStoreFileSystem {
             // the caller's buffer, just as it can on any other storage failure.
             catch_unwind(AssertUnwindSafe(|| runtime.block_on(future)))
         };
-        result.map_err(CheckpointError::from_worker_panic).flatten()
+        result.map_err(FileSystemError::from_worker_panic).flatten()
     }
 
-    /// Attaches `path` to a storage failure as [`CheckpointError::Io`].
-    fn error<M: ToString>(&self, path: &Path, message: M) -> CheckpointError {
-        CheckpointError::Io { path: path.display().to_string(), message: message.to_string() }
+    /// Attaches `path` to a storage failure as [`FileSystemError::Io`].
+    fn error<M: ToString>(&self, path: &Path, message: M) -> FileSystemError {
+        FileSystemError::Io { path: path.display().to_string(), message: message.to_string() }
     }
 }
 
@@ -368,7 +367,7 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     #[inline]
-    fn storage_location(&self, path: &Path) -> Result<StorageLocation, CheckpointError> {
+    fn storage_location(&self, path: &Path) -> Result<StorageLocation, FileSystemError> {
         let location = StorageLocation::new(self.store.clone(), self.key(path)?.as_ref());
         Ok(match &self.storage_id {
             Some(id) => location.with_storage_id(id.clone()),
@@ -376,21 +375,21 @@ impl FileSystem for ObjectStoreFileSystem {
         })
     }
 
-    fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
+    fn exists(&self, path: &Path) -> Result<bool, FileSystemError> {
         let key = self.key(path)?;
         self.block_on(async { self.path_exists(&key).await.map_err(|error| self.error(path, error)) })
     }
 
-    fn is_directory(&self, path: &Path) -> Result<bool, CheckpointError> {
+    fn is_directory(&self, path: &Path) -> Result<bool, FileSystemError> {
         let key = self.key(path)?;
         self.block_on(async { self.directory_exists(&key).await.map_err(|error| self.error(path, error)) })
     }
 
-    fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, CheckpointError> {
+    fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, FileSystemError> {
         let key = self.key(path)?;
         let listing = self.block_on(async {
             if mode == ListingMode::Strict && self.object_exists(&key).await.map_err(|error| self.error(path, error))? {
-                return Err(CheckpointError::InvalidFile {
+                return Err(FileSystemError::InvalidFile {
                     path: path.display().to_string(),
                     message: "an object and a directory share the same key".to_string(),
                 });
@@ -417,7 +416,7 @@ impl FileSystem for ObjectStoreFileSystem {
                 Some(name) => children.push(DirectoryEntry::new(name, size)),
                 None if mode == ListingMode::Discovery => continue,
                 None => {
-                    return Err(CheckpointError::InvalidFile {
+                    return Err(FileSystemError::InvalidFile {
                         path: path.display().to_string(),
                         message: "an object key cannot be represented as a child name".to_string(),
                     });
@@ -431,7 +430,7 @@ impl FileSystem for ObjectStoreFileSystem {
             ListingMode::Discovery => children.dedup_by(|left, right| left.name() == right.name()),
             ListingMode::Strict => {
                 if let Some(pair) = children.windows(2).find(|pair| pair[0].name() == pair[1].name()) {
-                    return Err(CheckpointError::InvalidFile {
+                    return Err(FileSystemError::InvalidFile {
                         path: path.join(pair[0].name()).display().to_string(),
                         message: "an object and a directory share the same key".to_string(),
                     });
@@ -442,12 +441,12 @@ impl FileSystem for ObjectStoreFileSystem {
         Ok(children)
     }
 
-    fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
+    fn create_directory(&self, path: &Path) -> Result<(), FileSystemError> {
         // Validate the path even though only a later write can create the prefix in the store.
         self.key(path).map(|_| ())
     }
 
-    fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
+    fn remove(&self, path: &Path) -> Result<(), FileSystemError> {
         let key = self.key(path)?;
         self.block_on(async {
             let keys = self.keys_for_path(path, &key).await?;
@@ -455,7 +454,7 @@ impl FileSystem for ObjectStoreFileSystem {
         })
     }
 
-    fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FileSystemError> {
         let from_key = self.key(from)?;
         let to_key = self.key(to)?;
         self.block_on(async {
@@ -477,7 +476,7 @@ impl FileSystem for ObjectStoreFileSystem {
         })
     }
 
-    fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {
+    fn read(&self, path: &Path) -> Result<Vec<u8>, FileSystemError> {
         let key = self.key(path)?;
         self.block_on(async {
             let response = self.store.get(&key).await.map_err(|error| self.error(path, error))?;
@@ -486,7 +485,7 @@ impl FileSystem for ObjectStoreFileSystem {
         })
     }
 
-    fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
+    fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, FileSystemError> {
         let length = validate_range(path, &range)?;
         let key = self.key(path)?;
 
@@ -506,8 +505,8 @@ impl FileSystem for ObjectStoreFileSystem {
         path: &Path,
         offset: u64,
         buffer: &mut [u8],
-        context: &CheckpointOperationContext,
-    ) -> Result<(), CheckpointError> {
+        context: &TransferContext,
+    ) -> Result<(), FileSystemError> {
         let range = buffer_range(path, offset, buffer.len())?;
         let key = self.key(path)?;
         self.block_on(self.read_into(path, &key, range, buffer, context))
@@ -518,8 +517,8 @@ impl FileSystem for ObjectStoreFileSystem {
         path: &Path,
         ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
         buffer: &mut [u8],
-        context: &CheckpointOperationContext,
-    ) -> Result<(), CheckpointError> {
+        context: &TransferContext,
+    ) -> Result<(), FileSystemError> {
         let key = self.key(path)?;
         let requests = stream::iter(read_ranges(path, ranges, buffer))
             .try_for_each_concurrent(self.concurrency, |(range, bytes)| {
@@ -528,17 +527,17 @@ impl FileSystem for ObjectStoreFileSystem {
         self.block_on(requests)
     }
 
-    fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
+    fn size(&self, path: &Path) -> Result<u64, FileSystemError> {
         let key = self.key(path)?;
         self.block_on(async { Ok(self.store.head(&key).await.map_err(|error| self.error(path, error))?.size) })
     }
 
-    fn write(&self, path: &Path, bytes: &[u8], context: &CheckpointOperationContext) -> Result<(), CheckpointError> {
+    fn write(&self, path: &Path, bytes: &[u8], context: &TransferContext) -> Result<(), FileSystemError> {
         let key = self.key(path)?;
-        let part_size = Budget::Write.limit(context).clamp(1, ObjectWriter::PART_BYTE_SIZE);
+        let part_size = MemoryBudget::Write.limit(context).clamp(1, ObjectWriter::PART_BYTE_SIZE);
 
         // Each upload copies at most one part at a time. Hold that space until the last request finishes.
-        let reservation = Budget::Write.reserve(context, bytes.len().min(part_size))?;
+        let reservation = MemoryBudget::Write.reserve(context, bytes.len().min(part_size))?;
         self.block_on(async {
             if bytes.len() <= part_size {
                 return self
@@ -564,19 +563,19 @@ impl FileSystem for ObjectStoreFileSystem {
         path: &Path,
         expected: Option<&[u8]>,
         replacement: &[u8],
-    ) -> Result<(), CheckpointError> {
+    ) -> Result<(), FileSystemError> {
         let key = self.key(path)?;
         self.block_on(async {
             let mode = if let Some(expected) = expected {
                 let mut response = self.store.get(&key).await.map_err(|error| match error {
-                    ObjectStoreError::NotFound { .. } => CheckpointError::Conflict { path: path.display().to_string() },
+                    ObjectStoreError::NotFound { .. } => FileSystemError::Conflict { path: path.display().to_string() },
                     error => self.error(path, error),
                 })?;
 
                 let version =
                     UpdateVersion { e_tag: response.meta.e_tag.take(), version: response.meta.version.take() };
                 if version.e_tag.is_none() && version.version.is_none() {
-                    return Err(CheckpointError::Unsupported {
+                    return Err(FileSystemError::Unsupported {
                         path: path.display().to_string(),
                         message: "the object store returned neither an ETag nor a version".to_string(),
                     });
@@ -585,7 +584,7 @@ impl FileSystem for ObjectStoreFileSystem {
                 if response.meta.size != expected.len() as u64
                     || response.bytes().await.map_err(|error| self.error(path, error))?.as_ref() != expected
                 {
-                    return Err(CheckpointError::Conflict { path: path.display().to_string() });
+                    return Err(FileSystemError::Conflict { path: path.display().to_string() });
                 }
 
                 PutMode::Update(version)
@@ -599,32 +598,28 @@ impl FileSystem for ObjectStoreFileSystem {
                 .map(drop)
                 .map_err(|error| match error {
                     ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. } => {
-                        CheckpointError::Conflict { path: path.display().to_string() }
+                        FileSystemError::Conflict { path: path.display().to_string() }
                     }
                     ObjectStoreError::NotFound { .. } if expected.is_some() => {
-                        CheckpointError::Conflict { path: path.display().to_string() }
+                        FileSystemError::Conflict { path: path.display().to_string() }
                     }
                     ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. } => {
-                        CheckpointError::Unsupported { path: path.display().to_string(), message: error.to_string() }
+                        FileSystemError::Unsupported { path: path.display().to_string(), message: error.to_string() }
                     }
                     error => self.error(path, error),
                 })
         })
     }
 
-    fn writer(
-        &self,
-        path: &Path,
-        context: &CheckpointOperationContext,
-    ) -> Result<Box<dyn FileWriter>, CheckpointError> {
-        let part_size = Budget::Write
+    fn writer(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn FileWriter>, FileSystemError> {
+        let part_size = MemoryBudget::Write
             .capacity(context)
             .div_ceil(2)
-            .min(Budget::Write.limit(context))
+            .min(MemoryBudget::Write.limit(context))
             .clamp(1, ObjectWriter::PART_BYTE_SIZE);
 
         // The writer keeps one part buffered between calls and releases its reservation when it closes.
-        let reservation = Budget::Write.reserve(context, part_size)?;
+        let reservation = MemoryBudget::Write.reserve(context, part_size)?;
         Ok(Box::new(ObjectWriter::new(self, path, self.key(path)?, part_size, reservation, context)))
     }
 }
@@ -636,7 +631,7 @@ struct ObjectWriter {
     filesystem: ObjectStoreFileSystem,
 
     /// Check the original operation for cancellation before sending each part, even on a runtime thread.
-    context: CheckpointOperationContext,
+    context: TransferContext,
 
     /// Original path for diagnostics, before prefixing and encoding.
     path: PathBuf,
@@ -654,10 +649,10 @@ struct ObjectWriter {
     upload: Option<Box<dyn MultipartUpload>>,
 
     /// Remember the first failure so neither a later write nor `finish` can publish an incomplete object.
-    failure: Option<CheckpointError>,
+    failure: Option<FileSystemError>,
 
     /// Keep this guard last so the buffer and upload are dropped before their space returns to the write budget.
-    _reservation: Reservation,
+    _reservation: MemoryReservation,
 }
 
 impl ObjectWriter {
@@ -670,8 +665,8 @@ impl ObjectWriter {
         path: &Path,
         key: ObjectPath,
         part_size: usize,
-        reservation: Reservation,
-        context: &CheckpointOperationContext,
+        reservation: MemoryReservation,
+        context: &TransferContext,
     ) -> Self {
         Self {
             filesystem: filesystem.clone(),
@@ -688,8 +683,8 @@ impl ObjectWriter {
 
     /// Creates a payload buffer that fits its reservation. With a finite limit, allocate exactly the bytes supplied
     /// by the caller because the default builder reserves at least 8 KiB per block.
-    fn buffer(context: &CheckpointOperationContext) -> PutPayloadMut {
-        if Budget::Write.capacity(context) == usize::MAX {
+    fn buffer(context: &TransferContext) -> PutPayloadMut {
+        if MemoryBudget::Write.capacity(context) == usize::MAX {
             PutPayloadMut::new()
         } else {
             PutPayloadMut::new().with_block_size(0)
@@ -698,7 +693,7 @@ impl ObjectWriter {
 
     /// Sends one part and publishes the object only after the last part succeeds. On failure, take the upload before
     /// aborting it so dropping the writer cannot attempt a second abort.
-    async fn upload_part(&mut self, part: PutPayload, last: bool) -> Result<(), CheckpointError> {
+    async fn upload_part(&mut self, part: PutPayload, last: bool) -> Result<(), FileSystemError> {
         if let Err(error) = self.context.validate_not_canceled() {
             return Err(error.with_recovery(self.abort().await));
         }
@@ -730,7 +725,7 @@ impl ObjectWriter {
     }
 
     /// Aborts on the same runtime that sent the part, even when cancellation interrupts a write.
-    async fn abort(&mut self) -> Result<(), CheckpointError> {
+    async fn abort(&mut self) -> Result<(), FileSystemError> {
         if let Some(mut upload) = self.upload.take() {
             upload.abort().await.map_err(|error| self.filesystem.error(&self.path, error))?;
         }
@@ -766,7 +761,7 @@ impl Write for ObjectWriter {
 }
 
 impl FileWriter for ObjectWriter {
-    fn finish(mut self: Box<Self>) -> Result<(), CheckpointError> {
+    fn finish(mut self: Box<Self>) -> Result<(), FileSystemError> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
@@ -812,20 +807,19 @@ pub(crate) mod tests {
     use object_store::memory::InMemory;
     use pretty_assertions::assert_eq;
 
-    use crate::filesystems::CheckpointPath;
+    use crate::filesystems::FileSystemPath;
+    use crate::filesystems::memory::MemoryLimits;
     use crate::filesystems::tests::{
         check_file_system_compare_and_swap, check_file_system_list, check_file_system_read_range,
         check_file_system_read_range_into, check_file_system_read_ranges_into, check_file_system_rename,
     };
-    use crate::{AsyncResponse, Cancellation, MemoryLimits};
 
     use super::*;
 
-    /// Returns the path `run` under the `checkpoints` prefix of a fresh in-memory store.
-    pub(crate) fn test_object_store_root() -> CheckpointPath {
-        let filesystem =
-            ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("checkpoints").unwrap();
-        CheckpointPath::new(Arc::new(filesystem), "run")
+    /// Returns the path `run` under the `files` prefix of a fresh in-memory store.
+    pub(crate) fn test_object_store_root() -> FileSystemPath {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("files").unwrap();
+        FileSystemPath::new(Arc::new(filesystem), "run")
     }
 
     #[test]
@@ -864,7 +858,7 @@ pub(crate) mod tests {
         let error = ObjectPath::parse("a//b").unwrap_err();
         assert!(matches!(
             filesystem.with_prefix("a//b"),
-            Err(CheckpointError::InvalidArgument { message })
+            Err(FileSystemError::InvalidArgument { message })
                 if message == format!("`a//b` is not a valid object key prefix: {error}"),
         ));
     }
@@ -915,7 +909,7 @@ pub(crate) mod tests {
     fn test_object_store_file_system_maximum_extra_read_bytes() {
         let filesystem =
             ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_maximum_extra_read_bytes(3);
-        let path = CheckpointPath::new(Arc::new(filesystem), "data");
+        let path = FileSystemPath::new(Arc::new(filesystem), "data");
         assert_eq!(path.filesystem().maximum_extra_read_bytes(), 3);
     }
 
@@ -933,7 +927,7 @@ pub(crate) mod tests {
     fn test_object_store_file_system_exists() {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
         assert_eq!(filesystem.exists(Path::new("")), Ok(true));
-        let prefix = CheckpointPath::new(Arc::new(filesystem), "run");
+        let prefix = FileSystemPath::new(Arc::new(filesystem), "run");
         assert_eq!(prefix.exists(), Ok(false));
 
         let file = prefix.join("item");
@@ -948,7 +942,7 @@ pub(crate) mod tests {
     fn test_object_store_file_system_is_directory() {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
         assert_eq!(filesystem.is_directory(Path::new("")), Ok(true));
-        let path = CheckpointPath::new(Arc::new(filesystem), "run");
+        let path = FileSystemPath::new(Arc::new(filesystem), "run");
         path.write(b"record").unwrap();
         assert_eq!(path.is_directory(), Ok(false));
 
@@ -977,7 +971,7 @@ pub(crate) mod tests {
         assert_eq!(filesystem.list(directory, ListingMode::Discovery), Ok(Vec::new()));
         assert_eq!(
             filesystem.list(directory, ListingMode::Strict),
-            Err(CheckpointError::InvalidFile {
+            Err(FileSystemError::InvalidFile {
                 path: "run".to_string(),
                 message: "an object key cannot be represented as a child name".to_string(),
             }),
@@ -1002,7 +996,7 @@ pub(crate) mod tests {
         step.write(b"object").unwrap();
         step.join("state").write(b"value").unwrap();
         assert_eq!(root.list(), Ok(vec!["step".to_string()]));
-        let error = CheckpointError::InvalidFile {
+        let error = FileSystemError::InvalidFile {
             path: step.to_string(),
             message: "an object and a directory share the same key".to_string(),
         };
@@ -1035,7 +1029,7 @@ pub(crate) mod tests {
         assert_eq!(root.list(), Ok(vec!["20".to_string()]));
         assert_eq!(
             step.remove(),
-            Err(CheckpointError::Io { path: step.to_string(), message: "no such file or directory".to_string() }),
+            Err(FileSystemError::Io { path: step.to_string(), message: "no such file or directory".to_string() }),
         );
     }
 
@@ -1044,7 +1038,7 @@ pub(crate) mod tests {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
         let root = Path::new("");
         let prefixed = filesystem.clone().with_prefix("run").unwrap();
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         prefixed.write(Path::new("step/model/weights"), b"weights", &context).unwrap();
         filesystem.write(Path::new("other"), b"keep", &context).unwrap();
 
@@ -1064,7 +1058,7 @@ pub(crate) mod tests {
         let missing = root.join("missing");
         assert_eq!(
             missing.rename(&root.join("new")),
-            Err(CheckpointError::Io { path: missing.to_string(), message: "no such file or directory".to_string() }),
+            Err(FileSystemError::Io { path: missing.to_string(), message: "no such file or directory".to_string() }),
         );
     }
 
@@ -1072,7 +1066,7 @@ pub(crate) mod tests {
     fn test_object_store_file_system_rename_overlapping_names() {
         let concurrency = 2;
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(concurrency);
-        let root = CheckpointPath::new(Arc::new(filesystem), "run");
+        let root = FileSystemPath::new(Arc::new(filesystem), "run");
         let source = root.join("step");
         let destination = root.join("saved");
         source.write(b"metadata").unwrap();
@@ -1082,7 +1076,7 @@ pub(crate) mod tests {
         // A descendant alone makes the destination unavailable.
         assert_eq!(
             source.rename(&destination),
-            Err(CheckpointError::Io {
+            Err(FileSystemError::Io {
                 path: destination.to_string(),
                 message: "the destination already exists".to_string()
             }),
@@ -1110,7 +1104,7 @@ pub(crate) mod tests {
         file.join("nested").write(b"other").unwrap();
         assert!(matches!(
             file.read(),
-            Err(CheckpointError::Io { path, .. }) if path == file.to_string(),
+            Err(FileSystemError::Io { path, .. }) if path == file.to_string(),
         ));
         file.write(b"data").unwrap();
         assert_eq!(file.read(), Ok(b"data".to_vec()));
@@ -1121,7 +1115,7 @@ pub(crate) mod tests {
         let parent = test_object_store_root().join("..");
         assert_eq!(
             parent.read(),
-            Err(CheckpointError::Io {
+            Err(FileSystemError::Io {
                 path: parent.to_string(),
                 message: "path has a component that object keys cannot represent".to_string(),
             }),
@@ -1135,14 +1129,14 @@ pub(crate) mod tests {
 
         assert_eq!(
             path.read_range(3..5),
-            Err(CheckpointError::Io {
+            Err(FileSystemError::Io {
                 path: path.to_string(),
                 message: "expected to read 2 bytes but received 1".to_string(),
             }),
         );
         assert_eq!(
             path.read_range(5..5),
-            Err(CheckpointError::Io {
+            Err(FileSystemError::Io {
                 path: path.to_string(),
                 message: "empty range at offset 5 exceeds the file size of 4 bytes".to_string(),
             }),
@@ -1157,14 +1151,14 @@ pub(crate) mod tests {
         // The store can return a truncated range when the requested end exceeds the object size.
         assert_eq!(
             path.read_range_into(3, &mut [0; 2]),
-            Err(CheckpointError::Io {
+            Err(FileSystemError::Io {
                 path: path.to_string(),
                 message: "expected to read 2 bytes but received 1".to_string(),
             }),
         );
         assert_eq!(
             path.read_range_into(5, &mut []),
-            Err(CheckpointError::Io {
+            Err(FileSystemError::Io {
                 path: path.to_string(),
                 message: "empty range at offset 5 exceeds the file size of 4 bytes".to_string(),
             }),
@@ -1174,13 +1168,13 @@ pub(crate) mod tests {
     #[test]
     fn test_object_store_file_system_read_ranges_into() {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(2);
-        let path = CheckpointPath::new(Arc::new(filesystem), "file");
+        let path = FileSystemPath::new(Arc::new(filesystem), "file");
         check_file_system_read_ranges_into(&path);
 
         // The third request reaches past the end of the object after the first two reads succeed.
         assert_eq!(
             path.read_ranges_into(&mut [0..1, 2..3, 5..7].into_iter(), &mut [0; 4]),
-            Err(CheckpointError::Io {
+            Err(FileSystemError::Io {
                 path: path.to_string(),
                 message: "expected to read 2 bytes but received 1".to_string(),
             }),
@@ -1191,9 +1185,9 @@ pub(crate) mod tests {
     fn test_object_store_file_system_read_ranges_into_canceled() {
         let file = test_object_store_root().join("model");
         file.write(b"0123").unwrap();
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         let interrupted = file.clone().with_context(&context);
-        assert_eq!(context.cancel(), Cancellation::Requested);
+        assert!(context.cancel());
 
         // The helper thread checks the caller's operation. Another operation can still read the same file.
         let runtime = Builder::new_current_thread().build().unwrap();
@@ -1201,7 +1195,7 @@ pub(crate) mod tests {
             let mut bytes = [0; 2];
             assert_eq!(
                 interrupted.read_ranges_into(&mut [0..1, 2..3].into_iter(), &mut bytes),
-                Err(CheckpointError::Canceled),
+                Err(FileSystemError::Canceled),
             );
             assert_eq!(file.read_ranges_into(&mut [0..1, 2..3].into_iter(), &mut bytes), Ok(()));
             assert_eq!(&bytes, b"02");
@@ -1211,7 +1205,7 @@ pub(crate) mod tests {
     #[test]
     fn test_object_store_file_system_read_ranges_into_inside_tokio() {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_concurrency(2);
-        let path = CheckpointPath::new(Arc::new(filesystem), "file");
+        let path = FileSystemPath::new(Arc::new(filesystem), "file");
         path.write(b"01234567").unwrap();
 
         // An outer runtime requires a helper thread. Refilling the window must keep using the same one.
@@ -1231,7 +1225,7 @@ pub(crate) mod tests {
     fn test_object_store_file_system_read_ranges_into_panic() {
         let file = test_object_store_root().join("data");
         file.write(b"123").unwrap();
-        let error = Err(CheckpointError::WorkerPanicked { message: "range failed".to_string() });
+        let error = Err(FileSystemError::WorkerPanicked { message: "range failed".to_string() });
 
         // The runtime polls the range iterator on the caller's thread, or on a scoped worker inside Tokio.
         let mut ranges = std::iter::from_fn(|| panic!("range failed"));
@@ -1251,7 +1245,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_write() {
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(3));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(3));
         let file = test_object_store_root().with_context(&context).join("model");
         assert_eq!(file.write(b""), Ok(()));
         assert_eq!(file.read(), Ok(Vec::new()));
@@ -1291,7 +1285,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_writer_multipart() {
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(6));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(6));
         let file = test_object_store_root().with_context(&context).join("streamed");
         let mut writer = file.writer().unwrap();
         writer.write_all(b"a").unwrap();
@@ -1308,7 +1302,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_writer_with_memory_limit() {
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(6));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(6));
         let file = test_object_store_root().with_context(&context).join("model");
         let runtime = Builder::new_current_thread().build().unwrap();
         runtime.block_on(async {
@@ -1316,11 +1310,11 @@ pub(crate) mod tests {
             assert_eq!(file.write(b"original"), Ok(()));
             assert_eq!(file.read(), Ok(b"original".to_vec()));
             let mut writer = file.writer().unwrap();
-            assert_eq!(Budget::Write.limit(&context), 3);
+            assert_eq!(MemoryBudget::Write.limit(&context), 3);
             assert_eq!(writer.write(b"abcdefgh").unwrap(), 3);
             writer.write_all(b"defgh").unwrap();
             assert_eq!(writer.finish(), Ok(()));
-            assert_eq!(Budget::Write.limit(&context), 6);
+            assert_eq!(MemoryBudget::Write.limit(&context), 6);
             assert_eq!(file.read(), Ok(b"abcdefgh".to_vec()));
         });
     }
@@ -1328,26 +1322,26 @@ pub(crate) mod tests {
     #[test]
     fn test_object_store_file_system_writer_canceled() {
         let file = test_object_store_root().join("model");
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(6));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(6));
         let (started, ready) = sync_channel(1);
         let (release, resume) = sync_channel(1);
-        let output = file.clone();
-        let mut response = AsyncResponse::spawn("multipart", "model", &context, move |context| {
-            let mut writer = output.with_context(context).writer()?;
+        let output = file.clone().with_context(&context);
+        let worker_context = context.clone();
+        let worker = thread::spawn(move || {
+            let mut writer = output.writer().unwrap();
             writer.write_all(b"four").unwrap();
             started.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(10)).unwrap();
             let result = writer.finish();
-            assert_eq!(Budget::Write.limit(context), 6);
+            assert_eq!(MemoryBudget::Write.limit(&worker_context), 6);
             result
-        })
-        .unwrap();
+        });
 
         // The first part reached the store. Cancellation must still abort the upload before completing the object.
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(response.cancel(), Cancellation::Requested);
+        assert!(context.cancel());
         release.send(()).unwrap();
-        assert_eq!(response.result(None), Err(CheckpointError::Canceled));
+        assert_eq!(worker.join().unwrap(), Err(FileSystemError::Canceled));
         assert_eq!(file.exists(), Ok(false));
     }
 
@@ -1357,7 +1351,7 @@ pub(crate) mod tests {
         assert!(!file.filesystem().supports_shared_writes());
         assert!(matches!(
             file.shared_writer(),
-            Err(CheckpointError::Unsupported { path, message })
+            Err(FileSystemError::Unsupported { path, message })
                 if path == file.to_string() && message == "the file system does not support shared writes",
         ));
     }

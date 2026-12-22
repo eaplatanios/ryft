@@ -24,21 +24,21 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use ryft_core::{
-    Array as HostArray, ArrayAddressing, ArrayType, DeviceMesh, Memory, ParameterPath, Parameterized, Sharding, Typed,
-    decode_logical_bytes,
+    Array as HostArray, ArrayAddressing, ArrayType, DeviceMesh, FileSystemPath, Memory, MemoryBudget, MemoryLimits,
+    ParameterPath, Parameterized, Sharding, TransferContext, Typed, decode_logical_bytes,
 };
 use ryft_pjrt::Error as PjrtError;
 use ryft_xla::{Array, ArrayError, DistributedRuntime, Error as XlaError, Session, ShardLayout};
 
 use crate::arrays::array_byte_count;
+use crate::contexts::CheckpointTransferContext;
 use crate::handlers::parameterized::resolve_array;
-use crate::memory::Budget;
 use crate::multiprocessing::DEFAULT_BARRIER_TIMEOUT;
 use crate::resizing::{conversion_bytes_per_element, read_elements};
 use crate::xla::shards::save;
 use crate::{
-    ArrayCheckpoint, ArrayFormat, CheckpointError, CheckpointOperationContext, CheckpointPath, MemoryLimits,
-    MultiprocessingOptions, ParameterHandler, ParameterMetadata, ParameterizedMetadata, ProcessBarrier,
+    ArrayCheckpoint, ArrayFormat, CheckpointError, MultiprocessingOptions, ParameterHandler, ParameterMetadata,
+    ParameterizedMetadata, ProcessBarrier,
 };
 
 pub(crate) mod broadcast;
@@ -90,8 +90,8 @@ mod shards;
 /// writer. Unselected replicas contribute no bytes.
 ///
 /// Consider a matrix split by columns. With [`ArrayFormat::shard_writer`] and [shared
-/// writes](crate::FileSystem::supports_shared_writes), each writer can write its columns directly into every row of a
-/// safetensors file or plain Zarr chunk. Object stores, compressed chunks and indexed Zarr shards need one writer per
+/// writes](ryft_core::FileSystem::supports_shared_writes), each writer can write its columns directly into every row of
+/// a safetensors file or plain Zarr chunk. Object stores, compressed chunks and indexed Zarr shards need one writer per
 /// storage object. Each writer can still write directly if its tiles cover whole objects in write order. Otherwise,
 /// writers stage their tiles for that matrix on shared storage and read them as a single row-major [`ArrayCheckpoint`].
 /// This needs space for one temporary copy of the matrix. The writers check that they agree on the layout before
@@ -283,8 +283,8 @@ impl XlaArrayHandler {
         limits: &MemoryLimits,
         mut priority: impl FnMut(&ParameterPath, &Array) -> usize,
     ) -> Result<S, CheckpointError> {
-        let context = CheckpointOperationContext::from(limits.clone());
-        let mut remaining = Budget::Download.limit(&context);
+        let context = TransferContext::from(limits.clone());
+        let mut remaining = MemoryBudget::Download.limit(&context);
         let mut selected = state
             .named_parameters_mut()
             .filter_map(|(path, array)| {
@@ -312,7 +312,7 @@ impl XlaArrayHandler {
             })?;
 
             // Reserve the local payload until the copy finishes and the caller's structure owns the staged array.
-            let _reservation = Budget::Download.reserve(&context, bytes)?;
+            let _reservation = MemoryBudget::Download.reserve(&context, bytes)?;
 
             for pinned in [true, false] {
                 if pinned && !self.pinned_staging {
@@ -405,7 +405,7 @@ impl ParameterHandler for XlaArrayHandler {
         &self,
         path: &ParameterPath,
         array: &'o Array,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
     ) -> Result<Cow<'o, HostArray>, CheckpointError> {
         let length = array.size_in_bytes().map_err(|error| CheckpointError::ParameterConversion {
             path: path.to_string(),
@@ -413,7 +413,7 @@ impl ParameterHandler for XlaArrayHandler {
         })?;
 
         // Hold the download budget until the device copy finishes and the caller takes the host array.
-        let _reservation = Budget::Download.reserve(context, length)?;
+        let _reservation = MemoryBudget::Download.reserve(context, length)?;
 
         array.copy_to_host().map(Cow::Owned).map_err(|error| CheckpointError::ParameterConversion {
             path: path.to_string(),
@@ -440,7 +440,7 @@ impl ParameterHandler for XlaArrayHandler {
     #[inline]
     fn save_shards(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         format: &dyn ArrayFormat,
         parameters: &[(ParameterMetadata, &Array)],
         multiprocessing: &MultiprocessingOptions,
@@ -448,7 +448,7 @@ impl ParameterHandler for XlaArrayHandler {
         multiprocessing.validate_barrier()?;
         if (multiprocessing.primary_process().is_none() || multiprocessing.process_count() == 1)
             && !self.pinned_staging
-            && Budget::Download.limit(directory.context()) == usize::MAX
+            && MemoryBudget::Download.limit(directory.context()) == usize::MAX
             && parameters
                 .iter()
                 .all(|(_, array)| array.size_in_bytes().is_ok_and(|size| size <= self.chunk_byte_size))
@@ -466,7 +466,7 @@ impl ParameterHandler for XlaArrayHandler {
         name: &str,
         r#type: ArrayType,
         fill: Option<&HostArray>,
-        context: &CheckpointOperationContext,
+        context: &TransferContext,
     ) -> Result<Array, CheckpointError> {
         let descriptor = resolve_array(checkpoint, name, path, &r#type, true, fill)?;
         let fill = fill.filter(|_| r#type.static_dimensions().as_deref() != Some(descriptor.shape()));
@@ -518,10 +518,10 @@ impl ParameterHandler for XlaArrayHandler {
         }
 
         let scratch = checkpoint.read_scratch_bytes(name);
-        let read_limit = Budget::Read.limit(context).saturating_sub(scratch);
-        let limit = Budget::Upload.limit(context).min(read_limit);
+        let read_limit = MemoryBudget::Read.limit(context).saturating_sub(scratch);
+        let limit = MemoryBudget::Upload.limit(context).min(read_limit);
         let fixed = (self.chunk_byte_size / width).min(limit / working_width);
-        let suggested = Budget::Upload.transfer_limit(context, working_width) / working_width;
+        let suggested = MemoryBudget::Upload.transfer_limit(context, working_width) / working_width;
         let capacity = self.upload_capacity(&r#type, sharding.as_ref(), fixed, suggested).map_err(conversion)?;
         let elements = r#type
             .element_count()
@@ -544,7 +544,7 @@ impl ParameterHandler for XlaArrayHandler {
 
         // Hold space for one chunk until XLA finishes all uploads, including copies to multiple local devices.
         let reservation =
-            Budget::Upload.reserve_with_read_scratch(context, elements.min(capacity) * working_width, scratch)?;
+            MemoryBudget::Upload.reserve_with_read_scratch(context, elements.min(capacity) * working_width, scratch)?;
 
         // XLA still requires a positive chunk size when the array has no elements.
         let limit = capacity.max(1) * target_width;
@@ -833,8 +833,9 @@ pub(crate) mod tests {
     use crate::formats::tests::TestFormat;
     use crate::statistics::StatisticsRecorder;
     use crate::{
-        ArrayDescriptor, ArraySpecification, AsyncResponse, Cancellation, Checkpointer, CheckpointerOptions, Context,
-        FixedIntervalPolicy, JsonHandler, LocalProcessBarrier, ParameterizedHandler, ParameterizedOptions, SaveOptions,
+        ArrayDescriptor, ArraySpecification, AsyncResponse, Cancellation, CheckpointDirectory, Checkpointer,
+        CheckpointerOptions, Context, FixedIntervalPolicy, JsonHandler, LocalProcessBarrier, ParameterizedHandler,
+        ParameterizedOptions, SaveOptions,
     };
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
@@ -844,13 +845,13 @@ pub(crate) mod tests {
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::tests::RecordingFileSystem;
 
-    #[cfg(all(feature = "object-store", any(feature = "safetensors", feature = "zarr")))]
-    use crate::filesystems::objects::tests::test_object_store_root;
     #[cfg(all(feature = "object-store", feature = "zarr"))]
     use crate::metadata::read_json;
 
     #[cfg(feature = "zarr")]
     use crate::ZarrFormat;
+    #[cfg(all(feature = "object-store", any(feature = "safetensors", feature = "zarr")))]
+    use crate::tests::test_object_store_root;
 
     use super::*;
 
@@ -1025,7 +1026,7 @@ pub(crate) mod tests {
         assert_eq!(handler.chunk_byte_size(), 3);
 
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let vector = HostArray::vector(vec![1i32, 2]).unwrap();
         let r#type = vector.r#type().into_owned();
         let specification = ArraySpecification::new("vector", r#type.clone());
@@ -1052,7 +1053,7 @@ pub(crate) mod tests {
         );
 
         // The source alone fits, but a converted element would need space for the output as well.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(5));
+        let context = TransferContext::from(MemoryLimits::new().with_transfer_bytes(5));
         let target = ArrayType::new_static(DataType::U16, [2]);
         assert_eq!(
             handler.load_parameter(&path, checkpoint.as_ref(), "vector", target, None, &context).map(|_| ()),
@@ -1256,7 +1257,7 @@ pub(crate) mod tests {
         let step = handler.deserialize(&path, HostArray::scalar(1i32).unwrap()).unwrap();
         let parameters = [(ParameterMetadata::new(path, DataType::I32, []), &step)];
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
 
         // A single process can leave the whole scalar to the regular host serialization path.
         let local = MultiprocessingOptions::default();
@@ -1384,7 +1385,7 @@ pub(crate) mod tests {
             let local = MultiprocessingOptions::default();
             let parameters = [(ParameterMetadata::new(ParameterPath::root(), DataType::U8, [3, 5]), &state.0)];
             let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
-            let local_path = CheckpointPath::local(directory.path().join(format!("local-{index}")));
+            let local_path = FileSystemPath::local(directory.path().join(format!("local-{index}")));
             let remote = state.0.shards().iter().find(|shard| !shard.is_addressable()).unwrap();
             assert_eq!(
                 handler.save_shards(&local_path, &TestFormat, &parameters, &local),
@@ -1407,7 +1408,7 @@ pub(crate) mod tests {
                 Arc::new(ZarrFormat::new().with_chunk_byte_size(Some(10))),
             ];
             for format in formats {
-                let path = CheckpointPath::new(filesystem.clone(), directory.path().join(format.name()));
+                let path = FileSystemPath::new(filesystem.clone(), directory.path().join(format.name()));
 
                 // A six-byte readback can span rows or cross the boundary between two eight-byte Zarr chunks.
                 let context = Context::new(ParameterizedHandler::new(handler.clone(), format.clone()))
@@ -1432,7 +1433,7 @@ pub(crate) mod tests {
                 }
 
                 // The published files need no device mesh, with either atomic renames or commit files.
-                let check = |path: &CheckpointPath| {
+                let check = |path: &FileSystemPath| {
                     assert_eq!(path.join("state/_shards").exists(), Ok(false));
                     let host = Context::new(ParameterizedHandler::new(HostArrayHandler, format.clone()));
                     let types = (matrix.clone(), weights.clone(), scalar.clone(), empty.clone());
@@ -1447,7 +1448,7 @@ pub(crate) mod tests {
                     );
                 };
                 if multiprocessing.is_primary() {
-                    check(&CheckpointPath::local(path.path()));
+                    check(&FileSystemPath::local(path.path()));
                 }
                 #[cfg(feature = "object-store")]
                 {
@@ -1503,7 +1504,7 @@ pub(crate) mod tests {
                         .with_multiprocessing_options(multiprocessing.clone());
                 let error = context.save(&path, &state, &SaveOptions::default()).unwrap_err();
                 if multiprocessing.is_primary() {
-                    let state = CheckpointPath::local(&path).temporary_path().join("state");
+                    let state = FileSystemPath::local(&path).temporary_path().join("state");
                     assert_eq!(
                         error,
                         CheckpointError::InvalidArgument {
@@ -1608,7 +1609,7 @@ pub(crate) mod tests {
                 message: "distributed saving requires a single value per slice".to_string(),
             };
             assert_eq!(run(1, varying, 2), Err(failure.clone()));
-            let staging = CheckpointPath::local(&path).temporary_path().join("state/_shards");
+            let staging = FileSystemPath::local(&path).temporary_path().join("state/_shards");
             assert_eq!(
                 primary.join().unwrap(),
                 Err(CheckpointError::Barrier {
@@ -1645,7 +1646,7 @@ pub(crate) mod tests {
         let load_parameter = |format: &dyn ArrayFormat| {
             let directory = tempfile::tempdir().unwrap();
             let filesystem = Arc::new(RecordingFileSystem::default());
-            let path = CheckpointPath::new(filesystem.clone(), directory.path());
+            let path = FileSystemPath::new(filesystem.clone(), directory.path());
             let specification = ArraySpecification::new("matrix", matrix.r#type().into_owned());
             format.write(&path, &[specification], &mut |_| Ok(Cow::Borrowed(&matrix))).unwrap();
             let checkpoint = format.open(&path).unwrap();
@@ -1688,13 +1689,13 @@ pub(crate) mod tests {
         #[cfg(feature = "zstd")]
         {
             let temporary = tempfile::tempdir().unwrap();
-            let directory = CheckpointPath::from(temporary.path());
+            let directory = FileSystemPath::from(temporary.path());
             let format =
                 ZarrFormat::new().with_chunk_shape("matrix", [2, 2]).with_shard_shape("matrix", [4, 4]).with_zstd(1);
             let specification = ArraySpecification::new("matrix", matrix.r#type().into_owned());
             format.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&matrix))).unwrap();
             let scratch = format.open(&directory).unwrap().read_scratch_bytes("matrix");
-            let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(scratch + 12));
+            let context = TransferContext::from(MemoryLimits::new().with_read_bytes(scratch + 12));
             let checkpoint = format.open(&directory.with_context(&context)).unwrap();
             let restored = handler
                 .load_parameter(&ParameterPath::root(), checkpoint.as_ref(), "matrix", r#type, None, &context)
@@ -1764,14 +1765,14 @@ pub(crate) mod tests {
     #[test]
     fn test_xla_array_handler_load_parameter_empty_source() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let format = ZarrFormat::new().with_shard_shape("a", [4]);
         let empty = HostArray::vector(Vec::<u8>::new()).unwrap();
         let specification = ArraySpecification::new("a", empty.r#type().into_owned());
         format.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&empty))).unwrap();
 
         // All four bytes come from the fill value. The budget cannot accommodate even the shard index.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(4));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(4));
         let checkpoint = format.open(&directory.with_context(&context)).unwrap();
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
@@ -1790,7 +1791,7 @@ pub(crate) mod tests {
         let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let handler = XlaArrayHandler::new(&session, mesh);
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let matrix = HostArray::matrix(2, 2, vec![1i32, 2, 3, 4]).unwrap();
         let specification = ArraySpecification::new("matrix", matrix.r#type().into_owned());
         TestFormat.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&matrix))).unwrap();
@@ -1801,7 +1802,7 @@ pub(crate) mod tests {
         // the whole shard, PJRT can apply that layout.
         let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], Vec::new()));
         let target = matrix.r#type().into_owned().with_layout(layout);
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(8));
+        let context = TransferContext::from(MemoryLimits::new().with_transfer_bytes(8));
         assert_eq!(
             handler
                 .load_parameter(&path, checkpoint.as_ref(), "matrix", target.clone(), None, &context)
@@ -1812,7 +1813,7 @@ pub(crate) mod tests {
             }),
         );
 
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_transfer_bytes(16));
+        let context = TransferContext::from(MemoryLimits::new().with_transfer_bytes(16));
         let restored = handler.load_parameter(&path, checkpoint.as_ref(), "matrix", target, None, &context).unwrap();
         assert_eq!(restored.copy_to_host().unwrap(), matrix);
     }
@@ -1852,7 +1853,7 @@ pub(crate) mod tests {
         let checkpoint = BlockingCheckpoint { array, started, resume };
 
         // Cancel during the first read. A second read would violate the range assertion in the checkpoint.
-        let context = CheckpointOperationContext::default();
+        let context = TransferContext::default();
         let mut response = AsyncResponse::spawn("test", "weights", &context, move |context| {
             let target = checkpoint.array.array_type();
             handler.load_parameter(&ParameterPath::root(), &checkpoint, "weights", target, None, context)
@@ -1927,7 +1928,7 @@ pub(crate) mod tests {
     #[test]
     fn test_xla_process_barrier_exchange() {
         with_two_processes(|index, runtime| {
-            let recorder = StatisticsRecorder::default();
+            let recorder = StatisticsRecorder::disabled();
             let first = MultiprocessingOptions::new(index, 2)
                 .unwrap()
                 .with_barrier(Arc::new(XlaProcessBarrier::new(runtime.clone())))

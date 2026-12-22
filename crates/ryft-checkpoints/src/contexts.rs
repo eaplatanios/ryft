@@ -8,12 +8,18 @@
 //! readers can see it. Pass the context to a [`Checkpointer`](crate::Checkpointer) to apply those settings to every
 //! step of a run.
 
-use std::sync::{Arc, OnceLock};
+use std::any::Any;
+use std::path::Path;
+
+#[cfg(feature = "xla")]
+use std::sync::Arc;
+
+use ryft_core::{MemoryLimits, TransferContext, TransferObserver};
 
 use crate::statistics::{StatisticsRecorder, StatisticsReporter};
 use crate::{
-    Cancellation, CheckpointError, CheckpointOperation, CheckpointStatistics, CheckpointableHandler, MemoryLimits,
-    MultiprocessingOptions, ParameterizedHandler, PublicationMode,
+    CheckpointError, CheckpointOperation, CheckpointStatistics, CheckpointableHandler, MultiprocessingOptions,
+    ParameterizedHandler, PublicationMode,
 };
 
 #[cfg(feature = "xla")]
@@ -26,6 +32,12 @@ use crate::xla::broadcast::CollectiveRestore;
 ///
 /// With the `safetensors` feature, [`Context::default`](Default::default) uses a [`ParameterizedHandler`] for host
 /// arrays and the safetensors format. Cloning a context clones its handler and keeps the same publication settings.
+///
+/// Each public save, load or deletion starts an independent operation, even within a handler. Operations on the same
+/// context share its memory limits, but each has its own outcome and cancellation decision. A handler can call
+/// [`directory.context()`](ryft_core::FileSystemPath::context) to reach the [`TransferContext`] of its operation, for
+/// example to [check for cancellation](TransferContext::validate_not_canceled) between chunks. Paths derived from the
+/// directory share this context, including on helper threads. Finish any helper work before returning from the handler.
 #[derive(Clone, Debug)]
 pub struct Context<H = ParameterizedHandler> {
     /// Handler for `state`, or `()` when each entry supplies its own handler.
@@ -185,7 +197,7 @@ impl<H> Context<H> {
         &self,
         operation: CheckpointOperation,
         step: Option<u64>,
-        run: impl FnOnce(&CheckpointOperationContext) -> Result<T, CheckpointError>,
+        run: impl FnOnce(&TransferContext) -> Result<T, CheckpointError>,
     ) -> Result<T, CheckpointError> {
         self.statistics_reporter.measure(operation, step, &self.memory_limits, run)
     }
@@ -199,107 +211,95 @@ impl Default for Context {
     }
 }
 
-/// The memory limits, statistics and cancellation decision for one save, load or deletion.
+/// Checkpoint state that a [`TransferContext`] carries along with its paths, including to helper threads.
 ///
-/// A handler can call [`directory.context()`](crate::CheckpointPath::context) to check for cancellation between chunks.
-/// Paths derived from the directory share this context, including on helper threads. Finish any helper work before
-/// returning from the handler.
-///
-/// Each public save, load or deletion on [`Context`] starts an independent operation, even within a handler.
-/// Operations on the same context share the memory limits. Each has its own outcome and cancellation decision.
-#[derive(Clone, Debug, Default)]
-pub struct CheckpointOperationContext {
-    /// Cloning a path or handing work to a worker keeps the same operation.
-    state: Arc<CheckpointOperationContextState>,
+/// Handlers receive only a directory. Recovering this state from its context lets nested handlers record statistics and
+/// join a collective load without extra arguments.
+pub(crate) trait CheckpointTransferContext: Sized {
+    /// Returns the [`StatisticsRecorder`] of this operation. Without a statistics callback, the recorder ignores all
+    /// updates.
+    fn recorder(&self) -> &StatisticsRecorder;
+
+    /// Selects collective or local reads while sharing cancellation, limits and statistics with the caller.
+    #[cfg(feature = "xla")]
+    fn with_broadcast(&self, broadcast: Option<Arc<CollectiveRestore>>) -> Self;
+
+    /// Returns the collective coordinating the handlers of this load, if any.
+    #[cfg(feature = "xla")]
+    fn broadcast(&self) -> Option<&CollectiveRestore>;
+}
+
+impl CheckpointTransferContext for TransferContext {
+    fn recorder(&self) -> &StatisticsRecorder {
+        /// Serves standalone paths, which have no report to update.
+        static DISABLED: StatisticsRecorder = StatisticsRecorder::disabled();
+
+        CheckpointObserver::from_context(self).map_or(&DISABLED, |observer| &observer.recorder)
+    }
+
+    #[cfg(feature = "xla")]
+    fn with_broadcast(&self, broadcast: Option<Arc<CollectiveRestore>>) -> Self {
+        self.clone()
+            .with_observer(Arc::new(CheckpointObserver { recorder: self.recorder().clone(), broadcast }))
+    }
+
+    #[cfg(feature = "xla")]
+    fn broadcast(&self) -> Option<&CollectiveRestore> {
+        CheckpointObserver::from_context(self)?.broadcast.as_deref()
+    }
+}
+
+/// Adds the transfers of one save, load or deletion to its [statistics](CheckpointStatistics).
+#[derive(Debug)]
+pub(crate) struct CheckpointObserver {
+    /// Records contributions without keeping the report alive.
+    recorder: StatisticsRecorder,
 
     /// Present only on paths inside one collective load. Cloned handlers can serve unrelated loads concurrently.
     #[cfg(feature = "xla")]
     broadcast: Option<Arc<CollectiveRestore>>,
 }
 
-impl CheckpointOperationContext {
-    /// Starts an operation with the given memory limits and recorder.
-    pub(crate) fn new(memory_limits: MemoryLimits, recorder: StatisticsRecorder) -> Self {
+impl CheckpointObserver {
+    /// Observes an operation that reads and writes independently of other processes.
+    pub(crate) fn new(recorder: StatisticsRecorder) -> Self {
         Self {
-            state: Arc::new(CheckpointOperationContextState { memory_limits, recorder, cancellation: OnceLock::new() }),
+            recorder,
             #[cfg(feature = "xla")]
             broadcast: None,
         }
     }
 
-    /// Standalone paths have no caller to cancel them or collect a report.
-    pub(crate) fn detached() -> Self {
-        Self::default()
-    }
-
-    /// Selects collective or local reads while sharing cancellation, limits and statistics with the caller.
-    #[cfg(feature = "xla")]
-    pub(crate) fn with_broadcast(&self, broadcast: Option<Arc<CollectiveRestore>>) -> Self {
-        Self { state: self.state.clone(), broadcast }
-    }
-
-    /// Returns the collective coordinating the handlers of this load, if any.
-    #[cfg(feature = "xla")]
-    pub(crate) fn broadcast(&self) -> Option<&CollectiveRestore> {
-        self.broadcast.as_deref()
-    }
-
-    /// Returns the limits shared with other operations on the same [`Context`].
-    #[inline]
-    pub fn memory_limits(&self) -> &MemoryLimits {
-        &self.state.memory_limits
-    }
-
-    /// Checks whether the caller requested cancellation before the final commit decision.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::Canceled`] if cancellation won. Propagate this error so Ryft can coordinate cleanup
-    /// with the other writers.
-    #[inline]
-    pub fn validate_not_canceled(&self) -> Result<(), CheckpointError> {
-        if self.state.cancellation.get() == Some(&Cancellation::Requested) {
-            return Err(CheckpointError::Canceled);
-        }
-        Ok(())
-    }
-
-    /// Returns the [`StatisticsRecorder`] for this operation.
-    #[inline]
-    pub(crate) fn recorder(&self) -> &StatisticsRecorder {
-        &self.state.recorder
-    }
-
-    /// Requests cancellation unless publication or delivery of the result already won the race.
-    pub(crate) fn cancel(&self) -> Cancellation {
-        *self.state.cancellation.get_or_init(|| Cancellation::Requested)
-    }
-
-    /// Closes cancellation before voting to publish a save or returning a completed load.
-    pub(crate) fn begin_commit(&self) -> Result<(), CheckpointError> {
-        self.state.cancellation.get_or_init(|| Cancellation::TooLate);
-        self.validate_not_canceled()
+    /// Returns the observer of `context`, or [`None`] for a standalone path or an operation without a statistics
+    /// callback.
+    fn from_context(context: &TransferContext) -> Option<&Self> {
+        let observer: &dyn Any = context.observer()?.as_ref();
+        observer.downcast_ref()
     }
 }
 
-impl From<MemoryLimits> for CheckpointOperationContext {
-    #[inline]
-    fn from(limits: MemoryLimits) -> Self {
-        Self::new(limits, StatisticsRecorder::default())
+impl TransferObserver for CheckpointObserver {
+    fn record_read(&self, path: &Path, requests: u64, bytes: u64) {
+        let _ = path;
+        self.recorder.record_read(requests, bytes);
     }
-}
 
-/// State shared by the caller and all helpers for one operation.
-#[derive(Debug, Default)]
-struct CheckpointOperationContextState {
-    /// Shared across calls on the same context.
-    memory_limits: MemoryLimits,
+    fn record_write_started(&self, path: &Path) {
+        let _ = path;
+        self.recorder.record_write_started();
+    }
 
-    /// Records contributions without keeping the report alive.
-    recorder: StatisticsRecorder,
+    fn record_write_finished(&self, path: &Path, bytes: u64) {
+        self.recorder.record_write_finished(path, bytes);
+    }
 
-    /// The first request to cancel or commit wins.
-    cancellation: OnceLock<Cancellation>,
+    fn record_memory_reserved(&self, bytes: usize) {
+        self.recorder.record_memory_reserved(bytes);
+    }
+
+    fn record_memory_released(&self, bytes: usize) {
+        self.recorder.record_memory_released(bytes);
+    }
 }
 
 #[cfg(test)]
@@ -310,10 +310,12 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use ryft_core::{Array, ArrayType, DataType, FileSystemPath, MemoryBudget};
+
     use crate::formats::tests::TestFormat;
     use crate::{
-        CheckpointOutcome, CheckpointPath, CheckpointableSaver, HostArrayHandler, JsonHandler, LocalProcessBarrier,
-        OwnedCheckpointables, ProcessBarrier, SaveOptions,
+        Cancellation, CheckpointOutcome, CheckpointableSaver, HostArrayHandler, JsonHandler, LocalProcessBarrier,
+        OwnedCheckpointables, ParameterizedOptions, ProcessBarrier, SaveOptions,
     };
 
     use super::*;
@@ -371,6 +373,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_context_with_memory_limits_concurrent_loads() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let copy = temporary.path().join("copy");
+        let values = Array::vector(vec![7i32; 8]).unwrap();
+        let target = ArrayType::new_static(DataType::I16, [8]);
+        let expected = Array::vector(vec![7i16; 8]).unwrap();
+        let limits = MemoryLimits::new().with_read_bytes(12).with_write_bytes(12);
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat))
+            .with_options(ParameterizedOptions::new().with_data_type_conversion(true));
+        let (sender, receiver) = channel();
+        let context =
+            Context::new(handler).with_memory_limits(limits.clone()).with_statistics_reporter(move |report| {
+                if report.operation() == CheckpointOperation::Load {
+                    sender.send(report.peak_reserved_bytes()).unwrap();
+                }
+            });
+        context.save(&source, &values, &SaveOptions::new()).unwrap();
+
+        // Exhaust the shared read budget. A writer can still finish before either conversion begins.
+        let transfer_context = TransferContext::from(limits);
+        let held = MemoryBudget::Read.reserve(&transfer_context, 12).unwrap();
+        let mut first = context.load_async(&source, target.clone()).unwrap();
+        let mut canceled = context.load_async(&source, target.clone()).unwrap();
+        let mut second = context.clone().load_async(&source, target).unwrap();
+        let mut save = context.save_async(&copy, values, SaveOptions::new()).unwrap();
+        let timeout = Some(Duration::from_secs(10));
+        let saved = save.result(timeout);
+        let cancellation = canceled.cancel();
+        let result = canceled.result(timeout);
+        let blocked = first.result(Some(Duration::ZERO));
+
+        // Unblock both loads before the assertions. If one fails, dropping the responses joins the waiting workers.
+        drop(held);
+        assert_eq!(saved, Ok(()));
+        assert_eq!(cancellation, Cancellation::Requested);
+        assert_eq!(result, Err(CheckpointError::Canceled));
+        assert_eq!(
+            blocked,
+            Err(CheckpointError::Timeout {
+                message: "the asynchronous operation did not finish within 0ns".to_string(),
+            }),
+        );
+
+        assert_eq!(first.result(timeout), Ok(expected.clone()));
+        assert_eq!(second.result(timeout), Ok(expected));
+        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![0, 12, 12]);
+
+        // Every operation has returned its space.
+        assert!(MemoryBudget::Read.try_reserve(&transfer_context, 12).unwrap().is_some());
+        assert!(MemoryBudget::Write.try_reserve(&transfer_context, 12).unwrap().is_some());
+    }
+
+    #[test]
     fn test_context_with_statistics_reporter() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("checkpoint");
@@ -410,7 +466,7 @@ pub(crate) mod tests {
         impl CheckpointableSaver<()> for NestedSave {
             fn save(
                 &self,
-                directory: &CheckpointPath,
+                directory: &FileSystemPath,
                 checkpointable: &(),
                 multiprocessing: &MultiprocessingOptions,
             ) -> Result<(), CheckpointError> {
@@ -423,7 +479,7 @@ pub(crate) mod tests {
                 self.barrier.wait("canceled", timeout)?;
                 assert_eq!(self.inner.load(&sibling, ())?, serde_json::json!(17));
                 assert_eq!(directory.context().memory_limits().write_bytes(), 64);
-                directory.context().validate_not_canceled()
+                Ok(directory.context().validate_not_canceled()?)
             }
         }
 
@@ -484,13 +540,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_checkpoint_operation_context_validate_not_canceled() {
-        let first = CheckpointOperationContext::detached();
-        let second = CheckpointOperationContext::detached();
-        assert_eq!(first.validate_not_canceled(), Ok(()));
-        assert_eq!(first.cancel(), Cancellation::Requested);
-        assert_eq!(first.validate_not_canceled(), Err(CheckpointError::Canceled));
-        assert_eq!(second.begin_commit(), Ok(()));
-        assert_eq!(second.cancel(), Cancellation::TooLate);
+    fn test_checkpoint_transfer_context_recorder() {
+        // Without a statistics callback, an operation has no observer and its recorder has no measurement.
+        let context = TransferContext::default();
+        assert!(context.observer().is_none());
+        assert!(context.recorder().session().is_none());
+
+        let observed = context.with_observer(Arc::new(CheckpointObserver::new(StatisticsRecorder::disabled())));
+        assert!(CheckpointObserver::from_context(&observed).is_some());
     }
 }

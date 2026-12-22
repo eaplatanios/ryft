@@ -16,6 +16,7 @@ license.workspace = true
 include.workspace = true
 
 [package.metadata.docs.rs]
+features = ["object-store"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -32,14 +33,21 @@ convert_case.workspace = true
 dyn-eq.workspace = true
 dyn-hash.workspace = true
 flate2.workspace = true
+futures-util = { workspace = true, optional = true }
 half.workspace = true
 hex.workspace = true
 num-complex.workspace = true
 lru.workspace = true
+object_store = { workspace = true, optional = true }
 paste.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+
+# Apple platforms synchronize files with a plain `fsync`, which the standard library does not expose there.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
@@ -49,3 +57,4 @@ tempfile.workspace = true
 
 [features]
 default = []
+object-store = ["dep:futures-util", "dep:object_store", "dep:tokio"]

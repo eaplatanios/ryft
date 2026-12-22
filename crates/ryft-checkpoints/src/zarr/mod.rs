@@ -135,19 +135,21 @@ use serde_json::{Value, json, to_vec_pretty};
 #[cfg(feature = "zstd")]
 use zstd::bulk::Compressor;
 
-use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, ParameterPath};
+use ryft_core::filesystems::read_buffer;
+use ryft_core::{
+    Array, ArrayAddressing, ArrayType, DataType, FileSystemError, FileSystemPath, FileWriter, MemoryBudget,
+    MemoryReservation, ParameterPath, SeekableFileWriter,
+};
 
 use crate::arrays::{
     array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes, write_little_endian_chunks,
 };
-use crate::filesystems::read_buffer;
 use crate::formats::{for_each_chunk_range, validate_shard_write, write_chunks};
-use crate::memory::{Budget, Reservation};
 use crate::metadata::read_json;
 use crate::zarr::sharding::ShardIndex;
 use crate::{
-    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileWriter,
-    MultiprocessingOptions, SeekableFileWriter, ShardWriter,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, MultiprocessingOptions,
+    ShardWriter,
 };
 
 #[cfg(feature = "zstd")]
@@ -340,7 +342,7 @@ impl ZarrFormat {
     /// the same layouts without writing any files.
     fn prepare_group(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         specifications: &[ArraySpecification],
         shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
@@ -398,7 +400,7 @@ impl ZarrFormat {
             let encoding = ZarrEncoding::new(&grid, chunks, shard.is_some(), self.zstd_level, true)
                 .map_err(|message| CheckpointError::InvalidArray { name: name.to_string(), message })?;
 
-            let capacity = Budget::Write.capacity(directory.context());
+            let capacity = MemoryBudget::Write.capacity(directory.context());
             if byte_count != 0
                 && let Some(encoding) = &encoding
                 && encoding.write_bytes > capacity
@@ -436,7 +438,7 @@ impl ZarrFormat {
     /// metadata. Each writer opens chunk files as it reaches them.
     fn prepare_writer(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         arrays: &[ArrayDescriptor],
         shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
@@ -457,7 +459,7 @@ impl ZarrFormat {
     /// one compressor across chunks, shards and arrays.
     fn writer(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         layouts: Vec<ZarrArrayLayout>,
         shared: bool,
     ) -> Result<ZarrShardWriter, CheckpointError> {
@@ -490,13 +492,13 @@ impl ArrayFormat for ZarrFormat {
     }
 
     #[inline]
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
+    fn open(&self, directory: &FileSystemPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
         Ok(Box::new(ZarrCheckpoint::open(directory)?))
     }
 
     fn write<'o>(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         specifications: &[ArraySpecification],
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError> {
@@ -505,7 +507,7 @@ impl ArrayFormat for ZarrFormat {
 
         // Visit each storage object once, even when its rows are not adjacent in the logical array. Stream padding when
         // an explicit chunk shape would require a larger buffer than the entire array.
-        if Budget::Write.capacity(context) != usize::MAX
+        if MemoryBudget::Write.capacity(context) != usize::MAX
             || layouts.iter().any(|layout| {
                 layout.encoding.is_some()
                     || layout.grid.outer_rank != 0
@@ -529,10 +531,11 @@ impl ArrayFormat for ZarrFormat {
             return Ok(());
         }
 
-        let mut write_directly = |path: CheckpointPath, bytes: Cow<'_, [u8]>| {
+        let mut write_directly = |path: FileSystemPath, bytes: Cow<'_, [u8]>| {
             // Count an owned buffer until the write returns. Borrowed bytes already belong to the source array.
-            let _reservation = matches!(bytes, Cow::Owned(_)).then(|| context.recorder().reserve(bytes.len()));
-            path.write(&bytes)
+            let _reservation =
+                matches!(bytes, Cow::Owned(_)).then(|| MemoryReservation::uncharged(context, bytes.len()));
+            Ok(path.write(&bytes)?)
         };
 
         // Count the caller against the limit because it can write a large file while workers write smaller ones.
@@ -543,7 +546,7 @@ impl ArrayFormat for ZarrFormat {
 
         // An unbuffered channel limits pending writes to one file per worker plus the file in transit. Workers record
         // the first failure and keep receiving so a producer already blocked in send can finish the handoff.
-        let (sender, receiver) = sync_channel::<(CheckpointPath, Vec<u8>, Reservation)>(0);
+        let (sender, receiver) = sync_channel::<(FileSystemPath, Vec<u8>, MemoryReservation)>(0);
         let receiver = Arc::new(Mutex::new(receiver));
         let failure = OnceLock::new();
 
@@ -566,7 +569,7 @@ impl ArrayFormat for ZarrFormat {
                         }
 
                         if let Err(error) = context.validate_not_canceled().and_then(|()| path.write(&bytes)) {
-                            failure.get_or_init(|| error);
+                            failure.get_or_init(|| CheckpointError::from(error));
                         }
                     }
                 };
@@ -575,7 +578,10 @@ impl ArrayFormat for ZarrFormat {
                 if let Err(error) = worker {
                     // Wake any workers that started before this failure so the scope can join them.
                     drop(sender);
-                    return Err(CheckpointError::Io { path: directory.to_string(), message: error.to_string() });
+                    return Err(CheckpointError::FileSystem(FileSystemError::Io {
+                        path: directory.to_string(),
+                        message: error.to_string(),
+                    }));
                 }
             }
 
@@ -591,10 +597,12 @@ impl ArrayFormat for ZarrFormat {
                 }
 
                 // Send the guard with the buffer so its bytes stay counted after the producer moves to the next file.
-                let reservation = Budget::Write.reserve(context, bytes.len())?;
-                sender.send((path, bytes.into_owned(), reservation)).map_err(|_| CheckpointError::Io {
-                    path: directory.to_string(),
-                    message: "the threads that write Zarr files have stopped".to_string(),
+                let reservation = MemoryBudget::Write.reserve(context, bytes.len())?;
+                sender.send((path, bytes.into_owned(), reservation)).map_err(|_| {
+                    CheckpointError::FileSystem(FileSystemError::Io {
+                        path: directory.to_string(),
+                        message: "the threads that write Zarr files have stopped".to_string(),
+                    })
                 })
             });
 
@@ -635,7 +643,7 @@ impl ArrayFormat for ZarrFormat {
 
     fn shard_writer(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         arrays: &[ArrayDescriptor],
         shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
@@ -650,7 +658,7 @@ impl ArrayFormat for ZarrFormat {
 
     fn write_from_checkpoint(
         &self,
-        directory: &CheckpointPath,
+        directory: &FileSystemPath,
         checkpoint: &dyn ArrayCheckpoint,
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
@@ -663,7 +671,7 @@ impl ArrayFormat for ZarrFormat {
         let chunk_byte_size = if directory.filesystem().supports_shared_writes() {
             chunk_byte_size
         } else {
-            chunk_byte_size.min((Budget::Write.capacity(context) / 2).max(1))
+            chunk_byte_size.min((MemoryBudget::Write.capacity(context) / 2).max(1))
         };
 
         // Continue the round-robin across arrays so single-chunk arrays do not all go to the first participant. Without
@@ -683,7 +691,7 @@ impl ArrayFormat for ZarrFormat {
     }
 }
 
-/// Reads arrays on demand from a Zarr v3 group on any [`FileSystem`](crate::FileSystem).
+/// Reads arrays on demand from a Zarr v3 group on any [`FileSystem`](ryft_core::FileSystem).
 ///
 /// Open a group written by [`ZarrFormat`] or a compatible writer with [`Self::open`]. The [`ArrayCheckpoint`] keeps the
 /// group's location and array metadata. Each read fetches only the chunks that overlap the requested range. See
@@ -691,7 +699,7 @@ impl ArrayFormat for ZarrFormat {
 #[derive(Clone, Debug)]
 pub struct ZarrCheckpoint {
     /// Root directory of the group.
-    directory: CheckpointPath,
+    directory: FileSystemPath,
 
     /// Descriptors in the group's recorded order, or in node name order if the group has no name table.
     arrays: Vec<ArrayDescriptor>,
@@ -712,10 +720,10 @@ impl ZarrCheckpoint {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Io`] if the reader cannot access a directory or metadata file. Returns
+    /// Returns [`CheckpointError::FileSystem`] if the reader cannot access a directory or metadata file. Returns
     /// [`CheckpointError::InvalidFile`] for malformed metadata, duplicate logical names, unsupported codecs or unknown
     /// required fields. Zstandard compression requires the `zstd` feature. Missing chunks cause errors on read.
-    pub fn open(directory: &CheckpointPath) -> Result<Self, CheckpointError> {
+    pub fn open(directory: &FileSystemPath) -> Result<Self, CheckpointError> {
         let group_path = directory.join(ZARR_METADATA_FILE_NAME);
         let group: Value = read_json(&group_path)?;
         validate_metadata(&group, "group", &["consolidated_metadata"])
@@ -780,7 +788,7 @@ impl ZarrCheckpoint {
 
     /// Returns the group directory containing the array nodes and the group's `zarr.json`.
     #[inline]
-    pub fn directory(&self) -> &CheckpointPath {
+    pub fn directory(&self) -> &FileSystemPath {
         &self.directory
     }
 }
@@ -825,7 +833,7 @@ impl ArrayCheckpoint for ZarrCheckpoint {
 /// to a chunk while peers fill other columns. Sequential writers must finish a chunk before moving to the next.
 struct ZarrShardWriter {
     /// Root of the Zarr group.
-    directory: CheckpointPath,
+    directory: FileSystemPath,
 
     /// Layout of each array in specification order.
     layouts: Vec<ZarrArrayLayout>,
@@ -834,7 +842,7 @@ struct ZarrShardWriter {
     shared: bool,
 
     /// Array index, chunk index, path and writer for the file currently open on this process.
-    current: Option<(usize, u64, CheckpointPath, ZarrChunkWriter)>,
+    current: Option<(usize, u64, FileSystemPath, ZarrChunkWriter)>,
 
     /// Reused across all compressed chunks written by this process.
     #[cfg(feature = "zstd")]
@@ -847,8 +855,8 @@ impl ZarrShardWriter {
         let Some((index, _, path, writer)) = self.current.take() else { return Ok(()) };
         let layout = &self.layouts[index];
         match writer {
-            ZarrChunkWriter::Shared(writer) => writer.finish(),
-            ZarrChunkWriter::Sequential { writer, remaining: 0 } => writer.finish(),
+            ZarrChunkWriter::Shared(writer) => Ok(writer.finish()?),
+            ZarrChunkWriter::Sequential { writer, remaining: 0 } => Ok(writer.finish()?),
             ZarrChunkWriter::Sequential { remaining, .. } => Err(CheckpointError::InvalidArgument {
                 message: format!("sequential Zarr chunk is missing {remaining} bytes"),
             }),
@@ -881,7 +889,7 @@ impl ShardWriter for ZarrShardWriter {
     fn write_scratch_bytes(&self, index: usize) -> usize {
         self.layouts.get(index).map_or(0, |layout| {
             let Some(encoding) = &layout.encoding else { return 0 };
-            let capacity = Budget::Write.capacity(self.directory.context());
+            let capacity = MemoryBudget::Write.capacity(self.directory.context());
             if self.directory.filesystem().supports_shared_writes() || capacity == usize::MAX {
                 return encoding.write_bytes;
             }
@@ -913,7 +921,7 @@ impl ShardWriter for ZarrShardWriter {
                 let path = layout.chunk_path(&self.directory.join(&layout.node_name), chunk)?;
                 let writer = if let Some(encoding) = &layout.encoding {
                     // Keep space for the padded object and codec buffers until this chunk is published.
-                    let reservation = Budget::Write.reserve(path.context(), encoding.write_bytes)?;
+                    let reservation = MemoryBudget::Write.reserve(path.context(), encoding.write_bytes)?;
                     ZarrChunkWriter::Encoded { bytes: Vec::with_capacity(size as usize), reservation }
                 } else if self.shared {
                     ZarrChunkWriter::Shared(path.shared_writer()?)
@@ -936,9 +944,12 @@ impl ShardWriter for ZarrShardWriter {
             let (_, _, path, writer) = self.current.as_mut().unwrap();
             let writer: &mut dyn FileWriter = match writer {
                 ZarrChunkWriter::Shared(writer) => {
-                    writer
-                        .seek(SeekFrom::Start(start))
-                        .map_err(|error| CheckpointError::Io { path: path.to_string(), message: error.to_string() })?;
+                    writer.seek(SeekFrom::Start(start)).map_err(|error| {
+                        CheckpointError::FileSystem(FileSystemError::Io {
+                            path: path.to_string(),
+                            message: error.to_string(),
+                        })
+                    })?;
                     writer.as_mut()
                 }
                 ZarrChunkWriter::Sequential { writer, remaining } => {
@@ -1009,7 +1020,7 @@ enum ZarrChunkWriter {
         bytes: Vec<u8>,
 
         /// Covers the object, its index and one chunk of codec scratch space through publication.
-        reservation: Reservation,
+        reservation: MemoryReservation,
     },
 }
 
@@ -1052,10 +1063,10 @@ struct ZarrArrayLayout {
 
 impl ZarrArrayLayout {
     /// Creates the child directory and writes its metadata with the original array name.
-    fn write_metadata(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn write_metadata(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         let node = directory.join(&self.node_name);
         node.create_directory()?;
-        node.join(ZARR_METADATA_FILE_NAME).write(&self.metadata_bytes())
+        Ok(node.join(ZARR_METADATA_FILE_NAME).write(&self.metadata_bytes())?)
     }
 
     /// Returns the bytes of the array's `zarr.json` file, including the Ryft tag needed to interpret raw bits.
@@ -1080,7 +1091,7 @@ impl ZarrArrayLayout {
 
     /// Returns the chunk path after creating any missing ancestors. Other processes may create the same parents while
     /// opening neighboring chunks.
-    fn chunk_path(&self, node: &CheckpointPath, chunk: u64) -> Result<CheckpointPath, CheckpointError> {
+    fn chunk_path(&self, node: &FileSystemPath, chunk: u64) -> Result<FileSystemPath, CheckpointError> {
         let path = self.grid.path(node, &self.shape, '/', chunk);
         path.parent().unwrap().create_directory()?;
         Ok(path)
@@ -1206,7 +1217,7 @@ impl ZarrDataType {
 #[derive(Clone, Debug)]
 struct ZarrArrayStorage {
     /// Directory of the array node.
-    node: CheckpointPath,
+    node: FileSystemPath,
 
     /// Regular grid of the stored chunks.
     grid: ZarrGrid,
@@ -1220,7 +1231,7 @@ struct ZarrArrayStorage {
 
 impl ZarrArrayStorage {
     /// Reads the array metadata and reports validation errors against the node's `zarr.json` file.
-    fn open(node: CheckpointPath, name: Option<&str>, offset: u64) -> Result<(ArrayDescriptor, Self), CheckpointError> {
+    fn open(node: FileSystemPath, name: Option<&str>, offset: u64) -> Result<(ArrayDescriptor, Self), CheckpointError> {
         let path = node.join(ZARR_METADATA_FILE_NAME);
         let metadata = read_json(&path)?;
         Self::from_metadata(node, &metadata, name, offset)
@@ -1230,7 +1241,7 @@ impl ZarrArrayStorage {
     /// Checks that the reader can interpret the chunks described by `metadata`. The descriptor starts at virtual byte
     /// `offset` and excludes padding. A name from the group takes precedence over the node's name.
     fn from_metadata(
-        node: CheckpointPath,
+        node: FileSystemPath,
         metadata: &Value,
         name: Option<&str>,
         offset: u64,
@@ -1323,7 +1334,7 @@ impl ZarrArrayStorage {
         let span = self.grid.span(shape, range.start, range.end);
         if span.start + span.length == range.end {
             let path = self.grid.path(&self.node, shape, self.separator, span.chunk);
-            return path.read_range(span.offset..span.offset + span.length);
+            return Ok(path.read_range(span.offset..span.offset + span.length)?);
         }
 
         let mut bytes = read_buffer(&self.node, (range.end - range.start) as usize)?;
@@ -1653,7 +1664,7 @@ impl ZarrEncoding {
     }
 
     /// Reads only the index suffix. A damaged index fails the read before any offsets are used.
-    fn read_index(&self, path: &CheckpointPath) -> Result<Option<ShardIndex>, CheckpointError> {
+    fn read_index(&self, path: &FileSystemPath) -> Result<Option<ShardIndex>, CheckpointError> {
         if self.entries == 0 {
             return Ok(None);
         }
@@ -1673,7 +1684,7 @@ impl ZarrEncoding {
     /// Validates the encoded length before allocating a buffer for a frame or an uncompressed inner chunk.
     fn stored_range(
         &self,
-        path: &CheckpointPath,
+        path: &FileSystemPath,
         index: Option<&ShardIndex>,
         entry: usize,
     ) -> Result<Range<u64>, CheckpointError> {
@@ -1755,7 +1766,7 @@ impl ZarrEncoding {
                 // Hold scratch from the first non-empty read until the last cached index and decoded chunk are dropped.
                 // An empty gather needs neither buffer.
                 if reservation.is_none() {
-                    reservation = Some(Budget::Read.reserve(context, self.read_bytes)?);
+                    reservation = Some(MemoryBudget::Read.reserve(context, self.read_bytes)?);
                 }
 
                 let (object, entry) = self.location(shape, &storage.grid, span.chunk);
@@ -1833,7 +1844,7 @@ impl ZarrEncoding {
     /// written successfully the multipart writer must remain uncommitted.
     fn write(
         &self,
-        path: &CheckpointPath,
+        path: &FileSystemPath,
         layout: &ZarrArrayLayout,
         bytes: &[u8],
         #[cfg(feature = "zstd")] mut compressor: Option<&mut Compressor<'_>>,
@@ -1891,7 +1902,7 @@ impl ZarrEncoding {
             writer.write_all(&index.encode()).map_err(|error| CheckpointError::from_stream_error(path, error))?;
         }
 
-        writer.finish()
+        Ok(writer.finish()?)
     }
 }
 
@@ -1938,7 +1949,7 @@ impl ZarrGrid {
     }
 
     /// Expands a row-major chunk index into a path under `node`. A scalar has no coordinates, so its key is `c`.
-    fn path(&self, node: &CheckpointPath, shape: &[usize], separator: char, mut chunk: u64) -> CheckpointPath {
+    fn path(&self, node: &FileSystemPath, shape: &[usize], separator: char, mut chunk: u64) -> FileSystemPath {
         let mut key = String::from("c");
         if self.outer_rank == 0 {
             for _ in shape {
@@ -2027,7 +2038,7 @@ impl ZarrGrid {
     /// request size because another writer may have chosen chunks much larger than the array.
     fn read_chunk(
         &self,
-        path: &CheckpointPath,
+        path: &FileSystemPath,
         base: u64,
         shape: &[usize],
         range: &Range<u64>,
@@ -2037,7 +2048,7 @@ impl ZarrGrid {
         // Combining rows from a chunk needs a second buffer. When the caller limits read memory, let it reserve the
         // whole budget for its destination and fill each row directly.
         let context = path.context();
-        let combine = Budget::Read.capacity(context) == usize::MAX;
+        let combine = MemoryBudget::Read.capacity(context) == usize::MAX;
         loop {
             context.validate_not_canceled()?;
             let mut last = first;
@@ -2057,7 +2068,7 @@ impl ZarrGrid {
                 let end = last.offset + last.length;
 
                 // Count the whole read, including gaps between rows, until the last row reaches its destination.
-                let _reservation = Budget::Read.reserve(context, (end - first.offset) as usize)?;
+                let _reservation = MemoryBudget::Read.reserve(context, (end - first.offset) as usize)?;
                 let data = path.read_range(base + first.offset..base + end)?;
                 let mut span = first;
                 loop {
@@ -2124,11 +2135,11 @@ fn read_fits(physical_bytes: u64, logical_bytes: usize, capacity: usize) -> bool
 /// callback receives the path and bytes for each metadata file or chunk. It can write borrowed bytes immediately or
 /// take ownership of the bytes before handing them to a worker.
 fn write_arrays<'o>(
-    directory: &CheckpointPath,
+    directory: &FileSystemPath,
     specifications: &[ArraySpecification],
     layouts: &[ZarrArrayLayout],
     produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
-    write: &mut dyn FnMut(CheckpointPath, Cow<'_, [u8]>) -> Result<(), CheckpointError>,
+    write: &mut dyn FnMut(FileSystemPath, Cow<'_, [u8]>) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
     let context = directory.context();
     for (index, (specification, layout)) in specifications.iter().zip(layouts).enumerate() {
@@ -2155,7 +2166,7 @@ fn write_arrays<'o>(
 
         // Count the conversion buffer once while its chunks borrow from it. A short final chunk needs a separate buffer
         // for zero padding.
-        let _conversion = matches!(bytes, Cow::Owned(_)).then(|| context.recorder().reserve(bytes.len()));
+        let _conversion = matches!(bytes, Cow::Owned(_)).then(|| MemoryReservation::uncharged(context, bytes.len()));
         for (chunk, contents) in bytes.chunks(chunk_byte_count).enumerate() {
             context.validate_not_canceled()?;
             let contents = if contents.len() == chunk_byte_count {
@@ -2256,22 +2267,24 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::from_slice;
 
-    use ryft_core::{Complex, Layout, StridedLayout, Typed, bf16, f4e2m1fn, f8e4m3fn, f16};
+    use ryft_core::{
+        Complex, Layout, MemoryLimits, StridedLayout, TransferContext, Typed, bf16, f4e2m1fn, f8e4m3fn, f16,
+    };
 
     use crate::statistics::StatisticsReporter;
     use crate::tests::RecordingFileSystem;
     use crate::{
-        CheckpointOperation, CheckpointOperationContext, CheckpointableLoader, CheckpointableSaver, HostArrayHandler,
-        MemoryLimits, ParameterizedHandler, ParameterizedMetadata,
+        CheckpointOperation, CheckpointableLoader, CheckpointableSaver, HostArrayHandler, ParameterizedHandler,
+        ParameterizedMetadata,
     };
 
     #[cfg(feature = "object-store")]
-    use crate::filesystems::objects::tests::test_object_store_root;
+    use crate::tests::test_object_store_root;
 
     use super::*;
 
     /// Saves the test arrays in order, borrowing each array when the format requests it.
-    fn write(format: ZarrFormat, directory: &CheckpointPath, arrays: &[(&str, Array)]) -> Result<(), CheckpointError> {
+    fn write(format: ZarrFormat, directory: &FileSystemPath, arrays: &[(&str, Array)]) -> Result<(), CheckpointError> {
         let specifications = arrays
             .iter()
             .map(|(name, array)| ArraySpecification::new(*name, array.r#type().into_owned()))
@@ -2285,7 +2298,7 @@ mod tests {
     }
 
     /// Replaces the group or array metadata and checks the path and error message reported by the reader.
-    fn check_invalid_metadata(directory: &CheckpointPath, path: &CheckpointPath, metadata: &Value, expected: &str) {
+    fn check_invalid_metadata(directory: &FileSystemPath, path: &FileSystemPath, metadata: &Value, expected: &str) {
         path.write(&encode_metadata(metadata)).unwrap();
         assert!(matches!(
             ZarrCheckpoint::open(directory),
@@ -2296,7 +2309,7 @@ mod tests {
 
     /// Replaces the default grid with chunks split along both inner dimensions and keys separated by dots. The value 99
     /// marks padding so any padding that reaches the result differs from the original values.
-    fn write_multidimensional_grid(directory: &CheckpointPath) -> Array {
+    fn write_multidimensional_grid(directory: &FileSystemPath) -> Array {
         let node = directory.join("stack");
         let values = (1u16..=30).collect::<Vec<_>>();
         let array = Array::from_elements(ArrayType::new_static(DataType::U16, [2, 3, 5]), &values).unwrap();
@@ -2336,7 +2349,7 @@ mod tests {
     #[test]
     fn test_zarr_format_with_chunk_shape() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let rows = Array::matrix(3, 4, (1u8..=12).collect()).unwrap();
         let scalar = Array::scalar(7u8).unwrap();
         let format = ZarrFormat::new()
@@ -2362,7 +2375,7 @@ mod tests {
     #[test]
     fn test_zarr_format_with_chunk_shape_invalid() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let arrays = [("v", Array::vector(vec![1u16, 2, 3]).unwrap())];
         let invalid = Err(CheckpointError::InvalidArray {
             name: "v".to_string(),
@@ -2386,7 +2399,7 @@ mod tests {
     #[test]
     fn test_zarr_format_with_shard_shape() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let format = ZarrFormat::new().with_chunk_shape("rows", [2, 4]).with_shard_shape("rows", [4, 8]);
         let arrays = [ArraySpecification::new("rows", ArrayType::new_static(DataType::U8, [5, 9]))];
         let layouts = format.prepare_group(&directory, &arrays, &|_| None, false).unwrap();
@@ -2423,7 +2436,7 @@ mod tests {
     #[test]
     fn test_zarr_format_with_preferred_split_axes_invalid() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let arrays = [("v", Array::vector(vec![1u16, 2, 3]).unwrap())];
         assert_eq!(
             write(ZarrFormat::new().with_preferred_split_axes("v", [1]), &directory, &arrays),
@@ -2454,7 +2467,7 @@ mod tests {
     #[test]
     fn test_zarr_format_with_zstd() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let arrays = [("v", Array::vector(vec![1u8, 2, 3]).unwrap())];
         assert_eq!(
             write(ZarrFormat::new().with_zstd(23), &directory, &arrays),
@@ -2462,7 +2475,7 @@ mod tests {
                 message: "expected a Zstandard compression level in `-131072..=22`, got `23`".to_string(),
             }),
         );
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(3));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(3));
         let directory = directory.with_context(&context);
         let bytes = 3 + encoded_bound(3);
         assert_eq!(
@@ -2483,7 +2496,7 @@ mod tests {
     #[test]
     fn test_zarr_format_write() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let matrix = Array::matrix(2, 3, vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
         let scalar = Array::scalar(7i64).unwrap();
         assert_eq!(write(ZarrFormat::new(), &directory, &[("$.weights", matrix), ("$.step", scalar)]), Ok(()));
@@ -2537,7 +2550,7 @@ mod tests {
     fn test_zarr_format_write_chunks() {
         // A row occupies six bytes. A 13-byte target fits two rows, so the final chunk needs one row of padding.
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let rows = Array::matrix(3, 3, vec![1u16, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
         assert_eq!(
             write(ZarrFormat::new().with_chunk_byte_size(Some(13)), &directory, &[("rows", rows.clone())]),
@@ -2560,7 +2573,7 @@ mod tests {
 
         // Even a one-byte target must hold one whole row.
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         assert_eq!(
             write(ZarrFormat::new().with_chunk_byte_size(Some(1)), &directory, &[("rows", rows.clone())]),
             Ok(()),
@@ -2572,8 +2585,8 @@ mod tests {
     #[test]
     fn test_zarr_format_write_with_memory_limit() {
         let temporary = tempfile::tempdir().unwrap();
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(2));
-        let directory = CheckpointPath::from(temporary.path()).with_context(&context);
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(2));
+        let directory = FileSystemPath::from(temporary.path()).with_context(&context);
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
         let r#type = ArrayType::new_static(DataType::U8, [6]).with_layout(Layout::Strided(StridedLayout::new(vec![2])));
         let weights = Array::from_elements(r#type, &[1u8, 2, 3, 4, 5, 6]).unwrap();
@@ -2581,7 +2594,7 @@ mod tests {
 
         // Each transfer is smaller than a chunk. The final chunk still needs two padding bytes.
         assert_eq!(write(format, &directory, &[("weights", weights), ("step", step.clone())]), Ok(()));
-        assert_eq!(Budget::Write.limit(&context), 2);
+        assert_eq!(MemoryBudget::Write.limit(&context), 2);
         assert_eq!(directory.join("weights/c/0").read(), Ok(vec![1, 2, 3, 4]));
         assert_eq!(directory.join("weights/c/1").read(), Ok(vec![5, 6, 0, 0]));
         assert_eq!(ZarrCheckpoint::open(&directory).unwrap().read("step"), Ok(step));
@@ -2598,7 +2611,7 @@ mod tests {
         // The caller writes the group metadata first and the oversized chunk itself. Workers write the rest.
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path().join("concurrent"));
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path().join("concurrent"));
         assert_eq!(write(ZarrFormat::new().with_write_concurrency(4), &directory, &arrays), Ok(()));
         let writes = filesystem.take_writes();
         assert_eq!(writes.len(), 2 * arrays.len() + 1);
@@ -2620,7 +2633,7 @@ mod tests {
 
         // A single writer changes which thread owns each write but must produce identical files.
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path().join("sequential"));
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path().join("sequential"));
         assert_eq!(write(ZarrFormat::new().with_write_concurrency(1), &directory, &arrays), Ok(()));
         let sequential_writes = filesystem.take_writes();
         assert_eq!(sequential_writes.len(), writes.len());
@@ -2635,7 +2648,7 @@ mod tests {
     fn test_zarr_format_write_concurrent_statistics() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let arrays = [("a", Array::scalar(1u8).unwrap()), ("b", Array::scalar(2u8).unwrap())];
         let (sender, receiver) = sync_channel(1);
         let reporter = StatisticsReporter::new(move |report| sender.send(report).unwrap());
@@ -2656,16 +2669,16 @@ mod tests {
     fn test_zarr_format_write_concurrent_failure() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default().with_failing_write("a%2Fb/zarr.json"));
-        let directory = CheckpointPath::new(filesystem, temporary.path());
+        let directory = FileSystemPath::new(filesystem, temporary.path());
         let arrays = [("a/b", Array::scalar(1u8).unwrap()), ("second", Array::scalar(2u8).unwrap())];
 
         // With one worker the first chunk cannot start until that worker has recorded the metadata failure.
         assert_eq!(
             write(ZarrFormat::new().with_write_concurrency(2), &directory, &arrays),
-            Err(CheckpointError::Io {
+            Err(CheckpointError::FileSystem(FileSystemError::Io {
                 path: directory.join("a%2Fb/zarr.json").to_string(),
                 message: "full".to_string(),
-            }),
+            })),
         );
         assert_eq!(directory.join("a%2Fb/c").exists(), Ok(false));
         assert_eq!(directory.join("second/zarr.json").exists(), Ok(false));
@@ -2675,7 +2688,7 @@ mod tests {
     fn test_zarr_format_write_empty() {
         // An empty array needs no chunk files, but its chunk extents must still be positive.
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let empty = Array::from_elements::<f32>(ArrayType::new_static(DataType::F32, [0, 4]), &[]).unwrap();
         assert_eq!(
             write(ZarrFormat::new().with_chunk_byte_size(Some(8)), &directory, &[("empty", empty.clone())]),
@@ -2697,7 +2710,7 @@ mod tests {
     #[test]
     fn test_zarr_format_write_invalid() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let scalar = Array::scalar(1u8).unwrap();
         assert_eq!(
             write(ZarrFormat::new(), &directory, &[("", scalar.clone())]),
@@ -2751,7 +2764,7 @@ mod tests {
     #[test]
     fn test_zarr_format_write_float8() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let weights = Array::new(ArrayType::new_static(DataType::F8E5M2, [2]), vec![0x3c, 0xfc]).unwrap();
         let scales = Array::new(ArrayType::new_static(DataType::F8E8M0FNU, [2]), vec![0, 127]).unwrap();
         let arrays = [("weights", weights.clone()), ("scales", scales.clone())];
@@ -2809,7 +2822,7 @@ mod tests {
         let structure = state.iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
 
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
         let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(format));
 
@@ -2889,7 +2902,7 @@ mod tests {
     #[test]
     fn test_zarr_format_shard_writer() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::local(temporary.path());
+        let directory = FileSystemPath::local(temporary.path());
         let arrays = [ArrayDescriptor::new("rows", DataType::U8, [3, 2], 0..6)];
 
         // A shard boundary after two rows need not create a second file on shared storage.
@@ -2962,7 +2975,7 @@ mod tests {
     #[test]
     fn test_zarr_format_shard_writer_indexed() {
         // The four-byte shard has two two-byte chunks and a 36-byte index. Leave one more byte for multipart uploads.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(43));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(43));
         let directory = test_object_store_root().with_context(&context);
         let format = ZarrFormat::new().with_chunk_shape("rows", [2]).with_shard_shape("rows", [4]);
         let arrays = [ArrayDescriptor::new("rows", DataType::U8, [8], 0..8)];
@@ -2971,15 +2984,15 @@ mod tests {
 
         // Release each complete object immediately. An interrupted shard must leave no visible partial data.
         writer.write_at(0, 0, &[1, 2, 3, 4]).unwrap();
-        assert_eq!(Budget::Write.limit(&context), 43);
+        assert_eq!(MemoryBudget::Write.limit(&context), 43);
         assert_eq!(directory.join("rows/c/0").size(), Ok(40));
         writer.write_at(0, 4, &[5, 6]).unwrap();
-        assert_eq!(Budget::Write.limit(&context), 1);
+        assert_eq!(MemoryBudget::Write.limit(&context), 1);
         assert_eq!(
             writer.finish(),
             Err(CheckpointError::InvalidArgument { message: "sequential Zarr chunk is missing 2 bytes".to_string() }),
         );
-        assert_eq!(Budget::Write.limit(&context), 43);
+        assert_eq!(MemoryBudget::Write.limit(&context), 43);
         assert_eq!(directory.join("rows/c/1").exists(), Ok(false));
     }
 
@@ -2987,14 +3000,14 @@ mod tests {
     fn test_zarr_format_write_from_checkpoint() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let source = CheckpointPath::new(filesystem.clone(), temporary.path().join("source"));
+        let source = FileSystemPath::new(filesystem.clone(), temporary.path().join("source"));
         let step = Array::scalar(7u16).unwrap();
         let empty = Array::vector::<u8>(vec![]).unwrap();
         let rows = Array::matrix(3, 2, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
         let arrays = [("step", step.clone()), ("empty", empty.clone()), ("rows", rows.clone())];
         write(ZarrFormat::new(), &source, &arrays).unwrap();
         let checkpoint = ZarrCheckpoint::open(&source).unwrap();
-        let directory = CheckpointPath::from(temporary.path().join("group"));
+        let directory = FileSystemPath::from(temporary.path().join("group"));
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
 
         // Chunk ownership rotates across arrays, skipping the empty array. Process zero takes the scalar and the padded
@@ -3017,7 +3030,7 @@ mod tests {
 
         // With independent directories each process must write every chunk.
         let independent = first.with_primary_process(None).unwrap();
-        let local = CheckpointPath::local(temporary.path().join("local"));
+        let local = FileSystemPath::local(temporary.path().join("local"));
         assert_eq!(format.write_from_checkpoint(&local, &checkpoint, 2, &independent), Ok(()));
         let restored = format.open(&local).unwrap();
         assert_eq!(restored.arrays(), checkpoint.arrays());
@@ -3027,8 +3040,8 @@ mod tests {
     #[test]
     fn test_zarr_format_write_from_checkpoint_indexed() {
         let temporary = tempfile::tempdir().unwrap();
-        let source = CheckpointPath::from(temporary.path().join("source"));
-        let destination = CheckpointPath::from(temporary.path().join("destination"));
+        let source = FileSystemPath::from(temporary.path().join("source"));
+        let destination = FileSystemPath::from(temporary.path().join("destination"));
         let rows = Array::matrix(5, 9, (0u8..45).collect::<Vec<_>>()).unwrap();
         write(ZarrFormat::new(), &source, &[("rows", rows.clone())]).unwrap();
         let checkpoint = ZarrCheckpoint::open(&source).unwrap();
@@ -3058,21 +3071,21 @@ mod tests {
         let rows = Array::matrix(3, 2, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
         write(ZarrFormat::new(), &root, &[("rows", rows.clone())]).unwrap();
         let checkpoint = ZarrCheckpoint::open(&root).unwrap();
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(4));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(4));
         let output = root.join("copy").with_context(&context);
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
 
         // The staged bytes and the multipart writer share the four-byte limit, even across a chunk boundary.
         let result = format.write_from_checkpoint(&output, &checkpoint, 32, &MultiprocessingOptions::default());
         assert_eq!(result, Ok(()));
-        assert_eq!(Budget::Write.limit(&context), 4);
+        assert_eq!(MemoryBudget::Write.limit(&context), 4);
         assert_eq!(format.open(&output).unwrap().read("rows"), Ok(rows));
     }
 
     #[test]
     fn test_zarr_checkpoint_open() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let first = Array::vector(vec![1u8, 2, 3]).unwrap();
         let second = Array::scalar(4.0f64).unwrap();
         write(ZarrFormat::new(), &directory, &[("b", first), ("a/x", second)]).unwrap();
@@ -3094,7 +3107,7 @@ mod tests {
     #[test]
     fn test_zarr_checkpoint_open_names() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let arrays = [(r"a\b", Array::scalar(1u8).unwrap()), ("rate", Array::scalar(2u8).unwrap())];
         write(ZarrFormat::new(), &directory, &arrays).unwrap();
 
@@ -3136,7 +3149,7 @@ mod tests {
     #[test]
     fn test_zarr_checkpoint_open_extensions() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let array = Array::scalar(7u8).unwrap();
         write(ZarrFormat::new(), &directory, &[("a", array.clone())]).unwrap();
 
@@ -3165,7 +3178,7 @@ mod tests {
     #[test]
     fn test_zarr_checkpoint_open_invalid() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         write(ZarrFormat::new(), &directory, &[("a", Array::vector(vec![1u8, 2]).unwrap())]).unwrap();
         let path = directory.join("a/zarr.json");
         let original = read_metadata(path.path());
@@ -3269,14 +3282,14 @@ mod tests {
         let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
         assert!(matches!(
             checkpoint.read("a"),
-            Err(CheckpointError::Io { path, .. }) if path == chunk.display().to_string(),
+            Err(CheckpointError::FileSystem(FileSystemError::Io { path, .. })) if path == chunk.display().to_string(),
         ));
     }
 
     #[test]
     fn test_zarr_checkpoint_open_invalid_codecs() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let path = directory.join("v/zarr.json");
         let format = ZarrFormat::new().with_chunk_shape("v", [2]).with_shard_shape("v", [4]);
         write(format, &directory, &[("v", Array::vector(vec![1u8, 2]).unwrap())]).unwrap();
@@ -3340,7 +3353,7 @@ mod tests {
     #[test]
     fn test_zarr_checkpoint_open_overflow() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         write(ZarrFormat::new(), &directory, &[("a", Array::vector(vec![1f32]).unwrap())]).unwrap();
         let path = directory.join("a/zarr.json");
         let mut metadata = read_metadata(path.path());
@@ -3353,7 +3366,7 @@ mod tests {
     #[test]
     fn test_zarr_checkpoint_directory() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         write(ZarrFormat::new(), &directory, &[]).unwrap();
         assert_eq!(ZarrCheckpoint::open(&directory).unwrap().directory(), &directory);
     }
@@ -3361,7 +3374,7 @@ mod tests {
     #[test]
     fn test_zarr_checkpoint_read_scratch_bytes() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let format = ZarrFormat::new().with_shard_shape("empty", [2]).with_shard_shape("a", [2]);
         let empty = Array::vector(Vec::<u8>::new()).unwrap();
         let values = Array::vector(vec![1u8]).unwrap();
@@ -3375,7 +3388,7 @@ mod tests {
     fn test_zarr_checkpoint_read_bytes() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let stack = Array::from_elements(
             ArrayType::new_static(DataType::F32, [4, 2]),
             &[0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
@@ -3413,7 +3426,7 @@ mod tests {
     fn test_zarr_checkpoint_read_bytes_multidimensional() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let node = directory.join("stack");
         let array = write_multidimensional_grid(&directory);
         let bytes = little_endian_bytes(&array).unwrap().into_owned();
@@ -3430,7 +3443,7 @@ mod tests {
         );
 
         // Without scratch space, read directly into the destination one row at a time, skipping all padding.
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(0));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(0));
         let direct = ZarrCheckpoint::open(&directory.with_context(&context)).unwrap();
         assert_eq!(direct.read_bytes("stack", 0..60).as_ref(), Ok(&bytes));
         let reads = filesystem.take_reads();
@@ -3449,7 +3462,7 @@ mod tests {
     fn test_zarr_checkpoint_read_bytes_indexed() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let rows = Array::matrix(3, 5, (1u8..=15).collect::<Vec<_>>()).unwrap();
         let format = ZarrFormat::new().with_chunk_shape("rows", [2, 2]).with_shard_shape("rows", [4, 4]);
         write(format, &directory, &[("rows", rows)]).unwrap();
@@ -3462,12 +3475,12 @@ mod tests {
         assert_eq!(filesystem.take_reads(), vec![(path.clone(), 16..84), (path.clone(), 1..2), (path, 4..5)]);
 
         let limit = checkpoint.read_scratch_bytes("rows");
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_read_bytes(limit));
+        let context = TransferContext::from(MemoryLimits::new().with_read_bytes(limit));
         let checkpoint = ZarrCheckpoint::open(&directory.with_context(&context)).unwrap();
         let mut output = [0; 5];
         checkpoint.read_ranges_into("rows", &mut [3..6, 13..15].into_iter(), &mut output).unwrap();
         assert_eq!(output, [4, 5, 6, 14, 15]);
-        assert_eq!(Budget::Read.limit(&context), limit);
+        assert_eq!(MemoryBudget::Read.limit(&context), limit);
 
         let mut bytes = shard.read().unwrap();
         bytes[16] ^= 1;
@@ -3479,14 +3492,14 @@ mod tests {
                 message: "invalid Zarr shard index checksum".to_string(),
             }),
         );
-        assert_eq!(Budget::Read.limit(&context), limit);
+        assert_eq!(MemoryBudget::Read.limit(&context), limit);
     }
 
     #[cfg(feature = "zstd")]
     #[test]
     fn test_zarr_checkpoint_read_bytes_compressed() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let values = (1u16..=30).collect::<Vec<_>>();
         let stack = Array::from_elements(ArrayType::new_static(DataType::U16, [2, 3, 5]), &values).unwrap();
         let bytes = little_endian_bytes(&stack).unwrap();
@@ -3524,7 +3537,7 @@ mod tests {
     fn test_zarr_checkpoint_read_ranges_into() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let node = directory.join("stack");
         let array = write_multidimensional_grid(&directory);
         let bytes = little_endian_bytes(&array).unwrap();
@@ -3575,7 +3588,7 @@ mod tests {
     fn test_zarr_checkpoint_read_ranges_into_columns() {
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
-        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let directory = FileSystemPath::new(filesystem.clone(), temporary.path());
         let matrix = Array::matrix(5, 6, (0u8..30).collect()).unwrap();
         let format = ZarrFormat::new().with_chunk_shape("w", [3, 2]).with_shard_shape("w", [6, 6]).with_zstd(1);
         write(format, &directory, &[("w", matrix)]).unwrap();
@@ -3592,7 +3605,7 @@ mod tests {
     #[test]
     fn test_zarr_shard_writer_write_scratch_bytes() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = CheckpointPath::from(temporary.path());
+        let directory = FileSystemPath::from(temporary.path());
         let format = ZarrFormat::new().with_chunk_shape("a", [2]).with_shard_shape("a", [4]);
         let arrays = [ArrayDescriptor::new("a", DataType::U8, [4], 0..4)];
         let writer = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
@@ -3603,7 +3616,7 @@ mod tests {
     #[test]
     fn test_zarr_shard_writer_write_scratch_bytes_multipart() {
         let capacity = 24 << 20;
-        let context = CheckpointOperationContext::from(MemoryLimits::new().with_write_bytes(capacity));
+        let context = TransferContext::from(MemoryLimits::new().with_write_bytes(capacity));
         let directory = test_object_store_root().with_context(&context);
         let format = ZarrFormat::new().with_chunk_shape("a", [1 << 20]).with_shard_shape("a", [16 << 20]);
         let arrays = [ArrayDescriptor::new("a", DataType::U8, [16 << 20], 0..16 << 20)];
@@ -3613,11 +3626,11 @@ mod tests {
         assert_eq!(input, (2 << 20) - 260);
 
         // Retain the transfer while the encoder starts the upload.
-        let _download = Budget::Write.reserve(&context, input).unwrap();
+        let _download = MemoryBudget::Write.reserve(&context, input).unwrap();
 
         // Hold the padded object, inner chunk and index while measuring the remaining upload space.
-        let _encoding = Budget::Write.reserve(&context, (17 << 20) + 260).unwrap();
-        assert_eq!(Budget::Write.limit(&context), MINIMUM_PART_BYTES);
+        let _encoding = MemoryBudget::Write.reserve(&context, (17 << 20) + 260).unwrap();
+        assert_eq!(MemoryBudget::Write.limit(&context), MINIMUM_PART_BYTES);
     }
 
     #[test]

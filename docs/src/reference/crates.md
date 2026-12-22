@@ -25,7 +25,7 @@ entries.
 | `tokenizers` (default) | `ryft-tokenizers` | `ryft::tokenizers` |
 | `renderers` (default) | `tokenizers` and `ryft-renderers` | `ryft::renderers` |
 | `checkpoints` (default) | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
-| `object-store`, `zarr` and `zstd` | Object storage, Zarr and Zstandard compression in `ryft-checkpoints` | `ryft::checkpoints` |
+| `object-store`, `zarr` and `zstd` | Object storage, Zarr and Zstandard compression for `ryft-checkpoints` | `ryft::ObjectStoreFileSystem` and `ryft::checkpoints` |
 | `cuda` and `rocm` | `ryft-cuda` and `ryft-rocm` | `ryft::cuda` and `ryft::rocm` |
 | `cuda-12`, `cuda-13` and `rocm-10` | `cuda` or `rocm`, `xla` and the matching PJRT plugin | `ryft::xla` with `Platform::Cuda` or `Platform::Rocm` |
 | `tpu`, `neuron`, `metal` and `mps` | `xla` and the matching PJRT plugin | `ryft::xla` with the matching `Platform` |
@@ -55,7 +55,7 @@ commit.
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
-| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.4` | Arrays, tracing, and composable program transformations | | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
+| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.4` | Arrays, tracing, composable program transformations, and file systems | `object-store` | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
 | [`ryft-macros`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md) | `0.0.4` | Procedural macros for parameters, operations, and kernels | | [Parameter Structures](../concepts/parameter-structures.md), [Adding a New Operation](../operations/adding-a-new-operation.md), [The Kernel Language](../kernels/kernel-language.md) | [`ryft_macros`](../api/ryft_macros/index.html) |
 
 ### Train and Run Models
