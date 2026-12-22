@@ -198,9 +198,9 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array as CoreArray, ConvertElementType, Device, DeviceMesh, Dot, DotDimensionNumbers, FactorKind, FillLike,
-        LogicalMesh, MeshAxis, MeshAxisType, Mul, Placeholder, Qr, Reshard, ShardMapOptions, Sharding,
-        ShardingDimension, Slice, Transpose, Typed, shard_map,
+        Array as CoreArray, ConvertElementType, Device, DeviceMesh, Dot, DotDimensionNumbers, FactorKind, LogicalMesh,
+        MeshAxis, MeshAxisType, Mul, Placeholder, Qr, Reshard, ShardMapOptions, Sharding, ShardingDimension, Slice,
+        Transpose, Typed, shard_map,
     };
 
     use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
@@ -274,7 +274,7 @@ mod tests {
                   func.func @main(%arg0: tensor<4x3x2xf64>) -> (tensor<4x3x2xf64>, tensor<4x2x2xf64>) {
                     %0 = stablehlo.abs %arg0 : tensor<4x3x2xf64>
                     %cst = stablehlo.constant dense<0.000000e+00> : tensor<f64>
-                    %1 = stablehlo.reduce(%0 init: %cst) across dimensions = [1, 2] : (tensor<4x3x2xf64>, tensor<f64>) -> tensor<4xf64>
+                    %1 = stablehlo.reduce(%0 init: %cst) across dimensions = [1] : (tensor<4x3x2xf64>, tensor<f64>) -> tensor<4x2xf64>
                      reducer(%arg1: tensor<f64>, %arg2: tensor<f64>)  {
                       %18 = stablehlo.maximum %arg1, %arg2 : tensor<f64>
                       %19 = stablehlo.compare NE, %arg1, %arg1, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
@@ -283,18 +283,18 @@ mod tests {
                       %22 = stablehlo.select %19, %arg1, %21 : tensor<i1>, tensor<f64>
                       stablehlo.return %22 : tensor<f64>
                     }
-                    %2 = stablehlo.reduce_precision %1, format = e11m0 : tensor<4xf64>
+                    %2 = stablehlo.reduce_precision %1, format = e11m0 : tensor<4x2xf64>
                     %cst_0 = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
-                    %3 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f64>) -> tensor<4xf64>
+                    %3 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f64>) -> tensor<4x2xf64>
                     %cst_1 = stablehlo.constant dense<4.4942328371557898E+307> : tensor<f64>
-                    %4 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f64>) -> tensor<4xf64>
-                    %5 = stablehlo.clamp %3, %2, %4 : tensor<4xf64>
-                    %6 = stablehlo.broadcast_in_dim %5, dims = [0] : (tensor<4xf64>) -> tensor<4x3x2xf64>
+                    %4 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f64>) -> tensor<4x2xf64>
+                    %5 = stablehlo.clamp %3, %2, %4 : tensor<4x2xf64>
+                    %6 = stablehlo.broadcast_in_dim %5, dims = [0, 2] : (tensor<4x2xf64>) -> tensor<4x3x2xf64>
                     %7 = stablehlo.divide %arg0, %6 : tensor<4x3x2xf64>
                     %8:2 = stablehlo.custom_call @Qr(%7) : (tensor<4x3x2xf64>) -> (tensor<4x3x2xf64>, tensor<4x2xf64>)
                     %9 = stablehlo.custom_call @ProductOfElementaryHouseholderReflectors(%8#0, %8#1) : (tensor<4x3x2xf64>, tensor<4x2xf64>) -> tensor<4x3x2xf64>
                     %10 = stablehlo.slice %8#0 [0:4, 0:2, 0:2] : (tensor<4x3x2xf64>) -> tensor<4x2x2xf64>
-                    %11 = stablehlo.broadcast_in_dim %5, dims = [0] : (tensor<4xf64>) -> tensor<4x2x2xf64>
+                    %11 = stablehlo.broadcast_in_dim %5, dims = [0, 2] : (tensor<4x2xf64>) -> tensor<4x2x2xf64>
                     %12 = stablehlo.multiply %10, %11 : tensor<4x2x2xf64>
                     %13 = stablehlo.iota dim = 1 : tensor<4x2x2xi32>
                     %14 = stablehlo.iota dim = 2 : tensor<4x2x2xi32>
@@ -427,7 +427,7 @@ mod tests {
                     %0:2 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [{"x"}, {}, {}]>] out_shardings=[<@mesh, [{"x"}, {}, {}]>, <@mesh, [{"x"}, {}, {}]>] manual_axes={"x"} (%arg1: tensor<2x2x3xf64>) {
                       %1 = stablehlo.abs %arg1 : tensor<2x2x3xf64>
                       %cst = stablehlo.constant dense<0.000000e+00> : tensor<f64>
-                      %2 = stablehlo.reduce(%1 init: %cst) across dimensions = [1, 2] : (tensor<2x2x3xf64>, tensor<f64>) -> tensor<2xf64>
+                      %2 = stablehlo.reduce(%1 init: %cst) across dimensions = [1] : (tensor<2x2x3xf64>, tensor<f64>) -> tensor<2x3xf64>
                        reducer(%arg2: tensor<f64>, %arg3: tensor<f64>)  {
                         %19 = stablehlo.maximum %arg2, %arg3 : tensor<f64>
                         %20 = stablehlo.compare NE, %arg2, %arg2, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
@@ -436,18 +436,18 @@ mod tests {
                         %23 = stablehlo.select %20, %arg2, %22 : tensor<i1>, tensor<f64>
                         stablehlo.return %23 : tensor<f64>
                       }
-                      %3 = stablehlo.reduce_precision %2, format = e11m0 : tensor<2xf64>
+                      %3 = stablehlo.reduce_precision %2, format = e11m0 : tensor<2x3xf64>
                       %cst_0 = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
-                      %4 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f64>) -> tensor<2xf64>
+                      %4 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f64>) -> tensor<2x3xf64>
                       %cst_1 = stablehlo.constant dense<4.4942328371557898E+307> : tensor<f64>
-                      %5 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f64>) -> tensor<2xf64>
-                      %6 = stablehlo.clamp %4, %3, %5 : tensor<2xf64>
-                      %7 = stablehlo.broadcast_in_dim %6, dims = [0] : (tensor<2xf64>) -> tensor<2x2x3xf64>
+                      %5 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f64>) -> tensor<2x3xf64>
+                      %6 = stablehlo.clamp %4, %3, %5 : tensor<2x3xf64>
+                      %7 = stablehlo.broadcast_in_dim %6, dims = [0, 2] : (tensor<2x3xf64>) -> tensor<2x2x3xf64>
                       %8 = stablehlo.divide %arg1, %7 : tensor<2x2x3xf64>
                       %9:2 = stablehlo.custom_call @Qr(%8) : (tensor<2x2x3xf64>) -> (tensor<2x2x3xf64>, tensor<2x2xf64>)
                       %10 = stablehlo.slice %9#0 [0:2, 0:2, 0:2] : (tensor<2x2x3xf64>) -> tensor<2x2x2xf64>
                       %11 = stablehlo.custom_call @ProductOfElementaryHouseholderReflectors(%10, %9#1) : (tensor<2x2x2xf64>, tensor<2x2xf64>) -> tensor<2x2x2xf64>
-                      %12 = stablehlo.broadcast_in_dim %6, dims = [0] : (tensor<2xf64>) -> tensor<2x2x3xf64>
+                      %12 = stablehlo.broadcast_in_dim %6, dims = [0, 2] : (tensor<2x3xf64>) -> tensor<2x2x3xf64>
                       %13 = stablehlo.multiply %9#0, %12 : tensor<2x2x3xf64>
                       %14 = stablehlo.iota dim = 1 : tensor<2x2x3xi32>
                       %15 = stablehlo.iota dim = 2 : tensor<2x2x3xi32>
@@ -516,7 +516,7 @@ mod tests {
                 &session,
                 CompilationOptions::new(mesh.clone()),
             )?;
-            assert_no_collectives(&function.program().optimized()?);
+            assert_no_collectives(&function.executable().compiled_program().optimized()?);
 
             let (q, r) = function.executable().execute(&session, input.clone())?;
             assert_close(&q.copy_to_host()?, &expected_q, 1e-13);
