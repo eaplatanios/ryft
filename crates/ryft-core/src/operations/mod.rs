@@ -30,6 +30,7 @@ pub mod dot;
 pub mod einsum;
 pub mod exponential;
 pub mod extrema;
+pub mod linear_algebra;
 pub mod logical;
 pub mod manipulation;
 pub mod quantization;
@@ -152,6 +153,10 @@ pub use exponential::{
 pub use extrema::{
     CLAMP_OPERATION_NAME, Clamp, ClampOperation, ExtremaOperations, MAX_OPERATION_NAME, MIN_OPERATION_NAME,
     MaxOperation, Maximum, MinOperation, Minimum,
+};
+pub use linear_algebra::{
+    LinearAlgebraOperations, TRIANGULAR_SOLVE_OPERATION_NAME, Triangle, TriangleKind, TriangularSolve,
+    TriangularSolveOperation, TriangularSolveOptions, TriangularSolveSide, TriangularSolveTransposition,
 };
 pub use logical::{
     AND_OPERATION_NAME, And, AndOperation, LogicalOperations, NOT_OPERATION_NAME, Not, NotOperation, OR_OPERATION_NAME,

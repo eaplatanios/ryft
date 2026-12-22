@@ -28,25 +28,26 @@ use crate::operations::{
     DynamicReshapeOperation, DynamicRngBitGenerator, DynamicSliceOperation, DynamicUpdateSliceOperation, Einsum, Erf,
     ErfOperation, ExpM1Operation, ExpOperation, ExponentialOperations, ExtremaOperations, FillLikeOperation,
     FloorOperation, GatherOperation, GuardOperation, GuardOperationKey, ImaginaryOperation, IotaLikeOperation,
-    IotaOperation, LiftedCustomRules, LinearCallOperation, Ln1pOperation, LogAddExpOperation, LogOperation,
-    LogicalOperations, LogisticOperation, ManipulationOperations, MaxOperation, MinOperation, Mul, MulOperation,
-    NegOperation, NotOperation, OneLikeOperation, OneOperation, OrOperation, PadOperation, ParallelAllGatherOperation,
-    ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation,
-    ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation, ParallelVaryOperation,
-    Place, PlaceOperation, Placed, PowOperation, Print, PrintOperation, REMATERIALIZE_OPERATION_NAME,
-    RaggedDotOperation, RealOperation, ReduceOperation, ReducePrecisionOperation, ReductionOperations,
-    ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
-    ReferenceOperations, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Rem, RemOperation,
-    RematerializeOperation, ReshapeOperation, ReshardOperation, ReverseOperation, RngBitGenerator,
-    RngBitGeneratorOperation, RoundOperation, RoundingOperations, RsqrtOperation, SaturatingSub,
-    SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterOperation, Select, SelectOperation,
-    SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherOperation, SerializedIotaOperation,
-    SerializedReshapeOperation, SerializedRngBitGeneratorOperation, SerializedScanOperation,
+    IotaOperation, LiftedCustomRules, LinearAlgebraOperations, LinearCallOperation, Ln1pOperation, LogAddExpOperation,
+    LogOperation, LogicalOperations, LogisticOperation, ManipulationOperations, MaxOperation, MinOperation, Mul,
+    MulOperation, NegOperation, NotOperation, OneLikeOperation, OneOperation, OrOperation, PadOperation,
+    ParallelAllGatherOperation, ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation,
+    ParallelPermuteOperation, ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation,
+    ParallelVaryOperation, Place, PlaceOperation, Placed, PowOperation, Print, PrintOperation,
+    REMATERIALIZE_OPERATION_NAME, RaggedDotOperation, RealOperation, ReduceOperation, ReducePrecisionOperation,
+    ReductionOperations, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation,
+    ReferenceNewOperation, ReferenceOperations, ReferenceReadOperation, ReferenceSwapOperation,
+    ReferenceWriteOperation, Rem, RemOperation, RematerializeOperation, ReshapeOperation, ReshardOperation,
+    ReverseOperation, RngBitGenerator, RngBitGeneratorOperation, RoundOperation, RoundingOperations, RsqrtOperation,
+    SaturatingSub, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterOperation, Select,
+    SelectOperation, SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherOperation,
+    SerializedIotaOperation, SerializedReshapeOperation, SerializedRngBitGeneratorOperation, SerializedScanOperation,
     SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation, ShardingOperations, SignOperation,
     SinOperation, SliceOperation, Softmax, Sort, SortOperation, SqrtOperation, StopGradient, StopGradientOperation,
     Sub, SubOperation, Tag, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
-    TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
-    decode_dimension_arithmetic, encode_dimension_arithmetic, encode_dimension_arithmetic_key,
+    TriangularSolveOperation, TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation,
+    ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic, encode_dimension_arithmetic,
+    encode_dimension_arithmetic_key,
 };
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
@@ -119,6 +120,7 @@ pub enum ArrayOperation<V: Value<Type = ArrayType>> {
     Dot(DotOperation),
     RaggedDot(RaggedDotOperation),
     ScaledDot(ScaledDotOperation),
+    TriangularSolve(TriangularSolveOperation),
     #[ryft(collective, lockstep)]
     AxisIndex(AxisIndexOperation),
     #[ryft(collective, lockstep)]
@@ -303,6 +305,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 encoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 SerializedArrayOperation::ScaledDot(Box::new(inner.clone()))
             }
+            Self::TriangularSolve(inner) => SerializedArrayOperation::TriangularSolve(*inner),
             Self::AxisIndex(inner) => {
                 validate_encoded_collective(&[inner.axis_name()], None, inner.mesh(), encoder)?;
                 SerializedArrayOperation::AxisIndex(inner.clone())
@@ -539,6 +542,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 decoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 Self::ScaledDot(*operation)
             }
+            SerializedArrayOperation::TriangularSolve(operation) => Self::TriangularSolve(operation),
             SerializedArrayOperation::AxisIndex(operation) => {
                 validate_decoded_collective(1, None, operation.mesh(), decoder)?;
                 Self::AxisIndex(operation)
@@ -759,6 +763,7 @@ pub enum SerializedArrayOperation {
     Dot(Box<DotOperation>),
     RaggedDot(Box<RaggedDotOperation>),
     ScaledDot(Box<ScaledDotOperation>),
+    TriangularSolve(TriangularSolveOperation),
     AxisIndex(AxisIndexOperation),
     ParallelReduce(Box<ParallelReduceOperation>),
     ParallelVary(ParallelVaryOperation),
@@ -847,6 +852,7 @@ pub trait ArrayOperations<T = <Self as Capability>::Universe>:
     + Sort<T>
     + DotOperations<T>
     + Einsum<T>
+    + LinearAlgebraOperations<T>
     + CollectiveOperations<T>
     + Compare<Self, T>
     + Select<T>
@@ -883,6 +889,7 @@ impl<
         + Sort<T>
         + DotOperations<T>
         + Einsum<T>
+        + LinearAlgebraOperations<T>
         + CollectiveOperations<T>
         + Compare<V, T>
         + Select<T>
@@ -2127,8 +2134,8 @@ mod tests {
         DynamicBroadcastOperation, DynamicReshapeOperation, GatherDimensionNumbers, MulOperation, NamedComposite,
         ParallelAllGatherOutputVariance, ParallelCastTarget, RaggedDotDimensionNumbers, RandomAlgorithm,
         ReduceOperation, ReductionKind, RematerializationOptimizationBarrier, RoundingMethod, ScanOperation,
-        ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance, WhileOperation,
-        ZeroOperation,
+        ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance, TriangleKind,
+        TriangularSolveOptions, WhileOperation, ZeroOperation,
     };
     use crate::parameters::Placeholder;
     use crate::partial::{PartialEvaluationContext, PartialValue, ResidualPolicyReference};
@@ -2470,6 +2477,21 @@ mod tests {
                         "accumulation_type": "F32",
                         "has_lhs_scale": true,
                         "has_rhs_scale": false,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::TriangularSolve(TriangularSolveOperation::new(TriangularSolveOptions::new(
+                    TriangleKind::Lower,
+                ))),
+                serde_json::json!({
+                    "TriangularSolve": {
+                        "options": {
+                            "side": "Left",
+                            "triangle": "Lower",
+                            "unit_diagonal": false,
+                            "transposition": "None",
+                        },
                     },
                 }),
             ),

@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `Triangle` for keeping the lower or upper triangle of each matrix, with an optional diagonal offset.
+- Added `TriangularSolve` and `TriangularSolveOperation` for solving batches of `f32` and `f64` triangular systems,
+  with derivative and batching rules.
+- Added the `LinearAlgebraOperations` bundle which bundles together `Triangle` and `TriangularSolveOperation`,
+  and which `ArrayOperations` includes.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

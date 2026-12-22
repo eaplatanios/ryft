@@ -87,23 +87,23 @@ These decisions apply to every operation below.
 
 ### 1. Shared Helpers
 
-- [ ] Add a capability that keeps the lower or upper triangle of each matrix, with an optional diagonal offset. Solves,
+- [x] Add a capability that keeps the lower or upper triangle of each matrix, with an optional diagonal offset. Solves,
       Cholesky, QR and the eigendecomposition all need it.
-- [ ] Add the module, the capability bundle and the shared shape validation. Keep helpers for batched products and
+- [x] Add the module, the capability bundle and the shared shape validation. Keep helpers for batched products and
       conjugate transposes private to the module.
 
 ### 2. Triangular Solves
 
-- [ ] Implement forward and backward substitution for eager arrays. Cover left and right solves, either triangle, unit
+- [x] Implement forward and backward substitution for eager arrays. Cover left and right solves, either triangle, unit
       or explicit diagonal, and ordinary, transposed and adjoint systems. Support multiple right-hand sides.
-- [ ] Lower through [`stablehlo.triangular_solve`][solve]. Verify that unused triangle entries and the stored diagonal
+- [x] Lower through [`stablehlo.triangular_solve`][solve]. Verify that unused triangle entries and the stored diagonal
       in unit mode cannot affect the answer. Supply actual ones where a backend reads that diagonal.
-- [ ] Differentiate both inputs using solves. For `A X = B`, solve `A dX = dB − dA X`. Project the coefficient tangent
+- [x] Differentiate both inputs using solves. For `A X = B`, solve `A dX = dB − dA X`. Project the coefficient tangent
       onto the active triangle and clear its diagonal in unit mode.
-- [ ] Transpose the solve with respect to `B`. Ryft pairs complex values without conjugation, so the transpose of an
+- [x] Transpose the solve with respect to `B`. Ryft pairs complex values without conjugation, so the transpose of an
       adjoint solve uses the conjugate of `A` with no transposition. StableHLO has no such mode. Stage the conjugation
       of `A` explicitly.
-- [ ] Batch a mapped right-hand side with shared coefficients as additional columns or rows, so that the coefficients
+- [x] Batch a mapped right-hand side with shared coefficients as additional columns or rows, so that the coefficients
       are not copied.
 
 ### 3. Cholesky

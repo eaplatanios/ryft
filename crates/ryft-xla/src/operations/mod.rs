@@ -32,8 +32,8 @@ use ryft_core::{
     SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation, ScatterReductionKind,
     SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation, SliceOperation,
     SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation, TanOperation, TanhOperation,
-    TransferToMemoryOperation, TransposeOperation, UnavailableCustomRules, UpdateSliceOperation, Value,
-    ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
+    TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, UnavailableCustomRules,
+    UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::dialects::{stable_hlo, tensor};
@@ -68,6 +68,7 @@ pub mod dimensions;
 pub mod dot;
 pub mod exponential;
 pub mod extrema;
+pub mod linear_algebra;
 pub mod logical;
 pub mod manipulation;
 pub mod quantization;
@@ -482,6 +483,10 @@ impl Operation {
             }
             Self::Array(ArrayOperation::ScaledDot(_)) => {
                 // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::TriangularSolve(_)) => {
+                // Type inference rejects dynamic extents, so no input of a solve has physical padding.
                 Ok(())
             }
             Self::Array(ArrayOperation::ParallelRaggedAllToAll(_)) => {
@@ -1014,6 +1019,7 @@ impl_from_for_array_operation!(SortOperation);
 impl_from_for_array_operation!(DotOperation);
 impl_from_for_array_operation!(RaggedDotOperation);
 impl_from_for_array_operation!(ScaledDotOperation);
+impl_from_for_array_operation!(TriangularSolveOperation);
 impl_from_for_array_operation!(AxisIndexOperation);
 impl_from_for_array_operation!(ParallelReduceOperation);
 impl_from_for_array_operation!(ParallelVaryOperation);
@@ -1114,6 +1120,7 @@ where
             Self::Dot(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::RaggedDot(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ScaledDot(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::TriangularSolve(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::AxisIndex(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelReduce(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelVary(operation) => operation.lower(context, input_values, input_types, output_types),
@@ -1551,9 +1558,9 @@ mod tests {
         RematerializationOptimizationBarrier, RematerializeOperation, ResidualPolicyReference, ResidualZeroProvider,
         Rsqrt, SCATTER_OPERATION_NAME, ScanOperation, ScatterDimensionNumbers, SelectOperation, Shape, ShardMapOptions,
         Sign, Sin, SinOperation, SortDirection, Sqrt, StagingContext, StaticShape, TagOperation, Tanh, Tolerance,
-        Tracer as CoreTracer, TracingContext, TransferToMemoryOperation, TypeError, Typed, TypedProgram, UnreducedKind,
-        ValueProjection, ValueResolution, WhileOperation, XorOperation, ZeroOperation,
-        differentiable_dot_product_attention, rematerialize, shard_map,
+        Tracer as CoreTracer, TracingContext, TransferToMemoryOperation, TriangleKind, TriangularSolveOptions,
+        TypeError, Typed, TypedProgram, UnreducedKind, ValueProjection, ValueResolution, WhileOperation, XorOperation,
+        ZeroOperation, differentiable_dot_product_attention, rematerialize, shard_map,
     };
     use ryft_mlir::Region as MlirRegion;
     use ryft_mlir::dialects::func;
@@ -2507,6 +2514,11 @@ mod tests {
                 true,
             ))
             .validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(
+            Operation::from(TriangularSolveOperation::new(TriangularSolveOptions::new(TriangleKind::Lower)))
+                .validate_data_derived_dimension_use(),
             Ok(()),
         );
         assert_eq!(
