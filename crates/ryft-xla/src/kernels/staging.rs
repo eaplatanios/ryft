@@ -16,6 +16,7 @@
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
@@ -58,7 +59,7 @@ use crate::kernels::caching::KernelArtifact;
 use crate::kernels::tuning::SharedKernelCompiler;
 use crate::kernels::{
     CustomCallOperationKernelExtension, KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension,
-    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
+    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding, with_kernel_provenance,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -1810,7 +1811,7 @@ impl KernelCompilerBinding {
             })
         };
 
-        let compile: Arc<CompileKernel> = Arc::new(move |definition, facts, cache| {
+        let compile: Arc<CompileKernel> = Arc::new(move |definition, facts, calls, cache| {
             let components = checked()?;
             let (compiler, target, options, adapter, compiler_configuration, adapter_configuration) =
                 components.as_ref();
@@ -1821,50 +1822,61 @@ impl KernelCompilerBinding {
                 .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             let definition = KernelDefinition::new(definition.operation().clone(), body)?;
             let verified = definition.verify_with_limit(maximum_programs)?;
-            let execution = facts.execution_key()?;
-            let configuration = encode_length_prefixed_pair(compiler_configuration, execution.as_bytes());
 
-            // A cache hit skips native compilation only. Admission still enforces the current resource limits,
-            // cancellation signal and target support before we consult the local artifact.
-            let artifact = if let Some((disk, authentication, handler)) = cache {
+            // A hit still requires live admission, including resource limits and cancellation. On a miss without disk
+            // storage the compiler performs these checks itself.
+            let admit = || {
                 compiler
                     .admit(&verified, target, options, &schedule)
                     .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-                checked()?;
+                checked().map(|_| ())
+            };
 
-                let entry = KernelArtifact::new(
-                    disk,
-                    authentication,
-                    handler,
-                    &verified,
-                    &configuration,
-                    adapter_configuration,
-                )?;
-
-                if let Some(call) = entry.load(&verified, &configuration, adapter, adapter_configuration) {
-                    checked()?;
-                    return Ok(call);
+            let entry = match definition.semantic_key().map(|key| calls.entry(key)) {
+                Ok(Entry::Occupied(entry)) => {
+                    admit()?;
+                    return Ok(Cow::Borrowed(entry.into_mut()));
                 }
+                Ok(Entry::Vacant(entry)) => Some(entry),
+                Err(_) => None,
+            };
 
-                Some(entry)
+            let execution = facts.execution_key()?;
+            let configuration = encode_length_prefixed_pair(compiler_configuration, execution.as_bytes());
+            let semantic = entry.as_ref().map(|entry| entry.key().as_str());
+            let artifact = if let Some(((disk, authentication, handler), key)) = cache.zip(semantic) {
+                admit()?;
+                Some(KernelArtifact::new(disk, authentication, handler, key, &configuration, adapter_configuration))
             } else {
                 None
             };
 
-            let output = verified.compile_and_check_configuration(
-                compiler,
-                target,
-                options,
-                &schedule,
-                compiler_configuration,
-            )?;
+            let call = if let Some(call) = artifact
+                .as_ref()
+                .and_then(|entry| entry.load(&verified, &configuration, adapter, adapter_configuration))
+            {
+                checked()?;
+                call
+            } else {
+                let output = verified.compile_and_check_configuration(
+                    compiler,
+                    target,
+                    options,
+                    &schedule,
+                    compiler_configuration,
+                )?;
+                let call =
+                    verified.build_custom_call(semantic, &configuration, &output, adapter, adapter_configuration)?;
+                if let Some(artifact) = artifact {
+                    artifact.store(&verified, adapter, &call);
+                }
+                call
+            };
 
-            let call = verified.build_custom_call(&configuration, &output, adapter, adapter_configuration)?;
-            if let Some(artifact) = artifact {
-                artifact.store(&verified, adapter, &call);
-            }
-
-            Ok(call)
+            Ok(match entry {
+                Some(entry) => Cow::Borrowed(entry.insert(call)),
+                None => Cow::Owned(call),
+            })
         });
 
         Ok(Self {
@@ -1965,16 +1977,18 @@ impl KernelCompilerBinding {
         self.configuration == encode_length_prefixed_pair(compiler_configuration, adapter_configuration)
     }
 
-    /// Verifies and compiles the attached body using the selected target, then builds its custom call.
-    fn compile(
+    /// Verifies the attached body and returns its custom call before placement and source locations. A body without an
+    /// exact semantic key bypasses both caches.
+    fn compile<'o>(
         &self,
         definition: &KernelDefinition<KernelExtension>,
         facts: &KernelExecutionFacts,
+        calls: &'o mut HashMap<String, CustomCallOperation>,
         cache: Option<(&DiskCache, &CacheKey)>,
-    ) -> Result<CustomCallOperation, KernelCallError> {
+    ) -> Result<Cow<'o, CustomCallOperation>, KernelCallError> {
         let cache =
             cache.zip(self.runtime()).map(|((disk, key), runtime)| (disk, key, runtime.provider().identifier()));
-        (self.compile)(definition, facts, cache)
+        (self.compile)(definition, facts, calls, cache)
     }
 }
 
@@ -2018,11 +2032,12 @@ type ComputeCodeGenerationKey = dyn Fn(&KernelCompilerReport) -> Result<Vec<u8>,
 /// Compiles a kernel with the binding's explicitly selected extension family.
 type CompileKernel = dyn Send
     + Sync
-    + Fn(
+    + for<'o> Fn(
         &KernelDefinition<KernelExtension>,
         &KernelExecutionFacts,
+        &'o mut HashMap<String, CustomCallOperation>,
         Option<(&DiskCache, &CacheKey, &str)>,
-    ) -> Result<CustomCallOperation, KernelCallError>;
+    ) -> Result<Cow<'o, CustomCallOperation>, KernelCallError>;
 
 /// Operations on a verified portable body that need access to the typed compiler behind a binding.
 enum Inspection<'a> {
@@ -2229,6 +2244,10 @@ pub(crate) fn select_kernels(
     let facts = execution_facts()?;
     let authentication = disk_cache.filter(|_| binding.runtime().is_some()).and_then(CacheKey::load);
     let cache = disk_cache.zip(authentication.as_ref());
+
+    // The binding and execution facts are fixed across all reachable regions of this selection. Only the kernel's
+    // semantics distinguish compiled calls. Each instruction supplies its own placement and source locations.
+    let mut calls = HashMap::new();
     let regions = program
         .regions()
         .iter()
@@ -2277,8 +2296,9 @@ pub(crate) fn select_kernels(
                         // The compiler sees the per-device kernel. The custom call that replaces the kernel call is
                         // declared for the placement of the values that the call receives and must give its outputs
                         // the types that the kernel call gave them, since the instruction keeps its output atoms.
-                        let compiled = binding.compile(&definition, &facts, cache)?;
+                        let compiled = binding.compile(&definition, &facts, &mut calls, cache)?;
                         let compiled = placed_custom_call(operation, &compiled, &actual_input_types)?;
+                        let compiled = with_kernel_provenance(&definition, compiled)?;
 
                         return Ok(Instruction::new(
                             compiled.into(),
@@ -2301,6 +2321,9 @@ pub(crate) fn select_kernels(
             ))
         })
         .collect::<Result<Vec<_>, KernelCallError>>()?;
+
+    // Release the unplaced images and their keys before `to_program` copies the reachable regions.
+    drop(calls);
 
     let arena =
         RegionArena::from_regions(regions).map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
@@ -2757,12 +2780,13 @@ mod tests {
         DimensionFromScalarOperation, DimensionType, DimensionValue, EffectClasses, EmptyRegionDriver,
         Error as CoreError, InstructionId, Layout, LiftedCustomRules, Memory, MeshAxis, MulOperation, NamedComposite,
         NothingSavable, PARALLEL_PERMUTE_OPERATION_NAME, ParameterProjection, PartialEvaluation, PartitionedProgram,
-        PrintOperation, ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver, RecursiveReferenceDischargeDriver,
-        ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead,
-        ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation,
-        RegionDriver, RematerializeOperation, ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate,
-        SCAN_OPERATION_NAME, ScanOperation, ShardMapOptions, StagedFunction, StagedProgram, TiledLayout,
-        TransferToMemoryOperation, ValueProjection, WhileOperation, composite, shard_map,
+        PrintOperation, ProgramBatchingOutputAxesPolicy, ProvenanceScope, RecursiveBatchingDriver,
+        RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeTarget,
+        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType,
+        ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation, ReshapeOperation,
+        ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation, ShardMapOptions,
+        StagedFunction, StagedProgram, TiledLayout, TransferToMemoryOperation, ValueProjection, WhileOperation,
+        composite, shard_map,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
@@ -2780,7 +2804,9 @@ mod tests {
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, ImageAdapter, binding, cpu_binding,
         definition, mapping_assertion_definition,
     };
-    use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, configuration_digest};
+    use crate::kernels::{
+        KERNEL_PROVENANCE_ATTRIBUTE, KERNEL_SCHEMA_ATTRIBUTE, KERNEL_SEMANTIC_ATTRIBUTE, configuration_digest,
+    };
     use crate::lowering::programs::ProgramLoweringAnalysisExtension;
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::test_manual_mesh;
@@ -2882,6 +2908,9 @@ mod tests {
 
         fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
             let _ = identity;
+            if self.key == 0 {
+                return Err(TypeError::invalid("fixture extension has no semantic key"));
+            }
             let mut key = b"ryft-xla.test.fixture\0v1\0".to_vec();
             key.extend_from_slice(&(FAMILY as u64).to_le_bytes());
             key.extend_from_slice(&self.key.to_le_bytes());
@@ -2951,12 +2980,13 @@ mod tests {
         .unwrap()
     }
 
-    /// Traces a scalar identity through a typed operation of the fixture compiler.
-    fn extended_definition() -> KernelDefinition<FixtureExtension<0>> {
+    /// Traces a scalar identity through a typed operation of the fixture compiler. A zero key models an extension
+    /// without a semantic encoding.
+    fn extended_definition(key: u32) -> KernelDefinition<FixtureExtension<0>> {
         KernelDefinition::trace(scalar_call(), |(references, _)| {
             let input = references[0].read()?;
             let output = references[0].context().bind(
-                PortableKernelOperation::Extension(FixtureExtension::<0> { key: 1 }),
+                PortableKernelOperation::Extension(FixtureExtension::<0> { key }),
                 vec![],
                 &[input],
             )?;
@@ -3397,6 +3427,18 @@ mod tests {
             1,
         )
         .unwrap()
+    }
+
+    /// Binds the inert image adapter to its private test runtime for authenticated disk cache lookups.
+    fn image_binding(target: FixtureTarget, options: u32, adapter: &Arc<ImageAdapter>) -> KernelCompilerBinding {
+        let mut binding =
+            KernelCompilerBinding::new(Compiler, target, options, KernelSchedule::default(), Arc::clone(adapter), 1)
+                .unwrap();
+
+        // SAFETY: This fixture only checks kernel selection. It never submits the synthetic call for execution.
+        binding.runtime =
+            Some(unsafe { KernelRuntime::new::<Compiler, ImageAdapter>(ordered_io_runtime_provider(["fixture"])) });
+        binding
     }
 
     /// Reconstructs the portable identity from its staged body, as selection does before compilation.
@@ -6359,7 +6401,7 @@ mod tests {
 
     #[test]
     fn test_kernel_call_context_call_projected_kernel() {
-        let definition = extended_definition();
+        let definition = extended_definition(1);
         let scalar = ArrayType::scalar(DataType::F32);
         let projected = trace_with_context(
             |context, input: ArrayTracer| context.call_projected_kernel(&definition, &[input]),
@@ -7763,7 +7805,7 @@ mod tests {
 
     #[test]
     fn test_kernel_compiler_binding_new_with_extensions() {
-        let definition = extended_definition();
+        let definition = extended_definition(1);
         let (_, program) = TestContext::trace(
             |inputs: Vec<TestTracer>| inputs[0].context().call_kernel(&definition, &inputs),
             definition.operation().input_types(),
@@ -7996,7 +8038,8 @@ mod tests {
         let portable = definition();
         let definition = restored_definition();
         let first_facts = facts().unwrap();
-        let first = binding.compile(&definition, &first_facts, None).unwrap();
+        let mut calls = HashMap::new();
+        let first = binding.compile(&definition, &first_facts, &mut calls, None).unwrap();
         assert_eq!(
             first.to_string(),
             indoc! {"
@@ -8017,7 +8060,8 @@ mod tests {
             encode_length_prefixed_pair(&compiler_configuration, first_facts.execution_key().unwrap().as_bytes());
         assert_eq!(first.validate_kernel_identity(&verified, Some((&producer, b"ryft.test.aot"))), Ok(()));
         let changed_version = KernelExecutionFacts { platform_version: "2".into(), ..first_facts.clone() };
-        let second = binding.compile(&definition, &changed_version, None).unwrap();
+        let mut calls = HashMap::new();
+        let second = binding.compile(&definition, &changed_version, &mut calls, None).unwrap();
         assert_eq!(
             second.validate_kernel_identity(&verified, Some((&producer, b"ryft.test.aot"))),
             Err(KernelCallError::Invalid {
@@ -8033,41 +8077,32 @@ mod tests {
         let cache = DiskCache::open(directory.path()).unwrap();
         let key = CacheKey::for_test();
         let adapter = Arc::new(ImageAdapter::default());
-        let bind = |options| {
-            let mut binding = KernelCompilerBinding::new(
-                Compiler,
-                FixtureTarget::Available,
-                options,
-                KernelSchedule::default(),
-                Arc::clone(&adapter),
-                1,
-            )
-            .unwrap();
-            // SAFETY: This fixture only checks kernel selection. It never submits the synthetic call for execution.
-            binding.runtime =
-                Some(unsafe { KernelRuntime::new::<Compiler, ImageAdapter>(ordered_io_runtime_provider(["fixture"])) });
-            binding
-        };
         let definition = restored_definition();
         let facts = facts().unwrap();
-        let first = bind(1).compile(&definition, &facts, Some((&cache, &key))).unwrap();
+
+        let mut calls = HashMap::new();
+        let first = image_binding(FixtureTarget::Available, 1, &adapter)
+            .compile(&definition, &facts, &mut calls, Some((&cache, &key)))
+            .unwrap();
         assert_eq!(adapter.builds(), 1);
 
         // Reopen the disk and construct another binding. A fresh compiler must see the identical call and alias map.
         let reopened = DiskCache::open(directory.path()).unwrap();
         let storage = Some((&reopened, &key));
-        assert_eq!(bind(1).compile(&definition, &facts, storage), Ok(first.clone()));
+        let binding = image_binding(FixtureTarget::Available, 1, &adapter);
+        assert_eq!(binding.compile(&definition, &facts, &mut HashMap::new(), storage), Ok(first.clone()));
         assert_eq!(adapter.builds(), 1);
 
         // Matching configuration bytes do not authorize a caller without the private runtime.
-        let mut explicit = bind(1);
+        let mut explicit = binding.clone();
         explicit.runtime = None;
-        assert_eq!(explicit.compile(&definition, &facts, storage), Ok(first.clone()));
+        assert_eq!(explicit.compile(&definition, &facts, &mut HashMap::new(), storage), Ok(first.clone()));
         assert_eq!(adapter.builds(), 2);
 
         let changed = KernelExecutionFacts { platform_version: "2".into(), ..facts.clone() };
-        assert_ne!(bind(1).compile(&definition, &changed, storage).unwrap(), first);
-        assert_ne!(bind(2).compile(&definition, &facts, storage).unwrap(), first);
+        assert_ne!(binding.compile(&definition, &changed, &mut HashMap::new(), storage).unwrap(), first);
+        let other = image_binding(FixtureTarget::Available, 2, &adapter);
+        assert_ne!(other.compile(&definition, &facts, &mut HashMap::new(), storage).unwrap(), first);
         assert_eq!(adapter.builds(), 4);
     }
 
@@ -8086,7 +8121,7 @@ mod tests {
         .unwrap();
         for binding in [binding(1), unavailable] {
             assert_eq!(
-                binding.compile(&definition, &changed_platform, None).unwrap_err(),
+                binding.compile(&definition, &changed_platform, &mut HashMap::new(), None).unwrap_err(),
                 KernelCallError::Invalid { message: "fixture execution platform mismatch".into() },
             );
         }
@@ -8136,17 +8171,18 @@ mod tests {
         };
         let binding = bind(false);
         let report = binding.report(&portable).unwrap();
-        assert_eq!(binding.compile(&definition, &facts, None).unwrap().target_name(), "fixture");
+        let mut calls = HashMap::new();
+        assert_eq!(binding.compile(&definition, &facts, &mut calls, None).unwrap().target_name(), "fixture");
         configuration.store(1, Ordering::SeqCst);
         let error = KernelCallError::Invalid {
             message: "selected kernel custom call adapter configuration changed after binding".into(),
         };
         assert_eq!(binding.code_generation_key(&report).unwrap_err(), error);
-        assert_eq!(binding.compile(&definition, &facts, None).unwrap_err(), error);
+        assert_eq!(binding.compile(&definition, &facts, &mut calls, None).unwrap_err(), error);
 
         configuration.store(0, Ordering::SeqCst);
         assert_eq!(
-            bind(true).compile(&definition, &facts, None).unwrap_err(),
+            bind(true).compile(&definition, &facts, &mut HashMap::new(), None).unwrap_err(),
             KernelCallError::Invalid {
                 message: "kernel custom call adapter configuration changed during compilation".into(),
             },
@@ -8225,16 +8261,17 @@ mod tests {
         };
         let binding = bind(false);
         let report = binding.report(&portable).unwrap();
-        assert_eq!(binding.compile(&definition, &facts, None).unwrap().target_name(), "fixture");
+        let mut calls = HashMap::new();
+        assert_eq!(binding.compile(&definition, &facts, &mut calls, None).unwrap().target_name(), "fixture");
         configuration.store(1, Ordering::SeqCst);
         let error =
             KernelCallError::Invalid { message: "selected kernel compiler configuration changed after binding".into() };
         assert_eq!(binding.code_generation_key(&report).unwrap_err(), error);
-        assert_eq!(binding.compile(&definition, &facts, None).unwrap_err(), error);
+        assert_eq!(binding.compile(&definition, &facts, &mut calls, None).unwrap_err(), error);
 
         configuration.store(0, Ordering::SeqCst);
         assert_eq!(
-            bind(true).compile(&definition, &facts, None).unwrap_err(),
+            bind(true).compile(&definition, &facts, &mut HashMap::new(), None).unwrap_err(),
             KernelCallError::Invalid { message: "kernel compiler configuration changed during compilation".into() },
         );
     }
@@ -8247,6 +8284,112 @@ mod tests {
         assert_eq!(selected.to_string(), SELECTED_IDENTITY);
         assert!(selected.effects().classes().is_empty());
         assert_eq!(selected.regions().len(), 1);
+    }
+
+    #[test]
+    fn test_select_kernels_compiles_each_distinct_kernel_once() {
+        let copy: KernelDefinition = KernelDefinition::trace(scalar_call(), |(references, _)| {
+            references[0].context().invoke_with_provenance_scope(ProvenanceScope::new("copy"), || {
+                references[0].write(&references[0].read()?)
+            })
+        })
+        .unwrap();
+
+        let scalar = ArrayType::scalar(DataType::F32);
+        let replicated = Sharding::replicated(test_manual_mesh("device", 2), 0);
+        let placed = scalar.clone().with_sharding(replicated).unwrap();
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let context = inputs[0].context();
+                let first = context.call_kernel(&copy, &inputs[..1])?;
+                let squared = context.call_kernel(&square_definition(), &first)?;
+                let last = context.call_kernel(&differentiable_definition(), &inputs[1..])?;
+                Ok(vec![squared[0].clone(), last[0].clone()])
+            },
+            vec![Type::Array(scalar.clone()), Type::Array(placed.clone())],
+        )
+        .unwrap();
+
+        let compilations = Arc::new(AtomicUsize::new(0));
+        let adapter = Arc::new(ImageAdapter::default());
+        let binding = image_binding(FixtureTarget::Counting(Arc::clone(&compilations)), 1, &adapter);
+        let select = |cache| {
+            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), cache, facts)
+                .unwrap()
+                .unwrap()
+        };
+
+        // Both copies use the same code. Only the first has a source location and only the last has a placed input.
+        let selected = select(None);
+        assert_eq!(compilations.load(Ordering::Relaxed), 2);
+        let [first, squared, last] = selected.instructions() else { panic!("expected three calls") };
+        let (Operation::CustomCall(first), Operation::CustomCall(squared), Operation::CustomCall(last)) =
+            (first.operation(), squared.operation(), last.operation())
+        else {
+            panic!("expected three custom calls");
+        };
+        assert_eq!(first.output_types(), &[scalar]);
+        assert_eq!(last.output_types(), &[placed]);
+        assert_eq!(first.input_output_aliases(), last.input_output_aliases());
+        assert_eq!(
+            first.attributes(),
+            last.clone().with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, r#"["copy"]"#).attributes(),
+        );
+        assert_ne!(squared.attributes(), last.attributes());
+
+        // A new selection starts empty. With a disk cache only the first selection needs the compiler.
+        let expected = selected.to_string();
+        assert_eq!(select(None).to_string(), expected);
+        assert_eq!(compilations.load(Ordering::Relaxed), 4);
+
+        let directory = tempdir().unwrap();
+        let cache = DiskCache::open(directory.path()).unwrap();
+        assert_eq!(select(Some(&cache)).to_string(), expected);
+        assert_eq!(compilations.load(Ordering::Relaxed), 6);
+        assert_eq!(select(Some(&cache)).to_string(), expected);
+        assert_eq!(compilations.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn test_select_kernels_without_semantic_key() {
+        let definition = extended_definition(0);
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let context = inputs[0].context();
+                let first = context.call_kernel(&definition, &inputs)?;
+                context.call_kernel(&definition, &first)
+            },
+            definition.operation().input_types(),
+        )
+        .unwrap();
+
+        let compilations = Arc::new(AtomicUsize::new(0));
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<0>>(
+            Compiler,
+            FixtureTarget::Counting(Arc::clone(&compilations)),
+            1,
+            KernelSchedule::default(),
+            Adapter::new("fixture"),
+            1,
+        )
+        .unwrap();
+
+        let selected =
+            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
+                .unwrap()
+                .unwrap();
+        assert_eq!(compilations.load(Ordering::Relaxed), 2);
+
+        // Execution still recognizes the kernel, but a consumer cannot recover a reusable artifact from the call.
+        let Operation::CustomCall(call) = selected.instructions()[0].operation() else {
+            panic!("expected a custom call");
+        };
+        assert!(call.has_kernel_attribute());
+        assert!(!call.attributes().iter().any(|(name, _)| name == KERNEL_SEMANTIC_ATTRIBUTE));
+        assert_eq!(
+            call.validate_kernel_identity(&definition.verify().unwrap(), None),
+            Err(KernelCallError::Invalid { message: "incomplete or mistyped kernel identity annotations".into() }),
+        );
     }
 
     #[test]

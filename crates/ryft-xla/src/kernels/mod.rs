@@ -300,11 +300,15 @@ const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 /// this trait, and an adapter for deferred output also validates its native decoder and compiler input schema.
 /// Registration and target capability checks must precede native loading or execution.
 ///
-/// Both [`KernelCustomCall`] and [`KernelCompilerBinding`] check the logical signature, aliases, and effects after the
-/// adapter returns, then record the semantic and compiler identity. An adapter must preserve the kernel's logical
-/// inputs and outputs. The XLA integration discharges only the reference state that the definition proves local.
-/// An adapter implementing native checked assertions must return precisely [`EffectClass::OrderedAssertion`],
-/// preserving their token chain, because the assertions remain observable even when the outputs are unused.
+/// Both [`KernelCustomCall`] and [`KernelCompilerBinding`] check the logical signature, aliases and effects after the
+/// adapter returns. They record the compiler configuration and the kernel's semantic digest. A binding can reuse the
+/// same operation across calls with the same semantic key in one program. For a kernel without a key, it omits the
+/// digest and compiles each call separately.
+///
+/// An adapter must preserve the kernel's logical inputs and outputs. The XLA integration discharges only the reference
+/// state that the definition proves local. An adapter implementing native checked assertions must return precisely
+/// [`EffectClass::OrderedAssertion`], preserving their token chain, because the assertions remain observable even
+/// when the outputs are unused.
 pub trait KernelCustomCallAdapter<Output, Extension: PortableKernelExtension = NoKernelExtension> {
     /// Returns deterministic bytes covering target names, buffer mappings, payload schemas, and plugin ABI facts.
     /// The key must remain stable while [`Self::custom_call`] translates a compiler output.
@@ -325,10 +329,10 @@ pub trait KernelCustomCallAdapter<Output, Extension: PortableKernelExtension = N
         output: &Output,
     ) -> Result<CustomCallOperation, KernelCallError>;
 
-    /// Checks whether an authenticated custom call still has a valid native payload and launch ABI for `kernel`.
-    /// An adapter opts into local artifact caching by validating the platform envelope against the live kernel.
-    /// The default declines reuse. Only a binding with a matching [`KernelRuntime`] can use this path, and it
-    /// verifies the compiler, adapter, and kernel identities independently. Returning `true` grants no runtime access.
+    /// Checks whether an authenticated custom call still has a valid native payload and launch ABI for `kernel`. An
+    /// adapter opts into disk caching by validating the platform envelope against the live kernel. The default declines
+    /// disk caching. Only a binding with a matching [`KernelRuntime`] can use this path, and it verifies the compiler,
+    /// adapter and kernel identities independently. Returning `true` grants no runtime access.
     fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_, Extension>, call: &CustomCallOperation) -> bool {
         let _ = (kernel, call);
         false
@@ -425,7 +429,10 @@ impl<Extension: PortableKernelExtension> KernelCustomCall<Extension> {
         adapter: &A,
     ) -> Result<Self, KernelCallError> {
         let adapter_configuration = adapter.configuration_key()?;
-        let operation = kernel.build_custom_call(configuration, output, adapter, &adapter_configuration)?;
+        let semantic = kernel.definition().semantic_key()?;
+        let operation =
+            kernel.build_custom_call(Some(&semantic), configuration, output, adapter, &adapter_configuration)?;
+        let operation = with_kernel_provenance(kernel.definition(), operation)?;
         Ok(Self { definition: kernel.definition().clone(), operation })
     }
 
@@ -481,10 +488,11 @@ pub trait CustomCallOperationKernelExtension {
 
     /// Validates the compiler identity annotations of a custom call against its verified source.
     ///
-    /// A compiled call must carry the current schema and both SHA-256 digests. The semantic digest must identify
-    /// `kernel`. Supply the producer and adapter keys in `expected_configuration` to check the configuration digest.
-    /// For staged calls the producer key includes the execution facts. A raw call may omit all three annotations only
-    /// when `expected_configuration` is [`None`]. Matching digests do not authenticate a native image.
+    /// A reusable call must carry the current schema and both SHA-256 digests. The semantic digest must identify
+    /// `kernel`. Staged calls without an exact semantic key omit that digest and fail this check. Supply the producer
+    /// and adapter keys in `expected_configuration` to check the configuration digest. For staged calls the producer
+    /// key includes the execution facts. A raw call may omit all three annotations only when `expected_configuration`
+    /// is [`None`]. Matching digests do not authenticate a native image.
     ///
     /// # Errors
     ///
@@ -660,9 +668,11 @@ trait VerifiedKernelCompilationExtension {
         E: 'static + std::error::Error + Send + Sync,
         C: KernelCompiler<Self::Extension, Error = E>;
 
-    /// Adapts `output` under the identity captured by the direct caller or by the [`KernelCompilerBinding`].
+    /// Adapts `output` before attaching the source locations of the call. Only a staged call that will never be reused
+    /// can omit its semantic key.
     fn build_custom_call<Output, A: KernelCustomCallAdapter<Output, Self::Extension>>(
         &self,
+        semantic: Option<&str>,
         configuration: &[u8],
         output: &Output,
         adapter: &A,
@@ -701,6 +711,7 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
 
     fn build_custom_call<Output, A: KernelCustomCallAdapter<Output, Self::Extension>>(
         &self,
+        semantic: Option<&str>,
         configuration: &[u8],
         output: &Output,
         adapter: &A,
@@ -760,15 +771,13 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
             });
         }
 
+        // Placement and execution checks recognize every kernel by its schema, even when it cannot be reused.
+        custom_call = custom_call.with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION));
+        if let Some(semantic) = semantic {
+            custom_call = custom_call.with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, hex::encode(Sha256::digest(semantic)));
+        }
         custom_call = custom_call
-            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
-            .with_attribute(
-                KERNEL_SEMANTIC_ATTRIBUTE,
-                hex::encode(Sha256::digest(self.definition().semantic_key()?.as_bytes())),
-            )
             .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration_digest(configuration, adapter_configuration));
-
-        custom_call = with_kernel_provenance(self, custom_call)?;
 
         let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
         custom_call.infer_output_types(&input_types, &[])?;
@@ -779,11 +788,10 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
 
 /// Attaches the current source locations after compilation or a cache hit. Locations do not identify the artifact.
 fn with_kernel_provenance<Extension: PortableKernelExtension>(
-    kernel: &VerifiedKernel<'_, Extension>,
+    definition: &KernelDefinition<Extension>,
     mut call: CustomCallOperation,
 ) -> Result<CustomCallOperation, KernelCallError> {
-    let provenance = kernel
-        .definition()
+    let provenance = definition
         .body()
         .regions()
         .iter()
@@ -1023,7 +1031,7 @@ pub(crate) mod tests {
             schedule: &KernelSchedule,
         ) -> Result<Vec<u8>, KernelCompilationError<io::Error>> {
             let _ = schedule;
-            let mut key = vec![u8::from(matches!(target, FixtureTarget::Available))];
+            let mut key = vec![u8::from(!matches!(target, FixtureTarget::Unavailable))];
             key.extend_from_slice(&options.to_le_bytes());
             Ok(key)
         }
@@ -1040,7 +1048,7 @@ pub(crate) mod tests {
             schedule: &KernelSchedule,
         ) -> Result<(), KernelCompilationError<io::Error>> {
             let _ = schedule;
-            if !matches!(target, FixtureTarget::Available) {
+            if matches!(target, FixtureTarget::Unavailable) {
                 return Err(KernelCompilationError::Unavailable { message: "fixture target unavailable".to_owned() });
             }
             if *options == Self::REJECT_INSTRUCTION {
@@ -1067,6 +1075,9 @@ pub(crate) mod tests {
             schedule: &KernelSchedule,
         ) -> Result<(), KernelCompilationError<io::Error>> {
             self.admit(kernel, target, options, schedule)?;
+            if let FixtureTarget::Counting(compilations) = target {
+                compilations.fetch_add(1, Ordering::Relaxed);
+            }
             if *options == u32::MAX {
                 return Err(KernelCompilationError::Compiler(io::Error::other("fixture compiler failed")));
             }
@@ -1078,6 +1089,7 @@ pub(crate) mod tests {
     pub(super) enum FixtureTarget {
         Available,
         Unavailable,
+        Counting(Arc<AtomicUsize>),
     }
 
     impl KernelTarget for FixtureTarget {

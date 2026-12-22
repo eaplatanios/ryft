@@ -92,6 +92,19 @@ and change the compiler, target, options and adapter types. Triton uses `ryft::t
 `ryft::mosaic::xla::MosaicGpuCustomCallAdapter`. The [CUDA](cuda.md), [Triton](triton.md) and
 [Mosaic GPU](mosaic-gpu.md) chapters cover what each compiler admits and which environment it needs.
 
+### Reusing Compiled Kernels
+
+If a program calls `square_samples` on two signals with the same array type, Ryft compiles the kernel once. Both calls
+run, each with its own inputs, placement and source locations. During one compilation Ryft shares code across calls with
+the same [semantic key](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.semantic_key). The key covers the
+kernel body, grid and parameter mappings. A kernel without an exact key is compiled at every call.
+
+A session with a [disk cache](../compilation/compilation-cache.md) can reuse compiled kernels across
+programs and processes. The adapter must be able to validate the cached code, and the binding must provide a
+[private runtime](../api/ryft_xla/kernels/staging/struct.KernelCompilerBinding.html#method.runtime). The cuTile
+binding above provides one. Wrapping the compiler in another type can leave the binding without a private runtime,
+even if you install the same runtime in the session. In that case Ryft still shares code within each compilation.
+
 ### Batching a Kernel Call
 
 Use the [host dependency entry](#using-kernels-in-programs) again if you tried cuTile. Keep the kernel and

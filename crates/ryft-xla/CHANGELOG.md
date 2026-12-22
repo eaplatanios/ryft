@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Persistent compilation keys now include `ryft_xla_sys::XLA_BUILD`, so executables from another native build of the
   same OpenXLA commit are not reused.
+- XLA now compiles calls with the same kernel semantic key once per program compilation. Each call keeps its own
+  placement and source locations. Staged kernels without an exact key compile separately at each call.
 
 ## [0.0.2] - 2026-12-21
 
