@@ -573,7 +573,8 @@ Before calling unsafe `PtxKernel::bind` for local execution or `PtxKernel::bind_
 implementation against the entire kernel definition. A matching signature alone cannot establish that the implementation
 respects the declared ABI, memory accesses, alignment, synchronization and numerical semantics for every admitted input.
 If the entry assumes aligned pointers, declare the alignment with `CudaKernelArtifact::with_pointer_alignment` before
-binding, so that launches check it.
+binding, so that launches check it. If the launcher must copy an overlapping input, its temporary storage supports
+alignments up to 256 bytes.
 
 Pass the binding to `Options::with_ptx`. Keep Tile IR as a separate candidate for qualification and tuning in case the
 device lacks the required instructions or another schedule performs better. To restore the native artifact, pass the
@@ -596,12 +597,17 @@ publishes no artifact. Manifest validation is portable.
 
 ### Portable Subset
 
-Admission checks the verified kernel and its operation and target capability contracts before starting the compiler. An
-[unsupported operation][diagnostics] can identify the failing instruction and its source, including calls to inline
+Admission checks the verified kernel and its operation and target capability contracts before starting the compiler.
+An [unsupported operation][diagnostics] can identify the failing instruction and its source, including calls to inline
 helpers. Parameters require non-empty, unsharded, static dense device arrays. An empty launch grid is valid.
-Intermediate values may carry local manual sharding. Default `f32` dot precision permits TensorFloat-32 on GPU under the
-core contract. An addition or subtraction can fuse with a floating-point product when no other live operation uses that
-product. A fused result rounds once, so an intermediate product can avoid overflow or loss of precision.
+Intermediate values may carry local manual sharding. Default `f32` dot precision permits TensorFloat-32 on GPU under
+the core contract. An addition or subtraction can fuse with an elementwise floating-point product when no other live
+operation uses that product. A fused result rounds once, so an intermediate product can avoid overflow or loss of
+precision.
+
+In a loop, `total += left.dot::<f32>(right)` can use the previous total as the matrix accumulator. This lets the
+assembler keep the sum in tensor memory across iterations and can change rounding. A product with another live use or an
+intervening conversion keeps its own accumulator. Scaling the total before the addition also keeps the product separate.
 
 The compiler accepts tiles with up to four axes and 1,048,576 elements after padding. When the grid has no axes, the
 compiler splits eligible maps larger than 4,096 padded elements into blocks of at most 1,024 elements. It fills the
@@ -648,10 +654,13 @@ snapshot at the matching wait. It masks padding and makes no guarantee of hardwa
 scratch views, nested uses or effects beyond structured reference state. It rejects explicit scratch byte budgets
 because the compiler cannot certify its physical allocation.
 
-Tile coordinates use checked scalar dimension conversion. The compiler must prove that every input fits the declared
-bounds. It checks the element type, recognizes a constant or uses a signed `i64` loop counter with constant bounds, a
-strict upper test and a safe unit increment. It also accepts `step * stride + offset` with constant `i64` coefficients
-when the product and sum both fit at each end of the range. The proof accounts for an optional upper clamp after the
+For `while index < limit` with a scalar `U32` index that starts at zero and increases by one, a loop-invariant `U32`
+limit lets cuTile use the smaller of the limit and the iteration bound as the native loop end. The index stays below the
+bound in the body, which can prove that a tile load needs no runtime check.
+
+Tile coordinates use checked scalar dimension conversion. The compiler can prove the bounds from the element type, a
+constant or the range of a loop counter. It also accepts `step * stride + offset` with constant `i64` coefficients when
+the product and sum both fit at each end of the range. The proof accounts for an optional upper clamp after the
 arithmetic. The compiler rejects unproved conversions and standalone assertions because native code cannot reliably
 propagate failure. With `Options::with_clamped_indices(true)`, it limits an unproved coordinate to its valid range
 instead of rejecting it. An invalid coordinate then selects a different tile without an error. XLA preserves ordered

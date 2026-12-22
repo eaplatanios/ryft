@@ -67,12 +67,12 @@ use crate::kernels::cutile::MINIMUM_CUDA_TOOLKIT_VERSION;
 /// of an error. [`KernelCompiler::report`] describes the optimization hints sent to the assembler, which may choose a
 /// different physical allocation as described by [`Options::with_worker_warps`].
 ///
-/// The report also lowers the kernel and adds a `partition[i]` setting for each array parameter `i` that the body
-/// accesses, counting parameters like [`Options::with_pointer_loads`]. The setting is [`KernelSetting::Applied`]
-/// if all accesses use partition views, which `tileiras` can load and store in bulk. Otherwise, it is
-/// [`KernelSetting::Emulated`] and names the first access that computes a pointer per element and the reason. The
-/// results are the same in both cases. Use `report.require_applied("partition[0]")` to reject such a fallback. These
-/// settings are missing if lowering fails, which [`KernelCompiler::admit`] reports, and with [`Options::with_ptx`].
+/// The report lowers the kernel and adds a `partition[i]` setting for each array parameter the body accesses. Indices
+/// follow [`Options::with_pointer_loads`]. A setting of [`KernelSetting::Applied`] means all accesses use partition
+/// views, which `tileiras` can load and store in bulk. Otherwise, [`KernelSetting::Emulated`] identifies the first
+/// access that computes a pointer per element and explains why. Use `report.require_applied("partition[0]")` to reject
+/// this fallback. The report omits these settings for [`Options::with_ptx`] and when lowering fails. Check
+/// [`KernelCompiler::admit`] for the underlying error.
 #[derive(Clone, Debug)]
 pub struct Compiler {
     /// Selected `tileiras` executable path, or empty when restored via [`Self::from_configuration`].
@@ -296,6 +296,7 @@ impl Compiler {
             }
         };
 
+        // Include cleanup of the temporary assembler inputs and output in the compilation deadline.
         drop(directory);
 
         // The tools can change between the probe and assembly. Never publish the new image under an old key.
@@ -696,10 +697,11 @@ impl<E: CuTileExtension> KernelCompiler<E> for Compiler {
             // Only the lowering knows which indices are proven and which accesses use partition views. Admission
             // returns the error of a kernel that cannot be lowered.
             let tile_ir = lowering::lower_with_peers(kernel, None, *target, options, schedule).ok();
-            let clamped = tile_ir.as_ref().map_or(&[][..], |tile_ir| tile_ir.clamped());
 
             report = report.with_dense_body(kernel, |id, operation| match operation {
-                KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(_)) if clamped.contains(&id) => {
+                KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(_))
+                    if tile_ir.as_ref().is_some_and(|module| module.clamped().contains(&id)) =>
+                {
                     Some(KernelSetting::Emulated {
                         requested: "checked index".into(),
                         effective: "index limited to its valid range".into(),
@@ -1210,10 +1212,10 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::ffi::CString;
     use std::num::NonZeroUsize;
 
+    #[cfg(unix)]
+    use std::ffi::CString;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
@@ -1224,8 +1226,8 @@ mod tests {
     #[cfg(any(unix, windows))]
     use indoc::indoc;
 
-    use ryft_core::{DataType, DotInputPrecision, DotOperation, ProgramError};
-    use ryft_kernels::{KERNEL_CALL_OPERATION_NAME, KernelDefinition, PeerBinding};
+    use ryft_core::{DataType, DotInputPrecision, DotOperation, Operation, ProgramError};
+    use ryft_kernels::{KERNEL_CALL_OPERATION_NAME, KernelDefinition, KernelInstructionLocation, PeerBinding};
     use ryft_macros::kernel;
 
     use crate::kernels::cutile::tests::{
@@ -2249,8 +2251,13 @@ mod tests {
 
         let invalid = options.with_pointer_loads([0]);
         let report = compiler.report(&kernel, &target, &invalid, &KernelSchedule::new());
-        assert!(matches!(&report.settings()["pointer_loads"], KernelSetting::Rejected { requested, reason }
-            if requested == "[0]" && reason.contains("read-only array at parameter 0")));
+        assert_eq!(
+            report.settings()["pointer_loads"],
+            KernelSetting::Rejected {
+                requested: "[0]".into(),
+                reason: "invalid cuTile configuration: pointer loads require a read-only array at parameter 0".into(),
+            },
+        );
         assert_eq!(report.tuning_key(vec![1]), None);
     }
 
@@ -2309,6 +2316,7 @@ mod tests {
             let partial_tiles = partial.tiles([1, 2]).pad(0.0);
             let padded_tiles = padded.tiles([3]).pad(0.0);
             let selected_tiles = selected.tiles([2]).pad(0.0);
+
             let mut total = complete_tiles.load([row, 0]) + partial_tiles.load([row, 1]);
             total += complete.slice([0..1, 2..4]).load() + partial.slice([0..1, 1..3]).load();
             total += (indexed.index(0, 1).load() + sliced.slice([1..3]).load()).reshape([1, 2]);
@@ -2317,13 +2325,17 @@ mod tests {
             output.store(total);
         }
 
-        let array = |shape: &[usize]| ArrayType::new_static(DataType::F32, shape);
-        let (vector, position) = (array(&[4]), ArrayType::scalar(DataType::U32));
-        let (complete, partial, indexed, padded) = (array(&[2, 4]), array(&[2, 3]), array(&[2, 2]), array(&[6]));
+        let complete = ArrayType::new_static(DataType::F32, [2, 4]);
+        let partial = ArrayType::new_static(DataType::F32, [2, 3]);
+        let indexed = ArrayType::new_static(DataType::F32, [2, 2]);
+        let vector = ArrayType::new_static(DataType::F32, [4]);
+        let padded = ArrayType::new_static(DataType::F32, [6]);
+        let position = ArrayType::scalar(DataType::U32);
         let definition =
             sum::definition(&complete, &partial, &indexed, &vector, &padded, &vector, &position, &position, &vector)
                 .unwrap();
         let kernel = definition.verify().unwrap();
+
         let compiler = Compiler::new("tileiras");
         let target = Target::new(10, 0).unwrap();
         let options = Options::new().with_pointer_loads([7]);
@@ -2335,10 +2347,12 @@ mod tests {
             assert_eq!(report.require_applied(&name), Ok(()));
         }
 
-        // The body does not access the parameter.
+        // The unused parameter has no access to report.
         assert_eq!(report.settings().get("partition[6]"), None);
 
-        // Between these two texts, the setting names the instruction and its source lines.
+        // The first access to `partial` determines its diagnostic even though the later slice also requires element
+        // pointers. Look up the corresponding source locations in the traced body.
+        let body = definition.body().entry_region_ref();
         for (index, operation, reason) in [
             (1, "tile_load", "the tile index is not known to select a complete tile"),
             (2, "reference_read", "a reference index removes an axis"),
@@ -2349,12 +2363,18 @@ mod tests {
             (8, "tile_load", "the tile index is not known to select a complete tile"),
         ] {
             let name = format!("partition[{index}]");
-            let KernelSetting::Emulated { requested, effective } = &report.settings()[&name] else {
-                panic!("`{name}` should report element pointers");
-            };
-            assert_eq!(requested, "partition view");
-            assert!(effective.starts_with(&format!("element pointers for `{operation}` at ^0[")), "{effective}");
-            assert!(effective.ends_with(&format!(" because {reason}")), "{effective}");
+            let (id, instruction) = body
+                .instructions_in_closure()
+                .find(|(_, instruction)| {
+                    instruction.operation().name() == operation && instruction.inputs()[0] == body.input_ids()[index]
+                })
+                .unwrap();
+            let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
+            let effective = format!("element pointers for `{operation}` at {location} because {reason}");
+            assert_eq!(
+                report.settings()[&name],
+                KernelSetting::Emulated { requested: "partition view".into(), effective: effective.clone() },
+            );
             assert_eq!(
                 report.require_applied(&name),
                 Err(ProgramError::UnsupportedOperation {
@@ -2464,6 +2484,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_compiler_compile() {
+        // Keep the toolchain and its output files available through both compilations.
         let (_guard, directory) = directory();
 
         // The fixture records the received flags and bytecode and answers with an independently generated cubin.
@@ -2548,6 +2569,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_compiler_compile_ptx() {
+        // Keep the PTX assembler fixture and its output files available through the assertions.
         let (_guard, directory) = directory();
         let fixture = directory.to_str().unwrap().replace('\'', "'\"'\"'");
         let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 1");
@@ -2586,7 +2608,7 @@ mod tests {
             unsafe { PtxKernel::bind(&kernel, artifact) }.unwrap()
         };
         let native = bind(".version 8.8");
-        let options = Options::new().with_line_info(true).with_ptx(native.clone());
+        let options = Options::new().with_line_info(true).with_remarks(true).with_ptx(native.clone());
         let report = compiler.report(&kernel, &target, &options, &schedule);
         report.require_applied("ptx").unwrap();
         let other = definition(true);
@@ -2594,10 +2616,14 @@ mod tests {
         assert!(compiler.admit(&kernel, &Target::new(10, 3).unwrap(), &options, &schedule).is_err());
 
         let output = kernel.compile(&compiler, &target, &options, &schedule).unwrap();
+
+        // Only `tileiras` accepts the request for remarks.
+        assert_eq!(output.remarks(), None);
         assert_eq!(
             fs::read_to_string(directory.join("received.args")).unwrap(),
             "--gpu-name sm_100a -O3 --generate-line-info -o kernel.cubin kernel.ptx",
         );
+
         let ptx = fs::read(directory.join("received.ptx")).unwrap();
         let manifest = serde_json::from_slice::<Manifest>(output.manifest()).unwrap();
         assert_eq!(manifest.source_sha256, hex::encode(Sha256::digest(ptx)));
@@ -2618,6 +2644,7 @@ mod tests {
         let schedule = KernelSchedule::default();
         let definition = dot_definition(DotOperation::matmul());
         let kernel = definition.verify().unwrap();
+
         for target in [Target::new(10, 0).unwrap(), Target::new(12, 1).unwrap()] {
             let output = kernel.compile(&compiler, &target, &Options::default(), &schedule).unwrap();
             let cubin = output.artifact().bytes().to_vec();

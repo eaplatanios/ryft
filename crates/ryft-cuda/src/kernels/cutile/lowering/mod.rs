@@ -76,6 +76,9 @@
 //! # Loops and Conditions
 //!
 //! An exact counted loop uses the native loop counter and the trip count proved by [`VerifiedKernel::counted_loop`].
+//! A scalar `U32` counter starting at zero and increasing by one while it is below an invariant `U32` limit also uses
+//! the native counter. The loop ends at the smaller of the runtime limit and the iteration bound.
+//!
 //! Other bounded loops carry a Boolean activity flag after their ordinary values. An iteration evaluates the predicate
 //! only while the flag holds, and it runs the body and updates the carried values only when the predicate holds, so
 //! every iteration after the first false predicate changes nothing. A `condition` is one Tile IR condition whose
@@ -96,6 +99,7 @@
 //!     and from left to right.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::iter::repeat_n;
 use std::ops::RangeInclusive;
 
@@ -151,7 +155,7 @@ pub(super) struct TileIr {
     accesses: Vec<Option<Result<(), PointerAccess>>>,
 
     /// Conversions that limit their index to its valid range because a running kernel cannot report a failed check.
-    clamped: Vec<InstructionId>,
+    clamped: HashSet<InstructionId>,
 }
 
 impl TileIr {
@@ -182,7 +186,7 @@ impl TileIr {
     }
 
     /// Returns the index conversions that limit their input instead of checking it.
-    pub(super) fn clamped(&self) -> &[InstructionId] {
+    pub(super) fn clamped(&self) -> &HashSet<InstructionId> {
         &self.clamped
     }
 
@@ -395,7 +399,7 @@ pub(super) fn lower_with_peers<E: CuTileExtension>(
     let function = function.with_tma_stores(options.tma_stores()).with_cluster_size(options.cluster_size);
     let entry = kernel.definition().body().entry_region_ref();
     let instruction = InstructionId::new(entry.id(), 0);
-    let clamped = options.clamped_indices().then(Vec::new);
+    let clamped = options.clamped_indices().then(HashSet::new);
     let mut lowering = Lowering { function, globals, target, remaining, depth: 1, instruction, clamped };
 
     // A zero extent still launches one block. Validate the body under an always-false guard and omit empty loops.
@@ -686,9 +690,8 @@ enum Value {
         /// Validity constraints retained for indexed axes.
         validity: Vec<Expression>,
 
-        /// One number per surviving axis that divides the start of the window, which then lies inside the parameter
-        /// and its enclosing windows. Zero stands for a window that starts at zero. A window that cannot use a
-        /// partition view has the reason instead.
+        /// Known divisor of the window start on each surviving axis, or the reason a partition view is unavailable.
+        /// Zero denotes a start at zero. Every eligible window lies inside its parameter and enclosing windows.
         partition: Result<Vec<usize>, PartitionFailure>,
     },
 }
@@ -752,7 +755,7 @@ impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
     /// offset to group loads within each iteration.
     const MAXIMUM_DEPTH: usize = 5;
 
-    /// Indexes each result once so that checking a conversion takes constant time. Nothing is known about the inputs.
+    /// Indexes the defining instruction of each result. Initially nothing is known about the inputs.
     fn new(region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation<E>>) -> Self {
         let mut producers = vec![None; region.atoms().len()];
         for instruction in region.instructions() {
@@ -829,6 +832,41 @@ impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
         Some(i128::from(start)..=i128::from(end) - 1)
     }
 
+    /// Returns the carry positions of a zero-based `U32` counter and its invariant upper limit. The native loop skips
+    /// the condition region, so the comparison must be its only instruction.
+    fn runtime_loop(&self, inputs: &[AtomId], condition: &Self, body: &Self) -> Option<(usize, usize)> {
+        let (ArrayOperation::Compare(compare), [index, limit]) =
+            condition.array(*condition.region.output_ids().first()?)?
+        else {
+            return None;
+        };
+
+        if condition.region.instructions().len() != 1 || compare.direction() != ComparisonDirection::LessThan {
+            return None;
+        }
+
+        // A mixed comparison can promote the counter to a wider or signed type.
+        for value in [index, limit] {
+            let r#type = condition.region.atoms()[value.index()].r#type();
+            let ArrayIrType::Array(array) = r#type.as_ref() else { return None };
+            if array.data_type() != DataType::U32 || array.rank() != 0 {
+                return None;
+            }
+        }
+
+        let counter = condition.region.input_ids().iter().position(|input| input == index)?;
+        let limit = condition.region.input_ids().iter().position(|input| input == limit)?;
+        if self.integer(inputs[counter])? != 0 || body.region.output_ids()[limit] != body.region.input_ids()[limit] {
+            return None;
+        }
+
+        let (ArrayOperation::Add(_), [index, step]) = body.array(body.region.output_ids()[counter])? else {
+            return None;
+        };
+
+        (*index == body.region.input_ids()[counter] && body.integer(*step)? == 1).then_some((counter, limit))
+    }
+
     /// Checks that the scalar `input` always lies in `range`. This also holds if the region never executes.
     fn proves_extent(&self, input: AtomId, range: &RangeInclusive<usize>) -> bool {
         self.ranges.iter().flatten().any(RangeInclusive::is_empty)
@@ -881,13 +919,13 @@ impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
             return Some(empty.clone());
         }
 
-        // Every operation below is monotone in each input, so the corners bound its results. A remainder can wrap
-        // between them, so it takes all values below a positive divisor.
+        // For each fixed input, the first four operations are monotone in the other input. A remainder can wrap between
+        // the corners, so bound it by the largest possible positive divisor.
         let corners = |operation: fn(i128, i128) -> i128| {
             let values = [left.start(), left.end()]
-                .map(|left| [right.start(), right.end()].map(|right| operation(*left, *right)))
-                .concat();
-            values.iter().copied().min().unwrap()..=values.iter().copied().max().unwrap()
+                .map(|left| [right.start(), right.end()].map(|right| operation(*left, *right)));
+            let values = values.into_iter().flatten();
+            values.clone().min().unwrap()..=values.max().unwrap()
         };
 
         let range = match operation {
@@ -924,7 +962,7 @@ struct Lowering {
     instruction: InstructionId,
 
     /// Index conversions that limit their input instead of checking it, or [`None`] if the options do not allow that.
-    clamped: Option<Vec<InstructionId>>,
+    clamped: Option<HashSet<InstructionId>>,
 }
 
 impl Lowering {
@@ -1336,7 +1374,7 @@ impl Lowering {
                                      is valid or limit it with `Options::with_clamped_indices`",
                                 ));
                             };
-                            clamped.push(id);
+                            clamped.insert(id);
                         }
 
                         let mut extent = self.converted(
@@ -1653,9 +1691,8 @@ impl Lowering {
         Ok(outputs)
     }
 
-    /// Emits a [counted loop](VerifiedKernel::counted_loop) over its exact trip count or a bounded loop with an
-    /// activity flag. Only the latter evaluates the predicate, stopping after the first false result. Reference windows
-    /// stay fixed in both cases.
+    /// Emits a loop over a static or runtime trip count when the condition proves one. Otherwise an activity flag stops
+    /// evaluation after the first false predicate. Reference windows stay fixed in all three cases.
     fn while_loop<E: CuTileExtension>(
         &mut self,
         facts: &ScalarFacts<'_, E>,
@@ -1669,13 +1706,13 @@ impl Lowering {
         if bound > i32::MAX as usize {
             return Err(unsupported(operation, "iteration bound exceeds signed 32-bit indexing"));
         }
+
         let mut condition = ScalarFacts::new(facts.region.with_id(instruction.regions()[0])?);
         if condition.region.output_types()[0].is_batched_while_predicate() {
             return Err(unsupported(operation, "batched predicates require per item masking"));
         }
 
         let mut body = ScalarFacts::new(facts.region.with_id(instruction.regions()[1])?);
-        let induction = facts.induction(instruction.inputs(), &condition, &body, bound);
 
         // Only a carry that the body returns unchanged keeps its range from outside. The condition also sees the final
         // value of the loop index, so the range of the index holds just in the body.
@@ -1684,12 +1721,24 @@ impl Lowering {
                 body.ranges[position] = facts.range(*input, ScalarFacts::<E>::MAXIMUM_DEPTH);
             }
         }
-        condition.ranges.clone_from(&body.ranges);
-        if induction.is_some() {
-            body.ranges[0] = induction;
-        }
 
+        // Charge the condition even when the native counter replaces it. Only a static limit consumes a literal.
         let counted = kernel.counted_loop(id);
+        let (counter, trips, limit) = if let Some((position, range)) = &counted {
+            self.charge(condition.region.instructions().len() + 1)?;
+            body.ranges[*position] = Some(range.start as i128..=range.end as i128 - 1);
+            (Some(*position), range.len(), None)
+        } else if let Some((position, limit)) = facts.runtime_loop(instruction.inputs(), &condition, &body) {
+            self.charge(condition.region.instructions().len())?;
+            body.ranges[position] = Some(0..=bound as i128 - 1);
+            (Some(position), bound, Some(limit))
+        } else {
+            condition.ranges.clone_from(&body.ranges);
+            if let Some(range) = facts.induction(instruction.inputs(), &condition, &body, bound) {
+                body.ranges[0] = Some(range);
+            }
+            (None, bound, None)
+        };
 
         // Capture invariant coordinates directly. Retain floating-point block arguments so a product formed before the
         // loop cannot contract with an addition inside it and change where the product rounds.
@@ -1703,9 +1752,7 @@ impl Lowering {
                         body.region.atoms()[input.index()].r#type().as_ref(),
                         ArrayIrType::Array(array) if array.data_type().is_floating_point()
                     );
-                    if (floating || input != body.region.output_ids()[position])
-                        && counted.as_ref().is_none_or(|(counter, _)| position != *counter)
-                    {
+                    if Some(position) != counter && (floating || input != body.region.output_ids()[position]) {
                         positions.push(position);
                         initial.push(self.emit(value)?);
                     }
@@ -1717,16 +1764,19 @@ impl Lowering {
             }
         }
 
-        let trips = if let Some((_, range)) = &counted {
-            // The proof consumed the comparison and its scalar limit even though no predicate is emitted.
-            self.charge(condition.region.instructions().len() + 1)?;
-            range.len()
-        } else {
+        if counter.is_none() {
             initial.push(self.function.scalar(ScalarType::I1, 1)?);
-            bound
-        };
+        }
 
         let [start, end, step] = self.range(trips)?;
+        let end = if let Some(limit) = limit {
+            // Clamp before interpreting the end as signed. Even a limit above `i32::MAX` then fits the loop counter.
+            let limit = self.emit(carries[limit].expression()?)?;
+            self.function.minimum(limit, end, Signedness::Unsigned)?
+        } else {
+            end
+        };
+
         let mut types = vec![tile(&[], ScalarType::I32)];
         types.extend(initial.iter().map(|value| self.function.r#type(*value).clone()));
         let arguments = self.function.begin(&types);
@@ -1744,6 +1794,9 @@ impl Lowering {
                 index = self.function.add(index, offset)?;
             }
             carries[*position] = Value::computed(index);
+            None
+        } else if let Some(position) = counter {
+            carries[position] = Value::computed(self.function.assume_non_negative(arguments[0])?);
             None
         } else {
             // An active iteration evaluates the predicate, which becomes the activity flag.
@@ -1806,6 +1859,8 @@ impl Lowering {
         }
         if let Some((position, range)) = counted {
             carries[position] = Value::Expression(Expression::dimension(range.end));
+        } else if let Some(position) = counter {
+            carries[position] = Value::computed(end);
         }
 
         Ok(carries)
@@ -2626,8 +2681,7 @@ impl Lowering {
         let right = self.function.permute(right, &right_permutation)?;
         let right = self.function.reshape(right, &right_mma_shape)?;
 
-        let accumulator = self.function.full(&accumulator_mma_shape, mma_accumulator_scalar, 0)?;
-        let product = self.function.multiply_matrices(left, right, accumulator)?;
+        let product = self.function.matrix_product(left, right, &accumulator_mma_shape, mma_accumulator_scalar)?;
         let product = if mma_accumulator_scalar == ScalarType::F32 && post_accumulation_data_type == DataType::BF16 {
             let rounded = self.function.float_to_float(product, ScalarType::BF16)?;
             self.convert(operation, rounded, DataType::BF16, data_type)?
@@ -2951,14 +3005,14 @@ mod tests {
     const IN_BOUNDS_REASON: &str =
         "in-bounds tile loads require start bounds that prove the window lies inside the source view";
 
+    /// Reason for rejecting an index that needs a runtime check.
+    pub(super) const UNCHECKED_INDEX: &str = "a running kernel cannot report an invalid index, so prove that the \
+                                              index is valid or limit it with `Options::with_clamped_indices`";
+
     /// Returns the default `sm_121` target used across lowering tests.
     fn default_target() -> Target {
         Target::new(12, 1).unwrap()
     }
-
-    /// Reason for rejecting an index that needs a runtime check.
-    pub(super) const UNCHECKED_INDEX: &str = "a running kernel cannot report an invalid index, so prove that the \
-                                              index is valid or limit it with `Options::with_clamped_indices`";
 
     /// Creates a copy of one `f32` scalar to another that every block of a grid with the given axes performs. With
     /// `round_trip`, each block then reads the copy and writes it back to the source, so that a load follows a store.
@@ -4836,7 +4890,7 @@ mod tests {
         // An index that always fits needs no limits, so the option changes nothing.
         let verified = u32_definition.verify().unwrap();
         let module = lower(&verified, default_target(), &options, &KernelSchedule::default()).unwrap();
-        assert_eq!(module.clamped(), &[]);
+        assert!(module.clamped().is_empty());
         assert_eq!(module.bytecode(), lowered(&u32_definition).bytecode());
     }
 
@@ -5001,6 +5055,8 @@ mod tests {
             (0, 3, Index::Affine { stride: -1, offset: 2 }, 0),
             (1, 4, Index::Reversed { last: 3, scale: 1 }, 0),
             (0, 4, Index::Select { compare: 2, fallback: 2 }, 2),
+            // The exact trip count is one. Adding the full iteration bound to the initial value would overflow.
+            (i64::MAX - 1, i64::MAX, Index::Select { compare: 2, fallback: 2 }, 2),
         ] {
             let definition = define(Some(start), end, 1, index);
             let input = Array::scalar(7i64).unwrap();
@@ -5029,7 +5085,6 @@ mod tests {
             define(Some(0), 4, 1, Index::Select { compare: 2, fallback: 3 }),
             define(Some(0), 4, 1, Index::Select { compare: 4, fallback: 2 }),
             define(Some(0), 4, 1, Index::Select { compare: -1, fallback: -1 }),
-            define(Some(i64::MAX - 1), i64::MAX, 1, Index::Select { compare: 2, fallback: 2 }),
         ] {
             assert_eq!(rejection(&definition), ("dimension_from_scalar", UNCHECKED_INDEX.to_owned()));
         }
@@ -6176,6 +6231,164 @@ mod tests {
         // An additional predicate effect must still reach normal admission even for a static trip count.
         let checked = define(Some(3), 9, true);
         assert_eq!(rejection(&checked), ("assert", "runtime assertions require native failure propagation".into()));
+    }
+
+    #[test]
+    fn test_lower_while_runtime_limit() {
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = U32, shape = [])] output: &mut Array,
+        ) {
+            let count = limit.load();
+            let mut total = zeros::<u32>([]);
+            let mut index = 0u32;
+
+            #[bound(4)]
+            while index < count {
+                total += index;
+                index += 1u32;
+            }
+
+            output.store(total + index);
+        }
+
+        // The result includes the final counter even when the loop stops at its bound.
+        let scalar = ArrayType::scalar(DataType::U32);
+        let definition = sum::definition(&scalar).unwrap();
+        for (limit, expected) in [(0u32, 0u32), (3, 6), (4, 10), (u32::MAX, 10)] {
+            let input = Array::scalar(limit).unwrap();
+            assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::scalar(expected).unwrap()]));
+        }
+
+        assert_eq!(
+            slice_body(lowered(&definition).text(), 0),
+            indoc! {"
+                %1 = constant <i32: 0> : tile<i32>
+                %2 = constant <i32: 4> : tile<i32>
+                %3 = constant <i32: 0> : tile<i32>
+                %4 = constant <i32: 1> : tile<i32>
+                %5 = mini %0, %2 unsigned : tile<i32>
+                %6 = for %7 in (%3 to %5, step %4) : tile<i32> iter_values(%8 = %1) -> (tile<i32>) {
+                  %9 = assume bounded<0, ?>, %7 : tile<i32>
+                  %10 = addi %8, %9 : tile<i32>
+                  continue %10 : tile<i32>
+                }
+                %11 = addi %6, %5 : tile<i32>
+            "},
+        );
+    }
+
+    #[test]
+    fn test_lower_while_changing_limit() {
+        #[kernel(crate = "ryft_kernels")]
+        fn meet(
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = U32, shape = [])] output: &mut Array,
+        ) {
+            let mut end = limit.load();
+            let mut index = 0u32;
+
+            #[bound(4)]
+            while index < end {
+                index += 1u32;
+                end -= 1u32;
+            }
+
+            output.store(index);
+        }
+
+        // The two counters meet before either the original limit or the iteration bound.
+        let definition = meet::definition(&ArrayType::scalar(DataType::U32)).unwrap();
+        assert_eq!(definition.interpret(vec![Array::scalar(4u32).unwrap()], 1), Ok(vec![Array::scalar(2u32).unwrap()]));
+
+        let module = lowered(&definition);
+        assert_eq!(module.text().matches(" = mini ").count(), 0);
+        assert_eq!(module.text().matches(" = if ").count(), 2);
+    }
+
+    #[test]
+    fn test_lower_while_non_unit_step() {
+        #[kernel(crate = "ryft_kernels")]
+        fn stride(
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = U32, shape = [])] output: &mut Array,
+        ) {
+            let count = limit.load();
+            let mut index = 0u32;
+
+            #[bound(4)]
+            while index < count {
+                index += 2u32;
+            }
+
+            output.store(index);
+        }
+
+        // The counter steps past the limit, so neither the limit nor the trip count gives its final value.
+        let definition = stride::definition(&ArrayType::scalar(DataType::U32)).unwrap();
+        assert_eq!(definition.interpret(vec![Array::scalar(5u32).unwrap()], 1), Ok(vec![Array::scalar(6u32).unwrap()]));
+
+        let module = lowered(&definition);
+        assert_eq!(module.text().matches(" = mini ").count(), 0);
+        assert_eq!(module.text().matches(" = if ").count(), 2);
+    }
+
+    #[test]
+    fn test_lower_while_accumulating_product() {
+        #[kernel(crate = "ryft_kernels")]
+        fn products(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+        ) {
+            let rows = left.load();
+            let columns = right.load();
+            let count = limit.load();
+            let mut total = zeros::<f32>([2, 2]);
+            let mut scaled = zeros::<f32>([2, 2]);
+            let mut index = 0u32;
+
+            #[bound(4)]
+            while index < count {
+                total += rows.dot::<f32>(columns);
+                scaled = scaled * 0.5 + rows.dot::<f32>(columns);
+                index += 1u32;
+            }
+
+            output.store(total + scaled);
+        }
+
+        let matrix = ArrayType::new_static(DataType::BF16, [2, 2]);
+        let definition = products::definition(&matrix, &matrix, &ArrayType::scalar(DataType::U32)).unwrap();
+
+        // Only the first product accumulates into the carried sum. Scaling the other sum first keeps its product
+        // separate, so the elementwise multiply and addition can fuse instead.
+        assert_eq!(
+            slice_body(lowered(&definition).text(), 2),
+            indoc! {"
+                %3 = constant <f32: 0.0> : tile<2x2xf32>
+                %4 = constant <f32: 0.0> : tile<2x2xf32>
+                %5 = constant <i32: 4> : tile<i32>
+                %6 = constant <i32: 0> : tile<i32>
+                %7 = constant <i32: 1> : tile<i32>
+                %8 = mini %2, %5 unsigned : tile<i32>
+                %9 = constant <i32: 1056964608> : tile<i32>
+                %10 = bitcast %9 : tile<i32> -> tile<f32>
+                %11 = reshape %10 : tile<f32> -> tile<1x1xf32>
+                %12 = broadcast %11 : tile<1x1xf32> -> tile<2x2xf32>
+                %13 = constant <f32: 0.0> : tile<2x2xf32>
+                %14, %15, %16, %17 = for %18 in (%6 to %8, step %7) : tile<i32> iter_values(%19 = %0, %20 = %1, %21 = \
+                    %3, %22 = %4) -> (tile<2x2xbf16>, tile<2x2xbf16>, tile<2x2xf32>, tile<2x2xf32>) {
+                  %23 = mmaf %19, %20, %21 : tile<2x2xbf16>, tile<2x2xbf16>, tile<2x2xf32>
+                  %24 = mmaf %19, %20, %13 : tile<2x2xbf16>, tile<2x2xbf16>, tile<2x2xf32>
+                  %25 = fma %22, %12, %24 : tile<2x2xf32>
+                  continue %19, %20, %23, %25 : tile<2x2xbf16>, tile<2x2xbf16>, tile<2x2xf32>, tile<2x2xf32>
+                }
+                %26 = addf %16, %17 : tile<2x2xf32>
+            "},
+        );
     }
 
     #[test]

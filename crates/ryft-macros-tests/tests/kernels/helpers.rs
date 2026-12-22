@@ -1,4 +1,4 @@
-//! Integration tests for ordinary Rust functions that stage array operations inside a kernel.
+//! Integration tests for ordinary Rust functions that stage array and dimension operations inside a kernel.
 
 use std::cell::Cell;
 
@@ -26,6 +26,11 @@ pub(super) fn softmax<V: Reduce + Reshape + Sub + Exp + Div>(scores: &V) -> Resu
 /// Returns the borrowed value as an owned result.
 fn identity<V: Clone>(x: &V) -> Result<V, ProgramError> {
     Ok(x.clone())
+}
+
+/// Computes the position of a window from the index of its group.
+fn window_index<V: Add + Mul>(group: &V, size: &V, window: &V) -> Result<V, ProgramError> {
+    group.mul(size)?.add(window)
 }
 
 /// Subtracts the second value from the first so that argument order is observable.
@@ -659,29 +664,29 @@ fn test_kernel_helper_tuple_results() {
     assert_eq!(rotate(&Array::scalar(true).unwrap()), Ok((left, right)));
 }
 
-/// Computes the position of a window from the index of its group.
-fn window_index<V: Add + Mul>(group: &V, size: &V, window: &V) -> Result<V, ProgramError> {
-    group.mul(size)?.add(window)
-}
-
 #[test]
 fn test_kernel_helper_dimensions() {
-    /// Uses one result of a helper as a tile index and an annotated result in further arithmetic.
+    /// Carries a helper result out of a specialized branch and uses it as a tile index and in arithmetic.
     #[kernel(crate = "ryft_kernels", grid(group = 2))]
     fn windows(
         #[input(data_type = I32, rank = 1)] input: &Array,
         #[output(data_type = I32, shape = [2], block = [1], index = [group])] output: &mut Array,
     ) {
         let tiles = input.tiles([1]).pad(0);
-        let size: Dimension = 2;
-        let first = window_index(group, size, group);
-        let next: Dimension = window_index(group, size, group);
-        identity(next);
-        output.store(tiles.load([first]) * 10 + tiles.load([next + 1]));
+        let size: Dimension = 3;
+        let offset: Dimension = 1;
+
+        #[specialize]
+        let first = if input.shape()[0] >= 6 { window_index(group, size, offset) } else { group };
+        let index: Dimension = first;
+        identity(index);
+        output.store(tiles.load([first]) * 10 + tiles.load([index + 1]));
     }
 
     let input = Array::vector((1..=6).collect::<Vec<i32>>()).unwrap();
-    assert_eq!(windows(&input), Ok(Array::vector(vec![12i32, 45]).unwrap()));
+    assert_eq!(windows(&input), Ok(Array::vector(vec![23i32, 56]).unwrap()));
+    let short = Array::vector(vec![1i32, 2]).unwrap();
+    assert_eq!(windows(&short), Ok(Array::vector(vec![12i32, 20]).unwrap()));
 
     /// Declares an array as a dimension.
     #[kernel(crate = "ryft_kernels")]

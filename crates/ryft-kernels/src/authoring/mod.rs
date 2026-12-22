@@ -1686,13 +1686,12 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     }
 
     /// Stages a [`TileLoadOperation`] that loads one tile of the reference `source`, translating tile indices into
-    /// checked element starts with [`DimensionMulOperation`]s. With a fill value `other`, the load is masked and the
-    /// elements of the tile that lie outside `source` take that value. Without one, the load is in bounds and every
-    /// index must select a complete tile.
+    /// checked element starts with [`DimensionMulOperation`]s. Each index is a non-negative dimension (e.g., a grid
+    /// coordinate) or integer scalar array (e.g., a loop index). With a fill value `other`, the load is masked and the
+    /// elements outside `source` take that value. Without one, every index must select a complete tile.
     ///
-    /// # Loads with Padding
+    /// # Loads With Padding
     ///
-    /// A tile index is a non-negative dimension (e.g., a grid coordinate) or integer scalar array (e.g., a loop index).
     /// A tile entirely beyond `source` contains only `other`. Clamping each index to the number of tiles that cover its
     /// axis therefore preserves all visible elements. If either the tile or the source is empty, every index is clamped
     /// to zero. The padding value `other` takes the element type, memory placement, and rank-0 sharding of `source`.
@@ -1707,14 +1706,13 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     /// even the first fully masked tile can exceed that width. The multiplication or the load then retains a runtime
     /// check and reports overflow at execution.
     ///
-    /// # Loads without Padding
+    /// # Loads Without Padding
     ///
     /// An index is valid if it is smaller than the number of complete tiles along its axis. For example, an axis of 5
-    /// elements has 2 complete tiles of 2 elements, so its valid indices are 0 and 1. A dimension whose bounds prove
-    /// this is used directly. Any other index passes through a [`DimensionFromScalarOperation`] whose bounds are the
-    /// valid indices. The type of its result proves that the tile is complete, and an invalid index fails the
-    /// conversion at execution instead of selecting a different tile. The conversion needs no check when every
-    /// value of the scalar type is valid (e.g., a `U8` index into 256 tiles).
+    /// elements has 2 complete tiles of 2 elements, so its valid indices are 0 and 1. If a dimension's bounds prove
+    /// that its index is valid, the load uses it directly. Otherwise, a [`DimensionFromScalarOperation`] checks the
+    /// index against the number of complete tiles. An invalid index fails the conversion at execution. The conversion
+    /// needs no check when every value of the scalar type is valid (e.g., a `U8` index into 256 tiles).
     ///
     /// # Parameters
     ///
@@ -1764,9 +1762,9 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
                 Array::scalar(false)?,
             ),
         };
+
         let operation = TileLoadOperation::new(block_shape.clone(), boundary)?.with_transforms(transforms);
         let other = scalar_for_type(other, &referent)?;
-
         validate_tile_access(&operation, root, indices.len(), other.r#type().into_owned().into(), &bindings)?;
 
         let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
@@ -1788,8 +1786,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
 
     /// Stages a [`TileStoreOperation`] that writes `value` into one dynamically positioned masked tile of
     /// `destination`, translating tile indices into checked element starts with the same clamping and bounds refinement
-    /// as [`Self::tile_load`]. Under [`BoundaryPolicy::Masked`], elements of `value` beyond the edge of `destination`
-    /// are clipped and leave storage untouched.
+    /// as [`Self::tile_load`] with padding. Under [`BoundaryPolicy::Masked`], elements of `value` beyond the edge of
+    /// `destination` are clipped and leave storage untouched.
     ///
     /// # Parameters
     ///
@@ -2185,8 +2183,8 @@ impl<C: Context<Type = ArrayIrType>> KernelContextExtension for C {}
 /// pattern.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
-    message = "a kernel helper statement must return unit, one staged array or one dimension inside `Result`",
-    note = "destructure multiple results explicitly, using `_` for discarded results"
+    message = "kernel helpers can return only staged arrays and dimensions, or unit as a statement",
+    note = "wrap the result in `Result` and destructure tuples explicitly, using `_` for discarded results"
 )]
 pub trait KernelStatementResult<C: StagingContext<Type = ArrayIrType>>: sealed::Sealed {
     /// Checks the discarded value just as a used result would be checked by [`kernel_output`].
@@ -2338,8 +2336,7 @@ pub fn kernel_input<C: StagingContext<Type = ArrayIrType>>(
     Ok(ValueProjection::<ArrayType>::into_projected(value)?)
 }
 
-/// Projects a live dimension from the current trace. A function call borrows the projection, while a value declared as
-/// a `Dimension` in a kernel body only needs the check of its type.
+/// Projects a live dimension from the current trace for a Rust function or a `let` binding annotated with `Dimension`.
 #[doc(hidden)]
 pub fn kernel_dimension_input<C: StagingContext<Type = ArrayIrType>>(
     context: &C,
@@ -2349,8 +2346,9 @@ pub fn kernel_dimension_input<C: StagingContext<Type = ArrayIrType>>(
     Ok(ValueProjection::<DimensionType>::into_projected(value)?)
 }
 
-/// Checks an array or dimension returned by a function before the body can use or discard it. A manually constructed
-/// projection can report a different type from the staged value that it wraps.
+/// Checks an array or dimension returned by a function before the body can use or discard it. The sealed
+/// [`KernelStatementResult`] bound excludes projections of references. A manually constructed projection can also
+/// report a different type from the staged value that it wraps.
 #[doc(hidden)]
 pub fn kernel_output<T: Type, C: StagingContext<Type = ArrayIrType>>(
     context: &C,
@@ -2358,13 +2356,37 @@ pub fn kernel_output<T: Type, C: StagingContext<Type = ArrayIrType>>(
 ) -> Result<Tracer<C>, ProgramError>
 where
     Tracer<C>: ValueProjection<T>,
+    ProjectedValue<T, Tracer<C>>: KernelStatementResult<C>,
 {
     let tracer = value.value();
     validate_kernel_tracer(context, tracer)?;
+
     if ValueProjection::<T>::projected(tracer)?.r#type() != value.r#type() {
         return Err(TypeError::invalid("kernel helper result type does not match its staged value").into());
     }
+
     Ok(value.into_value())
+}
+
+/// Checks a value whose kind the macro could not determine. Only arrays and dimensions can leave a specialized branch
+/// or unrolled iteration. A reference could let a local allocation or copy token escape.
+#[doc(hidden)]
+pub fn kernel_static_output<C: StagingContext<Type = ArrayIrType>>(
+    context: &C,
+    value: Tracer<C>,
+) -> Result<Tracer<C>, ProgramError> {
+    validate_kernel_tracer(context, &value)?;
+    match value.r#type().as_ref() {
+        ArrayIrType::Array(_) | ArrayIrType::Dimension(_) => {}
+        ArrayIrType::Reference(_) => {
+            return Err(TypeError::invalid(
+                "only staged arrays and dimensions can leave a specialized branch or unrolled iteration",
+            )
+            .into());
+        }
+    }
+
+    Ok(value)
 }
 
 /// Limits the work of tracing explicit loop unrolling across the whole definition, including inline functions.
@@ -2545,7 +2567,7 @@ impl TileIndex {
             dimension = outputs.remove(0);
         }
 
-        if let Some(operation) = conversion {
+        if let Some(conversion) = conversion {
             if matches!(dimension.r#type().as_ref(), ArrayIrType::Dimension(_)) {
                 let operation = ArrayIrOperation::DimensionToScalar(DimensionToScalarOperation);
                 let mut outputs = context.bind(operation, vec![], &[dimension])?;
@@ -2553,7 +2575,7 @@ impl TileIndex {
                 dimension = outputs.remove(0);
             }
 
-            let mut outputs = context.bind(ArrayIrOperation::DimensionFromScalar(operation), vec![], &[dimension])?;
+            let mut outputs = context.bind(ArrayIrOperation::DimensionFromScalar(conversion), vec![], &[dimension])?;
             check_count!("output", outputs, 1, ProgramError);
             dimension = outputs.remove(0);
         }
@@ -2703,6 +2725,9 @@ fn validate_complete_tile_indices<V: Typed<Type = ArrayIrType>>(
             let limit = count - 1;
             let index_type = index.r#type();
             let scalar_type = match index_type.as_ref() {
+                ArrayIrType::Array(array) if array.rank() == 0 && array.data_type().is_integer() => {
+                    index_type.into_owned()
+                }
                 ArrayIrType::Dimension(dimension) => {
                     if dimension.maximum_extent().is_some_and(|maximum| maximum <= limit) {
                         return Ok(TileIndex { limit, conversion: None, scalar_limit: None });
@@ -2718,10 +2743,7 @@ fn validate_complete_tile_indices<V: Typed<Type = ArrayIrType>>(
 
                     ArrayType::scalar(DIMENSION_DATA_TYPE).into()
                 }
-                ArrayIrType::Array(array) if array.rank() == 0 && array.data_type().is_integer() => {
-                    array.clone().into()
-                }
-                _ => {
+                ArrayIrType::Array(_) | ArrayIrType::Reference(_) => {
                     return Err(
                         TypeError::invalid("kernel tile index must be a dimension or integer scalar array").into()
                     );
@@ -3234,27 +3256,13 @@ mod tests {
         program
     }
 
-    /// Stages a two-element tile load with a runtime index and `-1` for elements outside the source.
-    fn indexed_tile_load(extent: usize, index: impl Into<ArrayIrType>) -> TestProgram {
+    /// Stages a two-element tile load with a runtime index and optional padding.
+    fn indexed_tile_load(extent: usize, index: impl Into<ArrayIrType>, padding: Option<i32>) -> TestProgram {
         let source = ArrayType::new_static(DataType::I32, [extent]);
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
                 let indices = std::slice::from_ref(&inputs[1]);
-                Ok(vec![inputs[0].context().tile_load(&inputs[0], [2], indices, Some(-1i32))?])
-            },
-            vec![ArrayIrType::Reference(ReferenceType::new(source)), index.into()],
-        )
-        .unwrap();
-        program
-    }
-
-    /// Stages a two-element tile load without padding, whose runtime index must select a complete tile.
-    fn complete_tile_load(extent: usize, index: impl Into<ArrayIrType>) -> TestProgram {
-        let source = ArrayType::new_static(DataType::I32, [extent]);
-        let (_, program) = TestContext::trace(
-            |inputs: Vec<_>| {
-                let indices = std::slice::from_ref(&inputs[1]);
-                Ok(vec![inputs[0].context().tile_load(&inputs[0], [2], indices, None::<i32>)?])
+                Ok(vec![inputs[0].context().tile_load(&inputs[0], [2], indices, padding)?])
             },
             vec![ArrayIrType::Reference(ReferenceType::new(source)), index.into()],
         )
@@ -6021,7 +6029,7 @@ mod tests {
     #[test]
     fn test_kernel_context_extension_tile_load_signed_index() {
         // Clamp before scaling so even the largest positive index selects a fully padded tile.
-        let program = indexed_tile_load(2, ArrayType::scalar(DataType::I64));
+        let program = indexed_tile_load(2, ArrayType::scalar(DataType::I64), Some(-1));
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6054,7 +6062,7 @@ mod tests {
     #[test]
     fn test_kernel_context_extension_tile_load_signed_index_at_limit() {
         // Every non-negative `i8` fits the tile count. Only the non-negativity check remains.
-        let program = indexed_tile_load(254, ArrayType::scalar(DataType::I8));
+        let program = indexed_tile_load(254, ArrayType::scalar(DataType::I8), Some(-1));
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6075,7 +6083,7 @@ mod tests {
     #[test]
     fn test_kernel_context_extension_tile_load_unsigned_index() {
         // The full `u32` range fits a dimension. Clamp after conversion to give the element start a tight bound.
-        let program = indexed_tile_load(3, ArrayType::scalar(DataType::U32));
+        let program = indexed_tile_load(3, ArrayType::scalar(DataType::U32), Some(-1));
         assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
 
         let upper = if usize::BITS == 32 { "∞" } else { "4294967296" };
@@ -6108,9 +6116,9 @@ mod tests {
         // The last `u8` index is just outside a source with 255 tiles and inside one with 256 tiles. Larger sources
         // still cannot put the start past element 510, so neither multiplication nor loading can overflow.
         let index_type = ArrayType::scalar(DataType::U8);
-        let outside = indexed_tile_load(510, index_type.clone());
-        let inside = indexed_tile_load(512, index_type.clone());
-        let widest = indexed_tile_load(MAX_DIMENSION_EXTENT, index_type);
+        let outside = indexed_tile_load(510, index_type.clone(), Some(-1));
+        let inside = indexed_tile_load(512, index_type.clone(), Some(-1));
+        let widest = indexed_tile_load(MAX_DIMENSION_EXTENT, index_type, Some(-1));
 
         for (extent, program) in [(510, &outside), (512, &inside), (MAX_DIMENSION_EXTENT, &widest)] {
             assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
@@ -6143,7 +6151,7 @@ mod tests {
     #[test]
     fn test_kernel_context_extension_tile_load_unsigned_index_wider_than_dimension() {
         // A `u64` can exceed the canonical dimension width, so clamp the scalar before conversion.
-        let program = indexed_tile_load(2, ArrayType::scalar(DataType::U64));
+        let program = indexed_tile_load(2, ArrayType::scalar(DataType::U64), Some(-1));
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6168,7 +6176,7 @@ mod tests {
     fn test_kernel_context_extension_tile_load_dimension_index() {
         // A coordinate bounded by the number of tiles needs no clamp.
         let index = DimensionType::new("index", DimensionBounds::non_negative(Some(2)).unwrap());
-        let program = indexed_tile_load(2, index.clone());
+        let program = indexed_tile_load(2, index.clone(), Some(-1));
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6184,7 +6192,7 @@ mod tests {
         assert_eq!(load_indexed_tile(&program, vec![3, 5], DimensionValue::constant(1).unwrap()), padded);
 
         // With a partial final tile, only its last element takes the fill.
-        let program = indexed_tile_load(3, index);
+        let program = indexed_tile_load(3, index, Some(-1));
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6208,7 +6216,7 @@ mod tests {
     #[test]
     fn test_kernel_context_extension_tile_load_unbounded_dimension_index() {
         let index = DimensionType::new("index", DimensionBounds::unbounded());
-        let program = indexed_tile_load(2, index);
+        let program = indexed_tile_load(2, index, Some(-1));
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6402,7 +6410,7 @@ mod tests {
     fn test_kernel_context_extension_tile_load_pinned_host_index() {
         // The clamp constant follows the index, while the tile follows the source.
         let index_type = ArrayType::scalar(DataType::I64).with_memory(Memory::Host { pinned: true });
-        let program = indexed_tile_load(3, index_type.clone());
+        let program = indexed_tile_load(3, index_type.clone(), Some(-1));
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6525,7 +6533,7 @@ mod tests {
 
         assert_eq!(
             context.tile_load(&source, [2, 2], std::slice::from_ref(&index), Some(-1i32)).unwrap_err(),
-            expected
+            expected,
         );
         assert_eq!(context.tile_load(&source, [2], &[index], Some(-1i32)).unwrap_err(), expected);
         assert!(context.builder().borrow().instructions().is_empty());
@@ -6606,7 +6614,7 @@ mod tests {
     fn test_kernel_context_extension_tile_load_without_padding() {
         // Five elements have two complete tiles. The type of the converted index proves that the tile is complete, so
         // only the conversion needs a check.
-        let program = complete_tile_load(5, ArrayType::scalar(DataType::I32));
+        let program = indexed_tile_load(5, ArrayType::scalar(DataType::I32), None);
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6616,7 +6624,8 @@ mod tests {
                     %4:dimension<tile_index_0 * 2 ∈ [0, 3)> = dimension_mul %2 %3
                     %5:i32[] = const 0
                     %6:i32[2] = tile_load [block_shape=[2], boundary=InBounds] %0 %4 %5
-                in (%6)"},
+                in (%6)"
+            },
         );
 
         for index in [
@@ -6627,14 +6636,14 @@ mod tests {
             Array::scalar(1u32).unwrap(),
             Array::scalar(1u64).unwrap(),
         ] {
-            let program = complete_tile_load(5, index.r#type().into_owned());
+            let program = indexed_tile_load(5, index.r#type().into_owned(), None);
             assert_eq!(
                 load_indexed_tile(&program, vec![3, 5, 7, 9, 11], index),
                 Ok(vec![TestValue::Array(Array::vector(vec![7i32, 9]).unwrap())]),
             );
         }
 
-        // Index 2 selects a tile that is only partly inside the source.
+        // The last partial tile is invalid, as are negative indices and values beyond the source.
         for (index, value) in [
             (Array::scalar(-1i8).unwrap(), i128::from(-1i8)),
             (Array::scalar(2i32).unwrap(), 2),
@@ -6643,7 +6652,7 @@ mod tests {
             (Array::scalar(2u32).unwrap(), 2),
             (Array::scalar(u64::MAX).unwrap(), i128::from(u64::MAX)),
         ] {
-            let program = complete_tile_load(5, index.r#type().into_owned());
+            let program = indexed_tile_load(5, index.r#type().into_owned(), None);
             assert_eq!(
                 load_indexed_tile(&program, vec![3, 5, 7, 9, 11], index),
                 Err(ProgramError::custom(DimensionError::RequirementViolation {
@@ -6656,7 +6665,7 @@ mod tests {
         }
 
         // Every `u8` value is the index of one of 256 complete tiles.
-        let program = complete_tile_load(512, ArrayType::scalar(DataType::U8));
+        let program = indexed_tile_load(512, ArrayType::scalar(DataType::U8), None);
         assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
     }
 
@@ -6664,11 +6673,11 @@ mod tests {
     fn test_kernel_context_extension_tile_load_without_padding_dimension_index() {
         // The bounds of the first index admit only the two complete tiles. Those of the second one also admit others.
         let bounds = DimensionBounds::non_negative(Some(2)).unwrap();
-        let program = complete_tile_load(5, DimensionType::new("i", bounds));
+        let program = indexed_tile_load(5, DimensionType::new("i", bounds), None);
         assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
 
         let index = DimensionType::new("i", DimensionBounds::non_negative(Some(9)).unwrap());
-        let program = complete_tile_load(5, index.clone());
+        let program = indexed_tile_load(5, index.clone(), None);
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -6679,7 +6688,8 @@ mod tests {
                     %5:dimension<tile_index_0 * 2 ∈ [0, 3)> = dimension_mul %3 %4
                     %6:i32[] = const 0
                     %7:i32[2] = tile_load [block_shape=[2], boundary=InBounds] %0 %5 %6
-                in (%7)"},
+                in (%7)"
+            },
         );
 
         let source = Array::vector(vec![3i32, 5, 7, 9, 11]).unwrap();
@@ -7738,6 +7748,25 @@ mod tests {
         let dimension = context.input(ArrayIrType::Dimension(DimensionType::new("i", DimensionBounds::unbounded())));
         let projected = kernel_dimension_input(&context, dimension.clone()).unwrap();
         assert_eq!(kernel_output(&context, projected), Ok(dimension));
+    }
+
+    #[test]
+    fn test_kernel_static_output() {
+        let context = TestContext::new();
+        let array = context.input(ArrayType::scalar(DataType::F32).into());
+        let dimension = context.input(DimensionType::new("i", DimensionBounds::unbounded()).into());
+
+        assert_eq!(kernel_static_output(&context, array.clone()), Ok(array));
+        assert_eq!(kernel_static_output(&context, dimension.clone()), Ok(dimension.clone()));
+        assert_eq!(kernel_static_output(&TestContext::new(), dimension), Err(ProgramError::MismatchedProgramBuilders));
+
+        let reference = context.input(ReferenceType::new(ArrayType::scalar(DataType::F32)).into());
+        assert_eq!(
+            kernel_static_output(&context, reference),
+            Err(ProgramError::Type(TypeError::invalid(
+                "only staged arrays and dimensions can leave a specialized branch or unrolled iteration",
+            ))),
+        );
     }
 
     #[test]

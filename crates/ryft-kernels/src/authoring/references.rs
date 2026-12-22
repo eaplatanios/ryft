@@ -51,8 +51,8 @@ pub trait KernelRead<V> {
     fn window_mask(&self) -> Result<V, ProgramError>;
 
     /// Loads a tile with the shape and optional padding declared by the caller. Each index is a non-negative rank-0
-    /// integer array counting tiles along one axis. In a tile view without padding, every index must select a complete
-    /// tile, and an invalid index is an error at execution.
+    /// integer array counting tiles along one axis. Without padding, every index must select a complete tile. With or
+    /// without padding, verification rejects a source view that includes padding from a masked parameter window.
     fn tile_load(&self, indices: &[V]) -> Result<V, ProgramError>;
 }
 
@@ -513,12 +513,12 @@ mod tests {
         let mut handle = KernelReference::new(&context, &vector, BoundaryPolicy::InBounds, true).unwrap();
         let value = kernel_input(&context, context.input(ArrayType::new_static(DataType::I32, [3]).into())).unwrap();
         assert_eq!(
-            handle.tile_store(&[], &value),
-            Err(ProgramError::Type(TypeError::invalid("kernel helper tile stores require a tile view"))),
-        );
-        assert_eq!(
             handle.tile_load(&[]).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid("kernel helper tile loads require a tile view"))),
+        );
+        assert_eq!(
+            handle.tile_store(&[], &value),
+            Err(ProgramError::Type(TypeError::invalid("kernel helper tile stores require a tile view"))),
         );
 
         let mut tiles = handle.tiles([3], None::<i32>).unwrap();
@@ -650,7 +650,10 @@ mod tests {
     #[test]
     fn test_kernel_reference_tile_load() {
         let operation = copy_call(ArrayType::new_static(DataType::I32, [2]));
-        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+        let input = Array::vector(vec![4i32, 6]).unwrap();
+
+        // The selected slice only contains the first element of the requested tile.
+        let definition: KernelDefinition = KernelDefinition::trace(operation.clone(), |(references, _)| {
             let context = references[0].context();
             let slice = references[0].slice_ranges(&[Some(1..2)])?;
             let source =
@@ -660,11 +663,9 @@ mod tests {
         })
         .unwrap();
 
-        let input = Array::vector(vec![4i32, 6]).unwrap();
-        assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::vector(vec![6i32, -3]).unwrap()]));
+        assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![Array::vector(vec![6i32, -3]).unwrap()]));
 
         // Without padding, index zero selects the only complete tile of the same input.
-        let operation = copy_call(ArrayType::new_static(DataType::I32, [2]));
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let source = KernelReference::new(context, &references[0], BoundaryPolicy::InBounds, false)?
@@ -674,7 +675,6 @@ mod tests {
         })
         .unwrap();
 
-        let input = Array::vector(vec![4i32, 6]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
 

@@ -582,7 +582,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 ///   - Declare values with `let` or `let mut`. A new binding cannot shadow a visible parameter, axis, local, or view.
 ///     Mutable locals support assignment and compound assignments `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, and `^=`.
-///     A [Rust helper](#rust-helpers) can return several arrays to a tuple declaration or assignment.
+///     A [Rust helper](#rust-helpers) can return arrays and dimensions to a tuple declaration or assignment.
 ///   - A bounded `for index in start..end` loop stages a `while` loop with a signed 64-bit scalar index. A loop with
 ///     zero iterations preserves the incoming values. Use `#[unroll(2)]` to group consecutive iterations in pairs
 ///     while keeping the index staged.
@@ -660,9 +660,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// parameter, removes that axis, and returns `i32` indices. The axis must be non-empty. Ties select the first maximum,
 /// and any NaN selects the first NaN.
 ///
-/// Grid and tile coordinates are dimensions. Arithmetic with other dimensions and static expressions supports `+`,
-/// `-`, `*`, `/`, `%`, `minimum`, `maximum`, and `saturating_sub`. Casting a dimension first produces a signed 64-bit
-/// scalar array and then converts its element type. The target `usize` is available only for a dimension.
+/// Grid and tile coordinates are dimensions. Arithmetic with other dimensions and static expressions supports `+`, `-`,
+/// `*`, `/`, `%`, `minimum`, `maximum`, and `saturating_sub`. Casting a dimension first produces a signed 64-bit scalar
+/// array and then converts its element type. The target `usize` is available only for a dimension.
 ///
 /// A static expression combines integer literals, constants, `usize` const parameters, array extents and indices of
 /// fully unrolled loops with the arithmetic of [shape metadata](#shape-metadata). Next to a dimension, it becomes
@@ -858,17 +858,18 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// past the last tile produces only padding. Supply one non-negative dimension or rank-0 integer array per tile axis.
 ///
 /// Leave out `pad` if every index selects a complete tile, as in `let rows = table.tiles([1, 8]);` followed by
-/// `rows.load([row, 0])`. Tracing rejects the kernel if an axis has no complete tile. An index whose type does not
-/// prove that it is valid is checked when the kernel runs, and an invalid index is an error. A compiler whose kernels
-/// cannot report errors rejects a kernel that needs such a check.
+/// `rows.load([row, 0])`. Tracing rejects the kernel if an axis has no complete tile or a dimension's bounds exclude
+/// every complete tile. When an index might be invalid, the kernel checks it at runtime and reports an error if it is
+/// out of bounds. A compiler that cannot report runtime errors rejects a kernel that needs such a check.
 ///
 /// Stores never need padding. For example, `let tiles = cache.dynamic_index(0, row).tiles([4]);` followed by
 /// `tiles.store([i], value);` updates up to four elements in the chosen row, clipping at its edge. An index past the
 /// last tile writes nothing.
 ///
-/// An integer literal or a static expression such as `N` or `window * 4` is also a valid index and becomes a constant
-/// dimension. Prefer dimensions to arrays, because their bounds can let a compiler prove that a tile is complete.
-/// Arithmetic on literals alone, such as `2u8 + 1u8`, remains array arithmetic in the element type of the literals.
+/// An integer literal or a static expression such as `N` or `window * 4` becomes a constant dimension. Its bounds can
+/// let a compiler prove that the tile is complete. A `u64` literal above `i64::MAX` stays an array so a masked access
+/// can clamp it before conversion. Arithmetic on literals alone, such as `2u8 + 1u8`, remains array arithmetic in the
+/// element type of the literals.
 ///
 /// Padding applies beyond the edge of the selected view. Verification requires the entire source view of a tile load
 /// to be initialized and free of padding from the parameter window. A tile store clips at both the view and the valid
@@ -878,8 +879,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// # Rust Helpers
 ///
-/// Call a named Rust function on staged arrays to reuse a computation. For example, a helper can compute two outputs
-/// from one pair of inputs.
+/// Call a named Rust function on staged arrays and dimensions to reuse a computation. For example, a helper can compute
+/// two outputs from one pair of inputs.
 ///
 /// ```rust,ignore
 /// use ryft::{Add, Array, ProgramError, Sub, kernel};
@@ -905,17 +906,17 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// dimension by reference as a projected tracer. Generic capability bounds let a helper work both in the outer body and
 /// in nested conditions and loops.
 ///
-/// Helpers can share the computation of tile indices, because a generic helper returns a dimension for dimensions. The
-/// result can be used as a tile index directly. The macro cannot see its type, so arithmetic with the result needs the
-/// annotation in `let tile: Dimension = helper(group);`. The tile functions of `KernelRead` and `KernelWrite` only
-/// accept arrays as indices.
+/// A helper can compute a dimension for use as a tile index, as in `tiles.load([helper(group)])`. The macro cannot see
+/// the helper's return type. To use the result in dimension arithmetic or pass it to another helper as a dimension,
+/// bind it with `let tile: Dimension = helper(group);`. The tile functions of `KernelRead` and `KernelWrite` require
+/// array indices.
 ///
 /// A standalone call such as `record(value);` can return `Result<(), ProgramError>` or `Result<V, ProgramError>`, with
-/// or without reference arguments. Use the call in an expression to keep a single result. To return several
-/// values, wrap a flat tuple in the `Result`. A tuple assignment such as `(x, y) = combine(x, y);` evaluates the whole
-/// call before updating the distinct mutable locals. Use a `let` pattern to introduce new names. Even when discarding
-/// all the results, destructure the tuple explicitly, as in `let (_, _) = combine(x, y);`. The macro propagates errors
-/// and checks that every result, including each discarded one, is a live array or dimension in the current trace.
+/// or without reference arguments. Use the call in an expression to keep a single result. To return several values,
+/// wrap a flat tuple in the `Result`. A tuple assignment such as `(x, y) = combine(x, y);` evaluates the whole call
+/// before updating the distinct mutable locals. Use a `let` pattern to introduce new names. Even when discarding all
+/// the results, destructure the tuple explicitly, as in `let (_, _) = combine(x, y);`. The macro propagates errors and
+/// checks that every result, including each discarded one, is a live array or dimension in the current trace.
 ///
 /// A helper can also borrow references and views. In `update(&source, &mut destination, value)`, use
 /// `&impl KernelRead<V>` and `&mut impl KernelWrite<V>` from the [kernel namespace](#kernel-namespace) for the first
@@ -1042,8 +1043,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// Pass an array as `helper(input.load())` or borrow the reference as `helper(&input)`. Use `&mut output` to let a
 /// helper initialize an output. The macro rejects writes through a known read-only view even inside a disabled static
-/// branch. Pass a grid coordinate as a staged array with a cast such as `helper(i as i64)`. A staged `for` index
-/// already has array type. Copy tokens belong to `wait()` and cannot be passed to helpers.
+/// branch. Pass a grid coordinate as a dimension with `helper(i)` or as a staged array with `helper(i as i64)`.
+/// A staged `for` index already has array type. Copy tokens belong to `wait()` and cannot be passed to helpers.
 ///
 /// Building a definition can return a `KernelError` for incompatible types, invalid shape metadata, or a failure to
 /// trace the body. For example, `tile_index()` must bind one coordinate per grid axis, whereas a tile load takes one

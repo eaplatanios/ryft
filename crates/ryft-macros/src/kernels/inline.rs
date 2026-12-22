@@ -46,11 +46,12 @@ impl KernelParser {
                 continue;
             }
 
-            match Self::extract_array_binding(argument, true) {
+            match Self::extract_binding(argument, true) {
                 Ok((name, reference)) => {
                     if inputs.iter().any(|input| same_name(&input.name, name)) {
                         self.add_error(name, "kernel parameter names must be unique");
                     }
+
                     inputs.push(if Self::is_marker(&reference.elem, "Dimension") {
                         Binding::dimension(name.clone())
                     } else {
@@ -77,9 +78,9 @@ impl KernelParser {
 }
 
 impl KernelCodeGenerator {
-    /// Generates a fallible helper with the same projected arguments as an ordinary Rust helper. The helper
-    /// infers the caller's `KernelExtension` family unless `extension = E` fixes it. It checks inputs even for direct
-    /// calls from Rust and keeps their metadata available to nested shape expressions.
+    /// Generates a fallible helper with the same projected arguments as an ordinary Rust helper. The helper infers the
+    /// caller's `KernelExtension` family unless `extension = E` fixes it. It checks inputs even for direct calls from
+    /// Rust and keeps their metadata available to nested shape expressions.
     pub(super) fn generate_inline(&self, function: &syn::ItemFn, inputs: &[Binding]) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         let name = &function.sig.ident;
@@ -130,6 +131,7 @@ impl KernelCodeGenerator {
                     "inline kernel results declared as `Array` must be arrays",
                 ));
             }
+
             Ok((&array, quote!(#kernels::__private::kernel_input(&__kernel_context, #value)?)))
         };
 
@@ -215,6 +217,7 @@ impl KernelCodeGenerator {
 mod tests {
     use pretty_assertions::assert_eq;
     use syn::parse_quote;
+    use syn::punctuated::Punctuated;
 
     use crate::kernels::tests::{scoped, scoped_dimension};
 
@@ -228,8 +231,8 @@ mod tests {
             }
         };
         let generator = KernelParser::new(quote!(inline)).extract_inline(&function).unwrap();
-        let array = |name| Binding::local(name, false);
-        assert_eq!(generator.inline, Some(vec![array(parse_quote!(x)), array(parse_quote!(y))]));
+        let inputs = vec![Binding::local(parse_quote!(x), false), Binding::local(parse_quote!(y), false)];
+        assert_eq!(generator.inline, Some(inputs));
         assert_eq!(generator.generics, function.sig.generics);
         assert!(generator.parameters.is_empty());
         assert!(generator.grid.is_none());
@@ -242,7 +245,7 @@ mod tests {
             }
         );
         let generator = KernelParser::new(quote!(inline)).extract_inline(&function).unwrap();
-        let inputs = vec![array(parse_quote!(x)), Binding::dimension(parse_quote!(i))];
+        let inputs = vec![Binding::local(parse_quote!(x), false), Binding::dimension(parse_quote!(i))];
         assert_eq!(generator.inline, Some(inputs));
     }
 
@@ -313,15 +316,17 @@ mod tests {
         )
         .unwrap();
         let helper: syn::ItemFn = syn::parse2(output).unwrap();
+
         let core = quote!(kernels::__private::core);
         let array = quote!(#core::ProjectedValue<#core::ArrayType, #core::Tracer<__KernelContext>>);
         let dimension = quote!(#core::ProjectedValue<#core::DimensionType, #core::Tracer<__KernelContext>>);
-        let inputs: syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]> = parse_quote!(i: &#dimension, x: &#array);
+        let inputs: Punctuated<syn::FnArg, syn::Token![,]> = parse_quote!(i: &#dimension, x: &#array);
         assert_eq!(helper.sig.inputs, inputs);
         assert_eq!(
             helper.sig.output,
             parse_quote!(-> ::core::result::Result<(#dimension, #array, #dimension), #core::ProgramError>),
         );
+
         let Some(syn::Stmt::Expr(result, None)) = helper.block.stmts.last() else { panic!("expected a result") };
         let [i, x, one] = [scoped(quote!(i.clone())), scoped(quote!(x.clone())), scoped_dimension(1)];
         assert_eq!(

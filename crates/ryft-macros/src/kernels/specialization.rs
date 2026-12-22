@@ -104,7 +104,7 @@ impl KernelCodeGenerator {
         match value.kind {
             ValueKind::Dimension => Ok(value),
             ValueKind::Other => {
-                let tokens = quote!(#kernels::__private::kernel_input(&__kernel_context, #value)?.into_value());
+                let tokens = quote!(#kernels::__private::kernel_static_output(&__kernel_context, #value)?);
                 Ok(GeneratedValue { tokens, kind: ValueKind::Other })
             }
             ValueKind::Parameter(_) | ValueKind::Scratch(_) | ValueKind::Token => Err(syn::Error::new_spanned(
@@ -369,7 +369,7 @@ mod tests {
             let mut saved = if WIDTH == 1 { accumulator } else { accumulator };
         };
         let value = scoped(quote!(accumulator.clone()));
-        let result = quote!(kernels::__private::kernel_input(&__kernel_context, #value)?.into_value());
+        let result = quote!(kernels::__private::kernel_static_output(&__kernel_context, #value)?);
         assert_eq!(
             generator.generate_statement(&statement, &mut scope).unwrap().to_string(),
             quote! {
@@ -442,7 +442,7 @@ mod tests {
                 for i in __kernel_range {
                     let _ = i;
                     kernels::__private::kernel_unroll_iteration()?;
-                    accumulator = kernels::__private::kernel_input(&__kernel_context, #scalar)?.into_value();
+                    accumulator = kernels::__private::kernel_static_output(&__kernel_context, #scalar)?;
                 }
             })
             .to_string(),

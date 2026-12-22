@@ -65,9 +65,8 @@ impl<E: CuTileExtension> KernelCustomCallAdapter<CompiledKernel, E> for CuTileCu
             });
         }
 
-        // A `DimensionFromScalar` proved safe by the input type or by loop bounds may still carry
-        // `EffectClass::OrderedAssertion` in the core program. Preserve the verified XLA assertion token chain even
-        // when lowering has eliminated the check.
+        // Preserve the XLA assertion token chain of the verified program even when lowering proves a scalar index valid
+        // or clamps it to its declared range.
         let assertions = kernel.effects().classes().contains(EffectClass::OrderedAssertion);
         CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, output.arguments())
             .with_row_major_layouts(true)
@@ -146,8 +145,10 @@ mod tests {
     use ryft_pjrt::Version;
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts, RUNTIME_REQUIREMENTS_ATTRIBUTE};
 
+    use crate::kernels::cutile::Options;
     use crate::kernels::cutile::tests::{
-        cache_update, fixture_output, fixture_output_for, intrinsic_product, partial_matmul, split_copy,
+        cache_update, fixture_output, fixture_output_for, fixture_output_with_options, intrinsic_product,
+        partial_matmul, selected_rows, split_copy,
     };
     use crate::launches::tests::split_sum;
     use crate::xla::tests::embedded_artifact;
@@ -389,6 +390,14 @@ mod tests {
         let product = partial_matmul();
         let verified = product.verify().unwrap();
         let output = fixture_output_for(&verified);
+        let raw = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
+        assert_eq!(raw.effect_class(), Some(EffectClass::OrderedAssertion));
+        assert!(CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap().0.assertions());
+
+        // Limiting an index at runtime must preserve the same token chain as a proven conversion.
+        let rows = selected_rows();
+        let verified = rows.verify().unwrap();
+        let output = fixture_output_with_options(&verified, &Options::new().with_clamped_indices(true));
         let raw = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
         assert_eq!(raw.effect_class(), Some(EffectClass::OrderedAssertion));
         assert!(CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap().0.assertions());

@@ -25,8 +25,8 @@ pub(super) enum CallResults {
 }
 
 impl KernelCodeGenerator {
-    /// Generates a call that introduces fresh bindings. Collect the names before extending the scope so the
-    /// initializer sees only the bindings that precede the declaration.
+    /// Generates a call that introduces fresh bindings. Collect the names before extending the scope so the initializer
+    /// sees only the bindings that precede the declaration.
     pub(super) fn generate_tuple_local(
         &self,
         tuple: &syn::PatTuple,
@@ -434,20 +434,29 @@ mod tests {
             "a copy token is not a kernel helper argument, complete the copy with `pending.wait()`",
         );
 
-        // The projection of each argument follows its kind, while the kind of the result is unknown.
-        let scope = mapped_scope();
-        let value = mapped_generator().generate_unscoped_value(&parse_quote!(helper(offset, i)), &scope).unwrap();
-        assert_eq!(value.kind, ValueKind::Other);
-        let tokens = value.tokens.to_string();
-        assert!(tokens.contains("__kernel_input_0 = kernels :: __private :: kernel_input (& __kernel_context ,"));
-        assert!(
-            tokens.contains("__kernel_input_1 = kernels :: __private :: kernel_dimension_input (& __kernel_context ,")
-        );
-
         let shared = "kernel helper reference arrays require shared borrows such as `&input`";
         assert_eq!(error(parse_quote!(helper([&mut output]))), shared);
         assert_eq!(error(parse_quote!(helper([left.load(), &left]))), shared);
         assert_eq!(error(parse_quote!(self::helper([]))), "kernel functions require staged values as arguments");
+
+        // The projection of each argument follows its kind. The macro cannot infer the kind of the result.
+        let expression = parse_quote!(helper(offset, i));
+        let value = mapped_generator().generate_unscoped_value(&expression, &mapped_scope()).unwrap();
+        let offset = scoped(quote!(offset.clone()));
+        let coordinate = scoped(quote!(i.clone()));
+        assert_eq!(value.kind, ValueKind::Other);
+        assert_eq!(
+            value.tokens.to_string(),
+            quote!({
+                let __kernel_input_0 = kernels::__private::kernel_input(&__kernel_context, #offset)?;
+                let __kernel_input_1 = kernels::__private::kernel_dimension_input(&__kernel_context, #coordinate)?;
+                let __kernel_result: ::core::result::Result<_, kernels::__private::core::ProgramError>
+                    = helper(&__kernel_input_0, &__kernel_input_1);
+                let __kernel_output_0 = __kernel_result?;
+                kernels::__private::kernel_output(&__kernel_context, __kernel_output_0)?
+            })
+            .to_string(),
+        );
     }
 
     #[test]

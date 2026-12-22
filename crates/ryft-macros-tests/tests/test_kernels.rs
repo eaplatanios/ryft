@@ -8,12 +8,13 @@ use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2,
     BROADCAST_OPERATION_NAME, CONCATENATE_OPERATION_NAME, CONDITION_OPERATION_NAME, Ceil, Clamp, Compare,
     ComparisonDirection, Condition, Context, ConvertElementType, Cos, DOT_OPERATION_NAME, DataType, Dimension,
-    DimensionBounds, DimensionVariable, Dot, DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log, LogAddExp,
-    LogicalMesh, Logistic, Maximum, Memory, MeshAxis, MeshAxisType, Minimum, NestedTracingContext, Operation, Pow,
-    ProgramError, ProjectedValue, REDUCE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME,
-    RESHAPE_OPERATION_NAME, REVERSE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead,
-    ReferenceWrite, Reshape, Round, Rsqrt, Select, Shape, Sharding, Sign, Sin, Sqrt, TRANSPOSE_OPERATION_NAME, Tan,
-    Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
+    DimensionBounds, DimensionError, DimensionVariable, Dot, DotDimensionNumbers, Erf, Exp, ExpM1, Floor, Ln1p, Log,
+    LogAddExp, LogicalMesh, Logistic, MAX_DIMENSION_EXTENT, Maximum, Memory, MeshAxis, MeshAxisType, Minimum,
+    NestedTracingContext, Operation, Pow, ProgramError, ProjectedValue, REDUCE_OPERATION_NAME,
+    REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, RESHAPE_OPERATION_NAME, REVERSE_OPERATION_NAME,
+    Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Reshape, Round, Rsqrt, Select,
+    Shape, Sharding, Sign, Sin, Sqrt, TRANSPOSE_OPERATION_NAME, Tan, Tanh, Tracer, TracingContext, TypeError, Typed,
+    bf16, f16,
 };
 use kernels_alias::{
     BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelContextExtension, KernelDefinition,
@@ -2474,11 +2475,13 @@ fn test_kernel_coordinate_arithmetic_static_inputs() {
     ) {
         let tiles = input.tiles([1]).pad(0);
         let mut total = zeros::<i32>([1]);
+
         #[unroll]
         for window in 0..N {
             total = total * 10 + tiles.load([group * N + window]);
         }
         output.store(total);
+
         let offset = (N - 1 + group * 4u8) * COORDINATE_BLOCK + input.shape()[0].div_ceil(4) - (2 * N + 1) / 4;
         offsets.store((offset.minimum(N * 4) as i32).broadcast([1], []));
     }
@@ -2489,7 +2492,7 @@ fn test_kernel_coordinate_arithmetic_static_inputs() {
         Ok((Array::vector(vec![123i32, 456]).unwrap(), Array::vector(vec![5i32, 12]).unwrap())),
     );
 
-    /// Subtracts a static expression that is negative for small values of `N`.
+    /// Adds a static expression that is negative for small values of `N`.
     #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 2))]
     fn checked<const N: usize>(#[output(data_type = I32, shape = [2], block = [1], index = [i])] output: &mut Array) {
         output.store(((i + (N - 2)) as i32).broadcast([1], []));
@@ -2497,13 +2500,20 @@ fn test_kernel_coordinate_arithmetic_static_inputs() {
 
     assert_eq!(checked::<3, Array>(), Ok(Array::vector(vec![1i32, 2]).unwrap()));
     assert_eq!(
-        checked::definition::<1>().map(|_| ()).unwrap_err().to_string(),
-        "kernel shape metadata arithmetic `1 - 2` overflows",
+        checked::definition::<1>().unwrap_err(),
+        KernelError::Program(ProgramError::custom(KernelError::Type(TypeError::invalid(
+            "kernel shape metadata arithmetic `1 - 2` overflows",
+        )))),
     );
-    assert_eq!(
-        checked::definition::<{ usize::MAX }>().map(|_| ()).unwrap_err().to_string(),
-        "dimension extent 18446744073709551613 exceeds backend maximum 9223372036854775807",
-    );
+    if usize::MAX > MAX_DIMENSION_EXTENT {
+        assert_eq!(
+            checked::definition::<{ usize::MAX }>().unwrap_err(),
+            KernelError::Program(ProgramError::custom(DimensionError::ExtentExceedsBackendWidth {
+                value: usize::MAX - 2,
+                maximum: MAX_DIMENSION_EXTENT,
+            })),
+        );
+    }
 }
 
 #[test]
@@ -2517,6 +2527,7 @@ fn test_kernel_static_tile_indices() {
         let tiles = input.tiles([2]).pad(0);
         let destination = output.tiles([2]);
         output.store(zeros::<i32>([6]));
+
         destination.store([0u32], tiles.load([N]));
         #[unroll]
         for window in 1..3 {
@@ -2528,17 +2539,19 @@ fn test_kernel_static_tile_indices() {
     assert_eq!(selected::<1, _>(&input), Ok(Array::vector(vec![3i32, 4, 1, 2, 5, 6]).unwrap()));
     assert_eq!(selected::<7, _>(&input), Ok(Array::vector(vec![0i32, 0, 1, 2, 5, 6]).unwrap()));
 
-    /// Combines literals of a narrow element type, which is array arithmetic and wraps.
+    /// Narrow array arithmetic wraps before indexing. A wide unsigned index selects only padding.
     #[ryft_macros::kernel(crate = "kernels_alias")]
-    fn wrapped(
+    fn scalar_indices(
         #[input(data_type = I32, rank = 1)] input: &Array,
-        #[output(data_type = I32, shape = [1])] output: &mut Array,
+        #[output(data_type = I32, shape = [2])] output: &mut Array,
     ) {
         let tiles = input.tiles([1]).pad(-1);
-        output.store(tiles.load([200u8 + 60u8]));
+        let wrapped = tiles.load([200u8 + 60u8]);
+        let wide = tiles.load([0xffff_ffff_ffff_ffffu64]);
+        output.store(concatenate([wrapped, wide], 0));
     }
 
-    assert_eq!(wrapped(&input), Ok(Array::vector(vec![5i32]).unwrap()));
+    assert_eq!(scalar_indices(&input), Ok(Array::vector(vec![5i32, -1]).unwrap()));
 }
 
 #[test]
@@ -2550,15 +2563,18 @@ fn test_kernel_static_scopes_with_dimensions() {
     ) {
         #[specialize]
         let mut tile = if SHIFT > 0 { i + SHIFT } else { i };
+
         #[unroll]
         for step in 0..2 {
             tile = tile * 2;
             tile += step;
         }
+
         #[specialize]
         if SHIFT == 2 {
             tile = tile - 1;
         }
+
         output.store(((tile + i) as i32).broadcast([1], []));
     }
 

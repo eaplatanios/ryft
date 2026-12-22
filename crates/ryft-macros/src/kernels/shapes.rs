@@ -490,16 +490,22 @@ impl Scope {
                 .is_none_or(|name| !self.contains_staged(name) && !is_reserved(name))
                 .then_some(StaticDependency::Metadata),
             syn::Expr::Index(_) => Some(StaticDependency::Metadata),
-            syn::Expr::Binary(syn::ExprBinary {
-                left,
-                op:
-                    syn::BinOp::Add(_) | syn::BinOp::Sub(_) | syn::BinOp::Mul(_) | syn::BinOp::Div(_) | syn::BinOp::Rem(_),
-                right,
-                ..
-            }) => Some(self.static_dependency(left)?.max(self.static_dependency(right)?)),
+            syn::Expr::Binary(binary)
+                if matches!(
+                    binary.op,
+                    syn::BinOp::Add(_)
+                        | syn::BinOp::Sub(_)
+                        | syn::BinOp::Mul(_)
+                        | syn::BinOp::Div(_)
+                        | syn::BinOp::Rem(_)
+                ) =>
+            {
+                Some(self.static_dependency(&binary.left)?.max(self.static_dependency(&binary.right)?))
+            }
             syn::Expr::MethodCall(call)
                 if ["div_ceil", "min", "max", "saturating_sub"].iter().any(|method| call.method == method)
-                    && call.args.len() == 1 =>
+                    && call.args.len() == 1
+                    && call.turbofish.is_none() =>
             {
                 Some(self.static_dependency(&call.receiver)?.max(self.static_dependency(&call.args[0])?))
             }
@@ -924,9 +930,11 @@ mod tests {
     fn test_scope_static_dependency() {
         let mut scope = mapped_scope();
         scope.static_indices.push(format_ident!("window"));
+
         for expression in [parse_quote!(3), parse_quote!((0u32)), parse_quote!(1 + 2u8 * 3), parse_quote!(5.min(2))] {
             assert_eq!(scope.static_dependency(&expression), Some(StaticDependency::Literals));
         }
+
         for expression in [
             parse_quote!(N),
             parse_quote!(self::N),
@@ -937,6 +945,7 @@ mod tests {
         ] {
             assert_eq!(scope.static_dependency(&expression), Some(StaticDependency::Metadata));
         }
+
         for expression in [
             parse_quote!(i),
             parse_quote!(offset),
@@ -951,6 +960,13 @@ mod tests {
         ] {
             assert_eq!(scope.static_dependency(&expression), None);
         }
+
+        // The view hides the unqualified constant even in a larger expression.
+        mapped_generator()
+            .generate_statement(&parse_quote!(let N = left.tiles([1, 1]);), &mut scope)
+            .unwrap();
+        assert_eq!(scope.static_dependency(&parse_quote!(N + 1)), None);
+        assert_eq!(scope.static_dependency(&parse_quote!(self::N + 1)), Some(StaticDependency::Metadata));
     }
 
     #[test]

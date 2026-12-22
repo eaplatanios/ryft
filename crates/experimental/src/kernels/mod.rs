@@ -3060,6 +3060,7 @@ mod cutile {
         ) {
             let tiles = input.slice([16..48, ..]).tiles([16, 16]);
             let mut total = zeros::<f32>([16, 16]);
+
             for row in 0..2 {
                 for column in 0..2 {
                     if row == column {
@@ -3067,65 +3068,92 @@ mod cutile {
                     }
                 }
             }
+
             output.store(total);
         }
 
-        let vector = (0..16).map(|index| index % 3 == 0).collect::<Vec<_>>();
+        #[kernel]
+        fn sum_products(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F32, shape = [16, 16])] output: &mut Array,
+        ) {
+            let rows = left.tiles([16, 16]);
+            let columns = right.load();
+            let count = limit.load();
+            let mut total = zeros::<f32>([16, 16]);
+            let mut index = 0u32;
+
+            #[bound(2)]
+            while index < count {
+                total += rows.load([index, 0]).dot::<f32>(columns);
+                index += 1u32;
+            }
+
+            output.store(total);
+        }
+
+        let vector = Array::vector((0..16).map(|index| index % 3 == 0).collect()).unwrap();
+
+        // Both copies select the second group of four elements from each group of eight.
         let volume = (0..96).map(|index| f8e4m3fn::from_f32((index % 32) as f32 - 16.0).unwrap()).collect::<Vec<_>>();
         let heads = (0..96).map(|index| bf16::from_f32(index as f32)).collect::<Vec<_>>();
-        let rows = (0..256 * 16).map(|index| index as f32).collect::<Vec<_>>();
-        let matrix = (0..48 * 32).map(|index| index as f32).collect::<Vec<_>>();
+        let moved_volume = volume.as_chunks::<8>().0.iter().flat_map(|chunk| &chunk[4..]).copied().collect::<Vec<_>>();
+        let moved_heads = heads.as_chunks::<8>().0.iter().flat_map(|chunk| &chunk[4..]).copied().collect::<Vec<_>>();
+        let volume = Array::from_elements(ArrayType::new_static(DataType::F8E4M3FN, [4, 3, 8]), &volume).unwrap();
+        let heads = Array::from_elements(ArrayType::new_static(DataType::BF16, [4, 3, 2, 4]), &heads).unwrap();
 
-        let positions = |scale: usize| (0..48).map(move |index| (index / 4 * 2 + 1) * scale + index % 4);
-        let moved_volume = positions(4).map(|index| volume[index]).collect::<Vec<_>>();
-        let moved_heads = positions(4).map(|index| heads[index]).collect::<Vec<_>>();
+        let rows = Array::matrix(256, 16, (0..256 * 16).map(|index| index as f32).collect()).unwrap();
+        let row = Array::scalar(200u8).unwrap();
+        let selected = Array::matrix(1, 16, (200 * 16..201 * 16).map(|index| index as f32).collect()).unwrap();
+
+        // Add the diagonal tiles of the slice that starts at row 16.
+        let matrix = Array::matrix(48, 32, (0..48 * 32).map(|index| index as f32).collect()).unwrap();
         let sums = (0..256)
             .map(|index| {
                 let position = (16 + index / 16) * 32 + index % 16;
-                matrix[position] + matrix[position + 16 * 32 + 16]
+                (2 * position + 16 * 32 + 16) as f32
             })
-            .collect::<Vec<_>>();
+            .collect();
 
-        let array = |shape: &[usize], values: &[f32]| {
-            Array::from_elements(ArrayType::new_static(DataType::F32, shape.to_vec()), values).unwrap()
-        };
-        let boolean = Array::vector(vector).unwrap();
-        let volume_type = |shape: [usize; 3]| ArrayType::new_static(DataType::F8E4M3FN, shape);
-        let heads_type = |shape: [usize; 4]| ArrayType::new_static(DataType::BF16, shape);
+        // The unsigned limit exceeds the bound. Both tiles contribute, with 16 products of 1 and 16 products of 2.
+        let left =
+            Array::matrix(32, 16, (0..512).map(|index| bf16::from_f32((1 + index / 256) as f32)).collect()).unwrap();
+        let right = Array::matrix(16, 16, vec![bf16::from_f32(1.0); 256]).unwrap();
+        let limit = Array::scalar(u32::MAX).unwrap();
+
         [
-            (
-                "complete_tiles_vector",
-                copy_vector::definition(&boolean.r#type()).unwrap(),
-                vec![boolean.clone()],
-                boolean.clone(),
-            ),
+            ("complete_tiles_vector", copy_vector::definition(&vector.r#type()).unwrap(), vec![vector.clone()], vector),
             (
                 "complete_tiles_volume",
-                copy_volume::definition(&volume_type([4, 3, 8])).unwrap(),
-                vec![Array::from_elements(volume_type([4, 3, 8]), &volume).unwrap()],
-                Array::from_elements(volume_type([4, 3, 4]), &moved_volume).unwrap(),
+                copy_volume::definition(&volume.r#type()).unwrap(),
+                vec![volume],
+                Array::from_elements(ArrayType::new_static(DataType::F8E4M3FN, [4, 3, 4]), &moved_volume).unwrap(),
             ),
             (
                 "complete_tiles_heads",
-                copy_heads::definition(&heads_type([4, 3, 2, 4])).unwrap(),
-                vec![Array::from_elements(heads_type([4, 3, 2, 4]), &heads).unwrap()],
-                Array::from_elements(heads_type([4, 3, 1, 4]), &moved_heads).unwrap(),
+                copy_heads::definition(&heads.r#type()).unwrap(),
+                vec![heads],
+                Array::from_elements(ArrayType::new_static(DataType::BF16, [4, 3, 1, 4]), &moved_heads).unwrap(),
             ),
             (
                 "complete_tiles_row",
-                select_row::definition(
-                    &ArrayType::new_static(DataType::F32, [256, 16]),
-                    &ArrayType::scalar(DataType::U8),
-                )
-                .unwrap(),
-                vec![array(&[256, 16], &rows), Array::scalar(200u8).unwrap()],
-                array(&[1, 16], &rows[200 * 16..201 * 16]),
+                select_row::definition(&rows.r#type(), &row.r#type()).unwrap(),
+                vec![rows, row],
+                selected,
             ),
             (
                 "complete_tiles_slice",
-                sum_slice::definition(&ArrayType::new_static(DataType::F32, [48, 32])).unwrap(),
-                vec![array(&[48, 32], &matrix)],
-                array(&[16, 16], &sums),
+                sum_slice::definition(&matrix.r#type()).unwrap(),
+                vec![matrix],
+                Array::matrix(16, 16, sums).unwrap(),
+            ),
+            (
+                "complete_tiles_products",
+                sum_products::definition(&left.r#type(), &right.r#type(), &limit.r#type()).unwrap(),
+                vec![left, right, limit],
+                Array::matrix(16, 16, vec![48.0f32; 256]).unwrap(),
             ),
         ]
         .into_iter()
@@ -3144,7 +3172,7 @@ mod cutile {
         let compiler = Compiler::new(PathBuf::from("/non-existent/ryft/tileiras"));
         let target = Target::new(12, 1).unwrap();
         for case in complete_tile_cases() {
-            assert_eq!(case.definition.interpret(case.inputs.clone(), 1024), Ok(vec![case.expected.clone()]));
+            interpret_case(&case);
 
             let verified = case.definition.verify().unwrap();
             let report = compiler.report(&verified, &target, &CuTileOptions::default(), &KernelSchedule::default());
@@ -3152,23 +3180,6 @@ mod cutile {
                 report.require_applied(&format!("partition[{parameter}]")).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn test_complete_tiles_on_cuda() {
-        if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
-            return;
-        }
-        let mut executed = false;
-        test_for_each_platform(|_plugin, client, platform| {
-            if matches!(platform, TestPlatform::Cuda13) {
-                for case in complete_tile_cases() {
-                    execute_case(client, case, false).unwrap();
-                }
-                executed = true;
-            }
-        });
-        assert!(executed, "enabled complete tile qualification did not execute CUDA");
     }
 
     #[test]
@@ -3243,6 +3254,7 @@ mod cutile {
         let compiler = Compiler::new(PathBuf::from(tileiras));
         let target = Target::new(12, 1).unwrap();
         let mut cases = typed_cases();
+        cases.extend(complete_tile_cases());
         cases.push(precision_case());
         let typed = cases.into_iter().map(|case| (case.name, case.definition));
         for (name, definition) in macro_definitions().into_iter().chain(typed) {
@@ -3263,7 +3275,7 @@ mod cutile {
         let mut executed = false;
         test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
-                for case in typed_cases() {
+                for case in typed_cases().into_iter().chain(complete_tile_cases()) {
                     execute_case(client, case, false).unwrap();
                 }
                 executed = true;

@@ -54,11 +54,15 @@
 //! [Restoring a configuration](Compiler::from_configuration) requires an exact match with [`lowering_sha256`]. A change
 //! to any hashed input invalidates earlier configurations, manifests, and tuning records.
 //!
-//! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
+//! When an elementwise floating-point product feeds only an addition or subtraction, the lowering can contract them
 //! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma). This
 //! rounds once. For example, `f32::MAX * 2.0 - f32::MAX` then yields `f32::MAX`. If another live instruction needs the
 //! product, its separate rounding can overflow to infinity. Hardware `f32` global atomic additions follow NVIDIA GPU
 //! memory controller semantics and may flush subnormal inputs and results to zero.
+//!
+//! For a loop update such as `total += left.dot::<f32>(right)`, the lowering can use the previous total as the matrix
+//! accumulator. This can change the rounding of the sum. A product that another operation also uses or that needs a
+//! separate conversion keeps its own accumulator.
 //!
 //! # Explicit Implementations
 //!
@@ -470,7 +474,7 @@ impl Options {
     }
 
     /// Selects read-only arrays to load through element pointers even when the whole tile fits a partition view.
-    /// This lets the assembler schedule different copy instructions for the two operands of a dot. For example,
+    /// This lets the assembler schedule different copy instructions for the two inputs of a dot. For example,
     /// `Options::new().with_pointer_loads([1])` keeps the first input eligible for a partition load and computes
     /// element addresses for the second. The assembler chooses the instructions and their overlap.
     ///
@@ -479,8 +483,7 @@ impl Options {
     /// restores the default. Compilation rejects missing parameters and writable references. The choice affects neither
     /// staging copies nor publication flags.
     ///
-    /// The [compiler report](ryft_kernels::KernelCompiler::report) tells which parameters use partition views.
-    /// See [`Compiler`] for its `partition[i]` settings.
+    /// See [`Compiler`] for the `partition[i]` settings in the [compiler report](ryft_kernels::KernelCompiler::report).
     pub fn with_pointer_loads(mut self, parameters: impl IntoIterator<Item = usize>) -> Self {
         self.pointer_loads = parameters.into_iter().collect();
         self.pointer_loads.sort_unstable();
@@ -585,8 +588,8 @@ impl Options {
     /// Controls whether [`CompiledKernel::remarks`] returns the optimization remarks of `tileiras`, which tell whether
     /// it copies tiles with the Tensor Memory Accelerator and which tensor core instructions it selects. The generated
     /// code is the same with and without them, so this option does not take part in the configuration key.
-    /// A [native implementation](Self::with_ptx) has no remarks. The remarks count towards
-    /// [the diagnostic limit](Self::with_maximum_diagnostic_bytes).
+    /// A [native implementation](Self::with_ptx) has no remarks. The remarks count toward the
+    /// [diagnostic limit](Self::with_maximum_diagnostic_bytes).
     pub fn with_remarks(mut self, enabled: bool) -> Self {
         self.remarks = enabled;
         self
@@ -645,19 +648,6 @@ impl Options {
         &self.pointer_loads
     }
 
-    /// Checks the selection against the full signature, including any peer references.
-    fn validate_pointer_loads<E: CuTileExtension>(&self, kernel: &VerifiedKernel<'_, E>) -> Result<(), Error> {
-        let parameters = kernel.definition().operation().parameters();
-        for &index in &self.pointer_loads {
-            if parameters.get(index).is_none_or(|parameter| parameter.access() != KernelParameterAccess::ReadOnly) {
-                return Err(Error::Invalid {
-                    message: format!("pointer loads require a read-only array at parameter {index}"),
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// Returns whether partition stores may use the Tensor Memory Accelerator.
     pub fn tma_stores(&self) -> bool {
         self.tma_stores
@@ -696,6 +686,19 @@ impl Options {
     /// Returns the maximum accepted cubin size.
     pub fn maximum_artifact_bytes(&self) -> usize {
         self.maximum_artifact_bytes
+    }
+
+    /// Checks the selection against the full signature, including any peer references.
+    fn validate_pointer_loads<E: CuTileExtension>(&self, kernel: &VerifiedKernel<'_, E>) -> Result<(), Error> {
+        let parameters = kernel.definition().operation().parameters();
+        for &index in &self.pointer_loads {
+            if parameters.get(index).is_none_or(|parameter| parameter.access() != KernelParameterAccess::ReadOnly) {
+                return Err(Error::Invalid {
+                    message: format!("pointer loads require a read-only array at parameter {index}"),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -989,10 +992,10 @@ impl CompiledKernel {
         &self.manifest
     }
 
-    /// Returns the optimization remarks that `tileiras` printed for this kernel, or [`None`] if the options did not
-    /// [request them](Options::with_remarks). A kernel restored from a manifest or a cache has none, because the
-    /// manifest does not store them. Their text can change with every release of `tileiras`, so read them to understand
-    /// a kernel, but do not make decisions in code depend on them.
+    /// Returns the optimization remarks that `tileiras` printed for this kernel. Returns [`None`] for a native PTX
+    /// implementation, a kernel restored from a manifest or cache, or a compilation that did not
+    /// [request remarks](Options::with_remarks). Their text can change with each release of `tileiras`, so avoid
+    /// relying on it in code.
     pub fn remarks(&self) -> Option<&str> {
         self.remarks.as_deref()
     }
@@ -1082,7 +1085,6 @@ impl CompiledPeerKernel {
     }
 
     /// Returns the [optimization remarks](CompiledKernel::remarks) of the assembler, if the options requested them.
-    #[inline]
     pub fn remarks(&self) -> Option<&str> {
         self.compiled().remarks()
     }
@@ -1198,7 +1200,7 @@ struct Configuration {
     /// Optional CTA occupancy hint (i.e., `occupancy`).
     occupancy: Option<u32>,
 
-    /// Sorted, distinct indices of read-only matrix parameters lowered with element pointers.
+    /// Sorted, distinct indices of read-only array parameters lowered with element pointers.
     pointer_loads: Vec<usize>,
 
     /// Whether the assembler may use the Tensor Memory Accelerator for partition stores.

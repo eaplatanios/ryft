@@ -255,7 +255,7 @@ fn scratch_tile(
     output.store(tiles.load([0]));
 }
 
-/// Copies the rows selected by a table of indices. Neither tile view has padding, so every index is checked.
+/// Copies two columns of each selected row. The table supplies the only index that needs a runtime check.
 #[kernel(crate = "kernels_alias")]
 fn selected_rows(
     #[input(data_type = I32, rank = 1)] table: &Array,
@@ -407,12 +407,14 @@ fn test_update_cache() {
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
         let context = references[0].context();
         let row = ReferenceView::new(references[2].clone())?.dynamic_index(0, &references[0].read()?)?;
+
         for index in [0, 1] {
-            let coordinate = || context.lift(ArrayIrValue::Dimension(DimensionValue::constant(index)?));
-            let destination = coordinate()?;
-            let tile = context.tile_load(&references[1], [4], &[coordinate()?], Some(0i32))?;
+            let destination = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(index)?))?;
+            let source = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(index)?))?;
+            let tile = context.tile_load(&references[1], [4], &[source], Some(0i32))?;
             context.tile_store(&row, [4], &[destination], &tile)?;
         }
+
         Ok(())
     })
     .unwrap();
@@ -475,11 +477,12 @@ fn test_tile_coordinates() {
 #[test]
 fn test_complete_tile_loads() {
     let values = Array::matrix(3, 5, (0i32..15).collect()).unwrap();
-    let table = |rows: [i32; 2]| Array::vector(rows.to_vec()).unwrap();
-    assert_eq!(selected_rows(&table([2, 0]), &values), Ok(Array::matrix(2, 2, vec![12i32, 13, 2, 3]).unwrap()));
+    let table = Array::vector(vec![2i32, 0]).unwrap();
+    assert_eq!(selected_rows(&table, &values), Ok(Array::matrix(2, 2, vec![12i32, 13, 2, 3]).unwrap()));
+
     for row in [-1i32, 3] {
         assert_eq!(
-            selected_rows(&table([0, row]), &values),
+            selected_rows(&Array::vector(vec![0, row]).unwrap(), &values),
             Err(ProgramError::custom(DimensionError::RequirementViolation {
                 message: format!(
                     "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `tile_index_0` = {row} is \

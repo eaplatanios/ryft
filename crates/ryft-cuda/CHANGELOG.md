@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - cuTile kernels now use partition views for complete tiles of arrays of any rank, for tiles with an extent of 1 and for
   tiles of slices that start at a multiple of the tile.
 - `Options::with_pointer_loads` now accepts read-only arrays of any rank.
+- cuTile now ends a zero-based, unit-step `U32` loop at the smaller of its invariant runtime limit and its bound.
+- cuTile can accumulate a matrix product directly into a loop-carried sum when the addition is its only use. This can
+  change floating-point rounding.
 
 ### Fixed
 

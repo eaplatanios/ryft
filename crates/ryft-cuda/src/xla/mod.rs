@@ -144,9 +144,9 @@ impl CudaKernelCustomCallAdapter {
     pub const ENVELOPE_VERSION: u32 = 1;
 
     /// Stable identifier of the CUDA payload schema for compiler adapters that delegate to this adapter. The current
-    /// contract includes the mandatory `snapshot_inputs` flag. The label predates that field and is part of persisted
-    /// bindings. XLA versioned its executable cache when the field was introduced. Change this identifier for
-    /// incompatible payload changes.
+    /// contract includes the mandatory `snapshot_inputs` flag and optional `pointer_alignment`. The label predates both
+    /// fields and is part of persisted bindings. XLA versioned its executable cache when it added the flag. Change this
+    /// identifier for incompatible payload changes.
     pub const PAYLOAD_SCHEMA: &'static str = "binary image and effective input and output layouts";
 
     /// Creates a mapping of pointer arguments for the registered `target_name`. Each entry in `parameter_order` is a
@@ -462,7 +462,7 @@ impl CudaKernelCustomCallAdapter {
             grid: launch.grid(),
             block: launch.block(),
             shared_memory_bytes: launch.dynamic_shared_memory_bytes(),
-            pointer_alignment: output.pointer_alignment(),
+            pointer_alignment: (output.pointer_alignment() > 1).then_some(output.pointer_alignment()),
             parameters: self.parameters.clone(),
             row_major_layouts: self.row_major_layouts,
             assertions: self.assertions,
@@ -663,9 +663,9 @@ struct CudaEnvelope {
     /// Dynamic shared memory byte count.
     shared_memory_bytes: u32,
 
-    /// Byte alignment required of every device pointer. Calls saved before this field existed accept any address.
-    #[serde(default = "CudaEnvelope::default_pointer_alignment")]
-    pointer_alignment: u64,
+    /// Required device pointer alignment in bytes. Preserve the original wire format for unconstrained addresses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pointer_alignment: Option<u64>,
 
     /// Physical argument sources, with array indices in logical declaration order.
     parameters: Vec<CudaKernelParameterBinding>,
@@ -913,20 +913,19 @@ impl CudaEnvelope {
             self.parameters.iter().copied().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>(),
         )?;
         let launch = CudaKernelLaunchDimensions::new(self.grid, self.block, self.shared_memory_bytes)?;
-        Ok(CudaKernelArtifact::new(
+        let artifact = CudaKernelArtifact::new(
             format,
             image.to_vec(),
             self.symbol.clone(),
             self.architecture.clone(),
             launch,
             abi,
-        )?
-        .with_pointer_alignment(self.pointer_alignment)?)
-    }
+        )?;
 
-    /// Returns the alignment of an envelope that does not record one.
-    fn default_pointer_alignment() -> u64 {
-        1
+        match self.pointer_alignment {
+            Some(alignment) => Ok(artifact.with_pointer_alignment(alignment)?),
+            None => Ok(artifact),
+        }
     }
 
     /// Checks buffer counts and trailing assertion tokens before [`CudaCallSite::arguments`] reads any array buffers.
@@ -1918,7 +1917,7 @@ pub(crate) mod tests {
     fn test_cuda_kernel_custom_call_adapter_from_custom_call() {
         let definition = definition();
         let verified = definition.verify().unwrap();
-        let artifact = artifact([CudaKernelParameterType::DevicePointer]);
+        let artifact = artifact([CudaKernelParameterType::DevicePointer]).with_pointer_alignment(512).unwrap();
         let adapter = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0]);
         let custom_call =
             KernelCustomCall::from_output(&verified, b"ready configuration", &artifact, &adapter).unwrap();
@@ -2567,7 +2566,7 @@ pub(crate) mod tests {
         let (metadata, image, digest) = printed_payload(custom_call.operation());
 
         // Keep the wire bytes and adapter identity pinned together. Revisit PAYLOAD_SCHEMA if the metadata changes.
-        assert_eq!(digest, "91596df0faa442113c7cb609e5c54fef03bd59c9dd903a6c0bc5dc53b064f412");
+        assert_eq!(digest, "8f7b6870b7cc8538f15ce37da6e7cfb71ac2c0700cd4c9cb02b906c5bc81c99a");
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
         let configuration = "3e940bb7e0269a9f6a982c4f9a79bdff29738b16cf745541ab0fb5ed119597af";
 
@@ -3086,10 +3085,18 @@ pub(crate) mod tests {
         assert_eq!(missing.as_object_mut().unwrap().remove("snapshot_inputs"), Some(JsonValue::Bool(false)));
         assert!(matches!(decode(&missing), Err(KernelCallError::Payload(error)) if error.is_data()));
 
-        // Calls saved before the alignment was recorded accept any address.
-        let mut unaligned = metadata.clone();
-        assert_eq!(unaligned.as_object_mut().unwrap().remove("pointer_alignment"), Some(1.into()));
-        assert_eq!(decode(&unaligned).unwrap().artifact, artifact);
+        // Unconstrained pointers keep the original representation. Explicit requirements must be powers of two.
+        assert_eq!(metadata.get("pointer_alignment"), None);
+        let mut invalid = metadata.clone();
+        invalid["pointer_alignment"] = 12.into();
+        assert!(matches!(
+            decode(&invalid),
+            Err(KernelCallError::Platform(error)) if matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::InvalidArgument { message, .. })
+                    if message == "CUDA pointer alignment must be a power of two, got 12",
+            ),
+        ));
 
         let mut extra = metadata.clone();
         extra["argument_bindings"][0]["ReadWrite"]["unexpected"] = true.into();

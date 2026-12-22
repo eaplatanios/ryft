@@ -584,6 +584,9 @@ pub(crate) struct CudaLaunchParameters<'o> {
 }
 
 impl<'o> CudaLaunchParameters<'o> {
+    /// Alignment in bytes of a temporary CUDA allocation and each input snapshot within it.
+    const SNAPSHOT_ALIGNMENT: usize = 256;
+
     /// Packs a validated frame and reserves space only for inputs at risk of being overwritten by another block.
     pub(crate) fn new(artifact: &CudaKernelArtifact, launch: &'o CudaKernelLaunch<'_>) -> Result<Self, Error> {
         let arguments = launch.arguments();
@@ -597,11 +600,14 @@ impl<'o> CudaLaunchParameters<'o> {
             });
 
             for (slot, source, bytes) in conflicts {
-                if let Some(output) = snapshots.section_output(artifact.launch_dimensions()) {
+                // The launch checks the original pointers. Every section must preserve their declared alignment.
+                let count = CudaInputSnapshots::SECTIONS as usize;
+                let size = bytes / count;
+                if let Some(output) = snapshots.section_output(artifact.launch_dimensions())
+                    && (size as u64).is_multiple_of(artifact.pointer_alignment())
+                {
                     let CudaKernelArgument::DevicePointer(pointer) = arguments[output] else { unreachable!() };
                     let destination = pointer.pointer.addr().get();
-                    let count = CudaInputSnapshots::SECTIONS as usize;
-                    let size = bytes / count;
                     if source.abs_diff(destination) < size {
                         scratch_bytes = size;
                     }
@@ -625,7 +631,7 @@ impl<'o> CudaLaunchParameters<'o> {
 
                 // Preserve the alignment of CUDA allocations even when the preceding array ends in a partial tile.
                 let offset = scratch_bytes
-                    .checked_next_multiple_of(256)
+                    .checked_next_multiple_of(Self::SNAPSHOT_ALIGNMENT)
                     .ok_or_else(|| Error::invalid_argument("CUDA input snapshots exceed addressable memory"))?;
                 scratch_bytes = offset
                     .checked_add(bytes)
@@ -638,6 +644,16 @@ impl<'o> CudaLaunchParameters<'o> {
                     bytes,
                     output: None,
                 });
+            }
+
+            // A snapshot replaces a caller's pointer with the address of a temporary CUDA allocation.
+            if scratch_bytes != 0 && artifact.pointer_alignment() > Self::SNAPSHOT_ALIGNMENT as u64 {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA input snapshots support alignment up to {} bytes, but kernel `{}` requires {} bytes",
+                    Self::SNAPSHOT_ALIGNMENT,
+                    artifact.symbol(),
+                    artifact.pointer_alignment(),
+                )));
             }
         }
 
@@ -1394,6 +1410,41 @@ pub(crate) mod tests {
         let parameters = CudaLaunchParameters::new(&artifact.with_launch_dimensions(dimensions), &launch).unwrap();
         assert_eq!(parameters.section_count(), 1);
         assert_eq!(parameters.scratch_bytes(), 4 * size);
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_launch_parameters_new_snapshot_alignment() {
+        let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
+        let artifact = output.artifact().clone().with_pointer_alignment(512).unwrap();
+        let base = 0x1000000;
+
+        // Both pointers are aligned, but the overlapping sections require temporary storage.
+        let launch = shifted_copy(1 << 20, base, base + 512);
+        assert_eq!(launch.validate(&artifact), Ok(()));
+        assert!(matches!(
+            CudaLaunchParameters::new(&artifact, &launch),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA input snapshots support alignment up to 256 bytes, but kernel \
+                               `ryft_cutile_kernel` requires 512 bytes",
+        ));
+
+        // A shift of one section needs no temporary storage and preserves the alignment.
+        let launch = shifted_copy(1 << 20, base, base + (1 << 21));
+        let parameters = CudaLaunchParameters::new(&artifact, &launch).unwrap();
+        assert_eq!(parameters.section_count(), 4);
+        assert_eq!(parameters.scratch_bytes(), 0);
+
+        // At 4 MiB alignment, rebasing by the 2 MiB section size would itself violate the contract.
+        let artifact = artifact.with_pointer_alignment(1 << 22).unwrap();
+        let launch = shifted_copy(1 << 20, base, base + (1 << 22));
+        assert_eq!(launch.validate(&artifact), Ok(()));
+        assert!(matches!(
+            CudaLaunchParameters::new(&artifact, &launch),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA input snapshots support alignment up to 256 bytes, but kernel \
+                               `ryft_cutile_kernel` requires 4194304 bytes",
+        ));
     }
 
     #[cfg(feature = "cutile")]

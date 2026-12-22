@@ -63,11 +63,11 @@ impl CuTileBinding {
     ///
     /// # Errors
     ///
-    /// Requires matching verified and compiled kernels, no effects other than runtime checks, disjoint input and
-    /// output parameters, no scalar prefetch and at least one input. Compilation has already proven each check or
-    /// [limited its index](crate::kernels::cutile::Options::with_clamped_indices), so the launch reports no failed
-    /// checks. All inputs must be dense, unsharded arrays on the same CUDA device. Propagates producer, PJRT and
-    /// driver failures.
+    /// Requires matching verified and compiled kernels, no effects other than runtime checks, disjoint input and output
+    /// parameters, no scalar prefetch and at least one input and one output. Compilation has already proven each check
+    /// or [limited its index](crate::kernels::cutile::Options::with_clamped_indices), so the launch reports no failed
+    /// checks. All inputs must be dense, unsharded arrays on the same CUDA device. Propagates producer, PJRT and driver
+    /// failures.
     ///
     /// # Safety
     ///
@@ -607,6 +607,9 @@ fn validate<E: CuTileExtension>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda-13")]
+    use std::env;
+
     use pretty_assertions::assert_eq;
 
     #[cfg(feature = "cuda-13")]
@@ -643,28 +646,30 @@ mod tests {
         binding_for(&split_copy(8), &Options::default(), vec![bytes])
     }
 
-    /// Compiles `definition` with the local assembler and binds it to `inputs` on the configured CUDA integration
-    /// client. Returns [`None`] if the environment does not enable these tests.
+    /// Compiles `definition` with the local assembler and binds it to `inputs` on the configured CUDA client. Returns
+    /// [`None`] if the environment does not enable these tests.
     #[cfg(feature = "cuda-13")]
     fn binding_for(definition: &KernelDefinition, options: &Options, inputs: Vec<Vec<u8>>) -> Option<CuTileBinding> {
-        if std::env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").as_deref() != Ok("1") {
+        if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").as_deref() != Ok("1") {
             return None;
         }
+
         let (_, client) = cuda_client().unwrap()?;
         let session = Session::builder().client(client).build().unwrap();
         let capability = client.addressable_devices().unwrap()[0].cuda_compute_capability().unwrap();
         let target = Target::new(capability.major(), capability.minor()).unwrap();
+
         let verified = definition.verify().unwrap();
         let compiled = Compiler::from_env().compile(&verified, &target, options, &KernelSchedule::default()).unwrap();
-        let inputs = compiled
-            .parameter_types()
-            .iter()
+        let inputs = definition
+            .operation()
+            .parameter_input_types()
             .zip(inputs)
             .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type.clone(), None, None, bytes).unwrap())
             .collect();
 
-        // SAFETY: The local compiler generated a kernel that writes its whole output. The test owns the only inputs
-        // and excludes capture, donation and device resets throughout all submissions.
+        // SAFETY: The local compiler generated a kernel that writes its whole output. The test owns the only inputs and
+        // excludes capture, donation and device resets throughout all submissions.
         Some(unsafe { CuTileBinding::new(&verified, compiled, inputs) }.unwrap())
     }
 
@@ -690,6 +695,7 @@ mod tests {
         let definition = selected_rows();
         let verified = definition.verify().unwrap();
         assert_eq!(KernelEffects::from(verified.effects()), KernelEffects::OrderedAssertion);
+
         let compiled = fixture_output_with_options(&verified, &Options::default().with_clamped_indices(true));
         let inputs = definition.operation().parameter_input_types().cloned();
         assert_eq!(validate(&verified, &compiled, inputs), Ok(()));
@@ -724,12 +730,18 @@ mod tests {
     fn test_cu_tile_binding_submit() {
         let Some(mut binding) = binding() else { return };
         binding.submit().unwrap().cancel().unwrap();
+
+        // Dropping a pending submission must also make the binding reusable.
         drop(binding.submit().unwrap());
+
         let first = binding.submit().unwrap().r#await().unwrap();
         let alias = first[0].clone();
+
+        // Keep only the alias alive while the next launch needs an output allocation.
         drop(first);
         let second = binding.submit().unwrap().r#await().unwrap();
         binding.shutdown().unwrap();
+
         let left = Pinned::new(alias.clone()).unwrap();
         let right = Pinned::new(second[0].clone()).unwrap();
         assert_ne!(left.pointer, right.pointer);
@@ -743,15 +755,16 @@ mod tests {
     fn test_cu_tile_binding_submit_clamped_indices() {
         let definition = selected_rows();
         let options = Options::default().with_clamped_indices(true);
+        let values = (0..16).map(|value| value as f32).collect::<Vec<_>>();
 
         // The table has two complete tiles, so invalid indices select the first or the last one.
         for (index, start) in [(0i32, 0), (1, 8), (2, 8), (i32::MIN, 0)] {
-            let values = (0..16).flat_map(|value| (value as f32).to_ne_bytes()).collect::<Vec<_>>();
-            let expected = values[4 * start..4 * (start + 8)].to_vec();
-            let inputs = vec![index.to_ne_bytes().to_vec(), values];
+            let bytes = values.iter().copied().flat_map(f32::to_ne_bytes).collect();
+            let inputs = vec![index.to_ne_bytes().to_vec(), bytes];
             let Some(mut binding) = binding_for(&definition, &options, inputs) else { return };
+
             let output = binding.submit().unwrap().r#await().unwrap();
-            assert_eq!(output[0].copy_to_host().unwrap().logical_bytes(), expected);
+            assert_eq!(output[0].copy_to_host().unwrap().elements::<f32>(), Ok(values[start..start + 8].to_vec()));
             binding.shutdown().unwrap();
         }
     }

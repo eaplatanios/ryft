@@ -18,8 +18,7 @@ use crate::kernels::cutile::tiles::{Value as TileValue, common_shape};
 
 use super::{Expression, Lowering, PointerAccess, ScalarFacts, Value, element, signedness, unsupported, validate_tile};
 
-/// Condition that keeps an access from using a partition view. The messages complete the
-/// [report of the compiler](ryft_kernels::KernelCompiler::report).
+/// Reason why an access cannot use a partition view in the [compiler report](ryft_kernels::KernelCompiler::report).
 ///
 /// [`Self::Window`] concerns the grid mapping of a parameter, whose windows must all start at a multiple of their
 /// shape. [`Self::Alignment`] concerns a slice that starts between two tiles of the array. [`Self::Padding`] follows
@@ -82,10 +81,8 @@ impl Value {
 }
 
 impl<E: CuTileExtension> ScalarFacts<'_, E> {
-    /// Checks that every tile offset is a multiple of its extent and the tile fits its enclosing window. Returns one
-    /// divisor of the start of the tile per axis, or the first condition that fails.
-    /// A clamped tile index can include the first completely masked tile in its type even when a counted loop visits
-    /// only full tiles. In that case use the proven range of the loop index before conversion.
+    /// Checks that each tile offset is a multiple of its extent and that the tile fits its enclosing window.
+    /// Returns one divisor of the start of the tile per axis or the first condition that fails.
     pub(super) fn partition_tile(
         &self,
         base: &Value,
@@ -130,13 +127,16 @@ impl<E: CuTileExtension> ScalarFacts<'_, E> {
             _ => return false,
         };
 
-        if dimension(index).maximum_extent().is_some_and(|maximum| maximum < count) {
+        let index_type = dimension(index);
+        if index_type.maximum_extent().is_some_and(|maximum| maximum < count) {
             return true;
         }
 
+        // A loop may visit only complete tiles even when the index type admits a masked tile. Check the lower bound as
+        // well as the scalar range because clamping can raise the index to that bound.
         let Some(conversion) = self.producers[index.index()] else { return false };
-
         matches!(conversion.operation(), KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(_)))
+            && index_type.bounds().lower() < count
             && self.proves_extent(conversion.inputs()[0], &(0..=count - 1))
     }
 }
@@ -511,12 +511,12 @@ impl Lowering {
         if let Some((view, indices)) = self.partition(operation, reference)? {
             return self.function.load(view, &indices);
         }
+
         let (parameter, indices, mask) = self.window(operation, reference)?;
         if matches!(reference, Value::Reference { fixed, partition: Ok(_), .. } if fixed.is_empty()) {
             // A rank-0 parameter has one physical element, which is the only tile of a partition view with one element
             // per tile.
             let index = self.function.scalar(ScalarType::I32, 0)?;
-
             let view = self.function.partition_view(self.globals[parameter].view, &[1], None)?;
             let element = self.function.load(view, &[index])?;
             return self.function.reshape(element, &[]);
@@ -536,6 +536,7 @@ impl Lowering {
             let value = self.emit(value)?;
             return self.function.store(view, &indices, value);
         }
+
         let (parameter, indices, mask) = self.window(operation, reference)?;
         if matches!(reference, Value::Reference { fixed, .. } if fixed.is_empty()) {
             let index = self.function.scalar(ScalarType::I32, 0)?;
@@ -564,17 +565,20 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array, ArrayIrValue, ArraySliceAxis, ArrayType, Placeholder, ProgramBuilder, ReferenceReadOperation,
-        ReferenceWriteOperation, Typed,
+        Array, ArrayIrValue, ArraySliceAxis, ArrayType, DimensionBounds, DimensionFromScalarOperation, DimensionType,
+        Placeholder, ProgramBuilder, ReferenceReadOperation, ReferenceWriteOperation, Typed,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
+        BoundaryPolicy, Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter,
+        KernelParameterAccess, KernelSchedule, TileStoreOperation,
     };
     use ryft_macros::kernel;
 
+    use crate::kernels::cutile::lowering::lower;
     use crate::kernels::cutile::lowering::tests::{UNCHECKED_INDEX, empty_lowering, lowered, rejection};
     use crate::kernels::cutile::tests::cache_update;
     use crate::kernels::cutile::tiles::tile;
+    use crate::kernels::cutile::{Options, Target};
 
     use super::*;
 
@@ -629,7 +633,7 @@ mod tests {
         for (width, expected) in
             [(4, vec![2f32, 4.0, 10.0, 12.0]), (3, vec![2.0, 8.0, 8.0, 11.0]), (2, vec![7.0, 8.0, 9.0, 10.0])]
         {
-            let input = Array::matrix(2, width, (0..2 * width).map(|i| i as f32).collect()).unwrap();
+            let input = Array::matrix(2, width, (0..2 * width).map(|index| index as f32).collect()).unwrap();
             let definition = sum::definition(&input.r#type()).unwrap();
             let expected = Array::matrix(2, 2, expected).unwrap();
             assert_eq!(definition.interpret(vec![input], 1), Ok(vec![expected]));
@@ -700,7 +704,7 @@ mod tests {
             output.store(total);
         }
 
-        // The index of the loop is the element start of the row. The last row of the shorter array is padding.
+        // Each tile spans one row, so its start is the loop index. The shorter array needs padding on the last load.
         for (height, expected) in [(3, vec![6f32, 9.0]), (2, vec![9.0, 11.0])] {
             let input = Array::matrix(height, 2, (0..2 * height).map(|index| index as f32).collect()).unwrap();
             let definition = sum::definition(&input.r#type()).unwrap();
@@ -724,7 +728,7 @@ mod tests {
             output.store(rows.load([row.load(), 0]));
         }
 
-        // Every `U8` is a row of the first array. The second array has one row less.
+        // Every `U8` selects a row in the first array. The second array has one fewer row.
         for height in [256, 255] {
             let input = Array::matrix(height, 2, (0..2 * height).map(|index| index as f32).collect()).unwrap();
             let definition = select::definition(&input.r#type(), &ArrayType::scalar(DataType::U8)).unwrap();
@@ -763,19 +767,14 @@ mod tests {
             output.store(total);
         }
 
-        // The first load needs the indices of both loops inside two branches. The second one combines them and also
-        // visits the last two tiles, which are only complete in the widest array.
-        for (width, views) in [(8, 2), (7, 1), (3, 0)] {
+        // The first load uses both loop indices inside nested branches. The second combines them into a single column
+        // index that can reach the fourth tile. Only the widest array has four complete tiles per row.
+        for (width, views, expected) in [
+            (8, 2, vec![22f32, 25.0, 46.0, 49.0]),
+            (7, 1, vec![20.0, 23.0, 41.0, 44.0]),
+            (3, 0, vec![15.0, 15.0, 21.0, 18.0]),
+        ] {
             let input = Array::matrix(4, width, (0..4 * width).map(|index| index as f32).collect()).unwrap();
-            let tile = |row: usize, column: usize| {
-                [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(i, j)| {
-                    let (row, column) = (2 * row + i, 2 * column + j);
-                    if column < width { (row * width + column) as f32 } else { 7.0 }
-                })
-            };
-            let tiles = [tile(1, 1), tile(0, 0), tile(0, 2)];
-            let expected = (0..4).map(|index| tiles.iter().map(|tile| tile[index]).sum::<f32>()).collect();
-
             let definition = sum::definition(&input.r#type(), &ArrayType::scalar(DataType::I64)).unwrap();
             let output = Array::matrix(2, 2, expected).unwrap();
             assert_eq!(definition.interpret(vec![input, Array::scalar(0i64).unwrap()], 1), Ok(vec![output]));
@@ -831,6 +830,35 @@ mod tests {
             assert_eq!(module.text().matches(" = store_view_tko ").count(), usize::from(width == 4));
             assert_eq!(module.text().matches(" = store_ptr_tko ").count(), usize::from(width != 4));
         }
+    }
+
+    #[test]
+    fn test_scalar_facts_proves_offset_clamped_index() {
+        let array = ArrayType::new_static(DataType::I32, [2]);
+        let parameter = KernelParameter::whole_array(array, KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let destination = builder.add_input(call.body_input_types()[0].clone());
+        let zero = builder.add_constant(ArrayIrValue::Array(Array::scalar(0i64).unwrap()));
+        let bounds = DimensionBounds::new(2, Some(4)).unwrap();
+        let decode = DimensionFromScalarOperation::new(DimensionType::new("index", bounds));
+        let start = builder
+            .add_instruction(ArrayIrOperation::DimensionFromScalar(decode), vec![], vec![zero], None)
+            .unwrap()[0];
+
+        let tile = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![7i32]).unwrap()));
+        let store = TileStoreOperation::new(vec![1], BoundaryPolicy::Masked).unwrap();
+        builder.add_instruction(store, vec![], vec![destination, start, tile], None).unwrap();
+        let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
+        let definition = KernelDefinition::new(call, body).unwrap();
+
+        // The scalar alone would select the first element. Clamping raises it to two, so the store must stay masked.
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_clamped_indices(true);
+        let module = lower(&kernel, Target::new(10, 0).unwrap(), &options, &KernelSchedule::default()).unwrap();
+        assert_eq!(module.text().matches(" = store_ptr_tko ").count(), 1);
+        assert_eq!(module.text().matches(" = store_view_tko ").count(), 0);
     }
 
     #[test]

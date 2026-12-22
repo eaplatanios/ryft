@@ -1542,10 +1542,13 @@ impl KernelCodeGenerator {
                     "`#[specialize]` requires a named local initialized by an `if` expression",
                 ));
             };
+
             let name = scope.validate_new_name(pattern, "locals", true)?.clone();
             let value = self.generate_specialized_condition(condition, scope, true)?;
-            let binding = Binding::local(name, pattern.mutability.is_some());
-            scope.bindings.push(Binding { kind: value.kind, ..binding });
+            scope
+                .bindings
+                .push(Binding { kind: value.kind, ..Binding::local(name, pattern.mutability.is_some()) });
+
             return Ok(quote!(let #pattern = #value;));
         }
 
@@ -2013,11 +2016,20 @@ impl KernelCodeGenerator {
         Ok(GeneratedValue { tokens, kind: ValueKind::Dimension })
     }
 
-    /// Generates one index of a tile access. A static index becomes a constant dimension, which lets a backend prove
-    /// that it selects a complete tile.
+    /// Generates one index of a tile access. A static index that fits a dimension can let a backend prove that the tile
+    /// is complete.
     fn generate_tile_index(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<GeneratedValue> {
-        // Arithmetic on literals alone is array arithmetic, which can wrap in the element type of its literals
-        // (e.g., `200u8 + 100u8`). Converting it to dimension arithmetic could select a different tile.
+        // Keep a `U64` index beyond the signed dimension range as a scalar. A masked access can then clamp the index
+        // before conversion and return padding on a load or skip the write on a store.
+        if let Some(literal) = integer_literal(expression)
+            && literal.suffix() == "u64"
+            && literal.base10_parse::<i64>().is_err()
+        {
+            return self.generate_value(expression, scope);
+        }
+
+        // Arithmetic on literals alone is array arithmetic, which can wrap in the element type of its literals (e.g.,
+        // `200u8 + 100u8`). Converting it to dimension arithmetic could select a different tile.
         if integer_literal(expression).is_some()
             || scope.static_dependency(expression) == Some(StaticDependency::Metadata)
         {
@@ -2688,7 +2700,7 @@ impl KernelParser {
 
     /// Extracts a named borrow shared by ordinary kernel parameters and inline helper inputs. Only an inline helper can
     /// borrow a dimension.
-    fn extract_array_binding(argument: &syn::PatType, inline: bool) -> syn::Result<(&syn::Ident, &syn::TypeReference)> {
+    fn extract_binding(argument: &syn::PatType, inline: bool) -> syn::Result<(&syn::Ident, &syn::TypeReference)> {
         let syn::Pat::Ident(pattern) = argument.pat.as_ref() else {
             return Err(syn::Error::new_spanned(&argument.pat, "kernel parameters require a name"));
         };
@@ -2761,7 +2773,7 @@ impl KernelParser {
         generics: &syn::Generics,
         previous: &[Parameter],
     ) -> syn::Result<Parameter> {
-        let (name, reference) = Self::extract_array_binding(argument, false)?;
+        let (name, reference) = Self::extract_binding(argument, false)?;
         let [annotation] = argument.attrs.as_slice() else {
             return Err(syn::Error::new_spanned(
                 argument,
@@ -5297,6 +5309,7 @@ mod tests {
             assert_eq!(value.kind, ValueKind::Dimension);
             assert_eq!(value.tokens.to_string(), expected.to_string());
         }
+
         for expression in [parse_quote!(offset + WIDTH), parse_quote!(WIDTH + offset), parse_quote!(WIDTH + 1)] {
             let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
             assert_eq!(error.to_string(), "unknown kernel binding `WIDTH`");
@@ -5313,8 +5326,10 @@ mod tests {
                 .map(|value| (value.tokens.to_string(), value.kind))
                 .map_err(|error| error.to_string())
         };
+
         assert_eq!(dimension(parse_quote!(1u8)), Ok((scoped_dimension(1).to_string(), ValueKind::Dimension)));
         assert_eq!(dimension(parse_quote!(i)), Ok((scoped(quote!(i.clone())).to_string(), ValueKind::Dimension)));
+
         let offset = scoped(quote!(offset.clone()));
         let checked = quote!(kernels::__private::kernel_dimension_input(&__kernel_context, #offset)?.into_value());
         assert_eq!(dimension(parse_quote!(offset)), Ok((checked.to_string(), ValueKind::Dimension)));
@@ -5325,19 +5340,17 @@ mod tests {
     fn test_kernel_code_generator_generate_tile_index() {
         let generator = mapped_generator();
         let scope = mapped_scope();
-        let kind = |expression| generator.generate_tile_index(&expression, &scope).unwrap().kind;
-        assert_eq!(kind(parse_quote!(0u32)), ValueKind::Dimension);
-        assert_eq!(kind(parse_quote!(WIDTH / 2)), ValueKind::Dimension);
-        assert_eq!(kind(parse_quote!(i + 1)), ValueKind::Dimension);
-        assert_eq!(kind(parse_quote!(offset)), ValueKind::Other);
+        for expression in [parse_quote!(0u32), parse_quote!(WIDTH / 2), parse_quote!(i + 1)] {
+            assert_eq!(generator.generate_tile_index(&expression, &scope).unwrap().kind, ValueKind::Dimension);
+        }
 
-        // Arithmetic on literals alone keeps the meaning of array arithmetic.
-        let expression = parse_quote!(200u8 + 60u8);
-        assert_eq!(
-            generator.generate_tile_index(&expression, &scope).unwrap().tokens.to_string(),
-            generator.generate_value(&expression, &scope).unwrap().tokens.to_string(),
-        );
-        assert_eq!(kind(expression), ValueKind::Other);
+        // Scalar indices preserve wrapping arithmetic and the full unsigned range.
+        for expression in [parse_quote!(offset), parse_quote!(200u8 + 60u8), parse_quote!(0xffff_ffff_ffff_ffffu64)] {
+            let index = generator.generate_tile_index(&expression, &scope).unwrap();
+            let scalar = generator.generate_value(&expression, &scope).unwrap();
+            assert_eq!(index.kind, ValueKind::Other);
+            assert_eq!(index.tokens.to_string(), scalar.tokens.to_string());
+        }
     }
 
     #[test]

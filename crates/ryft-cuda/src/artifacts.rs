@@ -635,8 +635,9 @@ impl CudaKernelArtifact {
     /// Returns an artifact whose launches require every device pointer to be a multiple of `alignment` bytes.
     /// A new artifact accepts any address, which corresponds to an alignment of 1.
     ///
-    /// Set this for an image whose code assumes aligned arrays, so that a launch with a misaligned pointer returns
-    /// an error. The cuTile compiler does so for the kernels that it generates.
+    /// Declare the alignment that the image assumes so the launcher can reject misaligned pointers. The cuTile compiler
+    /// does this for arrays in kernels that it generates for a single device. If a launch needs a temporary copy of an
+    /// overlapping input, the launcher can guarantee at most 256 bytes of alignment and rejects stricter requirements.
     ///
     /// # Errors
     ///
@@ -1875,7 +1876,7 @@ mod tests {
         assert_eq!(aligned.pointer_alignment(), 16);
         assert_eq!(aligned.with_launch_dimensions(artifact.launch_dimensions()), aligned);
         assert_ne!(aligned, artifact);
-
+        assert_eq!(aligned.content_address(), artifact.content_address());
         for alignment in [0, 12] {
             assert!(matches!(
                 artifact.clone().with_pointer_alignment(alignment),

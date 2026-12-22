@@ -10,14 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
-- Added support for `tiles.load([indices])` on a tile view without `pad` in `#[kernel]`. Every index must select
-  a complete tile.
-- Enhanced the `#[kernel]` macro:
-  - Constants, const parameters, array extents and unrolled indices can now be combined with dimensions, as in
-    `group * N + window`. A negative or overflowing constant is an error when tracing.
-  - Specialized branches and unrolled iterations can now assign and return dimensions.
-  - Rust helpers and inline kernels now accept and return dimensions.
-  - Added `let tile: Dimension = value;` to declare the result of a helper or a static expression as a dimension.
+- Added support for `tiles.load([indices])` without `pad` in `#[kernel]` when every index selects a complete tile.
+- Kernel dimensions now support arithmetic with constants, const parameters, array extents and unrolled indices, as in
+  `group * N + window`. Tracing reports negative or overflowing static expressions.
+- Specialized branches and unrolled iterations can now update dimensions in the enclosing scope.
+- Rust helpers and inline kernels now accept and return dimensions. Use `let tile: Dimension = value;` to declare the
+  result of a helper or a static expression as a dimension.
 
 ### Changed
 

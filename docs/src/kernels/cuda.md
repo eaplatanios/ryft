@@ -77,16 +77,29 @@ because the last tile of five samples is incomplete. Each entry names the first 
 the reason. With `8` samples, both entries would be `Applied`. Call `report.require_applied("partition[0]")?` to stop
 your program if a change to the kernel makes it lose the partition view of its first buffer.
 
-Change the target to `Target::new(8, 0)?` and run the program again. The first line becomes `target: sm_80`, and the
-cluster size is now `Rejected` with the reason "cooperative CTAs require compute capability 9.0 or newer". The other
-settings do not change. A report does not admit or compile the kernel. It says how the settings would be handled if
-compilation succeeds. Admission and compilation check the whole body, the target and the toolchain.
+Change the target to `Target::new(8, 0)?` and run the program again. The first line becomes `target: sm_80`, and
+the cluster size is now `Rejected` with the reason "cooperative CTAs require compute capability 9.0 or newer". The
+`partition` entries disappear because the compiler cannot lower the kernel with that setting. A report does not admit or
+compile the kernel. Admission and compilation check the whole body, the target and the toolchain.
 
-A running cuTile kernel cannot report an invalid index. Compilation therefore rejects a kernel whose index needs a
-check at runtime, such as a tile load without padding at an index read from an array. If you know that all indices are
-valid, `with_clamped_indices(true)` compiles the kernel and limits each such index to its valid range. An invalid index
-then selects the wrong tile without an error, so check your indices with the interpreter first. The report lists each
-limited index as `Emulated`.
+A running cuTile kernel cannot report an invalid index. Compilation therefore rejects a kernel whose index needs a check
+at runtime, such as a tile load without padding at an index read from an array. If you know that all indices are valid,
+`with_clamped_indices(true)` compiles the kernel and limits each such index to its valid range. An invalid index then
+selects the wrong tile without an error, so check your indices with the interpreter first. The report lists each limited
+index as `Emulated`.
+
+### Summing Matrix Products
+
+Suppose each program reads a scalar `U32` count from a table and visits at most four tiles. Load `count` once before the
+loop, start `index` at `0u32` and add `1u32` on each iteration. With `#[bound(4)]` on `while index < count`, cuTile uses
+`min(count, 4)` as the loop end. A count of zero skips the body. Even if the count exceeds four, `index` stays below
+four in the body, so a load from a view of four complete tiles needs no runtime check. Changing the count inside the
+loop or taking a step other than one keeps the general loop that evaluates the condition on each active iteration.
+
+For an update such as `total += left.dot::<f32>(right)`, the matrix multiply can use the previous total as its
+accumulator. This lets the assembler keep the sum in tensor memory. The product then has no separate rounding step, so
+the result can differ from the interpreter. Using the product elsewhere or scaling the total first keeps the product
+separate. Check the assembler remarks to see which instructions the target uses.
 
 ### The Toolchain
 
