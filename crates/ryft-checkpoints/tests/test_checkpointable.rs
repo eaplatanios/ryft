@@ -11,7 +11,7 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 
 use ryft_checkpoints::{
-    CheckpointError, CheckpointPath, Checkpointable, Checkpointables, Context, JsonHandler, LocalProcessBarrier,
+    CheckpointError, Checkpointable, Checkpointables, Context, JsonHandler, LocalProcessBarrier,
     MultiprocessingOptions, SaveOptions, StatefulCheckpointable,
 };
 
@@ -22,6 +22,7 @@ use ryft_core::{Array, ArrayType, DataType, Parameter};
 
 #[cfg(all(feature = "xla", feature = "safetensors"))]
 use ryft_checkpoints::{ParameterizedHandler, SafetensorsFormat, XlaArrayHandler};
+use ryft_core::FileSystemPath;
 #[cfg(all(feature = "xla", feature = "safetensors"))]
 use ryft_core::{MeshAxis, MeshAxisType, Typed};
 #[cfg(all(feature = "xla", feature = "safetensors"))]
@@ -38,11 +39,11 @@ struct Loader {
 }
 
 impl StatefulCheckpointable for Loader {
-    fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-        directory.join("cursor").write(&self.cursor)
+    fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+        Ok(directory.join("cursor").write(&self.cursor)?)
     }
 
-    fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         self.cursor = directory.join("cursor").read()?;
         Ok(())
     }
@@ -105,11 +106,11 @@ fn test_checkpointable_checkpointables_local_loader() {
     struct LocalCursor<'o>(&'o Cell<u8>);
 
     impl StatefulCheckpointable for LocalCursor<'_> {
-        fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-            directory.join("position").write(&[self.0.get()])
+        fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+            Ok(directory.join("position").write(&[self.0.get()])?)
         }
 
-        fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+        fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
             self.0.set(directory.join("position").read()?[0]);
             Ok(())
         }
@@ -248,7 +249,7 @@ fn test_checkpointable_checkpoint_loads_per_process() {
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let path = CheckpointPath::from(directory.path().join("step"));
+    let path = FileSystemPath::from(directory.path().join("step"));
     let barrier = Arc::new(LocalProcessBarrier::new(2));
     thread::scope(|scope| {
         for (index, position) in [(0, 4), (1, 9)] {
@@ -303,11 +304,11 @@ fn test_checkpointable_checkpoint_loads_invalid_json() {
     struct Cursor;
 
     impl StatefulCheckpointable for Cursor {
-        fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-            directory.join("cursor").write(&[0])
+        fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+            Ok(directory.join("cursor").write(&[0])?)
         }
 
-        fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+        fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
             panic!("the loader for `{directory}` must not run before JSON decoding succeeds")
         }
     }
@@ -326,7 +327,7 @@ fn test_checkpointable_checkpoint_loads_invalid_json() {
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let path = CheckpointPath::from(directory.path().join("step"));
+    let path = FileSystemPath::from(directory.path().join("step"));
     let context = Context::without_handler();
     let state = State { loader: Cursor, step: 5 };
     context.save_checkpointables(&path, &state.checkpointables(&context), &SaveOptions::new()).unwrap();

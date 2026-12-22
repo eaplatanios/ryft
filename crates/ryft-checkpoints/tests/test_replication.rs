@@ -18,12 +18,11 @@ use pretty_assertions::assert_eq;
 use object_store::{ObjectStoreScheme, parse_url_opts};
 
 use ryft_checkpoints::{
-    CheckpointError, CheckpointPath, CheckpointStatistics, Checkpointables, CheckpointerOptions, Context,
-    FixedIntervalPolicy, JsonHandler, LocalProcessBarrier, MemoryLimits, MultiTierCheckpointer, MultiprocessingOptions,
-    ObjectStoreFileSystem, ProcessBarrier, SaveOptions, SaveOutcome, SnapshotOptions, StatefulCheckpointable,
-    StatefulHandler,
+    CheckpointError, CheckpointStatistics, Checkpointables, CheckpointerOptions, Context, FixedIntervalPolicy,
+    JsonHandler, LocalProcessBarrier, MultiTierCheckpointer, MultiprocessingOptions, ProcessBarrier, SaveOptions,
+    SaveOutcome, SnapshotOptions, StatefulCheckpointable, StatefulHandler,
 };
-use ryft_core::{Array, Typed};
+use ryft_core::{Array, FileSystemError, FileSystemPath, MemoryLimits, ObjectStoreFileSystem, Typed};
 
 #[cfg(feature = "xla")]
 use ryft_checkpoints::XlaProcessBarrier;
@@ -37,11 +36,11 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 struct Cursor(u8);
 
 impl StatefulCheckpointable for Cursor {
-    fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
-        directory.join("offset").write(&[self.0])
+    fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+        Ok(directory.join("offset").write(&[self.0])?)
     }
 
-    fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+    fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
         let bytes = directory.join("offset").read()?;
         let [offset] = bytes.as_slice() else {
             return Err(CheckpointError::InvalidArgument { message: "expected a one-byte cursor".to_string() });
@@ -52,14 +51,14 @@ impl StatefulCheckpointable for Cursor {
 }
 
 /// Creates an independent store with the same key prefix as its peers.
-fn memory_store() -> CheckpointPath {
+fn memory_store() -> FileSystemPath {
     let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
-    CheckpointPath::new(Arc::new(filesystem), "bench")
+    FileSystemPath::new(Arc::new(filesystem), "bench")
 }
 
 /// Opens the same bucket and prefix on two S3 servers. Explicit endpoints take precedence over the environment.
 #[cfg(feature = "xla")]
-fn live_stores(destination: &str, endpoints: [&str; 2]) -> Result<[CheckpointPath; 2], Box<dyn Error>> {
+fn live_stores(destination: &str, endpoints: [&str; 2]) -> Result<[FileSystemPath; 2], Box<dyn Error>> {
     let url = destination.parse()?;
     let (scheme, prefix) = ObjectStoreScheme::parse(&url)?;
     if !matches!(scheme, ObjectStoreScheme::AmazonS3)
@@ -102,7 +101,7 @@ fn live_stores(destination: &str, endpoints: [&str; 2]) -> Result<[CheckpointPat
         let filesystem = ObjectStoreFileSystem::new(store.into())?
             .with_storage_id(format!("{endpoint}{bucket}"))
             .with_prefix(prefix.as_ref())?;
-        Ok(CheckpointPath::new(Arc::new(filesystem), "replication"))
+        Ok(FileSystemPath::new(Arc::new(filesystem), "replication"))
     });
     Ok([first?, second?])
 }
@@ -110,7 +109,7 @@ fn live_stores(destination: &str, endpoints: [&str; 2]) -> Result<[CheckpointPat
 /// Saves a local-only step, replaces the staging store with an empty one and restores from the surviving peer.
 fn round_trip(
     processes: &MultiprocessingOptions,
-    roots: &[CheckpointPath; 2],
+    roots: &[FileSystemPath; 2],
     sample: usize,
     bytes: usize,
 ) -> Result<[CheckpointStatistics; 3], Box<dyn Error>> {
@@ -166,9 +165,9 @@ fn round_trip(
 
 /// Records each newly claimed directory for cleanup, even when the next server rejects a write.
 fn prepare(
-    stores: &[CheckpointPath; 2],
+    stores: &[FileSystemPath; 2],
     directory: &str,
-    owned: &mut Vec<CheckpointPath>,
+    owned: &mut Vec<FileSystemPath>,
 ) -> Result<(), Box<dyn Error>> {
     println!("directory={directory}");
     for (node, store) in stores.iter().enumerate() {
@@ -181,7 +180,7 @@ fn prepare(
         owned.push(root);
         let duplicate = claim.filesystem().compare_and_swap(claim.path(), None, b"duplicate");
         match duplicate {
-            Err(CheckpointError::Conflict { .. }) => (),
+            Err(FileSystemError::Conflict { .. }) => (),
             Err(error) => return Err(error.into()),
             Ok(()) => return Err("snapshot endpoint overwrote a conditional write".into()),
         }
@@ -193,7 +192,7 @@ fn prepare(
 fn benchmark(
     index: usize,
     barrier: Arc<dyn ProcessBarrier>,
-    stores: [CheckpointPath; 2],
+    stores: [FileSystemPath; 2],
     bytes: usize,
     samples: usize,
 ) -> Result<(), Box<dyn Error>> {
