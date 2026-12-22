@@ -122,7 +122,10 @@ columns and $R$ is upper triangular.
 $A = V \operatorname{diag}(w) V^\top$, where $w$ holds the eigenvalues in ascending order and the columns of $V$ are
 orthonormal eigenvectors, and `hermitian_eigenvalues` returns only $w$. JAX calls these functions `eigh` and `eigvalsh`.
 With the current XLA build, compiled programs compute `F64` eigenvectors, and eigenvalues that are close together, only
-to about the precision of `F32`. Solves and factorizations accept `F32` and `F64` matrices with static shapes.
+to about the precision of `F32`. [`singular_value_decomposition`](../api/ryft/trait.SingularValueDecomposition.html)
+factors a matrix of any shape as $A = U \operatorname{diag}(s) V^\top$, where $s$ holds the non-negative singular values
+in descending order and the columns of $U$ and $V$ are orthonormal. It returns $V^\top$ rather than $V$, and
+`singular_values` returns only $s$. Solves and factorizations accept `F32` and `F64` matrices with static shapes.
 
 ### Shape Manipulation
 

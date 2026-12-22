@@ -11,6 +11,7 @@ use crate::{
 pub mod cholesky;
 pub mod hermitian_eigendecomposition;
 pub mod qr;
+pub mod singular_value_decomposition;
 pub mod triangular_solve;
 
 /// Lowers a function of a batch of matrices so that each device evaluates it only for the matrices that it holds, and
@@ -193,13 +194,19 @@ fn lower_scaling<'b, 'c: 'b, 't: 'c>(
         location,
     )?)?;
     let scale = scale.result(0)?.as_ref();
-    let input_scale = block.append_operation(stable_hlo::broadcast(
-        scale,
+
+    // XLA replaces `(a / b) / c` with `a / (b * c)`, whose divisor can underflow or overflow when the input is a
+    // quotient itself. It does not combine a division with a multiplication, and the reciprocals of these scales
+    // are exact.
+    let one = scale_type.lower_f64_splat(1.0, block, location)?;
+    let reciprocal = block.append_operation(stable_hlo::divide(one, scale, location)?)?;
+    let reciprocal = block.append_operation(stable_hlo::broadcast(
+        reciprocal.result(0)?.as_ref(),
         input_type.lower(block.context(), location)?,
         &scale_axes,
         location,
     )?)?;
-    let scaled = block.append_operation(stable_hlo::divide(input, input_scale.result(0)?.as_ref(), location)?)?;
+    let scaled = block.append_operation(stable_hlo::multiply(input, reciprocal.result(0)?.as_ref(), location)?)?;
     Ok((scaled.result(0)?.as_ref(), scale))
 }
 

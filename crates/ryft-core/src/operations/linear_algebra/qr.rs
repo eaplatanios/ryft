@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use ryft_macros::capability;
 
 use crate::arrays::{
-    Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, DataType, Dimension,
-    NumericArrayElement, RealFloatingPointArrayElement, Shape,
+    Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, DataType,
+    NumericArrayElement, RealFloatingPointArrayElement,
 };
 use crate::batching::{BatchableOperation, BatchingContext, BatchingDriver, BatchingError};
 use crate::contexts::{Context, Domain};
@@ -34,7 +34,7 @@ use crate::programs::{
 
 use super::triangle::{TriangleKind, triangle_mask};
 use super::triangular_solve::{TriangularSolve, TriangularSolveOptions, TriangularSolveSide};
-use super::{conjugate, largest_magnitude, matrix_product, validate_matrix_type};
+use super::{conjugate, largest_magnitude, matrix_product, matrix_type_with_extents, validate_matrix_type};
 
 /// Selects how many basis vectors the factors of a matrix hold. A matrix with `m` rows and `n` columns needs only
 /// `min(m, n)` of them to be reconstructed.
@@ -129,16 +129,10 @@ impl Operation for QrOperation {
             FactorKind::Reduced => rows.min(columns),
             FactorKind::Full => rows,
         };
-
-        // Only the extents of matrix axes change, and those axes are replicated, so the sharding stays valid.
-        let factor_type = |rows: usize, columns: usize| {
-            let mut dimensions = input_type.shape().dimensions().to_vec();
-            dimensions.truncate(input_type.rank() - 2);
-            dimensions.extend([Dimension::Static(rows), Dimension::Static(columns)]);
-            input_type.clone().with_shape(Shape::new(dimensions)).with_layout(None)
-        };
-
-        Ok(vec![factor_type(rows, order), factor_type(order, columns)])
+        Ok(vec![
+            matrix_type_with_extents(input_type, rows, order),
+            matrix_type_with_extents(input_type, order, columns),
+        ])
     }
 
     #[inline]
@@ -366,41 +360,62 @@ impl Array {
         let (rows, columns) = (*rows, *columns);
         let order = r_type.static_dimensions().unwrap()[batch_dimensions.len()];
         let batch_size = batch_dimensions.iter().product::<usize>();
-        let (zero, one) = (T::zero()?, T::one()?);
         let elements = self.elements::<T>()?;
         let mut q_elements = Vec::with_capacity(batch_size * rows * order);
         let mut r_elements = Vec::with_capacity(batch_size * order * columns);
 
         for batch in 0..batch_size {
-            let mut r = elements[(batch * rows * columns)..((batch + 1) * rows * columns)].to_vec();
-            let mut reflections = Vec::with_capacity(rows.min(columns));
-            for column in 0..rows.min(columns) {
-                let vector = (column..rows).map(|row| r[row * columns + column]).collect::<Vec<_>>();
-                let (reflection, diagonal) = Reflection::new(vector)?;
-                reflection.apply(&mut r, columns, (column + 1)..columns)?;
-                r[column * columns + column] = diagonal;
-                for row in (column + 1)..rows {
-                    r[row * columns + column] = zero;
-                }
-                reflections.push(reflection);
-            }
-
-            // The product of the reflections is `Q`. Applying them to the identity from last to first leaves the
-            // columns before each reflection unchanged.
-            let mut q = vec![zero; rows * order];
-            for diagonal in 0..order {
-                q[diagonal * order + diagonal] = one;
-            }
-            for (column, reflection) in reflections.iter().enumerate().rev() {
-                reflection.apply(&mut q, order, column..order)?;
-            }
-
+            let matrix = elements[(batch * rows * columns)..((batch + 1) * rows * columns)].to_vec();
+            let (q, r) = householder_factors(matrix, rows, columns, order)?;
             q_elements.extend(q);
-            r_elements.extend_from_slice(&r[..(order * columns)]);
+            r_elements.extend(r);
         }
 
         Ok((Self::from_elements(q_type, &q_elements)?, Self::from_elements(r_type, &r_elements)?))
     }
+}
+
+/// Returns the rows of the factors `Q` and `R` of `matrix`, computed with Householder reflections.
+///
+/// # Parameters
+///
+///   - `matrix`: Rows of a matrix with the provided numbers of `rows` and `columns`.
+///   - `order`: Number of columns of `Q` and of rows of `R`, which must be at least the smaller number of `rows`
+///     and `columns`, and at most the number of `rows`.
+pub(super) fn householder_factors<
+    T: RealFloatingPointArrayElement + NumericArrayElement<Magnitude = T> + PartialOrd,
+>(
+    matrix: Vec<T>,
+    rows: usize,
+    columns: usize,
+    order: usize,
+) -> Result<(Vec<T>, Vec<T>), ProgramError> {
+    let (zero, one) = (T::zero()?, T::one()?);
+    let mut r = matrix;
+    let mut reflections = Vec::with_capacity(rows.min(columns));
+    for column in 0..rows.min(columns) {
+        let vector = (column..rows).map(|row| r[row * columns + column]).collect::<Vec<_>>();
+        let (reflection, diagonal) = Reflection::new(vector)?;
+        reflection.apply(&mut r, columns, (column + 1)..columns)?;
+        r[column * columns + column] = diagonal;
+        for row in (column + 1)..rows {
+            r[row * columns + column] = zero;
+        }
+        reflections.push(reflection);
+    }
+
+    // The product of the reflections is `Q`. Applying them to the identity from last to first leaves the columns
+    // before each reflection unchanged.
+    let mut q = vec![zero; rows * order];
+    for diagonal in 0..order {
+        q[diagonal * order + diagonal] = one;
+    }
+    for (column, reflection) in reflections.iter().enumerate().rev() {
+        reflection.apply(&mut q, order, column..order)?;
+    }
+
+    r.truncate(order * columns);
+    Ok((q, r))
 }
 
 /// Householder reflection `I - τ v vᵀ`, which acts on the last rows of a matrix.

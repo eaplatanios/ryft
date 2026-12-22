@@ -259,12 +259,12 @@ mod tests {
                     %cst = stablehlo.constant dense<0.000000e+00> : tensor<f64>
                     %6 = stablehlo.reduce(%5 init: %cst) across dimensions = [1, 2] : (tensor<4x3x3xf64>, tensor<f64>) -> tensor<4xf64>
                      reducer(%arg1: tensor<f64>, %arg2: tensor<f64>)  {
-                      %30 = stablehlo.maximum %arg1, %arg2 : tensor<f64>
-                      %31 = stablehlo.compare NE, %arg1, %arg1, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
-                      %32 = stablehlo.compare NE, %arg2, %arg2, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
-                      %33 = stablehlo.select %32, %arg2, %30 : tensor<i1>, tensor<f64>
-                      %34 = stablehlo.select %31, %arg1, %33 : tensor<i1>, tensor<f64>
-                      stablehlo.return %34 : tensor<f64>
+                      %32 = stablehlo.maximum %arg1, %arg2 : tensor<f64>
+                      %33 = stablehlo.compare NE, %arg1, %arg1, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
+                      %34 = stablehlo.compare NE, %arg2, %arg2, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
+                      %35 = stablehlo.select %34, %arg2, %32 : tensor<i1>, tensor<f64>
+                      %36 = stablehlo.select %33, %arg1, %35 : tensor<i1>, tensor<f64>
+                      stablehlo.return %36 : tensor<f64>
                     }
                     %7 = stablehlo.reduce_precision %6, format = e11m0 : tensor<4xf64>
                     %cst_0 = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
@@ -272,38 +272,41 @@ mod tests {
                     %cst_1 = stablehlo.constant dense<4.4942328371557898E+307> : tensor<f64>
                     %9 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f64>) -> tensor<4xf64>
                     %10 = stablehlo.clamp %8, %7, %9 : tensor<4xf64>
-                    %11 = stablehlo.broadcast_in_dim %10, dims = [0] : (tensor<4xf64>) -> tensor<4x3x3xf64>
-                    %12 = stablehlo.divide %4, %11 : tensor<4x3x3xf64>
-                    %13:2 = stablehlo.custom_call @Eigh(%12) {backend_config = "1,1,100,2.220446049250313e-16"} : (tensor<4x3x3xf64>) -> (tensor<4x3x3xf64>, tensor<4x3xf64>)
-                    %14 = stablehlo.dot_general %12, %13#0, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (tensor<4x3x3xf64>, tensor<4x3x3xf64>) -> tensor<4x3x3xf64>
-                    %15 = stablehlo.broadcast_in_dim %13#1, dims = [0, 2] : (tensor<4x3xf64>) -> tensor<4x3x3xf64>
-                    %16 = stablehlo.multiply %13#0, %15 : tensor<4x3x3xf64>
-                    %17 = stablehlo.subtract %14, %16 : tensor<4x3x3xf64>
-                    %18 = stablehlo.abs %17 : tensor<4x3x3xf64>
-                    %cst_2 = stablehlo.constant dense<0.000000e+00> : tensor<f64>
-                    %19 = stablehlo.reduce(%18 init: %cst_2) across dimensions = [1, 2] : (tensor<4x3x3xf64>, tensor<f64>) -> tensor<4xf64>
+                    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+                    %11 = stablehlo.broadcast_in_dim %cst_2, dims = [] : (tensor<f64>) -> tensor<4xf64>
+                    %12 = stablehlo.divide %11, %10 : tensor<4xf64>
+                    %13 = stablehlo.broadcast_in_dim %12, dims = [0] : (tensor<4xf64>) -> tensor<4x3x3xf64>
+                    %14 = stablehlo.multiply %4, %13 : tensor<4x3x3xf64>
+                    %15:2 = stablehlo.custom_call @Eigh(%14) {backend_config = "1,1,100,2.220446049250313e-16"} : (tensor<4x3x3xf64>) -> (tensor<4x3x3xf64>, tensor<4x3xf64>)
+                    %16 = stablehlo.dot_general %14, %15#0, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (tensor<4x3x3xf64>, tensor<4x3x3xf64>) -> tensor<4x3x3xf64>
+                    %17 = stablehlo.broadcast_in_dim %15#1, dims = [0, 2] : (tensor<4x3xf64>) -> tensor<4x3x3xf64>
+                    %18 = stablehlo.multiply %15#0, %17 : tensor<4x3x3xf64>
+                    %19 = stablehlo.subtract %16, %18 : tensor<4x3x3xf64>
+                    %20 = stablehlo.abs %19 : tensor<4x3x3xf64>
+                    %cst_3 = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+                    %21 = stablehlo.reduce(%20 init: %cst_3) across dimensions = [1, 2] : (tensor<4x3x3xf64>, tensor<f64>) -> tensor<4xf64>
                      reducer(%arg1: tensor<f64>, %arg2: tensor<f64>)  {
-                      %30 = stablehlo.maximum %arg1, %arg2 : tensor<f64>
-                      %31 = stablehlo.compare NE, %arg1, %arg1, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
-                      %32 = stablehlo.compare NE, %arg2, %arg2, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
-                      %33 = stablehlo.select %32, %arg2, %30 : tensor<i1>, tensor<f64>
-                      %34 = stablehlo.select %31, %arg1, %33 : tensor<i1>, tensor<f64>
-                      stablehlo.return %34 : tensor<f64>
+                      %32 = stablehlo.maximum %arg1, %arg2 : tensor<f64>
+                      %33 = stablehlo.compare NE, %arg1, %arg1, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
+                      %34 = stablehlo.compare NE, %arg2, %arg2, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
+                      %35 = stablehlo.select %34, %arg2, %32 : tensor<i1>, tensor<f64>
+                      %36 = stablehlo.select %33, %arg1, %35 : tensor<i1>, tensor<f64>
+                      stablehlo.return %36 : tensor<f64>
                     }
-                    %cst_3 = stablehlo.constant dense<3.000000e-06> : tensor<f64>
-                    %20 = stablehlo.broadcast_in_dim %cst_3, dims = [] : (tensor<f64>) -> tensor<4xf64>
-                    %21 = stablehlo.compare LE, %19, %20, FLOAT : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xi1>
-                    %22 = stablehlo.broadcast_in_dim %10, dims = [0] : (tensor<4xf64>) -> tensor<4x3xf64>
-                    %23 = stablehlo.multiply %13#1, %22 : tensor<4x3xf64>
-                    %24 = stablehlo.broadcast_in_dim %21, dims = [0] : (tensor<4xi1>) -> tensor<4x3xi1>
-                    %cst_4 = stablehlo.constant dense<0x7FF8000000000000> : tensor<f64>
-                    %25 = stablehlo.broadcast_in_dim %cst_4, dims = [] : (tensor<f64>) -> tensor<4x3xf64>
-                    %26 = stablehlo.select %24, %23, %25 : tensor<4x3xi1>, tensor<4x3xf64>
-                    %27 = stablehlo.broadcast_in_dim %21, dims = [0] : (tensor<4xi1>) -> tensor<4x3x3xi1>
+                    %cst_4 = stablehlo.constant dense<3.000000e-06> : tensor<f64>
+                    %22 = stablehlo.broadcast_in_dim %cst_4, dims = [] : (tensor<f64>) -> tensor<4xf64>
+                    %23 = stablehlo.compare LE, %21, %22, FLOAT : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xi1>
+                    %24 = stablehlo.broadcast_in_dim %10, dims = [0] : (tensor<4xf64>) -> tensor<4x3xf64>
+                    %25 = stablehlo.multiply %15#1, %24 : tensor<4x3xf64>
+                    %26 = stablehlo.broadcast_in_dim %23, dims = [0] : (tensor<4xi1>) -> tensor<4x3xi1>
                     %cst_5 = stablehlo.constant dense<0x7FF8000000000000> : tensor<f64>
-                    %28 = stablehlo.broadcast_in_dim %cst_5, dims = [] : (tensor<f64>) -> tensor<4x3x3xf64>
-                    %29 = stablehlo.select %27, %13#0, %28 : tensor<4x3x3xi1>, tensor<4x3x3xf64>
-                    return %26, %29 : tensor<4x3xf64>, tensor<4x3x3xf64>
+                    %27 = stablehlo.broadcast_in_dim %cst_5, dims = [] : (tensor<f64>) -> tensor<4x3xf64>
+                    %28 = stablehlo.select %26, %25, %27 : tensor<4x3xi1>, tensor<4x3xf64>
+                    %29 = stablehlo.broadcast_in_dim %23, dims = [0] : (tensor<4xi1>) -> tensor<4x3x3xi1>
+                    %cst_6 = stablehlo.constant dense<0x7FF8000000000000> : tensor<f64>
+                    %30 = stablehlo.broadcast_in_dim %cst_6, dims = [] : (tensor<f64>) -> tensor<4x3x3xf64>
+                    %31 = stablehlo.select %29, %15#0, %30 : tensor<4x3x3xi1>, tensor<4x3x3xf64>
+                    return %28, %31 : tensor<4x3xf64>, tensor<4x3x3xf64>
                   }
                 }
             "#},

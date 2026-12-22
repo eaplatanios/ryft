@@ -31,9 +31,10 @@ use ryft_core::{
     RematerializeOperation, ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation,
     RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation,
     ScatterReductionKind, SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation,
-    SliceOperation, SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation, TanOperation,
-    TanhOperation, TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, UnavailableCustomRules,
-    UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
+    SingularValueDecompositionOperation, SliceOperation, SortOperation, SqrtOperation, StopGradientOperation,
+    SubOperation, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
+    TriangularSolveOperation, UnavailableCustomRules, UpdateSliceOperation, Value, ValueProjection, WhileOperation,
+    XorOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::dialects::{stable_hlo, tensor};
@@ -489,7 +490,8 @@ impl Operation {
                 ArrayOperation::TriangularSolve(_)
                 | ArrayOperation::Cholesky(_)
                 | ArrayOperation::Qr(_)
-                | ArrayOperation::HermitianEigendecomposition(_),
+                | ArrayOperation::HermitianEigendecomposition(_)
+                | ArrayOperation::SingularValueDecomposition(_),
             ) => {
                 // Type inference rejects dynamic extents, so no input of these operations has physical padding.
                 Ok(())
@@ -1028,6 +1030,7 @@ impl_from_for_array_operation!(TriangularSolveOperation);
 impl_from_for_array_operation!(CholeskyOperation);
 impl_from_for_array_operation!(QrOperation);
 impl_from_for_array_operation!(HermitianEigendecompositionOperation);
+impl_from_for_array_operation!(SingularValueDecompositionOperation);
 impl_from_for_array_operation!(AxisIndexOperation);
 impl_from_for_array_operation!(ParallelReduceOperation);
 impl_from_for_array_operation!(ParallelVaryOperation);
@@ -1132,6 +1135,9 @@ where
             Self::Cholesky(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Qr(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::HermitianEigendecomposition(operation) => {
+                operation.lower(context, input_values, input_types, output_types)
+            }
+            Self::SingularValueDecomposition(operation) => {
                 operation.lower(context, input_values, input_types, output_types)
             }
             Self::AxisIndex(operation) => operation.lower(context, input_values, input_types, output_types),
@@ -2541,6 +2547,10 @@ mod tests {
         );
         assert_eq!(
             Operation::from(HermitianEigendecompositionOperation::new(true)).validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(
+            Operation::from(SingularValueDecompositionOperation::new(None)).validate_data_derived_dimension_use(),
             Ok(()),
         );
         assert_eq!(

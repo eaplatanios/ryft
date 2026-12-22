@@ -43,11 +43,11 @@ use crate::operations::{
     ScatterOperation, Select, SelectOperation, SerializedBroadcastOperation, SerializedCastOperation,
     SerializedGatherOperation, SerializedIotaOperation, SerializedReshapeOperation, SerializedRngBitGeneratorOperation,
     SerializedScanOperation, SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation,
-    ShardingOperations, SignOperation, SinOperation, SliceOperation, Softmax, Sort, SortOperation, SqrtOperation,
-    StopGradient, StopGradientOperation, Sub, SubOperation, Tag, TagOperation, TanOperation, TanhOperation,
-    TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation, TrigonometricOperations,
-    UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic,
-    encode_dimension_arithmetic, encode_dimension_arithmetic_key,
+    ShardingOperations, SignOperation, SinOperation, SingularValueDecompositionOperation, SliceOperation, Softmax,
+    Sort, SortOperation, SqrtOperation, StopGradient, StopGradientOperation, Sub, SubOperation, Tag, TagOperation,
+    TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation,
+    TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
+    decode_dimension_arithmetic, encode_dimension_arithmetic, encode_dimension_arithmetic_key,
 };
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
@@ -124,6 +124,7 @@ pub enum ArrayOperation<V: Value<Type = ArrayType>> {
     Cholesky(CholeskyOperation),
     Qr(QrOperation),
     HermitianEigendecomposition(HermitianEigendecompositionOperation),
+    SingularValueDecomposition(SingularValueDecompositionOperation),
     #[ryft(collective, lockstep)]
     AxisIndex(AxisIndexOperation),
     #[ryft(collective, lockstep)]
@@ -312,6 +313,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             Self::Cholesky(_) => SerializedArrayOperation::Cholesky,
             Self::Qr(inner) => SerializedArrayOperation::Qr(*inner),
             Self::HermitianEigendecomposition(inner) => SerializedArrayOperation::HermitianEigendecomposition(*inner),
+            Self::SingularValueDecomposition(inner) => SerializedArrayOperation::SingularValueDecomposition(*inner),
             Self::AxisIndex(inner) => {
                 validate_encoded_collective(&[inner.axis_name()], None, inner.mesh(), encoder)?;
                 SerializedArrayOperation::AxisIndex(inner.clone())
@@ -554,6 +556,9 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             SerializedArrayOperation::HermitianEigendecomposition(operation) => {
                 Self::HermitianEigendecomposition(operation)
             }
+            SerializedArrayOperation::SingularValueDecomposition(operation) => {
+                Self::SingularValueDecomposition(operation)
+            }
             SerializedArrayOperation::AxisIndex(operation) => {
                 validate_decoded_collective(1, None, operation.mesh(), decoder)?;
                 Self::AxisIndex(operation)
@@ -778,6 +783,7 @@ pub enum SerializedArrayOperation {
     Cholesky,
     Qr(QrOperation),
     HermitianEigendecomposition(HermitianEigendecompositionOperation),
+    SingularValueDecomposition(SingularValueDecompositionOperation),
     AxisIndex(AxisIndexOperation),
     ParallelReduce(Box<ParallelReduceOperation>),
     ParallelVary(ParallelVaryOperation),
@@ -2517,6 +2523,12 @@ mod tests {
             (
                 ArrayOperation::HermitianEigendecomposition(HermitianEigendecompositionOperation::new(true)),
                 serde_json::json!({ "HermitianEigendecomposition": { "computes_eigenvectors": true } }),
+            ),
+            (
+                ArrayOperation::SingularValueDecomposition(SingularValueDecompositionOperation::new(Some(
+                    FactorKind::Reduced,
+                ))),
+                serde_json::json!({ "SingularValueDecomposition": { "factors": "Reduced" } }),
             ),
             (
                 ArrayOperation::AxisIndex(AxisIndexOperation::new("x".to_string()).with_mesh(mesh)),

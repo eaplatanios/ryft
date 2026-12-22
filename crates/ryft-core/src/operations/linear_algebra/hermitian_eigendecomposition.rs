@@ -16,7 +16,7 @@ use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_operation};
 use crate::operations::Capability;
 use crate::operations::arithmetic::{Add, Div, Mul, Sub};
-use crate::operations::comparisons::{Compare, ComparisonDirection};
+use crate::operations::comparisons::Compare;
 use crate::operations::complex::Conjugate;
 use crate::operations::constants::fill_like::FillLike;
 use crate::operations::constants::iota_like::IotaLike;
@@ -33,8 +33,8 @@ use crate::programs::{
     ValueDomainDispatch,
 };
 
-use super::triangle::{TriangleKind, triangle_mask};
-use super::{conjugate, hermitian_part, largest_magnitude, matrix_product, validate_square_matrix_type};
+use super::triangle::{TriangleKind, diagonal_mask, triangle_mask};
+use super::{conjugate, hermitian_part, matrix_product, scale_to_unit_magnitude, validate_square_matrix_type};
 
 /// Canonical operation name for [`HermitianEigendecompositionOperation`].
 pub const HERMITIAN_EIGENDECOMPOSITION_OPERATION_NAME: &str = "hermitian_eigendecomposition";
@@ -243,9 +243,7 @@ impl_differentiable_operation! {
                 let gaps = columns.sub(&columns.matrix_transpose()?)?;
 
                 // Replacing the zeros on the diagonal before the division keeps higher-order derivatives finite.
-                let row_indices = vectors.iota_like(row_axis, DataType::I64)?;
-                let column_indices = vectors.iota_like(column_axis, DataType::I64)?;
-                let diagonal = column_indices.compare(&row_indices, ComparisonDirection::Equal)?;
+                let diagonal = diagonal_mask(&vectors)?;
                 let one = vectors.one_like()?;
                 let weights = one.div(&diagonal.select(&one, &gaps)?)?;
                 let weights = diagonal.select(&vectors.zero_like()?, &weights)?;
@@ -436,24 +434,14 @@ impl Array {
                 *diagonal = one;
             }
 
-            // Only finite elements have a difference of zero with themselves.
-            let mut is_finite = true;
-            for element in &matrix {
-                is_finite &= element.sub(*element)? == zero;
-            }
-
-            // Dividing the matrix by its largest magnitude keeps the intermediate results from overflowing.
-            let largest = largest_magnitude(&matrix)?;
-            let scale = if largest == zero { one } else { largest };
-            for element in &mut matrix {
-                *element = element.div(scale)?;
-            }
-
-            if !is_finite || !diagonalize(&mut matrix, &mut vectors, order)? {
-                eigenvalues.extend(std::iter::repeat_n(not_a_number, order));
-                eigenvectors.extend(std::iter::repeat_n(not_a_number, vectors.len()));
-                continue;
-            }
+            let scale = match scale_to_unit_magnitude(&mut matrix)? {
+                Some(scale) if diagonalize(&mut matrix, &mut vectors, order)? => scale,
+                _ => {
+                    eigenvalues.extend(std::iter::repeat_n(not_a_number, order));
+                    eigenvectors.extend(std::iter::repeat_n(not_a_number, vectors.len()));
+                    continue;
+                }
+            };
 
             // The eigenvalues are finite here, so every pair of them is comparable.
             let mut columns = (0..order).collect::<Vec<_>>();
@@ -537,7 +525,7 @@ fn diagonalize<T: RealFloatingPointArrayElement + PartialOrd>(
 }
 
 /// Jacobi rotation `[[c, -s], [s, c]]`, which acts on two rows or two columns of a matrix.
-struct Rotation<T> {
+pub(super) struct Rotation<T> {
     /// Cosine `c` of the rotation angle.
     cosine: T,
 
@@ -550,7 +538,7 @@ impl<T: RealFloatingPointArrayElement + PartialOrd> Rotation<T> {
     /// eliminates its non-zero element `b`, and returns it together with the change `δ` of the diagonal, which becomes
     /// `(a - δ, d + δ)`. The rotation has the smallest angle that achieves this, which makes repeated rotations
     /// converge.
-    fn new(a: T, d: T, b: T) -> Result<(Self, T), ProgramError> {
+    pub(super) fn new(a: T, d: T, b: T) -> Result<(Self, T), ProgramError> {
         // The tangent `t` of the angle is the root of `t² + 2 θ t - 1` with the smaller magnitude. It rounds to zero
         // when `θ²` overflows, which leaves out only a negligible rotation.
         let (zero, one) = (T::zero()?, T::one()?);
@@ -562,7 +550,11 @@ impl<T: RealFloatingPointArrayElement + PartialOrd> Rotation<T> {
     }
 
     /// Replaces the elements `x` and `y` of `matrix` at each pair of `indices` with `c x - s y` and `s x + c y`.
-    fn apply(&self, matrix: &mut [T], indices: impl Iterator<Item = (usize, usize)>) -> Result<(), ProgramError> {
+    pub(super) fn apply(
+        &self,
+        matrix: &mut [T],
+        indices: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(), ProgramError> {
         for (first, second) in indices {
             let (x, y) = (matrix[first], matrix[second]);
             matrix[first] = self.cosine.mul(x)?.sub(self.sine.mul(y)?)?;

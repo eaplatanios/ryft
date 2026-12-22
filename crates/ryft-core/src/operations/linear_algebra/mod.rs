@@ -10,6 +10,8 @@
 //!     triangular matrix.
 //!   - **Hermitian Eigendecomposition:** [`HermitianEigendecomposition`] computes the eigenvalues and, optionally,
 //!     the eigenvectors of symmetric or Hermitian matrices.
+//!   - **Singular Value Decomposition:** [`SingularValueDecomposition`] computes the singular values and, optionally,
+//!     the singular vectors of matrices of any shape.
 //!
 //! Matrix products are contractions, and are supported via [`Dot`] and [`Einsum`](crate::Einsum).
 //!
@@ -29,7 +31,7 @@
 //! # }
 //! ```
 
-use crate::arrays::{ArrayType, DataType, NumericArrayElement, ShardingDimension};
+use crate::arrays::{ArrayType, DataType, Dimension, NumericArrayElement, Shape, ShardingDimension};
 use crate::operations::Capability;
 use crate::operations::arithmetic::{Add, Mul};
 use crate::operations::complex::Conjugate;
@@ -41,6 +43,7 @@ use crate::programs::{ProgramError, TypeError, Value};
 pub mod cholesky;
 pub mod hermitian_eigendecomposition;
 pub mod qr;
+pub mod singular_value_decomposition;
 pub mod triangle;
 pub mod triangular_solve;
 
@@ -49,25 +52,42 @@ pub use hermitian_eigendecomposition::{
     HERMITIAN_EIGENDECOMPOSITION_OPERATION_NAME, HermitianEigendecomposition, HermitianEigendecompositionOperation,
 };
 pub use qr::{FactorKind, QR_OPERATION_NAME, Qr, QrOperation};
+pub use singular_value_decomposition::{
+    SINGULAR_VALUE_DECOMPOSITION_OPERATION_NAME, SingularValueDecomposition, SingularValueDecompositionOperation,
+};
 pub use triangle::{Triangle, TriangleKind};
 pub use triangular_solve::{
     TRIANGULAR_SOLVE_OPERATION_NAME, TriangularSolve, TriangularSolveOperation, TriangularSolveOptions,
     TriangularSolveSide, TriangularSolveTransposition,
 };
 
-/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`], [`Cholesky`], [`Qr`] and
-/// [`HermitianEigendecomposition`]. It is implemented automatically for every type that implements all of its members.
+/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`], [`Cholesky`], [`Qr`],
+/// [`HermitianEigendecomposition`] and [`SingularValueDecomposition`]. It is implemented automatically for every type
+/// that implements all of its members.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this bundle for [`ArrayType`] and array IR values implement it for
 /// [`ArrayIrType`](crate::ArrayIrType).
 pub trait LinearAlgebraOperations<T = <Self as Capability>::Universe>:
-    Capability + Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T> + HermitianEigendecomposition<T>
+    Capability
+    + Triangle<T>
+    + TriangularSolve<T>
+    + Cholesky<T>
+    + Qr<T>
+    + HermitianEigendecomposition<T>
+    + SingularValueDecomposition<T>
 {
 }
 
-impl<T, V: Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T> + HermitianEigendecomposition<T>>
-    LinearAlgebraOperations<T> for V
+impl<
+    T,
+    V: Triangle<T>
+        + TriangularSolve<T>
+        + Cholesky<T>
+        + Qr<T>
+        + HermitianEigendecomposition<T>
+        + SingularValueDecomposition<T>,
+> LinearAlgebraOperations<T> for V
 {
 }
 
@@ -125,6 +145,17 @@ fn validate_square_matrix_type(operation_name: &str, r#type: &ArrayType) -> Resu
     Ok(rows)
 }
 
+/// Returns the type of matrices with the provided numbers of `rows` and `columns` that have the data type, batch axes
+/// and placement of the matrices that `type` describes. `type` must satisfy the requirements of
+/// [`validate_matrix_type`].
+fn matrix_type_with_extents(r#type: &ArrayType, rows: usize, columns: usize) -> ArrayType {
+    // Only the extents of the matrix axes change, and those axes are replicated, so the sharding stays valid.
+    let mut dimensions = r#type.shape().dimensions().to_vec();
+    dimensions.truncate(r#type.rank() - 2);
+    dimensions.extend([Dimension::Static(rows), Dimension::Static(columns)]);
+    r#type.clone().with_shape(Shape::new(dimensions)).with_layout(None)
+}
+
 /// Returns the product of two batches of matrices with equal batch axes. `transposes_lhs` and `transposes_rhs` select
 /// the transpose of the corresponding matrices, without conjugating them.
 fn matrix_product<V: Value<Type = ArrayType> + Dot>(
@@ -176,6 +207,32 @@ fn largest_magnitude<T: NumericArrayElement<Magnitude = T> + PartialOrd>(element
         }
     }
     Ok(largest)
+}
+
+/// Divides `elements` by their largest magnitude, which keeps the intermediate results of a decomposition from
+/// overflowing, and returns that magnitude, or one when all elements are zero. Returns [`None`] and leaves `elements`
+/// unchanged when any of them is not finite.
+fn scale_to_unit_magnitude<T: NumericArrayElement<Magnitude = T> + PartialOrd>(
+    elements: &mut [T],
+) -> Result<Option<T>, ProgramError> {
+    // Only finite elements have a difference of zero with themselves.
+    let zero = T::zero()?;
+    for element in elements.iter() {
+        if element.sub(*element)? != zero {
+            return Ok(None);
+        }
+    }
+
+    let largest = largest_magnitude(elements)?;
+    if largest == zero {
+        return Ok(Some(T::one()?));
+    }
+
+    for element in elements {
+        *element = element.div(largest)?;
+    }
+
+    Ok(Some(largest))
 }
 
 #[cfg(test)]
@@ -291,6 +348,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_matrix_type_with_extents() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharded = |shape: [usize; 3]| {
+            let mut dimensions = vec![ShardingDimension::Replicated; 3];
+            dimensions[0] = ShardingDimension::sharded(["x"]);
+            ArrayType::new_static(DataType::F32, shape)
+                .with_sharding(Sharding::new(mesh.clone(), dimensions).unwrap())
+                .unwrap()
+        };
+        assert_eq!(matrix_type_with_extents(&sharded([2, 3, 4]), 5, 0), sharded([2, 5, 0]));
+    }
+
+    #[test]
     fn test_matrix_product() {
         // The two products are `[[1, 2, 3], [4, 5, 6]] [1, 0, 2]ᵀ = [7, 16]ᵀ` and
         // `[[1, 0, 0], [0, 1, 1]] [2, 3, 4]ᵀ = [2, 7]ᵀ`. Storing the transpose of an input and selecting its transpose
@@ -350,5 +420,19 @@ pub(crate) mod tests {
         assert_eq!(largest_magnitude(&[1.0, -3.0, f64::NAN, 2.0]), Ok(3.0));
         assert_eq!(largest_magnitude(&[f32::NEG_INFINITY, 1.0]), Ok(f32::INFINITY));
         assert_eq!(largest_magnitude::<f64>(&[]), Ok(0.0));
+    }
+
+    #[test]
+    fn test_scale_to_unit_magnitude() {
+        for (elements, scaled, magnitude) in [
+            ([1.0, -4.0], [0.25, -1.0], Some(4.0)),
+            ([0.0, 0.0], [0.0, 0.0], Some(1.0)),
+            ([1.0, f64::INFINITY], [1.0, f64::INFINITY], None),
+        ] {
+            let mut actual = elements;
+            assert_eq!(scale_to_unit_magnitude(&mut actual), Ok(magnitude));
+            assert_eq!(actual, scaled);
+        }
+        assert_eq!(scale_to_unit_magnitude(&mut [0.0, f64::NAN]), Ok(None));
     }
 }

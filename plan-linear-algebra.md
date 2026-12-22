@@ -49,8 +49,8 @@ for QR and Jacobi rotations for the eigendecomposition and SVD. No external libr
 
 Compiled programs use solvers that the [pinned XLA revision][xla-revision] provides for both CPU and GPU. Cholesky and
 triangular solves have StableHLO operations. XLA's expansion passes also recognize custom calls named `Qr`,
-`ProductOfElementaryHouseholderReflectors` and `Eigh`. XLA has no such target for SVD, so Ryft composes it from the
-other factorizations.
+`ProductOfElementaryHouseholderReflectors` and `Eigh`. XLA has no such target for SVD, so Ryft lowers it to a loop of
+one-sided Jacobi rotations after a QR decomposition.
 
 The custom calls were run through Ryft's macOS CPU plugin on 2026-12-21 with random `f64` matrices. GPU execution has
 not been tested.
@@ -143,18 +143,18 @@ These decisions apply to every operation below.
 
 ### 6. Singular Value Decomposition
 
-- [ ] Implement one-sided Jacobi rotations for eager arrays. Avoid forming `Aᴴ A`, which squares the condition number
+- [x] Implement one-sided Jacobi rotations for eager arrays. Avoid forming `Aᴴ A`, which squares the condition number
       and loses accuracy for small singular values.
-- [ ] Prototype the compiled path before building on it. Reduce rectangular inputs with QR, compute the polar
-      decomposition `A = W H` and take the eigendecomposition `H = V diag(s) Vᴴ`. Then `U = W V`. Follow the QR-based
-      iteration that [JAX uses on TPU][jax-tpu-svd]. Check accuracy, compilation time and warm execution, and revisit
-      this choice if the results are inadequate.
-- [ ] Sort singular values in descending order and clamp rounding errors below zero. Test reduced and full factors, wide
+- [x] Prototype the compiled path before building on it. This plan first proposed the polar decomposition `A = W H`
+      followed by the eigendecomposition of `H`, as [JAX does on TPU][jax-tpu-svd]. Compiled programs now rotate the
+      columns directly, after reducing rectangular inputs with QR. The polar route would add several factorizations to
+      `Eigh`, inherit its limited accuracy for `f64`, and hide whether it converged. Its speed was not measured.
+- [x] Sort singular values in descending order and clamp rounding errors below zero. Test reduced and full factors, wide
       inputs, numerical rank deficiency and clustered spectra. Check `A = U diag(s) Vᴴ` and the orthogonality of both
       factors.
-- [ ] Add the path that returns only singular values. Skip vector computation where the solver allows it. Compare the
+- [x] Add the path that returns only singular values. Skip vector computation where the solver allows it. Compare the
       API and shape rules with [JAX SVD][jax-svd].
-- [ ] Differentiate singular values and reduced factors on their smooth domains. Document and test the limits at
+- [x] Differentiate singular values and reduced factors on their smooth domains. Document and test the limits at
       repeated or zero singular values.
 
 ### 7. Matrix Norms and Muon
@@ -196,8 +196,8 @@ which have about 2.2 lines of tests per line of production code. Documentation i
 | Guide chapter and examples   |          – |          – |           600 |
 | **Total**                    |  **5,190** | **10,350** |     **2,500** |
 
-Expect the total of about 18,000 lines to be accurate to within roughly 25%. SVD carries the most uncertainty. Revisit
-its estimate after the prototype.
+Expect the total of about 18,000 lines to be accurate to within roughly 25%. SVD took about half of its
+estimate, with 700 lines of production code, 1,050 of tests and 190 of documentation.
 
 ## Follow-Up: Native Solvers
 
