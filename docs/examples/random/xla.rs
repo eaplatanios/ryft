@@ -1,6 +1,6 @@
 // ANCHOR: imports
 use ryft::xla::{Error, PlacementOptions, Session};
-use ryft::{Array, ArrayType, DataType, Dropout, Random, RandomAlgorithm};
+use ryft::{Array, ArrayType, DataType, Dropout, RandomAlgorithm, RandomState};
 // ANCHOR_END: imports
 
 // ANCHOR: main
@@ -9,61 +9,58 @@ fn main() -> Result<(), Error> {
     // XLA can run on.
     let session = Session::new()?;
 
-    // Create a random state for the ThreeFry algorithm and copy it to a
-    // device. The state is an ordinary `u64` array that holds a key, 42,
-    // and a counter, 0.
-    let state = Array::from_elements(
-        RandomAlgorithm::ThreeFry.state_type(),
-        &[42u64, 0],
-    )?;
-    println!("state = {state}");
+    // Seed the ThreeFry generator. The state holds a key, 42, and a counter, 0,
+    // in an array of two `u64` values.
+    let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 42)?;
+    println!("state = {}", state.value());
+
+    // Copy the state to a device so the draws run there.
     let state = session.place(state, PlacementOptions::default())?;
 
     // Split the state into three fresh states, one for each use below. The
     // split also returns the advanced parent state.
-    let (state, keys) = state.split_rng_key(3)?;
-    let [samples_key, layers_key, dropout_key] = &keys[..] else {
-        unreachable!("`split_rng_key(3)` returns three states");
-    };
+    let (state, [samples, layers, dropout]) = state.split()?;
     println!(
-        "samples key = {}, advanced state = {}",
-        samples_key.copy_to_host()?,
-        state.copy_to_host()?,
+        "sample state = {}, advanced state = {}",
+        samples.value().copy_to_host()?,
+        state.value().copy_to_host()?,
     );
 
-    // Draw two samples, passing the state that the first draw returns to
-    // the second draw.
+    // Draw two vectors of samples. Keep a clone of the starting state for
+    // replay and pass the advanced state to the second draw.
     let sample_type = ArrayType::new_static(DataType::F32, [3]);
-    let (next, first) = samples_key.random_uniform(&sample_type)?;
+    let replay = samples.clone();
+    let (next, first) = samples.random_uniform(&sample_type)?;
     let first = first.copy_to_host()?;
-    println!("first = {first}, next state = {}", next.copy_to_host()?);
+    println!("first = {first}, next state = {}", next.value().copy_to_host()?);
     let (next, second) = next.random_uniform(&sample_type)?;
     let second = second.copy_to_host()?;
-    println!("second = {second}, next state = {}", next.copy_to_host()?);
+    println!(
+        "second = {second}, next state = {}",
+        next.value().copy_to_host()?
+    );
 
-    // Draw again from the samples key, which reproduces the first sample.
-    let (_, again) = samples_key.random_uniform(&sample_type)?;
+    // Replay the first draw with the saved state.
+    let (_, again) = replay.random_uniform(&sample_type)?;
     let again = again.copy_to_host()?;
     println!("again = {again}");
     assert_eq!(again, first);
 
-    // Initialize two layers from the same key by mistake. Both draws start
-    // from the same state, so the two layers get the same weights.
+    // Initialize two layers from a state and its clone. Both draws start from
+    // the same key and counter, so the layers get the same weights.
     let weights_type = ArrayType::new_static(DataType::F32, [2]);
-    let (_, layer_1) = layers_key.random_normal(&weights_type)?;
-    let (_, layer_2) = layers_key.random_normal(&weights_type)?;
+    let (_, layer_1) = layers.clone().random_normal(&weights_type)?;
+    let (_, layer_2) = layers.random_normal(&weights_type)?;
     let (layer_1, layer_2) = (layer_1.copy_to_host()?, layer_2.copy_to_host()?);
-    println!("reused key: {layer_1} and {layer_2}");
+    println!("cloned state: {layer_1} and {layer_2}");
     assert_eq!(layer_1, layer_2);
 
-    // Split a fresh state into one state per layer instead. The advanced
-    // state of the first split is fresh. `layers_key` is not, because a
-    // split of it would start from the key and counter of the draws above.
-    let (_, layer_keys) = state.split_rng_key(2)?;
-    let (_, layer_1) = layer_keys[0].random_normal(&weights_type)?;
-    let (_, layer_2) = layer_keys[1].random_normal(&weights_type)?;
+    // Split the advanced parent state so each layer gets its own key.
+    let (_, [left, right]) = state.split()?;
+    let (_, layer_1) = left.random_normal(&weights_type)?;
+    let (_, layer_2) = right.random_normal(&weights_type)?;
     let (layer_1, layer_2) = (layer_1.copy_to_host()?, layer_2.copy_to_host()?);
-    println!("split keys: {layer_1} and {layer_2}");
+    println!("split states: {layer_1} and {layer_2}");
     assert_ne!(layer_1, layer_2);
 
     // Drop each element of a matrix of ones with probability 0.5 and scale
@@ -72,9 +69,9 @@ fn main() -> Result<(), Error> {
     let activations = Array::matrix(2, 4, vec![1.0f32; 8])?;
     let activations =
         session.place(activations, PlacementOptions::default())?;
-    let (dropped, next) = activations.dropout(0.5, Some(dropout_key))?;
+    let (dropped, next) = activations.dropout(0.5, Some(dropout))?;
     println!("dropout = {}", dropped.copy_to_host()?);
-    let (dropped, _) = activations.dropout(0.5, next.as_ref())?;
+    let (dropped, _) = activations.dropout(0.5, next)?;
     println!("dropout with the next state = {}", dropped.copy_to_host()?);
 
     // Apply dropout twice without a state. Both calls apply the same mask.

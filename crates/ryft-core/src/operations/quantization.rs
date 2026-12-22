@@ -78,7 +78,7 @@ use crate::operations::manipulation::broadcasting::{Broadcast, DynamicBroadcast}
 use crate::operations::manipulation::conversions::ConvertElementType;
 use crate::operations::manipulation::reshaping::{DynamicReshape, Reshape};
 use crate::operations::manipulation::transposition::Transpose;
-use crate::operations::random::{Random, RandomAlgorithm};
+use crate::operations::random::{Random, RandomAlgorithm, RandomState};
 use crate::operations::reductions::{Reduce, ReductionKind};
 use crate::operations::rounding::{Floor, Round};
 use crate::parameters::{Parameter, Parameterized};
@@ -305,7 +305,7 @@ pub trait BlockQuantize<T = <Self as Capability>::Universe>: Capability + Parame
     /// dequantized value of an element is `element * scale * global_scale`. [`BlockScaleRule::FourOverSix`] computes
     /// grouped global scales instead. The returned representation retains the global scale so that [`BlockDequantize`]
     /// reconstructs the original magnitude. Uniform `rounding_noise` samples in `[0, 1)` (e.g., drawn with
-    /// [`Random::random_uniform`]) replace rounding to the nearest value (with ties to even) by stochastic rounding.
+    /// [`RandomState::random_uniform`]) replace rounding to nearest (with ties to even) with stochastic rounding.
     /// Each scaled value `x` rounds to `floor(x / ulp + noise) · ulp`, where `ulp` is the spacing of the element type
     /// grid at `x`, so that it rounds up with probability equal to its distance from the grid value below it, in units
     /// of `ulp`, and quantization is unbiased within the finite range of the element type up to the rounding of the
@@ -2940,9 +2940,8 @@ where
     ///   - `rhs_global_scale`: Optional scalar or grouped global scale of the right-hand side input.
     ///   - `gradient_global_scale`: Optional rank-0 global scale of the output cotangents in quantized backward
     ///     contractions.
-    ///   - `random_state`: Optional random generator state (refer to [`Random`] for more information) that seeds
-    ///     stochastic gradient rounding. The call does not return an advanced state, so each call needs a fresh state
-    ///     (e.g., split from the caller's generator), or it will use the same rounding noise multiple times.
+    ///   - `random_state`: Optional [`RandomState`] for stochastic gradient rounding. The call consumes this state
+    ///     without returning an advanced state. Use [`RandomState::split`] to reserve a fresh state for each call.
     ///
     /// # Errors
     ///
@@ -2955,7 +2954,7 @@ where
         lhs_global_scale: Option<V>,
         rhs_global_scale: Option<V>,
         gradient_global_scale: Option<V>,
-        random_state: Option<V>,
+        random_state: Option<RandomState<V>>,
     ) -> Result<V, ProgramError>
     where
         V: Value<Type = ArrayType, Domain = C> + ManualVariationAlignment<ArrayType>,
@@ -3043,6 +3042,7 @@ where
             }
         }
 
+        let random_state = random_state.map(RandomState::into_value);
         let requires_random_state = configuration.stochastic_gradient_rounding;
         if random_state.is_some() != requires_random_state {
             return Err(TypeError::invalid(if requires_random_state {
@@ -3208,18 +3208,19 @@ where
             // Start with structural zeros in the parameter structure of the inputs. Global scales and the random state
             // retain these zeros because only the left-hand side and right-hand side inputs are differentiable.
             let BlockScaledDotResiduals { lhs_type, rhs_type, inputs, quantized_inputs, optional_inputs } = residuals;
-            let mut cotangents = (
-                MaybeZero::Zero(lhs_type.cotangent()?),
-                MaybeZero::Zero(rhs_type.cotangent()?),
-                optional_inputs
-                    .clone()
-                    .try_map_parameters(|value| Ok::<_, ProgramError>(MaybeZero::Zero(value.r#type().cotangent()?)))?,
-            );
+            let mut optional_cotangents = optional_inputs.each_ref().map(|input| Vec::with_capacity(input.len()));
+            for (input, cotangent) in optional_inputs.iter().zip(&mut optional_cotangents) {
+                for value in input {
+                    cotangent.push(MaybeZero::Zero(value.r#type().cotangent()?));
+                }
+            }
+            let mut cotangents =
+                (MaybeZero::Zero(lhs_type.cotangent()?), MaybeZero::Zero(rhs_type.cotangent()?), optional_cotangents);
 
             // A structural zero seed needs no backward contraction. For a value seed, apply the configured backward
             // policy and replace only the left-hand side and right-hand side input cotangents.
             if let MaybeZero::Value(seed) = seed {
-                let [lhs_global_scale, rhs_global_scale, gradient_global_scale, random_state] = &optional_inputs;
+                let [lhs_global_scale, rhs_global_scale, gradient_global_scale, random_state] = optional_inputs;
                 let backward_inputs = match (inputs.as_slice(), quantized_inputs.as_slice()) {
                     ([lhs, rhs], []) => BlockScaledDotBackwardInputs::Inputs {
                         lhs,
@@ -3239,7 +3240,7 @@ where
                     BlockScaledDotRules::new(&backward_configuration, &lhs_type, &rhs_type)?.backward(
                         backward_inputs,
                         gradient_global_scale.first(),
-                        random_state.first(),
+                        random_state.into_iter().next().map(RandomState::new),
                         &seed,
                     )?;
                 cotangents.0 = MaybeZero::Value(lhs_cotangent);
@@ -3650,7 +3651,7 @@ impl<'o> BlockScaledDotRules<'o> {
         &self,
         inputs: BlockScaledDotBackwardInputs<'_, V>,
         gradient_global_scale: Option<&V>,
-        random_state: Option<&V>,
+        random_state: Option<RandomState<V>>,
         seed: &V,
     ) -> Result<(V, V), ProgramError>
     where
@@ -9170,7 +9171,7 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[1u64, 0]).unwrap()),
+                Some(RandomState::from_seed(RandomAlgorithm::ThreeFry, 1).unwrap()),
             ),
             Err(ProgramError::from(TypeError::invalid(format!(
                 "`{BLOCK_SCALED_DOT_NAME}` random generator states require stochastic gradient rounding",
@@ -9221,8 +9222,9 @@ mod tests {
                 .with_stochastic_gradient_rounding(true),
         )
         .unwrap();
+        let invalid_state = RandomState::new(Array::vector(vec![1u32, 0]).unwrap());
         assert_eq!(
-            rounding.call(lhs.clone(), rhs.clone(), None, None, None, Some(Array::vector(vec![1u32, 0]).unwrap())),
+            rounding.call(lhs.clone(), rhs.clone(), None, None, None, Some(invalid_state)),
             Err(ProgramError::from(TypeError::invalid(
                 "random generator states must have type `u64[2]` (i.e., for `three_fry`) or `u64[3]` (i.e., for \
                  `philox`) but got `u32[2]`",
@@ -9629,19 +9631,20 @@ mod tests {
         // for both contractions first, followed by the right and the left input, each in its normalized layout.
         let function =
             block_scaled_dot::<EagerArrayContext>(configuration.with_stochastic_gradient_rounding(true)).unwrap();
-        let state = Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[1u64, 0]).unwrap();
+        let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 1).unwrap();
         let (_, pullback) = differentiate_at((lhs, rhs))
             .with_captures(state.clone())
             .vjp(|(lhs, rhs), state| function.call(lhs, rhs, None, None, None, Some(state)))
             .unwrap();
-        let draw = |state: &Array, shape: [usize; 3]| {
+
+        let draw = |state: RandomState<Array>, shape: [usize; 3]| {
             let (state, noise) = state.random_uniform(&ArrayType::new_static(DataType::F32, shape)).unwrap();
             (state, noise.reshape(Shape::new(vec![Dimension::Static(shape[1]), Dimension::Static(shape[2])])).unwrap())
         };
-        let (state, input_gradient_noise) = draw(&state, [1, 4, 4]);
-        let (state, weight_gradient_noise) = draw(&state, [1, 4, 4]);
-        let (state, rhs_noise) = draw(&state, [1, 4, 8]);
-        let (_, lhs_noise) = draw(&state, [1, 4, 8]);
+        let (state, input_gradient_noise) = draw(state, [1, 4, 4]);
+        let (state, weight_gradient_noise) = draw(state, [1, 4, 4]);
+        let (state, rhs_noise) = draw(state, [1, 4, 8]);
+        let (_, lhs_noise) = draw(state, [1, 4, 8]);
         let stochastic_cotangents = pullback.apply_materialized(seed.clone()).unwrap();
         assert_eq!(
             stochastic_cotangents,
@@ -9890,7 +9893,7 @@ mod tests {
                 .with_stochastic_gradient_rounding(true),
         )
         .unwrap();
-        let state = Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[1u64, 0]).unwrap();
+        let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 1).unwrap();
         let (output, pullback) = differentiate_at((
             cyclic_matrix(4, 8, &[12.0]),
             cyclic_matrix(8, 4, &[18.0]),
@@ -9919,7 +9922,7 @@ mod tests {
                 MaybeZero::Zero(ArrayType::scalar(DataType::F32)),
                 MaybeZero::Zero(ArrayType::scalar(DataType::F32)),
                 MaybeZero::Zero(ArrayType::scalar(DataType::F32)),
-                MaybeZero::Zero(ArrayType::new_static(DataType::Zero, [2])),
+                RandomState::new(MaybeZero::Zero(ArrayType::new_static(DataType::Zero, [2]))),
             )),
         );
     }
@@ -9940,8 +9943,8 @@ mod tests {
             .unwrap()
         };
         let (lhs, rhs, seed) = (values(32, 32, 0.1), values(16, 32, 0.7), values(32, 16, 1.3));
-        let gradients = |state: u64| {
-            let state = Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[state, 0u64]).unwrap();
+        let gradients = |key: u64| {
+            let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, key).unwrap();
             let (_, pullback) = differentiate_at((lhs.clone(), rhs.clone()))
                 .with_captures(state)
                 .vjp(|(lhs, rhs), state| function.call(lhs, rhs, None, None, None, Some(state)))
@@ -9988,7 +9991,7 @@ mod tests {
                 .unwrap()
         };
         let noise_type = ArrayType::new_static(DataType::F32, [1, 32, 16]);
-        let state = Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[1u64, 0]).unwrap();
+        let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 1).unwrap();
         let (state, input_gradient_noise) = state.random_uniform(&noise_type).unwrap();
         let (_, weight_gradient_noise) = state.random_uniform(&noise_type).unwrap();
         let weight = quantize(&rank_three(&rhs), vec![1, 2], None);
@@ -10038,26 +10041,30 @@ mod tests {
             (0..count).map(|index| (index as f64 * 0.37 + phase).sin() as f32).collect::<Vec<_>>()
         };
         let (lhs, rhs, seed) = (values(512, 0.1), values(256, 0.7), values(512, 1.3));
-        let state = Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[1u64, 0]).unwrap();
+        let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 1).unwrap();
         let (output, pullback) = differentiate_at((
             ArrayIrValue::Array(Array::matrix(32, 16, lhs.clone()).unwrap()),
             ArrayIrValue::Array(Array::matrix(16, 16, rhs.clone()).unwrap()),
         ))
-        .with_captures(ArrayIrValue::Array(state.clone()))
+        .with_captures(state.clone().map_parameters(ArrayIrValue::Array).unwrap())
         .vjp(|(lhs, rhs), state| {
             let output = shard_map(
                 |(lhs, rhs, state): (
                     ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>,
                     ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>,
-                    ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>,
+                    RandomState<ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>>,
                 )| function.call(lhs, rhs, None, None, None, Some(state)),
                 (
                     ValueProjection::<ArrayType>::into_projected(lhs)?,
                     ValueProjection::<ArrayType>::into_projected(rhs)?,
-                    ValueProjection::<ArrayType>::into_projected(state)?,
+                    RandomState::new(ValueProjection::<ArrayType>::into_projected(state.into_value())?),
                 ),
                 mesh.clone(),
-                (sharded_rows.clone(), Sharding::replicated(mesh.clone(), 2), Sharding::replicated(mesh.clone(), 1)),
+                (
+                    sharded_rows.clone(),
+                    Sharding::replicated(mesh.clone(), 2),
+                    RandomState::new(Sharding::replicated(mesh.clone(), 1)),
+                ),
                 sharded_rows.clone(),
                 ShardMapOptions::new(),
             )?;

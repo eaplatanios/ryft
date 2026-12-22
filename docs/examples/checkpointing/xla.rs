@@ -8,7 +8,8 @@ use ryft::checkpoints::{
 use ryft::xla::{self, PlacementOptions, Session};
 use ryft::{
     Array, ArrayOperations, ArrayType, DataType, FillLike, Parameter,
-    Parameterized, ProgramError, Random, RandomAlgorithm, differentiate_at,
+    Parameterized, ProgramError, RandomAlgorithm, RandomState,
+    differentiate_at,
 };
 use ryft_optimizers::{Adam, AdamState, Optimizable, Optimizer};
 // ANCHOR_END: imports
@@ -19,8 +20,7 @@ fn train_step(
     optimizer: &Adam<f64>,
     state: TrainingState<xla::Array>,
 ) -> Result<TrainingState<xla::Array>, ProgramError> {
-    // Draw a sample from the generator state, which also returns
-    // the advanced state for the next draw.
+    // Draw a sample and keep the advanced state for the next step.
     let sample_type = ArrayType::scalar(DataType::F32);
     let (random, sample) = state.random.random_uniform(&sample_type)?;
     let two = sample.fill_like(2f32)?;
@@ -40,14 +40,11 @@ fn train_step(
 
 // ANCHOR: main
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create a session, which connects this program to the devices that
-    // XLA can run on, and copy the point and the generator state to a
-    // device. The generator state of the ThreeFry algorithm is two `u64`
-    // words, here seeded with 42.
+    // Create a session, which connects this program to the devices that XLA can
+    // run on, and copy the point and the generator state to a device.
     let session = Session::new()?;
     let point = Point { x: Array::scalar(0f32)?, y: Array::scalar(1f32)? };
-    let random_type = RandomAlgorithm::ThreeFry.state_type();
-    let random = Array::from_elements(random_type, &[42u64, 0])?;
+    let random = RandomState::from_seed(RandomAlgorithm::ThreeFry, 42)?;
     let (point, random) =
         session.place((point, random), PlacementOptions::default())?;
 

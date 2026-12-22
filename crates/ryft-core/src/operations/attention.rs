@@ -165,7 +165,7 @@ use crate::operations::manipulation::broadcasting::{Broadcast, BroadcastLike, Dy
 use crate::operations::manipulation::conversions::ConvertElementType;
 use crate::operations::manipulation::reshaping::{DynamicReshape, Reshape, infer_reshape_output_type};
 use crate::operations::manipulation::transposition::Transpose;
-use crate::operations::random::{Dropout, RandomAlgorithm};
+use crate::operations::random::{Dropout, RandomAlgorithm, RandomState};
 use crate::operations::reductions::{Reduce, ReductionKind};
 use crate::operations::sharding::reshard::Reshard;
 use crate::parameters::{Parameter, ParameterError, Parameterized, Placeholder};
@@ -445,7 +445,7 @@ impl AttentionKey {
             mask: boolean("mask")?.then_some(Placeholder),
             query_sequence_lengths: boolean("query_sequence_lengths")?.then_some(Placeholder),
             key_value_sequence_lengths: boolean("key_value_sequence_lengths")?.then_some(Placeholder),
-            dropout_state: boolean("dropout_state")?.then_some(Placeholder),
+            dropout_state: boolean("dropout_state")?.then_some(RandomState::new(Placeholder)),
             ..AttentionInputs::new(Placeholder, Placeholder, Placeholder)
         };
 
@@ -771,7 +771,7 @@ impl Hash for AttentionConfiguration {
 /// The batch axis is optional. The query, key, and value have rank 3 for a single batch item and rank 4 for a batch.
 /// The attention scores, which the bias and the mask apply to, have one entry per batch item, query head, query
 /// position, and key/value position, so their shape is `[B, N, T, S]`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameterized)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameterized)]
 pub struct AttentionInputs<P: Parameter> {
     /// Query array of shape `[T, N, H]` or `[B, T, N, H]` (i.e., one vector of size `H` per query position and query
     /// head).
@@ -807,9 +807,12 @@ pub struct AttentionInputs<P: Parameter> {
     /// that state and backends never replace the dropout with a fused kernel that draws its own mask. Without a state,
     /// backends may fuse the dropout (e.g., into the cuDNN attention kernel), while Ryft's own implementations draw
     /// the mask from a fixed state (refer to [`DropoutOperation`](crate::DropoutOperation)). It is only accepted
-    /// together with a dropout rate.
-    pub dropout_state: Option<P>,
+    /// together with a dropout rate. Attention consumes this state without returning a successor. Use
+    /// [`RandomState::split`] to give each call its own state.
+    pub dropout_state: Option<RandomState<P>>,
 }
+
+impl Copy for AttentionInputs<Placeholder> {}
 
 impl<P: Parameter> AttentionInputs<P> {
     /// Creates attention inputs with no bias, mask, sequence lengths, or dropout state.
@@ -1212,7 +1215,7 @@ where
             let dropout_state = inputs
                 .dropout_state
                 .as_ref()
-                .map(|input| input.r#type().cotangent().map(MaybeZero::Zero))
+                .map(|state| state.value().r#type().cotangent().map(MaybeZero::Zero).map(RandomState::new))
                 .transpose()?;
             let bias_cotangent_type = inputs.bias.as_ref().map(|bias| bias.r#type().cotangent()).transpose()?;
             let mut outputs = definitions.backward((residuals, output_cotangent))?;
@@ -1835,7 +1838,7 @@ fn validate_attention_boundary(
                 "`{operation_name}` received a dropout random state without a dropout rate",
             )));
         }
-        RandomAlgorithm::from_state_type(state_type)?;
+        RandomAlgorithm::from_state_type(state_type.value())?;
     }
 
     // Softmax and the log-sum-exp residual preserve neither partial sums nor replicas that are filled with zeros,
@@ -2353,7 +2356,7 @@ fn apply_dropout<V: Value + Dropout>(
     let Some(rate) = configuration.dropout() else {
         return Ok(probabilities);
     };
-    Ok(probabilities.dropout(rate, inputs.dropout_state.as_ref())?.0)
+    Ok(probabilities.dropout(rate, inputs.dropout_state.clone())?.0)
 }
 
 /// Returns `value` replicated along those of its dimensions `axes` that explicit mesh axes shard, and `value` itself
@@ -3464,7 +3467,7 @@ mod tests {
         let input_structure = AttentionInputs {
             bias: Some(Placeholder),
             query_sequence_lengths: Some(Placeholder),
-            dropout_state: Some(Placeholder),
+            dropout_state: Some(RandomState::new(Placeholder)),
             ..AttentionInputs::new(Placeholder, Placeholder, Placeholder)
         };
         for implementation in
@@ -3588,7 +3591,7 @@ mod tests {
         let input_structure = AttentionInputs {
             bias: Some(Placeholder),
             query_sequence_lengths: Some(Placeholder),
-            dropout_state: Some(Placeholder),
+            dropout_state: Some(RandomState::new(Placeholder)),
             ..AttentionInputs::new(Placeholder, Placeholder, Placeholder)
         };
         assert_eq!(
@@ -3609,7 +3612,7 @@ mod tests {
         let input_structure = AttentionInputs {
             bias: Some(Placeholder),
             query_sequence_lengths: Some(Placeholder),
-            dropout_state: Some(Placeholder),
+            dropout_state: Some(RandomState::new(Placeholder)),
             ..AttentionInputs::new(Placeholder, Placeholder, Placeholder)
         };
 
@@ -3801,7 +3804,7 @@ mod tests {
             mask: Some(types[4].clone()),
             query_sequence_lengths: Some(types[5].clone()),
             key_value_sequence_lengths: Some(types[6].clone()),
-            dropout_state: Some(types[7].clone()),
+            dropout_state: Some(RandomState::new(types[7].clone())),
         };
         let structure = AttentionInputs {
             query: Placeholder,
@@ -3811,7 +3814,7 @@ mod tests {
             mask: Some(Placeholder),
             query_sequence_lengths: Some(Placeholder),
             key_value_sequence_lengths: Some(Placeholder),
-            dropout_state: Some(Placeholder),
+            dropout_state: Some(RandomState::new(Placeholder)),
         };
         assert_eq!(inputs.parameter_structure(), structure);
         assert_eq!(inputs.parameter_count(), 8);
@@ -4540,7 +4543,7 @@ mod tests {
         // Dropout requires a rate in the open unit interval and a valid random state when a state is present.
         let plain_types = vec![query.clone(), key_value.clone(), key_value];
         let stateful = AttentionInputs {
-            dropout_state: Some(Placeholder),
+            dropout_state: Some(RandomState::new(Placeholder)),
             ..AttentionInputs::new(Placeholder, Placeholder, Placeholder)
         };
         let mut stateful_types = plain_types.clone();
@@ -5330,8 +5333,10 @@ mod tests {
             f32_array(&[1, 4, 1, 1], &[0.0; 4]),
             f32_array(&[1, 4, 1, 1], &[1.0, 2.0, 3.0, 4.0]),
         );
-        let with_state = |seed: u64| AttentionInputs {
-            dropout_state: Some(Array::from_elements(ArrayType::new_static(DataType::U64, [2]), &[0, seed]).unwrap()),
+        let with_state = |counter: u64| AttentionInputs {
+            dropout_state: Some(RandomState::new(
+                Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[0, counter]).unwrap(),
+            )),
             ..inputs.clone()
         };
         let function = dot_product_attention::<ArrayContext>(AttentionConfiguration::new().with_dropout(0.5));
@@ -5804,7 +5809,7 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![2.into(), length.clone().into(), 1.into(), 1.into()]));
         let (_, program) = ArrayContext::trace(
             |inputs: AttentionInputs<_>| {
-                batch(|inputs: AttentionInputs<_>| function.call(inputs), inputs, axes, BatchAxis::new(0), None)
+                batch(|inputs: AttentionInputs<_>| function.call(inputs), inputs, axes.clone(), BatchAxis::new(0), None)
                     .map_err(ProgramError::from)
             },
             AttentionInputs::new(r#type.clone(), r#type.clone(), r#type),
@@ -5815,9 +5820,14 @@ mod tests {
             f32_array(&[2, 2, 1, 1], &[0.25, -0.5, 1.5, 1.0]),
             f32_array(&[2, 2, 1, 1], &[3.0, 5.0, 7.0, 11.0]),
         );
-        let expected =
-            batch(|inputs: AttentionInputs<_>| function.call(inputs), inputs.clone(), axes, BatchAxis::new(0), None)
-                .unwrap();
+        let expected = batch(
+            |inputs: AttentionInputs<_>| function.call(inputs),
+            inputs.clone(),
+            axes.clone(),
+            BatchAxis::new(0),
+            None,
+        )
+        .unwrap();
         assert_eq!(program.interpret(inputs), Ok(expected));
 
         // Rank-4 attention folds its mapped axis into its batch axis with a reshape, whose output extents must be
@@ -6062,7 +6072,7 @@ mod tests {
     fn test_dot_product_attention_batching_dropout() {
         // Definitions with dropout batch structurally, so every batch item applies the mask of its unbatched call.
         let function = dot_product_attention::<ArrayContext>(AttentionConfiguration::new().with_dropout(0.5));
-        let state = Array::from_elements(ArrayType::new_static(DataType::U64, [2]), &[0u64, 1]).unwrap();
+        let state = RandomState::new(Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[0u64, 1]).unwrap());
         let zeros = f32_array(&[1, 4, 1, 1], &[0.0; 4]);
         let expected = function
             .call(AttentionInputs {
@@ -6079,7 +6089,7 @@ mod tests {
             )
         };
         let axes = AttentionInputs {
-            dropout_state: Some(BatchAxis::replicated()),
+            dropout_state: Some(RandomState::new(BatchAxis::replicated())),
             ..AttentionInputs::new(BatchAxis::new(0), BatchAxis::new(0), BatchAxis::new(0))
         };
         let output =
@@ -6642,7 +6652,7 @@ mod tests {
         };
         let batched = differentiate_at(inputs)
             .gradient(|inputs| {
-                let outputs = batch(|inputs| function.call(inputs), inputs, axes, BatchAxis::new(0), None)
+                let outputs = batch(|inputs| function.call(inputs), inputs, axes.clone(), BatchAxis::new(0), None)
                     .map_err(ProgramError::from)?;
                 outputs.reduce(&[0, 1, 2, 3, 4], ReductionKind::Sum)
             })
@@ -6809,7 +6819,7 @@ mod tests {
             batch(
                 |inputs: AttentionInputs<_>| function.call_with_residual(inputs),
                 inputs(r#type),
-                axes,
+                axes.clone(),
                 (BatchAxis::new(0), BatchAxis::new(0)),
                 None,
             )
@@ -6847,7 +6857,7 @@ mod tests {
                     Array::from_elements(replicated(key_value_type), &[1.0f32, -1.0, 0.5, 2.0]).unwrap(),
                     Array::from_elements(value_type, &[1.0f32, 3.0, 5.0, 9.0]).unwrap(),
                 ),
-                axes,
+                axes.clone(),
                 BatchAxis::new(0),
                 None,
             )
@@ -6859,7 +6869,7 @@ mod tests {
         let gradients = |r#type: &ArrayType| -> AttentionInputs<Array> {
             differentiate_at(inputs(r#type))
                 .gradient(|inputs| {
-                    let outputs = batch(|inputs| function.call(inputs), inputs, axes, BatchAxis::new(0), None)
+                    let outputs = batch(|inputs| function.call(inputs), inputs, axes.clone(), BatchAxis::new(0), None)
                         .map_err(ProgramError::from)?;
                     outputs.mul(&outputs)?.reduce(&[0, 1, 2, 3, 4], ReductionKind::Sum)
                 })
@@ -6894,7 +6904,7 @@ mod tests {
             differentiate_at(inputs(r#type))
                 .gradient(|inputs| {
                     let query = inputs.query.clone();
-                    let outputs = batch(|inputs| function.call(inputs), inputs, axes, BatchAxis::new(0), None)
+                    let outputs = batch(|inputs| function.call(inputs), inputs, axes.clone(), BatchAxis::new(0), None)
                         .map_err(ProgramError::from)?;
                     let loss = outputs.mul(&outputs)?.reduce(&[0, 1, 2, 3, 4], ReductionKind::Sum)?;
                     match square_query {
@@ -6920,7 +6930,7 @@ mod tests {
         // the forward and in the backward definition, and the batched gradients equal the gradients of every item.
         let function =
             differentiable_dot_product_attention::<ArrayContext>(AttentionConfiguration::new().with_dropout(0.5));
-        let state = Array::from_elements(ArrayType::new_static(DataType::U64, [2]), &[0u64, 3]).unwrap();
+        let state = RandomState::new(Array::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[0u64, 3]).unwrap());
         let query = [0.5, -1.0, 0.25, 2.0];
         let key = [1.0, -0.5, 0.75, 0.25, -1.5, 0.5, 1.25, -0.25];
         let value = [1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -3.0];
@@ -6933,7 +6943,7 @@ mod tests {
             )
         };
         let axes = AttentionInputs {
-            dropout_state: Some(BatchAxis::replicated()),
+            dropout_state: Some(RandomState::new(BatchAxis::replicated())),
             ..AttentionInputs::new(BatchAxis::new(0), BatchAxis::new(0), BatchAxis::new(0))
         };
         let batched = differentiate_at(inputs)
@@ -7010,7 +7020,7 @@ mod tests {
             |input, state| {
                 // The input packs the `[1, 2, 1, 2]` query, the `[1, 3, 1, 2]` key, and the `[1, 3, 1, 2]` value.
                 let inputs = AttentionInputs {
-                    dropout_state: Some(state),
+                    dropout_state: Some(RandomState::new(state)),
                     ..AttentionInputs::new(
                         input.slice_axis(0, 0, 4, 1)?.reshape([1, 2, 1, 2])?,
                         input.slice_axis(0, 4, 10, 1)?.reshape([1, 3, 1, 2])?,

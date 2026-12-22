@@ -118,21 +118,22 @@ and shows what happens when an operation mixes data types or converts to a narro
 {{#include ../../examples/quickstart/reference.rs:random}}
 ```
 
-Ryft keeps no hidden generator state. A _random state_ is an ordinary `u64` array, and for the ThreeFry algorithm it
-holds a key and a counter, here 42 and 0. `split_rng_key(2)` derives two independent keys from it and also returns
-an advanced state, which this program discards with `_`. `random_normal` draws samples from the standard normal
-distribution with the requested type, `f32[3]`, and it also returns an advanced state alongside the samples. To draw
-more numbers from the same key, pass that advanced state to the next draw.
+Ryft keeps no hidden generator state. [`RandomState::from_seed`](../api/ryft/struct.RandomState.html#method.from_seed)
+creates a ThreeFry state with key 42 and counter 0. `split` consumes it and returns the advanced parent state and two
+independent states, `initial` and `other`. Rust infers the number of states from the pattern `[initial, other]`. The
+program discards the advanced parent with `_`.
 
-Repeating the same draw from `keys[0]` reproduces the weights. The reference program also checks that `keys[1]` gives
-different weights in this example.
+`random_normal` consumes `initial` and returns an advanced state and an array of type `f32[3]`. The array holds three
+weights drawn from the standard normal distribution. To continue the sequence, pass the advanced state to the next draw.
+To reproduce the weights, the program saves a clone of `initial` before the draw. The reference program also checks that
+`other` gives different weights in this example.
 
-Change `42u64` to `43u64`. On the reference backend and on XLA CPU the weights become `[0.7978, -1.0444, 0.2407]` and
-the first loss becomes 5.2483. The third entry of the gradient stays zero because the first example's third feature is
-zero. Restore `42u64` to follow the calculations below.
+Change the seed to `43`. On the reference backend and on XLA CPU the weights become `[0.7978, -1.0444, 0.2407]` and the
+first loss becomes 5.2483. The third entry of the gradient stays zero because the first example's third feature is zero.
+Restore `42` to follow the calculations below.
 
-[Random Numbers](../operations/random-numbers.md) passes the advanced state from one draw to the next, shows what goes
-wrong when a program draws from the same state twice by mistake and builds a dropout mask.
+[Random Numbers](../operations/random-numbers.md) passes the advanced state from one draw to the next, shows how Rust
+catches an attempt to reuse a state and builds a dropout mask.
 
 ### Handling an Error
 
@@ -227,7 +228,7 @@ that a compiled function may use. A mesh with no axes holds a single device, so
 
 The first call to `execute` traces the closure with the types of its inputs, compiles the result and runs it. The
 executable computes all four losses in one call, and the program checks that they agree with the eager ones. The second
-call passes weights drawn from `keys[1]`. Its inputs have different values but the same types, `f32[3]`, `f32[4, 3]` and
+call passes weights drawn from `other`. Its inputs have different values but the same types, `f32[3]`, `f32[4, 3]` and
 `f32[4]`, so the dispatcher reuses the executable. The statistics show one dispatch miss and one hit. Changing the
 number of examples would cause a second miss. The session checks its own compilation cache on each request, so the
 number of actual compilations can be smaller than the number of misses.
@@ -242,6 +243,6 @@ each call that compiles again, for example because an input has another shape, a
   built-in arrays and with XLA.
 - The [MLP program](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/models/mlp.rs) writes one generic
   training function and runs it on plain arrays and on array IR values.
-- The API reference for [`Random`](../api/ryft/trait.Random.html) and
+- The API reference for [`RandomState`](../api/ryft/struct.RandomState.html) and
   [`RandomAlgorithm`](../api/ryft/enum.RandomAlgorithm.html) lists the distributions and the state type of each
   algorithm.

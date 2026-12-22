@@ -54,13 +54,13 @@ promotion. Convert one input explicitly with `convert_element_type`.
 
 ### A Reused State Repeats Its Samples
 
-Two layers initialized by the same draw from the same state receive identical weights, `[0.5521919, 1.7816848]`. A draw
-borrows its state and returns the advanced state with the samples. Ryft does not track which states a program has used.
-Look for a discarded state, `let (_, samples) = ...`, followed by another draw from the same value. Unless you mean to
-repeat its numbers, use every state for exactly one draw or one split. Pass the returned state to the next draw, or
-split a fresh state once per consumer with `split_rng_key`, and do not split a state that a draw has already used,
-because the split starts from the same key and counter as that draw. [Random
-Numbers](../operations/random-numbers.md#reusing-a-state-by-mistake) shows the repeated weights and the fix.
+A draw consumes its `RandomState`, so Rust rejects a second use of the same state. Cloning the state to make both calls
+compile repeats the draw. Two layers initialized this way get identical weights, `[0.5521919, 1.7816848]` in [Random
+Numbers](../operations/random-numbers.md#reusing-a-state-by-mistake).
+
+Look for a clone or a repeated call to `RandomState::from_seed` with the same seed. To give each layer its own sequence,
+use `let (_, [left, right]) = state.split()?;`. For successive draws in one sequence, pass the state that each draw
+returns to the next draw.
 
 ### Dropout Without a State Repeats Its Mask
 

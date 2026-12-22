@@ -229,7 +229,7 @@ mod tests {
     use ryft_core::{
         Array as CoreArray, Axes, CategoricalSamplingMode, ConvertElementType, ConvertElementTypeOperation, DeviceMesh,
         DimensionBounds, DimensionType, DimensionValue, DimensionVariable, Dropout, Error as CoreError, Placeholder,
-        ProgramBuilder as ArrayIrProgramBuilder, Random, RngBitGenerator, Shape, TypedProgram, ZeroOperation,
+        ProgramBuilder as ArrayIrProgramBuilder, RandomState, Shape, TypedProgram, ZeroOperation,
     };
     use ryft_mlir::Location;
 
@@ -238,7 +238,10 @@ mod tests {
     use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
-    use crate::{Array, ArrayConstant, Constant, LoweringOptions, Operation, ProgramLoweringExtension, Session};
+    use crate::{
+        Array, ArrayConstant, CompilationOptions, Constant, LoweringOptions, Operation, PlacementOptions,
+        ProgramLoweringExtension, Session, jit,
+    };
 
     use super::*;
 
@@ -248,10 +251,11 @@ mod tests {
         mesh: &DeviceMesh,
         algorithm: RandomAlgorithm,
         state_values: &[u64],
-    ) -> Result<(Array, CoreArray), Error> {
+    ) -> Result<(RandomState<Array>, RandomState<CoreArray>), Error> {
         let bytes = values_to_bytes(state_values);
         let state = replicated_array(session, mesh, DataType::U64, &[state_values.len()], bytes.as_slice());
-        Ok((state, CoreArray::from_elements(algorithm.state_type(), state_values)?))
+        let reference_state = CoreArray::from_elements(algorithm.state_type(), state_values)?;
+        Ok((RandomState::new(state), RandomState::new(reference_state)))
     }
 
     #[test]
@@ -548,12 +552,12 @@ mod tests {
             let (state, reference_state) = generator_states(&session, &mesh, algorithm, &state_values)?;
             for (data_type, dimensions) in outputs {
                 let output_type = ArrayType::new_static(data_type, dimensions);
-                let (device_advanced_state, device_bits) = state.rng_bit_generator(algorithm, &output_type)?;
+                let (device_advanced_state, device_bits) = state.clone().rng_bit_generator(algorithm, &output_type)?;
                 let (reference_advanced_state, reference_bits) =
-                    reference_state.rng_bit_generator(algorithm, &output_type)?;
+                    reference_state.clone().rng_bit_generator(algorithm, &output_type)?;
                 assert_eq!(
-                    device_advanced_state.copy_to_host_bytes()?,
-                    reference_advanced_state.logical_bytes(),
+                    device_advanced_state.value().copy_to_host_bytes()?,
+                    reference_advanced_state.value().logical_bytes(),
                     "{algorithm} state for {output_type}",
                 );
                 assert_eq!(
@@ -597,10 +601,11 @@ mod tests {
                     }
 
                     let output_type = ArrayType::new_static(data_type, dimensions);
-                    let (device_advanced_state, device_bits) = state.rng_bit_generator(algorithm, &output_type)?;
-                    let (_, reference_bits) = reference_state.rng_bit_generator(algorithm, &output_type)?;
+                    let (device_advanced_state, device_bits) =
+                        state.clone().rng_bit_generator(algorithm, &output_type)?;
+                    let (_, reference_bits) = reference_state.clone().rng_bit_generator(algorithm, &output_type)?;
                     assert_eq!(
-                        device_advanced_state.copy_to_host()?.elements::<u64>()?,
+                        device_advanced_state.value().copy_to_host()?.elements::<u64>()?,
                         expected_state,
                         "{algorithm} state for {output_type}",
                     );
@@ -621,12 +626,16 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let (state, reference_state) = generator_states(&session, &mesh, RandomAlgorithm::ThreeFry, &[11u64, 3])?;
+
         let (device_advanced_state, device_keys) = state.split_rng_key(2)?;
         let (reference_advanced_state, reference_keys) = reference_state.split_rng_key(2)?;
-        assert_eq!(device_advanced_state.copy_to_host_bytes()?, reference_advanced_state.logical_bytes());
         assert_eq!(
-            device_keys.iter().map(Array::copy_to_host_bytes).collect::<Result<Vec<_>, _>>()?,
-            reference_keys.iter().map(CoreArray::logical_bytes).collect::<Vec<_>>(),
+            device_advanced_state.value().copy_to_host_bytes()?,
+            reference_advanced_state.value().logical_bytes(),
+        );
+        assert_eq!(
+            device_keys.iter().map(|key| key.value().copy_to_host_bytes()).collect::<Result<Vec<_>, _>>()?,
+            reference_keys.iter().map(|key| key.value().logical_bytes()).collect::<Vec<_>>(),
         );
         Ok(())
     }
@@ -641,16 +650,39 @@ mod tests {
         let (state, reference_state) = generator_states(&session, &mesh, RandomAlgorithm::ThreeFry, &[11u64, 3])?;
         for data_type in [DataType::F32, DataType::BF16, DataType::F16] {
             let sample_type = ArrayType::new_static(data_type, [8]);
-            let (device_advanced_state, device_samples) = state.random_uniform(&sample_type)?;
-            let (reference_advanced_state, reference_samples) = reference_state.random_uniform(&sample_type)?;
+            let (device_advanced_state, device_samples) = state.clone().random_uniform(&sample_type)?;
+            let (reference_advanced_state, reference_samples) = reference_state.clone().random_uniform(&sample_type)?;
             assert_eq!(device_samples.data_type(), data_type);
             assert_eq!(device_samples.copy_to_host_bytes()?, reference_samples.logical_bytes(), "{data_type}");
             assert_eq!(
-                device_advanced_state.copy_to_host_bytes()?,
-                reference_advanced_state.logical_bytes(),
+                device_advanced_state.value().copy_to_host_bytes()?,
+                reference_advanced_state.value().logical_bytes(),
                 "{data_type}",
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_random_uniform_threads_state_across_jit_executions() -> Result<(), Error> {
+        let session = Session::builder().client(execution_client()).build()?;
+        let sample_type = ArrayType::new_static(DataType::F32, [5]);
+        let draw = jit::<(), RandomState<ArrayType>, (RandomState<ArrayType>, ArrayType), _>(
+            |(), state| Ok(state.random_uniform(&sample_type)?),
+            &session,
+            CompilationOptions::new(session.mesh([])?),
+        );
+
+        let reference_state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 42)?;
+        let state = session.place(reference_state.clone(), PlacementOptions::default())?;
+        let (state, first) = draw.execute((), state)?;
+        let (state, second) = draw.execute((), state)?;
+
+        let (reference_state, reference_first) = reference_state.random_uniform(&sample_type)?;
+        let (reference_state, reference_second) = reference_state.random_uniform(&sample_type)?;
+        assert_eq!(first.copy_to_host_bytes()?, reference_first.logical_bytes());
+        assert_eq!(second.copy_to_host_bytes()?, reference_second.logical_bytes());
+        assert_eq!(state.value().copy_to_host_bytes()?, reference_state.value().logical_bytes());
         Ok(())
     }
 
@@ -666,12 +698,12 @@ mod tests {
             [(DataType::F32, 8, 1e-5f64), (DataType::C64, 16, 1e-5), (DataType::C128, 16, 1e-12)]
         {
             let sample_type = ArrayType::new_static(data_type, [8]);
-            let (device_advanced_state, device_samples) = state.random_normal(&sample_type)?;
-            let (reference_advanced_state, reference_samples) = reference_state.random_normal(&sample_type)?;
+            let (device_advanced_state, device_samples) = state.clone().random_normal(&sample_type)?;
+            let (reference_advanced_state, reference_samples) = reference_state.clone().random_normal(&sample_type)?;
             assert_eq!(device_samples.data_type(), data_type);
             assert_eq!(
-                device_advanced_state.copy_to_host_bytes()?,
-                reference_advanced_state.logical_bytes(),
+                device_advanced_state.value().copy_to_host_bytes()?,
+                reference_advanced_state.value().logical_bytes(),
                 "{data_type}",
             );
             let device_bytes = device_samples.copy_to_host_bytes()?;
@@ -712,7 +744,10 @@ mod tests {
         let (reference_advanced_state, reference_samples) = reference_state.random_categorical(&reference_logits, 0)?;
         assert_eq!(device_samples.copy_to_host()?.elements::<i32>()?, vec![1]);
         assert_eq!(device_samples.copy_to_host_bytes()?, reference_samples.logical_bytes());
-        assert_eq!(device_advanced_state.copy_to_host_bytes()?, reference_advanced_state.logical_bytes());
+        assert_eq!(
+            device_advanced_state.value().copy_to_host_bytes()?,
+            reference_advanced_state.value().logical_bytes(),
+        );
         Ok(())
     }
 
@@ -734,16 +769,16 @@ mod tests {
                 let logits =
                     replicated_array(&session, &mesh, data_type, &[2, 3], reference_logits.logical_bytes().as_slice());
                 let (device_advanced_state, device_samples) =
-                    state.random_categorical_with_mode(&logits, -1, CategoricalSamplingMode::HighPrecision)?;
-                let (reference_advanced_state, _) = reference_state.random_categorical_with_mode(
+                    state.clone().random_categorical_with_mode(&logits, -1, CategoricalSamplingMode::HighPrecision)?;
+                let (reference_advanced_state, _) = reference_state.clone().random_categorical_with_mode(
                     &reference_logits,
                     -1,
                     CategoricalSamplingMode::HighPrecision,
                 )?;
                 assert_eq!(device_samples.copy_to_host()?.elements::<i32>()?, vec![1, 2], "{algorithm} {data_type}");
                 assert_eq!(
-                    device_advanced_state.copy_to_host_bytes()?,
-                    reference_advanced_state.logical_bytes(),
+                    device_advanced_state.value().copy_to_host_bytes()?,
+                    reference_advanced_state.value().logical_bytes(),
                     "{algorithm} {data_type}",
                 );
             }
@@ -755,7 +790,7 @@ mod tests {
         for (mode, expected) in
             [(CategoricalSamplingMode::LowPrecision, 1i32), (CategoricalSamplingMode::HighPrecision, 0)]
         {
-            let (_, samples) = state.random_categorical_with_mode(&logits, 0, mode)?;
+            let (_, samples) = state.clone().random_categorical_with_mode(&logits, 0, mode)?;
             assert_eq!(samples.copy_to_host()?.elements::<i32>()?, vec![expected], "{mode:?}");
         }
         Ok(())
@@ -854,7 +889,7 @@ mod tests {
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(input_type.clone().into());
         let odd_input = builder.add_input(ArrayType::new_static(DataType::F64, [3, 5]).into());
-        let state = builder.add_instruction(ZeroOperation::new(state_type.clone()), Vec::new(), Vec::new(), None)?[0];
+        let state = builder.add_instruction(ZeroOperation::new(state_type), Vec::new(), Vec::new(), None)?[0];
         let outputs = builder
             .add_instruction(DropoutOperation::new(0.5, Axes::default()), Vec::new(), vec![input, state], None)?
             .to_vec();
@@ -872,20 +907,23 @@ mod tests {
             vec![Placeholder; 2],
             vec![Placeholder; 4],
         )?;
+
         let odd_values = (0..15).map(|value| f64::from(value) + 0.5).collect::<Vec<_>>();
         let odd_output = CoreArray::from_elements(ArrayType::new_static(DataType::F64, [3, 5]), &odd_values)?
             .dropout(0.5, None)?
             .0;
         let input = CoreArray::from_elements(input_type, &values)?;
-        let (output, advanced_state) = input.dropout(0.5, Some(&CoreArray::from_elements(state_type, &[0u64; 3])?))?;
+        let state = RandomState::from_seed(RandomAlgorithm::Philox, 0)?;
+        let (output, advanced_state) = input.dropout(0.5, Some(state))?;
         let (broadcast, _) = input.dropout_with_broadcast_axes(0.25, [0], None)?;
         let advanced_state = advanced_state
-            .map(|state| state.elements::<u64>())
+            .map(|state| state.value().elements::<u64>())
             .transpose()?
             .unwrap_or_default()
             .into_iter()
             .map(|value| value as f64)
             .collect();
+
         assert_eq!(
             execute_mixed_program(
                 execution_client(),
@@ -917,12 +955,13 @@ mod tests {
         let input = replicated_array(&session, &mesh, DataType::F32, &[6], values_to_bytes(&values).as_slice());
         let reference_input = CoreArray::from_elements(ArrayType::new_static(DataType::F32, [6]), &values)?;
         for rate in [0.0, 0.5, 1.0] {
-            let (output, advanced_state) = input.dropout(rate, Some(&state))?;
-            let (reference_output, reference_advanced_state) = reference_input.dropout(rate, Some(&reference_state))?;
+            let (output, advanced_state) = input.dropout(rate, Some(state.clone()))?;
+            let (reference_output, reference_advanced_state) =
+                reference_input.dropout(rate, Some(reference_state.clone()))?;
             assert_eq!(output.copy_to_host_bytes()?, reference_output.logical_bytes(), "rate {rate}");
             assert_eq!(
-                advanced_state.map(|state| state.copy_to_host_bytes()).transpose()?,
-                reference_advanced_state.map(|state| state.logical_bytes()),
+                advanced_state.map(|state| state.value().copy_to_host_bytes()).transpose()?,
+                reference_advanced_state.map(|state| state.value().logical_bytes()),
                 "rate {rate}",
             );
         }

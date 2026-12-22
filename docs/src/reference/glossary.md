@@ -267,9 +267,9 @@ of the kernel. See [Using Kernels in Programs](../kernels/using-kernels-in-progr
 
 ## R
 
-**Random state.** An ordinary `u64` array from which every random draw starts. A draw returns the advanced state with
-its samples, and the same state always produces the same numbers, so each state serves exactly one draw or one split
-unless a program means to repeat its numbers. See [Random Numbers](../operations/random-numbers.md).
+**Random state.** A [`RandomState`](../api/ryft/struct.RandomState.html) holds a generator's key and counter in a `u64`
+array. A draw consumes the state and returns the advanced state with its samples. Split a state for independent draws or
+clone it before a draw to replay it. See [Random Numbers](../operations/random-numbers.md).
 
 **Reference.** A handle to mutable storage, held by an array IR value. Reading it returns a snapshot, and writing it
 changes what every later read through any handle to the same storage returns. Not to be confused with the reference
