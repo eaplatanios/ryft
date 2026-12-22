@@ -5,6 +5,7 @@ members = [
     "crates/ryft-core",
     "crates/ryft-cuda",
     "crates/ryft-checkpoints",
+    "crates/ryft-datasets",
     "crates/ryft-docs",
     "crates/ryft-kernels",
     "crates/ryft-macros",

@@ -1,0 +1,77 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-datasets.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-datasets.svg"
+)]
+
+//! Read and transform the examples of a dataset and compute statistics of them.
+//!
+//! A [`Dataset`] is a source of examples of any type. [`Dataset::iterate`] reads the examples of one shard in sequence,
+//! starting at the beginning or at a saved position. An [`IndexedDataset`] also has a known length and can load the
+//! example at any index. Vectors and slices of examples are datasets. To read examples from elsewhere,
+//! [implement the traits](datasets#implementing-a-dataset) for your own type.
+//!
+//! # Example
+//!
+//! Split four documents into words and keep the documents with at most three words:
+//!
+//! ```rust
+//! use ryft_datasets::{Dataset, DatasetIterator, ExampleStatistics, IndexedDataset};
+//!
+//! # fn main() -> Result<(), ryft_datasets::DatasetError> {
+//! # let directory = tempfile::tempdir().unwrap();
+//! # let path = directory.path().join("lengths.jsonl");
+//! let documents = vec!["a short one", "a document with many words", "short", "two words"];
+//! let examples = documents.map(|document| Ok(document.split(' ').collect::<Vec<_>>()));
+//!
+//! // Count the words of every document, or load the counts from an earlier run.
+//! let lengths = ExampleStatistics::load_or_compute(&path, "words", &examples, |words| Ok(words.len()))?;
+//! assert_eq!(*lengths, [3, 5, 1, 2]);
+//!
+//! let indices = (0..examples.len()).filter(|index| lengths[*index] <= 3);
+//! let examples = examples.select(indices)?;
+//!
+//! let mut iterator = examples.iterate(0, None)?;
+//! assert_eq!(iterator.next().transpose()?, Some(vec!["a", "short", "one"]));
+//!
+//! // Another iterator can continue from the same position.
+//! let mut resumed = examples.iterate(0, Some(iterator.position()))?;
+//! assert_eq!(resumed.next().transpose()?, Some(vec!["short"]));
+//! assert_eq!(iterator.next().transpose()?, Some(vec!["short"]));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Dataset::map`] splits a document each time it is read. The selection needs the word count of every document before
+//! it can tell how many remain. [`ExampleStatistics::load_or_compute`] counts the words on several threads and stores
+//! the counts in a file, so the next run can skip that work.
+//!
+//! # Adapters
+//!
+//! Each adapter wraps a dataset and computes its examples when they are read. The examples and lengths below show the
+//! result for a dataset with the examples `a`, `b` and `c`.
+//!
+//! | Function                          | Purpose                                  | Example                | Length |
+//! | --------------------------------- | ---------------------------------------- | ---------------------- | -----: |
+//! | [`Dataset::map`]                  | Transform each example                   | `f(a) f(b) f(c)`       |      3 |
+//! | [`IndexedDataset::select`]        | Filter, reorder or repeat examples       | `c a`                  |      2 |
+//! | [`IndexedDataset::expand`]        | Turn each example into zero or more      | `a₀ a₁ c₀`             |      3 |
+//! | [`IndexedDataset::concatenate`]   | Append another dataset                   | `a b c d`              |      4 |
+//!
+//! `map` works for every dataset, including an infinite one. The others need the length of their input.
+//!
+//! # Failures
+//!
+//! Reading an example returns a [`DatasetError`] if it cannot be loaded or a function passed to an adapter fails. Wrap
+//! your own errors with [`DatasetError::custom`]. No adapter skips a failed example. An iterator returns the error in
+//! place of the example, and the caller decides whether to continue with the next one.
+
+pub mod adapters;
+pub mod datasets;
+pub mod errors;
+pub mod statistics;
+
+pub use adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, MappedIterator, SelectedDataset};
+pub use datasets::{Dataset, DatasetIterator, IndexedDataset, IndexedIterator};
+pub use errors::{CustomDatasetError, DatasetError};
+pub use statistics::ExampleStatistics;
