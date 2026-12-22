@@ -4,7 +4,7 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-datasets.svg"
 )]
 
-//! Read, transform, and shuffle the examples of a dataset and compute statistics of them.
+//! Read, transform, shuffle, and batch the examples of a dataset and compute statistics of them.
 //!
 //! A [`Dataset`] is a source of examples of any type. [`Dataset::iterate`] reads the examples of one shard in sequence,
 //! starting at the beginning or at a saved position. An [`IndexedDataset`] also has a known length and can load the
@@ -66,6 +66,13 @@
 //! example index for any position from a seed and the epoch, without storing a permutation. Refer to the documentation
 //! of the [`orders`] module for more information.
 //!
+//! # Planning Batches
+//!
+//! A [`BatchPlanner`] assigns the examples to the rows of every training step before any of them is loaded.
+//! [`FixedPlanner`] places the same number of examples in each row. [`PackedPlanner`] packs examples of different sizes
+//! into rows with fixed capacities and balances the cost of the rows in a step. Refer to the documentation of the
+//! [`planners`] module for more information.
+//!
 //! # Failures
 //!
 //! Reading an example returns a [`DatasetError`] if it cannot be loaded or a function passed to an adapter fails. Wrap
@@ -76,10 +83,15 @@ pub mod adapters;
 pub mod datasets;
 pub mod errors;
 pub mod orders;
+pub mod planners;
 pub mod statistics;
 
 pub use adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, MappedIterator, SelectedDataset};
 pub use datasets::{Dataset, DatasetIterator, IndexedDataset, IndexedIterator};
 pub use errors::{CustomDatasetError, DatasetError};
 pub use orders::{EpochOrder, Order};
+pub use planners::{
+    BatchPlan, BatchPlanner, EpochPlan, ExampleSize, FixedEpochPlan, FixedPlanner, PackedEpochPlan, PackedPlanner,
+    RecordedEpochPlan, RecordedPlanner, Remainder,
+};
 pub use statistics::ExampleStatistics;
