@@ -214,9 +214,11 @@ fn lower_scaling<'b, 'c: 'b, 't: 'c>(
 pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array as CoreArray, Typed};
+    use ryft_core::{Array as CoreArray, ConvertElementType, MatrixNorm, MatrixNormKind, Typed};
 
-    use crate::OptimizedProgram;
+    use crate::sessions::tests::domain_mesh;
+    use crate::tests::{execution_client, replicated_array};
+    use crate::{Array, OptimizedProgram, Session};
 
     use super::*;
 
@@ -224,6 +226,18 @@ pub(crate) mod tests {
     pub(crate) fn test_array(shape: &[usize]) -> CoreArray {
         let elements = (1..=shape.iter().product()).map(|index| ((index * index) as f64).sin()).collect::<Vec<_>>();
         CoreArray::from_elements(ArrayType::new_static(DataType::F64, shape.to_vec()), &elements).unwrap()
+    }
+
+    /// Returns an XLA array with the data type and elements of `matrices`.
+    pub(crate) fn compiled_input(matrices: &CoreArray) -> Result<Array, Error> {
+        let client = execution_client();
+        Ok(replicated_array(
+            &Session::builder().client(client).build()?,
+            &domain_mesh(client, "x", 1),
+            matrices.r#type().data_type(),
+            &matrices.r#type().static_dimensions().unwrap(),
+            &matrices.logical_bytes(),
+        ))
     }
 
     /// Asserts that the elements of `actual` and `expected` differ by at most `tolerance`.
@@ -244,5 +258,30 @@ pub(crate) mod tests {
         for opcode in ["all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter"] {
             assert!(!names_opcode(opcode), "the optimized program contains a `{opcode}`");
         }
+    }
+
+    #[test]
+    fn test_matrix_norm_matches_reference_backend() -> Result<(), Error> {
+        for shape in [[2, 3, 5], [2, 5, 3]] {
+            for (data_type, tolerance) in [(DataType::F32, 5e-6), (DataType::F64, 1e-14)] {
+                let matrices = test_array(&shape).convert_element_type(data_type)?;
+                for kind in [
+                    MatrixNormKind::Frobenius,
+                    MatrixNormKind::One,
+                    MatrixNormKind::Infinity,
+                    MatrixNormKind::Spectral,
+                    MatrixNormKind::Nuclear,
+                ] {
+                    let norms = compiled_input(&matrices)?.matrix_norm(kind)?.copy_to_host()?;
+                    assert_eq!(norms.r#type().data_type(), data_type);
+                    assert_close(
+                        &norms.convert_element_type(DataType::F64)?,
+                        &matrices.matrix_norm(kind)?.convert_element_type(DataType::F64)?,
+                        tolerance,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

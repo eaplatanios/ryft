@@ -112,20 +112,9 @@ Products and Einsum](dot-products-and-einsum.md) covers [`dot`](../api/ryft/oper
 batching dimensions, and precision.
 
 The [linear algebra](../api/ryft/operations/linear_algebra/index.html) module works on the last two axes of its inputs
-and treats earlier axes as batches. [`triangle`](../api/ryft/trait.Triangle.html) keeps the lower or upper triangle of
-each matrix. [`triangular_solve`](../api/ryft/trait.TriangularSolve.html) solves $A X = B$ or $X A = B$ for $X$, where
-$A$ is triangular. [`cholesky`](../api/ryft/trait.Cholesky.html) factors a symmetric positive definite matrix as
-$A = L L^\top$, where $L$ is lower triangular, and fills the lower triangle of $L$ with `NaN` when $A$ is not positive
-definite. [`qr`](../api/ryft/trait.Qr.html) factors a matrix of any shape as $A = Q R$, where $Q$ has orthonormal
-columns and $R$ is upper triangular.
-[`hermitian_eigendecomposition`](../api/ryft/trait.HermitianEigendecomposition.html) factors a symmetric matrix as
-$A = V \operatorname{diag}(w) V^\top$, where $w$ holds the eigenvalues in ascending order and the columns of $V$ are
-orthonormal eigenvectors, and `hermitian_eigenvalues` returns only $w$. JAX calls these functions `eigh` and `eigvalsh`.
-With the current XLA build, compiled programs compute `F64` eigenvectors, and eigenvalues that are close together, only
-to about the precision of `F32`. [`singular_value_decomposition`](../api/ryft/trait.SingularValueDecomposition.html)
-factors a matrix of any shape as $A = U \operatorname{diag}(s) V^\top$, where $s$ holds the non-negative singular values
-in descending order and the columns of $U$ and $V$ are orthonormal. It returns $V^\top$ rather than $V$, and
-`singular_values` returns only $s$. Solves and factorizations accept `F32` and `F64` matrices with static shapes.
+and treats earlier axes as batches. It solves triangular systems, and computes Cholesky, QR, symmetric eigenvalue and
+singular value decompositions as well as matrix norms. [Linear Algebra](linear-algebra.md) covers these functions, their
+requirements and their differences from JAX.
 
 ### Shape Manipulation
 
@@ -194,7 +183,7 @@ Support](../reference/platform-support.md) lists which platforms and modes have 
 | Elementwise Math | [arithmetic](../api/ryft/operations/arithmetic/index.html), [exponential](../api/ryft/operations/exponential/index.html), [trigonometric](../api/ryft/operations/trigonometric/index.html), [special](../api/ryft/operations/special/index.html), [rounding](../api/ryft/operations/rounding/index.html), [extrema](../api/ryft/operations/extrema/index.html), [complex](../api/ryft/operations/complex/index.html) | This page |
 | Comparison and Selection | [comparisons](../api/ryft/operations/comparisons/index.html), [logical](../api/ryft/operations/logical/index.html), [control flow](../api/ryft/operations/control_flow/index.html) | [Control Flow](control-flow.md) |
 | Reductions and Scans | [reductions](../api/ryft/operations/reductions/index.html), [cumulative](../api/ryft/operations/cumulative/index.html), [sorting](../api/ryft/operations/sorting/index.html), [softmax](../api/ryft/operations/softmax/index.html) | This page |
-| Linear Algebra | [dot](../api/ryft/operations/dot/index.html), [einsum](../api/ryft/operations/einsum/index.html), [linear algebra](../api/ryft/operations/linear_algebra/index.html), [attention](../api/ryft/operations/attention/index.html) | [Dot Products and Einsum](dot-products-and-einsum.md) |
+| Linear Algebra | [dot](../api/ryft/operations/dot/index.html), [einsum](../api/ryft/operations/einsum/index.html), [linear algebra](../api/ryft/operations/linear_algebra/index.html), [attention](../api/ryft/operations/attention/index.html) | [Dot Products and Einsum](dot-products-and-einsum.md), [Linear Algebra](linear-algebra.md) |
 | Shapes | [manipulation](../api/ryft/operations/manipulation/index.html) | [Indexing and Manipulation](../arrays/indexing-and-manipulation.md) |
 | Constants and Data Types | [constants](../api/ryft/operations/constants/index.html), [quantization](../api/ryft/operations/quantization/index.html) | [Low Precision Arithmetic](low-precision-arithmetic.md) |
 | Randomness | [random](../api/ryft/operations/random/index.html) | [Random Numbers](random-numbers.md) |

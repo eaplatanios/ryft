@@ -168,9 +168,9 @@ mod tests {
     };
 
     use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
-    use crate::operations::linear_algebra::tests::{assert_close, assert_no_collectives, test_array};
-    use crate::sessions::tests::{domain_mesh, two_device_mesh};
-    use crate::tests::{cpu_client, execution_client, replicated_array};
+    use crate::operations::linear_algebra::tests::{assert_close, assert_no_collectives, compiled_input, test_array};
+    use crate::sessions::tests::two_device_mesh;
+    use crate::tests::cpu_client;
     use crate::{
         Array, ArrayCompilationTracer, ArrayConstant, CompilationOptions, CompiledFunction, LoweringOptions,
         ProgramLoweringExtension, Session, compile,
@@ -187,15 +187,7 @@ mod tests {
     /// Returns the eigenvalues and eigenvectors of `matrices` that XLA computes in the data type of `matrices` from
     /// their lower triangles, converted to `f64`.
     fn compiled_decomposition(matrices: &CoreArray) -> Result<(CoreArray, CoreArray), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let matrices = replicated_array(
-            &session,
-            &domain_mesh(client, "x", 1),
-            matrices.r#type().data_type(),
-            &matrices.r#type().static_dimensions().unwrap(),
-            &matrices.logical_bytes(),
-        );
+        let matrices = compiled_input(matrices)?;
         let to_host = |output: Array| Ok::<_, Error>(output.copy_to_host()?.convert_element_type(DataType::F64)?);
         let (eigenvalues, eigenvectors) = matrices.hermitian_eigendecomposition_from_lower_triangle()?;
         let (eigenvalues, eigenvectors) = (to_host(eigenvalues)?, to_host(eigenvectors)?);

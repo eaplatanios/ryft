@@ -156,7 +156,7 @@ mod tests {
     };
 
     use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
-    use crate::operations::linear_algebra::tests::{assert_close, assert_no_collectives, test_array};
+    use crate::operations::linear_algebra::tests::{assert_close, assert_no_collectives, compiled_input, test_array};
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array};
     use crate::{
@@ -168,16 +168,7 @@ mod tests {
 
     /// Returns the factors of `matrices` that XLA computes in the data type of `matrices`, converted to `f64`.
     fn compiled_factors(matrices: &CoreArray, factors: FactorKind) -> Result<(CoreArray, CoreArray), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let matrices = replicated_array(
-            &session,
-            &domain_mesh(client, "x", 1),
-            matrices.r#type().data_type(),
-            &matrices.r#type().static_dimensions().unwrap(),
-            &matrices.logical_bytes(),
-        );
-        let (q, r) = matrices.qr(factors)?;
+        let (q, r) = compiled_input(matrices)?.qr(factors)?;
         let to_host = |factor: Array| Ok::<_, Error>(factor.copy_to_host()?.convert_element_type(DataType::F64)?);
         Ok((to_host(q)?, to_host(r)?))
     }

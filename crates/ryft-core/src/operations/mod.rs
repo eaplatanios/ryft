@@ -156,10 +156,11 @@ pub use extrema::{
 };
 pub use linear_algebra::{
     CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation, FactorKind, HERMITIAN_EIGENDECOMPOSITION_OPERATION_NAME,
-    HermitianEigendecomposition, HermitianEigendecompositionOperation, LinearAlgebraOperations, QR_OPERATION_NAME, Qr,
-    QrOperation, SINGULAR_VALUE_DECOMPOSITION_OPERATION_NAME, SingularValueDecomposition,
-    SingularValueDecompositionOperation, TRIANGULAR_SOLVE_OPERATION_NAME, Triangle, TriangleKind, TriangularSolve,
-    TriangularSolveOperation, TriangularSolveOptions, TriangularSolveSide, TriangularSolveTransposition,
+    HermitianEigendecomposition, HermitianEigendecompositionOperation, LinearAlgebraOperations, MatrixNorm,
+    MatrixNormKind, QR_OPERATION_NAME, Qr, QrOperation, SINGULAR_VALUE_DECOMPOSITION_OPERATION_NAME,
+    SingularValueDecomposition, SingularValueDecompositionOperation, TRIANGULAR_SOLVE_OPERATION_NAME, Triangle,
+    TriangleKind, TriangularSolve, TriangularSolveOperation, TriangularSolveOptions, TriangularSolveSide,
+    TriangularSolveTransposition,
 };
 pub use logical::{
     AND_OPERATION_NAME, And, AndOperation, LogicalOperations, NOT_OPERATION_NAME, Not, NotOperation, OR_OPERATION_NAME,

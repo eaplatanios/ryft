@@ -344,24 +344,12 @@ mod tests {
         Array as CoreArray, ConvertElementType, MeshAxisType, Sharding, ShardingDimension, SingularValueDecomposition,
     };
 
-    use crate::operations::linear_algebra::tests::{assert_close, assert_no_collectives, test_array};
-    use crate::sessions::tests::{domain_mesh, two_device_mesh};
-    use crate::tests::{cpu_client, execution_client, replicated_array};
+    use crate::operations::linear_algebra::tests::{assert_close, assert_no_collectives, compiled_input, test_array};
+    use crate::sessions::tests::two_device_mesh;
+    use crate::tests::cpu_client;
     use crate::{Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, compile};
 
     use super::*;
-
-    /// Returns an XLA array with the data type and elements of `matrices`.
-    fn compiled_input(matrices: &CoreArray) -> Result<Array, Error> {
-        let client = execution_client();
-        Ok(replicated_array(
-            &Session::builder().client(client).build()?,
-            &domain_mesh(client, "x", 1),
-            matrices.r#type().data_type(),
-            &matrices.r#type().static_dimensions().unwrap(),
-            &matrices.logical_bytes(),
-        ))
-    }
 
     /// Returns the outputs of the decomposition of `matrices` that XLA computes in the data type of `matrices`,
     /// converted to `f64`.

@@ -12,6 +12,8 @@
 //!     the eigenvectors of symmetric or Hermitian matrices.
 //!   - **Singular Value Decomposition:** [`SingularValueDecomposition`] computes the singular values and, optionally,
 //!     the singular vectors of matrices of any shape.
+//!   - **Matrix Norms:** [`MatrixNorm`] computes the Frobenius, induced 1, induced infinity, spectral and nuclear
+//!     norms of matrices of any shape.
 //!
 //! Matrix products are contractions, and are supported via [`Dot`] and [`Einsum`](crate::Einsum).
 //!
@@ -42,6 +44,7 @@ use crate::programs::{ProgramError, TypeError, Value};
 
 pub mod cholesky;
 pub mod hermitian_eigendecomposition;
+pub mod matrix_norm;
 pub mod qr;
 pub mod singular_value_decomposition;
 pub mod triangle;
@@ -51,6 +54,7 @@ pub use cholesky::{CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation};
 pub use hermitian_eigendecomposition::{
     HERMITIAN_EIGENDECOMPOSITION_OPERATION_NAME, HermitianEigendecomposition, HermitianEigendecompositionOperation,
 };
+pub use matrix_norm::{MatrixNorm, MatrixNormKind};
 pub use qr::{FactorKind, QR_OPERATION_NAME, Qr, QrOperation};
 pub use singular_value_decomposition::{
     SINGULAR_VALUE_DECOMPOSITION_OPERATION_NAME, SingularValueDecomposition, SingularValueDecompositionOperation,
@@ -62,8 +66,8 @@ pub use triangular_solve::{
 };
 
 /// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`], [`Cholesky`], [`Qr`],
-/// [`HermitianEigendecomposition`] and [`SingularValueDecomposition`]. It is implemented automatically for every type
-/// that implements all of its members.
+/// [`HermitianEigendecomposition`], [`SingularValueDecomposition`] and [`MatrixNorm`]. It is implemented automatically
+/// for every type that implements all of its members.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this bundle for [`ArrayType`] and array IR values implement it for
@@ -76,6 +80,7 @@ pub trait LinearAlgebraOperations<T = <Self as Capability>::Universe>:
     + Qr<T>
     + HermitianEigendecomposition<T>
     + SingularValueDecomposition<T>
+    + MatrixNorm<T>
 {
 }
 
@@ -86,16 +91,15 @@ impl<
         + Cholesky<T>
         + Qr<T>
         + HermitianEigendecomposition<T>
-        + SingularValueDecomposition<T>,
+        + SingularValueDecomposition<T>
+        + MatrixNorm<T>,
 > LinearAlgebraOperations<T> for V
 {
 }
 
-/// Validates that `type` describes matrices that the linear algebra operation `operation_name` supports, and returns
-/// their numbers of rows and columns. Matrices need `f32` or `f64` elements and static extents. Both matrix axes must
-/// be replicated, because the elements of a matrix depend on each other across both axes, while batch axes may have any
-/// placement. Inputs with reduction state are rejected.
-fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usize, usize), TypeError> {
+/// Validates that `type` describes matrices with `f32` or `f64` elements and static extents, and returns their numbers
+/// of rows and columns. Diagnostics refer to the linear algebra operation `operation_name`.
+fn validate_matrix_extents(operation_name: &str, r#type: &ArrayType) -> Result<(usize, usize), TypeError> {
     let data_type = r#type.data_type();
     if !matches!(data_type, DataType::F32 | DataType::F64) {
         return Err(TypeError::invalid(format!(
@@ -109,14 +113,23 @@ fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usi
         )));
     };
 
-    let [batch_dimensions @ .., rows, columns] = shape.dimensions() else {
+    let [.., rows, columns] = shape.dimensions() else {
         return Err(TypeError::invalid(format!(
             "`{operation_name}` inputs must have at least 2 dimensions but got an input of type `{type}`",
         )));
     };
 
+    Ok((*rows, *columns))
+}
+
+/// Validates that `type` describes matrices that the linear algebra operation `operation_name` supports, and returns
+/// their numbers of rows and columns. In addition to the requirements of [`validate_matrix_extents`], both matrix axes
+/// must be replicated, because the elements of a matrix depend on each other across both axes, while batch axes may
+/// have any placement. Inputs with reduction state are rejected.
+fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usize, usize), TypeError> {
+    let (rows, columns) = validate_matrix_extents(operation_name, r#type)?;
     if let Some(sharding) = r#type.sharding() {
-        let matrix_dimensions = &sharding.dimensions()[batch_dimensions.len()..];
+        let matrix_dimensions = &sharding.dimensions()[(r#type.rank() - 2)..];
         if matrix_dimensions.iter().any(|dimension| *dimension != ShardingDimension::Replicated) {
             return Err(TypeError::invalid(format!(
                 "`{operation_name}` requires replicated matrix axes but got an input of type `{type}`",
@@ -130,7 +143,7 @@ fn validate_matrix_type(operation_name: &str, r#type: &ArrayType) -> Result<(usi
         }
     }
 
-    Ok((*rows, *columns))
+    Ok((rows, columns))
 }
 
 /// Validates that `type` describes square matrices that the linear algebra operation `operation_name` supports,

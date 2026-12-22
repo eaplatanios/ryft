@@ -585,6 +585,40 @@ expected-output = "dot_products/precision_xla_output.txt"
 shown-in = ["operations/dot-products-and-einsum.md"]
 
 [[cases]]
+id = "linear-algebra-reference"
+owner = "guide"
+backend = "reference"
+sources = [
+  "linear_algebra/reference.rs:imports",
+  "linear_algebra/functions.rs:imports",
+  "linear_algebra/functions.rs:fit",
+  "linear_algebra/functions.rs:approximate",
+  "linear_algebra/reference.rs:main",
+]
+dependencies = "reference"
+group = "host"
+check = "run"
+expected-output = "linear_algebra/output.txt"
+shown-in = ["operations/linear-algebra.md"]
+
+[[cases]]
+id = "linear-algebra-xla"
+owner = "guide"
+backend = "xla"
+sources = [
+  "linear_algebra/xla.rs:imports",
+  "linear_algebra/functions.rs:imports",
+  "linear_algebra/functions.rs:fit",
+  "linear_algebra/functions.rs:approximate",
+  "linear_algebra/xla.rs:main",
+]
+dependencies = "xla"
+group = "xla-cpu"
+check = "run"
+expected-output = "linear_algebra/output.txt"
+shown-in = ["operations/linear-algebra.md"]
+
+[[cases]]
 id = "low-precision-reference"
 owner = "guide"
 backend = "reference"
