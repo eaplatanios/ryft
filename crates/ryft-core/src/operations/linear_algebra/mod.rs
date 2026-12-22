@@ -6,6 +6,8 @@
 //!   - **Triangular Solves:** [`TriangularSolve`] solves linear systems whose coefficients are triangular matrices.
 //!   - **Cholesky Decomposition:** [`Cholesky`] factors symmetric or Hermitian positive definite matrices into a lower
 //!     triangular matrix and its conjugate transpose.
+//!   - **QR Decomposition:** [`Qr`] factors matrices of any shape into a matrix with orthonormal columns and an upper
+//!     triangular matrix.
 //!
 //! Matrix products are contractions, and are supported via [`Dot`] and [`Einsum`](crate::Einsum).
 //!
@@ -35,28 +37,30 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::programs::{ProgramError, TypeError, Value};
 
 pub mod cholesky;
+pub mod qr;
 pub mod triangle;
 pub mod triangular_solve;
 
 pub use cholesky::{CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation};
+pub use qr::{FactorKind, QR_OPERATION_NAME, Qr, QrOperation};
 pub use triangle::{Triangle, TriangleKind};
 pub use triangular_solve::{
     TRIANGULAR_SOLVE_OPERATION_NAME, TriangularSolve, TriangularSolveOperation, TriangularSolveOptions,
     TriangularSolveSide, TriangularSolveTransposition,
 };
 
-/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`] and [`Cholesky`]. It is implemented
-/// automatically for every type that implements all of its members.
+/// Group of the linear algebra capabilities [`Triangle`], [`TriangularSolve`], [`Cholesky`] and [`Qr`]. It is
+/// implemented automatically for every type that implements all of its members.
 ///
 /// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
 /// values implement this bundle for [`ArrayType`] and array IR values implement it for
 /// [`ArrayIrType`](crate::ArrayIrType).
 pub trait LinearAlgebraOperations<T = <Self as Capability>::Universe>:
-    Capability + Triangle<T> + TriangularSolve<T> + Cholesky<T>
+    Capability + Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T>
 {
 }
 
-impl<T, V: Triangle<T> + TriangularSolve<T> + Cholesky<T>> LinearAlgebraOperations<T> for V {}
+impl<T, V: Triangle<T> + TriangularSolve<T> + Cholesky<T> + Qr<T>> LinearAlgebraOperations<T> for V {}
 
 /// Validates that `type` describes matrices that the linear algebra operation `operation_name` supports, and returns
 /// their numbers of rows and columns. Matrices need `f32` or `f64` elements and static extents. Both matrix axes must

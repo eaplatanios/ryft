@@ -24,8 +24,8 @@ use ryft_core::{
     Operation as CoreOperation, OperationProvider, OrOperation, PadOperation, ParallelAllGatherOperation,
     ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation,
     ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation, ParallelVaryOperation,
-    PlaceOperation, PowOperation, PrintOperation, ProgramError, RaggedDotOperation, RealOperation, ReduceOperation,
-    ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessOperation,
+    PlaceOperation, PowOperation, PrintOperation, ProgramError, QrOperation, RaggedDotOperation, RealOperation,
+    ReduceOperation, ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessOperation,
     ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
     ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RemOperation, RematerializeOperation,
     ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation, RsqrtOperation,
@@ -485,7 +485,7 @@ impl Operation {
                 // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
                 Ok(())
             }
-            Self::Array(ArrayOperation::TriangularSolve(_) | ArrayOperation::Cholesky(_)) => {
+            Self::Array(ArrayOperation::TriangularSolve(_) | ArrayOperation::Cholesky(_) | ArrayOperation::Qr(_)) => {
                 // Type inference rejects dynamic extents, so no input of these operations has physical padding.
                 Ok(())
             }
@@ -1021,6 +1021,7 @@ impl_from_for_array_operation!(RaggedDotOperation);
 impl_from_for_array_operation!(ScaledDotOperation);
 impl_from_for_array_operation!(TriangularSolveOperation);
 impl_from_for_array_operation!(CholeskyOperation);
+impl_from_for_array_operation!(QrOperation);
 impl_from_for_array_operation!(AxisIndexOperation);
 impl_from_for_array_operation!(ParallelReduceOperation);
 impl_from_for_array_operation!(ParallelVaryOperation);
@@ -1123,6 +1124,7 @@ where
             Self::ScaledDot(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::TriangularSolve(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Cholesky(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Qr(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::AxisIndex(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelReduce(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelVary(operation) => operation.lower(context, input_values, input_types, output_types),
@@ -1549,10 +1551,10 @@ mod tests {
         DimensionFromScalarOperation, DimensionOperation, DimensionOperations, DimensionType, DimensionValue,
         DimensionVariable, DivOperation, DomainTracingContext, DotDimensionNumbers, DotsSavable,
         DynamicBroadcastOperation, EffectClass, EffectClasses, EmptyRegionDriver, ErasedOperation, Exp,
-        ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log, LogicalMesh, MaybeZero, Memory, MeshAxis,
-        MeshAxisType, Operation as CoreOperation, OperationPayloadProjection, OrOperation, PRINT_OPERATION_NAME,
-        ParallelReduce, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder, ProgramError,
-        ProjectedContext, RAGGED_DOT_OPERATION_NAME, REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME,
+        ExternalReferenceBinding, FactorKind, FlatProgram, LiftedCustomRules, Log, LogicalMesh, MaybeZero, Memory,
+        MeshAxis, MeshAxisType, Operation as CoreOperation, OperationPayloadProjection, OrOperation,
+        PRINT_OPERATION_NAME, ParallelReduce, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder,
+        ProgramError, ProjectedContext, RAGGED_DOT_OPERATION_NAME, REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME,
         RNG_BIT_GENERATOR_OPERATION_NAME, RaggedDotDimensionNumbers, RandomAlgorithm, ReductionKind,
         ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceDischargeResult,
         ReferenceDischargeTarget, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation,
@@ -2524,6 +2526,10 @@ mod tests {
             Ok(()),
         );
         assert_eq!(Operation::from(CholeskyOperation).validate_data_derived_dimension_use(), Ok(()));
+        assert_eq!(
+            Operation::from(QrOperation::new(FactorKind::Reduced)).validate_data_derived_dimension_use(),
+            Ok(()),
+        );
         assert_eq!(
             Operation::Array(ArrayOperation::RngBitGenerator(RngBitGeneratorOperation::new(
                 RandomAlgorithm::ThreeFry,

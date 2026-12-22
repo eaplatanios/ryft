@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   with derivative and batching rules.
 - Added `Cholesky` and `CholeskyOperation` for factoring batches of symmetric positive definite `f32` and `f64`
   matrices, with derivative and batching rules.
-- Added the `LinearAlgebraOperations` bundle which bundles together `Triangle`, `TriangularSolve` and `Cholesky`,
+- Added `Qr`, `QrOperation` and `FactorKind` for the reduced and full QR decompositions of batches of `f32` and `f64`
+  matrices with any shape, with derivative and batching rules.
+- Added the `LinearAlgebraOperations` bundle which bundles together `Triangle`, `TriangularSolve`, `Cholesky` and `Qr`,
   and which `ArrayOperations` includes.
 
 ## [0.0.4] - 2026-12-21

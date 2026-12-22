@@ -33,7 +33,7 @@ use crate::operations::{
     MulOperation, NegOperation, NotOperation, OneLikeOperation, OneOperation, OrOperation, PadOperation,
     ParallelAllGatherOperation, ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation,
     ParallelPermuteOperation, ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation,
-    ParallelVaryOperation, Place, PlaceOperation, Placed, PowOperation, Print, PrintOperation,
+    ParallelVaryOperation, Place, PlaceOperation, Placed, PowOperation, Print, PrintOperation, QrOperation,
     REMATERIALIZE_OPERATION_NAME, RaggedDotOperation, RealOperation, ReduceOperation, ReducePrecisionOperation,
     ReductionOperations, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation,
     ReferenceNewOperation, ReferenceOperations, ReferenceReadOperation, ReferenceSwapOperation,
@@ -122,6 +122,7 @@ pub enum ArrayOperation<V: Value<Type = ArrayType>> {
     ScaledDot(ScaledDotOperation),
     TriangularSolve(TriangularSolveOperation),
     Cholesky(CholeskyOperation),
+    Qr(QrOperation),
     #[ryft(collective, lockstep)]
     AxisIndex(AxisIndexOperation),
     #[ryft(collective, lockstep)]
@@ -308,6 +309,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             Self::TriangularSolve(inner) => SerializedArrayOperation::TriangularSolve(*inner),
             Self::Cholesky(_) => SerializedArrayOperation::Cholesky,
+            Self::Qr(inner) => SerializedArrayOperation::Qr(*inner),
             Self::AxisIndex(inner) => {
                 validate_encoded_collective(&[inner.axis_name()], None, inner.mesh(), encoder)?;
                 SerializedArrayOperation::AxisIndex(inner.clone())
@@ -546,6 +548,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             SerializedArrayOperation::TriangularSolve(operation) => Self::TriangularSolve(operation),
             SerializedArrayOperation::Cholesky => Self::Cholesky(CholeskyOperation),
+            SerializedArrayOperation::Qr(operation) => Self::Qr(operation),
             SerializedArrayOperation::AxisIndex(operation) => {
                 validate_decoded_collective(1, None, operation.mesh(), decoder)?;
                 Self::AxisIndex(operation)
@@ -768,6 +771,7 @@ pub enum SerializedArrayOperation {
     ScaledDot(Box<ScaledDotOperation>),
     TriangularSolve(TriangularSolveOperation),
     Cholesky,
+    Qr(QrOperation),
     AxisIndex(AxisIndexOperation),
     ParallelReduce(Box<ParallelReduceOperation>),
     ParallelVary(ParallelVaryOperation),
@@ -2135,11 +2139,11 @@ mod tests {
         CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, CumulativeKind, CustomRuleDefinition,
         CustomRuleRegistration, DimensionAddOperation, DimensionFromScalarOperation, DimensionMulOperation,
         DimensionSizeOperation, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotPrecision,
-        DynamicBroadcastOperation, DynamicReshapeOperation, GatherDimensionNumbers, MulOperation, NamedComposite,
-        ParallelAllGatherOutputVariance, ParallelCastTarget, RaggedDotDimensionNumbers, RandomAlgorithm,
-        ReduceOperation, ReductionKind, RematerializationOptimizationBarrier, RoundingMethod, ScanOperation,
-        ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance, TriangleKind,
-        TriangularSolveOptions, WhileOperation, ZeroOperation,
+        DynamicBroadcastOperation, DynamicReshapeOperation, FactorKind, GatherDimensionNumbers, MulOperation,
+        NamedComposite, ParallelAllGatherOutputVariance, ParallelCastTarget, RaggedDotDimensionNumbers,
+        RandomAlgorithm, ReduceOperation, ReductionKind, RematerializationOptimizationBarrier, RoundingMethod,
+        ScanOperation, ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance,
+        TriangleKind, TriangularSolveOptions, WhileOperation, ZeroOperation,
     };
     use crate::parameters::Placeholder;
     use crate::partial::{PartialEvaluationContext, PartialValue, ResidualPolicyReference};
@@ -2500,6 +2504,10 @@ mod tests {
                 }),
             ),
             (ArrayOperation::Cholesky(CholeskyOperation), serde_json::json!("Cholesky")),
+            (
+                ArrayOperation::Qr(QrOperation::new(FactorKind::Reduced)),
+                serde_json::json!({ "Qr": { "factors": "Reduced" } }),
+            ),
             (
                 ArrayOperation::AxisIndex(AxisIndexOperation::new("x".to_string()).with_mesh(mesh)),
                 serde_json::json!({ "AxisIndex": { "axis_name": "x", "mesh": mesh_json } }),

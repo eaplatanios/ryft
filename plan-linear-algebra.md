@@ -116,14 +116,14 @@ These decisions apply to every operation below.
 
 ### 4. QR
 
-- [ ] Implement reduced and full QR for eager arrays. Verify reconstruction and orthogonality for tall, wide, square,
+- [x] Implement reduced and full QR for eager arrays. Verify reconstruction and orthogonality for tall, wide, square,
       empty and rank-deficient matrices.
-- [ ] Lower through the `Qr` and `ProductOfElementaryHouseholderReflectors` custom calls. For full factors of a tall
+- [x] Lower through the `Qr` and `ProductOfElementaryHouseholderReflectors` custom calls. For full factors of a tall
       matrix, pad the reflectors with zero columns before forming `Q`.
-- [ ] Check batches sharded over several devices. In the pinned source, the partitioner keeps the batch sharding of
+- [x] Check batches sharded over several devices. In the pinned source, the partitioner keeps the batch sharding of
       Cholesky and triangular solves but replicates these custom calls. Preserve the batch sharding or document the cost
       before moving on, because the eigendecomposition has the same problem.
-- [ ] Differentiate reduced factors with triangular solves for matrices whose leading `k` columns are linearly
+- [x] Differentiate reduced factors with triangular solves for matrices whose leading `k` columns are linearly
       independent. For wide matrices, differentiate the leading square block and derive the remaining columns of `R`
       from it.
 

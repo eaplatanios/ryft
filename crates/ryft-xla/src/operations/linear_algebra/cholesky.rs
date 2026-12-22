@@ -1,9 +1,11 @@
 use ryft_core::macros::check_count;
-use ryft_core::{ArrayType, CholeskyOperation, DataType};
+use ryft_core::{ArrayType, CholeskyOperation};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
+
+use super::lower_index_mask;
 
 impl LowerableOperation for CholeskyOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -60,22 +62,9 @@ impl LowerableOperation for CholeskyOperation {
 
         // StableHLO leaves the elements above the diagonal unspecified, and they are `NaN` when the decomposition
         // fails, so they are set to zero.
-        let index_type = ArrayType::new(DataType::I32, output_type.shape().clone()).lower(mlir_context, location)?;
-        let rows = block.append_operation(stable_hlo::iota(index_type, row_axis, location)?)?;
-        let columns = block.append_operation(stable_hlo::iota(index_type, column_axis, location)?)?;
-        let mask = block.append_operation(stable_hlo::compare(
-            columns.result(0)?.as_ref(),
-            rows.result(0)?.as_ref(),
-            stable_hlo::ComparisonDirection::LessThanOrEqual,
-            stable_hlo::ComparisonType::Signed,
-            location,
-        )?)?;
-        let factor = block.append_operation(stable_hlo::select(
-            mask.result(0)?.as_ref(),
-            factor.result(0)?.as_ref(),
-            zero,
-            location,
-        )?)?;
+        let mask =
+            lower_index_mask(output_type, stable_hlo::ComparisonDirection::LessThanOrEqual, &mut block, location)?;
+        let factor = block.append_operation(stable_hlo::select(mask, factor.result(0)?.as_ref(), zero, location)?)?;
 
         Ok(vec![factor.result(0)?.as_ref()])
     }
@@ -86,7 +75,7 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array as CoreArray, Cholesky, ConvertElementType, Placeholder};
+    use ryft_core::{Array as CoreArray, Cholesky, ConvertElementType, DataType, Placeholder};
 
     use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
     use crate::sessions::tests::domain_mesh;

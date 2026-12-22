@@ -155,9 +155,9 @@ pub use extrema::{
     MaxOperation, Maximum, MinOperation, Minimum,
 };
 pub use linear_algebra::{
-    CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation, LinearAlgebraOperations, TRIANGULAR_SOLVE_OPERATION_NAME,
-    Triangle, TriangleKind, TriangularSolve, TriangularSolveOperation, TriangularSolveOptions, TriangularSolveSide,
-    TriangularSolveTransposition,
+    CHOLESKY_OPERATION_NAME, Cholesky, CholeskyOperation, FactorKind, LinearAlgebraOperations, QR_OPERATION_NAME, Qr,
+    QrOperation, TRIANGULAR_SOLVE_OPERATION_NAME, Triangle, TriangleKind, TriangularSolve, TriangularSolveOperation,
+    TriangularSolveOptions, TriangularSolveSide, TriangularSolveTransposition,
 };
 pub use logical::{
     AND_OPERATION_NAME, And, AndOperation, LogicalOperations, NOT_OPERATION_NAME, Not, NotOperation, OR_OPERATION_NAME,

@@ -116,7 +116,8 @@ and treats earlier axes as batches. [`triangle`](../api/ryft/trait.Triangle.html
 each matrix. [`triangular_solve`](../api/ryft/trait.TriangularSolve.html) solves $A X = B$ or $X A = B$ for $X$, where
 $A$ is triangular. [`cholesky`](../api/ryft/trait.Cholesky.html) factors a symmetric positive definite matrix as
 $A = L L^\top$, where $L$ is lower triangular, and fills the lower triangle of $L$ with `NaN` when $A$ is not positive
-definite. Solves and factorizations accept `F32` and `F64` matrices with static shapes.
+definite. [`qr`](../api/ryft/trait.Qr.html) factors a matrix of any shape as $A = Q R$, where $Q$ has orthonormal
+columns and $R$ is upper triangular. Solves and factorizations accept `F32` and `F64` matrices with static shapes.
 
 ### Shape Manipulation
 
