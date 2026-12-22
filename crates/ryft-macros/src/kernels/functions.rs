@@ -77,7 +77,7 @@ impl KernelCodeGenerator {
         let result = self.generate_tuple(tuple.span(), tuple.elems.len(), value, scope)?;
         for index in indices {
             scope.bindings[index].assigned = true;
-            scope.bindings[index].kind = ValueKind::Other;
+            scope.bindings[index].kind = ValueKind::ArrayOrDimension;
         }
 
         Ok(quote!(#tuple = #result;))
@@ -120,7 +120,7 @@ impl KernelCodeGenerator {
 
     /// Calls a Rust function once with borrowed projected arrays and dimensions. Evaluate the arguments in order, then
     /// check every result before destructuring it, even when the caller discards the whole call or an individual tuple
-    /// member. The kind of a result stays unknown because the macro cannot see the signature of the function.
+    /// member. A checked result is an array or dimension, but the macro cannot see which one the function returns.
     pub(super) fn generate_function(
         &self,
         path: &syn::Path,
@@ -213,7 +213,7 @@ impl KernelCodeGenerator {
             let value = self.generate_value(argument, scope)?;
             let projection = match value.kind {
                 ValueKind::Dimension => quote!(kernel_dimension_input),
-                ValueKind::Other => quote!(kernel_input),
+                ValueKind::ArrayOrDimension | ValueKind::Unknown => quote!(kernel_input),
                 kind => return Err(self.invalid_function_argument(argument, kind)),
             };
 
@@ -253,7 +253,7 @@ impl KernelCodeGenerator {
             #values
         });
 
-        Ok(GeneratedValue { tokens, kind: ValueKind::Other })
+        Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
     }
 
     /// Captures a reference selection for the duration of one function call. Parameter and scratch indices occupy
@@ -274,7 +274,7 @@ impl KernelCodeGenerator {
                 (index, parameter.boundary())
             }
             ValueKind::Scratch(index) => (self.parameters.len() + index, Boundary::InBounds),
-            ValueKind::Token | ValueKind::Dimension | ValueKind::Other => {
+            ValueKind::Token | ValueKind::Dimension | ValueKind::ArrayOrDimension | ValueKind::Unknown => {
                 return Err(self.invalid_function_argument(&reference.expr, target.kind));
             }
         };
@@ -312,7 +312,7 @@ impl KernelCodeGenerator {
                 format!("a copy token is not a kernel helper argument, complete the copy with `{token}.wait()`")
             }
             (ValueKind::Token, None) => "complete the copy with `.wait()` before calling a helper".to_owned(),
-            (ValueKind::Dimension | ValueKind::Other, _) => {
+            (ValueKind::Dimension | ValueKind::ArrayOrDimension | ValueKind::Unknown, _) => {
                 "kernel borrows require a parameter, scratch allocation, or view".to_owned()
             }
         };
@@ -439,12 +439,12 @@ mod tests {
         assert_eq!(error(parse_quote!(helper([left.load(), &left]))), shared);
         assert_eq!(error(parse_quote!(self::helper([]))), "kernel functions require staged values as arguments");
 
-        // The projection of each argument follows its kind. The macro cannot infer the kind of the result.
+        // The projection of each argument follows its kind. The result can be either an array or a dimension.
         let expression = parse_quote!(helper(offset, i));
         let value = mapped_generator().generate_unscoped_value(&expression, &mapped_scope()).unwrap();
         let offset = scoped(quote!(offset.clone()));
         let coordinate = scoped(quote!(i.clone()));
-        assert_eq!(value.kind, ValueKind::Other);
+        assert_eq!(value.kind, ValueKind::ArrayOrDimension);
         assert_eq!(
             value.tokens.to_string(),
             quote!({

@@ -85,7 +85,7 @@ impl KernelCodeGenerator {
     ) -> syn::Result<GeneratedValue> {
         if !returns_value {
             let tokens = self.generate_statements(&block.stmts, scope)?;
-            return Ok(GeneratedValue { tokens, kind: ValueKind::Other });
+            return Ok(GeneratedValue { tokens, kind: ValueKind::Unknown });
         }
         let Some((syn::Stmt::Expr(tail, None), statements)) = block.stmts.split_last() else {
             return Err(syn::Error::new_spanned(block, "kernel `if` expression branches must end with a value"));
@@ -96,16 +96,15 @@ impl KernelCodeGenerator {
     }
 
     /// An allocation or copy is local to one execution of a static block. Reject known resources at their source and
-    /// check the actual tracer type as well, since a staged join can erase the origin of a reference. A value known to
-    /// be a dimension owns no storage and needs no such check.
+    /// check the tracer type when a staged join could have erased the origin of a reference.
     pub(super) fn generate_static_output(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<GeneratedValue> {
         let kernels = &self.kernels;
         let value = self.generate_value(expression, scope)?;
         match value.kind {
-            ValueKind::Dimension => Ok(value),
-            ValueKind::Other => {
+            ValueKind::Dimension | ValueKind::ArrayOrDimension => Ok(value),
+            ValueKind::Unknown => {
                 let tokens = quote!(#kernels::__private::kernel_static_output(&__kernel_context, #value)?);
-                Ok(GeneratedValue { tokens, kind: ValueKind::Other })
+                Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
             }
             ValueKind::Parameter(_) | ValueKind::Scratch(_) | ValueKind::Token => Err(syn::Error::new_spanned(
                 expression,
@@ -364,18 +363,31 @@ mod tests {
     fn test_kernel_code_generator_generate_specialized_condition() {
         let generator = generator();
         let mut scope = scope();
+
+        // The helper checks its result once, even if the branch returns it through a local binding.
         let statement = parse_quote! {
             #[specialize]
-            let mut saved = if WIDTH == 1 { accumulator } else { accumulator };
+            let mut saved = if WIDTH == 1 {
+                let result = helper(accumulator);
+                result
+            } else {
+                accumulator
+            };
         };
-        let value = scoped(quote!(accumulator.clone()));
-        let result = quote!(kernels::__private::kernel_static_output(&__kernel_context, #value)?);
+        let call = generator.generate_value(&parse_quote!(helper(accumulator)), &scope).unwrap();
+        let result = scoped(quote!(result.clone()));
+        let accumulator = scoped(quote!(accumulator.clone()));
         assert_eq!(
             generator.generate_statement(&statement, &mut scope).unwrap().to_string(),
             quote! {
                 let mut saved = {
                     let __kernel_predicate = WIDTH == 1;
-                    if __kernel_predicate { #result } else { #result }
+                    if __kernel_predicate {
+                        let result = #call;
+                        #result
+                    } else {
+                        #accumulator
+                    }
                 };
             }
             .to_string(),
@@ -402,7 +414,7 @@ mod tests {
         let mut scope = mapped_scope();
         for (statement, kind) in [
             (parse_quote!(#[specialize] let tile = if WIDTH == 1 { i } else { i + WIDTH };), ValueKind::Dimension),
-            (parse_quote!(#[specialize] let mixed = if WIDTH == 1 { i } else { offset };), ValueKind::Other),
+            (parse_quote!(#[specialize] let mixed = if WIDTH == 1 { i } else { offset };), ValueKind::ArrayOrDimension),
         ] {
             generator.generate_statement(&statement, &mut scope).unwrap();
             assert_eq!(scope.bindings.last().unwrap().kind, kind);
@@ -423,6 +435,18 @@ mod tests {
         let value = mapped_generator().generate_static_output(&parse_quote!(i), &mapped_scope()).unwrap();
         assert_eq!(value.kind, ValueKind::Dimension);
         assert_eq!(value.tokens.to_string(), scoped(quote!(i.clone())).to_string());
+
+        // A join can hide a reference. Once the check succeeds, its result is safe to pass through another block.
+        let mut scope = scope();
+        let statement = parse_quote!(let joined = if accumulator { left } else { indices };);
+        generator.generate_statement(&statement, &mut scope).unwrap();
+        let value = generator.generate_static_output(&parse_quote!(joined), &scope).unwrap();
+        let joined = scoped(quote!(joined.clone()));
+        assert_eq!(value.kind, ValueKind::ArrayOrDimension);
+        assert_eq!(
+            value.tokens.to_string(),
+            quote!(kernels::__private::kernel_static_output(&__kernel_context, #joined)?).to_string(),
+        );
     }
 
     #[test]
@@ -442,7 +466,7 @@ mod tests {
                 for i in __kernel_range {
                     let _ = i;
                     kernels::__private::kernel_unroll_iteration()?;
-                    accumulator = kernels::__private::kernel_static_output(&__kernel_context, #scalar)?;
+                    accumulator = #scalar;
                 }
             })
             .to_string(),

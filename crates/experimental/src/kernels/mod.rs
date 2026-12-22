@@ -3077,12 +3077,12 @@ mod cutile {
             #[input(data_type = BF16, rank = 2)] left: &Array,
             #[input(data_type = BF16, rank = 2)] right: &Array,
             #[input(data_type = U32, rank = 0)] limit: &Array,
-            #[output(data_type = F32, shape = [16, 16])] output: &mut Array,
+            #[output(data_type = F32, shape = [64, 64])] output: &mut Array,
         ) {
-            let rows = left.tiles([16, 16]);
+            let rows = left.tiles([64, 64]);
             let columns = right.load();
             let count = limit.load();
-            let mut total = zeros::<f32>([16, 16]);
+            let mut total = zeros::<f32>([64, 64]);
             let mut index = 0u32;
 
             #[bound(2)]
@@ -3117,11 +3117,27 @@ mod cutile {
             })
             .collect();
 
-        // The unsigned limit exceeds the bound. Both tiles contribute, with 16 products of 1 and 16 products of 2.
-        let left =
-            Array::matrix(32, 16, (0..512).map(|index| bf16::from_f32((1 + index / 256) as f32)).collect()).unwrap();
-        let right = Array::matrix(16, 16, vec![bf16::from_f32(1.0); 256]).unwrap();
+        // In the first product, the first two terms encode the row and column. The other 62 terms each add one, giving
+        // 128 + 64 * row + column. Every output is distinct and exactly representable.
+        let left = (0..128 * 64).map(|index| {
+            let row = index / 64;
+            let value = if index % 64 == 0 { row % 64 + 1 } else { 1 };
+            bf16::from_f32(((1 + row / 64) * value) as f32)
+        });
+        let left = Array::matrix(128, 64, left.collect()).unwrap();
+        let right = (0..64 * 64).map(|index| {
+            let value = match index / 64 {
+                0 => 64,
+                1 => index % 64 + 2,
+                _ => 1,
+            };
+            bf16::from_f32(value as f32)
+        });
+        let right = Array::matrix(64, 64, right.collect()).unwrap();
+
+        // The unsigned limit exceeds the bound, so both tiles contribute. The second tile is twice the first.
         let limit = Array::scalar(u32::MAX).unwrap();
+        let products = (0..64 * 64).map(|index| (3 * (128 + index)) as f32).collect();
 
         [
             ("complete_tiles_vector", copy_vector::definition(&vector.r#type()).unwrap(), vec![vector.clone()], vector),
@@ -3153,7 +3169,7 @@ mod cutile {
                 "complete_tiles_products",
                 sum_products::definition(&left.r#type(), &right.r#type(), &limit.r#type()).unwrap(),
                 vec![left, right, limit],
-                Array::matrix(16, 16, vec![48.0f32; 256]).unwrap(),
+                Array::matrix(64, 64, products).unwrap(),
             ),
         ]
         .into_iter()

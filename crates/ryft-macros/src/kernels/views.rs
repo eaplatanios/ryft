@@ -358,7 +358,7 @@ impl KernelCodeGenerator {
         call: &syn::ExprMethodCall,
         view: &TileView,
         scope: &Scope,
-    ) -> syn::Result<TokenStream> {
+    ) -> syn::Result<GeneratedValue> {
         let kernels = &self.kernels;
         let load = call.method == "load" && call.args.len() == 1;
         let store = call.method == "store" && call.args.len() == 2;
@@ -402,18 +402,20 @@ impl KernelCodeGenerator {
         let shape = &view.shape;
         if load {
             let padding = view.generate_padding();
-            Ok(quote! {
+            let tokens = quote! {
                 #kernels::KernelContextExtension::tile_load(
                     &__kernel_context, &#target, #shape, &[#(#indices),*], #padding
                 )?
-            })
+            };
+            Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
         } else {
             let value = self.generate_value(&call.args[1], scope)?;
-            Ok(quote! {
+            let tokens = quote! {
                 #kernels::KernelContextExtension::tile_store(
                     &__kernel_context, &#target, #shape, &[#(#indices),*], &(#value)
                 )?
-            })
+            };
+            Ok(GeneratedValue { tokens, kind: ValueKind::Unknown })
         }
     }
 }

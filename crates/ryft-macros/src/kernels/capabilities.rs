@@ -68,8 +68,7 @@ impl KernelCodeGenerator {
     ) -> syn::Result<GeneratedValue> {
         let name = call.method.to_string();
         if let Some(view) = identifier(&call.receiver).and_then(|name| scope.tile(&name)) {
-            let tokens = self.generate_tile_access(call, view, scope)?;
-            return Ok(GeneratedValue { tokens, kind: ValueKind::Other });
+            return self.generate_tile_access(call, view, scope);
         }
 
         let Some((method, arity)) = KernelMethod::parse(&name) else {
@@ -97,10 +96,25 @@ impl KernelCodeGenerator {
 
         let view =
             is_view(&call.receiver) || identifier(&call.receiver).is_some_and(|name| scope.view(&name).is_some());
-        let tokens = match (method, view) {
+        let (tokens, kind) = match (method, view) {
             (KernelMethod::Reference(access), _) => {
                 let receiver = self.generate_reference_target(&call.receiver, scope)?;
-                self.generate_reference_access(call, access, receiver, scope)?
+                let tokens = self.generate_reference_access(call, access, receiver, scope)?;
+                let kind = match access {
+                    ReferenceAccess::Load
+                    | ReferenceAccess::LoadOr
+                    | ReferenceAccess::LoadWhere
+                    | ReferenceAccess::Swap
+                    | ReferenceAccess::SwapWhere
+                    | ReferenceAccess::WindowMask => ValueKind::ArrayOrDimension,
+                    ReferenceAccess::Store
+                    | ReferenceAccess::StoreWhere
+                    | ReferenceAccess::Accumulate
+                    | ReferenceAccess::AtomicAccumulate
+                    | ReferenceAccess::AtomicAccumulateWhere => ValueKind::Unknown,
+                    ReferenceAccess::CopyTo => ValueKind::Token,
+                };
+                (tokens, kind)
             }
             (KernelMethod::View, _) | (_, true) => return Err(syn::Error::new_spanned(call, VIEW_ACCESSES_ERROR)),
             (KernelMethod::Binary(function), false) => {
@@ -108,15 +122,13 @@ impl KernelCodeGenerator {
             }
             (KernelMethod::Capability(capability), false) => {
                 let receiver = self.generate_value(&call.receiver, scope)?;
-                self.generate_capability(call, capability, receiver, scope)?
+                let tokens = self.generate_capability(call, capability, receiver, scope)?;
+                let kind =
+                    if capability == Capability::Wait { ValueKind::Unknown } else { ValueKind::ArrayOrDimension };
+                (tokens, kind)
             }
         };
 
-        let kind = if method == KernelMethod::Reference(ReferenceAccess::CopyTo) {
-            ValueKind::Token
-        } else {
-            ValueKind::Other
-        };
         Ok(GeneratedValue { tokens, kind })
     }
 
@@ -279,7 +291,7 @@ impl KernelCodeGenerator {
         let Self { kernels, core, .. } = self;
         match capability {
             Capability::Wait => {
-                if !matches!(receiver.kind, ValueKind::Token | ValueKind::Other) {
+                if !matches!(receiver.kind, ValueKind::Token | ValueKind::Unknown) {
                     return Err(syn::Error::new_spanned(&call.method, "`wait` requires a copy token"));
                 }
                 Ok(quote!(#kernels::KernelContextExtension::wait(&__kernel_context, &(#receiver))?))
@@ -1097,12 +1109,14 @@ mod tests {
         let left = scoped(quote!(left.clone()));
         let state = scoped(quote!(state.clone()));
         let output = scoped(quote!(output.clone()));
-        let offset = scoped(quote!(offset.clone()));
 
+        let copy =
+            scoped(quote!(kernels::KernelContextExtension::async_copy(&__kernel_context, &(#left), &(#output))?));
         assert_eq!(
-            mapped_call(parse_quote!(offset.wait())),
-            Ok(quote!(kernels::KernelContextExtension::wait(&__kernel_context, &(#offset))?).to_string()),
+            mapped_call(parse_quote!(left.copy_to(output).wait())),
+            Ok(quote!(kernels::KernelContextExtension::wait(&__kernel_context, &(#copy))?).to_string()),
         );
+        assert_eq!(mapped_call(parse_quote!(offset.wait())).unwrap_err(), "`wait` requires a copy token");
 
         assert_eq!(
             mapped_call(parse_quote!(left.dot(state))),

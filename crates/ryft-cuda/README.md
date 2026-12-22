@@ -697,7 +697,7 @@ cargo +nightly fmt -p ryft-cuda --check
 ```
 
 To test discovery, assembly and manifest restoration with an installed toolkit on Linux or Windows, run this test. It
-targets `sm_121` and requires no GPU.
+targets `sm_100` and `sm_121`, checks that a matrix product uses bulk copies and the tensor cores, and requires no GPU.
 
 ```sh
 cargo test -p ryft-cuda --features cutile --lib test_compiler_compile_installed_toolchain -- --ignored

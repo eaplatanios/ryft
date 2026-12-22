@@ -2640,12 +2640,24 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA 13.3 or newer tileiras installation"]
     fn test_compiler_compile_installed_toolchain() {
+        // The assembler computes the smaller `F32` product of `dot_definition` without the tensor cores.
+        #[kernel(crate = "ryft_kernels")]
+        fn matmul(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+        ) {
+            output.store(left.load().dot::<f32>(right.load()));
+        }
+
         let compiler = Compiler::from_env();
         let schedule = KernelSchedule::default();
-        let definition = dot_definition(DotOperation::matmul());
+        let r#type = ArrayType::new_static(DataType::BF16, [64, 64]);
+        let definition = matmul::definition(&r#type, &r#type).unwrap();
         let kernel = definition.verify().unwrap();
 
-        for target in [Target::new(10, 0).unwrap(), Target::new(12, 1).unwrap()] {
+        for (major, minor, product) in [(10, 0, "Tensor-core SM100"), (12, 1, "Tensor-core SM80")] {
+            let target = Target::new(major, minor).unwrap();
             let output = kernel.compile(&compiler, &target, &Options::default(), &schedule).unwrap();
             let cubin = output.artifact().bytes().to_vec();
             assert_eq!(output.remarks(), None);
@@ -2657,10 +2669,19 @@ mod tests {
             assert_eq!(explained.artifact(), output.artifact());
             assert_eq!(explained.manifest(), output.manifest());
 
-            // Both inputs and the output are complete, aligned tiles.
+            // Both inputs and the output are complete, aligned tiles. The headline of a remark claims TMA even for
+            // ordinary loads from global memory, so only the instructions show what the assembler used.
             let remarks = explained.remarks().unwrap();
-            assert_eq!(remarks.matches("Load operation successfully optimized to use TMA").count(), 2, "{remarks}");
-            assert_eq!(remarks.matches("Store operation successfully optimized to use TMA").count(), 1, "{remarks}");
+            let mut instructions = remarks
+                .lines()
+                .filter_map(|line| line.split_once("Instruction = ").map(|(_, instruction)| instruction))
+                .collect::<Vec<_>>();
+            instructions.sort_unstable();
+            assert_eq!(
+                instructions,
+                ["TMA Load instruction", "TMA Load instruction", "TMA Store instruction", product],
+                "{remarks}",
+            );
         }
     }
 

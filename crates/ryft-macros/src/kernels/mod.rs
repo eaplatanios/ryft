@@ -1685,7 +1685,7 @@ impl KernelCodeGenerator {
             _ => return Err(syn::Error::new_spanned(expression, "unsupported kernel expression")),
         };
 
-        Ok(GeneratedValue { tokens, kind: ValueKind::Other })
+        Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
     }
 
     /// Generates an ordinary Rust call or one of the built-in functions recognized by its unqualified name (i.e.,
@@ -1770,7 +1770,7 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(call, format!("kernel `{name}` requires one explicit element type")));
         }
 
-        let mut kind = ValueKind::Other;
+        let mut kind = ValueKind::ArrayOrDimension;
         let tokens = match helper {
             Helper::Zeros | Helper::Ones => {
                 let shape = self.generate_shape(&call.args[0], Some(scope))?;
@@ -1963,7 +1963,7 @@ impl KernelCodeGenerator {
                         &[#left_value, #right_value],
                     )?.remove(0)
                 };
-                return Ok(GeneratedValue { tokens, kind: ValueKind::Other });
+                return Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension });
             }
             BinaryFunction::Pow => ("Pow", false),
         };
@@ -1985,7 +1985,7 @@ impl KernelCodeGenerator {
 
         let tokens = self.generate_inputs([(left, left_value), (right, right_value)], scope, generate);
 
-        Ok(GeneratedValue { tokens, kind: ValueKind::Other })
+        Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
     }
 
     /// Generates the lowering of an expression that must produce a dimension. A static expression is lifted directly as
@@ -2005,7 +2005,7 @@ impl KernelCodeGenerator {
             let value = self.generate_value(expression, scope)?;
             match value.kind {
                 ValueKind::Dimension => value.tokens,
-                ValueKind::Other => {
+                ValueKind::ArrayOrDimension | ValueKind::Unknown => {
                     quote!(#kernels::__private::kernel_dimension_input(&__kernel_context, #value)?.into_value())
                 }
                 ValueKind::Parameter(_) | ValueKind::Scratch(_) | ValueKind::Token => {
@@ -3624,9 +3624,9 @@ struct Binding {
 }
 
 impl Binding {
-    /// Creates a local [`Binding`] that neither aliases a parameter nor holds a dimension.
+    /// Creates a local [`Binding`] for an array or a checked helper result.
     fn local(name: syn::Ident, mutable: bool) -> Self {
-        Self { name, mutable, assigned: false, kind: ValueKind::Other }
+        Self { name, mutable, assigned: false, kind: ValueKind::ArrayOrDimension }
     }
 
     /// Creates an immutable [`Binding`] for the reference parameter at `index` in [`KernelCodeGenerator::parameters`].
@@ -3672,8 +3672,11 @@ enum ValueKind {
     /// Grid or tile coordinate, constant dimension, or a dimension computed from them.
     Dimension,
 
-    /// A value that requires no special handling (e.g., an array).
-    Other,
+    /// An array or dimension, including a checked helper result whose precise type is known only when tracing.
+    ArrayOrDimension,
+
+    /// No kind is guaranteed, e.g., after joining different references or in statement position.
+    Unknown,
 }
 
 impl ValueKind {
@@ -3681,13 +3684,20 @@ impl ValueKind {
     fn parameter(self, parameters: &[Parameter]) -> Option<&Parameter> {
         match self {
             Self::Parameter(index) => Some(&parameters[index]),
-            Self::Scratch(_) | Self::Token | Self::Dimension | Self::Other => None,
+            Self::Scratch(_) | Self::Token | Self::Dimension | Self::ArrayOrDimension | Self::Unknown => None,
         }
     }
 
     /// Returns the information common to both incoming values at a control flow join.
     fn merge(self, other: Self) -> Self {
-        if self == other { self } else { Self::Other }
+        match (self, other) {
+            (left, right) if left == right => left,
+            (Self::Parameter(_) | Self::Scratch(_) | Self::Token | Self::Unknown, _)
+            | (_, Self::Parameter(_) | Self::Scratch(_) | Self::Token | Self::Unknown) => Self::Unknown,
+            (Self::Dimension | Self::ArrayOrDimension, Self::Dimension | Self::ArrayOrDimension) => {
+                Self::ArrayOrDimension
+            }
+        }
     }
 }
 
@@ -4909,20 +4919,21 @@ mod tests {
 
         // Slices of mutable locals bind the reference that the local names at the declaration to a hidden immutable
         // binding, which the slice accesses and staged regions carry.
+        generator.generate_statement(&parse_quote!(let mut source = indices;), &mut scope).unwrap();
         assert_eq!(
             generator
-                .generate_statement(&parse_quote!(let saved = accumulator.slice([0..1]);), &mut scope)
+                .generate_statement(&parse_quote!(let saved = source.slice([0..1]);), &mut scope)
                 .unwrap()
                 .to_string(),
             quote! {
-                let __kernel_saved_source = accumulator.clone();
+                let __kernel_saved_source = source.clone();
                 let __kernel_saved_ranges_0: &[::core::option::Option<::core::ops::Range<::core::primitive::usize>>] =
                     &[::core::option::Option::Some(0..1)];
             }
             .to_string(),
         );
         let saved = generator.generate_reference_target(&parse_quote!(saved), &scope).unwrap();
-        assert_eq!(saved.kind, ValueKind::Other);
+        assert_eq!(saved.kind, ValueKind::Parameter(1));
         assert_eq!(
             saved.tokens.to_string(),
             quote!(kernels::KernelReferenceTarget::slice_ranges(&__kernel_saved_source, __kernel_saved_ranges_0)?)
@@ -4930,7 +4941,8 @@ mod tests {
         );
         assert!(matches!(
             scope.bindings.last(),
-            Some(Binding { name, mutable: false, kind: ValueKind::Other, .. }) if name == "__kernel_saved_source",
+            Some(Binding { name, mutable: false, kind: ValueKind::Parameter(1), .. })
+                if name == "__kernel_saved_source",
         ));
 
         let error = |statement| generator.generate_statement(&statement, &mut scope.clone()).unwrap_err().to_string();
@@ -5005,7 +5017,7 @@ mod tests {
                 .generate_value(&parse_quote!(if indices.load() { left } else { accumulator }), &scope)
                 .unwrap()
                 .kind,
-            ValueKind::Other,
+            ValueKind::Unknown,
         );
         assert_eq!(
             value(parse_quote!(if indices.load() {
@@ -5348,7 +5360,7 @@ mod tests {
         for expression in [parse_quote!(offset), parse_quote!(200u8 + 60u8), parse_quote!(0xffff_ffff_ffff_ffffu64)] {
             let index = generator.generate_tile_index(&expression, &scope).unwrap();
             let scalar = generator.generate_value(&expression, &scope).unwrap();
-            assert_eq!(index.kind, ValueKind::Other);
+            assert_eq!(index.kind, ValueKind::ArrayOrDimension);
             assert_eq!(index.tokens.to_string(), scalar.tokens.to_string());
         }
     }
@@ -6268,7 +6280,7 @@ mod tests {
         let scope = mapped_scope();
         assert_eq!(scope.binding(&format_ident!("r#state")).unwrap().kind, ValueKind::Parameter(2));
         assert_eq!(scope.binding(&format_ident!("i")).unwrap().kind, ValueKind::Dimension);
-        assert_eq!(scope.binding(&format_ident!("offset")).unwrap().kind, ValueKind::Other);
+        assert_eq!(scope.binding(&format_ident!("offset")).unwrap().kind, ValueKind::ArrayOrDimension);
         assert!(scope.binding(&format_ident!("missing")).is_none());
     }
 

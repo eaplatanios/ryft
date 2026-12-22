@@ -125,7 +125,7 @@ impl KernelCodeGenerator {
             }
 
             let value = self.generate_value(expression, &scope)?;
-            if value.kind != ValueKind::Other {
+            if !matches!(value.kind, ValueKind::ArrayOrDimension | ValueKind::Unknown) {
                 return Err(syn::Error::new_spanned(
                     expression,
                     "inline kernel results declared as `Array` must be arrays",
