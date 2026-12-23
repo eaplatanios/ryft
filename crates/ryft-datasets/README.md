@@ -25,8 +25,8 @@
 
 `ryft-datasets` reads, transforms, shuffles, and batches training examples of any type and computes statistics of them.
 A `Dataset` can be read in sequence and continue from a saved position, even if it never ends. An `IndexedDataset` also
-has a known length and can load the example at any index. Vectors and slices are datasets, and you can implement the
-traits for your own data.
+has a known length and can load the example at any index. Vectors and slices are datasets. So are JSON Lines, Parquet,
+and Arrow files, and you can implement the traits for your own data.
 
 ## Example
 
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("lengths.jsonl");
-    let lengths = ExampleStatistics::load_or_compute(&path, "words", &examples, |words| Ok(words.len()))?;
+    let lengths = ExampleStatistics::load_or_compute(&path, "words", &examples, None, |words| Ok(words.len()))?;
     assert_eq!(*lengths, [3, 5, 1, 2]);
 
     let indices = (0..examples.len()).filter(|index| lengths[*index] <= 3);
@@ -87,6 +87,52 @@ Call it on a reference or an `Arc` to keep using the original, as in `(&examples
 
 A function that fails returns a `DatasetError`. Wrap your own error type with `DatasetError::custom`. The error takes
 the place of the example, so no failure is skipped silently.
+
+## Reading Files
+
+A `JsonLinesDataset` provides random access to files with one JSON value per line. It decodes each line into a type of
+your choice. The following example also needs `serde` with its `derive` feature:
+
+```rust
+use serde::Deserialize;
+
+use ryft_datasets::{Dataset, FileOptions, IndexedDataset, JsonLinesDataset};
+
+#[derive(Debug, PartialEq, Deserialize)]
+struct Problem {
+    question: String,
+    answer: Option<i64>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("problems.jsonl");
+    std::fs::write(&path, "{\"question\": \"6 * 7?\", \"answer\": 42}\n{\"question\": \"1 / 0?\"}\n")?;
+
+    let problems = JsonLinesDataset::<Problem>::open([&path], FileOptions::new())?;
+    assert_eq!(problems.len(), 2);
+    assert_eq!(problems.get(1)?, Problem { question: "1 / 0?".to_string(), answer: None });
+
+    let prompts = problems.map(|problem| Ok(format!("Question: {}", problem.question)));
+    assert_eq!(prompts.get(0)?, "Question: 6 * 7?");
+
+    Ok(())
+}
+```
+
+If you change the type of `answer` to `i64`, reading the second example fails. The error names the file and the line.
+
+The `parquet` feature adds two more datasets, which work the same way. `ParquetDataset` reads Parquet files, and
+`ArrowDataset` reads a directory that `save_to_disk` of the Hugging Face `datasets` library wrote. Both match the
+columns with the fields of your type, and `ParquetDataset` does not read the other columns at all.
+
+To read remote files, pass paths of an `ObjectStoreFileSystem` from `ryft-core`. This needs the `object-store` feature
+and, for a cloud backend, the `aws`, `gcp`, or `azure` feature of the `object_store` crate.
+
+Datasets read files in blocks of about 256 KiB or more, so shuffling all examples of a remote dataset is slow. Pass the
+`block_lengths` of the dataset to `Order::BlockShuffled` instead, which reads each block only once per epoch if the
+blocks of a window fit into the cache. With `FileOptions::with_index_path`, later runs do not have to search the files
+for these blocks again.
 
 ## Shuffling
 

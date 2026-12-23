@@ -128,7 +128,7 @@ pub trait DatasetIterator: Iterator<Item = Result<<Self as DatasetIterator>::Exa
 /// ```compile_fail,E0277
 /// # use ryft_datasets::{Dataset, ExampleStatistics};
 /// fn compute<D: Dataset>(dataset: &D) {
-///     let statistics = ExampleStatistics::load_or_compute("statistics.jsonl", "key", dataset, |_| Ok(0));
+///     let statistics = ExampleStatistics::load_or_compute("statistics.jsonl", "key", dataset, None, |_| Ok(0));
 /// }
 /// ```
 ///

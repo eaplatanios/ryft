@@ -56,7 +56,12 @@ ryft-xla = { path = "crates/ryft-xla", version = "0.0.2", default-features = fal
 ryft-xla-sys = { path = "crates/ryft-xla-sys", version = "0.0.4", default-features = false }
 anyhow = "1.0.105"
 approx = "0.7.0"
+arrow-array = { version = "60.2.0", default-features = false }
+arrow-buffer = { version = "60.2.0", default-features = false }
+arrow-ipc = { version = "60.2.0", default-features = false, features = ["lz4", "zstd"] }
+arrow-schema = { version = "60.2.0", default-features = false }
 bindgen = "0.73.2"
+bytes = "1.12.2"
 convert_case = "0.12.0"
 cutile-ir = "=0.5.1"
 dirs = "7.0.0"
@@ -76,6 +81,15 @@ libloading = "0.9.1"
 lru = "0.19.2"
 num-complex = "0.4.6"
 object_store = { version = "0.14.2", default-features = false }
+parquet = { version = "60.2.0", default-features = false, features = [
+    "arrow",
+    "brotli",
+    "flate2-zlib-rs",
+    "lz4",
+    "simdutf8",
+    "snap",
+    "zstd",
+] }
 paste = "1.0.15"
 pretty_assertions = "1.4.1"
 proc-macro2 = "1.0.107"
@@ -86,6 +100,7 @@ quote = "1.0.47"
 ra-ap-rustc_lexer = "0.189.0"
 reqwest = { version = "0.13.5", features = ["blocking"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_arrow = { version = "0.15.1", features = ["arrow-60"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 # During development/debugging of our macros it may be useful to add the `extra-traits` feature to aid with debugging.
