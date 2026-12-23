@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let sizes = ExampleStatistics::new(sizes.collect::<Vec<_>>());
 
-    // Plan batches of two rows. Each row gets as many sentences as fit.
+    // Plan batches of two rows. Each row can hold several sentences.
     let capacity = ROW_LENGTH as u64;
     let planner = PackedPlanner::new(sizes, [capacity], 2, Remainder::Pad)?;
     let padding = 100.0 * planner.plan(0)?.padding_fractions()[0];
@@ -34,11 +34,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             tokens.extend(tokenize(sentence));
             segments.resize(tokens.len(), index + 1);
         }
+
         tokens.resize(ROW_LENGTH, 0);
         segments.resize(ROW_LENGTH, 0);
         Ok((tokens, segments))
     })?;
 
+    // Show which tokens belong to the same sentence in each row.
     for batch in loader {
         let batch = batch?;
         println!("step {}:", batch.plan().step());

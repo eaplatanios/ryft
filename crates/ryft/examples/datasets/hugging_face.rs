@@ -44,11 +44,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(ExampleSize::new([length], length))
     })?;
 
+    // Both plans pad the last batch to the same number of rows.
     let token_count = sizes.iter().map(ExampleSize::cost).sum::<u64>();
+    let unpacked_rows = documents.len().next_multiple_of(ROW_COUNT);
+    let unpacked = 1.0 - token_count as f64 / (unpacked_rows * ROW_LENGTH) as f64;
+
     let planner = PackedPlanner::new(sizes, [ROW_LENGTH as u64], ROW_COUNT, Remainder::Pad)?
         .with_order(Order::Shuffled { seed: 42 });
     let plan = planner.plan(0)?;
-    let unpacked = 1.0 - token_count as f64 / (documents.len() * ROW_LENGTH) as f64;
     println!("{} problems with {} tokens fill {} batches", documents.len(), token_count, plan.step_count());
     println!("padding: {:.1}% (unpacked: {:.1}%)", 100.0 * plan.padding_fractions()[0], 100.0 * unpacked);
 
@@ -59,11 +62,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(tokens)
     })?
     .with_key(key);
+
     for batch in loader.take(3) {
         let batch = batch?;
         let rows = batch.value();
-        assert!(rows.len() == ROW_COUNT && rows.iter().all(|row| row.len() == ROW_LENGTH));
-        println!("step {} trains on {} problems", batch.metadata().step(), batch.metadata().indices().count());
+        assert_eq!(rows.len(), ROW_COUNT);
+        assert!(rows.iter().all(|row| row.len() == ROW_LENGTH));
+        println!("step {} trains on {} problems", batch.plan().step(), batch.plan().indices().count());
     }
 
     Ok(())

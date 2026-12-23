@@ -28,7 +28,6 @@ these derives.
 
 ```rust
 {{#include ../../examples/training_loop/xla.rs:imports}}
-{{#include ../../examples/xor/model.rs:imports}}
 
 {{#include ../../examples/jit/xor_step.rs:model}}
 
@@ -84,10 +83,10 @@ stops after 50 epochs.
 ```
 
 [`FixedPlanner`](../api/ryft_datasets/planners/struct.FixedPlanner.html) and
-[`DataLoader`](../api/ryft_datasets/loaders/struct.DataLoader.html) work as in [Datasets](datasets.md#how-loading-works).
-The function returns two host arrays for each row, one with shape `[2]` for the inputs and one with shape `[1]` for the
-target. A [`PlacedDataLoader`](../api/ryft_datasets/xla/struct.PlacedDataLoader.html) stacks the eight rows and copies
-the result to the device, so the step receives arrays with the shapes `[8, 2]` and `[8, 1]`.
+[`DataLoader`](../api/ryft_datasets/loaders/struct.DataLoader.html) work as in [Datasets][loading]. The function
+returns two host arrays for each row, one with shape `[2]` for the inputs and one with shape `[1]` for the target.
+A [`PlacedDataLoader`](../api/ryft_datasets/xla/struct.PlacedDataLoader.html) stacks the eight rows and copies the
+result to the device, so the step receives arrays with the shapes `[8, 2]` and `[8, 1]`.
 
 ```rust
 {{#include ../../examples/training_loop/xla.rs:batch}}
@@ -116,14 +115,14 @@ Transfers](../arrays/buffers-and-data-transfers.md) explains when a buffer is re
 
 Every mini-batch here has shape `[8, 2]` for the inputs and `[8, 1]` for the targets. A final mini-batch with fewer
 examples would give the dispatcher new input types. With `Remainder::Pad`, the planner adds rows without examples
-instead, and the function of the loader has to return arrays for them. The ordinary mean in `loss` would still
-divide by eight. Even a row of zero inputs can produce a non-zero prediction because the model has biases.
+instead, and the function of the loader has to return arrays for them. The ordinary mean in `loss` would still divide by
+eight. Even a row of zero inputs can produce a non-zero prediction because the model has biases.
 
 Pass an `F32` mask of shape `[8, 1]` with a 1 for each valid row and a 0 for each padding row. Multiply the errors by
 this mask before squaring them. Sum the squares over axes `[0, 1]` and divide by the sum of the mask over the same axes.
 For three valid errors `[1, 2, 0]` and five padding rows, the result is $(1^2 + 2^2 + 0^2) / 3 = 5/3$. Skip a mini-batch
-with no valid rows before calling the step. When accumulating gradients, [weight each part by its valid
-count](optimizers.md#accumulate-gradients-across-batches).
+with no valid rows before calling the step. When accumulating gradients,
+[weight each part by its valid count](optimizers.md#accumulate-gradients-across-batches).
 
 What happens if the fourth error is 3 and you change just its mask entry to 1? The sum grows to 14 and the count to
 four. The dispatcher can reuse its executable because the two columns still have shape `[8, 1]`.
@@ -183,31 +182,30 @@ The loop offers the state after every update and prints a message for each accep
 {{#include ../../examples/training_loop/xla.rs:save}}
 ```
 
-A checkpoint has two entries. `state` holds the model and the Adam state. `loader` holds the position of the loader,
-which is the epoch and the step of the next mini-batch.
-[`Checkpointer::save_checkpointables`](../api/ryft_checkpoints/management/struct.Checkpointer.html#method.save_checkpointables)
-borrows both and returns after the checkpoint is written, with `true` when the policy accepted the update number. The
-output shows saves after updates 50, 100, 150 and 200. Because the save has finished reading the arrays when it returns,
-donating them to the next step is safe. A background save that keeps a clone of the state works differently. The clone
-shares the device buffers, so Ryft skips donation while those buffers remain shared.
-[`Checkpointer::save_staged_async`][staged-save] copies selected data to the host before it returns. The worker keeps
-shared device buffers only for data it still needs to copy. This program uses synchronous saves throughout.
+A checkpoint has two entries. `state` holds the model and the Adam state. `loader` holds the epoch and step of the next
+mini-batch. [`Checkpointer::save_checkpointables`][save] borrows both. If the policy accepts the update, the function
+writes the checkpoint and returns `true`. The output shows saves after updates 50, 100, 150 and 200.
+
+The save finishes reading the arrays before it returns, so the next step can safely donate them. A background save that
+keeps a clone of the state works differently. The clone shares the device buffers, so Ryft skips donation while those
+buffers remain shared. [`Checkpointer::save_staged_async`][staged-save] copies selected data to the host before it
+returns. The worker keeps shared device buffers only for data it still needs to copy. This program uses synchronous
+saves throughout.
 
 ### Resuming and Checking the Next Update
 
 The first run stops after update 101, one update past the latest checkpoint. The program keeps a snapshot on the host
-for comparison and drops the device state. It keeps the session and the dispatcher alive.
+for comparison and drops the loader and the device state. It keeps the session and the dispatcher alive.
 
 ```rust
 {{#include ../../examples/training_loop/xla.rs:resume}}
 ```
 
 As in [Checkpointing](checkpointing.md#one-structure-in-one-directory), `parameter_types` provides the structure and the
-array types to restore. The program also creates a new loader, whose position
-[`Checkpointer::load_checkpointables`](../api/ryft_checkpoints/management/struct.Checkpointer.html#method.load_checkpointables)
-replaces with the saved one. The first run had already taken the mini-batch of update 101 and prepared the ones after
-it, but the checkpoint holds the position after update 100. The restored state also belongs to that update. The next
-update is therefore 101, and it uses the first mini-batch of epoch 25 as it did in the first run.
+array types to restore. The program also creates a new loader. [`Checkpointer::load_checkpointables`][load] restores its
+position along with the arrays. The first run had already taken the mini-batch of update 101, but the checkpoint holds
+the position after update 100. The next update is therefore 101, and it uses the first mini-batch of epoch 25 as it did
+in the first run.
 
 Follow the first hidden weight from [the XOR tutorial](xor.md#the-first-adam-update). At update 100, the checkpoint
 holds it in element `[0, 0]` of `$.0.hidden.weights` and its two running averages at the same position in
@@ -269,6 +267,9 @@ the optimizer.
 - The API reference for [`Checkpointer`](../api/ryft_checkpoints/management/struct.Checkpointer.html) and
   [`jit`](../api/ryft_xla/compilation/functions/fn.jit.html) defines the contracts this loop relies on.
 
+[loading]: datasets.md#how-loading-works
 [bucketing]: ../api/ryft_xla/compilation/options/struct.CompilationOptions.html#method.with_input_extent_bucketing
+[save]: ../api/ryft_checkpoints/management/struct.Checkpointer.html#method.save_checkpointables
 [staged-save]: ../api/ryft_checkpoints/management/struct.Checkpointer.html#method.save_staged_async
+[load]: ../api/ryft_checkpoints/management/struct.Checkpointer.html#method.load_checkpointables
 [reporter]: ../api/ryft_xla/compilation/functions/struct.CompiledFunctionDispatcher.html#method.with_miss_reporter

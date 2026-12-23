@@ -466,7 +466,11 @@ mod tests {
                                 files.map(|(path, bytes)| json!({ "type": "file", "path": path, "size": bytes.len() }));
                             json!(files.collect::<Vec<_>>()).to_string().into_bytes()
                         } else if path.ends_with("/preupload/main") {
-                            br#"{"files":[]}"#.to_vec()
+                            let mut request = serde_json::from_slice::<Value>(&body).unwrap();
+                            for file in request["files"].as_array_mut().unwrap() {
+                                file["uploadMode"] = json!("regular");
+                            }
+                            request.to_string().into_bytes()
                         } else if path.ends_with("/commit/main") {
                             let mut files = commits[latest].clone();
                             for line in body.split(|byte| *byte == b'\n').skip(1).filter(|line| !line.is_empty()) {

@@ -4,9 +4,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ryft::arrays::{
-    ArrayType, DeviceMesh, MeshAxis, MeshAxisType, Placement, Sharding,
-};
+use tempfile::tempdir;
+
 use ryft::checkpoints::{
     Checkpointables, Checkpointer, CheckpointerOptions, Context,
     FixedIntervalPolicy, ParameterizedHandler, SafetensorsFormat, SaveOptions,
@@ -16,14 +15,20 @@ use ryft::datasets::{
     DataLoader, DatasetError, FixedPlanner, PlacedDataLoader, Remainder,
 };
 use ryft::xla::{
-    self, ArrayCompilationTracer, CompilationOptions, PlacementOptions,
-    Session, jit,
+    Array as DeviceArray, ArrayCompilationTracer, CompilationOptions,
+    Error as XlaError, PlacementOptions, Session, jit,
 };
+use ryft::{
+    Array, ArrayOperations, ArrayType, DeviceMesh, DotDimensionNumbers,
+    MeshAxis, MeshAxisType, Parameter, Parameterized, Placement, ProgramError,
+    ReductionKind, Sharding, differentiate_at,
+};
+use ryft_optimizers::{Adam, AdamState, Optimizable, Optimizer};
 // ANCHOR_END: imports
 
 // ANCHOR: step
 /// The model and the Adam state, which every step updates.
-type TrainingState<P> = (Mlp<P>, ryft_optimizers::AdamState<P, Mlp<P>>);
+type TrainingState<P> = (Mlp<P>, AdamState<P, Mlp<P>>);
 
 /// The training state and one mini-batch of inputs and targets.
 type StepInputs<P> = (TrainingState<P>, P, P);
@@ -90,12 +95,11 @@ fn loader(
     // Turn the example of each row into arrays on worker threads.
     let loader = DataLoader::new(examples, planner, |_, examples| {
         let (inputs, target) = examples[0];
-        let inputs = Array::vector(inputs.to_vec());
-        let targets = Array::vector(vec![target]);
-        Ok((
-            inputs.map_err(DatasetError::custom)?,
-            targets.map_err(DatasetError::custom)?,
-        ))
+        let inputs =
+            Array::vector(inputs.to_vec()).map_err(DatasetError::custom)?;
+        let targets =
+            Array::vector(vec![target]).map_err(DatasetError::custom)?;
+        Ok((inputs, targets))
     })?;
 
     // Stack the rows and copy each mini-batch to the devices along the mesh
@@ -109,13 +113,13 @@ fn loader(
 /// of `loader`. Offers the state after each update to `checkpointer`.
 fn train(
     step: &impl Fn(
-        StepInputs<xla::Array>,
-    ) -> Result<StepOutputs<xla::Array>, xla::Error>,
+        StepInputs<DeviceArray>,
+    ) -> Result<StepOutputs<DeviceArray>, XlaError>,
     checkpointer: &mut DeviceCheckpointer,
     loader: &mut DeviceLoader,
-    mut state: TrainingState<xla::Array>,
+    mut state: TrainingState<DeviceArray>,
     updates: Range<u64>,
-) -> Result<TrainingState<xla::Array>, Box<dyn Error>> {
+) -> Result<TrainingState<DeviceArray>, Box<dyn Error>> {
     let context = checkpointer.context().clone();
     for index in updates {
         // ANCHOR: batch
@@ -159,9 +163,9 @@ fn train(
 /// Checks both counts after `step` updates and copies the model and its
 /// two sets of Adam moments to the host for comparison.
 fn snapshot(
-    (model, optimizer): &TrainingState<xla::Array>,
+    (model, optimizer): &TrainingState<DeviceArray>,
     step: u64,
-) -> Result<Vec<f32>, xla::Error> {
+) -> Result<Vec<f32>, XlaError> {
     // Check that bias correction and the schedule advanced together.
     let adam = optimizer.adam();
     for count in [adam.count(), optimizer.learning_rate().count()] {
@@ -178,6 +182,7 @@ fn snapshot(
     }
     assert_eq!(values.len(), 3 * 17);
     assert!(values.iter().all(|value| value.is_finite()));
+
     Ok(values)
 }
 // ANCHOR_END: step
@@ -222,7 +227,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Create a checkpointer in a temporary directory. Its XLA array handler
     // copies device arrays to the host to save them and places restored
     // arrays on the mesh. The policy saves after every 50th update.
-    let directory = tempfile::tempdir()?;
+    let directory = tempdir()?;
     let handler = XlaArrayHandler::new(&session, mesh.clone());
     let format = Arc::new(SafetensorsFormat);
     let context = Context::new(ParameterizedHandler::new(handler, format));
@@ -242,8 +247,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Keep the array types so the checkpointer knows what to restore.
     let types = training.parameter_types()?;
 
-    // Release the device state to simulate losing it in an interruption.
-    drop(training);
+    // Stop prefetching and release the device state before restarting.
+    drop((batches, training));
 
     // Restore the state and the position of a new loader from the latest
     // checkpoint.
@@ -306,11 +311,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let statistics = dispatcher.statistics();
     println!(
         "dispatch misses = {}, hits = {}",
-        statistics.dispatch_misses, statistics.dispatch_hits
+        statistics.dispatch_misses, statistics.dispatch_hits,
     );
     assert_eq!(
         (statistics.dispatch_misses, statistics.dispatch_hits),
-        (2, 199)
+        (2, 199),
     );
 
     Ok(())

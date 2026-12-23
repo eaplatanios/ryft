@@ -49,6 +49,9 @@ tempfile = { version = "3.27.0" }
 ryft = { default-features = false, features = ["checkpoints", "object-store"] }
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 
+[dependency-sets.datasets]
+ryft-datasets = {}
+
 [dependency-sets.datasets-tempfile]
 ryft-datasets = {}
 tempfile = { version = "3.27.0" }
@@ -1528,7 +1531,6 @@ owner = "guide"
 backend = "xla"
 sources = [
   "training_loop/xla.rs:imports",
-  "xor/model.rs:imports",
   "jit/xor_step.rs:model",
   "xor/model.rs:forward",
   "jit/xor_step.rs:functions",
@@ -2611,7 +2613,7 @@ check = "check-only"
 id = "datasets-shuffling"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Shuffling", index = 1 }
-dependencies = "datasets-tempfile"
+dependencies = "datasets"
 group = "host"
 check = "run"
 
@@ -2619,7 +2621,7 @@ check = "run"
 id = "datasets-mixing"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Mixing", index = 1 }
-dependencies = "datasets-tempfile"
+dependencies = "datasets"
 group = "host"
 check = "run"
 
@@ -2627,7 +2629,7 @@ check = "run"
 id = "datasets-planning-batches"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Planning Batches", index = 1 }
-dependencies = "datasets-tempfile"
+dependencies = "datasets"
 group = "host"
 check = "run"
 
@@ -2635,7 +2637,7 @@ check = "run"
 id = "datasets-loading-batches"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Loading Batches", index = 1 }
-dependencies = "datasets-tempfile"
+dependencies = "datasets"
 group = "host"
 check = "run"
 

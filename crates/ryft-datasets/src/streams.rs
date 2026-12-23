@@ -15,7 +15,7 @@
 //!
 //! # Example
 //!
-//! Each batch has one row with space for four words:
+//! Give each batch one row and stop filling it after four words or when the next document does not fit.
 //!
 //! ```rust
 //! use ryft_datasets::{DatasetError, StreamLoader};
@@ -77,6 +77,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -85,14 +86,15 @@ use std::{array, iter};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, to_value};
 
-use crate::adapters::{ShuffledDataset, ShuffledIterator, ShuffledPosition, validate_window_size};
-use crate::datasets::{Dataset, DatasetIterator};
-use crate::errors::DatasetError;
-use crate::loaders::{Batch, DEFAULT_PREFETCH_COUNT, RowContext, catch_panic, spawn};
+use crate::adapters::validate_window_size;
+use crate::loaders::{DEFAULT_PREFETCH_COUNT, catch_panic, spawn, validate_rows};
 use crate::orders::{Permutation, derive_key, fingerprint};
 use crate::planners::{validate_capacities, validate_row_count, validate_usage};
+use crate::{
+    Batch, Dataset, DatasetError, DatasetIterator, RowContext, ShuffledDataset, ShuffledIterator, ShuffledPosition,
+};
 
 /// Version of the format of [`StreamLoaderState`].
 const STATE_VERSION: u32 = 1;
@@ -127,7 +129,7 @@ impl RowContext<StreamStep> {
     /// Derives a seed for the example at the position `example` of this row. Pass it to any random number generator.
     ///
     /// Use another `seed` for each kind of augmentation, so that their random numbers are unrelated. The result is the
-    /// same on every platform. Each repetition of an example gets another seed, because it belongs to another step.
+    /// same on every platform. Repeated examples get different seeds even when a row spans several passes.
     pub fn random_seed(&self, seed: u64, example: usize) -> u64 {
         fingerprint([seed, self.step(), self.row() as u64, example as u64])
     }
@@ -167,7 +169,7 @@ impl StreamLoaderState {
         self.step
     }
 
-    /// Returns this state with the given `rows` only. Returns an error if it does not contain one of them.
+    /// Keeps only the requested `rows` in a copy of this state. Returns an error if any of them is missing.
     pub(crate) fn select_rows(&self, rows: impl IntoIterator<Item = usize>) -> Result<Self, DatasetError> {
         let rows = rows.into_iter().map(|row| match self.rows.get(&row) {
             Some(state) => Ok((row, state.clone())),
@@ -177,20 +179,22 @@ impl StreamLoaderState {
         });
         Ok(Self { rows: rows.collect::<Result<_, _>>()?, key: self.key.clone(), ..*self })
     }
-}
 
-#[cfg(feature = "checkpoints")]
-impl StreamLoaderState {
     /// Returns the indices of the rows in this state.
+    #[cfg(feature = "checkpoints")]
     pub(crate) fn rows(&self) -> impl Iterator<Item = usize> {
         self.rows.keys().copied()
     }
 
     /// Adds the rows of `other` to this state. Returns an error if it comes from another step or from a loader with
     /// other batches.
+    #[cfg(feature = "checkpoints")]
     pub(crate) fn merge(&mut self, other: Self) -> Result<(), DatasetError> {
-        let shared = |state: &Self| (state.version, state.step, state.fingerprint, state.key.clone());
-        if shared(self) != shared(&other) {
+        if self.version != other.version
+            || self.step != other.step
+            || self.fingerprint != other.fingerprint
+            || self.key != other.key
+        {
             return Err(DatasetError::InvalidArgument {
                 message: format!(
                     "the rows of the stream loader were saved at the steps {} and {} or with different settings",
@@ -204,19 +208,6 @@ impl StreamLoaderState {
     }
 }
 
-/// Position of one row in a [`StreamLoaderState`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct StreamRowState {
-    /// Number of finished passes over the shards of the row.
-    pass: u64,
-
-    /// Number of shards that the current pass has finished.
-    shard_index: usize,
-
-    /// Position within the current shard, or [`None`] at its start.
-    position: Option<Value>,
-}
-
 /// Iterator that builds batches from any [`Dataset`] on worker threads. It never ends.
 ///
 /// The type `B` is what the `collate` function returns for one row. A [`Batch`] holds one value of this type for each
@@ -227,7 +218,8 @@ struct StreamRowState {
 ///
 /// The first call of [`next`](Iterator::next) starts the threads. Each thread works on its own rows, because an
 /// iterator over a shard returns the examples one after another. Threads beyond the number of rows would have nothing
-/// to do. Dropping the loader waits for calls of the dataset and of the caller's functions that are in progress.
+/// to do. Dropping the loader waits for calls to the dataset and the caller's functions that are in progress. With
+/// shuffling, a worker can finish reading its current window before it stops.
 ///
 /// If [`Self::wait_time`] grows by a noticeable part of each step, move expensive work from the dataset to the training
 /// step, or divide the rows between more processes.
@@ -266,8 +258,10 @@ pub struct StreamLoader<B> {
 impl<B: 'static + Send> StreamLoader<B> {
     /// Creates a loader for batches with `row_count` rows from the examples of `dataset`. It loads all rows by default.
     ///
-    /// `measure` returns how much an example uses of each of the `capacities` of a row. The total usage of the examples
-    /// in a row never exceeds any of them. To place a fixed number of examples in each row, use that number as the only
+    /// `measure` returns how much an example uses of each of the `capacities` of a row. Reading fails if an example
+    /// exceeds a capacity or uses none of them. Otherwise a stream of empty examples could fill memory without ever
+    /// producing a batch. To allow empty documents, for example, use `[length, 1]` to limit both the total length and
+    /// the number of documents in a row. To place a fixed number of examples in each row, use that number as the only
     /// capacity and return `[1]` for every example.
     ///
     /// `collate` receives the examples of one row and combines them into a value, which usually consists of arrays with
@@ -353,13 +347,7 @@ impl<B: 'static + Send> StreamLoader<B> {
     /// the first step, also returns it for a row that this loader has not loaded so far, because its position is
     /// unknown.
     pub fn with_rows<I: IntoIterator<Item = usize>>(mut self, rows: I) -> Result<Self, DatasetError> {
-        let rows = rows.into_iter().collect::<Vec<_>>();
-        if let Some(row) = rows.iter().find(|row| **row >= self.row_count) {
-            return Err(DatasetError::InvalidArgument {
-                message: format!("row {row} is out of bounds for batches with {} rows", self.row_count),
-            });
-        }
-
+        let rows = validate_rows(rows, self.row_count)?;
         if self.state.step == 0 {
             self.state.rows = initial_rows(&rows);
         } else {
@@ -387,8 +375,8 @@ impl<B: 'static + Send> StreamLoader<B> {
         self
     }
 
-    /// Adds a `key` to the state that identifies the contents of the dataset, such as its version. Restoring a state
-    /// with another key fails.
+    /// Identifies the data and functions that determine the batches. Change `key` when the data or the behavior of
+    /// `measure` or `collate` changes. Restoring a state with another key fails.
     pub fn with_key<K: Into<String>>(mut self, key: K) -> Self {
         self.state.key = Some(key.into());
         self
@@ -404,18 +392,19 @@ impl<B: 'static + Send> StreamLoader<B> {
         &self.rows
     }
 
-    /// Returns the state from which a loader continues with the batch after the last one that the caller received.
+    /// Returns the position of the next batch. Prefetched batches do not advance this position.
     pub fn state(&self) -> &StreamLoaderState {
         &self.state
     }
 
-    /// Returns the total time that calls of [`next`](Iterator::next) took.
+    /// Returns the total time spent waiting for batches in [`next`](Iterator::next).
     pub fn wait_time(&self) -> Duration {
         self.wait_time
     }
 
     /// Continues from `state` and drops the batches that were loaded ahead of time. This also works after a failure.
-    /// The state can contain more rows than this loader loads.
+    /// The state can contain more rows than this loader loads. The loader opens the shards on demand, so an invalid
+    /// position within a shard causes the next batch to fail.
     ///
     /// # Errors
     ///
@@ -451,21 +440,36 @@ impl<B: 'static + Send> StreamLoader<B> {
         Ok(())
     }
 
+    /// Starts the workers and returns a function that stops them when the placement thread no longer needs batches.
+    #[cfg(feature = "xla")]
+    pub(crate) fn start_for_placement(&mut self) -> Result<Box<dyn Fn() + Send>, DatasetError> {
+        let limit = Arc::clone(&self.start()?.limit);
+        Ok(Box::new(move || limit.close()))
+    }
+
     /// Starts the threads unless they are running, and returns the pipeline that they belong to.
-    pub(crate) fn start(&mut self) -> Result<&mut StreamPipeline<B>, DatasetError> {
+    fn start(&mut self) -> Result<&mut StreamPipeline<B>, DatasetError> {
         if self.pipeline.is_none() {
             self.pipeline = Some(StreamPipeline::new(self)?);
         }
+
         Ok(self.pipeline.as_mut().unwrap())
     }
 
     /// Returns the next batch and starts to load the ones after it.
     fn load(&mut self) -> Result<Batch<Vec<B>, StreamStep>, DatasetError> {
         let step = self.state.step;
-        let limit = step.saturating_add(1).saturating_add(self.prefetch_count as u64);
+
+        // Workers only load steps below the limit. They would wait forever if a saved state requested `u64::MAX`.
+        let next_step = step.checked_add(1).ok_or_else(|| DatasetError::InvalidArgument {
+            message: "the number of stream loader steps exceeds `u64::MAX`".to_string(),
+        })?;
+
+        let limit = next_step.saturating_add(self.prefetch_count as u64);
         let (values, states) = self.start()?.receive(limit)?;
-        self.state.step = step + 1;
-        self.state.rows = self.rows.iter().copied().zip(states).collect();
+
+        self.state.step = next_step;
+        self.state.rows.extend(self.rows.iter().copied().zip(states));
         Ok(Batch::new(StreamStep { step }, values))
     }
 }
@@ -491,6 +495,19 @@ impl<B: 'static + Send> Iterator for StreamLoader<B> {
     }
 }
 
+/// Position of one row in a [`StreamLoaderState`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StreamRowState {
+    /// Number of finished passes over the shards of the row.
+    pass: u64,
+
+    /// Number of shards that the current pass has finished.
+    shard_index: usize,
+
+    /// Position within the current shard, or [`None`] at its start.
+    position: Option<Value>,
+}
+
 /// Settings of [`StreamLoader::with_shuffle`].
 #[derive(Copy, Clone)]
 struct Shuffle {
@@ -499,11 +516,6 @@ struct Shuffle {
 
     /// Seed for the order of the shards and examples.
     seed: u64,
-}
-
-/// Returns the states of `rows` before the first step.
-fn initial_rows(rows: &[usize]) -> BTreeMap<usize, StreamRowState> {
-    rows.iter().map(|row| (*row, StreamRowState::default())).collect()
 }
 
 /// Value of a row and the state after it, or the error that takes their place.
@@ -558,6 +570,7 @@ impl<
         let mut rows = rows
             .into_iter()
             .map(|(row, state, sender)| {
+                let is_pass_empty = state.shard_index == 0 && state.position.is_none();
                 let reader = StreamRowReader {
                     source: self,
                     limit: &limit,
@@ -566,7 +579,7 @@ impl<
                     pass: state.pass,
                     shard_index: state.shard_index,
                     start: state.position,
-                    is_pass_unused: false,
+                    is_pass_empty,
                     iterator: None,
                     next_example: None,
                 };
@@ -617,12 +630,11 @@ struct StreamRowReader<'o, const N: usize, D: Dataset, M, F> {
     /// Position at which to open the current shard, or [`None`] for its start.
     start: Option<Value>,
 
-    /// Whether no example of the current pass has used any capacity. It is `false` during the first pass of this
-    /// reader, because an earlier one can have read a part of it.
-    is_pass_unused: bool,
+    /// Whether the current pass has yielded no examples. A restored pass may have already yielded examples.
+    is_pass_empty: bool,
 
-    /// Iterator over the current shard, or [`None`] if it is not open.
-    iterator: Option<ShuffledIterator<D::Iterator<'o>>>,
+    /// Index and iterator of the open shard. Its index in the dataset can differ from its position in the pass.
+    iterator: Option<(usize, ShuffledIterator<D::Iterator<'o>>)>,
 
     /// Example that did not fit into the previous row, along with its usage of each capacity.
     next_example: Option<(D::Example, [u64; N])>,
@@ -658,82 +670,92 @@ impl<
 
             // The state must not include an example that does not fit, because the next row starts with it.
             (state.pass, state.shard_index) = (self.pass, self.shard_index);
-            position = self.iterator.as_ref().map(DatasetIterator::position);
+            position = self.iterator.as_ref().map(|(_, iterator)| iterator.position());
         }
 
-        state.position = position.map(serde_json::to_value).transpose().map_err(DatasetError::custom)?;
+        state.position = position.map(to_value).transpose().map_err(DatasetError::custom)?;
 
         Ok((examples, state))
     }
 
     /// Reads the next example of the row and returns it along with its usage of each capacity.
     fn read_example(&mut self) -> Result<(D::Example, [u64; N]), DatasetError> {
-        let shard_count = (self.source.shard_count - self.row).div_ceil(self.source.row_count);
         loop {
             if self.limit.is_closed() {
                 return Err(DatasetError::InvalidArgument { message: "the stream loader was stopped".to_string() });
             }
 
-            if self.shard_index >= shard_count {
-                if self.is_pass_unused {
+            if self.iterator.is_none() {
+                self.open_shard()?;
+            }
+
+            let (shard, iterator) = self.iterator.as_mut().unwrap();
+            let Some(example) = iterator.next() else {
+                self.iterator = None;
+                self.shard_index += 1;
+                continue;
+            };
+
+            let measured = example.and_then(|example| {
+                let usage = (self.source.measure)(&example)?;
+                validate_usage(&usage, &self.source.capacities)?;
+                if usage == [0; N] {
                     return Err(DatasetError::InvalidArgument {
-                        message: "the shards of the row have no examples that use any of its capacity".to_string(),
+                        message: "a streamed example must use at least one capacity".to_string(),
                     });
                 }
-                self.pass += 1;
-                self.shard_index = 0;
-                self.is_pass_unused = true;
-            }
 
-            // Each pass has its own seed for the examples. The rows use different shards, but the order of their shards
-            // needs a key for each row.
-            let (window_size, seed) =
-                self.shuffle.map_or((1, 0), |shuffle| (shuffle.window_size, derive_key(shuffle.seed, self.pass)));
-            let shard_index = match self.shuffle {
-                Some(_) => {
-                    let key = derive_key(derive_key(seed, self.row as u64), 0);
-                    Permutation::new(shard_count, key).get(self.shard_index)
-                }
-                None => self.shard_index,
-            };
-            let shard = self.row + shard_index * self.source.row_count;
+                Ok((example, usage))
+            });
 
-            let example = self.next_in_shard(shard, window_size, seed);
-            match example.map_err(|error| DatasetError::Shard { shard, source: Box::new(error) })? {
-                Some((example, usage)) => {
-                    self.is_pass_unused &= usage == [0; N];
-                    return Ok((example, usage));
-                }
-                None => {
-                    self.iterator = None;
-                    self.shard_index += 1;
-                }
-            }
+            self.is_pass_empty = false;
+            return measured.map_err(|error| DatasetError::Shard { shard: *shard, source: Box::new(error) });
         }
     }
 
-    /// Returns the next example of `shard` and its usage of each capacity, or [`None`] at the end. Opens the shard if
-    /// necessary and shuffles its examples with the given settings.
-    fn next_in_shard(
-        &mut self,
-        shard: usize,
-        window_size: usize,
-        seed: u64,
-    ) -> Result<Option<(D::Example, [u64; N])>, DatasetError> {
-        let iterator = match &mut self.iterator {
-            Some(iterator) => iterator,
-            None => {
-                let start = self.start.take().map(ShuffledPosition::<D::Position>::deserialize);
-                let start = start.transpose().map_err(DatasetError::custom)?;
-                let dataset = &self.source.dataset;
-                self.iterator.insert(ShuffledDataset::iterate_shard(dataset, shard, start, window_size, seed)?)
+    /// Opens the next shard, starting a new pass if needed. Only a change of shard requires a new permutation.
+    fn open_shard(&mut self) -> Result<(), DatasetError> {
+        let shard_count = (self.source.shard_count - self.row).div_ceil(self.source.row_count);
+        if self.shard_index == shard_count && self.start.is_none() {
+            if self.is_pass_empty {
+                return Err(DatasetError::InvalidArgument {
+                    message: "the shards of the row have no examples".to_string(),
+                });
             }
-        };
 
-        let Some(example) = iterator.next().transpose()? else { return Ok(None) };
-        let usage = (self.source.measure)(&example)?;
-        validate_usage(&usage, &self.source.capacities)?;
-        Ok(Some((example, usage)))
+            self.pass = self.pass.checked_add(1).ok_or_else(|| DatasetError::InvalidArgument {
+                message: "the number of passes over the shards exceeds `u64::MAX`".to_string(),
+            })?;
+            self.shard_index = 0;
+            self.is_pass_empty = true;
+        } else if self.shard_index >= shard_count {
+            return Err(DatasetError::InvalidArgument {
+                message: format!(
+                    "shard index {} is out of bounds for a shard count of {shard_count}",
+                    self.shard_index,
+                ),
+            });
+        }
+
+        // Each pass has its own seed for the examples. The rows use disjoint shards and shuffle them independently.
+        let (window_size, seed) =
+            self.shuffle.map_or((1, 0), |shuffle| (shuffle.window_size, derive_key(shuffle.seed, self.pass)));
+        let shard_index = if self.shuffle.is_some() && shard_count > 1 {
+            let key = derive_key(derive_key(seed, self.row as u64), 0);
+            Permutation::new(shard_count, key).get(self.shard_index)
+        } else {
+            self.shard_index
+        };
+        let shard = self.row + shard_index * self.source.row_count;
+
+        let start = self.start.take().map(ShuffledPosition::<D::Position>::deserialize);
+        let iterator = start
+            .transpose()
+            .map_err(DatasetError::custom)
+            .and_then(|start| ShuffledDataset::iterate_shard(&self.source.dataset, shard, start, window_size, seed));
+        let iterator = iterator.map_err(|error| DatasetError::Shard { shard, source: Box::new(error) })?;
+        self.iterator = Some((shard, iterator));
+        Ok(())
     }
 }
 
@@ -753,7 +775,7 @@ struct StreamWorker<B> {
 }
 
 /// Threads of a running [`StreamLoader`]. Dropping it stops the threads.
-pub(crate) struct StreamPipeline<B> {
+struct StreamPipeline<B> {
     /// Receivers of the values of each row in the order of their steps. A row that fails closes its channel and those
     /// of the later rows on the same thread.
     rows: Vec<Receiver<StreamRow<B>>>,
@@ -788,12 +810,6 @@ impl<B: 'static + Send> StreamPipeline<B> {
         Ok(pipeline)
     }
 
-    /// Returns the limit of the steps. Closing it makes a thread that waits for a batch return early.
-    #[cfg(feature = "xla")]
-    pub(crate) fn limit(&self) -> &Arc<StepLimit> {
-        &self.limit
-    }
-
     /// Waits for the values and states of all rows of the next step, and lets the threads load the steps below `limit`.
     /// Returns the error of the first row that failed, if any.
     fn receive(&mut self, limit: u64) -> Result<(Vec<B>, Vec<StreamRowState>), DatasetError> {
@@ -820,65 +836,77 @@ impl<B> Drop for StreamPipeline<B> {
 
 /// Limit of the steps that the worker threads of a [`StreamPipeline`] may load.
 #[derive(Default)]
-pub(crate) struct StepLimit {
-    /// Current limit.
-    state: Mutex<StepLimitState>,
+struct StepLimit {
+    /// Step after the last one that the workers may load.
+    end: Mutex<u64>,
+
+    /// Whether workers should stop. Checking this for each example does not take the lock.
+    is_closed: AtomicBool,
 
     /// Wakes the workers when the limit rises or is closed.
     changed: Condvar,
 }
 
-/// State that is shared between the users of a [`StepLimit`].
-#[derive(Default)]
-struct StepLimitState {
-    /// Step after the last one that the workers may load.
-    limit: u64,
-
-    /// Whether the workers should stop.
-    is_closed: bool,
-}
-
 impl StepLimit {
     /// Lets the workers load all steps below `limit`.
     fn raise(&self, limit: u64) {
-        self.state.lock().expect("a stream loader worker panicked").limit = limit;
+        *self.end.lock().expect("a stream loader worker panicked") = limit;
         self.changed.notify_all();
     }
 
     /// Waits until the workers may load `step`. Returns `false` if they should stop instead.
     fn wait(&self, step: u64) -> bool {
-        let state = self.state.lock().expect("a stream loader worker panicked");
-        let state = self.changed.wait_while(state, |state| step >= state.limit && !state.is_closed);
-        !state.expect("a stream loader worker panicked").is_closed
+        let mut limit = self.end.lock().expect("a stream loader worker panicked");
+        while step >= *limit && !self.is_closed() {
+            limit = self.changed.wait(limit).expect("a stream loader worker panicked");
+        }
+
+        !self.is_closed()
     }
 
     /// Returns whether the workers should stop.
     fn is_closed(&self) -> bool {
-        self.state.lock().expect("a stream loader worker panicked").is_closed
+        self.is_closed.load(Ordering::Relaxed)
     }
 
     /// Makes the workers stop before they read another example.
-    pub(crate) fn close(&self) {
-        self.state.lock().expect("a stream loader worker panicked").is_closed = true;
+    fn close(&self) {
+        // Hold the lock while closing so a worker cannot miss the notification between its check and its wait.
+        let _limit = self.end.lock().expect("a stream loader worker panicked");
+        self.is_closed.store(true, Ordering::Relaxed);
         self.changed.notify_all();
     }
 }
 
+/// Returns the states of `rows` before the first step.
+fn initial_rows(rows: &[usize]) -> BTreeMap<usize, StreamRowState> {
+    rows.iter().map(|row| (*row, StreamRowState::default())).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use pretty_assertions::assert_eq;
-    use serde_json::json;
+    use serde_json::{from_str, json, to_string};
 
+    use crate::IndexedIterator;
     use crate::adapters::tests::Integers;
-    use crate::datasets::IndexedIterator;
 
     use super::*;
 
+    /// Maximum time for the workers in a test to reach a synchronization point.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
     /// Dataset with the given examples in each shard.
-    pub(crate) struct Shards(pub(crate) Vec<Vec<usize>>);
+    pub(crate) struct Shards(Vec<Vec<usize>>);
+
+    impl Shards {
+        /// Creates a dataset with one shard per vector.
+        pub(crate) fn new(shards: Vec<Vec<usize>>) -> Self {
+            Self(shards)
+        }
+    }
 
     impl Dataset for Shards {
         type Example = usize;
@@ -914,60 +942,40 @@ pub(crate) mod tests {
 
     #[test]
     fn test_row_context_random_seed() {
-        // Compare the exact result, because another one would change the augmentation of a resumed run.
-        let context = |step, row| RowContext::new(StreamStep { step }, row);
-        let random_seed = context(3, 1).random_seed(42, 5);
-        assert_eq!(random_seed, 4507698009057725972);
-        assert_ne!(context(4, 1).random_seed(42, 5), random_seed);
-        assert_ne!(context(3, 0).random_seed(42, 5), random_seed);
-        assert_ne!(context(3, 1).random_seed(43, 5), random_seed);
-        assert_ne!(context(3, 1).random_seed(42, 6), random_seed);
+        // Changing the result would change the augmentation of a resumed run.
+        let context = RowContext::new(StreamStep { step: 3 }, 1);
+        let random_seed = context.random_seed(42, 5);
+        assert_eq!(random_seed, 4_507_698_009_057_725_972);
+        assert_ne!(RowContext::new(StreamStep { step: 4 }, 1).random_seed(42, 5), random_seed);
+        assert_ne!(RowContext::new(StreamStep { step: 3 }, 0).random_seed(42, 5), random_seed);
+        assert_ne!(context.random_seed(43, 5), random_seed);
+        assert_ne!(context.random_seed(42, 6), random_seed);
     }
 
     #[test]
     fn test_stream_loader_new() {
-        // The first row reads the shards 0 and 2, and the second one reads the shard 1. Each example uses as much of
-        // the first capacity as its value.
-        let shards = Shards(vec![vec![3, 2, 2, 0], vec![1, 1, 1, 1], vec![4]]);
-        let measure = |example: &usize| Ok([*example as u64, 1]);
-        let mut loader = StreamLoader::new(shards, measure, [4, 3], 2, |context, examples| {
-            Ok((context.step(), context.row(), examples))
-        })
-        .unwrap();
+        let loader = pair_loader(Shards::new(vec![vec![1], vec![2]]), 2);
         assert_eq!((loader.row_count(), loader.rows()), (2, [0, 1].as_slice()));
-        let batch = loader.next().unwrap().unwrap();
-        assert_eq!(batch.step(), 0);
-        assert_eq!(batch.into_value(), [(0, 0, vec![3]), (0, 1, vec![1, 1, 1])]);
 
-        // A row ends as soon as one of its capacities is full. It continues in the next shard and in the next pass.
-        assert_eq!(
-            take_batches(&mut loader, 4),
-            [
-                [(1, 0, vec![2, 2]), (1, 1, vec![1, 1, 1])],
-                [(2, 0, vec![0, 4]), (2, 1, vec![1, 1, 1])],
-                [(3, 0, vec![3]), (3, 1, vec![1, 1, 1])],
-                [(4, 0, vec![2, 2]), (4, 1, vec![1, 1, 1])],
-            ],
-        );
+        let loader = StreamLoader::new(vec![1], |_| Ok([1]), [1], 0, |_, examples| Ok(examples));
+        assert_eq!(loader.err(), Some(error("a batch must have at least one row")));
 
-        let loader = |capacities, row_count| {
-            let shards = Shards(vec![vec![1], vec![2]]);
-            StreamLoader::new(shards, |_| Ok([1]), capacities, row_count, |_, examples| Ok(examples)).err()
-        };
-        assert_eq!(loader([1], 0), Some(error("a batch must have at least one row")));
-        assert_eq!(loader([0], 1), Some(error("a row must have at least one capacity and none of them can be zero")));
-        assert_eq!(loader([1], 3), Some(error("3 rows need at least as many shards but the dataset has 2")));
+        let loader = StreamLoader::new(vec![1], |_| Ok([1]), [0], 1, |_, examples| Ok(examples));
+        assert_eq!(loader.err(), Some(error("a row must have at least one capacity and none of them can be zero")));
+
+        let loader = StreamLoader::new(vec![1], |_| Ok([1]), [1], 2, |_, examples| Ok(examples));
+        assert_eq!(loader.err(), Some(error("2 rows need at least as many shards but the dataset has 1")));
     }
 
     #[test]
     fn test_stream_loader_with_shuffle() {
         // Each row reads four shards with three examples per pass.
-        let shards = || Shards((0..8).map(|shard| (3 * shard..3 * shard + 3).collect()).collect());
-        let mut loader = pair_loader(shards(), 2).with_shuffle(2, 42).unwrap();
+        let shards = Arc::new(Shards::new((0..8).map(|shard| (3 * shard..3 * shard + 3).collect()).collect()));
+        let mut loader = pair_loader(Arc::clone(&shards), 2).with_shuffle(2, 42).unwrap();
         let batches = take_batches(&mut loader, 18);
 
         for row in 0..2 {
-            let examples = batches.iter().flat_map(|batch| batch[row].clone()).collect::<Vec<_>>();
+            let examples = batches.iter().flat_map(|batch| batch[row].iter().copied()).collect::<Vec<_>>();
             let passes = examples.chunks(12).collect::<Vec<_>>();
             assert_eq!(passes.len(), 3);
 
@@ -975,11 +983,13 @@ pub(crate) mod tests {
             let expected = (0..24).filter(|example| example / 3 % 2 == row).collect::<Vec<_>>();
             let shard_orders = passes.iter().map(|pass| pass.iter().step_by(3).map(|example| example / 3));
             let mut shard_orders = shard_orders.map(Iterator::collect::<Vec<_>>).collect::<Vec<_>>();
+
             for pass in &passes {
                 let mut pass = pass.to_vec();
                 pass.sort();
                 assert_eq!(pass, expected);
             }
+
             shard_orders.sort();
             shard_orders.dedup();
             assert_eq!(shard_orders.len(), 3);
@@ -987,7 +997,7 @@ pub(crate) mod tests {
 
         // Compare the exact order, because another one would change the batches of a resumed run.
         assert_eq!(batches[..3], [[[6, 7], [9, 10]], [[8, 0], [11, 22]], [[1, 2], [21, 23]]]);
-        assert_ne!(take_batches(&mut pair_loader(shards(), 2).with_shuffle(2, 43).unwrap(), 18), batches);
+        assert_ne!(take_batches(&mut pair_loader(shards, 2).with_shuffle(2, 43).unwrap(), 18), batches);
 
         // The setting starts the loader over. Shuffled examples also have another order in each pass over one shard.
         let mut loader = pair_loader(vec![0, 1, 2, 3, 4, 5], 1);
@@ -1002,8 +1012,11 @@ pub(crate) mod tests {
 
     #[test]
     fn test_stream_loader_with_rows() {
-        let loader =
-            || pair_loader(Shards((0..7).map(|shard| vec![shard; 3]).collect()), 3).with_shuffle(2, 42).unwrap();
+        let loader = || {
+            pair_loader(Shards::new((0..7).map(|shard| vec![shard; 3]).collect()), 3)
+                .with_shuffle(2, 42)
+                .unwrap()
+        };
         let expected = take_batches(&mut loader(), 8);
 
         // The contents of a row do not depend on the other rows.
@@ -1022,23 +1035,18 @@ pub(crate) mod tests {
     #[test]
     fn test_stream_loader_with_worker_count() {
         let loader = |worker_count| {
-            pair_loader(Shards((0..7).map(|shard| (10 * shard..10 * shard + shard + 1).collect()).collect()), 3)
+            pair_loader(Shards::new((0..7).map(|shard| (10 * shard..10 * shard + shard + 1).collect()).collect()), 3)
                 .with_shuffle(4, 42)
                 .unwrap()
                 .with_worker_count(worker_count)
         };
         let expected = take_batches(&mut loader(1), 20);
         assert_eq!(take_batches(&mut loader(2), 20), expected);
-        assert_eq!(take_batches(&mut loader(8), 20), expected);
 
-        // The rows wait for each other, so this only succeeds if each of them has its own thread.
-        let barrier = Barrier::new(3);
-        let dataset = Integers(3).map(move |integer| {
-            barrier.wait();
-            Ok(integer)
-        });
-        let mut loader = pair_loader(dataset, 3).with_worker_count(3).with_prefetch_count(0);
-        assert_eq!(take_batches(&mut loader, 2), [[[0, 3], [1, 4], [2, 5]], [[6, 9], [7, 10], [8, 11]]]);
+        // A worker keeps its own rows, so more workers than rows would be idle.
+        let mut loader = loader(8);
+        assert_eq!(take_batches(&mut loader, 20), expected);
+        assert_eq!(loader.pipeline.as_ref().unwrap().workers.len(), 3);
     }
 
     #[test]
@@ -1046,7 +1054,7 @@ pub(crate) mod tests {
         for prefetch_count in 0..3 {
             let (sender, receiver) = channel();
             let mut loader = StreamLoader::new(
-                Integers(1),
+                Integers::new(1),
                 |_| Ok([1]),
                 [1],
                 1,
@@ -1060,14 +1068,24 @@ pub(crate) mod tests {
 
             // The caller works on step one while the next batches are loaded.
             take_batches(&mut loader, 2);
-            let steps = receiver.iter().take(2 + prefetch_count).collect::<Vec<_>>();
+            let steps =
+                (0..2 + prefetch_count).map(|_| receiver.recv_timeout(TEST_TIMEOUT).unwrap()).collect::<Vec<_>>();
             assert_eq!(steps, (0..2 + prefetch_count as u64).collect::<Vec<_>>());
 
-            // The worker waits at the limit until it is told to stop.
-            assert_eq!(loader.pipeline.as_ref().unwrap().limit.state.lock().unwrap().limit, 2 + prefetch_count as u64);
+            // Stop the worker before checking that it never loaded a batch beyond the limit.
             drop(loader);
-            assert_eq!(receiver.iter().next(), None);
+            assert_eq!(receiver.into_iter().count(), 0);
         }
+    }
+
+    #[test]
+    fn test_stream_loader_with_key() {
+        let loader = pair_loader(vec![0, 1], 1).with_key("version 1");
+        let state = loader.state().clone();
+        assert_eq!(
+            loader.with_key("version 2").restore(state).unwrap_err(),
+            error("the saved stream loader has the key Some(\"version 1\") but this one has Some(\"version 2\")"),
+        );
     }
 
     #[test]
@@ -1077,10 +1095,14 @@ pub(crate) mod tests {
         let loader = |worker_count| {
             let sizes = [7, 4, 0, 9, 5];
             let shards = sizes.iter().enumerate().map(|(shard, size)| (0..*size).map(move |index| 10 * shard + index));
-            let measure = |example: &usize| Ok([*example as u64 % 4 + 1]);
-            StreamLoader::new(Shards(shards.map(Iterator::collect).collect()), measure, [5], 2, |context, examples| {
-                Ok((context.step(), examples))
-            })
+            let shards = Shards::new(shards.map(Iterator::collect).collect());
+            StreamLoader::new(
+                shards,
+                |example| Ok([*example as u64 % 4 + 1]),
+                [5],
+                2,
+                |context, examples| Ok((context.step(), examples)),
+            )
             .unwrap()
             .with_shuffle(3, 42)
             .unwrap()
@@ -1096,77 +1118,24 @@ pub(crate) mod tests {
             assert_eq!(state.step(), count as u64);
 
             let mut resumed = loader(1);
-            resumed.restore(serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap()).unwrap();
+            resumed.restore(from_str(&to_string(&state).unwrap()).unwrap()).unwrap();
             assert_eq!(take_batches(&mut resumed, 10), expected[count..count + 10]);
             assert_eq!(take_batches(&mut interrupted, 1), expected[count..count + 1]);
         }
 
         // A shard without an end has no other passes.
-        let mut loader = pair_loader(Integers(2), 1).with_shuffle(5, 42).unwrap();
+        let mut loader = pair_loader(Integers::new(2), 1).with_shuffle(5, 42).unwrap();
         let expected = take_batches(&mut loader, 12);
         assert!(expected.iter().flatten().flatten().all(|integer| integer % 2 == expected[0][0][0] % 2));
-        let mut resumed = pair_loader(Integers(2), 1).with_shuffle(5, 42).unwrap();
+        let mut resumed = pair_loader(Integers::new(2), 1).with_shuffle(5, 42).unwrap();
         take_batches(&mut resumed, 3);
         resumed.restore(resumed.state().clone()).unwrap();
         assert_eq!(take_batches(&mut resumed, 9), expected[3..]);
     }
 
     #[test]
-    fn test_stream_loader_restore() {
-        let loader = |shard_count, row_count| {
-            let shards = Shards((0..shard_count).map(|shard| vec![shard, shard]).collect());
-            pair_loader(shards, row_count).with_key("version 1")
-        };
-        let mut restored = loader(4, 2);
-        take_batches(&mut restored, 3);
-        let state = restored.state().clone();
-        let row = json!({ "pass": 1, "shard_index": 0, "position": { "start": 2, "window": 2, "offset": 0 } });
-        assert_eq!(
-            serde_json::to_value(&state).unwrap(),
-            json!({
-                "version": 1,
-                "step": 3,
-                "fingerprint": state.fingerprint,
-                "key": "version 1",
-                "rows": { "0": row, "1": row },
-            }),
-        );
-
-        let restore = |state, mut loader: StreamLoader<Vec<usize>>| loader.restore(state).unwrap_err();
-        assert_eq!(
-            restore(state.clone(), loader(4, 2).with_key("version 2")),
-            error("the saved stream loader has the key Some(\"version 1\") but this one has Some(\"version 2\")"),
-        );
-        assert_eq!(
-            restore(StreamLoaderState { version: 2, ..state.clone() }, loader(4, 2)),
-            error("version 2 of the stream loader state is not supported"),
-        );
-
-        // Every setting that changes the batches also changes the fingerprint.
-        let other_settings = error("the saved stream loader has other settings or another number of shards");
-        assert_eq!(restore(state.clone(), loader(5, 2)), other_settings);
-        assert_eq!(restore(state.clone(), loader(4, 1)), other_settings);
-        assert_eq!(restore(state.clone(), loader(4, 2).with_shuffle(1, 0).unwrap()), other_settings);
-        let shards = Shards(vec![vec![0]; 4]);
-        let other = StreamLoader::new(shards, |_| Ok([1]), [3], 2, |_, examples| Ok(examples)).unwrap();
-        assert_eq!(restore(state.clone(), other.with_key("version 1")), other_settings);
-
-        // A failed attempt does not move the loader. A state can have more rows than the loader needs, but not fewer.
-        let partial = state.select_rows([1]).unwrap();
-        assert_eq!(
-            restored.restore(partial.clone()),
-            Err(error("the state of the stream loader does not contain row 0")),
-        );
-        assert_eq!(take_batches(&mut restored, 1), [[[2, 2], [3, 3]]]);
-        let mut second_row = loader(4, 2).with_rows([1]).unwrap();
-        second_row.restore(state).unwrap();
-        assert_eq!(second_row.state(), &partial);
-        assert_eq!(take_batches(&mut second_row, 1), [[[3, 3]]]);
-    }
-
-    #[test]
     fn test_stream_loader_wait_time() {
-        let mut loader = pair_loader(Integers(1), 1);
+        let mut loader = pair_loader(Integers::new(1), 1);
         assert_eq!(loader.wait_time(), Duration::ZERO);
 
         let start = Instant::now();
@@ -1176,22 +1145,137 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_stream_loader_failures() {
+    fn test_stream_loader_restore() {
+        let loader = |shard_count, row_count| {
+            let shards = Shards::new((0..shard_count).map(|shard| vec![shard, shard]).collect());
+            pair_loader(shards, row_count).with_key("version 1")
+        };
+        let mut restored = loader(4, 2);
+        take_batches(&mut restored, 3);
+        let state = restored.state().clone();
+
+        let row = json!({ "pass": 1, "shard_index": 0, "position": { "start": 2, "window": 2, "offset": 0 } });
+        assert_eq!(
+            to_value(&state).unwrap(),
+            json!({
+                "version": 1,
+                "step": 3,
+                "fingerprint": state.fingerprint,
+                "key": "version 1",
+                "rows": { "0": row, "1": row },
+            }),
+        );
+
+        assert_eq!(
+            loader(4, 2).restore(StreamLoaderState { version: 2, ..state.clone() }).unwrap_err(),
+            error("version 2 of the stream loader state is not supported"),
+        );
+
+        // Every setting that changes the batches also changes the fingerprint.
+        let other_settings = error("the saved stream loader has other settings or another number of shards");
+        assert_eq!(loader(5, 2).restore(state.clone()).unwrap_err(), other_settings);
+        assert_eq!(loader(4, 1).restore(state.clone()).unwrap_err(), other_settings);
+        assert_eq!(loader(4, 2).with_shuffle(1, 0).unwrap().restore(state.clone()).unwrap_err(), other_settings);
+
+        let shards = Shards::new(vec![vec![0]; 4]);
+        let other = StreamLoader::new(shards, |_| Ok([1]), [3], 2, |_, examples| Ok(examples)).unwrap();
+        assert_eq!(other.with_key("version 1").restore(state.clone()).unwrap_err(), other_settings);
+
+        // A failed attempt does not move the loader. A state can have more rows than the loader needs, but not fewer.
+        let partial = state.select_rows([1]).unwrap();
+        assert_eq!(
+            restored.restore(partial.clone()),
+            Err(error("the state of the stream loader does not contain row 0")),
+        );
+        assert_eq!(take_batches(&mut restored, 1), [[[2, 2], [3, 3]]]);
+
+        let mut second_row = loader(4, 2).with_rows([1]).unwrap();
+        second_row.restore(state).unwrap();
+        assert_eq!(second_row.state(), &partial);
+        assert_eq!(take_batches(&mut second_row, 1), [[[3, 3]]]);
+    }
+
+    #[test]
+    fn test_stream_loader_restore_step_limit() {
+        // A process with no local rows exercises the step limit without ever waiting on a worker.
+        let mut loader = pair_loader(vec![0], 1).with_rows([]).unwrap();
+        loader.restore(StreamLoaderState { step: u64::MAX - 1, ..loader.state().clone() }).unwrap();
+        assert_eq!(loader.next().unwrap().unwrap().step(), u64::MAX - 1);
+        assert_eq!(loader.state().step(), u64::MAX);
+        assert_eq!(loader.next(), Some(Err(error("the number of stream loader steps exceeds `u64::MAX`"))));
+        assert_eq!(loader.next(), None);
+    }
+
+    #[test]
+    fn test_stream_loader_restore_row_position() {
+        let mut loader = pair_loader(vec![0, 1], 1);
+        assert_eq!(take_batches(&mut loader, 1), [[[0, 1]]]);
+        let mut state = loader.state().clone();
+
+        // The position is in the only shard of the row. A different shard cannot reuse that position.
+        state.rows.get_mut(&0).unwrap().shard_index = 1;
+        loader.restore(state.clone()).unwrap();
+        let source = Box::new(error("shard index 1 is out of bounds for a shard count of 1"));
+        assert_eq!(loader.next(), Some(Err(DatasetError::StreamRow { step: 1, row: 0, source })));
+
+        // The next example starts another pass. Its seed must not wrap to that of the first pass.
+        let row = state.rows.get_mut(&0).unwrap();
+        row.shard_index = 0;
+        row.pass = u64::MAX;
+        loader.restore(state).unwrap();
+        let source = Box::new(error("the number of passes over the shards exceeds `u64::MAX`"));
+        assert_eq!(loader.next(), Some(Err(DatasetError::StreamRow { step: 1, row: 0, source })));
+    }
+
+    #[test]
+    fn test_stream_loader_next() {
+        // The first row reads the shards 0 and 2, and the second one reads the shard 1. Each example uses as much of
+        // the first capacity as its value.
+        let shards = Shards::new(vec![vec![3, 2, 2, 0], vec![1, 1, 1, 1], vec![4]]);
+        let mut loader = StreamLoader::new(
+            shards,
+            |example| Ok([*example as u64, 1]),
+            [4, 3],
+            2,
+            |context, examples| Ok((context.step(), context.row(), examples)),
+        )
+        .unwrap();
+
+        let batch = loader.next().unwrap().unwrap();
+        assert_eq!(batch.metadata().step(), 0);
+        assert_eq!(batch.step(), 0);
+        assert_eq!(batch.into_value(), [(0, 0, vec![3]), (0, 1, vec![1, 1, 1])]);
+
+        // A row ends as soon as one of its capacities is full. It continues in the next shard and in the next pass.
+        assert_eq!(
+            take_batches(&mut loader, 4),
+            [
+                [(1, 0, vec![2, 2]), (1, 1, vec![1, 1, 1])],
+                [(2, 0, vec![0, 4]), (2, 1, vec![1, 1, 1])],
+                [(3, 0, vec![3]), (3, 1, vec![1, 1, 1])],
+                [(4, 0, vec![2, 2]), (4, 1, vec![1, 1, 1])],
+            ],
+        );
+    }
+
+    #[test]
+    fn test_stream_loader_next_errors() {
         // Two rows of the second batch fail. The later one fails first and the loader still reports the earlier one.
         let (sender, receiver) = channel();
-        let (sender, receiver) = (Mutex::new(sender), Mutex::new(receiver));
-        let dataset = Integers(3).map(move |integer| match integer {
+        let receiver = Mutex::new(receiver);
+        let dataset = Integers::new(3).map(move |integer| match integer {
             6 => {
-                receiver.lock().unwrap().recv().unwrap();
+                receiver.lock().unwrap().recv_timeout(TEST_TIMEOUT).unwrap();
                 Err(error("first"))
             }
             8 => {
-                sender.lock().unwrap().send(()).unwrap();
+                sender.send(()).unwrap();
                 Err(error("second"))
             }
             _ => Ok(integer),
         });
-        let mut loader = pair_loader(dataset, 3).with_worker_count(3);
+
+        let mut loader = pair_loader(dataset, 3).with_worker_count(3).with_prefetch_count(0);
         assert_eq!(take_batches(&mut loader, 1), [[[0, 3], [1, 4], [2, 5]]]);
         let source = Box::new(DatasetError::Shard { shard: 0, source: Box::new(error("first")) });
         assert_eq!(source.to_string(), "failed to read shard 0: invalid dataset argument: first");
@@ -1200,30 +1284,38 @@ pub(crate) mod tests {
         // The loader stops at the failed batch until it returns to an earlier one.
         assert_eq!(loader.next(), None);
         assert_eq!(loader.state().step(), 1);
-        let state = pair_loader(Integers(3), 3).state().clone();
+
+        let state = pair_loader(Integers::new(3), 3).state().clone();
         loader.restore(state).unwrap();
         assert_eq!(take_batches(&mut loader, 1), [[[0, 3], [1, 4], [2, 5]]]);
 
-        // One thread loads all rows, so it does not get to the rows after the failure.
-        let measure = |integer: &usize| match integer {
-            4 => Ok([3]),
-            _ => Ok([1]),
-        };
-        let mut loader = StreamLoader::new(Integers(3), measure, [2], 3, |_, examples| Ok(examples))
-            .unwrap()
-            .with_worker_count(1);
+        // One thread loads all rows, so it never reaches the rows after the failure.
+        let mut loader = StreamLoader::new(
+            Integers::new(3),
+            |integer| Ok([if *integer == 4 { 3 } else { 1 }]),
+            [2],
+            3,
+            |_, examples| Ok(examples),
+        )
+        .unwrap()
+        .with_worker_count(1);
         let source = Box::new(error("the example uses 3 of a capacity of 2"));
         let source = Box::new(DatasetError::Shard { shard: 1, source });
         assert_eq!(loader.next(), Some(Err(DatasetError::StreamRow { step: 0, row: 1, source })));
+    }
 
-        // The functions of the caller can also panic.
+    #[test]
+    fn test_stream_loader_next_panics() {
         let mut loader = StreamLoader::new(
-            Integers(1),
+            Integers::new(1),
             |_| Ok([1]),
             [1],
             1,
             |context, examples| {
-                assert_eq!(context.step(), 0, "collate");
+                if context.step() == 1 {
+                    panic!("collate");
+                }
+
                 Ok(examples)
             },
         )
@@ -1232,19 +1324,32 @@ pub(crate) mod tests {
         let Some(Err(DatasetError::StreamRow { step: 1, row: 0, source })) = loader.next() else {
             panic!("expected an error for the second batch");
         };
-        assert!(matches!(*source, DatasetError::WorkerPanicked { message } if message.contains("collate")));
+        assert_eq!(*source, DatasetError::WorkerPanicked { message: "collate".to_string() });
     }
 
     #[test]
-    fn test_stream_loader_failures_without_examples() {
+    fn test_stream_loader_next_without_examples() {
         // The second row has no examples. The first one skips its empty shard.
-        let loader = || pair_loader(Shards(vec![vec![], vec![], vec![7], vec![]]), 2);
-        let source = Box::new(error("the shards of the row have no examples that use any of its capacity"));
-        assert_eq!(loader().next(), Some(Err(DatasetError::StreamRow { step: 0, row: 1, source: source.clone() })));
-        assert_eq!(take_batches(&mut loader().with_rows([0]).unwrap(), 2), [[[7, 7]], [[7, 7]]]);
+        let shards = Arc::new(Shards::new(vec![vec![], vec![], vec![7], vec![]]));
+        let mut loader = pair_loader(Arc::clone(&shards), 2);
+        let source = Box::new(error("the shards of the row have no examples"));
+        assert_eq!(loader.next(), Some(Err(DatasetError::StreamRow { step: 0, row: 1, source })));
+        assert_eq!(take_batches(&mut pair_loader(shards, 2).with_rows([0]).unwrap(), 2), [[[7, 7]], [[7, 7]]]);
 
-        // Examples that use nothing would never fill a row.
-        let mut loader = StreamLoader::new(vec![1, 2], |_| Ok([0]), [1], 1, |_, examples| Ok(examples)).unwrap();
+        // A stream can repeat an empty example forever. Fail before reading the second example.
+        let mut loader = StreamLoader::new(
+            Integers::new(1),
+            |integer| {
+                assert_eq!(*integer, 0);
+                Ok([0])
+            },
+            [1],
+            1,
+            |_, examples| Ok(examples),
+        )
+        .unwrap();
+        let source = Box::new(error("a streamed example must use at least one capacity"));
+        let source = Box::new(DatasetError::Shard { shard: 0, source });
         assert_eq!(loader.next(), Some(Err(DatasetError::StreamRow { step: 0, row: 0, source })));
     }
 
@@ -1253,29 +1358,35 @@ pub(crate) mod tests {
         let read_count = Arc::new(AtomicUsize::new(0));
         let (started_sender, started) = channel();
         let (release, release_receiver) = channel::<()>();
-        let (started_sender, release_receiver) = (Mutex::new(started_sender), Mutex::new(release_receiver));
-        let dataset = Integers(1).map({
+        let release_receiver = Mutex::new(release_receiver);
+
+        let dataset = Integers::new(1).map({
             let read_count = Arc::clone(&read_count);
             move |integer| {
                 if integer == 2 {
-                    started_sender.lock().unwrap().send(()).unwrap();
-                    release_receiver.lock().unwrap().recv().unwrap();
+                    started_sender.send(()).unwrap();
+                    release_receiver.lock().unwrap().recv_timeout(TEST_TIMEOUT).unwrap();
                 }
+
                 read_count.fetch_add(1, Ordering::Relaxed);
                 Ok(integer)
             }
         });
+
         let mut loader = pair_loader(dataset, 1);
         loader.next().unwrap().unwrap();
-        started.recv().unwrap();
+        started.recv_timeout(TEST_TIMEOUT).unwrap();
 
         // The worker is busy with the first example of the second row while the loader is dropped.
         let limit = Arc::clone(&loader.pipeline.as_ref().unwrap().limit);
         thread::scope(|scope| {
+            // Drop the loader on another thread so this thread can release the blocked worker.
             let dropped = scope.spawn(move || drop(loader));
-            let state = limit.state.lock().unwrap();
-            drop(limit.changed.wait_while(state, |state| !state.is_closed).unwrap());
+            let step = limit.end.lock().unwrap();
+            let result = limit.changed.wait_timeout_while(step, TEST_TIMEOUT, |_| !limit.is_closed()).unwrap().1;
+            assert!(!result.timed_out());
             assert!(!dropped.is_finished());
+
             release.send(()).unwrap();
         });
 

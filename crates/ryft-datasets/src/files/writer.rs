@@ -1,6 +1,8 @@
+//! Write the splits of a dataset to Parquet files with [`ParquetWriter`].
+
 use std::io::Error as IoError;
 
-use arrow_schema::FieldRef;
+use arrow_schema::{FieldRef, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::errors::ParquetError;
@@ -8,17 +10,17 @@ use parquet::file::properties::{CdcOptions, WriterProperties};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_arrow::schema::{SchemaLike, TracingOptions};
+use serde_arrow::{Error as ArrowError, to_record_batch};
+
+#[cfg(feature = "hugging-face")]
+use serde_json::{Map, Value};
 
 use ryft_core::{FileSystemError, FileSystemPath, FileWriter, Publication};
 
 #[cfg(feature = "hugging-face")]
-use std::sync::Arc;
-
-#[cfg(feature = "hugging-face")]
 use ryft_core::HuggingFaceFileSystem;
 
-use crate::datasets::Dataset;
-use crate::errors::DatasetError;
+use crate::{Dataset, DatasetError};
 
 #[cfg(feature = "hugging-face")]
 use crate::files::hugging_face::update_card;
@@ -34,8 +36,8 @@ const BATCH_LENGTH: usize = 128;
 
 /// Writes the splits of a dataset as Parquet files.
 ///
-/// Each split gets one or several files, whose names start with the name of the split. All files become visible
-/// together in [`Self::finish`]. If anything fails before that, the writer discards them:
+/// Each split gets one or more files whose names start with the name of the split. On a local disk or the Hugging Face
+/// Hub, [`Self::finish`] makes all files visible together. Dropping the writer before then discards them.
 ///
 /// ```rust
 /// # use serde::{Deserialize, Serialize};
@@ -49,9 +51,9 @@ const BATCH_LENGTH: usize = 128;
 /// # let root = tempfile::tempdir()?;
 /// # let directory = root.path().join("data");
 /// let examples = ["one", "two", "three"].map(|text| Example { text: text.to_string() });
-/// ParquetWriter::new(directory.as_path())?
-///     .write("train", &examples[..2].to_vec())?
-///     .write("test", &examples[2..].to_vec())?
+/// ParquetWriter::new(&directory)?
+///     .write("train", &examples[..2])?
+///     .write("test", &examples[2..])?
 ///     .finish()?;
 ///
 /// let path = directory.join("train-00000.parquet");
@@ -62,8 +64,7 @@ const BATCH_LENGTH: usize = 128;
 /// # }
 /// ```
 ///
-/// With the `hugging-face` feature, `ParquetWriter::for_repository` writes a configuration of a dataset on the Hugging
-/// Face Hub.
+/// With the `hugging-face` feature, `ParquetWriter::for_repository` writes one configuration of a dataset to the Hub.
 ///
 /// # Columns
 ///
@@ -73,9 +74,9 @@ const BATCH_LENGTH: usize = 128;
 ///
 /// # Files
 ///
-/// The files are compressed with Zstandard and have a [page index](crate::ParquetDataset#page-indexes), so that
-/// reading one example is cheap. The boundaries of their pages depend on the contents. After a small change to a
-/// dataset, most pages therefore stay the same, and an upload to the Hub only transfers the others.
+/// The files are compressed with Zstandard and have a [page index](crate::ParquetDataset#page-indexes), so that reading
+/// one example is cheap. The boundaries of their pages depend on the contents. After a small change to a dataset, most
+/// pages therefore stay the same, and an upload to the Hub only transfers the others.
 ///
 /// Object stores cannot publish several files together. There, each file becomes visible as soon as it is complete,
 /// and the files stay in place after a failure.
@@ -92,9 +93,9 @@ pub struct ParquetWriter {
     /// Names of the splits so far.
     splits: Vec<String>,
 
-    /// Repository whose card should mention the files, along with the name of the configuration.
+    /// Metadata of the dataset card to update, along with the name of the configuration.
     #[cfg(feature = "hugging-face")]
-    repository: Option<(HuggingFaceFileSystem, String)>,
+    card: Option<(Map<String, Value>, String)>,
 }
 
 impl ParquetWriter {
@@ -110,18 +111,21 @@ impl ParquetWriter {
             return Err(FileSystemError::Io { path: directory.to_string(), message }.into());
         }
 
-        let publication =
-            if directory.filesystem().supports_publications() { Some(directory.publication()?) } else { None };
-        if publication.is_none() {
+        let (directory, publication) = if directory.filesystem().supports_publications() {
+            let publication = directory.publication()?;
+            (publication.directory().clone(), Some(publication))
+        } else {
             directory.create_directory()?;
-        }
+            (directory, None)
+        };
+
         Ok(Self {
-            directory: publication.as_ref().map_or(directory, |publication| publication.directory().clone()),
             publication,
+            directory,
             file_size: DEFAULT_FILE_SIZE,
             splits: Vec::new(),
             #[cfg(feature = "hugging-face")]
-            repository: None,
+            card: None,
         })
     }
 
@@ -157,34 +161,43 @@ impl ParquetWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`DatasetError::InvalidArgument`] if the Hub does not support the name of the configuration, and
-    /// [`DatasetError::FileSystem`] if the repository cannot be accessed or changed.
+    /// Returns [`DatasetError::InvalidArgument`] if the name is invalid, reserved for the default configuration or
+    /// would replace a file. Returns [`DatasetError::FileSystem`] if the repository cannot be accessed or changed.
     #[cfg(feature = "hugging-face")]
     pub fn for_repository(repository: HuggingFaceFileSystem, configuration: &str) -> Result<Self, DatasetError> {
-        let directory = match configuration {
-            "default" => "data",
-            "" | "." | ".." | "data" => "",
-            configuration if configuration.contains(['<', '>', ':', '/', '\\', '|', '?', '*', '"']) => "",
-            configuration => configuration,
-        };
-
-        if directory.is_empty() {
+        // The directory also becomes part of the file patterns in the card, so a name cannot contain wildcards.
+        if matches!(configuration, "" | "." | ".." | "data" | "README.md")
+            || configuration.contains(['<', '>', ':', '/', '\\', '|', '?', '*', '"', '[', ']'])
+            || configuration.chars().any(char::is_control)
+        {
             let message = format!("`{configuration}` is not a valid name for a configuration");
             return Err(DatasetError::InvalidArgument { message });
         }
 
-        let publication = FileSystemPath::new(Arc::new(repository.clone()), "").publication()?;
-        let directory = publication.directory().join(directory);
+        // A clone can publish between opening the commit and reading the parsed metadata from the Hub.
+        let parent = repository.commit()?;
+        let publication = repository.begin_commit(format!("Update dataset configuration `{configuration}`"))?;
+        let metadata = repository.card()?.unwrap_or_default();
+        if repository.commit()? != parent {
+            return Err(FileSystemError::Conflict { path: repository.name().to_string() }.into());
+        }
+
+        let name = if configuration == "default" { "data" } else { configuration };
+        let directory = publication.directory().join(name);
         if directory.exists()? {
+            if !directory.is_directory()? {
+                let message = format!("the configuration `{configuration}` would replace the file `{directory}`");
+                return Err(DatasetError::InvalidArgument { message });
+            }
             directory.remove()?;
         }
 
         Ok(Self {
-            directory,
             publication: Some(publication),
+            directory,
             file_size: DEFAULT_FILE_SIZE,
             splits: Vec::new(),
-            repository: Some((repository, configuration.to_string())),
+            card: Some((metadata, configuration.to_string())),
         })
     }
 
@@ -199,30 +212,31 @@ impl ParquetWriter {
     /// # Errors
     ///
     /// Returns [`DatasetError::InvalidArgument`] if the name is not valid or if this writer already has a split with
-    /// that name. A name consists of letters, digits, underscores and periods. The same error reports examples that do
-    /// not have the same [columns](Self#columns). Returns the errors of the dataset and [`DatasetError::FileSystem`]
-    /// if the files cannot be written.
-    pub fn write<D: Dataset>(mut self, split: &str, examples: &D) -> Result<Self, DatasetError>
+    /// that name. Each part of the name between periods must contain one or more letters, digits or underscores. The
+    /// same error reports examples that do not have the same [columns](Self#columns). Returns the errors of the dataset
+    /// and [`DatasetError::FileSystem`] if the files cannot be written.
+    pub fn write<D: ?Sized + Dataset>(mut self, split: &str, examples: &D) -> Result<Self, DatasetError>
     where
         D::Example: Serialize + DeserializeOwned,
     {
-        let is_word = |part: &str| {
+        let valid = split.split('.').all(|part| {
             !part.is_empty() && part.chars().all(|character| character.is_alphanumeric() || character == '_')
-        };
-
-        if !split.split('.').all(is_word) || self.splits.iter().any(|other| other == split) {
+        });
+        if !valid || self.splits.iter().any(|other| other == split) {
             let message = format!("`{split}` is not a valid name for another split");
             return Err(DatasetError::InvalidArgument { message });
         }
 
         self.splits.push(split.to_string());
 
+        let schema = Vec::<FieldRef>::from_type::<D::Example>(tracing_options()).ok().map(Schema::new);
         let mut files = SplitWriter {
             directory: &self.directory,
             split,
             file_size: self.file_size,
             file_count: 0,
-            columns: None,
+            infer_schema: schema.is_none(),
+            schema,
             file: None,
         };
 
@@ -241,7 +255,6 @@ impl ParquetWriter {
         if !batch.is_empty() || files.file_count == 0 {
             files.write(&batch)?;
         }
-
         files.finish_file()?;
 
         Ok(self)
@@ -251,19 +264,23 @@ impl ParquetWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`DatasetError::FileSystem`] if this fails. On the Hub, this includes changes to the repository since
-    /// this writer was created.
+    /// Returns [`DatasetError::InvalidArgument`] if no split has been written. Returns [`DatasetError::FileSystem`] if
+    /// publication fails, for example because the repository on the Hub has changed since this writer was created.
     pub fn finish(self) -> Result<(), DatasetError> {
+        if self.splits.is_empty() {
+            return Err(DatasetError::InvalidArgument { message: "the dataset needs at least one split".to_string() });
+        }
+
         #[cfg(feature = "hugging-face")]
-        if let Some((repository, configuration)) = &self.repository {
-            let path = self.directory.parent().unwrap_or_else(|| self.directory.clone()).join("README.md");
+        if let Some((metadata, configuration)) = self.card {
+            let path = self.directory.parent().unwrap().join("README.md");
             let card = if path.exists()? { path.read()? } else { Vec::new() };
             let card = String::from_utf8(card)
                 .map_err(|error| FileSystemError::InvalidFile { path: path.to_string(), message: error.to_string() })?;
+
             let directory = self.directory.path().display();
             let patterns = self.splits.iter().map(|split| (split.as_str(), format!("{directory}/{split}-*.parquet")));
-            let metadata = repository.card()?.unwrap_or_default();
-            path.write(update_card(&card, metadata, configuration, patterns.collect())?.as_bytes())?;
+            path.write(update_card(&card, metadata, &configuration, patterns.collect())?.as_bytes())?;
         }
 
         self.publication.map_or(Ok(()), |publication| publication.finish()).map_err(DatasetError::from)
@@ -271,12 +288,12 @@ impl ParquetWriter {
 }
 
 /// Writes the files of one split.
-struct SplitWriter<'w> {
+struct SplitWriter<'o> {
     /// Directory that receives the files.
-    directory: &'w FileSystemPath,
+    directory: &'o FileSystemPath,
 
     /// Name of the split.
-    split: &'w str,
+    split: &'o str,
 
     /// Size in bytes after which a file ends.
     file_size: usize,
@@ -284,8 +301,11 @@ struct SplitWriter<'w> {
     /// Number of files so far.
     file_count: usize,
 
-    /// Columns of all files, which the first batch determines.
-    columns: Option<Vec<FieldRef>>,
+    /// Whether the examples determine the columns because their type leaves them open, as with a map.
+    infer_schema: bool,
+
+    /// Columns of all files. The first batch determines them if they are unknown.
+    schema: Option<Schema>,
 
     /// Current file, if any.
     file: Option<(FileSystemPath, ArrowWriter<Box<dyn FileWriter>>)>,
@@ -293,13 +313,25 @@ struct SplitWriter<'w> {
 
 impl SplitWriter<'_> {
     /// Writes `examples` to the current file and finishes it if it is large enough.
-    fn write<T: Serialize + DeserializeOwned>(&mut self, examples: &[T]) -> Result<(), DatasetError> {
-        let columns = match &self.columns {
-            Some(columns) => columns,
-            None => self.columns.insert(find_columns(examples).map_err(|error| self.columns_error(error))?),
-        };
+    fn write<T: Serialize>(&mut self, examples: &[T]) -> Result<(), DatasetError> {
+        if self.infer_schema {
+            // `serde_arrow` ignores fields outside the schema. Reject a new field before losing its values, including
+            // when it appears inside a nested map.
+            let fields = Vec::<FieldRef>::from_samples(examples, tracing_options())
+                .map_err(|error| self.columns_error(error))?;
+            let schema = Schema::new(fields);
+            if let Some(first) = &self.schema {
+                if !Schema::try_merge([first.clone(), schema]).is_ok_and(|merged| merged == *first) {
+                    let message = format!("the columns of the split `{}` changed after the first batch", self.split);
+                    return Err(DatasetError::InvalidArgument { message });
+                }
+            } else {
+                self.schema = Some(schema);
+            }
+        }
 
-        let batch = serde_arrow::to_record_batch(columns, &examples).map_err(|error| self.columns_error(error))?;
+        let columns = self.schema.as_ref().unwrap().fields();
+        let batch = to_record_batch(columns, &examples).map_err(|error| self.columns_error(error))?;
 
         let (path, writer) = match &mut self.file {
             Some(file) => file,
@@ -338,25 +370,20 @@ impl SplitWriter<'_> {
     }
 
     /// Returns the error for examples that do not fit into the same columns.
-    fn columns_error(&self, error: serde_arrow::Error) -> DatasetError {
+    fn columns_error(&self, error: ArrowError) -> DatasetError {
         let message = format!("cannot write the examples of the split `{}` as columns: {error}", self.split);
         DatasetError::InvalidArgument { message }
     }
 }
 
-/// Returns the columns for the type `T`, or for the first `examples` if the type does not determine them.
-fn find_columns<T: Serialize + DeserializeOwned>(examples: &[T]) -> Result<Vec<FieldRef>, serde_arrow::Error> {
-    // These are the types that other libraries use by default, if there is a choice.
-    let options = TracingOptions::default()
+/// Chooses the column types that other libraries use by default when several types can store a field.
+fn tracing_options() -> TracingOptions {
+    TracingOptions::default()
         .allow_null_fields(true)
         .bytes_as_large_binary(false)
         .enums_without_data_as_strings(true)
         .sequence_as_large_list(false)
-        .strings_as_large_utf8(false);
-    Vec::from_type::<T>(options.clone()).or_else(|error| match examples {
-        [] => Err(error),
-        examples => Vec::from_samples(examples, options),
-    })
+        .strings_as_large_utf8(false)
 }
 
 /// Returns the error for a failure to write the file at `path`.
@@ -375,24 +402,33 @@ fn write_error(path: &FileSystemPath, error: ParquetError) -> DatasetError {
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::Path;
 
-    #[cfg(feature = "object-store")]
+    #[cfg(any(feature = "object-store", feature = "hugging-face"))]
     use std::sync::Arc;
 
     use parquet::file::reader::{FileReader, SerializedFileReader};
     use pretty_assertions::assert_eq;
     use serde::Deserialize;
 
+    #[cfg(feature = "hugging-face")]
+    use indoc::indoc;
     #[cfg(feature = "object-store")]
     use object_store::memory::InMemory;
+    #[cfg(feature = "hugging-face")]
+    use serde_json::json;
 
     #[cfg(feature = "object-store")]
     use ryft_core::ObjectStoreFileSystem;
 
-    use crate::datasets::IndexedDataset;
+    use crate::IndexedDataset;
+    use crate::files::FileOptions;
+    use crate::files::parquet::ParquetDataset;
     use crate::files::tests::collect;
-    use crate::files::{FileOptions, ParquetDataset};
+
+    #[cfg(feature = "hugging-face")]
+    use crate::files::hugging_face::tests::start_repository;
+    #[cfg(feature = "hugging-face")]
+    use crate::files::hugging_face::{HuggingFaceDataset, HuggingFaceOptions};
 
     use super::*;
 
@@ -419,32 +455,102 @@ mod tests {
         examples
     }
 
-    /// Returns the names of the files in `directory`.
-    fn file_names(directory: &Path) -> Vec<String> {
-        FileSystemPath::from(directory).list().unwrap()
+    #[test]
+    fn test_parquet_writer_new() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            ParquetWriter::new(root.path()).err(),
+            Some(DatasetError::FileSystem(FileSystemError::Io {
+                path: root.path().display().to_string(),
+                message: "the directory for the new dataset already exists".to_string(),
+            })),
+        );
+    }
+
+    #[cfg(feature = "hugging-face")]
+    #[test]
+    fn test_parquet_writer_for_repository() {
+        let card = b"---\nlicense: mit\n---\n# Numbers\n".to_vec();
+        let files = vec![("README.md", card), ("data/old.parquet", Vec::new()), ("other/file", Vec::new())];
+        let (repository, _server) = start_repository(json!({ "license": "mit" }), files, Vec::new());
+        let (train, test) = (examples(2), examples(1));
+
+        let writer = ParquetWriter::for_repository(repository.clone(), "default").unwrap();
+        writer.write("train", &train).unwrap().write("test", &test).unwrap().finish().unwrap();
+        assert_eq!(repository.commit(), Ok("published".to_string()));
+        assert_eq!(
+            repository.files().unwrap(),
+            ["README.md", "data/test-00000.parquet", "data/train-00000.parquet", "other/file"],
+        );
+
+        let path = FileSystemPath::new(Arc::new(repository.clone()), "README.md");
+        assert_eq!(
+            String::from_utf8(path.read().unwrap()).unwrap(),
+            indoc! {"
+                ---
+                license: mit
+                configs:
+                - config_name: default
+                  data_files:
+                  - path: data/train-*.parquet
+                    split: train
+                  - path: data/test-*.parquet
+                    split: test
+                ---
+                # Numbers
+            "},
+        );
+
+        for (split, examples) in [("train", train), ("test", test)] {
+            let options = HuggingFaceOptions::new("default", split);
+            let dataset = HuggingFaceDataset::<Example>::open(repository.clone(), options).unwrap();
+            assert_eq!(collect(&dataset), examples);
+        }
+    }
+
+    #[cfg(feature = "hugging-face")]
+    #[test]
+    fn test_parquet_writer_for_repository_invalid_configuration() {
+        let (repository, _server) = start_repository(Value::Null, vec![("LICENSE", b"MIT".to_vec())], Vec::new());
+        for name in ["", "data", "..", "a/b", "a[bc]", "README.md"] {
+            let message = format!("`{name}` is not a valid name for a configuration");
+            let error = DatasetError::InvalidArgument { message };
+            assert_eq!(ParquetWriter::for_repository(repository.clone(), name).err(), Some(error));
+        }
+
+        assert_eq!(
+            ParquetWriter::for_repository(repository, "LICENSE").err(),
+            Some(DatasetError::InvalidArgument {
+                message: "the configuration `LICENSE` would replace the file `LICENSE`".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_parquet_writer_with_file_size() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("data");
+        let train = examples(2 * BATCH_LENGTH + 1);
+        let writer = ParquetWriter::new(&directory).unwrap().with_file_size(1);
+        writer.write("train", &train[..]).unwrap().finish().unwrap();
+
+        let names = ["train-00000", "train-00001", "train-00002"].map(|name| format!("{name}.parquet"));
+        assert_eq!(FileSystemPath::from(&directory).list().unwrap(), names);
+        let paths = names.iter().map(|name| directory.join(name));
+        let dataset = ParquetDataset::<Example>::open(paths, FileOptions::new()).unwrap();
+        assert_eq!(collect(&dataset), train);
     }
 
     #[test]
     fn test_parquet_writer_write() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("data");
-        let train = examples(300);
-        let writer = ParquetWriter::new(directory.as_path()).unwrap().with_file_size(1);
-        let writer = writer.write("train", &train).unwrap().write("empty", &Vec::<Example>::new()).unwrap();
-        assert!(!directory.exists());
-        assert_eq!(writer.finish(), Ok(()));
-        let names = ["empty-00000", "train-00000", "train-00001", "train-00002"].map(|name| format!("{name}.parquet"));
-        assert_eq!(file_names(&directory), names);
-
-        let open = |names: &[String]| {
-            let paths = names.iter().map(|name| directory.join(name));
-            ParquetDataset::<Example>::open(paths, FileOptions::new()).unwrap()
-        };
-        assert_eq!(collect(&open(&names[1..])), train);
-        assert_eq!(open(&names[..1]).len(), 0);
+        let writer = ParquetWriter::new(&directory).unwrap();
+        writer.write("train", &examples(2)).unwrap().finish().unwrap();
 
         // Other libraries see common types.
-        let file = SerializedFileReader::new(fs::File::open(directory.join(&names[1])).unwrap()).unwrap();
+        let file = fs::File::open(directory.join("train-00000.parquet")).unwrap();
+        let file = SerializedFileReader::new(file).unwrap();
         let schema = file.metadata().file_metadata().schema_descr();
         let types = schema.columns().iter().map(|column| (column.path().string(), column.logical_type_ref()));
         let types = types.map(|(path, logical_type)| format!("{path}: {logical_type:?}")).collect::<Vec<_>>();
@@ -460,33 +566,38 @@ mod tests {
 
     #[test]
     fn test_parquet_writer_write_maps() {
-        // The first examples determine the columns.
-        let example = |entries: &[(&str, &str)]| {
-            entries
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect::<BTreeMap<_, _>>()
-        };
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("data");
-        let mut train = vec![example(&[("a", "0"), ("b", "1")]); 129];
-        let writer = ParquetWriter::new(directory.as_path()).unwrap();
+        let example = BTreeMap::from([("a".to_string(), "0".to_string()), ("b".to_string(), "1".to_string())]);
+        let mut train = vec![example; BATCH_LENGTH + 1];
+        let writer = ParquetWriter::new(&directory).unwrap();
         writer.write("train", &train).unwrap().finish().unwrap();
+
         let path = directory.join("train-00000.parquet");
         let dataset = ParquetDataset::<BTreeMap<String, String>>::open([path], FileOptions::new()).unwrap();
         assert_eq!(collect(&dataset), train);
 
-        // A failure discards all files.
-        train[128] = example(&[("a", "0")]);
+        // A new key after the first batch would otherwise disappear from the file.
+        train[BATCH_LENGTH].insert("c".to_string(), "2".to_string());
         let directory = root.path().join("other");
-        let writer = ParquetWriter::new(directory.as_path()).unwrap();
+        let writer = ParquetWriter::new(&directory).unwrap();
+        assert_eq!(
+            writer.write("train", &train).err(),
+            Some(DatasetError::InvalidArgument {
+                message: "the columns of the split `train` changed after the first batch".to_string(),
+            }),
+        );
+
+        // A missing non-nullable key also fails and discards all files.
+        train[BATCH_LENGTH] = BTreeMap::from([("a".to_string(), "0".to_string())]);
+        let writer = ParquetWriter::new(&directory).unwrap();
         let error = writer.write("train", &train).err().unwrap();
         assert!(matches!(
             &error,
             DatasetError::InvalidArgument { message }
                 if message.starts_with("cannot write the examples of the split `train` as columns: "),
         ));
-        assert_eq!(file_names(root.path()), ["data"]);
+        assert_eq!(FileSystemPath::from(root.path()).list().unwrap(), ["data"]);
     }
 
     #[test]
@@ -511,18 +622,32 @@ mod tests {
         let dataset = ParquetDataset::<Example>::open([directory.join("train-00000.parquet")], FileOptions::new());
         assert_eq!(collect(&dataset.unwrap()), train);
         assert_eq!(writer.finish(), Ok(()));
-        assert!(ParquetWriter::new(directory).is_err());
-    }
-
-    #[test]
-    fn test_parquet_writer_new_existing_directory() {
-        let root = tempfile::tempdir().unwrap();
         assert_eq!(
-            ParquetWriter::new(root.path()).err(),
+            ParquetWriter::new(directory).err(),
             Some(DatasetError::FileSystem(FileSystemError::Io {
-                path: root.path().display().to_string(),
+                path: "data".to_string(),
                 message: "the directory for the new dataset already exists".to_string(),
             })),
         );
+    }
+
+    #[test]
+    fn test_parquet_writer_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("data");
+        let writer = ParquetWriter::new(&directory).unwrap();
+        assert_eq!(
+            writer.finish(),
+            Err(DatasetError::InvalidArgument { message: "the dataset needs at least one split".to_string() }),
+        );
+        assert!(!directory.exists());
+
+        // A split can be empty if its type determines the schema.
+        let writer = ParquetWriter::new(&directory).unwrap().write("empty", &[] as &[Example]).unwrap();
+        assert!(!directory.exists());
+        assert_eq!(writer.finish(), Ok(()));
+
+        let path = directory.join("empty-00000.parquet");
+        assert_eq!(ParquetDataset::<Example>::open([path], FileOptions::new()).unwrap().len(), 0);
     }
 }

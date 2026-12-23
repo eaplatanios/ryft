@@ -1,3 +1,5 @@
+//! Resolve the configuration and split of a [`HuggingFaceDataset`] to files at a single commit of the Hub.
+
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -9,9 +11,10 @@ use serde_json::{Map, Value, json};
 
 use ryft_core::{FileSystemError, FileSystemPath, HuggingFaceFileSystem};
 
-use crate::datasets::{Dataset, IndexedDataset, IndexedIterator};
-use crate::errors::DatasetError;
-use crate::files::{FileOptions, JsonLinesDataset, ParquetDataset};
+use crate::files::FileOptions;
+use crate::files::json::JsonLinesDataset;
+use crate::files::parquet::ParquetDataset;
+use crate::{Dataset, DatasetError, IndexedDataset, IndexedIterator};
 
 /// Names that identify each split in the path of a file, in the order in which the Hub tries them.
 const SPLIT_KEYWORDS: [(&str, &[&str]); 3] = [
@@ -75,33 +78,38 @@ impl HuggingFaceOptions {
 
     /// Returns the paths of the files in `repository` that belong to the split, in the order of their examples.
     ///
-    /// [`HuggingFaceDataset`] does this itself. Use this function to read the original files of a split
-    /// in a format that it does not support. For example, pass the paths of compressed JSON Lines files to
-    /// `CompressedJsonLinesDataset::open`, which needs the `compression` feature. Then identify the data by the
-    /// [commit](HuggingFaceFileSystem::commit) of the repository in
-    /// [`StreamLoader::with_key`](crate::StreamLoader::with_key).
+    /// These paths keep reading the same commit even if a clone of the repository publishes changes. Use them for
+    /// formats that [`HuggingFaceDataset`] cannot read directly. For example, with the `compression` feature, pass
+    /// the paths of compressed JSON Lines files to `CompressedJsonLinesDataset::open`. Identify the data by the
+    /// [commit](HuggingFaceFileSystem::commit) in [`StreamLoader::with_key`](crate::StreamLoader::with_key).
     ///
     /// # Errors
     ///
     /// Returns [`DatasetError::InvalidArgument`] if the configuration or the split does not exist. Returns
     /// [`DatasetError::FileSystem`] if the repository cannot be accessed or if it needs a script.
     pub fn find_files(&self, repository: HuggingFaceFileSystem) -> Result<Vec<FileSystemPath>, DatasetError> {
-        let card = repository.card()?.unwrap_or_default();
-        let files = find_files(repository.name(), &repository.files()?, card, &self.configuration, &self.split)?;
+        let repository = repository.pinned()?;
+        let files = self.split_files(&repository)?;
         Ok(join_files(repository, files))
+    }
+
+    /// Returns the names of the files of this split at the given commit of `repository`.
+    fn split_files(&self, repository: &HuggingFaceFileSystem) -> Result<Vec<String>, DatasetError> {
+        let card = repository.card()?.unwrap_or_default();
+        find_files(repository.name(), &repository.files()?, card, &self.configuration, &self.split)
     }
 }
 
 /// Examples of type `T` in one split of a dataset on the [Hugging Face Hub](https://huggingface.co/datasets).
 ///
-/// The [file system](HuggingFaceFileSystem) determines the repository, the revision and the access token. The dataset
-/// reads the files on demand and only downloads the [blocks](crate::files#blocks) that contain the requested examples.
+/// The [file system](HuggingFaceFileSystem) determines the repository, the revision and the access token. After
+/// [indexing the files](crate::files#reusing-the-index), the dataset downloads only the [blocks](crate::files#blocks)
+/// that contain the requested examples.
 ///
 /// ```rust,no_run
 /// # use serde::Deserialize;
-/// # use ryft_datasets::{DataLoader, FixedPlanner, HuggingFaceDataset, HuggingFaceOptions, IndexedDataset, Order};
-/// # use ryft_datasets::Remainder;
 /// # use ryft_core::HuggingFaceFileSystem;
+/// # use ryft_datasets::{HuggingFaceDataset, HuggingFaceOptions, IndexedDataset};
 ///
 /// #[derive(Deserialize)]
 /// struct Problem {
@@ -124,19 +132,19 @@ impl HuggingFaceOptions {
 /// The `configs` entry of the dataset card assigns files to the configurations and splits.
 /// Without such an entry, the names of the files determine the split according to the
 /// [rules of the Hub](https://huggingface.co/docs/hub/datasets-file-names-and-splits). For example, `data/dev.jsonl`
-/// belongs to the split `validation`. A split contains its files in the order of the patterns that match them, and then
-/// in the order of their paths.
+/// belongs to the split `validation`. A split contains its files in the order of the patterns that match them, and
+/// then in the order of their paths.
 ///
 /// Datasets that need a Python script to locate their files are not supported.
 ///
 /// # Formats
 ///
-/// If a split consists of Parquet files or of uncompressed JSON Lines files, the dataset reads them directly.
-/// The latter must have the extension `jsonl` or `ndjson`. For all other splits, it reads the
+/// The dataset reads a split directly if every file is Parquet or every file is uncompressed
+/// JSON Lines with the extension `jsonl` or `ndjson`. For other formats it reads the
 /// [Parquet files](https://huggingface.co/docs/dataset-viewer/parquet) that the Hub created from them. The Hub only
-/// does this for the latest commit of the `main` branch, and only for the beginning of a large split. Refer to
-/// [`HuggingFaceOptions::with_partial_conversion`] for the latter case. [`HuggingFaceOptions::find_files`] provides the
-/// original files, such as compressed JSON Lines files.
+/// converts the latest commit of the `main` branch and can stop before the end of a large split. Use
+/// [`HuggingFaceOptions::with_partial_conversion`] to accept an incomplete split. [`HuggingFaceOptions::find_files`]
+/// provides the original files, such as compressed JSON Lines files.
 ///
 /// Images and audio are structs that contain the encoded bytes. This dataset does not decode them.
 ///
@@ -156,8 +164,9 @@ pub struct HuggingFaceDataset<T> {
 impl<T: DeserializeOwned> HuggingFaceDataset<T> {
     /// Opens the split of the dataset in `repository` that `options` name.
     ///
-    /// This lists the files in the repository and then finds the blocks of the split like [`ParquetDataset::open`]
-    /// or [`JsonLinesDataset::open`].
+    /// This lists the files at the current commit and finds the blocks of the split like [`ParquetDataset::open`] or
+    /// [`JsonLinesDataset::open`]. Reading examples continues to use this commit even if a clone of the file system
+    /// publishes changes to the repository.
     ///
     /// # Errors
     ///
@@ -165,25 +174,29 @@ impl<T: DeserializeOwned> HuggingFaceDataset<T> {
     /// converted only the beginning of the split and the options do not accept that. Returns
     /// [`DatasetError::FileSystem`] if a file cannot be read or if the repository needs a script.
     pub fn open(repository: HuggingFaceFileSystem, options: HuggingFaceOptions) -> Result<Self, DatasetError> {
-        let mut paths = options.find_files(repository.clone())?;
+        let repository = repository.pinned()?;
+        let files = options.split_files(&repository)?;
         let HuggingFaceOptions { configuration, split, mut file_options, allow_partial_conversion } = options;
         let mut key = format!("{}@{}/{configuration}/{split}", repository.name(), repository.commit()?);
+
         let has_extension = |extensions: &[&str]| {
-            paths.iter().all(|path| {
-                let extension = path.path().extension().and_then(|extension| extension.to_str());
+            files.iter().all(|file| {
+                let extension = Path::new(file).extension().and_then(|extension| extension.to_str());
                 extension.is_some_and(|extension| extensions.iter().any(|other| other.eq_ignore_ascii_case(extension)))
             })
         };
 
         let open_json_lines = has_extension(&["jsonl", "ndjson"]);
-        if !open_json_lines && !has_extension(&["parquet"]) {
+        let paths = if open_json_lines || has_extension(&["parquet"]) {
+            join_files(repository, files)
+        } else {
             let conversion = repository.parquet_conversion()?;
             let files = conversion.files()?;
             let files =
                 find_converted_files(conversion.name(), files, &configuration, &split, allow_partial_conversion)?;
             key.push_str(&format!("/parquet@{}", conversion.commit()?));
-            paths = join_files(conversion, files);
-        }
+            join_files(conversion, files)
+        };
 
         file_options.key = Some(key.clone());
         let examples = if open_json_lines {
@@ -195,8 +208,8 @@ impl<T: DeserializeOwned> HuggingFaceDataset<T> {
         Ok(Self { examples, key })
     }
 
-    /// Returns a string that identifies the examples of this dataset. It contains the names of the repository,
-    /// the configuration and the split, and the hash of each commit that the dataset reads.
+    /// Returns a string that identifies the examples of this dataset. It contains the names of the repository, the
+    /// configuration and the split, and the hash of each commit that the dataset reads.
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -319,13 +332,6 @@ fn find_files(
 ) -> Result<Vec<String>, DatasetError> {
     let mut configurations = card.configs.unwrap_or_default();
 
-    // The naming rules do not apply to a dataset with a script, because only the script knows its files.
-    let script = format!("{}.py", name.rsplit('/').next().unwrap_or(name));
-    if files.contains(&script) && configurations.iter().all(|configuration| configuration.data_files.is_none()) {
-        let message = format!("the dataset needs the Python script `{script}`, which Ryft cannot run");
-        return Err(FileSystemError::Unsupported { path: name.to_string(), message }.into());
-    }
-
     if configurations.is_empty() {
         let config_name = "default".to_string();
         configurations.push(Configuration { config_name, data_dir: None, data_files: None });
@@ -336,12 +342,20 @@ fn find_files(
         return Err(unknown_name_error(name, "configuration", configuration, names));
     };
 
-    // The patterns are relative to the directory of the configuration.
+    // Patterns for a different configuration cannot replace the script for this one.
     let Configuration { data_dir, data_files, .. } = configurations.swap_remove(index);
+    let script = format!("{}.py", name.rsplit('/').next().unwrap());
+    if data_files.is_none() && files.contains(&script) {
+        let message = format!("the dataset needs the Python script `{script}`, which Ryft cannot run");
+        return Err(FileSystemError::Unsupported { path: name.to_string(), message }.into());
+    }
+
+    // The patterns are relative to the directory of the configuration.
     let directory = data_dir.unwrap_or_default();
     let directory = directory.trim_start_matches("./").trim_matches('/');
-    let prefix = if directory.is_empty() { String::new() } else { format!("{directory}/") };
+    let prefix = if matches!(directory, "" | ".") { String::new() } else { format!("{directory}/") };
     let files = files.iter().filter_map(|file| file.strip_prefix(&prefix)).collect::<Vec<_>>();
+
     let mut splits = match data_files {
         Some(SplitPatterns::Splits(splits)) => {
             splits.into_iter().map(|SplitPattern { split, path }| (split, path.into())).collect()
@@ -384,14 +398,21 @@ fn join_files(repository: HuggingFaceFileSystem, files: Vec<String>) -> Vec<File
 /// conversion of the repository `name`.
 fn find_converted_files(
     name: &str,
-    files: Vec<String>,
+    mut files: Vec<String>,
     configuration: &str,
     split: &str,
     allow_partial_conversion: bool,
 ) -> Result<Vec<String>, DatasetError> {
     let complete = format!("{configuration}/{split}/");
     let partial = format!("{configuration}/partial-{split}/");
-    let is_partial = files.iter().any(|file| file.starts_with(&partial));
+    let is_partial = !files.iter().any(|file| file.starts_with(&complete) && file.ends_with(".parquet"));
+    let directory = if is_partial { partial } else { complete };
+    files.retain(|file| file.starts_with(&directory) && file.ends_with(".parquet"));
+
+    if files.is_empty() {
+        let message = format!("the Hub did not convert the split `{split}` of `{configuration}` to Parquet");
+        return Err(FileSystemError::Unsupported { path: name.to_string(), message }.into());
+    }
     if is_partial && !allow_partial_conversion {
         return Err(DatasetError::InvalidArgument {
             message: format!(
@@ -399,13 +420,6 @@ fn find_converted_files(
                  Use `HuggingFaceOptions::with_partial_conversion` to accept this",
             ),
         });
-    }
-
-    let directory = if is_partial { partial } else { complete };
-    let files = files.into_iter().filter(|file| file.starts_with(&directory)).collect::<Vec<_>>();
-    if files.is_empty() {
-        let message = format!("the Hub did not convert the split `{split}` of `{configuration}` to Parquet");
-        return Err(FileSystemError::Unsupported { path: name.to_string(), message }.into());
     }
 
     Ok(files)
@@ -421,8 +435,11 @@ fn default_splits(files: &[&str]) -> Result<Vec<(String, Vec<String>)>, DatasetE
     });
     let splits = splits.collect::<BTreeSet<_>>();
     if !splits.is_empty() {
-        let pattern = |split: &str| format!("data/{}{}", Pattern::escape(split), SHARD_PATTERN);
-        return Ok(splits.into_iter().map(|split| (split.clone(), vec![pattern(&split)])).collect());
+        let splits = splits.into_iter().map(|split| {
+            let pattern = format!("data/{}{}", Pattern::escape(&split), SHARD_PATTERN);
+            (split, vec![pattern])
+        });
+        return Ok(splits.collect());
     }
 
     // Otherwise, search for keywords in the names of the directories and then in those of the files.
@@ -453,8 +470,8 @@ fn default_splits(files: &[&str]) -> Result<Vec<(String, Vec<String>)>, DatasetE
     Ok(vec![("train".to_string(), vec!["**".to_string()])])
 }
 
-/// Returns the elements of `files` that match `pattern`. Leaves out hidden files and the [`IGNORED_FILES`],
-/// unless the pattern names them.
+/// Returns the elements of `files` that match `pattern`. Leaves out hidden files and the [`IGNORED_FILES`], unless the
+/// pattern names them.
 fn matching_files<'o>(pattern: &str, files: &[&'o str]) -> Result<Vec<&'o str>, DatasetError> {
     let pattern = pattern.trim_start_matches("./");
     let matcher = Pattern::new(pattern).map_err(|error| FileSystemError::InvalidFile {
@@ -471,20 +488,17 @@ fn matching_files<'o>(pattern: &str, files: &[&'o str]) -> Result<Vec<&'o str>, 
     };
 
     let is_ignored = |file: &str| {
-        let mut names = IGNORED_FILES.iter();
-        names.any(|name| Path::new(file).ends_with(name) && !Path::new(pattern).ends_with(name))
+        IGNORED_FILES
+            .iter()
+            .any(|name| Path::new(file).ends_with(name) && !Path::new(pattern).ends_with(name))
     };
 
     let options = MatchOptions { require_literal_separator: true, ..MatchOptions::new() };
-
+    let hidden = hidden_name_count(pattern);
     Ok(files
         .iter()
         .copied()
-        .filter(|file| {
-            matcher.matches_with(file, options)
-                && hidden_name_count(file) == hidden_name_count(pattern)
-                && !is_ignored(file)
-        })
+        .filter(|file| matcher.matches_with(file, options) && hidden_name_count(file) == hidden && !is_ignored(file))
         .collect())
 }
 
@@ -502,6 +516,7 @@ pub(super) fn update_card(
     };
 
     // Other settings of the configuration remain, but its patterns are relative to the root of the repository.
+    let has_configurations = metadata.contains_key("configs");
     let mut configurations = match metadata.remove("configs") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(configurations)) => configurations,
@@ -514,13 +529,12 @@ pub(super) fn update_card(
     });
 
     let files = splits.iter().map(|(split, pattern)| json!({ "path": pattern, "split": split })).collect::<Vec<_>>();
-
-    if let Some(entry) = configurations[index].as_object_mut() {
-        entry.remove("data_dir");
-        entry.insert("data_files".to_string(), files.into());
-    }
+    let entry = configurations[index].as_object_mut().unwrap();
+    entry.remove("data_dir");
+    entry.insert("data_files".to_string(), files.into());
 
     // This entry has the sizes and columns of the old files. Loading the dataset in Python would check them.
+    let has_info = metadata.contains_key("dataset_info");
     let is_outdated = |info: &Value| info["config_name"].as_str().unwrap_or("default") == configuration;
     let info = match metadata.remove("dataset_info") {
         Some(Value::Array(mut infos)) => {
@@ -543,21 +557,38 @@ pub(super) fn update_card(
     let mut entries = lines[1..=end].iter().map(|line| line.to_string()).collect::<Vec<_>>();
     let text = lines[end + 1..].concat();
 
-    let mut changed = vec![("configs", Some(Value::Array(configurations)))];
-    if entries.iter().any(|line| line.starts_with("dataset_info:")) {
-        changed.push(("dataset_info", info));
-    }
-    for (key, value) in changed {
-        // An entry ends before the next line that is not indented. The elements of a list do not need an indentation.
-        let is_part = |line: &&String| line.trim().is_empty() || line.starts_with([' ', '\t', '-', '#']);
-        let start = entries.iter().position(|line| line.strip_prefix(key).is_some_and(|rest| rest.starts_with(':')));
+    // The Hub parsed the metadata. If we cannot locate an entry in the text, replacing it might lose other
+    // configurations or leave two versions of the entry.
+    let changed =
+        [("configs", has_configurations, Some(Value::Array(configurations))), ("dataset_info", has_info, info)];
+    for (key, existed, value) in changed {
+        let mut matches = entries.iter().enumerate().filter_map(|(index, line)| {
+            let (name, _) = line.split_once(':')?;
+            (name.trim_end().trim_matches(['"', '\'']) == key).then_some(index)
+        });
+        let start = matches.next();
+        if start.is_some() != existed || matches.next().is_some() {
+            return Err(error(&format!("cannot identify the `{key}` entry")).into());
+        }
+
+        // An unindented list still belongs to its key. Preserve comments before the next entry.
         let start = start.unwrap_or(entries.len());
-        let length = entries[start..].iter().skip(1).take_while(is_part).count() + 1;
+        let mut end = start;
+        for (index, line) in entries.iter().enumerate().skip(start) {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if index > start && !line.starts_with([' ', '\t']) && !line.starts_with("- ") && line.trim_end() != "-" {
+                break;
+            }
+            end = index + 1;
+        }
+
         let mut rendered = Vec::new();
         if let Some(value) = value {
             render_yaml(key, &value, 0, &mut rendered);
         }
-        entries.splice(start..(start + length).min(entries.len()), rendered);
+        entries.splice(start..end, rendered);
     }
 
     Ok(format!("---\n{}{text}", entries.concat()))
@@ -609,11 +640,11 @@ fn render_yaml_scalar(value: &Value) -> String {
 }
 
 /// Returns the error for a configuration or split that does not exist in `parent`.
-fn unknown_name_error<'n>(
+fn unknown_name_error<'o>(
     parent: &str,
     kind: &str,
     name: &str,
-    available: impl Iterator<Item = &'n str>,
+    available: impl Iterator<Item = &'o str>,
 ) -> DatasetError {
     let available = available.map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
     DatasetError::InvalidArgument {
@@ -622,12 +653,12 @@ fn unknown_name_error<'n>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Mutex;
-    use std::thread;
+    use std::thread::{self, JoinHandle};
 
     use arrow_array::{ArrayRef, RecordBatch, StringArray};
     use base64::Engine;
@@ -635,16 +666,38 @@ mod tests {
     use indoc::indoc;
     use parquet::arrow::ArrowWriter;
     use pretty_assertions::assert_eq;
-    use serde::Serialize;
 
-    use crate::files::ParquetWriter;
     use crate::files::tests::collect;
 
     use super::*;
 
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    /// Text of one example in the test repository.
+    #[derive(Debug, PartialEq, Deserialize)]
     struct Example {
         text: String,
+    }
+
+    /// Server that stands in for the Hub for the duration of a test.
+    pub(in crate::files) struct TestServer {
+        /// Address of the listener.
+        address: SocketAddr,
+
+        /// Paths of all requests so far.
+        requests: Arc<Mutex<Vec<String>>>,
+
+        /// Thread that handles the requests.
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            // Wake the listener with an empty connection, even when the test failed before making a request.
+            drop(TcpStream::connect(self.address));
+            let result = self.worker.take().unwrap().join();
+            if !thread::panicking() {
+                result.unwrap();
+            }
+        }
     }
 
     /// Returns the example with the given `text`.
@@ -661,22 +714,21 @@ mod tests {
         writer.into_inner().unwrap()
     }
 
-    /// Starts a server that stands in for the Hub and returns a file system for the dataset `team/data` on it, along
-    /// with the paths of all requests. The commit `original` of the dataset has the given `card` and `files`. The Hub
-    /// converted it to the `converted` files, which the commit `converted` contains.
-    fn test_repository(
+    /// Returns a file system for the dataset `team/data` and the server that hosts it. The commit `original` has
+    /// the given `card` and `files`. The commit `converted` has the files that the Hub converted to Parquet.
+    pub(in crate::files) fn start_repository(
         card: Value,
         files: Vec<(&str, Vec<u8>)>,
         converted: Vec<(&str, Vec<u8>)>,
-    ) -> (HuggingFaceFileSystem, Arc<Mutex<Vec<String>>>) {
+    ) -> (HuggingFaceFileSystem, TestServer) {
         let mut responses = HashMap::new();
         responses.insert("/parquet".to_string(), b"{}".to_vec());
-        responses.insert("/api/datasets/team/data/preupload/main".to_string(), br#"{"files":[]}"#.to_vec());
         for (revision, commit, card, files) in
             [("main", "original", card, files), ("refs%2Fconvert%2Fparquet", "converted", Value::Null, converted)]
         {
             let commit_info = json!({ "sha": commit, "cardData": card }).to_string().into_bytes();
             responses.insert(format!("/api/datasets/team/data/revision/{revision}"), commit_info);
+
             let entries =
                 files.iter().map(|(path, bytes)| json!({ "type": "file", "path": path, "size": bytes.len() }));
             let listing = json!(entries.collect::<Vec<_>>()).to_string().into_bytes();
@@ -707,25 +759,34 @@ mod tests {
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let endpoint = format!("http://{address}");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(&stream);
                 let lines = reader.by_ref().lines().map_while(Result::ok);
                 let lines = lines.take_while(|line| !line.is_empty()).collect::<Vec<_>>();
-                let Some(target) = lines.first().and_then(|line| line.split(' ').nth(1)) else { continue };
+                let Some(target) = lines.first().and_then(|line| line.split(' ').nth(1)) else { break };
                 let path = target.split('?').next().unwrap();
                 log.lock().unwrap().push(path.to_string());
+
                 let length = lines.iter().find_map(|line| line.strip_prefix("content-length: "));
                 let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
                 reader.read_exact(&mut body).unwrap();
-                if path.ends_with("/commit/main") {
+                if path.ends_with("/preupload/main") {
+                    let mut request = serde_json::from_slice::<Value>(&body).unwrap();
+                    for file in request["files"].as_array_mut().unwrap() {
+                        file["uploadMode"] = json!("regular");
+                    }
+                    responses.insert(path.to_string(), request.to_string().into_bytes());
+                } else if path.ends_with("/commit/main") {
                     let response = commit(&mut responses, &body);
                     responses.insert(path.to_string(), response);
                 }
+
                 let mut body = responses[path].as_slice();
                 let mut status = "200 OK";
                 if let Some(range) = lines.iter().find_map(|line| line.strip_prefix("range: bytes=")) {
@@ -733,19 +794,21 @@ mod tests {
                     body = &body[first.parse().unwrap()..=last.parse().unwrap()];
                     status = "206 Partial Content";
                 }
+
                 write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n", body.len()).unwrap();
                 write!(stream, "x-revision: original\r\n\r\n").unwrap();
                 stream.write_all(body).unwrap();
             }
         });
-        (HuggingFaceFileSystem::dataset("team/data").unwrap().with_endpoint(&endpoint).unwrap(), requests)
+
+        let repository = HuggingFaceFileSystem::dataset("team/data").unwrap().with_endpoint(&endpoint).unwrap();
+        (repository, TestServer { address, requests, worker: Some(worker) })
     }
 
     /// Calls [`find_files`] for the dataset `team/data` with the given `card` and `files`.
-    fn find(card: Value, files: &[&str], configuration: &str, split: &str) -> Result<Vec<String>, String> {
+    fn find(card: &Value, files: &[&str], configuration: &str, split: &str) -> Result<Vec<String>, DatasetError> {
         let files = files.iter().map(|file| file.to_string()).collect::<Vec<_>>();
         find_files("team/data", &files, Card::deserialize(card).unwrap(), configuration, split)
-            .map_err(|error| error.to_string())
     }
 
     #[test]
@@ -755,14 +818,14 @@ mod tests {
             ("train/0.jsonl.gz", b"2".to_vec()),
             ("train/1.jsonl.gz", b"3".to_vec()),
         ];
-        let (repository, requests) = test_repository(Value::Null, files, Vec::new());
+        let (repository, server) = start_repository(Value::Null, files, Vec::new());
         let paths = HuggingFaceOptions::new("default", "train").find_files(repository.clone()).unwrap();
         assert_eq!(
             paths.iter().map(FileSystemPath::path).collect::<Vec<_>>(),
-            ["train/0.jsonl.gz", "train/1.jsonl.gz"]
+            ["train/0.jsonl.gz", "train/1.jsonl.gz"],
         );
         assert_eq!(paths[1].read(), Ok(b"3".to_vec()));
-        assert!(!requests.lock().unwrap().contains(&"/parquet".to_string()));
+        assert!(!server.requests.lock().unwrap().contains(&"/parquet".to_string()));
 
         assert_eq!(
             HuggingFaceOptions::new("other", "train").find_files(repository).err(),
@@ -774,11 +837,28 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_dataset_open() {
+        let files = vec![("train.jsonl", b"1\n2\n".to_vec())];
+        let (repository, _server) = start_repository(Value::Null, files, Vec::new());
+        let options = HuggingFaceOptions::new("default", "train");
+        let paths = options.find_files(repository.clone()).unwrap();
+        let dataset = HuggingFaceDataset::<u32>::open(repository.clone(), options).unwrap();
+
+        // Overwrite the file before the dataset loads a block. The index and its data still belong to one commit.
+        let path = FileSystemPath::new(Arc::new(repository), "train.jsonl");
+        path.write(b"3\n4\n").unwrap();
+        assert_eq!(path.read(), Ok(b"3\n4\n".to_vec()));
+        assert_eq!(paths[0].read(), Ok(b"1\n2\n".to_vec()));
+        assert_eq!(collect(&dataset), [1, 2]);
+        assert_eq!(dataset.key(), "team/data@original/default/train");
+    }
+
+    #[test]
     fn test_hugging_face_dataset_open_json_lines() {
         let card = json!({ "configs": [{ "config_name": "main", "data_files": "*.JSONL" }] });
         let lines = b"{\"text\": \"a\"}\n{\"text\": \"b\"}\n".to_vec();
         let files = vec![("0.JSONL", lines), ("1.JSONL", b"{\"text\": \"c\"}".to_vec())];
-        let (repository, requests) = test_repository(card, files, Vec::new());
+        let (repository, server) = start_repository(card, files, Vec::new());
         let directory = tempfile::tempdir().unwrap();
         let index_path = directory.path().join("index.json");
         let file_options = FileOptions::new().with_index_path(index_path.as_path()).with_block_size(0);
@@ -789,13 +869,13 @@ mod tests {
         assert_eq!(*dataset.block_lengths(), [1, 1, 1]);
 
         // The index file replaces the search for lines.
-        requests.lock().unwrap().clear();
+        server.requests.lock().unwrap().clear();
         let dataset = HuggingFaceDataset::<Example>::open(repository, options.clone()).unwrap();
         assert_eq!(dataset.len(), 3);
-        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new());
+        assert_eq!(*server.requests.lock().unwrap(), Vec::<String>::new());
 
         // It does not apply to another commit, even if the files have the same names and sizes.
-        let (repository, requests) = test_repository(
+        let (repository, server) = start_repository(
             Value::Null,
             Vec::new(),
             vec![("0.JSONL", vec![b'\n'; 28]), ("1.JSONL", b"{\"text\": \"d\"}".to_vec())],
@@ -804,7 +884,7 @@ mod tests {
         let options = HuggingFaceOptions { configuration: "default".to_string(), ..options };
         let dataset = HuggingFaceDataset::<Example>::open(repository, options).unwrap();
         assert_eq!(collect(&dataset), [example("d")]);
-        assert!(requests.lock().unwrap().iter().any(|path| path.ends_with("/0.JSONL")));
+        assert!(server.requests.lock().unwrap().iter().any(|path| path.ends_with("/0.JSONL")));
     }
 
     #[test]
@@ -815,11 +895,11 @@ mod tests {
             ("train.parquet", parquet_file(&["d"])),
             ("train_0.parquet", parquet_file(&["e"])),
         ];
-        let (repository, requests) = test_repository(Value::Null, files, Vec::new());
+        let (repository, server) = start_repository(Value::Null, files, Vec::new());
         let options = HuggingFaceOptions::new("default", "train");
         let dataset = HuggingFaceDataset::<Example>::open(repository, options).unwrap();
         assert_eq!(collect(&dataset), ["b", "c", "d", "e"].map(example));
-        assert!(!requests.lock().unwrap().contains(&"/parquet".to_string()));
+        assert!(!server.requests.lock().unwrap().contains(&"/parquet".to_string()));
     }
 
     #[test]
@@ -827,10 +907,13 @@ mod tests {
         let files = vec![("dev.csv", b"text\nb".to_vec()), ("test.csv", b"text\nc".to_vec())];
         let converted = vec![
             ("default/partial-test/0000.parquet", parquet_file(&["c"])),
+            // The complete conversion takes precedence, and files beside the Parquet shards do not contain examples.
+            ("default/partial-validation/0000.parquet", parquet_file(&["other"])),
+            ("default/validation/README.md", Vec::new()),
             ("default/validation/0000.parquet", parquet_file(&["a"])),
             ("default/validation/0001.parquet", parquet_file(&["b"])),
         ];
-        let (repository, _) = test_repository(json!({ "license": "mit" }), files, converted);
+        let (repository, _server) = start_repository(json!({ "license": "mit" }), files, converted);
         let options = HuggingFaceOptions::new("default", "validation");
         let dataset = HuggingFaceDataset::<Example>::open(repository.clone(), options).unwrap();
         assert_eq!(collect(&dataset), ["a", "b"].map(example));
@@ -838,67 +921,32 @@ mod tests {
 
         // A partial conversion has to be accepted explicitly.
         let options = HuggingFaceOptions::new("default", "test");
-        let error = HuggingFaceDataset::<Example>::open(repository.clone(), options.clone()).map(drop).unwrap_err();
+        let message = "the Hub converted only the beginning of the split `test` of `team/data/default` to Parquet. \
+                       Use `HuggingFaceOptions::with_partial_conversion` to accept this";
         assert_eq!(
-            error.to_string(),
-            "invalid dataset argument: the Hub converted only the beginning of the split `test` of \
-             `team/data/default` to Parquet. Use `HuggingFaceOptions::with_partial_conversion` to accept this",
+            HuggingFaceDataset::<Example>::open(repository.clone(), options.clone()).err(),
+            Some(DatasetError::InvalidArgument { message: message.to_string() }),
         );
+
         let options = options.with_partial_conversion(true);
         let dataset = HuggingFaceDataset::<Example>::open(repository, options).unwrap();
         assert_eq!(collect(&dataset), [example("c")]);
     }
 
     #[test]
-    fn test_parquet_writer_for_repository() {
-        let card = b"---\nlicense: mit\n---\n# Numbers\n".to_vec();
-        let files = vec![("README.md", card), ("data/old.parquet", Vec::new()), ("other/file", Vec::new())];
-        let (repository, _) = test_repository(json!({ "license": "mit" }), files, Vec::new());
-        let (train, test) = (["a", "b"].map(example).to_vec(), vec![example("c")]);
-        let writer = ParquetWriter::for_repository(repository.clone(), "default").unwrap();
-        writer.write("train", &train).unwrap().write("test", &test).unwrap().finish().unwrap();
-        assert_eq!(repository.commit(), Ok("published".to_string()));
-        assert_eq!(
-            repository.files().unwrap(),
-            ["README.md", "data/test-00000.parquet", "data/train-00000.parquet", "other/file"],
-        );
-        let path = FileSystemPath::new(Arc::new(repository.clone()), "README.md");
-        assert_eq!(
-            String::from_utf8(path.read().unwrap()).unwrap(),
-            indoc! {"
-                ---
-                license: mit
-                configs:
-                - config_name: default
-                  data_files:
-                  - path: data/train-*.parquet
-                    split: train
-                  - path: data/test-*.parquet
-                    split: test
-                ---
-                # Numbers
-            "},
-        );
-        for (split, examples) in [("train", train), ("test", test)] {
-            let options = HuggingFaceOptions::new("default", split);
-            let dataset = HuggingFaceDataset::<Example>::open(repository.clone(), options).unwrap();
-            assert_eq!(collect(&dataset), examples);
-        }
-
-        for name in ["", "data", "..", "a/b"] {
-            let message = format!("`{name}` is not a valid name for a configuration");
-            let error = DatasetError::InvalidArgument { message };
-            assert_eq!(ParquetWriter::for_repository(repository.clone(), name).err(), Some(error));
-        }
-    }
-
-    #[test]
     #[ignore = "reads public repositories on the Hugging Face Hub"]
     fn test_hugging_face_dataset_open_public_repositories() {
+        /// A math problem from the dataset of school questions.
         #[derive(Deserialize)]
         struct Problem {
             question: String,
             answer: String,
+        }
+
+        /// A prompt from the CSV dataset.
+        #[derive(Deserialize)]
+        struct Prompt {
+            act: String,
         }
 
         let repository = HuggingFaceFileSystem::dataset("openai/gsm8k").unwrap();
@@ -906,13 +954,9 @@ mod tests {
         let options = HuggingFaceOptions::new("main", "test");
         let problems = HuggingFaceDataset::<Problem>::open(repository, options).unwrap();
         assert_eq!(problems.len(), 1319);
+
         let problem = problems.get(1318).unwrap();
         assert!(!problem.question.is_empty() && problem.answer.contains("#### "));
-
-        #[derive(Deserialize)]
-        struct Prompt {
-            act: String,
-        }
 
         // This repository contains a CSV file.
         let repository = HuggingFaceFileSystem::dataset("fka/prompts.chat").unwrap();
@@ -936,77 +980,123 @@ mod tests {
             ],
         });
         let files = ["README.md", "a/0.csv", "a/1.csv", "b/0.csv", "b/test.csv", "b/x/0.csv"];
-        let find = |configuration, split| find(card.clone(), &files, configuration, split);
-        assert_eq!(find("splits", "train").unwrap(), ["b/0.csv", "b/test.csv", "a/0.csv", "a/1.csv", "b/x/0.csv"],);
-        assert_eq!(find("splits", "test.x").unwrap(), ["a/1.csv"]);
-        assert_eq!(find("patterns", "train").unwrap(), ["a/1.csv", "b/0.csv"]);
-        assert_eq!(find("names", "test").unwrap(), ["b/test.csv"]);
         assert_eq!(
-            find("splits", "missing").unwrap_err(),
-            "invalid file or directory `team/data`: no file belongs to the split `missing` of the configuration \
-             `splits`",
+            find(&card, &files, "splits", "train").unwrap(),
+            ["b/0.csv", "b/test.csv", "a/0.csv", "a/1.csv", "b/x/0.csv"],
+        );
+        assert_eq!(find(&card, &files, "splits", "test.x").unwrap(), ["a/1.csv"]);
+        assert_eq!(find(&card, &files, "patterns", "train").unwrap(), ["a/1.csv", "b/0.csv"]);
+        assert_eq!(find(&card, &files, "names", "test").unwrap(), ["b/test.csv"]);
+
+        // Distinguish a bad pattern from one without any matching files.
+        assert_eq!(
+            find(&card, &files, "splits", "missing"),
+            Err(DatasetError::FileSystem(FileSystemError::InvalidFile {
+                path: "team/data".to_string(),
+                message: "no file belongs to the split `missing` of the configuration `splits`".to_string(),
+            })),
         );
         assert_eq!(
-            find("splits", "invalid").unwrap_err(),
-            "invalid file or directory `README.md`: the pattern `a**` is not valid: Pattern syntax error near \
-             position 0: recursive wildcards must form a single path component",
+            find(&card, &files, "splits", "invalid"),
+            Err(DatasetError::FileSystem(FileSystemError::InvalidFile {
+                path: "README.md".to_string(),
+                message: "the pattern `a**` is not valid: Pattern syntax error near position 0: recursive wildcards \
+                          must form a single path component"
+                    .to_string(),
+            })),
+        );
+
+        // List the available configurations and splits for unknown names.
+        assert_eq!(
+            find(&card, &files, "other", "train"),
+            Err(DatasetError::InvalidArgument {
+                message: "`team/data` has no configuration with the name `other`. The available ones are `splits`, \
+                          `patterns`, `names`"
+                    .to_string(),
+            }),
         );
         assert_eq!(
-            find("other", "train").unwrap_err(),
-            "invalid dataset argument: `team/data` has no configuration with the name `other`. The available ones \
-             are `splits`, `patterns`, `names`",
-        );
-        assert_eq!(
-            find("patterns", "test").unwrap_err(),
-            "invalid dataset argument: `team/data/patterns` has no split with the name `test`. The available ones \
-             are `train`",
+            find(&card, &files, "patterns", "test"),
+            Err(DatasetError::InvalidArgument {
+                message: "`team/data/patterns` has no split with the name `test`. The available ones are `train`"
+                    .to_string(),
+            }),
         );
     }
 
     #[test]
     fn test_find_files_default_splits() {
-        let find = |files: &[&str], split| find(json!({}), files, "default", split);
+        let card = json!({});
 
         // Shards can belong to any split, and the presence of one disables the other rules.
         let files = ["data/my_split-00000-of-00002.csv", "data/my_split-00001-of-00002-ab.csv", "train.csv"];
-        assert_eq!(find(&files, "my_split").unwrap(), files[..2]);
+        assert_eq!(find(&card, &files, "default", "my_split").unwrap(), files[..2]);
         assert_eq!(
-            find(&files, "train").unwrap_err(),
-            "invalid dataset argument: `team/data/default` has no split with the name `train`. The available ones \
-             are `my_split`",
+            find(&card, &files, "default", "train"),
+            Err(DatasetError::InvalidArgument {
+                message: "`team/data/default` has no split with the name `train`. The available ones are `my_split`"
+                    .to_string(),
+            }),
         );
 
         // The names of directories take precedence over those of files.
         let files = ["my-eval.1/x/0.csv", "train/0.csv", "train/training/1.csv", "training/1.csv", "validation.csv"];
-        assert_eq!(find(&files, "test").unwrap(), ["my-eval.1/x/0.csv"]);
-        assert_eq!(find(&files, "train").unwrap(), ["train/0.csv", "train/training/1.csv", "training/1.csv"]);
-        assert!(find(&files, "validation").is_err());
+        assert_eq!(find(&card, &files, "default", "test").unwrap(), ["my-eval.1/x/0.csv"]);
+        assert_eq!(
+            find(&card, &files, "default", "train").unwrap(),
+            ["train/0.csv", "train/training/1.csv", "training/1.csv"],
+        );
+        assert_eq!(
+            find(&card, &files, "default", "validation"),
+            Err(DatasetError::InvalidArgument {
+                message:
+                    "`team/data/default` has no split with the name `validation`. The available ones are `train`, \
+                          `test`"
+                        .to_string(),
+            }),
+        );
 
+        // File keywords match only between separators.
         let files = ["dev.csv", "my_test_file.csv", "testing-0.csv", "trainer.csv", "x/valid.csv"];
-        assert_eq!(find(&files, "test").unwrap(), ["my_test_file.csv", "testing-0.csv"]);
-        assert_eq!(find(&files, "validation").unwrap(), ["x/valid.csv", "dev.csv"]);
-        assert!(find(&files, "train").is_err());
+        assert_eq!(find(&card, &files, "default", "test").unwrap(), ["my_test_file.csv", "testing-0.csv"]);
+        assert_eq!(find(&card, &files, "default", "validation").unwrap(), ["x/valid.csv", "dev.csv"]);
+        assert_eq!(
+            find(&card, &files, "default", "train"),
+            Err(DatasetError::InvalidArgument {
+                message:
+                    "`team/data/default` has no split with the name `train`. The available ones are `validation`, \
+                          `test`"
+                        .to_string(),
+            }),
+        );
 
         // Without any keyword, all files belong to one split.
         let files =
             [".hidden.csv", "LICENSE", "README.md", "__cache__/0.csv", "a.csv", "config.json", "x/.y/b.csv", "x/b.csv"];
-        assert_eq!(find(&files, "train").unwrap(), ["a.csv", "x/b.csv"]);
+        assert_eq!(find(&card, &files, "default", "train").unwrap(), ["a.csv", "x/b.csv"]);
     }
 
     #[test]
     fn test_find_files_script() {
         let files = ["data.py", "train.jsonl"];
-        for card in [json!({}), json!({ "configs": [{ "config_name": "default" }] })] {
+        let card = json!({
+            "configs": [
+                { "config_name": "default" },
+                { "config_name": "explicit", "data_dir": ".", "data_files": "*.jsonl" },
+            ],
+        });
+        for card in [&json!({}), &card] {
             assert_eq!(
-                find(card, &files, "default", "train").unwrap_err(),
-                "unsupported file system operation at `team/data`: the dataset needs the Python script `data.py`, \
-                 which Ryft cannot run",
+                find(card, &files, "default", "train"),
+                Err(DatasetError::FileSystem(FileSystemError::Unsupported {
+                    path: "team/data".to_string(),
+                    message: "the dataset needs the Python script `data.py`, which Ryft cannot run".to_string(),
+                })),
             );
         }
 
-        // A card that names the files makes the script unnecessary.
-        let card = json!({ "configs": [{ "config_name": "default", "data_files": "*.jsonl" }] });
-        assert_eq!(find(card, &files, "default", "train").unwrap(), ["train.jsonl"]);
+        // A configuration that names its files makes the script unnecessary for that configuration alone.
+        assert_eq!(find(&card, &files, "explicit", "train").unwrap(), ["train.jsonl"]);
     }
 
     #[test]
@@ -1025,7 +1115,7 @@ mod tests {
         let card = indoc! {"
             ---
             # Keep this comment.
-            configs:
+            'configs':
               - config_name: main
                 data_dir: old
                 default: true
@@ -1035,6 +1125,7 @@ mod tests {
             dataset_info:
             - config_name: main
               features: []
+            # Keep this comment as well.
             tags: [a, b]
             ---
             ---
@@ -1049,9 +1140,9 @@ mod tests {
             "tags": ["a", "b"],
         });
         let Value::Object(metadata) = metadata else { unreachable!() };
-        let splits = || vec![("train", "main/train-*.parquet".to_string())];
+        let splits = vec![("train", "main/train-*.parquet".to_string())];
         assert_eq!(
-            update_card(card, metadata.clone(), "main", splits()).unwrap(),
+            update_card(card, metadata.clone(), "main", splits.clone()).unwrap(),
             indoc! {r#"
                 ---
                 # Keep this comment.
@@ -1066,6 +1157,7 @@ mod tests {
                   - "*.csv"
                   - "a b"
                   features: {}
+                # Keep this comment as well.
                 tags: [a, b]
                 ---
                 ---
@@ -1075,7 +1167,7 @@ mod tests {
 
         // The first configuration of a repository without a card.
         assert_eq!(
-            update_card("", Map::new(), "main", splits()).unwrap(),
+            update_card("", Map::new(), "main", splits.clone()).unwrap(),
             indoc! {"
                 ---
                 configs:
@@ -1093,8 +1185,9 @@ mod tests {
                 message: format!("cannot change the metadata: {message}"),
             }))
         };
-        assert_eq!(update_card("---\n", metadata, "main", splits()), error("it has no end"));
+        assert_eq!(update_card(card, Map::new(), "main", splits.clone()), error("cannot identify the `configs` entry"));
+        assert_eq!(update_card("---\n", metadata, "main", splits.clone()), error("it has no end"));
         let metadata = Map::from_iter([("configs".to_string(), json!("main"))]);
-        assert_eq!(update_card(card, metadata, "main", splits()), error("`configs` is not a list"));
+        assert_eq!(update_card(card, metadata, "main", splits), error("`configs` is not a list"));
     }
 }

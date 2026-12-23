@@ -1,9 +1,9 @@
 # Datasets
 
-If your sentences have between one and five words, what does a batch of them look like? Its rows must have the same
-length, so most of them need padding. This chapter builds such batches with the `datasets` feature of `ryft`. You will
-shuffle five sentences, load them on worker threads and continue a stopped run in the middle of an epoch. Then you will
-pack several sentences into one row, which removes much of the padding.
+Five sentences contain 15 words, but a batch with room for six words per row leaves more than half its space empty if
+each sentence gets its own row. With the `datasets` feature of `ryft`, you will shuffle the sentences, load them on
+worker threads and resume a run in the middle of an epoch. Then you will pack several sentences into one row and cut the
+padding from 58% to 37.5%.
 
 A _dataset_ is a source of examples of any Rust type. A _planner_ decides which examples form each batch, and a _data
 loader_ loads the planned batches ahead of your training step. All three work without a device.
@@ -52,29 +52,30 @@ FixedPlanner ──► rows of each step ──► worker threads ──► batc
 per row and the number of rows. It only reads the length of the dataset. The planner knows all batches of an epoch
 before any sentence is loaded.
 
-[`DataLoader::new`](../api/ryft_datasets/loaders/struct.DataLoader.html#method.new) takes the dataset, the planner and
-a function that combines the examples of one row. Worker threads call this function for several rows at the same time,
-but the batches always arrive in the order of the plan. The function receives an empty vector for the empty row and
-returns only zeros for it. A real training step has to ignore the padding in its loss, as [Handling a Short
-Mini-Batch](complete-training-loop.md#handling-a-short-mini-batch) shows.
+[`DataLoader::new`](../api/ryft_datasets/loaders/struct.DataLoader.html#method.new) takes the dataset, the planner and a
+function that combines the examples of one row. Worker threads call this function for several rows at the same time, but
+the batches always arrive in the order of the plan. The function receives an empty vector for the empty row and returns
+only zeros for it. A real training step has to ignore the padding in its loss, as
+[Handling a Short Mini-Batch](complete-training-loop.md#handling-a-short-mini-batch) shows.
 
 Change `Remainder::Pad` to `Remainder::Drop` and each epoch has two steps. The loader then leaves out the last sentence
-of the shuffled order, which is sentence 2 in the first epoch and sentence 3 in the second. Use `Pad` for evaluation,
-where every example should count once.
+of the shuffled order, which is sentence 2 in the first epoch and sentence 3 in the second. The program now takes all
+four batches before saving the position, so the resumed run has no batches left. Use `Pad` for evaluation, where every
+example should count once.
 
 If the function returns an error, or if it panics, the loader returns an error in place of the batch. It names the
 epoch, the step and the row. The loader does not skip examples silently.
 
 ### Shuffling Without a List
 
-[`Order::Shuffled`](../api/ryft_datasets/orders/enum.Order.html) computes the example at any position from the seed,
-the epoch and that position. It stores no list of indices, so it also suits datasets with billions of examples. The
-same seed gives the same batches on every machine and with any number of worker threads. Change the seed to get other
+[`Order::Shuffled`](../api/ryft_datasets/orders/enum.Order.html) computes the example at any position from the seed, the
+epoch and that position. It stores no list of indices, so it also suits datasets with billions of examples. The same
+seed gives the same batches on every machine and with any number of worker threads. Change the seed to get other
 batches.
 
-Shuffling all examples is slow if they come from remote or compressed files, because each one can lie in another part of
-a file. `Order::BlockShuffled` shuffles blocks of consecutive examples and then mixes the examples of a few blocks at a
-time. `Order::Mixed` draws from several datasets in fixed proportions.
+Shuffling all examples of a remote dataset can download the same block many times. `Order::BlockShuffled` shuffles
+blocks of consecutive examples and then mixes the examples of a few blocks at a time. `Order::Mixed` draws from several
+datasets in fixed proportions.
 
 ### Continuing a Run
 
@@ -88,8 +89,9 @@ Try changing the seed of the second loader to `43`. You can add a parameter to `
 other batches. The loader cannot notice that the text of a sentence has changed. Pass the version of your data to
 `with_key` to detect this as well.
 
-A checkpoint can hold the position next to the model and the state of the optimizer. [A Complete Training
-Loop](complete-training-loop.md#saving-the-state) saves all of them together and repeats an update after a restart.
+A checkpoint can hold the position next to the model and the state of the optimizer.
+[A Complete Training Loop](complete-training-loop.md#saving-the-state) saves all of them together
+and repeats an update after a restart.
 
 ### Finding Out What Limits a Run
 
@@ -123,9 +125,8 @@ An epoch now takes two steps instead of three.
 {{#include ../../examples/datasets/packing_output.txt}}
 ```
 
-The rows of step 1 have no padding at all. The remaining padding comes from the sentence with three words and from the
-empty row, because five sentences are too few to fill the last batch. With a large dataset, one incomplete batch at the
-end of an epoch hardly matters.
+Both rows of step 1 are full. In step 0, the three words of `a cat sat` leave three places empty, and the other row
+leaves six. These nine places out of 24 account for the 37.5% padding.
 
 A model must not mix two sentences that share a row. The program therefore returns the _segments_ next to the tokens.
 An attention layer can compare the segments of two positions and only let a position see its own sentence. The value 0
@@ -134,9 +135,8 @@ marks the padding.
 [`ExampleSize::new`](../api/ryft_datasets/planners/struct.ExampleSize.html#method.new) takes the space that an example
 needs and its cost. The planner puts rows with similar costs into the same step, because devices that work together wait
 for the slowest one. A size can also list several kinds of space, such as the number of tokens and the number of
-targets. Counting the tokens of a large dataset takes time. Use
-[`ExampleStatistics::load_or_compute`](../api/ryft_datasets/statistics/struct.ExampleStatistics.html#method.load_or_compute)
-to do it in parallel and to keep the result in a file.
+targets. Counting the tokens of a large dataset takes time. Use [`ExampleStatistics::load_or_compute`][statistics]
+to do it in parallel and keep the results in a file.
 
 ## Reading From the Hugging Face Hub
 
@@ -164,28 +164,32 @@ data by accident. Private datasets need an access token, which `with_token_from_
 
 ## Other Sources
 
-You can use any of the following types in place of the vector. Apart from the Hub, these were not run for this chapter.
+The same loaders work with other sources. The examples in this chapter use only a vector and the Hub.
 
 - **Files.** [`JsonLinesDataset`](../api/ryft_datasets/files/json/struct.JsonLinesDataset.html),
   [`ParquetDataset`](../api/ryft_datasets/files/parquet/struct.ParquetDataset.html) and
   [`ArrowDataset`](../api/ryft_datasets/files/arrow/struct.ArrowDataset.html) read files on the local disk or in an
-  object store. They load only the parts of a file that hold the requested examples and keep recent parts in memory.
+  object store. Enable `object-store` for remote storage. Opening a JSON Lines file reads it once to find the blocks.
+  Reading an example then loads its block, and a cache keeps recently used blocks in memory.
 - **Streams.** Compressed JSON Lines files and generators have no random access. A
-  [`StreamLoader`](../api/ryft_datasets/streams/struct.StreamLoader.html) builds batches from them and shuffles within
-  a window of examples.
-- **Your own type.** Implement [`IndexedDataset`](../api/ryft_datasets/datasets/trait.IndexedDataset.html) for a
-  source with random access, or only [`Dataset`](../api/ryft_datasets/datasets/trait.Dataset.html) for one without it.
-- **Transformed datasets.** The functions `map`, `select`, `expand` and `concatenate` turn a dataset into another one.
-  They compute an example when it is read.
+  [`StreamLoader`](../api/ryft_datasets/streams/struct.StreamLoader.html) builds batches from them. Call `with_shuffle`
+  to shuffle within a window of examples.
+- **Your own type.** Implement [`IndexedDataset`](../api/ryft_datasets/datasets/trait.IndexedDataset.html) for a source
+  with random access, or only [`Dataset`](../api/ryft_datasets/datasets/trait.Dataset.html) for one without it.
+- **Transformed datasets.** Use `map` to transform each example as it is read. With random access, you can also `select`
+  specific examples, `expand` each one into several or `concatenate` datasets.
 
-To store a dataset, use a [`ParquetWriter`](../api/ryft_datasets/files/writer/struct.ParquetWriter.html). It writes a
-local directory, a directory in an object store or a repository on the Hub.
+To store a dataset, use a [`ParquetWriter`](../api/ryft_datasets/files/writer/struct.ParquetWriter.html). A local
+directory or a commit on the Hub makes all the files visible together. In an object store, each completed file becomes
+visible immediately, even if a later write fails.
 
 ## Further Examples
 
 - [A Complete Training Loop](complete-training-loop.md) places the batches of a loader on a device and trains a compiled
   model with them.
-- The [`ryft-datasets` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-datasets/README.md) has a
-  program for each kind of file, for mixtures, for streams and for several devices.
+- The [`ryft-datasets` README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-datasets/README.md) shows how
+  to read JSON Lines files, write Parquet files, mix datasets, stream examples and place batches on several devices.
 - The [training example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/datasets/training.rs) fits a
   line with built-in arrays and saves the position of the loader in a checkpoint.
+
+[statistics]: ../api/ryft_datasets/statistics/struct.ExampleStatistics.html#method.load_or_compute

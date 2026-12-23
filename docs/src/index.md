@@ -110,8 +110,8 @@ Start with [Installation](getting-started/installation.md) to set up a project f
   [Parameter Structures](concepts/parameter-structures.md) to find the weight in the gradient and
   [Optimizers](training/optimizers.md) to see what the next update remembers.
   [Datasets](training/datasets.md) turns examples into batches. [Checkpointing](training/checkpointing.md) and
-  [A Complete Training Loop](training/complete-training-loop.md) show how to save the state and verify the first update
-  after a restart.
+  [A Complete Training Loop](training/complete-training-loop.md) show how to save the state and verify the first
+  update after a restart.
 - **Understand how Ryft transforms a function.** Follow `energy` into [Backends and
   Contexts](concepts/backends-and-contexts.md). In [Transforms and Programs](concepts/transforms-and-programs.md), find
   the multiplication and sum in the trace and see which instructions differentiation adds. [Arrays and Array IR
