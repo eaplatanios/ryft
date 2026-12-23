@@ -20,30 +20,27 @@
 //!
 //! A revision is a branch, a tag or a commit. The first operation looks up its commit and lists all files of the
 //! repository at that commit. This takes one request per 1,000 files and directories. Later operations use the same
-//! commit, so a file never changes while you read it, even if someone updates the branch. Clones share this result.
-//! Create another file system to see the updated branch.
+//! commit until this file system or one of its clones publishes a change. Use [`HuggingFaceFileSystem::pinned`] to
+//! keep reading the same files across those changes. Create another file system to see changes by other clients.
 //!
 //! [`HuggingFaceFileSystem::commit`] returns the commit. Record it if you want to read the same files again later.
 //!
 //! # Writing Files
 //!
-//! Every change is a commit. Use a [`Publication`] to change several files with one commit:
+//! Every change is a commit. Use [`HuggingFaceFileSystem::begin_commit`] to choose the message and publish several
+//! files together. The returned [`Publication`] starts at the root of the repository.
 //!
 //! ```rust,no_run
-//! # use std::sync::Arc;
-//! # use ryft_core::{FileSystemPath, HuggingFaceFileSystem, RepositoryVisibility};
+//! # use ryft_core::{HuggingFaceFileSystem, RepositoryVisibility};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let filesystem = HuggingFaceFileSystem::model("team/classifier")?
-//!     .with_token_from_environment()?
-//!     .with_commit_message("Upload the first version");
+//! let filesystem = HuggingFaceFileSystem::model("team/classifier")?.with_token_from_environment()?;
 //! filesystem.create_repository(RepositoryVisibility::Private)?;
 //!
-//! let root = FileSystemPath::new(Arc::new(filesystem), "");
-//! let publication = root.publication()?;
+//! let publication = filesystem.begin_commit("Upload the first version")?;
 //! publication.directory().join("config.json").write(b"{}")?;
 //! publication.directory().join("labels.txt").write(b"cat")?;
 //! publication.finish()?;
-//! assert_eq!(root.join("labels.txt").read()?, b"cat");
+//! assert_eq!(filesystem.files()?, ["config.json", "labels.txt"]);
 //! # Ok(())
 //! # }
 //! ```
@@ -90,17 +87,15 @@
 //! Calls block the calling thread. In async code, move them to a blocking task so that other tasks can keep running.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::error::Error;
 use std::fmt::{Debug, Formatter};
 use std::io::{Error as IoError, Write};
-use std::iter;
-use std::mem;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use std::{env, iter, mem};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -127,6 +122,9 @@ use crate::filesystems::{
 
 /// Address of the Hub.
 const ENDPOINT: &str = "https://huggingface.co";
+
+/// Summary for changes made through the file system API.
+const DEFAULT_COMMIT_MESSAGE: &str = "Update files using Ryft";
 
 /// Branch on which the Hub stores the Parquet conversion of a dataset.
 const CONVERSION_REVISION: &str = "refs/convert/parquet";
@@ -194,9 +192,6 @@ pub struct HuggingFaceFileSystem {
     /// Value of the authorization header, if any. It is marked as sensitive, which hides it from debug output.
     token: Option<HeaderValue>,
 
-    /// First line of the message of each new commit.
-    message: String,
-
     /// Whether to open a pull request with the first commit.
     pull_request: bool,
 
@@ -257,7 +252,6 @@ impl HuggingFaceFileSystem {
             name,
             revision: "main".to_string(),
             token: None,
-            message: "Update files using Ryft".to_string(),
             pull_request: false,
             concurrency: 8,
             maximum_extra_read_bytes: 0,
@@ -324,12 +318,6 @@ impl HuggingFaceFileSystem {
         Ok(self)
     }
 
-    /// Uses `message` as the first line of the message of each new commit.
-    pub fn with_commit_message<M: Into<String>>(mut self, message: M) -> Self {
-        self.message = message.into();
-        self
-    }
-
     /// Opens a pull request with the next commit instead of changing the branch if `pull_request` is `true`. Later
     /// commits of this file system and its clones go to the same pull request. [`Self::pull_request`] returns its
     /// address.
@@ -372,6 +360,21 @@ impl HuggingFaceFileSystem {
     /// Returns the address of the pull request that this file system or one of its clones has opened, if any.
     pub fn pull_request(&self) -> Option<String> {
         self.head().pull_request.clone()
+    }
+
+    /// Returns a read-only view of the current commit. Use it when several reads must agree, such as when building
+    /// an index and then reading the files at the offsets in that index. The view shares the connections, file list
+    /// and cached download addresses, but later writes through this file system or its clones leave the view unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSystemError::Io`] if the repository or the revision cannot be accessed.
+    pub fn pinned(&self) -> Result<Self, FileSystemError> {
+        let snapshot = self.snapshot()?;
+        let mut pinned = self.clone().with_revision(snapshot.commit.clone());
+        pinned.pull_request = false;
+        pinned.head().snapshot = Some(snapshot);
+        Ok(pinned)
     }
 
     /// Creates the repository on the Hub. This is never done automatically.
@@ -452,6 +455,20 @@ impl HuggingFaceFileSystem {
         }
 
         Ok(self.clone().with_revision(CONVERSION_REVISION))
+    }
+
+    /// Starts a [`Publication`] at the root of the repository. [`Publication::finish`] commits all of its changes
+    /// with `message` as the summary. The message applies only to this commit. For the default summary, use
+    /// [`FileSystemPath::publication`] on any directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSystemError::Unsupported`] for a fixed commit and [`FileSystemError::Io`] if the repository or
+    /// revision cannot be accessed.
+    pub fn begin_commit<M: Into<String>>(&self, message: M) -> Result<Box<dyn Publication>, FileSystemError> {
+        let root = Path::new("");
+        let commit = HuggingFaceCommit::new(self, root)?;
+        Ok(Box::new(HuggingFacePublication::new(commit, root, &TransferContext::default(), message.into())))
     }
 
     /// Creates an HTTP client that gives up if the server does not send anything for `timeout`.
@@ -546,14 +563,47 @@ impl HuggingFaceFileSystem {
         Ok(Snapshot { commit, card, files, addresses: Mutex::new(LruCache::new(ADDRESS_CACHE_SIZE)) })
     }
 
-    /// Returns the file at `path`.
-    fn file(&self, path: &Path) -> Result<RemoteFile, FileSystemError> {
-        let name = child_names(path)?.join("/");
-        let snapshot = self.snapshot()?;
-        match snapshot.files.get(&name) {
-            Some(&size) => Ok(RemoteFile { snapshot, name, size }),
-            None => Err(io_error(path, "no such file")),
-        }
+    /// Identifies a file at `commit` across clients of the same repository.
+    fn location(&self, path: &Path, commit: &str) -> Result<StorageLocation, FileSystemError> {
+        let mut location = [self.kind, &self.name, commit].iter().collect::<PathBuf>();
+        location.extend(child_names(path)?);
+        Ok(StorageLocation::new(Arc::new(self.clone()), location).with_storage_id(self.endpoint.as_str()))
+    }
+
+    /// Reads a range or the entire file from one snapshot, even if another clone publishes a change during the read.
+    fn read_file(&self, path: &Path, range: Option<Range<u64>>) -> Result<Vec<u8>, FileSystemError> {
+        let file = self.snapshot()?.file(path)?;
+        let range = range.unwrap_or(0..file.size);
+        let length = validate_range(path, &range)?;
+        file.validate_range(path, &range)?;
+
+        let mut bytes = read_buffer(path.display(), length)?;
+        self.read_file_ranges(path, &file, &mut iter::once(range), &mut bytes, &TransferContext::default())?;
+        Ok(bytes)
+    }
+
+    /// Divides the ranges of one version of a file among concurrent requests.
+    fn read_file_ranges(
+        &self,
+        path: &Path,
+        file: &RemoteFile,
+        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
+        buffer: &mut [u8],
+        context: &TransferContext,
+    ) -> Result<(), FileSystemError> {
+        let ranges = read_ranges(path, ranges, buffer).map(|range| {
+            let (range, bytes) = range?;
+            file.validate_range(path, &range)?;
+
+            let offsets = (range.start..).step_by(self.part_size);
+            Ok(stream::iter(offsets.zip(bytes.chunks_mut(self.part_size)).map(Ok)))
+        });
+
+        let requests =
+            stream::iter(ranges).try_flatten().try_for_each_concurrent(self.concurrency, |(offset, bytes)| {
+                self.read_into(path, file, offset, bytes, context)
+            });
+        self.runtime.block_on(requests)
     }
 
     /// Fills `buffer` with the bytes that start at `offset` of the `file` at `path`.
@@ -727,15 +777,18 @@ impl HuggingFaceFileSystem {
 
     /// Returns the address of a resource that belongs to the repository. `prefix` and `suffix` are the parts of the
     /// path before and after its name.
-    fn address<'s>(
-        &'s self,
-        prefix: impl IntoIterator<Item = &'s str>,
-        suffix: impl IntoIterator<Item = &'s str>,
+    fn address<'o>(
+        &'o self,
+        prefix: impl IntoIterator<Item = &'o str>,
+        suffix: impl IntoIterator<Item = &'o str>,
     ) -> Url {
         let mut url = self.endpoint.clone();
-        let mut segments = url.path_segments_mut().unwrap();
-        segments.pop_if_empty().extend(prefix).extend(self.name.split('/')).extend(suffix);
-        drop(segments);
+        url.path_segments_mut()
+            .unwrap()
+            .pop_if_empty()
+            .extend(prefix)
+            .extend(self.name.split('/'))
+            .extend(suffix);
         url
     }
 
@@ -769,7 +822,6 @@ impl Debug for HuggingFaceFileSystem {
             .field("name", &self.name)
             .field("revision", &self.revision)
             .field("token", &self.token)
-            .field("message", &self.message)
             .field("pull_request", &self.pull_request)
             .field("concurrency", &self.concurrency)
             .field("maximum_extra_read_bytes", &self.maximum_extra_read_bytes)
@@ -791,9 +843,7 @@ impl FileSystem for HuggingFaceFileSystem {
     }
 
     fn storage_location(&self, path: &Path) -> Result<StorageLocation, FileSystemError> {
-        let mut location = [self.kind, &self.name, &self.commit()?].iter().collect::<PathBuf>();
-        location.extend(child_names(path)?);
-        Ok(StorageLocation::new(Arc::new(self.clone()), location).with_storage_id(self.endpoint.as_str()))
+        self.location(path, &self.commit()?)
     }
 
     fn exists(&self, path: &Path) -> Result<bool, FileSystemError> {
@@ -808,7 +858,10 @@ impl FileSystem for HuggingFaceFileSystem {
     }
 
     fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, FileSystemError> {
-        list_files(&self.snapshot()?.files, path, mode)
+        let name = child_names(path)?.join("/");
+        let snapshot = self.snapshot()?;
+        let files = descendants(&snapshot.files, &name).map(|(path, size)| (path, *size));
+        list_files(path, mode, &name, files)
     }
 
     /// Checks `path` and does nothing else, because repositories do not contain empty directories.
@@ -819,7 +872,7 @@ impl FileSystem for HuggingFaceFileSystem {
     fn remove(&self, path: &Path) -> Result<(), FileSystemError> {
         let commit = HuggingFaceCommit::new(self, path)?;
         commit.remove(path)?;
-        commit.publish(None, &TransferContext::default())
+        commit.publish(Some(&commit.base.commit), DEFAULT_COMMIT_MESSAGE, &TransferContext::default())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FileSystemError> {
@@ -831,13 +884,11 @@ impl FileSystem for HuggingFaceFileSystem {
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileSystemError> {
-        self.read_range(path, 0..self.size(path)?)
+        self.read_file(path, None)
     }
 
     fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, FileSystemError> {
-        let mut bytes = read_buffer(path.display(), validate_range(path, &range)?)?;
-        self.read_range_into(path, range.start, &mut bytes, &TransferContext::default())?;
-        Ok(bytes)
+        self.read_file(path, Some(range))
     }
 
     fn read_range_into(
@@ -859,32 +910,18 @@ impl FileSystem for HuggingFaceFileSystem {
         context: &TransferContext,
     ) -> Result<(), FileSystemError> {
         context.validate_not_canceled()?;
-        let file = self.file(path)?;
-        let ranges = read_ranges(path, ranges, buffer).map(|range| {
-            let (range, bytes) = range?;
-            if range.end > file.size {
-                let message = format!("byte range {:?} exceeds the file size of {} bytes", range, file.size);
-                return Err(io_error(path, message));
-            }
-
-            let offsets = (range.start..).step_by(self.part_size);
-            Ok(stream::iter(offsets.zip(bytes.chunks_mut(self.part_size)).map(Ok)))
-        });
-        let requests =
-            stream::iter(ranges).try_flatten().try_for_each_concurrent(self.concurrency, |(offset, bytes)| {
-                self.read_into(path, &file, offset, bytes, context)
-            });
-        self.runtime.block_on(requests)
+        let file = self.snapshot()?.file(path)?;
+        self.read_file_ranges(path, &file, ranges, buffer, context)
     }
 
     fn size(&self, path: &Path) -> Result<u64, FileSystemError> {
-        Ok(self.file(path)?.size)
+        Ok(self.snapshot()?.file(path)?.size)
     }
 
     fn write(&self, path: &Path, bytes: &[u8], context: &TransferContext) -> Result<(), FileSystemError> {
         let commit = HuggingFaceCommit::new(self, path)?;
         commit.write(path, bytes, context)?;
-        commit.publish(None, context)
+        commit.publish(None, DEFAULT_COMMIT_MESSAGE, context)
     }
 
     fn compare_and_swap(
@@ -895,14 +932,13 @@ impl FileSystem for HuggingFaceFileSystem {
     ) -> Result<(), FileSystemError> {
         // The commit fails if a clone has created another one since this function read the file.
         let context = TransferContext::default();
-        let parent = self.commit()?;
         let commit = HuggingFaceCommit::new(self, path)?;
         let current = if commit.exists(path)? { Some(commit.read(path)?) } else { None };
         if current.as_deref() != expected {
             return Err(FileSystemError::Conflict { path: path.display().to_string() });
         }
         commit.write(path, replacement, &context)?;
-        commit.publish(Some(&parent), &context)
+        commit.publish(Some(&commit.base.commit), DEFAULT_COMMIT_MESSAGE, &context)
     }
 
     fn writer(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn FileWriter>, FileSystemError> {
@@ -910,12 +946,13 @@ impl FileSystem for HuggingFaceFileSystem {
     }
 
     fn publication(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn Publication>, FileSystemError> {
-        Ok(Box::new(HuggingFacePublication::new(HuggingFaceCommit::new(self, path)?, path, context)))
+        let commit = HuggingFaceCommit::new(self, path)?;
+        Ok(Box::new(HuggingFacePublication::new(commit, path, context, DEFAULT_COMMIT_MESSAGE.to_string())))
     }
 }
 
 /// Who can see a repository that [`HuggingFaceFileSystem::create_repository`] creates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum RepositoryVisibility {
     /// Only its owner and the members of the organization that owns it.
     #[default]
@@ -956,7 +993,12 @@ impl HuggingFaceCommit {
         }
 
         let base = repository.snapshot()?;
-        let changes = HuggingFaceCommitChanges { files: base.files.clone(), changes: BTreeMap::new(), failure: None };
+        let changes = HuggingFaceCommitChanges {
+            base: Arc::clone(&base),
+            files: BTreeMap::new(),
+            pending_size: 0,
+            failure: None,
+        };
         Ok(Self {
             repository: repository.clone(),
             base,
@@ -969,14 +1011,21 @@ impl HuggingFaceCommit {
     ///
     /// The Hub only accepts the commit if nobody else has changed the branch since `parent`, which is the commit that
     /// the file system reads by default.
-    fn publish(&self, parent: Option<&str>, context: &TransferContext) -> Result<(), FileSystemError> {
-        // Clones of the file system wait for each other, so that their commits do not conflict.
+    fn publish(&self, parent: Option<&str>, message: &str, context: &TransferContext) -> Result<(), FileSystemError> {
         let repository = &self.repository;
+
+        // Serialize commits by clones until the response has updated the shared head. An unconditional write can
+        // follow another write, but a publication, removal or conditional write depends on the files it saw.
         let _guard = repository.commits.lock().unwrap_or_else(PoisonError::into_inner);
         context.validate_not_canceled()?;
         let mut changes = self.lock();
-        if changes.changes.is_empty() {
+        if changes.files.is_empty() {
             return Ok(());
+        }
+
+        let current = repository.commit()?;
+        if parent.is_some_and(|parent| parent != current) {
+            return Err(FileSystemError::Conflict { path: repository.name.clone() });
         }
 
         self.classify(&mut changes)?;
@@ -985,16 +1034,12 @@ impl HuggingFaceCommit {
             repository.runtime.block_on(commit)?;
         }
 
-        let parent = match parent {
-            Some(parent) => parent.to_string(),
-            None => repository.commit()?,
-        };
         let (url, opens_pull_request) = self.address("commit");
         let mut body = Vec::new();
-        let header = json!({ "summary": repository.message, "description": "", "parentCommit": parent });
+        let header = json!({ "summary": message, "description": "", "parentCommit": current });
         for line in [json!({ "key": "header", "value": header })]
             .into_iter()
-            .chain(changes.changes.iter().map(|(path, change)| change.operation(path)))
+            .chain(changes.files.iter().map(|(path, change)| change.operation(path)))
         {
             serde_json::to_writer(&mut body, &line).map_err(|error| repository.error(error))?;
             body.push(b'\n');
@@ -1031,7 +1076,7 @@ impl HuggingFaceCommit {
             attempt += 1;
             let retry =
                 if conflict { Ok(()) } else { repository.runtime.block_on(repository.wait(error, attempt, context)) };
-            match self.find(&parent, &changes) {
+            match self.find(&current, &changes) {
                 Ok(Some(commit)) => {
                     repository.advance(commit, None);
                     return Ok(());
@@ -1101,10 +1146,10 @@ impl HuggingFaceCommit {
             }
 
             let url = repository.address(["api", repository.kind], ["paths-info", &commit]);
-            let paths = changes.changes.keys().collect::<Vec<_>>();
+            let paths = changes.files.keys().collect::<Vec<_>>();
             let (_, entries) = repository.request::<Vec<Entry>>(&url, Some(&json!({ "paths": paths }))).await?;
             let entries = entries.into_iter().map(|entry| (entry.path.clone(), entry)).collect::<BTreeMap<_, _>>();
-            let complete = changes.changes.iter().all(|(path, change)| match (change, entries.get(path)) {
+            let complete = changes.files.iter().all(|(path, change)| match (change, entries.get(path)) {
                 (HuggingFaceFileChange::Write(bytes) | HuggingFaceFileChange::Inline(bytes), Some(entry)) => {
                     let header = format!("blob {}\0", bytes.len());
                     entry.oid == hex::encode(Sha1::new().chain_update(header).chain_update(bytes).finalize())
@@ -1150,7 +1195,7 @@ impl HuggingFaceCommit {
         // The Hub does not accept empty files in its content store.
         let repository = &self.repository;
         let mut files = Vec::new();
-        for (path, change) in &mut changes.changes {
+        for (path, change) in &mut changes.files {
             match change {
                 HuggingFaceFileChange::Write(bytes) if bytes.is_empty() => {
                     *change = HuggingFaceFileChange::Inline(Vec::new())
@@ -1169,16 +1214,30 @@ impl HuggingFaceCommit {
             let body = json!({ "files": files });
             let (_, response) = repository.runtime.block_on(repository.request::<Response>(&url, Some(&body)))?;
             for Decision { path, upload_mode } in response.files {
-                let Some(change) = changes.changes.get_mut(&path) else { continue };
-                let HuggingFaceFileChange::Write(bytes) = change else { continue };
+                let change = changes.files.get_mut(&path);
+                let Some(HuggingFaceFileChange::Write(bytes)) = change else {
+                    return Err(repository.error(format!("unexpected upload decision for '{path}'")));
+                };
+                if bytes.is_empty() {
+                    return Err(repository.error(format!("duplicate upload decision for '{path}'")));
+                }
+
+                changes.pending_size -= bytes.len();
                 let bytes = mem::take(bytes);
-                if upload_mode == "lfs" {
-                    uploads.push((path, bytes));
-                } else {
-                    *change = HuggingFaceFileChange::Inline(bytes);
+                match upload_mode.as_str() {
+                    "regular" => {
+                        changes.files.insert(path, HuggingFaceFileChange::Inline(bytes));
+                    }
+                    "lfs" => uploads.push((path, bytes)),
+                    _ => return Err(repository.error(format!("unknown upload mode '{upload_mode}' for '{path}'"))),
                 }
             }
         }
+
+        if changes.pending_size != 0 {
+            return Err(repository.error("the Hub did not specify how to upload all pending files"));
+        }
+
         if uploads.is_empty() {
             return Ok(());
         }
@@ -1191,12 +1250,21 @@ impl HuggingFaceCommit {
                 handles.push((path, commit.upload_bytes(bytes, Sha256Policy::Compute, None).await.map_err(error)?));
             }
             for (path, handle) in handles {
-                changes
-                    .changes
-                    .insert(path, HuggingFaceFileChange::upload(handle.finalize_ingestion().await.map_err(error)?));
+                let metadata = handle.finalize_ingestion().await.map_err(error)?;
+                changes.files.insert(path, self.uploaded_file(metadata)?);
             }
             Ok(())
         })
+    }
+
+    /// Returns the change for a file that is now in the content store.
+    fn uploaded_file(&self, metadata: XetFileMetadata) -> Result<HuggingFaceFileChange, FileSystemError> {
+        let file = metadata.xet_info;
+        let (Some(digest), Some(size)) = (file.sha256, file.file_size) else {
+            return Err(self.repository.error("missing digest or size for the uploaded file"));
+        };
+
+        Ok(HuggingFaceFileChange::Upload { digest, size })
     }
 
     /// Returns the connection to the content store and opens it if necessary.
@@ -1236,31 +1304,17 @@ impl HuggingFaceCommit {
 
     /// Records the `change` of the file `name`.
     fn insert(&self, name: String, change: HuggingFaceFileChange) -> Result<(), FileSystemError> {
+        // Another writer can create a parent file or a child between opening and finishing this writer.
         let mut changes = self.lock();
-        changes.files.insert(name.clone(), change.size());
-        changes.changes.insert(name, change);
-        let pending = changes.changes.values().map(|change| match change {
-            HuggingFaceFileChange::Write(bytes) => bytes.len(),
-            _ => 0,
-        });
-        if pending.sum::<usize>() > MAXIMUM_PENDING_SIZE {
+        if !changes.files.is_empty() {
+            changes.validate_file(&name)?;
+        }
+
+        changes.insert(name, change);
+        if changes.pending_size > MAXIMUM_PENDING_SIZE {
             self.classify(&mut changes)?;
         }
         Ok(())
-    }
-
-    /// Returns the name of a file that can be written to `path`.
-    fn writable_name(&self, path: &Path) -> Result<String, FileSystemError> {
-        let names = child_names(path)?;
-        let name = names.join("/");
-        let changes = self.lock();
-        if is_directory(&changes.files, &name) {
-            return Err(io_error(path, "a directory with this name exists"));
-        }
-        if (1..names.len()).any(|count| changes.files.contains_key(&names[..count].join("/"))) {
-            return Err(io_error(path, "the parent is not a directory"));
-        }
-        Ok(name)
     }
 
     /// Locks the changes.
@@ -1293,22 +1347,24 @@ impl FileSystem for HuggingFaceCommit {
     }
 
     fn storage_location(&self, path: &Path) -> Result<StorageLocation, FileSystemError> {
-        self.repository.storage_location(path)
+        self.repository.location(path, &self.base.commit)
     }
 
     fn exists(&self, path: &Path) -> Result<bool, FileSystemError> {
         let name = child_names(path)?.join("/");
         let changes = self.lock();
-        Ok(changes.files.contains_key(&name) || is_directory(&changes.files, &name))
+        Ok(changes.size(&name).is_some() || changes.is_directory(&name))
     }
 
     fn is_directory(&self, path: &Path) -> Result<bool, FileSystemError> {
         let name = child_names(path)?.join("/");
-        Ok(is_directory(&self.lock().files, &name))
+        Ok(self.lock().is_directory(&name))
     }
 
     fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, FileSystemError> {
-        list_files(&self.lock().files, path, mode)
+        let name = child_names(path)?.join("/");
+        let changes = self.lock();
+        list_files(path, mode, &name, changes.descendants(&name))
     }
 
     fn create_directory(&self, path: &Path) -> Result<(), FileSystemError> {
@@ -1318,24 +1374,20 @@ impl FileSystem for HuggingFaceCommit {
     fn remove(&self, path: &Path) -> Result<(), FileSystemError> {
         let name = child_names(path)?.join("/");
         let mut changes = self.lock();
-        let names = if changes.files.contains_key(&name) {
+        let names = if changes.size(&name).is_some() {
             vec![name]
         } else {
-            let prefix = if name.is_empty() { name.clone() } else { format!("{name}/") };
-            descendants(&changes.files, &name).map(|(child, _)| format!("{prefix}{child}")).collect()
+            changes.descendants(&name).map(|(path, _)| path.to_string()).collect()
         };
+
         if names.is_empty() {
             return Err(io_error(path, "no such file or directory"));
         }
 
         for name in names {
-            changes.files.remove(&name);
-            if self.base.files.contains_key(&name) {
-                changes.changes.insert(name, HuggingFaceFileChange::Remove);
-            } else {
-                changes.changes.remove(&name);
-            }
+            changes.insert(name, HuggingFaceFileChange::Remove);
         }
+
         Ok(())
     }
 
@@ -1371,12 +1423,15 @@ impl FileSystem for HuggingFaceCommit {
         buffer: &mut [u8],
         context: &TransferContext,
     ) -> Result<(), FileSystemError> {
+        context.validate_not_canceled()?;
         let name = child_names(path)?.join("/");
         let changes = self.lock();
-        match changes.changes.get(&name) {
+        match changes.files.get(&name) {
             None => {
+                // Let other writers record changes while the original file downloads.
                 drop(changes);
-                self.repository.read_ranges_into(path, ranges, buffer, context)
+                let file = self.base.file(path)?;
+                self.repository.read_file_ranges(path, &file, ranges, buffer, context)
             }
             Some(HuggingFaceFileChange::Write(contents) | HuggingFaceFileChange::Inline(contents)) => {
                 read_ranges(path, ranges, buffer).try_for_each(|request| {
@@ -1399,7 +1454,7 @@ impl FileSystem for HuggingFaceCommit {
 
     fn size(&self, path: &Path) -> Result<u64, FileSystemError> {
         let name = child_names(path)?.join("/");
-        self.lock().files.get(&name).copied().ok_or_else(|| io_error(path, "no such file"))
+        self.lock().size(&name).ok_or_else(|| io_error(path, "no such file"))
     }
 
     fn write(&self, path: &Path, bytes: &[u8], context: &TransferContext) -> Result<(), FileSystemError> {
@@ -1415,14 +1470,74 @@ impl FileSystem for HuggingFaceCommit {
 
 /// Changes of a [`HuggingFaceCommit`].
 struct HuggingFaceCommitChanges {
-    /// Size of each file in the repository after the commit.
-    files: BTreeMap<String, u64>,
+    /// Original files. A commit only stores the changes, even for a repository with millions of files.
+    base: Arc<Snapshot>,
 
     /// Change of each path. This does not include files that were created and then removed.
-    changes: BTreeMap<String, HuggingFaceFileChange>,
+    files: BTreeMap<String, HuggingFaceFileChange>,
+
+    /// Bytes awaiting a decision from the Hub.
+    pending_size: usize,
 
     /// First failed upload. The commit would be incomplete, so nothing can publish it anymore.
     failure: Option<FileSystemError>,
+}
+
+impl HuggingFaceCommitChanges {
+    /// Looks up a file after applying the changes to its path.
+    fn size(&self, name: &str) -> Option<u64> {
+        match self.files.get(name) {
+            Some(HuggingFaceFileChange::Remove) => None,
+            Some(change) => Some(change.size()),
+            None => self.base.files.get(name).copied(),
+        }
+    }
+
+    /// Returns whether `name` is the root or has at least one file below it.
+    fn is_directory(&self, name: &str) -> bool {
+        name.is_empty() || self.descendants(name).next().is_some()
+    }
+
+    /// Visits each file under `name` once, giving changes precedence over the original files.
+    fn descendants(&self, name: &str) -> impl Iterator<Item = (&str, u64)> {
+        let unchanged = descendants(&self.base.files, name)
+            .filter(|(path, _)| !self.files.contains_key(*path))
+            .map(|(path, size)| (path, *size));
+        let changed = descendants(&self.files, name).filter_map(|(path, change)| match change {
+            HuggingFaceFileChange::Remove => None,
+            change => Some((path, change.size())),
+        });
+
+        unchanged.chain(changed)
+    }
+
+    /// Rejects a file whose name conflicts with a directory or whose parent is a file.
+    fn validate_file(&self, name: &str) -> Result<(), FileSystemError> {
+        if self.is_directory(name) {
+            return Err(io_error(Path::new(name), "a directory with this name exists"));
+        }
+        if name.match_indices('/').any(|(end, _)| self.size(&name[..end]).is_some()) {
+            return Err(io_error(Path::new(name), "the parent is not a directory"));
+        }
+
+        Ok(())
+    }
+
+    /// Records the latest change, canceling a new file if the caller removed it before publication.
+    fn insert(&mut self, name: String, change: HuggingFaceFileChange) {
+        if let Some(HuggingFaceFileChange::Write(bytes)) = self.files.remove(&name) {
+            self.pending_size -= bytes.len();
+        }
+
+        match &change {
+            HuggingFaceFileChange::Write(bytes) => self.pending_size += bytes.len(),
+            HuggingFaceFileChange::Inline(_) | HuggingFaceFileChange::Upload { .. } => {}
+            HuggingFaceFileChange::Remove if !self.base.files.contains_key(&name) => return,
+            HuggingFaceFileChange::Remove => {}
+        }
+
+        self.files.insert(name, change);
+    }
 }
 
 /// Change of one file.
@@ -1447,12 +1562,6 @@ enum HuggingFaceFileChange {
 }
 
 impl HuggingFaceFileChange {
-    /// Returns the change for a file that is now in the content store.
-    fn upload(metadata: XetFileMetadata) -> Self {
-        let file = metadata.xet_info;
-        Self::Upload { digest: file.sha256.unwrap_or_default(), size: file.file_size.unwrap_or_default() }
-    }
-
     /// Returns the size of the file after the commit.
     fn size(&self) -> u64 {
         match self {
@@ -1526,9 +1635,11 @@ impl HuggingFaceFileWriter {
         publish: bool,
         context: &TransferContext,
     ) -> Result<Self, FileSystemError> {
+        let name = child_names(path)?.join("/");
+        commit.lock().validate_file(&name)?;
         Ok(Self {
             commit: commit.clone(),
-            name: commit.writable_name(path)?,
+            name,
             context: context.clone(),
             bytes: Vec::new(),
             upload: None,
@@ -1594,12 +1705,16 @@ impl FileWriter for HuggingFaceFileWriter {
         let change = match self.upload.take() {
             Some(upload) => {
                 let metadata = async { upload.finish().await.map_err(|error| self.commit.upload_error(error)) };
-                HuggingFaceFileChange::upload(self.commit.repository.runtime.block_on(metadata)?)
+                self.commit.uploaded_file(self.commit.repository.runtime.block_on(metadata)?)?
             }
             None => HuggingFaceFileChange::Write(mem::take(&mut self.bytes)),
         };
         self.commit.insert(mem::take(&mut self.name), change)?;
-        if self.publish { self.commit.publish(None, &self.context) } else { Ok(()) }
+        if self.publish {
+            self.commit.publish(None, DEFAULT_COMMIT_MESSAGE, &self.context)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -1620,15 +1735,15 @@ struct HuggingFacePublication {
     /// Published directory on the file system of the commit.
     directory: FileSystemPath,
 
-    /// Operation that the publication belongs to.
-    context: TransferContext,
+    /// Summary of this commit on the Hub.
+    message: String,
 }
 
 impl HuggingFacePublication {
     /// Starts a publication of the directory at `path`, whose files `commit` collects.
-    fn new(commit: HuggingFaceCommit, path: &Path, context: &TransferContext) -> Self {
+    fn new(commit: HuggingFaceCommit, path: &Path, context: &TransferContext, message: String) -> Self {
         let directory = FileSystemPath::new(Arc::new(commit.clone()), path).with_context(context);
-        Self { commit, directory, context: context.clone() }
+        Self { commit, directory, message }
     }
 }
 
@@ -1638,7 +1753,7 @@ impl Publication for HuggingFacePublication {
     }
 
     fn finish(self: Box<Self>) -> Result<(), FileSystemError> {
-        self.commit.publish(None, &self.context)
+        self.commit.publish(Some(&self.commit.base.commit), &self.message, self.directory.context())
     }
 
     fn discard(self: Box<Self>) -> Result<(), FileSystemError> {
@@ -1690,6 +1805,17 @@ struct Snapshot {
     addresses: Mutex<LruCache<String, Url>>,
 }
 
+impl Snapshot {
+    /// Returns the file at `path`, keeping its revision and cached addresses alive during the download.
+    fn file(self: &Arc<Self>, path: &Path) -> Result<RemoteFile, FileSystemError> {
+        let name = child_names(path)?.join("/");
+        match self.files.get(&name) {
+            Some(&size) => Ok(RemoteFile { snapshot: Arc::clone(self), name, size }),
+            None => Err(io_error(path, "no such file")),
+        }
+    }
+}
+
 /// File in a [`Snapshot`].
 struct RemoteFile {
     /// Snapshot that contains the file.
@@ -1700,6 +1826,17 @@ struct RemoteFile {
 
     /// Size in bytes.
     size: u64,
+}
+
+impl RemoteFile {
+    /// Rejects reads past the end of this file before allocating a buffer or sending a request.
+    fn validate_range(&self, path: &Path, range: &Range<u64>) -> Result<(), FileSystemError> {
+        if range.end > self.size {
+            return Err(io_error(path, format!("byte range {range:?} exceeds the file size of {} bytes", self.size)));
+        }
+
+        Ok(())
+    }
 }
 
 /// A failed attempt to complete a request.
@@ -1730,32 +1867,35 @@ fn is_directory(files: &BTreeMap<String, u64>, name: &str) -> bool {
     name.is_empty() || descendants(files, name).next().is_some()
 }
 
-/// Returns the path of each of the `files` in the directory `name`, relative to that directory, along with its size.
-fn descendants<'f>(files: &'f BTreeMap<String, u64>, name: &str) -> impl Iterator<Item = (&'f str, u64)> + use<'f> {
+/// Returns all files below `name` with their full paths.
+fn descendants<'o, T>(
+    files: &'o BTreeMap<String, T>,
+    name: &str,
+) -> impl Iterator<Item = (&'o str, &'o T)> + use<'o, T> {
     let prefix = if name.is_empty() { String::new() } else { format!("{name}/") };
     files
         .range(prefix.clone()..)
-        .map_while(move |(path, size)| Some((path.strip_prefix(&prefix)?, *size)))
+        .map_while(move |(path, file)| path.starts_with(&prefix).then_some((path.as_str(), file)))
 }
 
-/// Implements [`FileSystem::list`] for a repository with the given `files`.
-fn list_files(
-    files: &BTreeMap<String, u64>,
+/// Lists the immediate children of `path` from the full paths of all its descendants.
+fn list_files<'o>(
     path: &Path,
     mode: ListingMode,
+    name: &str,
+    files: impl Iterator<Item = (&'o str, u64)>,
 ) -> Result<Vec<DirectoryEntry>, FileSystemError> {
-    let name = child_names(path)?.join("/");
-    if mode == ListingMode::Strict && !is_directory(files, &name) {
+    let offset = if name.is_empty() { 0 } else { name.len() + 1 };
+    let mut children = files
+        .map(|(path, size)| match path[offset..].split_once('/') {
+            Some((directory, _)) => DirectoryEntry::new(directory, None),
+            None => DirectoryEntry::new(&path[offset..], Some(size)),
+        })
+        .collect::<Vec<_>>();
+    if mode == ListingMode::Strict && !name.is_empty() && children.is_empty() {
         return Err(io_error(path, "no such directory"));
     }
 
-    // Git does not allow a file and a directory with the same name, so the children of each name are identical.
-    let mut children = descendants(files, &name)
-        .map(|(path, size)| match path.split_once('/') {
-            Some((directory, _)) => DirectoryEntry::new(directory, None),
-            None => DirectoryEntry::new(path, Some(size)),
-        })
-        .collect::<Vec<_>>();
     children.sort_by(|left, right| left.name().cmp(right.name()));
     children.dedup();
     Ok(children)
@@ -1803,8 +1943,8 @@ fn retry_delay(headers: &HeaderMap) -> Duration {
 mod tests {
     use std::collections::VecDeque;
     use std::io::{BufRead, BufReader, Read};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
 
     use pretty_assertions::assert_eq;
@@ -1841,10 +1981,13 @@ mod tests {
         body: Vec<u8>,
     }
 
-    /// HTTP server on a port that the operating system chose. It runs until the test process ends.
+    /// HTTP server on a port that the operating system chose.
     struct TestServer {
         /// Address of the server.
         address: String,
+
+        /// Tells the listener to exit when it accepts the next connection.
+        stopped: Arc<AtomicBool>,
 
         /// All requests so far.
         requests: Arc<Mutex<Vec<TestRequest>>>,
@@ -1858,8 +2001,14 @@ mod tests {
             let handler = Arc::new(handler);
             let requests = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&requests);
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&stopped);
             thread::spawn(move || {
                 for stream in listener.incoming() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+
                     let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
                     thread::spawn(move || {
                         let mut stream = stream.unwrap();
@@ -1882,7 +2031,7 @@ mod tests {
                     });
                 }
             });
-            Self { address, requests }
+            Self { address, stopped, requests }
         }
 
         /// Returns the requests since the last call.
@@ -1893,6 +2042,14 @@ mod tests {
         /// Returns the paths and queries of the requests since the last call.
         fn take_targets(&self) -> Vec<String> {
             self.take_requests().into_iter().map(|request| request.target).collect()
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            // Wake the listener so that it can close the socket even if there were no requests.
+            self.stopped.store(true, Ordering::Release);
+            drop(TcpStream::connect(self.address.trim_start_matches("http://")));
         }
     }
 
@@ -1980,7 +2137,7 @@ mod tests {
                         json!({ "files": files.collect::<Vec<_>>() })
                     }
                     "xet-write-token" => {
-                        json!({ "accessToken": "temporary", "exp": 4_000_000_000_u64, "casUrl": store_address })
+                        json!({ "accessToken": "temporary", "exp": 4_000_000_000u64, "casUrl": store_address })
                     }
                     "commit" => {
                         let planned = planned.lock().unwrap().pop_front();
@@ -2131,8 +2288,7 @@ mod tests {
             format!("{filesystem:?}"),
             "HuggingFaceFileSystem { endpoint: \"https://huggingface.co/\", kind: \"models\", \
              name: \"openai/gpt-oss-20b\", revision: \"main\", token: None, \
-             message: \"Update files using Ryft\", pull_request: false, concurrency: 8, \
-             maximum_extra_read_bytes: 0 }",
+             pull_request: false, concurrency: 8, maximum_extra_read_bytes: 0 }",
         );
         assert_eq!(
             filesystem.address(["api", filesystem.kind], ["revision", "main"]).as_str(),
@@ -2143,7 +2299,7 @@ mod tests {
 
     #[test]
     fn test_hugging_face_file_system_with_revision() {
-        let (filesystem, hub, _) = test_hub(download);
+        let (filesystem, hub, _downloads) = test_hub(download);
         assert_eq!(filesystem.commit(), Ok(COMMIT.to_string()));
         assert_eq!(
             hub.take_targets(),
@@ -2220,6 +2376,47 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_file_system_with_pull_request() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem().with_pull_request(true);
+        assert_eq!(filesystem.pull_request(), None);
+        for index in 0..2 {
+            let path = format!("{index}.bin");
+            assert_eq!(filesystem.write(Path::new(&path), b"0", &TransferContext::default()), Ok(()));
+        }
+
+        let address = "https://huggingface.co/team/model/discussions/7";
+        assert_eq!(filesystem.pull_request().as_deref(), Some(address));
+        let targets =
+            hub.hub.take_targets().into_iter().filter(|target| {
+                ["preupload", "xet-write-token", "commit"].contains(&target.split('/').nth(5).unwrap())
+            });
+        assert_eq!(
+            targets.collect::<Vec<_>>(),
+            [
+                "/api/models/team/model/preupload/main?create_pr=1",
+                "/api/models/team/model/xet-write-token/main?create_pr=1",
+                "/api/models/team/model/commit/main?create_pr=1",
+                "/api/models/team/model/preupload/refs%2Fpr%2F7",
+                "/api/models/team/model/xet-write-token/refs%2Fpr%2F7",
+                "/api/models/team/model/commit/refs%2Fpr%2F7",
+            ],
+        );
+
+        // A second request could open a second pull request.
+        let hub = TestRepository::new();
+        hub.respond([TestResponse::Lost]);
+        let filesystem = hub.filesystem().with_pull_request(true);
+        let error = filesystem.write(Path::new("a.txt"), b"a", &TransferContext::default()).unwrap_err();
+        assert!(matches!(
+            error,
+            FileSystemError::Recovery { recovery, .. }
+                if recovery.to_string().ends_with("the Hub may already have opened a pull request"),
+        ));
+        assert_eq!(hub.take_commit_requests().len(), 1);
+    }
+
+    #[test]
     fn test_hugging_face_file_system_with_concurrency() {
         let filesystem = HuggingFaceFileSystem::dataset("team/data").unwrap();
         assert_eq!(filesystem.clone().with_concurrency(4).concurrency, 4);
@@ -2228,7 +2425,7 @@ mod tests {
 
     #[test]
     fn test_hugging_face_file_system_with_maximum_extra_read_bytes() {
-        let (filesystem, _, downloads) = test_hub(download);
+        let (filesystem, _hub, downloads) = test_hub(download);
         let path = FileSystemPath::new(Arc::new(filesystem.with_maximum_extra_read_bytes(2)), "data/a b%.jsonl");
         let mut bytes = [0; 4];
         assert_eq!(path.read_ranges_into(&mut [0..2, 4..6].into_iter(), &mut bytes), Ok(()));
@@ -2238,7 +2435,7 @@ mod tests {
 
     #[test]
     fn test_hugging_face_file_system_commit() {
-        let (filesystem, hub, _) = test_hub(download);
+        let (filesystem, hub, _downloads) = test_hub(download);
         let missing = HuggingFaceFileSystem::dataset("team/other").unwrap().with_endpoint(&hub.address).unwrap();
         let error = FileSystemError::Io {
             path: "team/other".to_string(),
@@ -2254,6 +2451,26 @@ mod tests {
             }
         });
         assert_eq!(hub.take_requests().len(), 4);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_pinned() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        let pinned = filesystem.pinned().unwrap();
+        let path = Path::new("README.md");
+        assert_eq!(filesystem.write(path, b"updated", &TransferContext::default()), Ok(()));
+
+        assert_eq!(pinned.commit(), Ok(hub.commit(0)));
+        assert_eq!(pinned.read(path), Ok(b"---".to_vec()));
+        assert_eq!(filesystem.read(path), Ok(b"updated".to_vec()));
+        assert_eq!(
+            pinned.remove(path),
+            Err(FileSystemError::Unsupported {
+                path: "README.md".to_string(),
+                message: "the revision is a commit, which never changes. Use a branch instead".to_string(),
+            }),
+        );
     }
 
     #[test]
@@ -2292,7 +2509,7 @@ mod tests {
 
     #[test]
     fn test_hugging_face_file_system_files() {
-        let (filesystem, _, _) = test_hub(download);
+        let (filesystem, _hub, _downloads) = test_hub(download);
         assert_eq!(filesystem.files(), Ok(FILES.map(|(path, _)| path.to_string()).to_vec()));
     }
 
@@ -2305,7 +2522,7 @@ mod tests {
             license: String,
         }
 
-        let (filesystem, _, _) = test_hub(download);
+        let (filesystem, _hub, _downloads) = test_hub(download);
         assert_eq!(filesystem.card(), Ok(Some(Card { license: "mit".to_string() })));
         assert_eq!(
             filesystem.card::<BTreeMap<String, String>>(),
@@ -2332,8 +2549,9 @@ mod tests {
                 .with_endpoint(&server.address)
                 .unwrap()
                 .parquet_conversion()
+                .and_then(|converted| converted.commit())
         };
-        assert_eq!(conversion("original").unwrap().commit(), Ok("converted".to_string()));
+        assert_eq!(conversion("original"), Ok("converted".to_string()));
         assert_eq!(
             conversion("other").unwrap_err(),
             FileSystemError::Unsupported {
@@ -2344,8 +2562,64 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_file_system_begin_commit() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        let publication = filesystem.begin_commit("Upload the model").unwrap();
+        let root = FileSystemPath::new(Arc::new(filesystem), "");
+        let directory = publication.directory().join("data");
+        directory.join("a.txt").write(b"new").unwrap();
+        directory.join("b.txt").remove().unwrap();
+        directory.join("weights.bin").write(b"0123").unwrap();
+        directory.join("temporary").write(b"").unwrap();
+        directory.join("temporary").remove().unwrap();
+        directory.join("empty.bin").write(b"").unwrap();
+
+        // Only the publication shows the changes, and the Hub does not know about them.
+        assert_eq!(directory.list(), Ok(["a.txt", "empty.bin", "weights.bin"].map(str::to_string).to_vec()));
+        assert_eq!(directory.join("a.txt").read(), Ok(b"new".to_vec()));
+        assert_eq!(directory.join("weights.bin").read_range(1..3), Ok(b"12".to_vec()));
+        assert_eq!(root.join("data").list(), Ok(["a.txt", "b.txt"].map(str::to_string).to_vec()));
+        assert!(
+            hub.hub
+                .take_targets()
+                .iter()
+                .all(|target| target.contains("/revision/") || target.contains("/tree/"))
+        );
+
+        assert_eq!(publication.finish(), Ok(()));
+        assert_eq!(
+            hub.take_commit_requests(),
+            [[
+                json!({
+                    "key": "header",
+                    "value": { "summary": "Upload the model", "description": "", "parentCommit": hub.commit(0) },
+                }),
+                json!({ "key": "file", "value": { "path": "data/a.txt", "content": "bmV3", "encoding": "base64" } }),
+                json!({ "key": "deletedFile", "value": { "path": "data/b.txt" } }),
+                json!({ "key": "file", "value": { "path": "data/empty.bin", "content": "", "encoding": "base64" } }),
+                json!({
+                    "key": "lfsFile",
+                    "value": {
+                        "path": "data/weights.bin",
+                        "algo": "sha256",
+                        "oid": hex::encode(Sha256::digest(b"0123")),
+                        "size": 4,
+                    },
+                }),
+            ]],
+        );
+        assert_eq!(root.join("data").list(), Ok(["a.txt", "empty.bin", "weights.bin"].map(str::to_string).to_vec()));
+        assert_eq!(root.join("data/a.txt").read(), Ok(b"new".to_vec()));
+
+        // A custom message belongs to one commit, even when the same file system is reused.
+        root.join("another.txt").write(b"next").unwrap();
+        assert_eq!(hub.take_commit_requests()[0][0]["value"]["summary"], "Update files using Ryft");
+    }
+
+    #[test]
     fn test_hugging_face_file_system_storage_location() {
-        let (filesystem, hub, _) = test_hub(download);
+        let (filesystem, hub, _downloads) = test_hub(download);
         let other = HuggingFaceFileSystem::dataset("team/data").unwrap().with_endpoint(&hub.address).unwrap();
         let root = filesystem.storage_location(Path::new("")).unwrap();
         assert!(root.is_ancestor_of(&other.storage_location(Path::new("/data")).unwrap()));
@@ -2356,7 +2630,7 @@ mod tests {
 
     #[test]
     fn test_hugging_face_file_system_exists() {
-        let (filesystem, _, _) = test_hub(download);
+        let (filesystem, _hub, _downloads) = test_hub(download);
         for path in ["", "/", "README.md", "data", "data/train", "data/train/0.jsonl", "empty"] {
             assert_eq!(filesystem.exists(Path::new(path)), Ok(true), "{path}");
         }
@@ -2374,7 +2648,7 @@ mod tests {
 
     #[test]
     fn test_hugging_face_file_system_is_directory() {
-        let (filesystem, _, _) = test_hub(download);
+        let (filesystem, _hub, _downloads) = test_hub(download);
         assert_eq!(filesystem.is_directory(Path::new("")), Ok(true));
         assert_eq!(filesystem.is_directory(Path::new("data")), Ok(true));
         assert_eq!(filesystem.is_directory(Path::new("README.md")), Ok(false));
@@ -2383,7 +2657,7 @@ mod tests {
 
     #[test]
     fn test_hugging_face_file_system_list() {
-        let (filesystem, _, _) = test_hub(download);
+        let (filesystem, _hub, _downloads) = test_hub(download);
         for mode in [ListingMode::Discovery, ListingMode::Strict] {
             // The name of a directory comes before longer names, unlike the paths of its files.
             assert_eq!(
@@ -2411,6 +2685,19 @@ mod tests {
     }
 
     #[test]
+    fn test_hugging_face_file_system_remove() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        assert_eq!(filesystem.remove(Path::new("data")), Ok(()));
+        assert_eq!(filesystem.files(), Ok(vec!["README.md".to_string()]));
+        assert_eq!(
+            filesystem.remove(Path::new("data")),
+            Err(FileSystemError::Io { path: "data".to_string(), message: "no such file or directory".to_string() }),
+        );
+        assert_eq!(hub.commits().len(), 2);
+    }
+
+    #[test]
     fn test_hugging_face_file_system_rename() {
         let filesystem = HuggingFaceFileSystem::dataset("team/data").unwrap();
         assert!(!filesystem.supports_atomic_renames());
@@ -2425,16 +2712,145 @@ mod tests {
     }
 
     #[test]
-    fn test_hugging_face_file_system_remove() {
-        let hub = TestRepository::new();
-        let filesystem = hub.filesystem();
-        assert_eq!(filesystem.remove(Path::new("data")), Ok(()));
-        assert_eq!(filesystem.files(), Ok(vec!["README.md".to_string()]));
+    fn test_hugging_face_file_system_read_range() {
+        let (filesystem, hub, downloads) = test_hub(download);
+        let path = FileSystemPath::new(Arc::new(filesystem), "data/a b%.jsonl");
+        assert_eq!(path.size(), Ok(10));
+        hub.take_requests();
+        assert_eq!(path.read(), Ok(b"0123456789".to_vec()));
+        assert_eq!(path.read_range(3..5), Ok(b"34".to_vec()));
+
+        // Only the first read asks the Hub for the address of the file.
+        assert_eq!(hub.take_targets(), [format!("/datasets/team/data/resolve/{COMMIT}/data/a%20b%25.jsonl")]);
+        let ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
+        assert_eq!(ranges, [Some((0, 9)), Some((3, 4))]);
+
+        // Empty and invalid ranges do not need a request.
+        assert_eq!(path.read_range(10..10), Ok(Vec::new()));
+        assert_eq!(path.parent().unwrap().parent().unwrap().join("empty").read(), Ok(Vec::new()));
         assert_eq!(
-            filesystem.remove(Path::new("data")),
-            Err(FileSystemError::Io { path: "data".to_string(), message: "no such file or directory".to_string() }),
+            path.read_range(8..11),
+            Err(FileSystemError::Io {
+                path: path.to_string(),
+                message: "byte range 8..11 exceeds the file size of 10 bytes".to_string(),
+            }),
         );
-        assert_eq!(hub.commits().len(), 2);
+        let missing = path.join("missing");
+        assert_eq!(
+            missing.read(),
+            Err(FileSystemError::Io { path: missing.to_string(), message: "no such file".to_string() }),
+        );
+        assert_eq!(hub.take_requests().len() + downloads.take_requests().len(), 0);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_read_range_async() {
+        let (filesystem, _hub, _downloads) = test_hub(download);
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let bytes = runtime.block_on(async move { filesystem.read_range(Path::new("data/a b%.jsonl"), 1..3) });
+        assert_eq!(bytes, Ok(b"12".to_vec()));
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_read_range_retries() {
+        // The attempts fail with a temporary error, a rate limit and a connection that closes after two bytes.
+        let attempt = AtomicUsize::new(0);
+        let (filesystem, hub, downloads) = test_hub(move |request| match attempt.fetch_add(1, Ordering::Relaxed) {
+            0 => response("503 Service Unavailable", &[], b""),
+            1 => response("429 Too Many Requests", &[("ratelimit", "\"resolvers\";r=0;t=0")], b""),
+            2 => {
+                let mut bytes = download(request);
+                bytes.truncate(bytes.len() - 6);
+                bytes
+            }
+            _ => download(request),
+        });
+        let path = Path::new("data/a b%.jsonl");
+        assert_eq!(filesystem.read_range(path, 1..9), Ok(b"12345678".to_vec()));
+        let ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
+        assert_eq!(ranges, [Some((1, 8)), Some((1, 8)), Some((1, 8)), Some((3, 8))]);
+
+        // The last attempt continues the download at the address that the third one received.
+        let targets = hub.take_targets();
+        assert_eq!(targets.iter().filter(|target| target.contains("/resolve/")).count(), 3);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_read_range_failure() {
+        let (filesystem, _hub, downloads) = test_hub(|request| match request.target.as_str() {
+            "/signed/2" => response("500 Internal Server Error", &[], b""),
+            _ => response("200 OK", &[], b"zero"),
+        });
+        assert_eq!(
+            filesystem.read(Path::new("data/a b%.jsonl")),
+            Err(FileSystemError::Io {
+                path: "data/a b%.jsonl".to_string(),
+                message: "the server returned the status 500 Internal Server Error".to_string(),
+            }),
+        );
+        assert_eq!(downloads.take_requests().len(), 5);
+        assert_eq!(
+            filesystem.read(Path::new("data/train/0.jsonl")),
+            Err(FileSystemError::Io {
+                path: "data/train/0.jsonl".to_string(),
+                message: "the server ignored the requested byte range".to_string(),
+            }),
+        );
+        assert_eq!(downloads.take_requests().len(), 1);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_read_range_expired_address() {
+        let attempt = AtomicUsize::new(0);
+        let (mut filesystem, hub, _downloads) =
+            test_hub(move |request| match attempt.fetch_add(1, Ordering::Relaxed) {
+                1 => response("403 Forbidden", &[], b""),
+                _ => download(request),
+            });
+
+        // A rejected address must not cause a delay.
+        filesystem.retry_delay = Duration::from_secs(3600);
+        let path = Path::new("data/a b%.jsonl");
+        assert_eq!(filesystem.read_range(path, 0..2), Ok(b"01".to_vec()));
+        assert_eq!(filesystem.read_range(path, 2..4), Ok(b"23".to_vec()));
+        assert_eq!(hub.take_targets().iter().filter(|target| target.contains("/resolve/")).count(), 2);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_read_range_canceled() {
+        let context = TransferContext::default();
+        let (filesystem, _hub, _downloads) = test_hub({
+            let context = context.clone();
+            move |_| {
+                context.cancel();
+                response("429 Too Many Requests", &[("retry-after", "300")], b"")
+            }
+        });
+        let path = Path::new("data/a b%.jsonl");
+        assert_eq!(filesystem.read_range_into(path, 0, &mut [0; 4], &context), Err(FileSystemError::Canceled));
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_read_range_parts() {
+        let (mut filesystem, _hub, downloads) = test_hub(download);
+        filesystem.part_size = 4;
+        let path = FileSystemPath::new(Arc::new(filesystem), "data/a b%.jsonl");
+        assert_eq!(path.read_range(1..10), Ok(b"123456789".to_vec()));
+        let mut ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
+        ranges.sort();
+        assert_eq!(ranges, [Some((1, 4)), Some((5, 8)), Some((9, 9))]);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_read_ranges_into() {
+        let (filesystem, _hub, downloads) = test_hub(download);
+        let path = FileSystemPath::new(Arc::new(filesystem.with_concurrency(2)), "data/a b%.jsonl");
+        let mut bytes = [0; 7];
+        assert_eq!(path.read_ranges_into(&mut [8..10, 0..2, 2..3, 5..7].into_iter(), &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"8901256");
+        let mut ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
+        ranges.sort();
+        assert_eq!(ranges, [Some((0, 2)), Some((5, 6)), Some((8, 9))]);
     }
 
     #[test]
@@ -2516,144 +2932,16 @@ mod tests {
     }
 
     #[test]
-    fn test_hugging_face_file_system_read_range() {
-        let (filesystem, hub, downloads) = test_hub(download);
-        let path = FileSystemPath::new(Arc::new(filesystem), "data/a b%.jsonl");
-        assert_eq!(path.size(), Ok(10));
-        hub.take_requests();
-        assert_eq!(path.read(), Ok(b"0123456789".to_vec()));
-        assert_eq!(path.read_range(3..5), Ok(b"34".to_vec()));
+    fn test_hugging_face_file_system_publication() {
+        let hub = TestRepository::new();
+        let root = FileSystemPath::new(Arc::new(hub.filesystem()), "");
+        assert_eq!(root.publication().unwrap().finish(), Ok(()));
 
-        // Only the first read asks the Hub for the address of the file.
-        assert_eq!(hub.take_targets(), [format!("/datasets/team/data/resolve/{COMMIT}/data/a%20b%25.jsonl")]);
-        let ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
-        assert_eq!(ranges, [Some((0, 9)), Some((3, 4))]);
-
-        // Empty and invalid ranges do not need a request.
-        assert_eq!(path.read_range(10..10), Ok(Vec::new()));
-        assert_eq!(path.parent().unwrap().parent().unwrap().join("empty").read(), Ok(Vec::new()));
-        assert_eq!(
-            path.read_range(8..11),
-            Err(FileSystemError::Io {
-                path: path.to_string(),
-                message: "byte range 8..11 exceeds the file size of 10 bytes".to_string(),
-            }),
-        );
-        let missing = path.join("missing");
-        assert_eq!(
-            missing.read(),
-            Err(FileSystemError::Io { path: missing.to_string(), message: "no such file".to_string() }),
-        );
-        assert_eq!(hub.take_requests().len() + downloads.take_requests().len(), 0);
-    }
-
-    #[test]
-    fn test_hugging_face_file_system_read_range_async() {
-        let (filesystem, _, _) = test_hub(download);
-        let runtime = Builder::new_current_thread().build().unwrap();
-        let bytes = runtime.block_on(async move { filesystem.read_range(Path::new("data/a b%.jsonl"), 1..3) });
-        assert_eq!(bytes, Ok(b"12".to_vec()));
-    }
-
-    #[test]
-    fn test_hugging_face_file_system_read_range_retries() {
-        // The attempts fail with a temporary error, a rate limit and a connection that closes after two bytes.
-        let attempt = AtomicUsize::new(0);
-        let (filesystem, hub, downloads) = test_hub(move |request| match attempt.fetch_add(1, Ordering::Relaxed) {
-            0 => response("503 Service Unavailable", &[], b""),
-            1 => response("429 Too Many Requests", &[("ratelimit", "\"resolvers\";r=0;t=0")], b""),
-            2 => {
-                let mut bytes = download(request);
-                bytes.truncate(bytes.len() - 6);
-                bytes
-            }
-            _ => download(request),
-        });
-        let path = Path::new("data/a b%.jsonl");
-        assert_eq!(filesystem.read_range(path, 1..9), Ok(b"12345678".to_vec()));
-        let ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
-        assert_eq!(ranges, [Some((1, 8)), Some((1, 8)), Some((1, 8)), Some((3, 8))]);
-
-        // The last attempt continues the download at the address that the third one received.
-        let targets = hub.take_targets();
-        assert_eq!(targets.iter().filter(|target| target.contains("/resolve/")).count(), 3);
-    }
-
-    #[test]
-    fn test_hugging_face_file_system_read_range_failure() {
-        let (filesystem, _, downloads) = test_hub(|request| match request.target.as_str() {
-            "/signed/2" => response("500 Internal Server Error", &[], b""),
-            _ => response("200 OK", &[], b"zero"),
-        });
-        assert_eq!(
-            filesystem.read(Path::new("data/a b%.jsonl")),
-            Err(FileSystemError::Io {
-                path: "data/a b%.jsonl".to_string(),
-                message: "the server returned the status 500 Internal Server Error".to_string(),
-            }),
-        );
-        assert_eq!(downloads.take_requests().len(), 5);
-        assert_eq!(
-            filesystem.read(Path::new("data/train/0.jsonl")),
-            Err(FileSystemError::Io {
-                path: "data/train/0.jsonl".to_string(),
-                message: "the server ignored the requested byte range".to_string(),
-            }),
-        );
-        assert_eq!(downloads.take_requests().len(), 1);
-    }
-
-    #[test]
-    fn test_hugging_face_file_system_read_range_expired_address() {
-        let attempt = AtomicUsize::new(0);
-        let (mut filesystem, hub, _) = test_hub(move |request| match attempt.fetch_add(1, Ordering::Relaxed) {
-            1 => response("403 Forbidden", &[], b""),
-            _ => download(request),
-        });
-
-        // A rejected address must not cause a delay.
-        filesystem.retry_delay = Duration::from_secs(3600);
-        let path = Path::new("data/a b%.jsonl");
-        assert_eq!(filesystem.read_range(path, 0..2), Ok(b"01".to_vec()));
-        assert_eq!(filesystem.read_range(path, 2..4), Ok(b"23".to_vec()));
-        assert_eq!(hub.take_targets().iter().filter(|target| target.contains("/resolve/")).count(), 2);
-    }
-
-    #[test]
-    fn test_hugging_face_file_system_read_range_canceled() {
-        let context = TransferContext::default();
-        let (filesystem, _, _) = test_hub({
-            let context = context.clone();
-            move |_| {
-                context.cancel();
-                response("429 Too Many Requests", &[("retry-after", "300")], b"")
-            }
-        });
-        let path = Path::new("data/a b%.jsonl");
-        assert_eq!(filesystem.read_range_into(path, 0, &mut [0; 4], &context), Err(FileSystemError::Canceled));
-    }
-
-    #[test]
-    fn test_hugging_face_file_system_read_range_parts() {
-        let (mut filesystem, _, downloads) = test_hub(download);
-        filesystem.part_size = 4;
-        let path = FileSystemPath::new(Arc::new(filesystem), "data/a b%.jsonl");
-        assert_eq!(path.read_range(1..10), Ok(b"123456789".to_vec()));
-        let mut ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
-        ranges.sort();
-        assert_eq!(ranges, [Some((1, 4)), Some((5, 8)), Some((9, 9))]);
-    }
-
-    #[test]
-    fn test_hugging_face_file_system_read_ranges_into() {
-        let (filesystem, _, downloads) = test_hub(download);
-        let path = FileSystemPath::new(Arc::new(filesystem.with_concurrency(2)), "data/a b%.jsonl");
-        let mut bytes = [0; 7];
-        assert_eq!(path.read_ranges_into(&mut [8..10, 0..2, 2..3, 5..7].into_iter(), &mut bytes), Ok(()));
-        assert_eq!(&bytes, b"8901256");
-        let mut ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
-        ranges.sort();
-        assert_eq!(ranges, [Some((0, 2)), Some((5, 6)), Some((8, 9))]);
+        // Discarding a publication with pending files also leaves the repository unchanged.
+        let publication = root.publication().unwrap();
+        publication.directory().join("discarded").write(b"").unwrap();
+        assert_eq!(publication.discard(), Ok(()));
+        assert_eq!(hub.commits().len(), 1);
     }
 
     #[test]
@@ -2671,65 +2959,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hugging_face_commit_publish() {
-        let hub = TestRepository::new();
-        let filesystem = hub.filesystem().with_commit_message("Upload the model");
-        let root = FileSystemPath::new(Arc::new(filesystem), "");
-        let publication = root.join("data").publication().unwrap();
-        let directory = publication.directory();
-        directory.join("a.txt").write(b"new").unwrap();
-        directory.join("b.txt").remove().unwrap();
-        directory.join("weights.bin").write(b"0123").unwrap();
-        directory.join("temporary").write(b"").unwrap();
-        directory.join("temporary").remove().unwrap();
-        directory.join("empty.bin").write(b"").unwrap();
-
-        // Only the publication shows the changes, and the Hub does not know about them.
-        assert_eq!(directory.list(), Ok(["a.txt", "empty.bin", "weights.bin"].map(str::to_string).to_vec()));
-        assert_eq!(directory.join("a.txt").read(), Ok(b"new".to_vec()));
-        assert_eq!(directory.join("weights.bin").read_range(1..3), Ok(b"12".to_vec()));
-        assert_eq!(root.join("data").list(), Ok(["a.txt", "b.txt"].map(str::to_string).to_vec()));
-        assert!(
-            hub.hub
-                .take_targets()
-                .iter()
-                .all(|target| target.contains("/revision/") || target.contains("/tree/"))
-        );
-
-        assert_eq!(publication.finish(), Ok(()));
-        assert_eq!(
-            hub.take_commit_requests(),
-            [[
-                json!({
-                    "key": "header",
-                    "value": { "summary": "Upload the model", "description": "", "parentCommit": hub.commit(0) },
-                }),
-                json!({ "key": "file", "value": { "path": "data/a.txt", "content": "bmV3", "encoding": "base64" } }),
-                json!({ "key": "deletedFile", "value": { "path": "data/b.txt" } }),
-                json!({ "key": "file", "value": { "path": "data/empty.bin", "content": "", "encoding": "base64" } }),
-                json!({
-                    "key": "lfsFile",
-                    "value": {
-                        "path": "data/weights.bin",
-                        "algo": "sha256",
-                        "oid": hex::encode(Sha256::digest(b"0123")),
-                        "size": 4,
-                    },
-                }),
-            ]],
-        );
-        assert_eq!(root.join("data").list(), Ok(["a.txt", "empty.bin", "weights.bin"].map(str::to_string).to_vec()));
-        assert_eq!(root.join("data/a.txt").read(), Ok(b"new".to_vec()));
-
-        // Without changes, there is no commit.
-        assert_eq!(root.publication().unwrap().finish(), Ok(()));
-        let publication = root.publication().unwrap();
-        publication.directory().join("discarded").write(b"").unwrap();
-        assert_eq!(publication.discard(), Ok(()));
-        assert_eq!(hub.commits().len(), 2);
-    }
-
-    #[test]
     fn test_hugging_face_commit_publish_conflict() {
         let hub = TestRepository::new();
         let root = FileSystemPath::new(Arc::new(hub.filesystem()), "");
@@ -2738,6 +2967,22 @@ mod tests {
         hub.filesystem().write(Path::new("b.txt"), b"b", &TransferContext::default()).unwrap();
         assert_eq!(publication.finish(), Err(FileSystemError::Conflict { path: "team/model".to_string() }));
         assert_eq!(hub.commits().len(), 2);
+    }
+
+    #[test]
+    fn test_hugging_face_commit_publish_after_clone_writes() {
+        let hub = TestRepository::new();
+        let root = FileSystemPath::new(Arc::new(hub.filesystem()), "");
+        let publication = root.publication().unwrap();
+        let original = publication.directory().join("README.md");
+        root.join("README.md").write(b"updated").unwrap();
+
+        // A publication reads and updates the same revision, even if a clone has advanced the branch.
+        assert_eq!(original.read(), Ok(b"---".to_vec()));
+        original.write(b"replacement").unwrap();
+        assert_eq!(publication.finish(), Err(FileSystemError::Conflict { path: "team/model".to_string() }));
+        assert_eq!(root.join("README.md").read(), Ok(b"updated".to_vec()));
+        assert_eq!(hub.take_commit_requests().len(), 1);
     }
 
     #[test]
@@ -2803,43 +3048,26 @@ mod tests {
     }
 
     #[test]
-    fn test_hugging_face_commit_publish_pull_request() {
-        let hub = TestRepository::new();
-        let filesystem = hub.filesystem().with_pull_request(true);
-        assert_eq!(filesystem.pull_request(), None);
-        for index in 0..2 {
-            let path = format!("{index}.bin");
-            assert_eq!(filesystem.write(Path::new(&path), b"0", &TransferContext::default()), Ok(()));
-        }
-        let address = "https://huggingface.co/team/model/discussions/7";
-        assert_eq!(filesystem.pull_request().as_deref(), Some(address));
-        let targets =
-            hub.hub.take_targets().into_iter().filter(|target| {
-                ["preupload", "xet-write-token", "commit"].contains(&target.split('/').nth(5).unwrap())
-            });
-        assert_eq!(
-            targets.collect::<Vec<_>>(),
-            [
-                "/api/models/team/model/preupload/main?create_pr=1",
-                "/api/models/team/model/xet-write-token/main?create_pr=1",
-                "/api/models/team/model/commit/main?create_pr=1",
-                "/api/models/team/model/preupload/refs%2Fpr%2F7",
-                "/api/models/team/model/xet-write-token/refs%2Fpr%2F7",
-                "/api/models/team/model/commit/refs%2Fpr%2F7",
-            ],
-        );
+    fn test_hugging_face_commit_upload_pending() {
+        let hub = TestServer::new(|request| match request.target.as_str() {
+            path if path.contains("/revision/") => response("200 OK", &[], br#"{"sha":"original"}"#),
+            path if path.contains("/tree/") => response("200 OK", &[], b"[]"),
+            path if path.contains("/preupload/") => response("200 OK", &[], br#"{"files":[]}"#),
+            _ => response("400 Bad Request", &[], b""),
+        });
+        let filesystem = HuggingFaceFileSystem::model("team/model").unwrap().with_endpoint(&hub.address).unwrap();
+        let publication = filesystem.begin_commit("Upload the model").unwrap();
+        publication.directory().join("a.bin").write(b"a").unwrap();
 
-        // A second request could open a second pull request.
-        let hub = TestRepository::new();
-        hub.respond([TestResponse::Lost]);
-        let filesystem = hub.filesystem().with_pull_request(true);
-        let error = filesystem.write(Path::new("a.txt"), b"a", &TransferContext::default()).unwrap_err();
-        assert!(matches!(
-            error,
-            FileSystemError::Recovery { recovery, .. }
-                if recovery.to_string().ends_with("the Hub may already have opened a pull request"),
-        ));
-        assert_eq!(hub.take_commit_requests().len(), 1);
+        // An incomplete response leaves the commit without an upload decision for a.bin.
+        assert_eq!(
+            publication.finish(),
+            Err(FileSystemError::Io {
+                path: "team/model".to_string(),
+                message: "the Hub did not specify how to upload all pending files".to_string(),
+            }),
+        );
+        assert!(hub.take_targets().iter().all(|target| !target.contains("/commit/")));
     }
 
     #[test]
@@ -2894,6 +3122,7 @@ mod tests {
         // An unfinished writer does not prevent the commit.
         let mut writer = publication.directory().join("unfinished.txt").writer().unwrap();
         writer.write_all(&contents).unwrap();
+        // Abort only this file and let the earlier upload finish.
         drop(writer);
         assert_eq!(publication.finish(), Ok(()));
         let (stored, digest) = hub.commits()[1]["large.txt"].clone();
@@ -2915,6 +3144,10 @@ mod tests {
         let path = directory.join("data/a.txt/b.txt");
         assert_eq!(path.write(b""), error("data/a.txt/b.txt", "the parent is not a directory"));
         assert_eq!(directory.join("missing").remove(), error("missing", "no such file or directory"));
+
+        let writer = directory.join("new/file").writer().unwrap();
+        directory.join("new").write(b"").unwrap();
+        assert_eq!(writer.finish(), error("new/file", "the parent is not a directory"));
     }
 
     #[test]

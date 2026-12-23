@@ -174,15 +174,16 @@
 //! writer's default with [`Context::with_publication_mode`].
 //!
 //! With the `hugging-face` feature, `HuggingFaceFileSystem` reads and writes the files of a repository on the
-//! [Hugging Face Hub](https://huggingface.co). Each save by a single process is one commit. Several processes cannot
-//! save there together. The Hub keeps the files of every commit, even after you delete a checkpoint, so object stores
-//! suit frequent saves better. You can also open the weights of a published model without downloading the whole file:
+//! [Hugging Face Hub](https://huggingface.co). By default, each save by a single process is one commit. Several
+//! processes cannot save there together. The Hub keeps the files of every commit, even after you delete a checkpoint,
+//! so object stores suit frequent saves better. You can also open the weights of a published model without downloading
+//! the whole file.
 //!
 //! ```rust,no_run
 //! # #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # use std::sync::Arc;
-//! # use ryft_checkpoints::safetensors::SafetensorsCheckpoint;
+//! # use ryft_checkpoints::SafetensorsCheckpoint;
 //! # use ryft_core::{FileSystemPath, HuggingFaceFileSystem};
 //! let repository = HuggingFaceFileSystem::model("openai-community/gpt2")?;
 //! let path = FileSystemPath::new(Arc::new(repository), "model.safetensors");
@@ -194,7 +195,7 @@
 //! ```
 //!
 //! Use a fresh path if you need the previous checkpoint until the next save succeeds. Enabling
-//! [`SaveOptions::with_overwrite`] removes the old checkpoint before writing its replacement.
+//! [`SaveOptions::with_overwrite`] can remove the old checkpoint before writing its replacement.
 //!
 //! To save one layer at a time, start a [session](Context::begin_save) and call [`CheckpointSession::save_parameters`]
 //! with a different prefix for each layer. To replace or remove named entries, start with [`Context::begin_edit`].
@@ -278,10 +279,10 @@
 //!
 //! # Exporting Models
 //!
-//! Other libraries cannot read a Ryft checkpoint. Use `Context::export` to write the parameters of a model as
-//! safetensors files with the names that they expect, or `Context::export_checkpoint` to convert an existing
-//! checkpoint. Both can upload the result to the Hugging Face Hub as one commit. To write a single safetensors
-//! file without any other files, use `write_safetensors` or `stream_safetensors`.
+//! With the `safetensors` feature, use `Context::export` to write the parameters of a model with the names that other
+//! libraries expect, or `Context::export_checkpoint` to convert an existing checkpoint. Both can upload the result to
+//! the Hugging Face Hub as one commit. To write a standalone safetensors file, use `write_safetensors` or
+//! `stream_safetensors`.
 //!
 //! [guide]: https://platanios.ai/ryft/
 //! [guide-checkpointing]: https://platanios.ai/ryft/training/checkpointing.html
@@ -399,6 +400,138 @@ mod tests {
         let filesystem =
             ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("checkpoints").unwrap();
         FileSystemPath::new(Arc::new(filesystem), "run")
+    }
+
+    /// In-memory model repository shared by the checkpoint and model export tests.
+    #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
+    pub(crate) mod hugging_face {
+        use std::collections::BTreeMap;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::sync::{Arc, Mutex, MutexGuard};
+        use std::thread::{self, JoinHandle};
+
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        use serde_json::{Value, json};
+
+        use ryft_core::{FileSystemPath, HuggingFaceFileSystem};
+
+        /// Contents of each file in a commit of the test repository.
+        type RepositoryFiles = BTreeMap<String, Vec<u8>>;
+
+        /// Model repository `team/model` on a local server that accepts small files in commits.
+        pub(crate) struct TestRepository {
+            /// Address of the HTTP server.
+            address: SocketAddr,
+
+            /// Files after each commit, starting with the empty repository.
+            commits: Arc<Mutex<Vec<RepositoryFiles>>>,
+
+            /// Thread that handles the requests until the repository is dropped.
+            worker: Option<JoinHandle<()>>,
+        }
+
+        impl TestRepository {
+            /// Starts a server with one empty commit.
+            pub(crate) fn new() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = listener.local_addr().unwrap();
+                let commits = Arc::new(Mutex::new(vec![RepositoryFiles::new()]));
+                let server_commits = Arc::clone(&commits);
+
+                let worker = thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        let mut stream = stream.unwrap();
+                        let mut reader = BufReader::new(&stream);
+                        let lines = reader.by_ref().lines().map_while(Result::ok);
+                        let lines = lines.take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+
+                        // Dropping the repository wakes the listener with an empty connection.
+                        let Some(request) = lines.first() else { break };
+                        let target = request.split(' ').nth(1).unwrap();
+                        let header = |name| lines.iter().find_map(|line| line.strip_prefix(name));
+                        let mut body = vec![0; header("content-length: ").map_or(0, |length| length.parse().unwrap())];
+                        reader.read_exact(&mut body).unwrap();
+
+                        let path = target.split('?').next().unwrap();
+                        let mut commits = server_commits.lock().unwrap();
+                        let latest = commits.len() - 1;
+                        let mut contents = if let Some(path) = path.strip_prefix("/team/model/resolve/") {
+                            let (commit, path) = path.split_once('/').unwrap();
+                            commits[commit.parse::<usize>().unwrap()][path].clone()
+                        } else if let Some(commit) = path.strip_prefix("/api/models/team/model/tree/") {
+                            let files = commits[commit.parse::<usize>().unwrap()].iter();
+                            let files =
+                                files.map(|(path, bytes)| json!({ "type": "file", "path": path, "size": bytes.len() }));
+                            json!(files.collect::<Vec<_>>()).to_string().into_bytes()
+                        } else if path.ends_with("/preupload/main") {
+                            br#"{"files":[]}"#.to_vec()
+                        } else if path.ends_with("/commit/main") {
+                            let mut files = commits[latest].clone();
+                            for line in body.split(|byte| *byte == b'\n').skip(1).filter(|line| !line.is_empty()) {
+                                let line = serde_json::from_slice::<Value>(line).unwrap();
+                                let path = line["value"]["path"].as_str().unwrap().to_string();
+                                if line["key"] == "file" {
+                                    let content = line["value"]["content"].as_str().unwrap();
+                                    files.insert(path, STANDARD.decode(content).unwrap());
+                                } else {
+                                    files.retain(|file, _| *file != path && !file.starts_with(&format!("{path}/")));
+                                }
+                            }
+                            commits.push(files);
+                            json!({ "commitOid": (latest + 1).to_string() }).to_string().into_bytes()
+                        } else {
+                            json!({ "sha": latest.to_string() }).to_string().into_bytes()
+                        };
+
+                        // Let the test inspect the commits as soon as it receives the response.
+                        drop(commits);
+
+                        let mut status = "200 OK";
+                        if let Some((first, last)) = header("range: bytes=").and_then(|range| range.split_once('-')) {
+                            contents = contents[first.parse().unwrap()..=last.parse().unwrap()].to_vec();
+                            status = "206 Partial Content";
+                        }
+
+                        let size = contents.len();
+                        write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {size}\r\n\r\n")
+                            .unwrap();
+                        stream.write_all(&contents).unwrap();
+                    }
+                });
+
+                Self { address, commits, worker: Some(worker) }
+            }
+
+            /// Returns the root of the repository on its main branch.
+            pub(crate) fn root(&self) -> FileSystemPath {
+                let endpoint = format!("http://{}", self.address);
+                let repository = HuggingFaceFileSystem::model("team/model").unwrap().with_endpoint(&endpoint).unwrap();
+                FileSystemPath::new(Arc::new(repository), "")
+            }
+
+            /// Returns the files in each commit, in order.
+            pub(crate) fn commits(&self) -> MutexGuard<'_, Vec<RepositoryFiles>> {
+                self.commits.lock().unwrap()
+            }
+        }
+
+        impl Drop for TestRepository {
+            fn drop(&mut self) {
+                // Close an empty connection to wake the listener. A failing test may already have lost the server.
+                if let Err(error) = TcpStream::connect(self.address)
+                    && !thread::panicking()
+                {
+                    panic!("cannot stop the test server: {error}");
+                }
+
+                let result = self.worker.take().unwrap().join();
+                if !thread::panicking() {
+                    result.unwrap();
+                }
+            }
+        }
     }
 
     /// Records reads and simulates failures after writes and during deletion. It inherits the default rejection of

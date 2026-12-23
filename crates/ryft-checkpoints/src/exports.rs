@@ -40,7 +40,7 @@
 //!
 //! With the `hugging-face` feature, pass a path of a `HuggingFaceFileSystem`. The export creates one commit and
 //! removes the weights of an earlier export from the same directory. All other files stay, such as the model card.
-//! The arrays go directly to the Hub, without a copy on the local disk:
+//! The arrays go directly to the Hub, without a copy on the local disk.
 //!
 //! ```rust,no_run
 //! # #[cfg(feature = "hugging-face")]
@@ -71,8 +71,10 @@ use std::fmt::{Debug, Formatter};
 use std::io::Write;
 use std::sync::Arc;
 
+use ryft_core::filesystems::is_child_name;
 use ryft_core::{Array, FileSystemPath, ParameterPath, ParameterPathSegment, Parameterized};
 
+use crate::contexts::CheckpointTransferContext;
 use crate::formats::read_array_range;
 use crate::{
     ArrayCheckpoint, ArrayFormat, ArraySpecification, CheckpointError, CheckpointOperation, Context,
@@ -96,8 +98,8 @@ pub struct ExportOptions {
 }
 
 impl ExportOptions {
-    /// Exports all parameters under their [default names](Self::default_name), in files of at most five billion bytes
-    /// and without additional files.
+    /// Exports all parameters under their [default names](Self::default_name) with a target of five billion payload
+    /// bytes per file and no additional files.
     pub fn new() -> Self {
         Self {
             names: Arc::new(|path| Some(Self::default_name(path))),
@@ -113,28 +115,33 @@ impl ExportOptions {
         self
     }
 
-    /// Sets the number of bytes after which the weights continue in another file. An array never spans several files,
-    /// so a larger one gets a file of its own. If all arrays fit into one file, its name is `model.safetensors`.
-    /// Otherwise, the files have numbers and `model.safetensors.index.json` lists the arrays in each of them.
+    /// Sets the target payload size in bytes. The export rejects zero and never splits an array between files.
+    /// An oversized array can share its file only with empty arrays. If all arrays fit in one file, its name is
+    /// `model.safetensors`. Otherwise, the files have numbers and `model.safetensors.index.json` lists the arrays
+    /// in each file.
     pub fn with_file_byte_size(mut self, file_byte_size: u64) -> Self {
         self.file_byte_size = file_byte_size;
         self
     }
 
     /// Adds a file with the given `contents`, such as `config.json`, the files of the tokenizer or the model card in
-    /// `README.md`. The `path` is relative to the exported directory.
+    /// `README.md`. Use a relative `path` with `/` between names. Reusing a path replaces its contents. The export
+    /// rejects empty names, `.`, `..` and paths that conflict with the weights or their index.
     pub fn with_file<N: Into<String>, C: Into<Vec<u8>>>(mut self, path: N, contents: C) -> Self {
         self.files.insert(path.into(), contents.into());
         self
     }
 
     /// Returns the names of all segments in `path`, separated by periods. For example, the path `$.layers[2].weight`
-    /// becomes `layers.2.weight`, which matches the names that PyTorch gives to the parameters of nested modules.
+    /// becomes `layers.2.weight`, which matches the names that PyTorch gives to the parameters of nested modules. Map
+    /// keys use their debug representation without enclosing double quotes. A lone parameter has an empty name.
     pub fn default_name(path: &ParameterPath) -> String {
         let segments = path.segments().map(|segment| match segment {
             ParameterPathSegment::Field(name) | ParameterPathSegment::Variant(name) => name.to_string(),
             ParameterPathSegment::TupleIndex(index) | ParameterPathSegment::Index(index) => index.to_string(),
-            ParameterPathSegment::Key(key) => key.trim_matches('"').to_string(),
+            ParameterPathSegment::Key(key) => {
+                key.strip_prefix('"').and_then(|key| key.strip_suffix('"')).unwrap_or(key).to_string()
+            }
         });
         segments.collect::<Vec<_>>().join(".")
     }
@@ -145,6 +152,25 @@ impl ExportOptions {
         path: FileSystemPath,
         write: impl FnOnce(&FileSystemPath) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
+        // Validate paths before writing anything. An absolute path or a parent component can escape even a temporary
+        // directory. Reserve all capitalizations of weight names for case-insensitive file systems.
+        for name in self.files.keys() {
+            if !name.split('/').all(is_child_name) {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("invalid relative file path `{name}` in the exported model"),
+                });
+            }
+
+            let first = name.split('/').next().unwrap();
+            if IndexedSafetensorsFormat::is_exported_file(&first.to_ascii_lowercase())
+                || name.match_indices('/').any(|(index, _)| self.files.contains_key(&name[..index]))
+            {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("path `{name}` conflicts with another file in the exported model"),
+                });
+            }
+        }
+
         // A publication that does not rename a directory adds its files to the existing ones.
         let filesystem = path.filesystem();
         let is_atomic = filesystem.supports_publications();
@@ -161,25 +187,43 @@ impl ExportOptions {
         };
         let directory = publication.as_ref().map_or(&path, |publication| publication.directory());
 
-        // Libraries could otherwise load the old weights, for example if they had fewer files.
-        if is_merged && directory.exists()? {
-            for name in directory.list()?.iter().filter(|name| IndexedSafetensorsFormat::is_exported_file(name)) {
-                directory.join(name).remove()?;
-            }
-        }
+        let written = (|| {
+            // Libraries could otherwise load the old weights, for example if they had fewer files.
+            if is_merged && directory.exists()? {
+                for entry in directory.entries()? {
+                    if !IndexedSafetensorsFormat::is_exported_file(entry.name()) {
+                        continue;
+                    }
 
-        write(directory)?;
-        for (name, contents) in &self.files {
-            let file = directory.join(name);
-            if let Some(parent) = file.parent()
-                && parent.path() != directory.path()
-            {
-                parent.create_directory()?;
+                    let file = directory.join(entry.name());
+                    if entry.size().is_some() || !file.is_directory()? {
+                        file.remove()?;
+                    }
+                }
             }
-            file.write(contents)?;
-        }
 
-        Ok(publication.map_or(Ok(()), |publication| publication.finish())?)
+            write(directory)?;
+
+            for (name, contents) in &self.files {
+                let file = directory.join(name);
+                if let Some(parent) = file.parent()
+                    && parent.path() != directory.path()
+                {
+                    parent.create_directory()?;
+                }
+                file.write(contents)?;
+            }
+
+            directory.context().begin_commit().map_err(CheckpointError::from)
+        })();
+
+        match (written, publication) {
+            (Ok(()), Some(publication)) => path.context().recorder().publication(|| Ok(publication.finish()?)),
+            (Err(error), Some(publication)) => {
+                Err(error.with_recovery(publication.discard().map_err(CheckpointError::from)))
+            }
+            (result, None) => result,
+        }
     }
 
     /// Returns the format for arrays that should get the given `names`, in the order of the arrays.
@@ -187,13 +231,13 @@ impl ExportOptions {
         if names.is_empty() {
             return Err(CheckpointError::InvalidArgument { message: "there are no parameters to export".to_string() });
         }
+
         let files = IndexedSafetensorsFormat::new().with_shard_byte_size(self.file_byte_size);
         Ok(ExportFormat { files, names })
     }
 }
 
 impl Default for ExportOptions {
-    #[inline]
     fn default() -> Self {
         Self::new()
     }
@@ -214,8 +258,8 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
     /// documentation](self) for an example. The format of the handler has no effect because the result always consists
     /// of Safetensors files.
     ///
-    /// All files become visible together. Object stores cannot do this. There, each file becomes visible as soon as it
-    /// is complete, and the files stay in place after a failure.
+    /// All files become visible together on local disks and the Hugging Face Hub. On object stores, each file becomes
+    /// visible as soon as it is complete, and the files stay in place after a failure.
     ///
     /// # Parameters
     ///
@@ -226,9 +270,10 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::ExistingCheckpoint`] if the directory exists, [`CheckpointError::InvalidArgument`]
-    /// if there is nothing to export and [`CheckpointError::InvalidArray`] if two parameters get the same name or
-    /// Safetensors does not support a data type. Also propagates errors from the parameter handler and the file system.
+    /// Returns [`CheckpointError::ExistingCheckpoint`] if the directory must be new and already exists. An empty
+    /// selection, zero size target or invalid file path yields [`CheckpointError::InvalidArgument`]. Duplicate names
+    /// and unsupported data types yield [`CheckpointError::InvalidArray`]. Errors from the parameter handler and the
+    /// file system also propagate.
     pub fn export<P: Into<FileSystemPath>, T: Parameterized<H::Parameter>>(
         &self,
         path: P,
@@ -248,19 +293,19 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
             let (parameters, specifications) = parameters
                 .into_iter()
                 .zip(specifications)
-                .filter(|((metadata, _), _)| {
-                    let name = (options.names)(metadata.path());
-                    let is_exported = name.is_some();
-                    names.extend(name);
-                    is_exported
+                .filter_map(|((metadata, parameter), specification)| {
+                    names.push((options.names)(metadata.path())?);
+                    Some(((metadata, parameter), specification))
                 })
                 .unzip::<_, _, Vec<_>, Vec<_>>();
+
             let format = options.format(names)?;
             let handler = handler.parameter_handler();
             options.write_files(path, |directory| {
                 if handler.save_shards(directory, &format, &parameters, &multiprocessing)? {
                     return Ok(());
                 }
+
                 format.write(directory, &specifications, &mut |index| {
                     context.validate_not_canceled()?;
                     let (metadata, parameter) = &parameters[index];
@@ -271,7 +316,7 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
     }
 
     /// Writes the parameters of an existing checkpoint to `path`, as [`Self::export`] does for the parameters
-    /// of a model. This reads and writes at most 64 MiB of an array at once and does not need any devices.
+    /// of a model. This copies each array in chunks of at most 64 MiB and does not need any devices.
     ///
     /// # Parameters
     ///
@@ -303,6 +348,7 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
                 .unzip::<_, _, Vec<_>, Vec<_>>();
             let format = options.format(names)?;
             let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
+
             options.write_files(path.into().with_context(context), |directory| {
                 format.write_assigned(
                     directory,
@@ -342,17 +388,14 @@ impl ExportFormat {
 }
 
 impl ArrayFormat for ExportFormat {
-    #[inline]
     fn name(&self) -> &'static str {
         self.files.name()
     }
 
-    #[inline]
     fn open(&self, directory: &FileSystemPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
         self.files.open(directory)
     }
 
-    #[inline]
     fn write<'o>(
         &self,
         directory: &FileSystemPath,
@@ -362,14 +405,12 @@ impl ArrayFormat for ExportFormat {
         self.files.write(directory, &self.rename(specifications), produce)
     }
 
-    #[inline]
     fn whole_array_writer(&self) -> Option<&dyn WholeArrayWriter> {
         Some(self)
     }
 }
 
 impl WholeArrayWriter for ExportFormat {
-    #[inline]
     fn write_assigned(
         &self,
         directory: &FileSystemPath,
@@ -383,98 +424,17 @@ impl WholeArrayWriter for ExportFormat {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    #[cfg(feature = "hugging-face")]
-    use std::io::{BufRead, BufReader, Read};
-    #[cfg(feature = "hugging-face")]
-    use std::net::TcpListener;
-    #[cfg(feature = "hugging-face")]
-    use std::sync::Mutex;
-    #[cfg(feature = "hugging-face")]
-    use std::thread;
-
+mod tests {
     use pretty_assertions::assert_eq;
 
-    #[cfg(feature = "hugging-face")]
-    use base64::Engine;
-    #[cfg(feature = "hugging-face")]
-    use base64::engine::general_purpose::STANDARD;
-    #[cfg(feature = "hugging-face")]
-    use serde_json::{Value, json};
+    use crate::{HostArrayHandler, IndexedSafetensorsCheckpoint, SafetensorsCheckpoint, SaveOptions};
 
     #[cfg(feature = "hugging-face")]
-    use ryft_core::HuggingFaceFileSystem;
-
-    use crate::safetensors::{IndexedSafetensorsCheckpoint, SafetensorsCheckpoint};
-    use crate::{HostArrayHandler, SaveOptions};
-
+    use crate::tests::hugging_face::TestRepository;
     #[cfg(feature = "object-store")]
     use crate::tests::test_object_store_root;
 
     use super::*;
-
-    /// Starts a server that stands in for the Hugging Face Hub. Returns the root of the empty model repository
-    /// `team/model` on it, along with the names and contents of the files after each commit.
-    #[cfg(feature = "hugging-face")]
-    pub(crate) fn test_repository() -> (FileSystemPath, Arc<Mutex<Vec<BTreeMap<String, Vec<u8>>>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let commits = Arc::new(Mutex::new(vec![BTreeMap::<String, Vec<u8>>::new()]));
-        let server_commits = Arc::clone(&commits);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut reader = BufReader::new(&stream);
-                let lines = reader.by_ref().lines().map_while(Result::ok);
-                let lines = lines.take_while(|line| !line.is_empty()).collect::<Vec<_>>();
-                let Some(target) = lines.first().and_then(|line| line.split(' ').nth(1)) else { continue };
-                let header = |name| lines.iter().find_map(|line| line.strip_prefix(name));
-                let mut body = vec![0; header("content-length: ").map_or(0, |length| length.parse().unwrap())];
-                reader.read_exact(&mut body).unwrap();
-
-                let path = target.split('?').next().unwrap();
-                let mut commits = server_commits.lock().unwrap();
-                let latest = commits.len() - 1;
-                let mut contents = if let Some(path) = path.strip_prefix("/team/model/resolve/") {
-                    let (commit, path) = path.split_once('/').unwrap();
-                    commits[commit.parse::<usize>().unwrap()][path].clone()
-                } else if let Some(commit) = path.strip_prefix("/api/models/team/model/tree/") {
-                    let files = commits[commit.parse::<usize>().unwrap()].iter();
-                    let files = files.map(|(path, bytes)| json!({ "type": "file", "path": path, "size": bytes.len() }));
-                    json!(files.collect::<Vec<_>>()).to_string().into_bytes()
-                } else if path.ends_with("/preupload/main") {
-                    br#"{"files":[]}"#.to_vec()
-                } else if path.ends_with("/commit/main") {
-                    let mut files = commits[latest].clone();
-                    for line in body.split(|byte| *byte == b'\n').skip(1).filter(|line| !line.is_empty()) {
-                        let line = serde_json::from_slice::<Value>(line).unwrap();
-                        let path = line["value"]["path"].as_str().unwrap().to_string();
-                        if line["key"] == "file" {
-                            files.insert(path, STANDARD.decode(line["value"]["content"].as_str().unwrap()).unwrap());
-                        } else {
-                            files.retain(|file, _| *file != path && !file.starts_with(&format!("{path}/")));
-                        }
-                    }
-                    commits.push(files);
-                    json!({ "commitOid": (latest + 1).to_string() }).to_string().into_bytes()
-                } else {
-                    json!({ "sha": latest.to_string() }).to_string().into_bytes()
-                };
-
-                let mut status = "200 OK";
-                if let Some((first, last)) = header("range: bytes=").and_then(|range| range.split_once('-')) {
-                    contents = contents[first.parse().unwrap()..=last.parse().unwrap()].to_vec();
-                    status = "206 Partial Content";
-                }
-                write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n", contents.len())
-                    .unwrap();
-                stream.write_all(b"\r\n").unwrap();
-                stream.write_all(&contents).unwrap();
-            }
-        });
-        let repository = HuggingFaceFileSystem::model("team/model").unwrap().with_endpoint(&endpoint).unwrap();
-        (FileSystemPath::new(Arc::new(repository), ""), commits)
-    }
 
     /// Returns two layers of a model with a kernel and a bias each, along with the state of an optimizer.
     fn test_state() -> (Vec<(Array, Array)>, Array) {
@@ -505,8 +465,10 @@ pub(crate) mod tests {
     fn test_export_options_default_name() {
         let path = ParameterPath::root();
         assert_eq!(ExportOptions::default_name(&path), "");
+
         let path = path.field("blocks").index(2).tuple_index(1).key("a.b");
         assert_eq!(ExportOptions::default_name(&path), "blocks.2.1.a.b");
+        assert_eq!(ExportOptions::default_name(&path.key("c\"")), "blocks.2.1.a.b.c\\\"");
     }
 
     #[test]
@@ -515,24 +477,15 @@ pub(crate) mod tests {
         let path = root.path().join("model");
         let context = Context::default();
         let options = test_options().with_file("config.json", "{}").with_file("tokenizer/vocabulary.json", "[]");
+
         assert_eq!(context.export(&path, &test_state(), &options), Ok(()));
+
         let directory = FileSystemPath::from(path.as_path());
         assert_eq!(directory.list().unwrap(), ["config.json", "model.safetensors", "tokenizer"]);
         assert_eq!(directory.join("tokenizer/vocabulary.json").read(), Ok(b"[]".to_vec()));
         let checkpoint = SafetensorsCheckpoint::open(path.join("model.safetensors")).unwrap();
         assert_eq!(checkpoint.metadata(), &BTreeMap::from([("format".to_string(), "pt".to_string())]));
         check_exported(&checkpoint);
-
-        // Two arrays with 12 bytes in total fit into each file.
-        let path = root.path().join("sharded");
-        assert_eq!(context.export(&path, &test_state(), &test_options().with_file_byte_size(12)), Ok(()));
-        let directory = FileSystemPath::from(path.as_path());
-        let names = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];
-        assert_eq!(directory.list().unwrap(), [names[0], names[1], IndexedSafetensorsFormat::INDEX_FILE_NAME]);
-        let checkpoint = SafetensorsCheckpoint::open(path.join(names[1])).unwrap();
-        assert_eq!(checkpoint.metadata()["format"], "pt");
-        let index = path.join(IndexedSafetensorsFormat::INDEX_FILE_NAME);
-        check_exported(&IndexedSafetensorsCheckpoint::open(index).unwrap());
 
         // The other processes leave the export to the primary one.
         let path = root.path().join("secondary");
@@ -542,10 +495,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_context_export_sharded() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sharded");
+        let options = test_options().with_file_byte_size(12);
+        assert_eq!(Context::default().export(&path, &test_state(), &options), Ok(()));
+
+        // A weight and a bias take 12 bytes together, so each layer occupies one file.
+        let directory = FileSystemPath::from(path.as_path());
+        let names = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];
+        assert_eq!(directory.list().unwrap(), [names[0], names[1], IndexedSafetensorsFormat::INDEX_FILE_NAME]);
+        let checkpoint = SafetensorsCheckpoint::open(path.join(names[1])).unwrap();
+        assert_eq!(checkpoint.metadata()["format"], "pt");
+        let index = path.join(IndexedSafetensorsFormat::INDEX_FILE_NAME);
+        check_exported(&IndexedSafetensorsCheckpoint::open(index).unwrap());
+    }
+
+    #[test]
     fn test_context_export_errors() {
         let root = tempfile::tempdir().unwrap();
         let context = Context::default();
         let state = test_state();
+
         assert_eq!(
             context.export(root.path(), &state, &test_options()),
             Err(CheckpointError::ExistingCheckpoint { path: root.path().display().to_string() }),
@@ -568,6 +539,39 @@ pub(crate) mod tests {
         assert_eq!(FileSystemPath::from(root.path()).list(), Ok(Vec::new()));
     }
 
+    #[test]
+    fn test_context_export_invalid_file_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model");
+        let context = Context::default();
+        let state = test_state();
+
+        // Additional files must stay within the publication, even when a nested component names a parent.
+        let outside = root.path().join("outside");
+        for name in ["", "../outside", "a/../../outside", outside.to_str().unwrap()] {
+            let options = test_options().with_file(name, "unexpected");
+            assert_eq!(
+                context.export(&path, &state, &options),
+                Err(CheckpointError::InvalidArgument {
+                    message: format!("invalid relative file path `{name}` in the exported model"),
+                }),
+            );
+        }
+
+        // A file cannot replace generated weights, masquerade as an index or be a directory at the same time.
+        for name in ["MODEL.safetensors", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "a/b"] {
+            let options = test_options().with_file("a", "a").with_file(name, "unexpected");
+            assert_eq!(
+                context.export(&path, &state, &options),
+                Err(CheckpointError::InvalidArgument {
+                    message: format!("path `{name}` conflicts with another file in the exported model"),
+                }),
+            );
+        }
+
+        assert_eq!(FileSystemPath::from(root.path()).list(), Ok(Vec::new()));
+    }
+
     #[cfg(feature = "object-store")]
     #[test]
     fn test_context_export_object_store() {
@@ -580,19 +584,31 @@ pub(crate) mod tests {
     #[cfg(feature = "hugging-face")]
     #[test]
     fn test_context_export_hugging_face() {
-        let (root, commits) = test_repository();
-        root.join("README.md").write(b"# Model").unwrap();
+        let repository = TestRepository::new();
+        let root = repository.root();
+        let initial = root.publication().unwrap();
+        let directory = initial.directory();
+        directory.join("README.md").write(b"# Model").unwrap();
+        directory.join("model-quantized.safetensors").write(b"other weights").unwrap();
+        directory.join("model-00001-of-00003.safetensors/notes").write(b"keep").unwrap();
+        initial.finish().unwrap();
+
         let context = Context::default();
         let options = test_options().with_file_byte_size(12);
         assert_eq!(context.export(root.clone(), &test_state(), &options), Ok(()));
         let index = root.join(IndexedSafetensorsFormat::INDEX_FILE_NAME);
         check_exported(&IndexedSafetensorsCheckpoint::from_file_system_path(&index).unwrap());
 
-        // The new weights replace the old files in the same commit.
+        // The new weights replace the old files in the same commit and leave other variants of the model alone.
         assert_eq!(context.export(root.clone(), &test_state(), &test_options()), Ok(()));
-        assert_eq!(root.list().unwrap(), ["README.md", "model.safetensors"]);
+        assert_eq!(
+            root.list().unwrap(),
+            ["README.md", "model-00001-of-00003.safetensors", "model-quantized.safetensors", "model.safetensors"],
+        );
+        assert_eq!(root.join("model-quantized.safetensors").read(), Ok(b"other weights".to_vec()));
+        assert_eq!(root.join("model-00001-of-00003.safetensors/notes").read(), Ok(b"keep".to_vec()));
         check_exported(&SafetensorsCheckpoint::from_file_system_path(&root.join("model.safetensors")).unwrap());
-        assert_eq!(commits.lock().unwrap().iter().map(BTreeMap::len).collect::<Vec<_>>(), [0, 1, 4, 2]);
+        assert_eq!(repository.commits().iter().map(BTreeMap::len).collect::<Vec<_>>(), [0, 3, 6, 4]);
     }
 
     #[test]
@@ -605,6 +621,7 @@ pub(crate) mod tests {
             Arc::new(IndexedSafetensorsFormat::new().with_shard_byte_size(8)),
         ));
         context.save(&checkpoint, &test_state(), &SaveOptions::new()).unwrap();
+
         assert_eq!(context.export_checkpoint(&checkpoint, "state", &path, &test_options()), Ok(()));
         check_exported(&SafetensorsCheckpoint::open(path.join("model.safetensors")).unwrap());
 

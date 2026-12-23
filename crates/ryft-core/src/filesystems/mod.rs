@@ -861,10 +861,10 @@ impl FileSystemPath {
     /// # Errors
     ///
     /// Returns [`FileSystemError::Unsupported`] if the file system [does not support
-    /// publications](FileSystem::supports_publications) and [`FileSystemError::InvalidArgument`] if a publication has
-    /// to rename a directory, but this path has no final name. Returns [`FileSystemError::Io`] if the file system
-    /// cannot prepare the directory, or if something other than an interrupted publication exists under its temporary
-    /// name.
+    /// publications](FileSystem::supports_publications) and [`FileSystemError::InvalidArgument`]
+    /// if a publication has to rename a directory, but this path has no final name or ends in the
+    /// [reserved suffix](publications::PUBLICATION_SUFFIX). Returns [`FileSystemError::Io`] if the file system cannot
+    /// prepare the directory or if something other than an interrupted publication exists under its temporary name.
     pub fn publication(&self) -> Result<Box<dyn Publication>, FileSystemError> {
         if self.filesystem.supports_atomic_renames() {
             Ok(Box::new(publications::RenamedDirectory::new(self.clone())?))

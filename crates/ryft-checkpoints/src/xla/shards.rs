@@ -1,6 +1,6 @@
 //! Assigns slices to writers and streams tiles from devices or retained host copies. A writer sends each tile directly
-//! to the format when the storage layout allows it. Otherwise, writers share temporary tile files so one writer can
-//! assemble each storage chunk or complete array.
+//! to the format when the storage layout allows it. Otherwise, a writer assembles each chunk or complete array from
+//! local tiles or temporary files shared by the writers.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -429,6 +429,7 @@ impl ShardedCheckpoint {
                 if tile.local.is_none() {
                     continue;
                 }
+
                 let path = directory.join(&tile.file);
                 let mut file = path.writer()?;
                 tile.read(
@@ -446,22 +447,22 @@ impl ShardedCheckpoint {
         Ok(())
     }
 
-    /// Writes local tiles directly when possible. For staged arrays, assigns whole chunks to processes in round-robin
-    /// order and reads this process's chunks from the temporary files. Finishes the writer before reporting success.
+    /// Writes local tiles directly when possible. For arrays that need assembly, assigns whole chunks to processes in
+    /// round-robin order. Finishes the writer before reporting success.
     fn write_tiles(
         &self,
         handler: &XlaArrayHandler,
         chunk_byte_size: usize,
         mut writer: Box<dyn ShardWriter>,
         multiprocessing: &MultiprocessingOptions,
-        files: &TileFiles<'_>,
+        reader: &TileReader<'_>,
     ) -> Result<(), CheckpointError> {
-        let context = files.directory.context();
+        let context = reader.directory.context();
         let process = multiprocessing.process_index();
         let mut owners = multiprocessing.participants().cycle();
         for (index, array) in self.arrays.iter().enumerate() {
             if writer.chunk_shape(index).is_some_and(|shape| !self.aligned(index, shape)) {
-                write_chunks(context, writer.as_mut(), files, index, chunk_byte_size, process, &mut owners)?;
+                write_chunks(context, writer.as_mut(), reader, index, chunk_byte_size, process, &mut owners)?;
                 continue;
             }
 
@@ -499,7 +500,7 @@ impl ShardedCheckpoint {
 
 /// A view of the tiles as dense arrays. Without a [`Self::handler`], [`ArrayCheckpoint::read_bytes`] can read only
 /// arrays written by [`ShardedCheckpoint::stage_tiles`]. Direct writes leave no tile files to read.
-struct TileFiles<'o> {
+struct TileReader<'o> {
     /// Global positions of the tiles in each array.
     checkpoint: &'o ShardedCheckpoint,
 
@@ -511,7 +512,7 @@ struct TileFiles<'o> {
     handler: Option<&'o XlaArrayHandler>,
 }
 
-impl ArrayCheckpoint for TileFiles<'_> {
+impl ArrayCheckpoint for TileReader<'_> {
     #[inline]
     fn arrays(&self) -> &[ArrayDescriptor] {
         &self.checkpoint.arrays
@@ -548,6 +549,7 @@ impl ArrayCheckpoint for TileFiles<'_> {
                 tile.read(context, handler, array, range, handler.chunk_byte_size(), |offset, data| {
                     let mut copied = 0;
                     while copied < data.len() {
+                        context.validate_not_canceled()?;
                         let local = start as usize + offset + copied;
                         let offset = tile.global_offset(array.shape(), width, local) - byte_range.start as usize;
                         let count = (data.len() - copied).min(tile.block_bytes - local % tile.block_bytes);
@@ -809,7 +811,7 @@ fn write(
         && !directory.filesystem().supports_shared_writes()
         && MemoryBudget::Download.limit(context) == usize::MAX
         && MemoryBudget::Staging.limit(context) == usize::MAX;
-    let files = TileFiles { checkpoint, directory: &staging, handler: is_direct.then_some(handler) };
+    let reader = TileReader { checkpoint, directory: &staging, handler: is_direct.then_some(handler) };
     let whole = format.whole_array_writer();
 
     // Whole-array writers use the agreed assignments directly. Only range writers need a storage layout vote.
@@ -904,9 +906,14 @@ fn write(
             };
 
             if staged.binary_search(&index).is_ok() {
-                return read_array_range(context, &files, array, 0..array.byte_count(), chunk_byte_size, |_, bytes| {
-                    write(bytes)
-                });
+                return read_array_range(
+                    context,
+                    &reader,
+                    array,
+                    0..array.byte_count(),
+                    chunk_byte_size,
+                    |_, bytes| write(bytes),
+                );
             }
 
             for tile in &checkpoint.tiles[array.name()].1 {
@@ -920,8 +927,8 @@ fn write(
         })
     } else {
         match writer {
-            Some(writer) => checkpoint.write_tiles(handler, chunk_byte_size, writer, multiprocessing, &files),
-            None => format.write_from_checkpoint(directory, &files, chunk_byte_size, multiprocessing),
+            Some(writer) => checkpoint.write_tiles(handler, chunk_byte_size, writer, multiprocessing, &reader),
+            None => format.write_from_checkpoint(directory, &reader, chunk_byte_size, multiprocessing),
         }
     };
 
@@ -990,9 +997,8 @@ fn read_tile(
     })?;
 
     let layout = Layout::dense_major_to_minor(shape.rank());
-    let mut whole = source_range == (0..length) && length <= chunk_byte_size;
-    let size = if whole {
-        length
+    let (whole, size) = if source_range == (0..length) && length <= chunk_byte_size {
+        (true, length)
     } else {
         // Partial reads copy raw bytes. PJRT converts packed, transposed or padded layouts only on whole-buffer copies,
         // so never force a partial read just to follow an adaptive suggestion.
@@ -1017,10 +1023,10 @@ fn read_tile(
             // Another save can retain tiles after the first limit check. Request at least one element and let the
             // reservation below reject it if the remaining budget can no longer hold one.
             let limit = chunk_byte_size.min(MemoryBudget::Download.transfer_limit(context, width));
-            source_range.len().min((limit / width).max(1) * width)
+            (false, source_range.len().min((limit / width).max(1) * width))
         } else {
-            whole = true;
-            length
+            // PJRT converts the entire shard, then the consumer receives just the interval it requested.
+            (true, length)
         }
     };
 
@@ -1524,6 +1530,7 @@ mod tests {
         let values = (0u8..20).collect::<Vec<_>>();
         let matrix = ArrayType::new_static(DataType::U8, [5, 4]);
         let state = Array::from_host_buffer(&session, matrix, mesh.clone(), Some(sharding), &values).unwrap();
+
         let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(7);
         let (send, reports) = sync_channel(1);
         let context = Context::new(ParameterizedHandler::new(handler, Arc::new(SafetensorsFormat)))

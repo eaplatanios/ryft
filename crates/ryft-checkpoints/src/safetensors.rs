@@ -675,8 +675,8 @@ impl ArrayFormat for SafetensorsFormat {
     }
 }
 
-/// Stores whole arrays in numbered safetensors files beside a [weight index](IndexedSafetensorsCheckpoint). If all
-/// arrays fit into one file, it writes `model.safetensors` without an index. Models on the Hugging Face Hub use the
+/// Stores whole arrays in numbered safetensors files beside a [weight index](IndexedSafetensorsCheckpoint). A single
+/// writer producing just one file writes `model.safetensors` without an index. Models on the Hugging Face Hub use the
 /// same layout.
 ///
 /// Each writer groups its assigned arrays in specification order. The [size target](Self::with_shard_byte_size) counts
@@ -715,19 +715,12 @@ impl IndexedSafetensorsFormat {
     pub const INDEX_FILE_NAME: &str = "model.safetensors.index.json";
 
     /// Name of the file that holds all arrays if they fit into one. There is no index in this case.
-    pub(crate) const SINGLE_FILE_NAME: &str = "model.safetensors";
+    const SINGLE_FILE_NAME: &str = "model.safetensors";
 
     /// Creates a format with a target of five billion payload bytes per file.
     #[inline]
     pub fn new() -> Self {
         Self { shard_byte_size: 5_000_000_000 }
-    }
-
-    /// Returns whether this format could have written a file with the given `name`.
-    pub(crate) fn is_exported_file(name: &str) -> bool {
-        name == Self::SINGLE_FILE_NAME
-            || name == Self::INDEX_FILE_NAME
-            || (name.starts_with("model-") && name.ends_with(".safetensors"))
     }
 
     /// Sets the payload target for each file. A zero target fails validation on write.
@@ -741,6 +734,25 @@ impl IndexedSafetensorsFormat {
     #[inline]
     pub fn shard_byte_size(&self) -> u64 {
         self.shard_byte_size
+    }
+
+    /// Returns whether this format could have written a file with the given `name`. A repository can also contain
+    /// other weights such as `model-quantized.safetensors`, which must survive an export.
+    pub(crate) fn is_exported_file(name: &str) -> bool {
+        if matches!(name, Self::SINGLE_FILE_NAME | Self::INDEX_FILE_NAME) {
+            return true;
+        }
+
+        let Some((index, count)) = name
+            .strip_prefix("model-")
+            .and_then(|name| name.strip_suffix(".safetensors"))
+            .and_then(|numbers| numbers.split_once("-of-"))
+        else {
+            return false;
+        };
+
+        let (Ok(index), Ok(count)) = (index.parse::<usize>(), count.parse::<usize>()) else { return false };
+        (1..=count).contains(&index) && name == format!("model-{index:05}-of-{count:05}.safetensors")
     }
 
     /// Packs each writer's arrays independently, keeping the file order deterministic across participants.
@@ -954,7 +966,7 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
                     format!("model-{:05}-of-{:05}.safetensors", index + 1, shards.len())
                 };
 
-                if multiprocessing.is_primary() {
+                if !is_single && multiprocessing.is_primary() {
                     for &(array, _) in &shard.arrays {
                         weight_map.insert(specifications[array].name().to_string(), name.clone());
                     }
@@ -2087,14 +2099,15 @@ mod tests {
     }
 
     #[test]
-    fn test_indexed_safetensors_format_open_single_file() {
+    fn test_indexed_safetensors_format_open() {
         let temporary = tempfile::tempdir().unwrap();
         let root = FileSystemPath::local(temporary.path());
         let format = IndexedSafetensorsFormat::new();
         let array = Array::vector(vec![1i32, 2]).unwrap();
         let specifications = [ArraySpecification::new("a", array.r#type().into_owned())];
         format.write(&root, &specifications, &mut |_| Ok(Cow::Borrowed(&array))).unwrap();
-        assert_eq!(root.list().unwrap(), ["model.safetensors"]);
+
+        assert_eq!(root.list(), Ok(vec!["model.safetensors".to_string()]));
         assert_eq!(format.open(&root).unwrap().read("a"), Ok(array.clone()));
 
         // Version 0.0.1 gave the file a number and wrote an index.
@@ -2102,6 +2115,7 @@ mod tests {
         root.join("model.safetensors").rename(&root.join(file)).unwrap();
         let index = json!({ "metadata": {"total_size": 8}, "weight_map": {"a": file} });
         root.join("model.safetensors.index.json").write(index.to_string().as_bytes()).unwrap();
+
         assert_eq!(format.open(&root).unwrap().read("a"), Ok(array));
     }
 

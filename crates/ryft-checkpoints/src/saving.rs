@@ -18,8 +18,8 @@
 //!     omits the commit timestamp so readers wait for the file.
 //!
 //! The primary then calls [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) for each entry.
-//! An error from a hook leaves the published checkpoint in place. Overwriting removes the previous checkpoint before
-//! writing begins, so a failure earlier in the save can leave no checkpoint at all.
+//! An error from a hook leaves the published checkpoint in place. [Overwriting](SaveOptions::with_overwrite) can
+//! remove the previous checkpoint before writing begins, so a failure earlier in the save can leave no checkpoint.
 //!
 //! # Saving in the Background
 //!
@@ -76,9 +76,10 @@ impl SaveOptions {
         Self::default()
     }
 
-    /// Sets whether to replace an existing checkpoint. With `true`, the writer removes the previous checkpoint before
-    /// writing its replacement. A failed save can therefore lose the previous checkpoint. With `false`, an existing
-    /// destination yields [`CheckpointError::ExistingCheckpoint`].
+    /// Sets whether to replace an existing checkpoint. With `true`, the writer can remove the previous checkpoint
+    /// before writing its replacement, so a failed save can lose both versions. On the Hugging Face Hub, the default
+    /// publication mode replaces the previous checkpoint in one commit. With `false`, an existing destination yields
+    /// [`CheckpointError::ExistingCheckpoint`].
     pub fn with_overwrite(mut self, overwrite: bool) -> Self {
         self.overwrite = overwrite;
         self
@@ -349,8 +350,7 @@ impl<H> Context<H> {
     /// Choose a named directory and wait for any independent loads or saves at that path to finish first. By default,
     /// the destination must be absent. [`SaveOptions::with_overwrite`] allows the primary to remove the previous
     /// checkpoint before writing the new one. If the destination is a symbolic link, removal affects only the link.
-    /// With [`PublicationMode::Atomic`], the primary also removes a stale temporary directory with the exact expected
-    /// name.
+    /// When publishing by rename, the primary also removes a stale temporary directory with the exact expected name.
     ///
     /// If writing fails, the primary tries to remove the working directory unless it has lost contact with a writer. In
     /// that case, stop all writers before [cleaning up](CheckpointDirectory::cleanup_temporary_paths). Overwriting can
@@ -530,9 +530,9 @@ impl<H> Context<H> {
                 });
             }
 
-            // Several processes can fill one temporary directory, but a single process owns any other publication.
-            if publication_mode == PublicationMode::Atomic
-                && multiprocessing.is_shared()
+            // A commit file cannot coordinate writers that each publish their own changes to the same branch.
+            if multiprocessing.is_shared()
+                && filesystem.supports_publications()
                 && !filesystem.supports_atomic_renames()
             {
                 return Err(CheckpointError::InvalidArgument {
@@ -634,10 +634,11 @@ impl<H> Context<H> {
         });
 
         if let Err(error) = written {
-            // After a transport failure the primary cannot know whether a missing peer is still writing.
-            // Leave the directory in place, which dropping the publication would remove.
+            // After a transport failure a missing peer can still be writing to the temporary directory.
             if multiprocessing.interruption().is_some() {
-                std::mem::forget(publication);
+                if let Some(publication) = publication {
+                    publication.abandon();
+                }
                 return Err(error);
             }
 
@@ -775,9 +776,12 @@ fn prepare_directory(
         previous.remove_checkpoint()?;
     }
 
-    let created = working
-        .create_directory()
-        .and_then(|()| checkpointables.names().try_for_each(|name| working.join(name).create_directory()));
+    // A publication already provides a writable directory. In commit file mode, only clean up after we create it.
+    if publication.is_none() {
+        working.create_directory()?;
+    }
+
+    let created = checkpointables.names().try_for_each(|name| working.join(name).create_directory());
     match (created, publication) {
         (Ok(()), publication) => Ok(publication),
         (Err(error), Some(publication)) => {
@@ -837,7 +841,7 @@ mod tests {
     };
 
     #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
-    use crate::exports::tests::test_repository;
+    use crate::tests::hugging_face::TestRepository;
     #[cfg(feature = "object-store")]
     use crate::tests::test_object_store_root;
 
@@ -1022,35 +1026,58 @@ mod tests {
     #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
     #[test]
     fn test_context_save_hugging_face() {
-        // Each save is one commit, including the one that overwrites the checkpoint.
-        let (root, commits) = test_repository();
+        let repository = TestRepository::new();
+        let root = repository.root();
         let path = root.join("step");
         let context = Context::default();
-        let state = |value| Array::vector(vec![value, 1f32]).unwrap();
-        context.save(&path, &state(0.), &SaveOptions::new()).unwrap();
-        context.save(&path, &state(1.), &SaveOptions::new().with_overwrite(true)).unwrap();
-        assert_eq!(context.load(&path, ArrayType::new_static(DataType::F32, [2])), Ok(state(1.)));
+        let initial = Array::vector(vec![0f32, 1.]).unwrap();
+        let updated = Array::vector(vec![1f32, 1.]).unwrap();
+
+        // Each save is one commit, including the one that overwrites the checkpoint.
+        assert_eq!(context.save(&path, &initial, &SaveOptions::new()), Ok(()));
+        assert_eq!(context.save(&path, &updated, &SaveOptions::new().with_overwrite(true)), Ok(()));
+        assert_eq!(context.load(&path, ArrayType::new_static(DataType::F32, [2])), Ok(updated));
+
         let files = ["step/_CHECKPOINT_METADATA", "step/state/_METADATA", "step/state/parameters.safetensors"];
-        let commits = commits.lock().unwrap();
+        let commits = repository.commits();
         assert_eq!(commits.len(), 3);
         assert_eq!(commits[1].keys().collect::<Vec<_>>(), files);
         assert_eq!(commits[2].keys().collect::<Vec<_>>(), files);
-        drop(commits);
+    }
 
-        // Several processes cannot add files to the same commit.
-        let barrier = Arc::new(LocalProcessBarrier::new(2)) as Arc<dyn ProcessBarrier>;
-        thread::scope(|scope| {
-            let saves = [0, 1].map(|index| {
-                let processes = MultiprocessingOptions::new(index, 2).unwrap().with_barrier(barrier.clone());
-                let context = context.clone().with_multiprocessing_options(processes);
-                let path = root.join("shared");
-                scope.spawn(move || context.save(&path, &state(0.), &SaveOptions::new()))
+    #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
+    #[test]
+    fn test_context_save_hugging_face_multiprocessing() {
+        let repository = TestRepository::new();
+        let root = repository.root();
+        let state = Array::scalar(0f32).unwrap();
+
+        // Several processes cannot add files to the same commit, even with a separate commit file.
+        for mode in [PublicationMode::Atomic, PublicationMode::CommitFile] {
+            let barrier = Arc::new(LocalProcessBarrier::new(2)) as Arc<dyn ProcessBarrier>;
+            thread::scope(|scope| {
+                let saves = [0, 1].map(|index| {
+                    let processes = MultiprocessingOptions::new(index, 2).unwrap().with_barrier(barrier.clone());
+                    let context =
+                        Context::default().with_publication_mode(mode).with_multiprocessing_options(processes);
+                    let path = root.join("shared");
+                    let state = &state;
+                    scope.spawn(move || context.save(&path, state, &SaveOptions::new()))
+                });
+
+                for save in saves {
+                    assert_eq!(
+                        save.join().unwrap(),
+                        Err(CheckpointError::InvalidArgument {
+                            message: "several processes cannot publish `shared` together on its file system"
+                                .to_string(),
+                        }),
+                    );
+                }
             });
-            for save in saves {
-                let error = save.join().unwrap().unwrap_err();
-                assert!(error.to_string().contains("several processes cannot publish `shared` together"), "{error}");
-            }
-        });
+        }
+
+        assert_eq!(repository.commits().len(), 1);
     }
 
     #[test]
