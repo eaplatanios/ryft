@@ -33,7 +33,7 @@ enum Transform {
     DynamicIndex { axis: TokenStream, index: TokenStream },
 }
 
-/// Terminal tile selection. Only reads require a padding literal.
+/// Terminal tile selection. Reads without a padding literal must select complete tiles.
 #[derive(Clone)]
 pub(super) struct TileView {
     name: syn::Ident,
@@ -51,11 +51,16 @@ impl TileView {
     /// Appends the same tile selection to a reference argument passed to a helper.
     pub(super) fn generate_metadata(&self) -> TokenStream {
         let shape = &self.shape;
-        let padding = match &self.padding {
+        let padding = self.generate_padding();
+        quote!(.tiles(#shape, #padding)?)
+    }
+
+    /// Generates the optional padding argument of a load. Its absence still needs a concrete fill type.
+    fn generate_padding(&self) -> TokenStream {
+        match &self.padding {
             Some(value) => quote!(::core::option::Option::Some(#value)),
             None => quote!(::core::option::Option::None::<::core::primitive::f32>),
-        };
-        quote!(.tiles(#shape, #padding)?)
+        }
     }
 }
 
@@ -345,14 +350,15 @@ impl KernelCodeGenerator {
         Ok(GeneratedValue { tokens, kind: view.kind })
     }
 
-    /// Accesses a tile at one staged coordinate per remaining axis. The context checks the block shape and
-    /// converts coordinates to element offsets, padding reads and clipping writes at the selected view's edges.
+    /// Accesses a tile at one staged or static coordinate per remaining axis. The context checks the block shape and
+    /// converts coordinates to element offsets. At the selected view's edges, it pads reads with a declared padding,
+    /// rejects other reads and clips writes.
     pub(super) fn generate_tile_access(
         &self,
         call: &syn::ExprMethodCall,
         view: &TileView,
         scope: &Scope,
-    ) -> syn::Result<TokenStream> {
+    ) -> syn::Result<GeneratedValue> {
         let kernels = &self.kernels;
         let load = call.method == "load" && call.args.len() == 1;
         let store = call.method == "store" && call.args.len() == 2;
@@ -390,29 +396,26 @@ impl KernelCodeGenerator {
         let indices = indices
             .elems
             .iter()
-            .map(|index| self.generate_value(index, scope))
+            .map(|index| self.generate_tile_index(index, scope))
             .collect::<syn::Result<Vec<_>>>()?;
         let target = self.generate_view_target(&view.target, scope)?;
         let shape = &view.shape;
         if load {
-            let Some(padding) = &view.padding else {
-                return Err(syn::Error::new_spanned(
-                    &call.method,
-                    "tile loads require a view declared with `pad(scalar)`",
-                ));
-            };
-            Ok(quote! {
+            let padding = view.generate_padding();
+            let tokens = quote! {
                 #kernels::KernelContextExtension::tile_load(
                     &__kernel_context, &#target, #shape, &[#(#indices),*], #padding
                 )?
-            })
+            };
+            Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
         } else {
             let value = self.generate_value(&call.args[1], scope)?;
-            Ok(quote! {
+            let tokens = quote! {
                 #kernels::KernelContextExtension::tile_store(
                     &__kernel_context, &#target, #shape, &[#(#indices),*], &(#value)
                 )?
-            })
+            };
+            Ok(GeneratedValue { tokens, kind: ValueKind::Unknown })
         }
     }
 }
@@ -428,7 +431,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use syn::parse_quote;
 
-    use crate::kernels::tests::{generator, input_extent, scope, scoped, scoped_literal};
+    use crate::kernels::tests::{generator, input_extent, scope, scoped, scoped_dimension};
 
     use super::*;
 
@@ -609,13 +612,14 @@ mod tests {
                 .map_err(|error| error.to_string())
         };
         let indices = scoped(quote!(indices.clone()));
-        let one = scoped_literal(quote!(1));
+        let one = scoped_dimension(1);
         let value = scoped(quote!(accumulator.clone()));
         assert_eq!(
             access(parse_quote!(tiles.load([indices, 1]))),
             Ok(quote! {
                 kernels::KernelContextExtension::tile_load(
-                    &__kernel_context, &left, __kernel_tiles_shape, &[#indices, #one], __kernel_tiles_padding
+                    &__kernel_context, &left, __kernel_tiles_shape, &[#indices, #one],
+                    ::core::option::Option::Some(__kernel_tiles_padding)
                 )?
             }
             .to_string()),
@@ -633,7 +637,24 @@ mod tests {
             access(parse_quote!(dst.load([indices, 1]))),
             Ok(quote! {
                 kernels::KernelContextExtension::tile_load(
-                    &__kernel_context, &output, __kernel_dst_shape, &[#indices, #one], __kernel_dst_padding
+                    &__kernel_context, &output, __kernel_dst_shape, &[#indices, #one],
+                    ::core::option::Option::Some(__kernel_dst_padding)
+                )?
+            }
+            .to_string()),
+        );
+        let row_target = quote! {
+            kernels::__private::core::ReferenceView::index(
+                kernels::__private::core::ReferenceView::new(left.clone())?,
+                __kernel_row_axis_0, __kernel_row_index_0
+            )?
+        };
+        assert_eq!(
+            access(parse_quote!(row.load([indices]))),
+            Ok(quote! {
+                kernels::KernelContextExtension::tile_load(
+                    &__kernel_context, &#row_target, __kernel_row_shape, &[#indices],
+                    ::core::option::Option::None::<::core::primitive::f32>
                 )?
             }
             .to_string()),
@@ -646,7 +667,6 @@ mod tests {
         assert_eq!(error(parse_quote!(tiles.load(indices))), "tile indices require an explicit array");
         assert_eq!(error(parse_quote!(tiles.load([0]))), "tile accesses through `tiles` require `2` indices");
         assert_eq!(error(parse_quote!(row.load([0, 0]))), "tile accesses through `row` require `1` index");
-        assert_eq!(error(parse_quote!(row.load([0]))), "tile loads require a view declared with `pad(scalar)`");
         assert_eq!(error(parse_quote!(row.store([0], accumulator))), "cannot store through a read-only tile view");
     }
 }

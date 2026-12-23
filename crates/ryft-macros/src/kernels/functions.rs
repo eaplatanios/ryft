@@ -14,19 +14,19 @@ use super::{
 
 /// Result contract imposed by the surrounding kernel syntax.
 pub(super) enum CallResults {
-    /// Validate and discard either unit or one array.
+    /// Validate and discard either unit or one staged value.
     Statement,
 
-    /// Use one array as a staged expression.
+    /// Use one array or dimension as a staged expression.
     Single,
 
-    /// Destructure a flat tuple of arrays, including any discarded members.
+    /// Destructure a flat tuple of arrays and dimensions, including any discarded members.
     Tuple(usize),
 }
 
 impl KernelCodeGenerator {
-    /// Generates a call that introduces fresh array bindings. Collect the names before extending the scope so the
-    /// initializer sees only the bindings that precede the declaration.
+    /// Generates a call that introduces fresh bindings. Collect the names before extending the scope so the initializer
+    /// sees only the bindings that precede the declaration.
     pub(super) fn generate_tuple_local(
         &self,
         tuple: &syn::PatTuple,
@@ -77,7 +77,7 @@ impl KernelCodeGenerator {
         let result = self.generate_tuple(tuple.span(), tuple.elems.len(), value, scope)?;
         for index in indices {
             scope.bindings[index].assigned = true;
-            scope.bindings[index].kind = ValueKind::Other;
+            scope.bindings[index].kind = ValueKind::ArrayOrDimension;
         }
 
         Ok(quote!(#tuple = #result;))
@@ -118,8 +118,9 @@ impl KernelCodeGenerator {
         Some(path)
     }
 
-    /// Calls a Rust function once with borrowed projected arrays. Evaluate the arguments in order, then check every
-    /// result before destructuring it, even when the caller discards the whole call or an individual tuple member.
+    /// Calls a Rust function once with borrowed projected arrays and dimensions. Evaluate the arguments in order, then
+    /// check every result before destructuring it, even when the caller discards the whole call or an individual tuple
+    /// member. A checked result is an array or dimension, but the macro cannot see which one the function returns.
     pub(super) fn generate_function(
         &self,
         path: &syn::Path,
@@ -210,11 +211,13 @@ impl KernelCodeGenerator {
             }
 
             let value = self.generate_value(argument, scope)?;
-            if value.kind != ValueKind::Other {
-                return Err(self.invalid_function_argument(argument, value.kind));
-            }
+            let projection = match value.kind {
+                ValueKind::Dimension => quote!(kernel_dimension_input),
+                ValueKind::ArrayOrDimension | ValueKind::Unknown => quote!(kernel_input),
+                kind => return Err(self.invalid_function_argument(argument, kind)),
+            };
 
-            inputs.extend(quote!(let #name = #kernels::__private::kernel_input(&__kernel_context, #value)?;));
+            inputs.extend(quote!(let #name = #kernels::__private::#projection(&__kernel_context, #value)?;));
             arguments.push(quote_spanned!(argument.span()=> &#name));
         }
 
@@ -250,7 +253,7 @@ impl KernelCodeGenerator {
             #values
         });
 
-        Ok(GeneratedValue { tokens, kind: ValueKind::Other })
+        Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
     }
 
     /// Captures a reference selection for the duration of one function call. Parameter and scratch indices occupy
@@ -271,7 +274,7 @@ impl KernelCodeGenerator {
                 (index, parameter.boundary())
             }
             ValueKind::Scratch(index) => (self.parameters.len() + index, Boundary::InBounds),
-            ValueKind::Token | ValueKind::Dimension | ValueKind::Other => {
+            ValueKind::Token | ValueKind::Dimension | ValueKind::ArrayOrDimension | ValueKind::Unknown => {
                 return Err(self.invalid_function_argument(&reference.expr, target.kind));
             }
         };
@@ -309,13 +312,9 @@ impl KernelCodeGenerator {
                 format!("a copy token is not a kernel helper argument, complete the copy with `{token}.wait()`")
             }
             (ValueKind::Token, None) => "complete the copy with `.wait()` before calling a helper".to_owned(),
-            (ValueKind::Dimension, Some(name)) => {
-                format!("kernel helper argument is a dimension, cast it to a scalar array with `{name} as i64`")
+            (ValueKind::Dimension | ValueKind::ArrayOrDimension | ValueKind::Unknown, _) => {
+                "kernel borrows require a parameter, scratch allocation, or view".to_owned()
             }
-            (ValueKind::Dimension, None) => {
-                "cast the dimension to a scalar array with `as i64` before calling a helper".to_owned()
-            }
-            (ValueKind::Other, _) => "kernel borrows require a parameter, scratch allocation, or view".to_owned(),
         };
         syn::Error::new_spanned(argument, message)
     }
@@ -327,7 +326,7 @@ mod tests {
     use syn::parse_quote;
 
     use crate::kernels::KernelParser;
-    use crate::kernels::tests::{generator, scope, scoped};
+    use crate::kernels::tests::{generator, mapped_generator, mapped_scope, scope, scoped};
 
     use super::*;
 
@@ -439,6 +438,25 @@ mod tests {
         assert_eq!(error(parse_quote!(helper([&mut output]))), shared);
         assert_eq!(error(parse_quote!(helper([left.load(), &left]))), shared);
         assert_eq!(error(parse_quote!(self::helper([]))), "kernel functions require staged values as arguments");
+
+        // The projection of each argument follows its kind. The result can be either an array or a dimension.
+        let expression = parse_quote!(helper(offset, i));
+        let value = mapped_generator().generate_unscoped_value(&expression, &mapped_scope()).unwrap();
+        let offset = scoped(quote!(offset.clone()));
+        let coordinate = scoped(quote!(i.clone()));
+        assert_eq!(value.kind, ValueKind::ArrayOrDimension);
+        assert_eq!(
+            value.tokens.to_string(),
+            quote!({
+                let __kernel_input_0 = kernels::__private::kernel_input(&__kernel_context, #offset)?;
+                let __kernel_input_1 = kernels::__private::kernel_dimension_input(&__kernel_context, #coordinate)?;
+                let __kernel_result: ::core::result::Result<_, kernels::__private::core::ProgramError>
+                    = helper(&__kernel_input_0, &__kernel_input_1);
+                let __kernel_output_0 = __kernel_result?;
+                kernels::__private::kernel_output(&__kernel_context, __kernel_output_0)?
+            })
+            .to_string(),
+        );
     }
 
     #[test]

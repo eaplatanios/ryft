@@ -92,8 +92,8 @@ Each family of native instructions has its own requirements:
 | Family           | Compute capability     | Threads per block | Inputs                              |
 |------------------|------------------------|-------------------|-------------------------------------|
 | WGMMA            | `9.0`                  | 128               | `F16` or `BF16`, `F32` accumulation |
-| `NVFP4` warp MMA | `12.0`, `12.1`         | 32                | Packed `E2M1` with `E4M3` scales    |
-| Tensor memory    | `10.0`, `10.1`, `11.0` | 128               | `F16` or `BF16`, `F32` accumulation |
+| `NVFP4` Warp MMA | `12.0`, `12.1`         | 32                | Packed `E2M1` with `E4M3` scales    |
+| Tensor Memory    | `10.0`, `10.1`, `11.0` | 128 or 192        | `F16` or `BF16`, `F32` accumulation |
 
 The program checks admission of `product` for `[128, 16]` and `[16, 32]` matrices on two Blackwell targets with 128
 threads per block. Compute capability `10.0` admits it. `12.1`, the GB10 of the DGX Spark, is also a Blackwell GPU, but
@@ -106,6 +106,76 @@ product with the portable `dot`, which the host interpreter can run and Mosaic G
 default. The [`ryft-mosaic`
 README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations) shows how to
 call an extension kernel from a traced program, where its definition is all you have.
+
+### Selecting Tensor Memory for a Portable Product
+
+On a compatible Blackwell GPU, keep the portable `left.dot::<f32>(right)` and pass
+`Options::default().with_mma(Mma::Tmem)` to the compiler. Both matrices must use the same element type, either `F16` or
+`BF16`. Use default precision and shapes `[128, K]` and `[K, N]`, with a positive multiple of 16 below 16,384 for `K`
+and a power of two from 32 through 512 for `N`. Native accumulation can change floating-point rounding.
+
+Inspect `Compiler::report` for each product. For example, `tcgen05, left in tensor memory, 4 × 128 output channels`
+means that the compiler packed the left matrix into tensor memory and computed all 512 channels in four parts. Reducing
+the shared memory budget can require smaller parts. If even the smallest choice exceeds the budget, admission reports
+the required and available sizes.
+
+For a zero-initialized loop sum, the compiler can also split channels across blocks. The report then includes the number
+of blocks per logical program. Each block repeats the loop for its own columns. The loop can rescale each row before
+adding the next product. After the loop, the first block also writes any independent row statistics. A second consumer
+of the sum or a predicate that reads it prevents this split.
+
+For a single block, try `target.with_threads_per_block(192)?` to dedicate one warp to asynchronous copies and one to
+matrix instructions. The first four warps handle the other computation. Compare this schedule with 128 threads on your
+own workload. Two-block clusters require 128 threads per block.
+
+### Reusing Tensor Memory in a Loop
+
+With `Mma::Tmem`, the compiler can keep a portable loop's unscaled sum and an invariant left-hand side input in tensor
+memory. This also works when another product computes the weights for the sum, provided both products have room for
+their live inputs and results. A predicate that reads the sum requires the compiler to publish it each iteration.
+
+To overlap two dependent products, use 192 threads per block and request at least two pipeline stages. For example,
+multiply a fixed matrix by a tile, subtract the mean of each row, convert to `BF16` and multiply by another tile. Add
+the second product to a running sum. Each row can also multiply its previous sum by a scalar before the addition. Both
+tiles must have a layout that the matrix instructions can read directly from shared memory.
+
+Call `report.require_applied("product_pipeline")?` on the result of `Compiler::report` to check that the compiler paired
+the products. The block alternates between two sets of tensor memory columns for the first product. This lets the next
+product start while the computation warps finish the current rows. Each thread reduces its row in the original order.
+A reduction across rows or a second reader of the old sum prevents pairing. The compiler then considers the usual
+placements, including splitting the output channels across blocks.
+
+A call to `tmem_matmul` in a bounded loop starts a fresh product each iteration. To control the allocations yourself,
+use [`KernelDefinition::trace`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.trace) and stage the
+[tensor memory operations](../api/ryft_mosaic/kernels/gpu/tmem/enum.TmemOperation.html) explicitly.
+
+For example, suppose the left matrix stays fixed and each iteration adds a product to an initial sum. A `BF16` left
+matrix of shape `[128, 64]` occupies 32 physical columns because each column holds two elements per row. An `F32`
+accumulator of shape `[128, 32]` also occupies 32 columns.
+
+Allocate the left input with `AllocateInput` and the accumulator with `Allocate`. Initialize each with `Store` and pass
+both references to [`while_loop`](../api/ryft_kernels/authoring/trait.KernelContextExtension.html#method.while_loop).
+In the body, pass the left reference, a `BF16` array of shape `[64, 32]` and the accumulator reference to `MmaFromTmem`
+with `accumulate` set to `true`. Commit and wait for the product, then return both references unchanged. After the loop,
+load the accumulator, write it to the output and release both allocations. A false initial predicate leaves the initial
+sum intact.
+
+### Prefetching Tiles Across Iterations
+
+Suppose the right-hand side input contains seven `BF16` tiles of shape `[64, 32]`, stacked along the first axis. Load
+tile `[index, 0]` from this read-only input in the loop above. Start `index` at zero, advance it by one and stop at a
+runtime limit with an iteration bound of seven. Pass `NonZeroUsize::new(3).unwrap()` to
+`KernelSchedule::with_pipeline_stages` to request three stages. The three shared tiles occupy 12 KiB.
+
+The compiler issues copies for the first two tiles before entering the loop. In each iteration, the block issues a copy
+two iterations ahead, waits for the current tile and computes the product. All readers finish before the next copy can
+reuse that slot. Each copy checks the actual trip count before computing its source address. A limit of one reads just
+the first tile, and a limit of zero reads none.
+
+Inspect `Compiler::report` to see which loads use `cp.async` or `cp.async.bulk`. For large contiguous tiles the compiler
+can reserve a completion barrier per stage and issue each copy from one thread. If a tile depends on the accumulator,
+the compiler reports the source location and loads it in its original iteration. Set the stage count to one to disable
+prefetching across iterations.
 
 ## Running on a GPU
 
@@ -130,9 +200,14 @@ this guide it ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1),
 [`MosaicGpuCustomCallAdapter`](../api/ryft_mosaic/xla/struct.MosaicGpuCustomCallAdapter.html) embeds the bytecode in a
 `mosaic_gpu_v2` custom call. The CUDA PJRT plugin registers the handler for that call, so the session needs no
 additional launcher and the program contains no `unsafe` code. Ryft's XLA integration checks the device, the kernel
-identity and the native buffer layout and admits at most 48 KiB of shared memory per block. The plugin then compiles the
-bytecode to device code and launches it. In the run on the DGX Spark, the result of the program that XLA executed was a
-`mosaic_gpu_v2` custom call, so the squares that the assertion compares with the interpreter came from the GPU.
+identity and the native buffer layout. The plugin then compiles the bytecode to device code and launches it. In the run
+on the DGX Spark, the result of the program that XLA executed was a `mosaic_gpu_v2` custom call, so the squares that the
+assertion compares with the interpreter came from the GPU.
+
+For kernels that need more than 48 KiB per block, raise the target limit with `with_maximum_shared_memory_bytes`. For
+example, pass `225 * 1024` for a 225 KiB budget on a B200. XLA checks that every selected device reports at least that
+much opt-in shared memory. Devices without a reported capacity retain the 48 KiB limit. The launch requests only the
+storage required by the kernel, including alignment gaps and barriers.
 
 ## Further Examples
 

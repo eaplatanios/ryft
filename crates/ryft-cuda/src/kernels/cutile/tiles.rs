@@ -26,14 +26,15 @@
 //!      An acquire also orders all subsequent reads of the published data. A store or atomic read-modify-write waits
 //!      for the last operation and becomes both. A loop or a condition that accesses memory carries the token of the
 //!      last operation after its other values, followed by the token of the last store when it writes memory.
-//!   3. **Multiply-add fusion** contracts a floating-point product and the sum or difference that alone uses it. The
-//!      fused operation rounds once, so even an overflowing intermediate product can yield a finite result.
+//!   3. **Multiply-add fusion** contracts an elementwise floating-point product and the sum or difference that alone
+//!      uses it. The fused operation rounds once, so even an overflowing intermediate product can yield a finite
+//!      result. A matrix product that feeds only the update of a loop carry can accumulate directly into that carry.
 //!   4. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
 //!      defined outside of the loop in front of the outermost loop that they do not depend on. Memory loads and
 //!      operations with side effects never hoist out of potentially zero-trip loops.
 //!   5. **Dead code elimination** runs again and removes the tokens that nothing waits for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use cutile_ir::builder::{OpBuilder, append_op, build_single_block_region};
 use cutile_ir::bytecode::{BytecodeVersion, Opcode, write_bytecode_version};
@@ -84,6 +85,48 @@ pub(super) struct Block {
 
     /// Operations of the block, whose last one passes values back to the owning operation in a nested block.
     operations: Vec<Operation>,
+
+    /// Factors of matrix products formed in this block. Explicit multiply-accumulates keep their own accumulator.
+    matrix_products: HashMap<Value, [Value; 2]>,
+}
+
+impl Block {
+    /// Lets a running sum stay in tensor memory across iterations. A scaled sum would have to move back into it.
+    /// Match the carry on both sides of the iteration so an invariant bias cannot become an accumulator.
+    fn accumulate_matrix_products(&mut self, uses: &[usize]) {
+        if self.matrix_products.is_empty() {
+            return;
+        }
+
+        let Some((continuation, body)) = self.operations.split_last_mut() else { return };
+        if continuation.opcode != Opcode::Continue {
+            return;
+        }
+
+        for operation in body {
+            if operation.opcode != Opcode::AddF {
+                continue;
+            }
+
+            let [left, right] = operation.operands[..] else { unreachable!() };
+            for (product, accumulator) in [(left, right), (right, left)] {
+                let Some(&[rows, columns]) = self.matrix_products.get(&product) else { continue };
+                if uses[product.0] != 1 {
+                    continue;
+                }
+
+                // The first argument is the loop counter. A conversion, broadcast or reshape would already have
+                // separated the product or the carry from this addition.
+                let mut carries = self.arguments[1..].iter().zip(&continuation.operands);
+                if carries.any(|(&input, &output)| input == accumulator && output == operation.results[0]) {
+                    operation.opcode = Opcode::MmaF;
+                    operation.attributes.clear();
+                    operation.operands = vec![rows, columns, accumulator];
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Entry function of a Tile IR module under construction.
@@ -108,7 +151,7 @@ impl Function {
     /// Starts a function with one argument per type in `inputs` and returns it together with its argument values.
     pub(super) fn new(inputs: Vec<Type>) -> (Self, Vec<Value>) {
         let arguments = (0..inputs.len()).map(Value).collect::<Vec<_>>();
-        let entry = Block { arguments: arguments.clone(), operations: vec![] };
+        let entry = Block { arguments: arguments.clone(), ..Block::default() };
         (Self { types: inputs, blocks: vec![entry], tma_stores: true, cluster_size: None, operations: 0 }, arguments)
     }
 
@@ -860,6 +903,20 @@ impl Function {
         Ok(self.append(Opcode::Fma, vec![left, right, addend], vec![r#type], attributes)[0])
     }
 
+    /// Appends a matrix product with a zero accumulator that a subsequent loop update may replace.
+    pub(super) fn matrix_product(
+        &mut self,
+        left: Value,
+        right: Value,
+        shape: &[i64],
+        element: ScalarType,
+    ) -> Result<Value, Error> {
+        let zero = self.full(shape, element, 0)?;
+        let product = self.multiply_matrices(left, right, zero)?;
+        self.blocks.last_mut().unwrap().matrix_products.insert(product, [left, right]);
+        Ok(product)
+    }
+
     /// Appends the sum of the floating-point tile `accumulator` and the matrix product of the floating-point tiles
     /// `left` and `right` (i.e., either rank-2 matrices or rank-3 batched matrices).
     pub(super) fn multiply_matrices(&mut self, left: Value, right: Value, accumulator: Value) -> Result<Value, Error> {
@@ -973,7 +1030,7 @@ impl Function {
     /// the appended operations until [`Self::end`] closes it.
     pub(super) fn begin(&mut self, arguments: &[Type]) -> Vec<Value> {
         let arguments = arguments.iter().map(|r#type| self.value(r#type.clone())).collect::<Vec<_>>();
-        self.blocks.push(Block { arguments: arguments.clone(), operations: vec![] });
+        self.blocks.push(Block { arguments: arguments.clone(), ..Block::default() });
         arguments
     }
 
@@ -1470,72 +1527,50 @@ impl Function {
         block.operations = operations;
     }
 
-    /// Replaces every floating-point sum or difference in `entry` that has a product as an operand by one fused
-    /// multiply-add, when nothing else uses the product. The fused operation takes the place of the sum or the
-    /// difference, and a difference first negates what it subtracts.
+    /// Contracts products used only once. Count uses across nested regions before changing any operation. The final
+    /// dead code elimination removes the original products and any unused zero accumulators.
     fn fuse_multiply_add(&mut self, entry: &mut Block) {
         let mut products = HashMap::new();
-        let mut users = HashMap::<Value, Vec<usize>>::new();
-        let mut candidates = Vec::new();
-        collect_fusions(entry, &mut products, &mut users, &mut candidates);
-
-        let mut removed = HashSet::new();
-        let mut fused = HashMap::new();
-        for (sum, subtraction, left, right) in candidates {
-            let Some((product_id, factors, accumulator, product_on_right)) =
-                [(left, right, false), (right, left, true)].into_iter().find_map(
-                    |(candidate, accumulator, product_on_right)| {
-                        let &(product_id, product_value, factors) = products.get(&candidate)?;
-                        (!removed.contains(&product_id)
-                            && accumulator != product_value
-                            && users[&product_value].iter().all(|&user| user == sum))
-                        .then_some((product_id, factors, accumulator, product_on_right))
-                    },
-                )
-            else {
-                continue;
-            };
-            removed.insert(product_id);
-            fused.insert(sum, (factors, accumulator, subtraction, product_on_right));
-        }
-
-        self.apply_fusions(entry, &removed, &fused);
+        let mut uses = vec![0; self.types.len()];
+        collect_products(entry, &mut products, &mut uses);
+        self.apply_fusions(entry, &products, &uses);
     }
 
-    /// Removes the products in `removed` from `block` and replaces the sums and differences in `fused`.
-    fn apply_fusions(
-        &mut self,
-        block: &mut Block,
-        removed: &HashSet<usize>,
-        fused: &HashMap<usize, ([Value; 2], Value, bool, bool)>,
-    ) {
+    /// Replaces eligible sums and differences in `block` with a fused multiply-add or matrix multiply-accumulate.
+    fn apply_fusions(&mut self, block: &mut Block, products: &HashMap<Value, [Value; 2]>, uses: &[usize]) {
+        block.accumulate_matrix_products(uses);
+
         let mut operations = Vec::with_capacity(block.operations.len());
         for mut operation in std::mem::take(&mut block.operations) {
             for nested in &mut operation.blocks {
-                self.apply_fusions(nested, removed, fused);
-            }
-            if removed.contains(&operation.id) {
-                continue;
+                self.apply_fusions(nested, products, uses);
             }
 
-            let Some(&([mut left, right], mut accumulator, subtraction, product_on_right)) = fused.get(&operation.id)
-            else {
-                operations.push(operation);
-                continue;
-            };
+            if matches!(operation.opcode, Opcode::AddF | Opcode::SubF) {
+                let [left, right] = operation.operands[..] else { unreachable!() };
+                for (product, mut accumulator) in [(left, right), (right, left)] {
+                    let Some(&[mut first, second]) = products.get(&product) else { continue };
+                    if uses[product.0] != 1 {
+                        continue;
+                    }
 
-            if subtraction {
-                let target = if product_on_right { &mut left } else { &mut accumulator };
-                let r#type = self.r#type(*target).clone();
-                let negation = self.operation(Opcode::NegF, vec![*target], vec![r#type], vec![], vec![]);
-                *target = negation.results[0];
-                operations.push(negation);
+                    if operation.opcode == Opcode::SubF {
+                        let target = if product == right { &mut first } else { &mut accumulator };
+                        let r#type = self.r#type(*target).clone();
+                        let negation = self.operation(Opcode::NegF, vec![*target], vec![r#type], vec![], vec![]);
+                        *target = negation.results[0];
+                        operations.push(negation);
+                    }
+
+                    operation.opcode = Opcode::Fma;
+                    operation.operands = vec![first, second, accumulator];
+                    break;
+                }
             }
 
-            operation.opcode = Opcode::Fma;
-            operation.operands = vec![left, right, accumulator];
             operations.push(operation);
         }
+
         block.operations = operations;
     }
 
@@ -2037,35 +2072,19 @@ fn access(block: &Block) -> Access {
         .unwrap_or(Access::None)
 }
 
-/// Collects what multiply-add fusion needs from `block`. `products` receives the identifier, the result, and the
-/// factors of every floating-point product by result, `users` the identifiers of the operations that use each value,
-/// and `candidates` the identifier, whether it subtracts, and the operands of every floating-point sum and difference
-/// in program order.
-fn collect_fusions(
-    block: &Block,
-    products: &mut HashMap<Value, (usize, Value, [Value; 2])>,
-    users: &mut HashMap<Value, Vec<usize>>,
-    candidates: &mut Vec<(usize, bool, Value, Value)>,
-) {
+/// Records the factors of each elementwise product and counts all uses, including captures in nested blocks.
+fn collect_products(block: &Block, products: &mut HashMap<Value, [Value; 2]>, uses: &mut [usize]) {
     for operation in &block.operations {
-        match operation.opcode {
-            Opcode::MulF => {
-                let factors = [operation.operands[0], operation.operands[1]];
-                products.insert(operation.results[0], (operation.id, operation.results[0], factors));
-            }
-            Opcode::AddF | Opcode::SubF => {
-                let subtraction = operation.opcode == Opcode::SubF;
-                candidates.push((operation.id, subtraction, operation.operands[0], operation.operands[1]));
-            }
-            _ => {}
+        if operation.opcode == Opcode::MulF {
+            products.insert(operation.results[0], [operation.operands[0], operation.operands[1]]);
         }
 
         for operand in &operation.operands {
-            users.entry(*operand).or_default().push(operation.id);
+            uses[operand.0] += 1;
         }
 
         for nested in &operation.blocks {
-            collect_fusions(nested, products, users, candidates);
+            collect_products(nested, products, uses);
         }
     }
 }
@@ -4154,6 +4173,60 @@ mod tests {
                     tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
                 %24 = store_view_tko weak %19, %1[%2] token = %23 : \
                     tile<4xf32>, partition_view<tile=(4), tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
+            "},
+        );
+    }
+
+    #[test]
+    fn test_function_fuse_multiply_add_matrix_products() {
+        let (mut function, _, target, index, _) = views();
+        let zero = function.full(&[2, 2], ScalarType::F32, 0).unwrap();
+        let factor = function.full(&[2, 2], ScalarType::BF16, 0x3f80).unwrap();
+        let [start, end, step] = [0, 3, 1].map(|value| function.scalar(ScalarType::I32, value).unwrap());
+        let matrix = tile(&[2, 2], ScalarType::F32);
+        let arguments = function.begin(&[tile(&[], ScalarType::I32), matrix.clone(), matrix.clone(), matrix]);
+
+        // The shared product must round separately even though both sums update their own carry.
+        let shared = function.matrix_product(factor, factor, &[2, 2], ScalarType::F32).unwrap();
+        let first = function.add(arguments[1], shared).unwrap();
+        let second = function.add(shared, arguments[2]).unwrap();
+
+        // An explicit multiply-accumulate keeps its addend, even when its only use is a loop update.
+        let explicit = function.multiply_matrices(factor, factor, arguments[1]).unwrap();
+        let third = function.add(arguments[3], explicit).unwrap();
+        function.continue_with(&[first, second, third]);
+        let body = function.end();
+
+        let sums = function.repeat(start, end, step, &[zero; 3], body).unwrap();
+        let total = function.add(sums[0], sums[1]).unwrap();
+        let total = function.add(total, sums[2]).unwrap();
+        let result = function.reshape(total, &[4]).unwrap();
+        function.store(target, &[index], result).unwrap();
+
+        assert_eq!(
+            finished(function),
+            indoc! {"
+                %4 = make_token : token
+                %5 = constant <f32: 0.0> : tile<2x2xf32>
+                %6 = constant <bf16: 1.0> : tile<2x2xbf16>
+                %7 = constant <i32: 0> : tile<i32>
+                %8 = constant <i32: 3> : tile<i32>
+                %9 = constant <i32: 1> : tile<i32>
+                %10 = constant <f32: 0.0> : tile<2x2xf32>
+                %11 = mmaf %6, %6, %10 : tile<2x2xbf16>, tile<2x2xbf16>, tile<2x2xf32>
+                %20, %21, %22 = for %12 in (%7 to %8, step %9) : tile<i32> iter_values(%13 = %5, %14 = %5, %15 = %5) \
+                    -> (tile<2x2xf32>, tile<2x2xf32>, tile<2x2xf32>) {
+                  %16 = addf %13, %11 : tile<2x2xf32>
+                  %17 = addf %11, %14 : tile<2x2xf32>
+                  %18 = mmaf %6, %6, %13 : tile<2x2xbf16>, tile<2x2xbf16>, tile<2x2xf32>
+                  %19 = addf %15, %18 : tile<2x2xf32>
+                  continue %16, %17, %19 : tile<2x2xf32>, tile<2x2xf32>, tile<2x2xf32>
+                }
+                %23 = addf %20, %21 : tile<2x2xf32>
+                %24 = addf %23, %22 : tile<2x2xf32>
+                %25 = reshape %24 : tile<2x2xf32> -> tile<4xf32>
+                %26 = store_view_tko weak %25, %1[%2] token = %4 : tile<4xf32>, partition_view<tile=(4), \
+                    tensor_view<?xf32, strides=[1]>>, tile<i32> -> token
             "},
         );
     }

@@ -954,7 +954,7 @@ impl Session {
         let resources = self.runtimes().prepare(
             invocation.runtime_requirements(),
             invocation.mesh(),
-            invocation.kernel_runtime(),
+            invocation.kernel_runtimes(),
         )?;
 
         let boundary_mapping = invocation.boundary_mapping();

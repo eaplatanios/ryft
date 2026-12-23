@@ -50,8 +50,9 @@ pub trait KernelRead<V> {
     /// Returns the Boolean mask of valid elements in this view of the current window.
     fn window_mask(&self) -> Result<V, ProgramError>;
 
-    /// Loads a tile with the shape and padding declared by the caller. Each index is a non-negative rank-0 integer
-    /// array counting tiles along one axis. A tile view without padding only supports stores.
+    /// Loads a tile with the shape and optional padding declared by the caller. Each index is a non-negative rank-0
+    /// integer array counting tiles along one axis. Without padding, every index must select a complete tile. With or
+    /// without padding, verification rejects a source view that includes padding from a masked parameter window.
     fn tile_load(&self, indices: &[V]) -> Result<V, ProgramError>;
 }
 
@@ -263,11 +264,12 @@ where
 
     #[inline]
     fn tile_load(&self, indices: &[ArrayTracer<C>]) -> Result<ArrayTracer<C>, ProgramError> {
-        let Some((shape, Some(padding))) = &self.tile else {
-            return Err(TypeError::invalid("kernel helper tile loads require a padded tile view").into());
+        let Some((shape, padding)) = &self.tile else {
+            return Err(TypeError::invalid("kernel helper tile loads require a tile view").into());
         };
         let indices = indices.iter().map(|index| self.array(index)).collect::<Result<Vec<_>, _>>()?;
-        kernel_input(self.context, self.context.tile_load(&self.view, shape.clone(), &indices, Padding(padding))?)
+        let padding = padding.as_ref().map(Padding);
+        kernel_input(self.context, self.context.tile_load(&self.view, shape.clone(), &indices, padding)?)
     }
 }
 
@@ -511,6 +513,10 @@ mod tests {
         let mut handle = KernelReference::new(&context, &vector, BoundaryPolicy::InBounds, true).unwrap();
         let value = kernel_input(&context, context.input(ArrayType::new_static(DataType::I32, [3]).into())).unwrap();
         assert_eq!(
+            handle.tile_load(&[]).map(|_| ()),
+            Err(ProgramError::Type(TypeError::invalid("kernel helper tile loads require a tile view"))),
+        );
+        assert_eq!(
             handle.tile_store(&[], &value),
             Err(ProgramError::Type(TypeError::invalid("kernel helper tile stores require a tile view"))),
         );
@@ -519,10 +525,6 @@ mod tests {
         let expected = Err(ProgramError::Type(TypeError::invalid("kernel helper tile views require a tile access")));
         assert_eq!(tiles.load().map(|_| ()), expected);
         assert_eq!(tiles.store(&value), expected);
-        assert_eq!(
-            tiles.tile_load(&[]).map(|_| ()),
-            Err(ProgramError::Type(TypeError::invalid("kernel helper tile loads require a padded tile view"))),
-        );
         assert!(context.builder().borrow().instructions().is_empty());
     }
 
@@ -648,7 +650,10 @@ mod tests {
     #[test]
     fn test_kernel_reference_tile_load() {
         let operation = copy_call(ArrayType::new_static(DataType::I32, [2]));
-        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+        let input = Array::vector(vec![4i32, 6]).unwrap();
+
+        // The selected slice only contains the first element of the requested tile.
+        let definition: KernelDefinition = KernelDefinition::trace(operation.clone(), |(references, _)| {
             let context = references[0].context();
             let slice = references[0].slice_ranges(&[Some(1..2)])?;
             let source =
@@ -658,8 +663,19 @@ mod tests {
         })
         .unwrap();
 
-        let input = Array::vector(vec![4i32, 6]).unwrap();
-        assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::vector(vec![6i32, -3]).unwrap()]));
+        assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![Array::vector(vec![6i32, -3]).unwrap()]));
+
+        // Without padding, index zero selects the only complete tile of the same input.
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+            let context = references[0].context();
+            let source = KernelReference::new(context, &references[0], BoundaryPolicy::InBounds, false)?
+                .tiles([2], None::<i32>)?;
+            let zero = kernel_input(context, context.lift(ArrayIrValue::Array(Array::scalar(0i32)?))?)?;
+            references[1].write(source.tile_load(&[zero])?.value())
+        })
+        .unwrap();
+
+        assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
 
     #[test]
@@ -693,7 +709,7 @@ mod tests {
         let forged = ProjectedValue::new(value.into_value(), ArrayType::scalar(DataType::F32));
         assert_eq!(
             target.store(&forged),
-            Err(ProgramError::Type(TypeError::invalid("kernel helper result type does not match its staged array"))),
+            Err(ProgramError::Type(TypeError::invalid("kernel helper result type does not match its staged value"))),
         );
         assert!(context.builder().borrow().instructions().is_empty());
     }

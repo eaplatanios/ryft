@@ -39,7 +39,7 @@ use crate::collectives::{
 };
 use crate::drivers::{CudaDriver, CudaDriverApi, CudaKernelLoadError, CudaLoadedKernel, CudaUnloadError};
 use crate::ffi::{CUctx_st, CUevent_st, CUstream_st, CollectiveApi, EVENT_DISABLE_TIMING, NOT_READY, VirtualMemoryApi};
-use crate::kernels::cutile::{CompiledPeerKernel, PEER_PARAMETER_ALIGNMENT, PtxTensorMap};
+use crate::kernels::cutile::{CompiledPeerKernel, PARAMETER_ALIGNMENT, PtxTensorMap};
 use crate::launches::CudaLaunchParameters;
 use crate::{
     CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaKernelParameterBinding, CudaStream, CudaVersion, Error,
@@ -469,7 +469,7 @@ impl Group {
             for rank in &self.ranks {
                 for (position, address) in rank.addresses.iter().enumerate() {
                     let flag = position >= parameters.len() && (position - parameters.len()) % 4 >= 2;
-                    let alignment = if flag { 4 } else { PEER_PARAMETER_ALIGNMENT };
+                    let alignment = if flag { 4 } else { PARAMETER_ALIGNMENT };
                     if !address.is_multiple_of(alignment) {
                         return Err(Error::internal("CUDA returned a misaligned peer kernel allocation"));
                     }

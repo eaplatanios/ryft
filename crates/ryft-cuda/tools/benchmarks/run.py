@@ -47,7 +47,7 @@ def prepare(workspace, baseline):
     if count != 1:
         raise ValueError("unexpected workspace membership declaration")
 
-    # The benchmark inherits ryft, whose optional compiler features need the full dependency table.
+    # The private copy of ryft needs the full dependency table for its optional compiler features.
     (workspace / "Cargo.toml").write_text(root)
 
     # Compare launchers with one compiler. Both copies validate the manifest against its source digest.

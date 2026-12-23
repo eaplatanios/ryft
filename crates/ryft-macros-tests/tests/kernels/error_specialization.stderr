@@ -68,7 +68,7 @@ error: kernel loops require an unlabeled half-open range
 85 | |     }
    | |_____^
 
-error: unrolled kernel indices require `scalar::<T>(index)` as staged values
+error: unrolled kernel indices are only staged in dimension arithmetic and tile indices, so use `scalar::<T>(index)` in array arithmetic
   --> tests/kernels/error_specialization.rs:92:22
    |
 92 |         output.store(i);
@@ -80,19 +80,19 @@ error: kernel locals cannot shadow an existing binding
 100 |         let i = 1;
     |             ^
 
-error: only staged arrays can leave a specialized branch or unrolled iteration
+error: only staged arrays and dimensions can leave a specialized branch or unrolled iteration
    --> tests/kernels/error_specialization.rs:110:17
     |
 110 |         value = scratch::<i32>([]);
     |                 ^^^^^^^^^^^^^^^^^^
 
-error: only staged arrays can leave a specialized branch or unrolled iteration
+error: only staged arrays and dimensions can leave a specialized branch or unrolled iteration
    --> tests/kernels/error_specialization.rs:121:38
     |
 121 |     let value = if true { 0 } else { input.copy_to(output) };
     |                                      ^^^^^^^^^^^^^^^^^^^^^
 
-error: only staged arrays can leave a specialized branch or unrolled iteration
+error: only staged arrays and dimensions can leave a specialized branch or unrolled iteration
    --> tests/kernels/error_specialization.rs:131:27
     |
 131 |     let value = if true { input } else { input.load() };

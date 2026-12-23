@@ -320,7 +320,8 @@ impl CudaKernelLauncher {
     /// Returns an error if the launcher has been shut down, the stream in `launch` does not belong to the current
     /// context or is capturing, `artifact` is incompatible with the device, `launch` arguments are invalid, cache
     /// capacity is unavailable, or the driver reports a failure. Input snapshots require stream-ordered device
-    /// allocation. A failed copy prevents submission of the corresponding kernel and any remaining sections.
+    /// allocation and support [pointer alignment](CudaKernelArtifact::pointer_alignment) up to 256 bytes.
+    /// A failed copy prevents submission of the corresponding kernel and any remaining sections.
     /// [`Error::Submission`] means at least one kernel may have been enqueued and retrying could repeat writes.
     ///
     /// # Safety
@@ -329,6 +330,8 @@ impl CudaKernelLauncher {
     /// actual signature exactly, including parameter count, sizes, and representations. Artifact and launch validation
     /// cannot prove this correspondence or the memory safety of executable device code. Every argument must satisfy the
     /// kernel's requirements for allocation bounds, alignment, access permissions, aliasing, and cross-stream ordering.
+    /// The launcher checks addresses against the alignment that the artifact declares.
+    ///
     /// For automatically split maps, use the compiler's artifact and a single virtual mapping of any shared bytes.
     /// Distinct addresses for the same physical storage can hide overlap. Prevent concurrent submissions from inserting
     /// conflicting work on this stream throughout all copies and sections. Keep all asynchronously accessed resources

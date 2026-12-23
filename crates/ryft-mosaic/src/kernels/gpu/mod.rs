@@ -15,10 +15,10 @@
 //!
 //! # Execution Model
 //!
-//! A logical program runs in one CUDA thread block or a cluster of two blocks. Threads in a block share storage and
-//! divide tile elements among themselves. Uniform control flow keeps every thread participating in the same barriers.
-//! Clusters replicate local arrays and synchronize with cluster barriers. One block performs ordinary global writes.
-//! For a direct tensor memory store, each block writes its own rows.
+//! A logical program normally runs in one CUDA thread block or a cluster of two blocks. Threads in a block share
+//! storage and divide tile elements among themselves. Uniform control flow keeps every thread participating in the same
+//! barriers. Clusters replicate local arrays and synchronize with cluster barriers. One block performs ordinary global
+//! writes. For a direct tensor memory store, each block writes its own rows.
 //!
 //! Portable dot products use scalar accumulation by default. Compiler options or GPU extensions select native tensor
 //! core instructions. Exponential and reciprocal square root accept default and highest accuracy. Admission rejects
@@ -27,7 +27,8 @@
 //! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and compiler
 //! selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper calls. Use
 //! [`tmem_matmul_sum`] for a fixed series of products or [`with_tmem_accumulator`] to stage custom work between them.
-//! Native tensor memory operations require the entry region.
+//! Native tensor memory operations can run in the entry region and in bounded loop bodies with a single caller. The
+//! compiler rejects them in loop predicates and conditional branches.
 //!
 //! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an `F32` scalar to a naturally
 //! aligned global `F32` scalar. Declare `total` as an in-bounds read-write parameter and access it only through
@@ -36,8 +37,9 @@
 //!
 //! # Native Instruction Selection
 //!
-//! [`Options::with_mma`] selects [`Mma::Wgmma`] for compatible portable dot and scaled dot operations. The latter
-//! requires `BF16` matrices and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
+//! [`Options::with_mma`] selects [`Mma::Tmem`] for portable matrix products on Blackwell or [`Mma::Wgmma`] for
+//! compatible portable dot and scaled dot operations on Hopper. A portable scaled dot selected for WGMMA requires
+//! `BF16` matrices and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
 //! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
 //! In particular, packed `NVFP4` inputs require their own extension, separate from portable scaled dot operations.
 //!
@@ -47,12 +49,17 @@
 //!   | ----------------- | ------------------ | ----------------- | --------------------------------- |
 //!   | WGMMA             | 9.0                | 128               | `F16`/`BF16`, `F32` accumulation  |
 //!   | `NVFP4` warp MMA  | 12.0, 12.1         | 32                | Packed `E2M1`, `E4M3` scales      |
-//!   | [`TmemOperation`] | 10.0, 10.1, 11.0   | 128               | Tensor memory in one or two CTAs  |
+//!   | Tensor memory     | 10.0, 10.1, 11.0   | 128 or 192        | Two CTAs require 128 threads each |
 //!
 //! Matrix shapes, layouts, and compiler support impose further checks documented on each operation. Family names
 //! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits compute
 //! capability 10.1. CUDA 13.4 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain distinction
 //! before execution.
+//!
+//! With 128 threads all four warps compute and thread zero issues tensor memory products. A single block can use 192
+//! threads to keep the four computation warps separate from the warp issuing matrix instructions and the warp issuing
+//! asynchronous copies. Select this layout with [`Target::with_threads_per_block`]. The whole block still participates
+//! in barriers. Two-block clusters require 128 threads per block.
 //!
 //! # Asynchronous Copies
 //!
@@ -60,8 +67,8 @@
 //! memory with checked descriptor geometry. Up to two TMA copies to distinct scratch allocations may overlap. Wait on
 //! their tokens in either order. Each wait publishes only its own transfer.
 //!
-//! With ordinary global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each thread to
-//! one through eight committed groups. The default is one. Issue two copies to distinct scratch allocations before the
+//! With explicit global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each thread to one
+//! through eight committed groups. The default is one. Issue two copies to distinct scratch allocations before the
 //! first wait and select depth two to overlap the second transfer with use of the first result. Each wait publishes its
 //! completed prefix to the block. The remaining copies still reserve their destinations. Static source windows support
 //! 4- and 8-byte elements, plus aligned `F16` or `BF16` pairs with scalar cleanup of a final unpaired element.
@@ -72,17 +79,56 @@
 //! The compiler provides 16-byte alignment even when the buffer requests less. This requires one block per cluster,
 //! a body without nested regions or extensions, ordinary copies and scalar dot lowering.
 //!
+//! Request two or more [pipeline stages](KernelSchedule::with_pipeline_stages) to prefetch tiles across iterations. In
+//! a counted loop or a bounded loop with a runtime limit, the compiler can issue `cp.async` ahead of time for complete,
+//! aligned tiles of read-only inputs. The loop must run directly in the entry region with one block per cluster. Each
+//! such load reserves one shared tile per stage, up to eight stages or the loop's iteration bound, whichever is
+//! smaller. When the tiles are contiguous and the barriers fit, a single thread can issue large transfers with
+//! `cp.async.bulk`. Each stage has its own completion barrier. A load indexed by a running sum stays in its own
+//! iteration. The [compiler report](KernelCompiler::report) identifies the copy mechanism for each load.
+//!
 //! # Matrix Resources
 //!
 //! Shared operand packing, barrier slots and alignment gaps contribute to the conservative shared memory bound.
 //! WGMMA uses [`KernelSchedule::pipeline_stages`] to bound the number of outstanding groups between one and eight.
-//! Each group contracts 16 elements, so the compiler reports at most as many stages as the longest product can use.
+//! Each group contracts 16 elements. The compiler reports the largest depth used by any product or loop copy.
 //!
-//! Release tensor memory references after committing and waiting for their tokens. Physical widths, including
-//! rounded scale storage, cannot increase within a block, even across releases. A repeated sequential grid therefore
-//! requires equal widths. For two-block scaled products, each block packs its own 128 rows of left scales and all
-//! right scales. Use separate allocations for the two scale arrays. The compiler checks the communication events
-//! recorded during lowering through [`synchronization`].
+//! With [`Mma::Tmem`] the compiler reserves up to 512 columns across the result, the left-hand side input and any
+//! explicit allocations. It can pack the input in shared memory or split the output channels into smaller products.
+//! [`KernelCompiler::report`] lists the selected input placement and channel count per product. A loop can retain an
+//! invariant left-hand side input and an exclusive sum in tensor memory across products. The predicate must be
+//! independent of the sum. Other products can reuse the remaining columns after each wait.
+//!
+//! With 192 threads and at least two pipeline stages, the compiler can pair two dependent products and keep the sum
+//! resident even when each row rescales it before the addition. The first product needs an invariant left-hand side
+//! input. Both products must read their right-hand side inputs directly from contiguous, aligned tiles. The four
+//! computation warps convert the first result to the second input, one row per thread, preserving reduction order.
+//! A warp skips rescaling only if every factor equals one. It can also skip repeated selections when unsigned bounds
+//! prove the predicate true in every column of every row it owns. The matrix warp can start the next iteration's first
+//! product in a separate set of columns. The report marks `product_pipeline` as applied when it selects this schedule.
+//! The copy warp can fill wholly out-of-bounds tiles with padding. Partial tiles, ordered checks and dependencies
+//! between rows require ordinary lowering.
+//!
+//! A zero-initialized sum can also span several blocks when its full width exceeds the shared memory budget. Each block
+//! computes independent channels of the same logical program, including the original loop limits and checks. The
+//! compiler requires one final store, possibly after normalizing rows and converting the element type. It keeps the
+//! full sum when another operation needs it or the output mapping could assign a column to different blocks across
+//! iterations.
+//!
+//! For explicit accumulation, use [`KernelDefinition::trace`](ryft_kernels::KernelDefinition::trace). Initialize
+//! the accumulator before [`while_loop`](ryft_kernels::KernelContextExtension::while_loop) so that a loop with zero
+//! iterations still has a result. Pass the reference in the loop state and return it unchanged in the same slot. Commit
+//! and wait for each product in the body. Load the final result and release the allocation after the loop. Release any
+//! allocation created in the body before that iteration ends.
+//!
+//! [`TmemOperation::Store`] writes a whole array into an accumulator or a left-hand side input created by
+//! [`TmemOperation::AllocateInput`]. Use [`TmemOperation::MmaFromTmem`] to multiply that input by an ordinary array.
+//! Each physical column holds two `F16` or `BF16` elements per row, with a minimum allocation of 32 columns.
+//!
+//! Physical allocation widths, including rounded scale storage, cannot increase within a block, even across releases.
+//! Allocations repeated by a loop or sequential grid must therefore have equal widths. For two-block scaled products,
+//! each block packs its own 128 rows of left scales and all right scales. Use separate allocations for the two scale
+//! arrays. The compiler checks the communication events recorded during lowering through [`synchronization`].
 
 use std::num::NonZeroUsize;
 
@@ -214,7 +260,7 @@ impl Target {
             compute_capability: (major, minor),
             threads_per_block: 32,
             blocks_per_cluster: 1,
-            maximum_shared_memory_bytes: 48 * 1024,
+            maximum_shared_memory_bytes: DEFAULT_SHARED_MEMORY_BYTES,
         })
     }
 
@@ -248,8 +294,11 @@ impl Target {
         Ok(self)
     }
 
-    /// Sets a capacity which the execution integration must validate against actual device facts.
-    /// A zero capacity is valid and admits only kernels requiring no shared storage.
+    /// Sets the shared memory limit per block. A zero limit admits only kernels requiring no shared storage.
+    ///
+    /// The compiler packs shared buffers into one dynamic allocation, including any padding needed for alignment.
+    /// XLA checks the declared limit against every selected device's opt-in capacity before execution. Devices without
+    /// a reported capacity retain the 48 KiB limit.
     ///
     /// # Errors
     ///
@@ -313,6 +362,11 @@ impl Target {
 pub enum Mma {
     /// Hopper warpgroup matrix multiplication with explicit `F32` accumulation.
     Wgmma,
+
+    /// Blackwell tensor memory for ordinary `F16` or `BF16` matrix multiplication with default precision and explicit
+    /// `F32` accumulation. Each block computes 128 rows. The contraction must be a positive multiple of 16 below 16,384
+    /// and the output width a power of two from 32 through 512. The compiler can split the output across products.
+    Tmem,
 }
 
 /// Instruction selection and resource limits for the Mosaic GPU [`Compiler`].
@@ -350,9 +404,10 @@ impl Options {
         self
     }
 
-    /// Selects a native matrix implementation for portable dot and scaled dot operations. [`Mma::Wgmma`] uses the
-    /// native accumulation order and rounding. The compiler validates the requested target and pipeline depth even
-    /// if no portable dot occurs. Explicit [`GpuOperation::Wgmma`] instructions use WGMMA independently of this option.
+    /// Selects a native matrix implementation for portable dot operations. Both [`Mma::Wgmma`] and [`Mma::Tmem`] use
+    /// native accumulation order and rounding. A tensor memory product can accumulate directly into an exclusive loop
+    /// sum. Only WGMMA supports portable scaled dot operations. Explicit [`GpuOperation`] instructions retain their
+    /// own contracts.
     #[inline]
     pub fn with_mma(mut self, mma: Mma) -> Self {
         self.mma = Some(mma);
@@ -564,9 +619,29 @@ impl KernelCompilerConfiguration for Compiler {
             options.tma = false;
         }
 
-        // These limits constrain admission only and cannot change the generated code of a successful candidate.
+        // Tensor memory products can split their output channels to fit the scratch budget.
         options.maximum_instructions = Options::default().maximum_instructions;
-        self.configuration_key(target, &options, &report.effective_schedule().without_maximum_scratch_bytes())
+
+        let mut schedule = report.effective_schedule();
+        if options.mma != Some(Mma::Tmem) {
+            schedule = schedule.without_maximum_scratch_bytes();
+        }
+
+        // A deeper request can exceed the budget for a complete ring and leave an ordinary pipeline with the same
+        // effective depth as a shallower request that pairs the products.
+        let mut key = self.configuration_key(target, &options, &schedule)?;
+        if report.settings().contains_key("product_pipeline") {
+            key.extend_from_slice(b"; paired products");
+        } else if report
+            .settings()
+            .values()
+            .any(|setting| matches!(setting, KernelSetting::Applied(copy) if copy == "cp.async.bulk"))
+        {
+            // The same ring can fit with or without the transaction barriers required for bulk copies.
+            key.extend_from_slice(b"; cp.async.bulk");
+        }
+
+        Ok(key)
     }
 }
 
@@ -602,9 +677,6 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             .or_else(|| failure.filter(|_| rejected.is_some_and(|operation| options.uses_wgmma(operation))));
 
         let mut effective = effective_schedule(kernel, target, options, schedule, plan.as_ref());
-        if wgmma_failure.is_some() {
-            effective = effective.without_pipeline_stages();
-        }
 
         // Admission enforces the smaller of the device and schedule limits. Reject the schedule only
         // when the kernel exceeds the caller's own limit.
@@ -618,6 +690,21 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             }
             _ => None,
         };
+
+        // The tuner compares keys before admission. If only the ring exceeds device capacity, a failed request must not
+        // hide a serial candidate that fits.
+        let pipeline_failure = if let Some(error @ Error::SharedMemory { .. }) = failure
+            && scratch_failure.is_none()
+            && schedule.pipeline_stages().is_some_and(|stages| stages.get() > 1)
+            && Plan::new(kernel, target, options, &schedule.without_pipeline_stages()).is_ok()
+        {
+            Some(error)
+        } else {
+            wgmma_failure
+        };
+        if pipeline_failure.is_some() {
+            effective = effective.without_pipeline_stages();
+        }
 
         let mut has_portable_dot = false;
         let mut uses_tma = false;
@@ -642,7 +729,11 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                     ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
                 )) => {
                     has_portable_dot = true;
-                    Some(KernelSetting::Applied(if options.mma().is_some() { "WGMMA" } else { "scalar dot" }.into()))
+                    Some(KernelSetting::Applied(match options.mma() {
+                        None => "scalar dot".into(),
+                        Some(Mma::Wgmma) => "WGMMA".into(),
+                        Some(Mma::Tmem) => plan.as_ref().ok()?.product_description(id),
+                    }))
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
                     if prefetches.is_some_and(|reads| {
@@ -651,6 +742,19 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                     }) =>
                 {
                     Some(KernelSetting::Applied("cp.async".into()))
+                }
+                KernelOperation::TileLoad(_) => {
+                    let plan = plan.as_ref().ok()?;
+                    if plan.pipelines_load(id)? {
+                        return Some(KernelSetting::Applied(plan.pipeline_copy(id, target).into()));
+                    }
+
+                    let location =
+                        KernelInstructionLocation::new(id, body.instruction(id).unwrap().provenance().clone());
+                    Some(KernelSetting::Emulated {
+                        requested: "cp.async".into(),
+                        effective: format!("ordinary tile load at {location}"),
+                    })
                 }
                 KernelOperation::AsyncCopy(_) if options.tma() => {
                     uses_tma = true;
@@ -667,6 +771,10 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 _ => None,
             }
         });
+
+        if plan.as_ref().is_ok_and(|plan| plan.pairs_products()) {
+            report = report.with_setting("product_pipeline", KernelSetting::Applied("tcgen05".into()));
+        }
 
         if let Some(error @ Error::ProducerWarps { requested }) = failure {
             report = report.with_setting(
@@ -689,7 +797,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         }
 
         if let Some(stages) = schedule.pipeline_stages()
-            && let Some(error) = wgmma_failure
+            && let Some(error) = pipeline_failure
         {
             report = report.with_setting(
                 "pipeline_stages",
@@ -697,14 +805,29 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             );
         }
 
-        if options.mma().is_some() {
-            let choice = match wgmma_failure {
-                Some(error) if invalid_mma.is_some() || matches!(rejected, Some(KernelOperation::Portable(_))) => {
-                    KernelSetting::Rejected { requested: "WGMMA".into(), reason: error.to_string() }
-                }
-                _ if has_portable_dot => KernelSetting::Applied("WGMMA".into()),
-                _ => KernelSetting::Ignored("WGMMA".into()),
+        if let Some(mma) = options.mma() {
+            let (name, error) = match mma {
+                Mma::Wgmma => ("WGMMA", wgmma_failure),
+                Mma::Tmem => ("tcgen05", failure),
             };
+
+            let choice = match error {
+                Some(error)
+                    if invalid_mma.is_some()
+                        || matches!(
+                            rejected,
+                            Some(KernelOperation::Portable(ArrayIrOperation::Array(
+                                ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_)
+                            )))
+                        )
+                        || has_portable_dot && matches!(error, Error::SharedMemory { .. }) =>
+                {
+                    KernelSetting::Rejected { requested: name.into(), reason: error.to_string() }
+                }
+                _ if has_portable_dot => KernelSetting::Applied(name.into()),
+                _ => KernelSetting::Ignored(name.into()),
+            };
+
             report = report.with_setting("mma", choice);
         }
 
@@ -792,6 +915,12 @@ const WGMMA_MAXIMUM_STAGES: usize = 8;
 /// Maximum number of committed `cp.async` groups pending in one thread.
 const MAXIMUM_COPY_GROUPS: usize = 8;
 
+/// Four computation warps, one matrix issue warp and one copy warp.
+const SPECIALIZED_THREADS: u32 = 192;
+
+/// Maximum shared memory per block in bytes for a launch without shared memory opt-in.
+pub(crate) const DEFAULT_SHARED_MEMORY_BYTES: usize = 48 * 1024;
+
 /// Version of the Mosaic GPU compiler configuration key. It stays at 1 until the first release of this crate.
 /// The lowering and analysis digests distinguish development builds that use the same schema.
 const COMPILER_SCHEMA_VERSION: u32 = 1;
@@ -804,16 +933,27 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/mod.rs"),
     include_str!("lowering/arrays.rs"),
     include_str!("lowering/dimensions.rs"),
+    include_str!("lowering/epilogue.rs"),
     include_str!("lowering/memory.rs"),
     include_str!("lowering/mma.rs"),
     include_str!("lowering/module.rs"),
     include_str!("lowering/nvfp4.rs"),
+    include_str!("lowering/pipeline.rs"),
+    include_str!("lowering/placement.rs"),
+    include_str!("lowering/products.rs"),
+    include_str!("lowering/rows.rs"),
+    include_str!("lowering/tiles.rs"),
     include_str!("lowering/tmem.rs"),
     include_str!("lowering/validation.rs"),
     include_str!("operations.rs"),
     include_str!("synchronization.rs"),
     include_str!("tmem.rs"),
 );
+
+/// Returns the thread issuing tensor memory products in the first block of a cluster.
+fn tensor_issuer(participants: u32) -> u32 {
+    if participants == SPECIALIZED_THREADS { 128 } else { 0 }
+}
 
 /// Bounds pipeline and copy depth by the largest number of groups that can be outstanding in this kernel.
 fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
@@ -824,7 +964,7 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
     plan: Result<&Plan, &Error>,
 ) -> KernelSchedule {
     let body = kernel.definition().body();
-    let mut maximum_stages = 0;
+    let mut maximum_stages = plan.map_or(0, Plan::pipeline_stages);
 
     // Matrix prefetches issue in pairs between native operations, which drain all earlier groups.
     let prefetch = plan.is_ok_and(|plan| !plan.prefetches().is_empty());
@@ -864,7 +1004,9 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
     }
 
     let mut effective = schedule.without_pipeline_stages().without_buffering_depth().without_persistent_workers();
-    if !prefetch {
+    if plan.is_ok_and(|plan| plan.specialized(target) && (maximum_groups > 0 || plan.pipeline_stages() > 0)) {
+        effective = effective.with_producer_warps(NonZeroUsize::MIN);
+    } else if !prefetch {
         effective = effective.without_producer_warps();
     }
 
@@ -949,6 +1091,71 @@ pub(crate) mod tests {
             &ArrayType::new_static(DataType::F8E4M3FN, [8, 4]),
             &ArrayType::new_static(DataType::F32, [16, 8]),
             &ArrayType::scalar(DataType::F32),
+        )
+        .unwrap()
+    }
+
+    /// Loads packed tiles in reverse product order. Multiple windows also carry a scale for each row.
+    #[kernel(crate = "ryft_kernels")]
+    fn projection<const AXIS: usize, const WIDTH: usize, const WINDOWS: usize>(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] projections: &Array,
+        #[input(data_type = BF16, rank = 2)] weights: &Array,
+        #[input(data_type = U32, rank = 0)] limit: &Array,
+        #[output(data_type = F32, shape = [128, weights.shape()[1] / WIDTH])] output: &mut Array,
+    ) {
+        let matrix = left.load();
+        let first = projections.tiles([1, projections.shape()[1]]).pad(0.0);
+        let second = weights.tiles([1, weights.shape()[1]]).pad(0.0);
+        let end = limit.load();
+        let mut total = full::<f32>([128, weights.shape()[1] / WIDTH], 3.0);
+        #[specialize]
+        let mut scale = if WINDOWS > 1 { ones::<f32>([128, 1]) } else { ones::<f32>([]) };
+
+        #[unroll]
+        for _window in 0..WINDOWS {
+            let mut index = 0u32;
+            #[bound(3)]
+            while index < end {
+                let weight = second
+                    .load([index, 0u32])
+                    .reshape([weights.shape()[1] / WIDTH / 8, WIDTH / 8, 8, 8])
+                    .transpose([1, 2, 0, 3])
+                    .reshape([WIDTH, weights.shape()[1] / WIDTH]);
+                let projection = first
+                    .load([index, 0u32])
+                    .reshape([WIDTH / 8, left.shape()[1] / 8, 8, 8])
+                    .transpose([1, 2, 0, 3])
+                    .reshape([left.shape()[1], WIDTH]);
+                let values = matrix.dot::<f32>(projection);
+                let peak = values.reduce_max_keep_dims([AXIS]);
+                let shifted = (values - peak) as bf16;
+                #[specialize]
+                if WINDOWS > 1 {
+                    total = total * scale + shifted.dot::<f32>(weight);
+                    scale += peak;
+                } else {
+                    total += shifted.dot::<f32>(weight);
+                }
+                index += 1u32;
+            }
+        }
+
+        #[specialize]
+        let result = if WINDOWS > 1 { total / scale } else { total };
+        output.store(result);
+    }
+
+    /// Varies the two contraction dimensions and the output width independently.
+    pub(super) fn projection_definition<const AXIS: usize, const WIDTH: usize, const WINDOWS: usize>(
+        contraction: usize,
+        channels: usize,
+    ) -> KernelDefinition {
+        projection::definition::<AXIS, WIDTH, WINDOWS>(
+            &ArrayType::new_static(DataType::BF16, [128, contraction]),
+            &ArrayType::new_static(DataType::BF16, [3, contraction * WIDTH]),
+            &ArrayType::new_static(DataType::BF16, [3, WIDTH * channels]),
+            &ArrayType::scalar(DataType::U32),
         )
         .unwrap()
     }
@@ -1403,6 +1610,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_compiler_code_generation_key_product_pipeline() {
+        let rows = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = rows.verify().unwrap();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+
+        // A request deeper than the loop uses the same code as the effective schedule.
+        let effective = report.effective_schedule();
+        let clipped = Compiler.report(&kernel, &target, &options, &effective);
+        assert_eq!(Compiler.code_generation_key(&target, &options, &clipped).unwrap(), key);
+
+        // A reduction across rows prevents pairing even when the two schedules have identical settings.
+        let columns = projection_definition::<0, 32, 1>(32, 32);
+        let unpaired = Compiler.report(&columns.verify().unwrap(), &target, &options, &schedule);
+        assert_eq!(unpaired.effective_schedule(), effective);
+        assert_ne!(Compiler.code_generation_key(&target, &options, &unpaired).unwrap(), key);
+    }
+
+    #[test]
     fn test_compiler_report() {
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let kernel = definition.verify().unwrap();
@@ -1421,21 +1655,21 @@ pub(crate) mod tests {
         assert_eq!(report.require_applied("maximum_scratch_bytes"), Ok(()));
 
         // A smaller device limit can prevent admission even when the requested budget fits the kernel.
-        let limited = target.clone().with_maximum_shared_memory_bytes(15).unwrap();
+        let limited = target.clone().with_maximum_shared_memory_bytes(3).unwrap();
         let report = Compiler.report(&kernel, &limited, &options, &schedule);
         assert_eq!(report.require_applied("maximum_scratch_bytes"), Ok(()));
         assert!(matches!(
             Compiler.admit(&kernel, &limited, &options, &schedule),
-            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 16, maximum: 15 })),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 4, maximum: 3 })),
         ));
 
-        let too_small = schedule.with_maximum_scratch_bytes(15);
+        let too_small = schedule.with_maximum_scratch_bytes(3);
         let report = Compiler.report(&kernel, &target, &options, &too_small);
         assert_eq!(
             report.settings()["maximum_scratch_bytes"],
             KernelSetting::Rejected {
-                requested: "15".into(),
-                reason: "Mosaic GPU requires 16 shared memory bytes, exceeding the limit 15".into(),
+                requested: "3".into(),
+                reason: "Mosaic GPU requires 4 shared memory bytes, exceeding the limit 3".into(),
             },
         );
         assert_eq!(report.tuning_key(vec![1]), None);
@@ -1543,6 +1777,125 @@ pub(crate) mod tests {
         );
         assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Rejected { requested: "1".into(), reason });
         assert_eq!(report.effective_schedule().pipeline_stages(), None);
+    }
+
+    #[test]
+    fn test_compiler_report_loop_copies() {
+        /// The first load uses the loop counter. The second depends on the running sum.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = U32, rank = 2)] source: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = U32, shape = [])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([1, 16]).pad(0u32);
+            let count = limit.load();
+            let mut index = 0u32;
+            let mut total = 0u32;
+            #[bound(3)]
+            while index < count {
+                let direct = tiles.load([index, 0u32]);
+                let dependent = tiles.load([total, 0u32]);
+                total += (direct + dependent).sum([0, 1]);
+                index += 1u32;
+            }
+            output.store(total);
+        }
+
+        let source = ArrayType::new_static(DataType::U32, [3, 16]);
+        let limit = ArrayType::scalar(DataType::U32);
+        let definition = sum::definition(&source, &limit).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.effective_schedule(), schedule);
+        kernel.compile(&Compiler, &target, &options, &schedule).unwrap();
+
+        // Preserve the source location of the second load even though the loop uses all three stages.
+        let loads = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .enumerate()
+            .filter(|(_, (_, instruction))| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+            .collect::<Vec<_>>();
+        let [(first, _), (second, (id, load))] = loads.as_slice() else { panic!("expected two tile loads") };
+        let location = KernelInstructionLocation::new(*id, load.provenance().clone());
+        assert!(!location.provenance().is_unknown());
+        assert_eq!(report.settings()[&format!("instruction[{first}]")], KernelSetting::Applied("cp.async".into()));
+        assert_eq!(
+            report.settings()[&format!("instruction[{second}]")],
+            KernelSetting::Emulated {
+                requested: "cp.async".into(),
+                effective: format!("ordinary tile load at {location}"),
+            },
+        );
+
+        // A deeper request cannot change the code once the ring covers the entire loop.
+        let deeper = schedule.with_pipeline_stages(NonZeroUsize::new(9).unwrap());
+        let deeper = Compiler.report(&kernel, &target, &options, &deeper);
+        let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+        assert_eq!(deeper.effective_schedule(), schedule);
+        assert_eq!(Compiler.code_generation_key(&target, &options, &deeper).unwrap(), key);
+
+        let serial = schedule.with_pipeline_stages(NonZeroUsize::MIN);
+        let baseline = Compiler.report(&kernel, &target, &options, &serial);
+        assert_eq!(baseline.effective_schedule(), KernelSchedule::new());
+        assert_ne!(Compiler.code_generation_key(&target, &options, &baseline).unwrap(), key);
+
+        // A failed ring allocation must not share the serial trial's tuning key.
+        let bytes = kernel.compile(&Compiler, &target, &options, &serial).unwrap().shared_memory_bytes();
+        let limited = target.with_maximum_shared_memory_bytes(bytes).unwrap();
+        let report = Compiler.report(&kernel, &limited, &options, &schedule);
+        let error = Compiler.admit(&kernel, &limited, &options, &schedule).unwrap_err();
+        assert_eq!(
+            report.settings()["pipeline_stages"],
+            KernelSetting::Rejected { requested: "3".into(), reason: error.to_string() },
+        );
+        assert_eq!(report.tuning_key(vec![1]), None);
+    }
+
+    #[test]
+    fn test_compiler_report_conditional_loop_copy() {
+        /// Reads only the tiles selected by a runtime condition.
+        #[kernel(crate = "ryft_kernels")]
+        fn selected(
+            #[input(data_type = I32, rank = 1)] source: &Array,
+            #[input(data_type = U32, rank = 1)] conditions: &Array,
+            #[inout(data_type = I32, rank = 1)] output: &mut Array,
+        ) {
+            let flags = conditions.tiles([1]).pad(0u32);
+            let mut index = 0u32;
+            #[bound(3)]
+            while flags.load([index]).sum([0]) > 0u32 {
+                let result = if index < 2u32 {
+                    let tiles = source.tiles([4]).pad(0);
+                    tiles.load([index])
+                } else {
+                    zeros::<i32>([4])
+                };
+                output.store(result);
+                index += 1u32;
+            }
+        }
+
+        let source = ArrayType::new_static(DataType::I32, [12]);
+        let output = ArrayType::new_static(DataType::I32, [4]);
+        let definition = selected::definition(&source, &ArrayType::new_static(DataType::U32, [3]), &output).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
+        assert_eq!(report.effective_schedule(), KernelSchedule::new());
+
+        // Both the predicate and the nested branch retain their original loads.
+        let ordinary = report
+            .settings()
+            .values()
+            .filter(|setting| matches!(setting, KernelSetting::Emulated { requested, .. } if requested == "cp.async"));
+        assert_eq!(ordinary.count(), 2);
     }
 
     #[test]
@@ -1672,6 +2025,70 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_compiler_report_product_pipeline() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.effective_schedule().pipeline_stages(), NonZeroUsize::new(3));
+        assert_eq!(report.effective_schedule().producer_warps(), Some(NonZeroUsize::MIN));
+        assert_eq!(report.settings()["product_pipeline"], KernelSetting::Applied("tcgen05".into()));
+
+        let settings = report.settings();
+        let names = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .enumerate()
+            .filter(|(_, (_, instruction))| {
+                matches!(
+                    instruction.operation(),
+                    KernelOperation::TileLoad(_)
+                        | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_)))
+                )
+            })
+            .map(|(index, _)| format!("instruction[{index}]"))
+            .collect::<Vec<_>>();
+        let [weights, projection, first, second] = names.as_slice() else {
+            panic!("expected two loads and two products")
+        };
+        let bulk = KernelSetting::Applied("cp.async.bulk".into());
+        assert_eq!(settings[weights], bulk);
+        assert_eq!(settings[projection], bulk);
+        assert_eq!(
+            settings[first],
+            KernelSetting::Applied(
+                "tcgen05, paired products, 32 channels alternating between tensor memory columns 32..64 and 64..96"
+                    .into(),
+            ),
+        );
+        assert_eq!(
+            settings[second],
+            KernelSetting::Applied("tcgen05, paired products, resident sum in tensor memory columns 0..32".into()),
+        );
+
+        // Changing only the parameter access leaves the instruction positions unchanged.
+        let writable = definition.with_parameter_access(0, KernelParameterAccess::ReadWrite).unwrap();
+        let report = Compiler.report(&writable.verify().unwrap(), &target, &options, &schedule);
+        assert!(!report.settings().contains_key("product_pipeline"));
+        assert_eq!(
+            report.settings()[first],
+            KernelSetting::Applied(
+                "tcgen05, left in tensor memory, 1 × 32 output channels, \
+                 unpaired (a read-write parameter can change a staged input)"
+                    .into(),
+            ),
+        );
+    }
+
+    #[test]
     fn test_compiler_report_tensor_memory_prefetch() {
         /// Reads the next pair of inputs before waiting on the previous matrix product.
         #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
@@ -1715,6 +2132,15 @@ pub(crate) mod tests {
             Err(KernelCompilationError::Compiler(Error::ProducerWarps { requested: 4 })),
         ));
 
+        // A specialized block has one copy warp regardless of the requested count.
+        let specialized = target.clone().with_threads_per_block(192).unwrap();
+        let report = Compiler.report(&kernel, &specialized, &options, &invalid);
+        assert_eq!(report.effective_schedule().producer_warps(), Some(NonZeroUsize::MIN));
+        assert_eq!(
+            report.settings()["producer_warps"],
+            KernelSetting::Emulated { requested: "4".into(), effective: "1".into() }
+        );
+
         // Eager snapshots have no work for a separate producer warp.
         let eager = tmem_definition();
         let report = Compiler.report(&eager.verify().unwrap(), &target, &options, &invalid);
@@ -1743,7 +2169,7 @@ pub(crate) mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
-        // One `U32` tile uses a single shared allocation. The first extra element rounds up to the next 16 bytes.
+        // One `U32` tile needs no padding on either side of the default limit.
         let below = copy_definition(ArrayType::new_static(DataType::U32, [12_284]));
         let kernel = below.verify().unwrap();
         assert_eq!(Compiler.compile(&kernel, &target, &options, &schedule).unwrap().shared_memory_bytes(), 49_136);
@@ -1760,7 +2186,7 @@ pub(crate) mod tests {
         let kernel = above.verify().unwrap();
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &schedule),
-            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 49_168, maximum: 49_152 })),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 49_156, maximum: 49_152 })),
         ));
     }
 
@@ -1799,7 +2225,7 @@ pub(crate) mod tests {
         let compiled = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(compiled.buffer_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
         assert_eq!(compiled.parameter_slots(), &[1]);
-        assert_eq!(compiled.shared_memory_bytes(), 16);
+        assert_eq!(compiled.shared_memory_bytes(), 4);
         assert_eq!(compiled.target(), &target);
         assert_eq!(compiled.hash(), &<[u8; 32]>::from(Sha256::digest(compiled.module())));
 
@@ -1827,10 +2253,10 @@ pub(crate) mod tests {
         let target = Target::new(9, 0).unwrap();
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
-        let schedule = KernelSchedule::default().with_maximum_scratch_bytes(15);
+        let schedule = KernelSchedule::default().with_maximum_scratch_bytes(3);
         assert!(matches!(
             Compiler.compile(&verified, &target, &Options::default(), &schedule),
-            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 16, maximum: 15 })),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 4, maximum: 3 })),
         ));
 
         let (blackwell, wgmma) = (Target::new(12, 1).unwrap(), Options::default().with_mma(Mma::Wgmma));

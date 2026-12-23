@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Random draws, key splitting and folding now consume a `RandomState`. Pass the returned state to the next draw or
   explicitly clone the input to replay it. Dropout, attention and stochastic gradient rounding also take owned states.
   Existing generator arrays can be wrapped with `RandomState::new`. The key and counter layout is unchanged.
+- Eager `ArrayReference` accesses now combine nested views into one slice when placement permits. Reads then copy only
+  the selected elements, and partial writes copy the root once. Dense slices copy contiguous ranges in bulk. Whole
+  slices and complete replacements share storage when their types match.
 
 ## [0.0.4] - 2026-12-21
 

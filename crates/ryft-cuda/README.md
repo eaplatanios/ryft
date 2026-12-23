@@ -518,9 +518,15 @@ order conflicting accesses across blocks.
 
 #### Tuning the Launch
 
-Dense row-major storage has no internal element aliases. Ordinary local Tile IR programs assume one-byte address
-alignment. CUDA Tile uses launch block dimensions `(1,1,1)`. The assembler chooses the physical thread allocation,
-optionally guided by `Options::with_worker_warps` and `Options::with_occupancy`.
+Dense row-major storage has no internal element aliases. Every Tile IR program assumes that its arrays start at
+multiples of 16 bytes, because the assembler only copies tiles in bulk from and to aligned arrays. Buffers from XLA and
+CUDA allocations qualify. Direct launches and command buffers return an error for any other pointer, so copy a subview
+that starts at an arbitrary element to an aligned allocation first.
+
+CUDA Tile uses launch block dimensions `(1,1,1)`. The assembler chooses the physical thread allocation, optionally
+guided by `Options::with_worker_warps` and `Options::with_occupancy`. Use `Options::with_remarks(true)` to keep its
+optimization remarks, and read them with `CompiledKernel::remarks` to learn which tiles it copies in bulk and which
+instructions compute the matrix products.
 
 Use `Options::with_static_shapes(true)` to encode the verified dimensions directly in tensor views. The physical
 argument list stays the same. Use `Options::with_cluster_size(Some(2))` to request two cooperating thread blocks per
@@ -566,6 +572,9 @@ before the shard offset.
 Before calling unsafe `PtxKernel::bind` for local execution or `PtxKernel::bind_peer` for a peer definition, check the
 implementation against the entire kernel definition. A matching signature alone cannot establish that the implementation
 respects the declared ABI, memory accesses, alignment, synchronization and numerical semantics for every admitted input.
+If the entry assumes aligned pointers, declare the alignment with `CudaKernelArtifact::with_pointer_alignment` before
+binding, so that launches check it. If the launcher must copy an overlapping input, its temporary storage supports
+alignments up to 256 bytes.
 
 Pass the binding to `Options::with_ptx`. Keep Tile IR as a separate candidate for qualification and tuning in case the
 device lacks the required instructions or another schedule performs better. To restore the native artifact, pass the
@@ -588,12 +597,17 @@ publishes no artifact. Manifest validation is portable.
 
 ### Portable Subset
 
-Admission checks the verified kernel and its operation and target capability contracts before starting the compiler. An
-[unsupported operation][diagnostics] can identify the failing instruction and its source, including calls to inline
+Admission checks the verified kernel and its operation and target capability contracts before starting the compiler.
+An [unsupported operation][diagnostics] can identify the failing instruction and its source, including calls to inline
 helpers. Parameters require non-empty, unsharded, static dense device arrays. An empty launch grid is valid.
-Intermediate values may carry local manual sharding. Default `f32` dot precision permits TensorFloat-32 on GPU under the
-core contract. An addition or subtraction can fuse with a floating-point product when no other live operation uses that
-product. A fused result rounds once, so an intermediate product can avoid overflow or loss of precision.
+Intermediate values may carry local manual sharding. Default `f32` dot precision permits TensorFloat-32 on GPU under
+the core contract. An addition or subtraction can fuse with an elementwise floating-point product when no other live
+operation uses that product. A fused result rounds once, so an intermediate product can avoid overflow or loss of
+precision.
+
+In a loop, `total += left.dot::<f32>(right)` can use the previous total as the matrix accumulator. This lets the
+assembler keep the sum in tensor memory across iterations and can change rounding. A product with another live use or an
+intervening conversion keeps its own accumulator. Scaling the total before the addition also keeps the product separate.
 
 The compiler accepts tiles with up to four axes and 1,048,576 elements after padding. When the grid has no axes, the
 compiler splits eligible maps larger than 4,096 padded elements into blocks of at most 1,024 elements. It fills the
@@ -640,13 +654,17 @@ snapshot at the matching wait. It masks padding and makes no guarantee of hardwa
 scratch views, nested uses or effects beyond structured reference state. It rejects explicit scratch byte budgets
 because the compiler cannot certify its physical allocation.
 
-Tile coordinates use checked scalar dimension conversion. The compiler must prove that every input fits the declared
-bounds. It checks the element type, recognizes a constant or uses a signed `i64` loop counter with constant bounds, a
-strict upper test and a safe unit increment. It also accepts `step * stride + offset` with constant `i64` coefficients
-when the product and sum both fit at each end of the range. The proof accounts for an optional upper clamp after the
+For `while index < limit` with a scalar `U32` index that starts at zero and increases by one, a loop-invariant `U32`
+limit lets cuTile use the smaller of the limit and the iteration bound as the native loop end. The index stays below the
+bound in the body, which can prove that a tile load needs no runtime check.
+
+Tile coordinates use checked scalar dimension conversion. The compiler can prove the bounds from the element type, a
+constant or the range of a loop counter. It also accepts `step * stride + offset` with constant `i64` coefficients when
+the product and sum both fit at each end of the range. The proof accounts for an optional upper clamp after the
 arithmetic. The compiler rejects unproved conversions and standalone assertions because native code cannot reliably
-propagate failure. XLA preserves ordered assertion tokens even for proved conversions. These tokens do not consume CUDA
-kernel arguments.
+propagate failure. With `Options::with_clamped_indices(true)`, it limits an unproved coordinate to its valid range
+instead of rejecting it. An invalid coordinate then selects a different tile without an error. XLA preserves ordered
+assertion tokens even for proved conversions. These tokens do not consume CUDA kernel arguments.
 
 Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
 and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.
@@ -679,7 +697,7 @@ cargo +nightly fmt -p ryft-cuda --check
 ```
 
 To test discovery, assembly and manifest restoration with an installed toolkit on Linux or Windows, run this test. It
-targets `sm_121` and requires no GPU.
+targets `sm_100` and `sm_121`, checks that a matrix product uses bulk copies and the tensor cores, and requires no GPU.
 
 ```sh
 cargo test -p ryft-cuda --features cutile --lib test_compiler_compile_installed_toolchain -- --ignored
@@ -714,14 +732,14 @@ processes. Vary replay order independently, warm up each graph and give each cap
 from the same build to gauge placement effects. Measure ordinary launches with and without live graphs separately, since
 a graph can keep the application's memory pool warm across stream waits.
 
-On the CUDA 13 DGX Spark, select the plugin for the XLA tests and run the [cuTile example][example].
-Set `CUDA_NVCC` to the pinned compiler for the real driver cubin test above.
+On the CUDA 13 DGX Spark, select the plugin before running XLA and cuTile execution tests. Set `CUDA_NVCC` to the pinned
+compiler for the real driver cubin test above. To run the [cuTile example][example], use the same assembler.
 
 ```sh
-RYFT_TEST_EXECUTION_PLATFORM=cuda-13 \
-  cargo test -p ryft-cuda --features cutile,cuda-13 --lib xla::
-RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidia/cu13/bin/tileiras" \
-  cargo run -p ryft --features cutile,cuda-13 --example kernels_cutile
+export RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidia/cu13/bin/tileiras"
+RYFT_TEST_EXECUTION_PLATFORM=cuda-13 RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
+  cargo test -p ryft-cuda --features cutile,cuda-13 --lib -- --test-threads=1
+cargo run -p ryft --features cutile,cuda-13 --example kernels_cutile
 ```
 
 [guide]: https://platanios.ai/ryft/

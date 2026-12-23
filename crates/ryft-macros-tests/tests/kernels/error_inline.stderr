@@ -22,7 +22,7 @@ error: inline kernel functions must be safe and synchronous
 14 | async fn asynchronous(x: &Array) -> Array {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: inline kernel functions require at least one `&Array` input
+error: inline kernel functions require at least one `&Array` or `&Dimension` input
   --> tests/kernels/error_inline.rs:19:4
    |
 19 | fn empty() -> Array {
@@ -40,13 +40,13 @@ error: inline kernel inputs do not accept annotations
 26 |     #[output(data_type = F32, shape = [2])] output: &mut Array,
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: inline kernel inputs must be shared `&Array` borrows
+error: inline kernel inputs must be shared `&Array` or `&Dimension` borrows
   --> tests/kernels/error_inline.rs:27:14
    |
 27 |     mutable: &mut Array,
    |              ^^^^^^^^^^
 
-error: inline kernel inputs must be shared `&Array` borrows
+error: inline kernel inputs must be shared `&Array` or `&Dimension` borrows
   --> tests/kernels/error_inline.rs:28:12
    |
 28 |     owned: Array,
@@ -64,7 +64,7 @@ error: kernel generic parameters cannot shadow kernel parameters or grid axes
 34 | fn collision<__KernelContext: ArrayElement, const N: usize>(N: &Array) -> Array {
    |                                                   ^
 
-error: inline kernel functions require an array result
+error: inline kernel functions require an `Array` or `Dimension` result
   --> tests/kernels/error_inline.rs:39:4
    |
 39 | fn unit(x: &Array) {
@@ -79,7 +79,7 @@ error: inline kernel functions require a trailing expression
 46 | | }
    | |_^
 
-error: inline kernel functions must return `Array` or a flat tuple of arrays
+error: inline kernel functions must return `Array`, `Dimension` or a flat tuple of them
   --> tests/kernels/error_inline.rs:49:25
    |
 49 | fn nested(x: &Array) -> (Array, (Array, Array)) {
@@ -97,13 +97,13 @@ error: expected a tuple of inline kernel results
 60 |     x
    |     ^
 
-error: inline kernel results must be arrays
+error: inline kernel results declared as `Array` must be arrays
   --> tests/kernels/error_inline.rs:66:9
    |
 66 |     (x, storage)
    |         ^^^^^^^
 
-error: inline kernel results must be arrays
+error: inline kernel results declared as `Array` must be arrays
   --> tests/kernels/error_inline.rs:84:5
    |
 84 |     from.copy_to(to)
@@ -126,6 +126,12 @@ error: kernel inline helper paths cannot use reserved `__kernel_` names
    |
 97 | #[kernel(inline, inline_helpers(math::__kernel_scale))]
    |                                       ^^^^^^^^^^^^^^
+
+error: inline kernel results declared as `Array` must be arrays
+   --> tests/kernels/error_inline.rs:119:5
+    |
+119 |     position
+    |     ^^^^^^^^
 
 error[E0271]: type mismatch resolving `<__KernelContext as Domain>::Operation == KernelOperation`
   --> tests/kernels/error_inline.rs:76:19

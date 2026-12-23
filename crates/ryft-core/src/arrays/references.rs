@@ -54,8 +54,10 @@ pub enum ArrayReferenceViewError {
 ///
 /// The path contains only static transforms, so its binding type is [`NoReferenceTransformBinding`]. Reads extract the
 /// elements that the path addresses, whereas mutations reconstruct the root through the same transforms in reverse
-/// order and preserve the values outside the view. [`ArrayReferenceDischarge`] uses the same traversal to express
-/// these accesses as immutable array operations in a context.
+/// order and preserve the values outside the view. When placement permits, eager accesses combine nested views into
+/// one slice of the root. A read then copies only the selected elements. A partial write also copies the root to keep
+/// earlier snapshots unchanged. [`ArrayReferenceDischarge`] uses the same traversal to express these accesses as
+/// immutable array operations in a context.
 ///
 /// The underlying [`Reference`] owns the allocation's identity, lifetime, alias validation, and synchronization. This
 /// handle adds the array-specific transform path and the referent type that it selects, without maintaining allocation
@@ -121,7 +123,7 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
         self.path.is_root().then(|| self.root.downgrade())
     }
 
-    /// Returns the [`ArrayReferenceTransformPath`]that select this handle's elements from its shared root allocation.
+    /// Returns the [`ArrayReferenceTransformPath`] that selects this handle's elements from its shared root allocation.
     /// Note that the returned path is empty for root handles.
     #[inline]
     pub fn path(&self) -> &ArrayReferenceTransformPath<NoReferenceTransformBinding> {
@@ -279,7 +281,7 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
     where
         A: Reshape + Slice,
     {
-        self.path.apply(self.root.read().map_err(ProgramError::custom)?)
+        self.access_path().apply(self.root.read().map_err(ProgramError::custom)?)
     }
 
     /// Replaces the elements that this handle views with `replacement` and returns a snapshot of their previous
@@ -304,7 +306,7 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
         self.root.update(|current| {
             self.validate_view_referent_type(&replacement)?;
             let (previous, updated) =
-                self.path.swap_in(&EagerTransformCarrier(PhantomData), current.clone(), replacement)?;
+                self.access_path().swap_in(&EagerTransformCarrier(PhantomData), current.clone(), replacement)?;
             Ok((updated, previous))
         })
     }
@@ -327,7 +329,7 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
         // precedence over replacement-type errors, matching the root write and swap paths.
         self.root.update(|current| {
             self.validate_view_referent_type(&replacement)?;
-            self.path
+            self.access_path()
                 .write_in(&EagerTransformCarrier(PhantomData), current.clone(), replacement)
                 .map(|updated| (updated, ()))
         })
@@ -373,11 +375,11 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
         }
         self.root.update(|current| {
             let carrier = EagerTransformCarrier(PhantomData);
-            let intermediates = self.path.intermediates_in(&carrier, current.clone())?;
+            let path = self.access_path();
+            let intermediates = path.intermediates_in(&carrier, current.clone())?;
             let (updated_view, result) = update(intermediates.last().unwrap())?;
             self.validate_view_referent_type(&updated_view)?;
-            self.path
-                .reconstruct_in(&carrier, &intermediates[..self.path.bound_transforms().len()], updated_view)
+            path.reconstruct_in(&carrier, &intermediates[..path.bound_transforms().len()], updated_view)
                 .map(|updated| (updated, result))
         })
     }
@@ -413,6 +415,38 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
         let root = self.root.rename_type_identities(renaming)?;
         let referent = self.path.output_type(root.r#type().referent())?;
         Ok(Self { root, path: self.path.clone(), r#type: ReferenceType::new(referent) })
+    }
+
+    /// Returns the path through which an access reads or writes the elements that this handle views. It selects the
+    /// same elements as [`Self::path`], but combines all transforms into one slice of the root and then removes the
+    /// indexed axes. An access therefore copies the viewed elements instead of every larger view along the path.
+    ///
+    /// Removing an axis of size one can move or lose the placement of another one, depending on the order in which the
+    /// path slices and indexes. The original path is returned if the combined one selects a different type.
+    fn access_path(&self) -> Cow<'_, ArrayReferenceTransformPath<NoReferenceTransformBinding>> {
+        if self.path.bound_transforms().len() < 2 {
+            return Cow::Borrowed(&self.path);
+        }
+
+        // Every transform was validated against the static type that it applies to when the view was derived.
+        let axes = self.root_slice_axes().unwrap();
+        let mut path = ArrayReferenceTransformPath::root().with_transform(ArrayReferenceTransform::Slice { axes });
+
+        // Slices preserve rank, so the original index order still addresses the same axes. The combined slice has
+        // already narrowed each indexed axis to the selected element.
+        for transform in self.path.transforms() {
+            if let ArrayReferenceTransform::Index { axis, .. } = transform {
+                path.push_transform(ArrayReferenceTransform::Index {
+                    axis: *axis,
+                    index: ArrayReferenceTransformIndex::Static(0),
+                });
+            }
+        }
+
+        match path.output_type(self.root.r#type().referent()) {
+            Ok(referent) if &referent == self.r#type.referent() => Cow::Owned(path),
+            _ => Cow::Borrowed(&self.path),
+        }
     }
 
     /// Checks that `value` has exactly this handle's referent type (i.e., the type of the elements that the handle
@@ -1979,8 +2013,10 @@ mod tests {
 
     use crate::arrays::arrays::Array;
     use crate::arrays::sharding::meshes::{LogicalMesh, MeshAxis, MeshAxisType};
+    use crate::arrays::sharding::shardings::ShardingDimension;
     use crate::arrays::types::data::DataType;
     use crate::arrays::types::dimensions::{DimensionBounds, DimensionVariable};
+    use crate::arrays::types::layouts::{Layout, StridedLayout, Tile, TileDimension, TiledLayout};
     use crate::arrays::types::memories::Memory;
     use crate::axes::{Axis, AxisError};
     use crate::captures::CaptureReference;
@@ -2429,7 +2465,7 @@ mod tests {
             .unwrap();
         assert_eq!(view.r#type().as_ref(), &ReferenceType::new(ArrayType::new_static(DataType::F32, [2])));
 
-        // A write reconstructs both strict parents and preserves elements outside the composed view.
+        // A write preserves elements outside the composed view.
         assert_eq!(view.write(Array::vector(vec![70.0f32, 80.0]).unwrap()), Ok(()));
         assert_eq!(
             root.read(),
@@ -2618,6 +2654,86 @@ mod tests {
             renamed.rename_type_identities(&collapsing),
             Err(TypeError::invalid("type identities `left` and `right` are both renamed to `merged`")),
         );
+    }
+
+    #[test]
+    fn test_array_reference_access_path() {
+        let dense = ArrayType::new_static(DataType::I32, [4, 5, 6]);
+        let elements = (0..120i32).collect::<Vec<_>>();
+        let root = ArrayReference::new(Array::from_elements(dense.clone(), &elements).unwrap());
+        let first = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) };
+        let single = root.with_transform(first.clone()).unwrap();
+        assert!(matches!(root.access_path(), Cow::Borrowed(_)));
+        assert!(matches!(single.access_path(), Cow::Borrowed(_)));
+
+        // Indexing removes the first axis, so the next index selects the last axis of the root.
+        let transforms = [
+            ArrayReferenceTransform::Slice { axes: vec![(1..4).into(), (0..5).into(), (2..6).into()] },
+            first.clone(),
+            ArrayReferenceTransform::Slice { axes: vec![(1..4).into(), (1..3).into()] },
+            ArrayReferenceTransform::Index { axis: 1, index: ArrayReferenceTransformIndex::Static(1) },
+        ];
+        let view = root.with_transforms(&transforms, &[]).unwrap();
+        assert_eq!(
+            view.access_path().transforms().cloned().collect::<Vec<_>>(),
+            vec![
+                ArrayReferenceTransform::Slice { axes: vec![(2..3).into(), (1..4).into(), (4..5).into()] },
+                ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) },
+                ArrayReferenceTransform::Index { axis: 1, index: ArrayReferenceTransformIndex::Static(0) },
+            ],
+        );
+        assert_eq!(view.read(), Ok(Array::vector(vec![70i32, 76, 82]).unwrap()));
+
+        // Check both directions against the original traversal for different layouts and placements.
+        let transforms = [
+            ArrayReferenceTransform::Slice { axes: vec![(1..4).into(), (0..5).into(), (0..6).into()] },
+            first.clone(),
+            ArrayReferenceTransform::Slice { axes: vec![(1..4).into(), (2..4).into()] },
+        ];
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(
+            mesh,
+            vec![ShardingDimension::replicated(), ShardingDimension::replicated(), ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        let strided = Layout::Strided(StridedLayout::new(vec![160, -32, 4]));
+        let tiles = vec![Tile::new(vec![TileDimension::Sized(2), TileDimension::Sized(4)])];
+        let tiled = Layout::Tiled(TiledLayout::new(vec![2, 1, 0], tiles));
+        for r#type in [
+            dense.clone(),
+            dense.clone().with_layout(strided),
+            dense.clone().with_layout(tiled),
+            dense.clone().with_sharding(sharding).unwrap(),
+        ] {
+            let root = ArrayReference::new(Array::from_elements(r#type, &elements).unwrap());
+            let view = root.with_transforms(&transforms, &[]).unwrap();
+            assert_ne!(view.access_path().as_ref(), view.path());
+            let root = view.root.read().unwrap();
+            let previous = view.path().apply(root.clone()).unwrap();
+            let replacement = previous.add(&previous).unwrap();
+            let carrier = EagerTransformCarrier(PhantomData);
+            let updated = view.path().write_in(&carrier, root, replacement.clone()).unwrap();
+            assert_eq!(view.read(), Ok(previous.clone()));
+            assert_eq!(view.swap(replacement.clone()), Ok(previous.clone()));
+            assert_eq!(view.root.read(), Ok(updated.clone()));
+            assert_eq!(view.write(previous.clone()), Ok(()));
+            assert_eq!(view.add_update(&previous), Ok(()));
+            assert_eq!(view.root.read(), Ok(updated));
+        }
+
+        // Removing the leading axis last would drop the placement of the axis that is sliced to size one.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let sharding = Sharding::new(
+            mesh,
+            vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+        )
+        .unwrap();
+        let root =
+            ArrayReference::new(Array::from_elements(dense.with_sharding(sharding).unwrap(), &elements).unwrap());
+        let slice = ArrayReferenceTransform::Slice { axes: vec![(2..3).into(), (0..6).into()] };
+        let view = root.with_transforms(&[first, slice], &[]).unwrap();
+        assert_eq!(view.access_path().as_ref(), view.path());
+        assert_eq!(view.read().unwrap().elements::<i32>(), Ok((42..48).collect::<Vec<_>>()));
     }
 
     #[test]

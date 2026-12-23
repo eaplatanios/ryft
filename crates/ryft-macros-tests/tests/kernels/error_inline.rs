@@ -114,4 +114,9 @@ fn extra_argument(x: &Array) -> Array {
     scale::<f32, 4, _>(x)
 }
 
+#[kernel(inline)]
+fn dimension(position: &Dimension) -> Array {
+    position
+}
+
 fn main() {}

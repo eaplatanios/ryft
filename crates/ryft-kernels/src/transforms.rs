@@ -1540,7 +1540,7 @@ mod tests {
 
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
             let context = references[0].context();
-            let tile = context.tile_load(&references[0], [2], std::slice::from_ref(&coordinates[0]), -1i32)?;
+            let tile = context.tile_load(&references[0], [2], std::slice::from_ref(&coordinates[0]), Some(-1i32))?;
             context.tile_store(&references[1], [2], std::slice::from_ref(&coordinates[0]), &tile)
         })
         .unwrap();

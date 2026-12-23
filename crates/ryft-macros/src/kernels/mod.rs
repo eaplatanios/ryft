@@ -17,7 +17,7 @@ use crate::helpers::symbols::Symbol;
 use crate::helpers::tokens::TokensHelpers;
 use crate::kernels::functions::CallResults;
 use crate::kernels::generics::{InlineHelper, parse_data_type};
-use crate::kernels::shapes::{integer_literal, parse_integer};
+use crate::kernels::shapes::{StaticDependency, integer_literal, parse_integer};
 use crate::kernels::specialization::has_directive;
 use crate::kernels::views::{TileView, View, is_view};
 
@@ -115,8 +115,8 @@ pub(crate) struct KernelCodeGenerator {
     /// namespace, because a re-exported procedural attribute cannot see the path through which it was invoked.
     core: TokenStream,
 
-    /// Array inputs to an inline helper, whose ranks are known only when called in an enclosing trace.
-    inline: Option<Vec<syn::Ident>>,
+    /// Inputs to an inline helper. The rank of an array is known only when called in an enclosing trace.
+    inline: Option<Vec<Binding>>,
 
     /// Helper paths that take only the author-declared generic arguments at their call sites.
     inline_helpers: Vec<InlineHelper>,
@@ -1436,7 +1436,7 @@ impl KernelCodeGenerator {
             syn::Expr::ForLoop(loop_expression) => return self.generate_loop(loop_expression, scope),
             syn::Expr::While(loop_expression) => return self.generate_while_loop(loop_expression, scope),
             syn::Expr::If(condition) if !condition.attrs.is_empty() => {
-                return self.generate_specialized_condition(condition, scope, false);
+                return Ok(self.generate_specialized_condition(condition, scope, false)?.tokens);
             }
             syn::Expr::If(condition) => return self.generate_condition(condition, scope),
             syn::Expr::Binary(binary) => {
@@ -1542,26 +1542,43 @@ impl KernelCodeGenerator {
                     "`#[specialize]` requires a named local initialized by an `if` expression",
                 ));
             };
+
             let name = scope.validate_new_name(pattern, "locals", true)?.clone();
             let value = self.generate_specialized_condition(condition, scope, true)?;
-            scope.bindings.push(Binding::local(name, pattern.mutability.is_some()));
+            scope
+                .bindings
+                .push(Binding { kind: value.kind, ..Binding::local(name, pattern.mutability.is_some()) });
+
             return Ok(quote!(let #pattern = #value;));
         }
 
-        let pattern = match &local.pat {
-            syn::Pat::Ident(pattern) => pattern,
+        let (pattern, is_dimension) = match &local.pat {
+            syn::Pat::Ident(pattern) => (pattern, false),
+            syn::Pat::Type(syn::PatType { pat: pattern, ty, .. })
+                if let syn::Pat::Ident(pattern) = pattern.as_ref() =>
+            {
+                if !KernelParser::is_marker(ty, "Dimension") {
+                    return Err(syn::Error::new_spanned(ty, "kernel locals only accept the type `Dimension`"));
+                }
+                (pattern, true)
+            }
             syn::Pat::Tuple(tuple) => return self.generate_tuple_local(tuple, &initializer.expr, scope),
             _ => return Err(syn::Error::new_spanned(&local.pat, "unsupported kernel local pattern")),
         };
 
-        if let syn::Expr::MethodCall(call) = unparen(&initializer.expr)
+        if !is_dimension
+            && let syn::Expr::MethodCall(call) = unparen(&initializer.expr)
             && (call.method == "pad" || call.method == "tiles" || is_view(&initializer.expr))
         {
             return self.declare_view(pattern, &initializer.expr, scope);
         }
 
         let name = scope.validate_new_name(pattern, "locals", true)?.clone();
-        let value = self.generate_value(&initializer.expr, scope)?;
+        let value = if is_dimension {
+            self.generate_dimension(&initializer.expr, scope)?
+        } else {
+            self.generate_value(&initializer.expr, scope)?
+        };
         scope
             .bindings
             .push(Binding { name, mutable: pattern.mutability.is_some(), assigned: false, kind: value.kind });
@@ -1623,7 +1640,8 @@ impl KernelCodeGenerator {
                 if scope.static_indices.iter().any(|index| same_name(index, name)) {
                     return Err(syn::Error::new_spanned(
                         name,
-                        "unrolled kernel indices require `scalar::<T>(index)` as staged values",
+                        "unrolled kernel indices are only staged in dimension arithmetic and tile indices, so use \
+                         `scalar::<T>(index)` in array arithmetic",
                     ));
                 }
                 let binding = scope.read_binding(name)?;
@@ -1667,7 +1685,7 @@ impl KernelCodeGenerator {
             _ => return Err(syn::Error::new_spanned(expression, "unsupported kernel expression")),
         };
 
-        Ok(GeneratedValue { tokens, kind: ValueKind::Other })
+        Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
     }
 
     /// Generates an ordinary Rust call or one of the built-in functions recognized by its unqualified name (i.e.,
@@ -1752,7 +1770,7 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(call, format!("kernel `{name}` requires one explicit element type")));
         }
 
-        let mut kind = ValueKind::Other;
+        let mut kind = ValueKind::ArrayOrDimension;
         let tokens = match helper {
             Helper::Zeros | Helper::Ones => {
                 let shape = self.generate_shape(&call.args[0], Some(scope))?;
@@ -1907,7 +1925,7 @@ impl KernelCodeGenerator {
     }
 
     /// Lowers a binary operator or math function. Grid and tile coordinates use checked dimension operations with other
-    /// dimensions or integer literals. All other inputs use the corresponding elementwise array operation.
+    /// dimensions or static expressions. All other inputs use the corresponding elementwise array operation.
     fn generate_binary(
         &self,
         (method, binary): (&str, BinaryFunction),
@@ -1915,21 +1933,27 @@ impl KernelCodeGenerator {
         right: &syn::Expr,
         scope: &Scope,
     ) -> syn::Result<GeneratedValue> {
-        let left_value = self.generate_value(left, scope)?;
-        let right_value = self.generate_value(right, scope)?;
+        // A static expression becomes a constant dimension only if the other input is a dimension.
+        let generate_static = |input: &syn::Expr, other: ValueKind| match (binary, other) {
+            (BinaryFunction::ArrayOrDimension(_), ValueKind::Dimension) => self.generate_dimension(input, scope),
+            _ => self.generate_value(input, scope),
+        };
+        let (left_value, right_value) = if scope.static_dependency(right).is_some() {
+            let left_value = self.generate_value(left, scope)?;
+            let right_value = generate_static(right, left_value.kind)?;
+            (left_value, right_value)
+        } else if scope.static_dependency(left).is_some() {
+            let right_value = self.generate_value(right, scope)?;
+            (generate_static(left, right_value.kind)?, right_value)
+        } else {
+            (self.generate_value(left, scope)?, self.generate_value(right, scope)?)
+        };
+
         let core = &self.core;
         let kinds = (left_value.kind, right_value.kind);
         let (capability, dimension) = match binary {
             BinaryFunction::Array(name) => (name, false),
-            BinaryFunction::ArrayOrDimension(name) => {
-                let dimension = match kinds {
-                    (ValueKind::Dimension, ValueKind::Dimension) => true,
-                    (ValueKind::Dimension, _) => integer_literal(right).is_some(),
-                    (_, ValueKind::Dimension) => integer_literal(left).is_some(),
-                    _ => false,
-                };
-                (name, dimension)
-            }
+            BinaryFunction::ArrayOrDimension(name) => (name, kinds == (ValueKind::Dimension, ValueKind::Dimension)),
             BinaryFunction::Pow if kinds == (ValueKind::Dimension, ValueKind::Dimension) => {
                 // Bind the array operation directly so that it reports the usual type error.
                 let tokens = quote! {
@@ -1939,7 +1963,7 @@ impl KernelCodeGenerator {
                         &[#left_value, #right_value],
                     )?.remove(0)
                 };
-                return Ok(GeneratedValue { tokens, kind: ValueKind::Other });
+                return Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension });
             }
             BinaryFunction::Pow => ("Pow", false),
         };
@@ -1955,35 +1979,63 @@ impl KernelCodeGenerator {
             |[left, right]: [TokenStream; 2]| quote!(<_ as #core::#capability>::#function(&(#left), &(#right))?);
 
         if dimension {
-            let left = self.generate_dimension_input(left, left_value, scope)?;
-            let right = self.generate_dimension_input(right, right_value, scope)?;
-            return Ok(GeneratedValue { tokens: generate([left, right]), kind: ValueKind::Dimension });
+            let tokens = generate([left_value.tokens, right_value.tokens]);
+            return Ok(GeneratedValue { tokens, kind: ValueKind::Dimension });
         }
 
         let tokens = self.generate_inputs([(left, left_value), (right, right_value)], scope, generate);
 
-        Ok(GeneratedValue { tokens, kind: ValueKind::Other })
+        Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
     }
 
-    /// Generates the lowering of an input to a `Dimension` operation, lifting integer literals directly as
-    /// `DimensionValue` constants rather than rank-0 arrays.
-    fn generate_dimension_input(
-        &self,
-        expression: &syn::Expr,
-        value: GeneratedValue,
-        scope: &Scope,
-    ) -> syn::Result<TokenStream> {
-        let core = &self.core;
-        if let Some(literal) = integer_literal(expression) {
-            let constant = parse_integer(literal)?;
+    /// Generates the lowering of an expression that must produce a dimension. A static expression is lifted directly as
+    /// a `DimensionValue` constant rather than a rank-0 array. The staged code checks the type of a value whose kind is
+    /// unknown, such as the result of a Rust helper.
+    fn generate_dimension(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<GeneratedValue> {
+        let Self { kernels, core, .. } = self;
+        let tokens = if scope.static_dependency(expression).is_some() {
+            let constant = self.generate_static_dimension(expression, scope)?;
             let value = quote! {
                 __kernel_context.lift(#core::ArrayIrValue::Dimension(
                     #core::DimensionValue::constant(#constant)?,
                 ))?
             };
-            return Ok(self.generate_scoped_value(expression.span(), value, scope));
+            self.generate_scoped_value(expression.span(), value, scope)
+        } else {
+            let value = self.generate_value(expression, scope)?;
+            match value.kind {
+                ValueKind::Dimension => value.tokens,
+                ValueKind::ArrayOrDimension | ValueKind::Unknown => {
+                    quote!(#kernels::__private::kernel_dimension_input(&__kernel_context, #value)?.into_value())
+                }
+                ValueKind::Parameter(_) | ValueKind::Scratch(_) | ValueKind::Token => {
+                    return Err(syn::Error::new_spanned(expression, "expected a kernel dimension"));
+                }
+            }
+        };
+        Ok(GeneratedValue { tokens, kind: ValueKind::Dimension })
+    }
+
+    /// Generates one index of a tile access. A static index that fits a dimension can let a backend prove that the tile
+    /// is complete.
+    fn generate_tile_index(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<GeneratedValue> {
+        // Keep a `U64` index beyond the signed dimension range as a scalar. A masked access can then clamp the index
+        // before conversion and return padding on a load or skip the write on a store.
+        if let Some(literal) = integer_literal(expression)
+            && literal.suffix() == "u64"
+            && literal.base10_parse::<i64>().is_err()
+        {
+            return self.generate_value(expression, scope);
         }
-        Ok(value.tokens)
+
+        // Arithmetic on literals alone is array arithmetic, which can wrap in the element type of its literals (e.g.,
+        // `200u8 + 100u8`). Converting it to dimension arithmetic could select a different tile.
+        if integer_literal(expression).is_some()
+            || scope.static_dependency(expression) == Some(StaticDependency::Metadata)
+        {
+            return self.generate_dimension(expression, scope);
+        }
+        self.generate_value(expression, scope)
     }
 
     /// Generates the lowering of `left op right`, where `op` is one of `==`, `!=`, `<`, `<=`, `>`, and `>=`, into a
@@ -2510,7 +2562,7 @@ impl KernelParser {
         Ok(generator)
     }
 
-    /// Checks the common function qualifiers. Only inline helpers return arrays directly.
+    /// Checks the common function qualifiers. Only inline helpers return values directly.
     fn validate_signature(signature: &syn::Signature, inline: bool) -> syn::Result<()> {
         if signature.asyncness.is_some()
             || !matches!(signature.safety, syn::Safety::Default)
@@ -2646,8 +2698,9 @@ impl KernelParser {
         parameters
     }
 
-    /// Extracts a named array borrow shared by ordinary kernel parameters and inline helper inputs.
-    fn extract_array_binding(argument: &syn::PatType, inline: bool) -> syn::Result<(&syn::Ident, &syn::TypeReference)> {
+    /// Extracts a named borrow shared by ordinary kernel parameters and inline helper inputs. Only an inline helper can
+    /// borrow a dimension.
+    fn extract_binding(argument: &syn::PatType, inline: bool) -> syn::Result<(&syn::Ident, &syn::TypeReference)> {
         let syn::Pat::Ident(pattern) = argument.pat.as_ref() else {
             return Err(syn::Error::new_spanned(&argument.pat, "kernel parameters require a name"));
         };
@@ -2669,7 +2722,10 @@ impl KernelParser {
         let reference = match unparen_type(&argument.ty) {
             syn::Type::Reference(reference) if !inline || reference.mutability.is_none() => reference,
             ty if inline => {
-                return Err(syn::Error::new_spanned(ty, "inline kernel inputs must be shared `&Array` borrows"));
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "inline kernel inputs must be shared `&Array` or `&Dimension` borrows",
+                ));
             }
             _ => {
                 return Err(syn::Error::new_spanned(
@@ -2686,22 +2742,25 @@ impl KernelParser {
             ));
         }
 
-        if !Self::is_array(&reference.elem) {
-            return Err(syn::Error::new_spanned(
-                &reference.elem,
-                "kernel parameters must use the canonical non-generic `Array`",
-            ));
+        if !Self::is_marker(&reference.elem, "Array") && !(inline && Self::is_marker(&reference.elem, "Dimension")) {
+            let message = if inline {
+                "inline kernel inputs must use the canonical non-generic `Array` or `Dimension`"
+            } else {
+                "kernel parameters must use the canonical non-generic `Array`"
+            };
+            return Err(syn::Error::new_spanned(&reference.elem, message));
         }
 
         Ok((&pattern.ident, reference))
     }
 
-    /// Accepts the canonical `Array` marker, including a qualified path, without generic arguments.
-    fn is_array(element: &syn::Type) -> bool {
+    /// Accepts the canonical marker `name` (i.e., `Array` or `Dimension`), including a qualified path, without generic
+    /// arguments.
+    fn is_marker(element: &syn::Type, name: &str) -> bool {
         matches!(
             unparen_type(element),
             syn::Type::Path(syn::TypePath { qself: None, path, .. })
-                if path.segments.last().is_some_and(|segment| segment.ident == "Array")
+                if path.segments.last().is_some_and(|segment| segment.ident == name)
                     && path.segments.iter().all(|segment| segment.arguments.is_none())
         )
     }
@@ -2714,7 +2773,7 @@ impl KernelParser {
         generics: &syn::Generics,
         previous: &[Parameter],
     ) -> syn::Result<Parameter> {
-        let (name, reference) = Self::extract_array_binding(argument, false)?;
+        let (name, reference) = Self::extract_binding(argument, false)?;
         let [annotation] = argument.attrs.as_slice() else {
             return Err(syn::Error::new_spanned(
                 argument,
@@ -3549,7 +3608,7 @@ impl Scope {
 
 /// Binding of a kernel body to a staged value (e.g., a parameter reference, a grid coordinate, a loop index, or a
 /// local).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Binding {
     /// Name of the binding.
     name: syn::Ident,
@@ -3565,9 +3624,9 @@ struct Binding {
 }
 
 impl Binding {
-    /// Creates a local [`Binding`] that neither aliases a parameter nor holds a dimension.
+    /// Creates a local [`Binding`] for an array or a checked helper result.
     fn local(name: syn::Ident, mutable: bool) -> Self {
-        Self { name, mutable, assigned: false, kind: ValueKind::Other }
+        Self { name, mutable, assigned: false, kind: ValueKind::ArrayOrDimension }
     }
 
     /// Creates an immutable [`Binding`] for the reference parameter at `index` in [`KernelCodeGenerator::parameters`].
@@ -3575,7 +3634,7 @@ impl Binding {
         Self { name, mutable: false, assigned: false, kind: ValueKind::Parameter(index) }
     }
 
-    /// Creates an immutable [`Binding`] for a grid or tile coordinate.
+    /// Creates an immutable [`Binding`] for a grid or tile coordinate or a dimension input of an inline helper.
     fn dimension(name: syn::Ident) -> Self {
         Self { name, mutable: false, assigned: false, kind: ValueKind::Dimension }
     }
@@ -3610,11 +3669,14 @@ enum ValueKind {
     /// Completion token returned by an asynchronous copy.
     Token,
 
-    /// Grid or tile coordinate, or a dimension computed from one.
+    /// Grid or tile coordinate, constant dimension, or a dimension computed from them.
     Dimension,
 
-    /// A value that requires no special handling (e.g., an array).
-    Other,
+    /// An array or dimension, including a checked helper result whose precise type is known only when tracing.
+    ArrayOrDimension,
+
+    /// No kind is guaranteed, e.g., after joining different references or in statement position.
+    Unknown,
 }
 
 impl ValueKind {
@@ -3622,18 +3684,25 @@ impl ValueKind {
     fn parameter(self, parameters: &[Parameter]) -> Option<&Parameter> {
         match self {
             Self::Parameter(index) => Some(&parameters[index]),
-            Self::Scratch(_) | Self::Token | Self::Dimension | Self::Other => None,
+            Self::Scratch(_) | Self::Token | Self::Dimension | Self::ArrayOrDimension | Self::Unknown => None,
         }
     }
 
     /// Returns the information common to both incoming values at a control flow join.
     fn merge(self, other: Self) -> Self {
-        if self == other { self } else { Self::Other }
+        match (self, other) {
+            (left, right) if left == right => left,
+            (Self::Parameter(_) | Self::Scratch(_) | Self::Token | Self::Unknown, _)
+            | (_, Self::Parameter(_) | Self::Scratch(_) | Self::Token | Self::Unknown) => Self::Unknown,
+            (Self::Dimension | Self::ArrayOrDimension, Self::Dimension | Self::ArrayOrDimension) => {
+                Self::ArrayOrDimension
+            }
+        }
     }
 }
 
-/// How a binary operator or function dispatches to its `ryft-core` capability. Dimension operations lift integer
-/// literals as dimensions and propagate that kind to subsequent expressions. Powers need a separate rule because
+/// How a binary operator or function dispatches to its `ryft-core` capability. Dimension operations lift static
+/// expressions as dimensions and propagate that kind to subsequent expressions. Powers need a separate rule because
 /// kernels require array inputs even though the core `Pow` capability also accepts a pair of dimensions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum BinaryFunction {
@@ -3864,6 +3933,15 @@ mod tests {
         scoped(quote! {
             __kernel_context.lift(kernels::__private::core::ArrayIrValue::Array(
                 kernels::__private::core::Array::scalar(#literal)?
+            ))?
+        })
+    }
+
+    /// Returns the lowering of the constant dimension `extent` under the provenance scope of its expression.
+    pub(super) fn scoped_dimension(extent: usize) -> TokenStream {
+        scoped(quote! {
+            __kernel_context.lift(kernels::__private::core::ArrayIrValue::Dimension(
+                kernels::__private::core::DimensionValue::constant(#extent)?,
             ))?
         })
     }
@@ -4841,20 +4919,21 @@ mod tests {
 
         // Slices of mutable locals bind the reference that the local names at the declaration to a hidden immutable
         // binding, which the slice accesses and staged regions carry.
+        generator.generate_statement(&parse_quote!(let mut source = indices;), &mut scope).unwrap();
         assert_eq!(
             generator
-                .generate_statement(&parse_quote!(let saved = accumulator.slice([0..1]);), &mut scope)
+                .generate_statement(&parse_quote!(let saved = source.slice([0..1]);), &mut scope)
                 .unwrap()
                 .to_string(),
             quote! {
-                let __kernel_saved_source = accumulator.clone();
+                let __kernel_saved_source = source.clone();
                 let __kernel_saved_ranges_0: &[::core::option::Option<::core::ops::Range<::core::primitive::usize>>] =
                     &[::core::option::Option::Some(0..1)];
             }
             .to_string(),
         );
         let saved = generator.generate_reference_target(&parse_quote!(saved), &scope).unwrap();
-        assert_eq!(saved.kind, ValueKind::Other);
+        assert_eq!(saved.kind, ValueKind::Parameter(1));
         assert_eq!(
             saved.tokens.to_string(),
             quote!(kernels::KernelReferenceTarget::slice_ranges(&__kernel_saved_source, __kernel_saved_ranges_0)?)
@@ -4862,7 +4941,8 @@ mod tests {
         );
         assert!(matches!(
             scope.bindings.last(),
-            Some(Binding { name, mutable: false, kind: ValueKind::Other, .. }) if name == "__kernel_saved_source",
+            Some(Binding { name, mutable: false, kind: ValueKind::Parameter(1), .. })
+                if name == "__kernel_saved_source",
         ));
 
         let error = |statement| generator.generate_statement(&statement, &mut scope.clone()).unwrap_err().to_string();
@@ -4880,6 +4960,29 @@ mod tests {
         );
         assert_eq!(error(parse_quote!(let value;)), "kernel locals require an initializer");
         assert_eq!(error(parse_quote!(let value = left.load() else { return; };)), "kernel `let else` is unsupported");
+
+        // The annotation `Dimension` supplies the kind of a value and is not part of the generated code.
+        assert_eq!(
+            generator
+                .generate_statement(&parse_quote!(let mut size: self::Dimension = 1;), &mut scope)
+                .unwrap()
+                .to_string(),
+            {
+                let one = scoped_dimension(1);
+                quote!(let mut size = #one;).to_string()
+            },
+        );
+        assert!(matches!(
+            scope.bindings.last(),
+            Some(Binding { name, mutable: true, kind: ValueKind::Dimension, .. }) if name == "size",
+        ));
+        for (statement, message) in [
+            (parse_quote!(let other: Array = accumulator;), "kernel locals only accept the type `Dimension`"),
+            (parse_quote!(let (a, b): (Dimension, Dimension) = f(size);), "unsupported kernel local pattern"),
+            (parse_quote!(let storage: Dimension = scratch::<i32>([]);), "expected a kernel dimension"),
+        ] {
+            assert_eq!(generator.generate_statement(&statement, &mut scope).unwrap_err().to_string(), message);
+        }
     }
 
     #[test]
@@ -4914,7 +5017,7 @@ mod tests {
                 .generate_value(&parse_quote!(if indices.load() { left } else { accumulator }), &scope)
                 .unwrap()
                 .kind,
-            ValueKind::Other,
+            ValueKind::Unknown,
         );
         assert_eq!(
             value(parse_quote!(if indices.load() {
@@ -5181,11 +5284,7 @@ mod tests {
         let generator = mapped_generator();
         let scope = mapped_scope();
         let coordinate = scoped(quote!(i.clone()));
-        let constant = scoped(quote! {
-            __kernel_context.lift(kernels::__private::core::ArrayIrValue::Dimension(
-                kernels::__private::core::DimensionValue::constant(1usize)?,
-            ))?
-        });
+        let constant = scoped_dimension(1);
         let core = quote!(kernels::__private::core);
         for (expression, expected) in [
             (parse_quote!(i + 1), quote!(<_ as #core::Add>::add(&(#coordinate), &(#constant))?)),
@@ -5208,6 +5307,61 @@ mod tests {
         for expression in [parse_quote!(i + 1typo), parse_quote!((1typo) - i), parse_quote!(i.minimum(1typo))] {
             let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
             assert_eq!(error.to_string(), "invalid kernel integer suffix `typo`");
+        }
+
+        // Static expressions on either side become constant dimensions as well, but only next to a dimension.
+        let size = scoped(quote! {
+            __kernel_context.lift(#core::ArrayIrValue::Dimension(#core::DimensionValue::constant(WIDTH)?,))?
+        });
+        for (expression, expected) in [
+            (parse_quote!(i * WIDTH), quote!(<_ as #core::Mul>::mul(&(#coordinate), &(#size))?)),
+            (parse_quote!(WIDTH - i), quote!(<_ as #core::Sub>::sub(&(#size), &(#coordinate))?)),
+        ] {
+            let value = generator.generate_unscoped_value(&expression, &scope).unwrap();
+            assert_eq!(value.kind, ValueKind::Dimension);
+            assert_eq!(value.tokens.to_string(), expected.to_string());
+        }
+
+        for expression in [parse_quote!(offset + WIDTH), parse_quote!(WIDTH + offset), parse_quote!(WIDTH + 1)] {
+            let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
+            assert_eq!(error.to_string(), "unknown kernel binding `WIDTH`");
+        }
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_dimension() {
+        let generator = mapped_generator();
+        let scope = mapped_scope();
+        let dimension = |expression| {
+            generator
+                .generate_dimension(&expression, &scope)
+                .map(|value| (value.tokens.to_string(), value.kind))
+                .map_err(|error| error.to_string())
+        };
+
+        assert_eq!(dimension(parse_quote!(1u8)), Ok((scoped_dimension(1).to_string(), ValueKind::Dimension)));
+        assert_eq!(dimension(parse_quote!(i)), Ok((scoped(quote!(i.clone())).to_string(), ValueKind::Dimension)));
+
+        let offset = scoped(quote!(offset.clone()));
+        let checked = quote!(kernels::__private::kernel_dimension_input(&__kernel_context, #offset)?.into_value());
+        assert_eq!(dimension(parse_quote!(offset)), Ok((checked.to_string(), ValueKind::Dimension)));
+        assert_eq!(dimension(parse_quote!(left)), Err("expected a kernel dimension".to_owned()));
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_tile_index() {
+        let generator = mapped_generator();
+        let scope = mapped_scope();
+        for expression in [parse_quote!(0u32), parse_quote!(WIDTH / 2), parse_quote!(i + 1)] {
+            assert_eq!(generator.generate_tile_index(&expression, &scope).unwrap().kind, ValueKind::Dimension);
+        }
+
+        // Scalar indices preserve wrapping arithmetic and the full unsigned range.
+        for expression in [parse_quote!(offset), parse_quote!(200u8 + 60u8), parse_quote!(0xffff_ffff_ffff_ffffu64)] {
+            let index = generator.generate_tile_index(&expression, &scope).unwrap();
+            let scalar = generator.generate_value(&expression, &scope).unwrap();
+            assert_eq!(index.kind, ValueKind::ArrayOrDimension);
+            assert_eq!(index.tokens.to_string(), scalar.tokens.to_string());
         }
     }
 
@@ -6126,7 +6280,7 @@ mod tests {
         let scope = mapped_scope();
         assert_eq!(scope.binding(&format_ident!("r#state")).unwrap().kind, ValueKind::Parameter(2));
         assert_eq!(scope.binding(&format_ident!("i")).unwrap().kind, ValueKind::Dimension);
-        assert_eq!(scope.binding(&format_ident!("offset")).unwrap().kind, ValueKind::Other);
+        assert_eq!(scope.binding(&format_ident!("offset")).unwrap().kind, ValueKind::ArrayOrDimension);
         assert!(scope.binding(&format_ident!("missing")).is_none());
     }
 

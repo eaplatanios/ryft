@@ -90,6 +90,9 @@ ryft = { features = ["mosaic", "cuda-13"] }
 [dependency-sets.cutile]
 ryft = { features = ["cutile"] }
 
+[dependency-sets.cutile-mosaic]
+ryft = { default-features = false, features = ["cutile", "mosaic"] }
+
 [dependency-sets.triton-cuda-13]
 ryft = { features = ["triton", "cuda-13"] }
 
@@ -1709,6 +1712,17 @@ type-check = false
 shown-in = ["kernels/using-kernels-in-programs.md"]
 
 [[cases]]
+id = "kernels-compilers"
+owner = "guide"
+backend = "xla"
+sources = ["kernels/compilers.rs:compilers"]
+dependencies = "cutile-mosaic"
+group = "xla-cpu"
+check = "check-only"
+library = true
+excerpted-in = ["kernels/using-kernels-in-programs.md"]
+
+[[cases]]
 id = "kernels-schedules"
 owner = "guide"
 backend = "xla"
@@ -3013,6 +3027,17 @@ owner = "ryft"
 example = "kernels_square_samples"
 group = "host"
 check = "run"
+
+[[cases]]
+id = "example-kernels-tile-sizes"
+owner = "ryft"
+example = "kernels_tile_sizes"
+group = "xla-cpu"
+check = "environment-required"
+manual = true
+environment = """\
+  an NVIDIA GPU, the `cuda-13` feature in addition to `cutile`, and `tileiras` from CUDA 13.3 or newer at \
+  `RYFT_CUTILE_TILEIRAS`"""
 
 [[cases]]
 id = "example-mlir-stable-hlo-matmul"

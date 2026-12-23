@@ -6,4 +6,6 @@ layout[0]: Applied("row-major")
 layout[1]: Applied("row-major")
 line_info: Applied("false")
 optimization_level: Applied("3")
+partition[0]: Emulated { requested: "partition view", effective: "element pointers for `tile_load` at ^0[1] (\"src/main.rs:22:16\") because the tile index is not known to select a complete tile" }
+partition[1]: Emulated { requested: "partition view", effective: "element pointers for `reference_write` at ^0[3] (\"src/main.rs:26:5\") because the window of the parameter is not known to be aligned and inside the array" }
 invalid cuTile configuration: unsupported compute capability `7.5`

@@ -422,8 +422,8 @@ never execute.
 
 A helper can also borrow storage. For example, `update(&source, &mut destination, value);` passes a readable view, a
 writable view and an array. Use `KernelRead` and `KernelWrite` from `ryft::kernels` to work with those views. A helper
-called as a statement can return unit or an array in its `Result`. The macro checks the array even when discarded. For
-multiple results, use a tuple pattern such as `let (_, total) = energy(samples.load());`.
+called as a statement can return unit, an array or a dimension in its `Result`. The macro checks even discarded results.
+For multiple results, use a tuple pattern such as `let (_, total) = energy(samples.load());`.
 
 ### Writing an Inline Helper
 
@@ -473,9 +473,9 @@ Rust `usize`, and `square` contributes a multiplication at each visit. With `LIM
 while tracing. This time `square` contributes one multiplication over the whole vector. Both programs produce 14 for
 these inputs. For other floating-point values the order of summation can affect rounding.
 
-The inline helper takes one or more borrowed arrays and returns one array or a flat tuple of arrays. It infers the
-caller's operation family, which must implement `ryft::kernels::KernelExtension`. Use `#[kernel(inline, extension = E)]`
-to restrict the helper to one such family `E`.
+An inline helper takes one or more `&Array` or `&Dimension` arguments. It returns an `Array`, a `Dimension` or a flat
+tuple of these values. It infers the caller's operation family, which must implement `ryft::kernels::KernelExtension`.
+Use `#[kernel(inline, extension = E)]` to restrict the helper to one such family `E`.
 
 An inline helper has no independent launch. Use a helper when sharing work between kernels because verification rejects
 a nested kernel call. An ordinary Rust function can still call the two kernels in sequence.
@@ -588,8 +588,9 @@ use `power::<2, _, _>`. Paths match exactly, so list an alias if you call throug
 functions keep their own argument lists. For an inline helper with `extension = E`, use
 `inline_helpers(extension(product))` on the caller. The family is fixed and only the context needs inference.
 
-Here `dynamic_index` takes its index from a staged scalar. To pass a grid coordinate to a helper as an array, cast the
-coordinate first. For example, `i as i64` produces a rank-0 array.
+Here `dynamic_index` takes its index from a staged scalar. For a grid coordinate `i`, pass `i as i64` to a helper that
+expects a rank-0 array or `i` to one that expects a dimension. If the helper returns a dimension, you can use its result
+directly as a tile index. For arithmetic such as `tile + 1`, declare the result with `let tile: Dimension = helper(i);`.
 
 ### Expansion and Compilation
 
