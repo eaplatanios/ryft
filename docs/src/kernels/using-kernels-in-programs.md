@@ -92,6 +92,45 @@ and change the compiler, target, options and adapter types. Triton uses `ryft::t
 `ryft::mosaic::xla::MosaicGpuCustomCallAdapter`. The [CUDA](cuda.md), [Triton](triton.md) and
 [Mosaic GPU](mosaic-gpu.md) chapters cover what each compiler admits and which environment it needs.
 
+### Choosing a Compiler for One Kernel
+
+Suppose a program uses cuTile for most calls, has a PTX implementation of a copy and
+uses Mosaic GPU for `square_samples`. Add the `mosaic` feature to the cuTile dependency above.
+Use [`with_kernel`](../api/ryft_xla/kernels/staging/struct.KernelCompilerBinding.html#method.with_kernel)
+to assign each exception to the default binding. The following function takes the copy definition and a trusted
+[`PtxKernel`](../api/ryft_cuda/kernels/cutile/ptx/struct.PtxKernel.html) already bound to it. For `square`, pass
+`&square_samples::definition(&samples.r#type())?` with [`Typed`](../api/ryft/trait.Typed.html) in scope.
+
+```rust
+{{#include ../../examples/kernels/compilers.rs:compilers}}
+```
+
+Pass the result to `with_kernel_compiler_binding` as above. Only the copy uses
+[`Options::with_ptx`](../api/ryft_cuda/kernels/cutile/struct.Options.html#method.with_ptx). It shares the default
+cuTile binding's private runtime. The CUDA PJRT plugin launches the Mosaic GPU call. Neither needs a provider installed
+by hand.
+
+Assignments match the definition's semantic key. For example, changing the length of `samples` changes the definition
+of `square_samples`, so assign the new definition too if it should use Mosaic GPU. A later assignment for the same key
+replaces the earlier one. Assigning a definition without an exact key fails. If the selected compiler rejects a call,
+Ryft reports its error without trying another compiler.
+
+### Reusing Compiled Kernels
+
+If a program calls `square_samples` on two signals with the same array type, Ryft compiles the kernel once. Both calls
+run, each with its own inputs, placement and source locations. During one compilation Ryft shares code across calls with
+the same [semantic key](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.semantic_key). The key covers the
+kernel body, grid and parameter mappings.
+
+When a kernel has no exact key, Ryft skips reuse in memory and on disk. It submits each call separately to the compiler.
+cuTile, Triton and Mosaic GPU require an exact key and reject such kernels.
+
+A session with a [disk cache](../compilation/compilation-cache.md) can reuse compiled kernels across
+programs and processes. The adapter must be able to validate the cached code, and the binding must provide a
+[private runtime](../api/ryft_xla/kernels/staging/struct.KernelCompilerBinding.html#method.runtime). The cuTile
+binding above provides one. Wrapping the compiler in another type can leave the binding without a private runtime,
+even if you install the same runtime in the session. In that case Ryft still shares code within each compilation.
+
 ### Batching a Kernel Call
 
 Use the [host dependency entry](#using-kernels-in-programs) again if you tried cuTile. Keep the kernel and

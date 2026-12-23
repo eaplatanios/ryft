@@ -630,7 +630,7 @@ pub(super) mod tests {
         outputs: *mut *mut c_void,
         address: u64,
     ) -> i32 {
-        if count != 5 || !matches!(address, 100 | 0x1000000 | 0x1000008 | 0x1000010 | 0x1200000 | 0x1600000 | 0x1600008)
+        if count != 5 || !matches!(address, 100 | 0x1000000 | 0x1000010 | 0x1000020 | 0x1200000 | 0x1600000 | 0x1600010)
         {
             return 1;
         }
@@ -930,8 +930,8 @@ pub(super) mod tests {
     fn test_cuda_kernel_graph_capture_shifted_copy() {
         let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
         let artifact = output.artifact();
-        let right = shifted_copy(1 << 20, 0x1000000, 0x1000008);
-        let left = shifted_copy(1 << 20, 0x1000008, 0x1000000);
+        let right = shifted_copy(1 << 20, 0x1000000, 0x1000010);
+        let left = shifted_copy(1 << 20, 0x1000010, 0x1000000);
         let distant = shifted_copy(1 << 20, 0x1000000, 0x1200000);
         let launches = [(artifact, &right), (artifact, &left), (artifact, &distant)];
         let stream = CudaKernelGraph::validate_launches(&launches).unwrap();

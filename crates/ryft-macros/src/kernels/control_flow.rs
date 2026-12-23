@@ -4,7 +4,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::spanned::Spanned;
 
-use super::{Binding, GeneratedValue, KernelCodeGenerator, PipelineArguments, Scope, unparen};
+use super::{Binding, GeneratedValue, KernelCodeGenerator, PipelineArguments, Scope, ValueKind, unparen};
 
 impl KernelCodeGenerator {
     /// Validates a staged or unrolled range and generates its checked static bounds.
@@ -241,7 +241,7 @@ impl KernelCodeGenerator {
             producer.needs_context_import = scope.needs_context_import.clone();
 
             let value = self.generate_value(&initializer.expr, &producer)?;
-            if value.kind != super::ValueKind::Other {
+            if !matches!(value.kind, ValueKind::ArrayOrDimension | ValueKind::Unknown) {
                 return Err(syn::Error::new_spanned(&initializer.expr, "kernel pipeline producers must yield arrays"));
             }
 
@@ -593,7 +593,6 @@ mod tests {
     use quote::format_ident;
     use syn::parse_quote;
 
-    use crate::kernels::ValueKind;
     use crate::kernels::tests::{generator, mapped_generator, mapped_scope, provenance, scope, scoped};
 
     use super::*;
@@ -881,7 +880,8 @@ mod tests {
                     output.store(row);
                 }
             }),
-            "unrolled kernel indices require `scalar::<T>(index)` as staged values",
+            "unrolled kernel indices are only staged in dimension arithmetic and tile indices, so use \
+             `scalar::<T>(index)` in array arithmetic",
         );
         assert_eq!(
             error(parse_quote! {
@@ -1115,7 +1115,7 @@ mod tests {
         // A loop may execute zero times, so a different source in the body cannot replace the initial source.
         first.bindings[3].kind = ValueKind::Parameter(1);
         assert_eq!(scope.merge_assignments(&first, None), expected);
-        assert_eq!(scope.bindings[3].kind, ValueKind::Other);
+        assert_eq!(scope.bindings[3].kind, ValueKind::Unknown);
     }
 
     #[test]

@@ -261,7 +261,8 @@ impl Session {
     pub(crate) fn compile_program(&self, program: &LoweredProgram) -> Result<CompiledProgram, Error> {
         program.required_identity()?;
         let invocation = program.invocation();
-        self.runtimes().ensure_with_kernel(invocation.runtime_requirements(), invocation.kernel_runtime())?;
+        self.runtimes()
+            .ensure_with_kernels(invocation.runtime_requirements(), invocation.kernel_runtimes())?;
 
         let pjrt_program = PjrtProgram::Mlir { bytecode: program.stable_hlo().as_bytes().to_vec() };
         let compilation_start = Instant::now();
@@ -508,7 +509,7 @@ impl Session {
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
         let kernel_compiler_binding =
             options.kernel_compiler_binding().or_else(|| self.compilation_options().kernel_compiler_binding());
-        let selected = select_kernels(
+        let mut selected = select_kernels(
             program,
             kernel_compiler_binding,
             target_platforms,
@@ -520,22 +521,24 @@ impl Session {
             },
         )?;
 
-        // A provider is attached to a complete invocation. Inspect the original program before selection erases
-        // the distinction between generated calls and user-supplied ones. Custom lowering can also inject native
-        // calls. In either case an explicit provider is required, even if this session ran a managed call before.
-        let kernel_runtime = kernel_compiler_binding.and_then(|binding| binding.runtime()).filter(|runtime| {
-            selected.is_some()
-                && !self.runtimes().has_provider(runtime.provider().identifier())
-                && self.lowering_rules().is_builtin()
-                && !program.regions().iter().flat_map(|region| region.instructions()).any(|instruction| {
+        let mut kernel_runtimes = selected.as_mut().map(|selected| selected.take_runtimes()).unwrap_or_default();
+        kernel_runtimes.retain(|runtime| !self.runtimes().has_provider(runtime.provider().identifier()));
+
+        // A private provider applies to the entire invocation. Custom lowering and user-supplied custom calls require
+        // explicit providers. Only the original program distinguishes user-supplied calls from generated ones.
+        if !kernel_runtimes.is_empty()
+            && (!self.lowering_rules().is_builtin()
+                || program.regions().iter().flat_map(|region| region.instructions()).any(|instruction| {
                     matches!(
                         instruction.operation(),
                         Operation::Array(ArrayOperation::CustomCall(_)) | Operation::CustomCall(_)
                     )
-                })
-        });
+                }))
+        {
+            kernel_runtimes.clear();
+        }
 
-        let program = selected.as_ref().unwrap_or(program);
+        let program = selected.as_ref().map_or(program, |selected| selected.program());
 
         if capture_count > program.input_count() {
             return Err(ProgramError::InvalidArgument {
@@ -566,7 +569,7 @@ impl Session {
                 capture_count,
                 program.output_count(),
                 &[],
-                kernel_runtime,
+                kernel_runtimes,
                 options,
                 target_platforms,
                 function_mesh,
@@ -631,7 +634,7 @@ impl Session {
             discharged.capture_count(),
             discharged.output_count(),
             discharged.external_reference_bindings(),
-            kernel_runtime,
+            kernel_runtimes,
             options,
             target_platforms,
             function_mesh,
@@ -649,7 +652,7 @@ impl Session {
         capture_count: usize,
         output_count: usize,
         reference_states: &[ExternalReferenceBinding],
-        kernel_runtime: Option<&KernelRuntime>,
+        kernel_runtimes: Vec<KernelRuntime>,
         options: &CompilationOptions,
         target_platforms: &[String],
         function_mesh: bool,
@@ -760,7 +763,7 @@ impl Session {
         self.client().resolve_shardy_debug_options(&mut compilation_options);
         self.resolve_multi_process_gpu_options(options.mesh(), &mut compilation_options);
 
-        if kernel_runtime.is_some() {
+        if !kernel_runtimes.is_empty() {
             // The FFI handler borrows a session launcher. XLA must not record launches into a graph that could
             // replay them after that launcher or its modules have been released.
             compilation_options.environment_option_overrides.insert(
@@ -838,7 +841,7 @@ impl Session {
             outputs.device_assignment,
             self.kernel_execution_key(program, options.mesh(), target_platforms)?,
         )
-        .with_kernel_runtime(kernel_runtime.cloned())
+        .with_kernel_runtimes(kernel_runtimes)
         .with_automatic_layouts(options.automatic_input_layouts().into(), options.automatic_output_layouts().into());
 
         Ok(LoweredProgram::new(lowered_module, invocation, inputs.session_constants.into()))
@@ -1973,7 +1976,7 @@ impl CompilationCacheDomain for Session {
     #[inline]
     fn supports_artifact_exchange(&self, program: &Self::LoweredProgram) -> bool {
         // Peers cannot supply native code to a private launcher, even on a shared filesystem.
-        program.invocation().kernel_runtime().is_none()
+        program.invocation().kernel_runtimes().is_empty()
     }
 
     #[inline]
@@ -5120,7 +5123,7 @@ mod tests {
         let platforms = [session.target().unwrap().platform_name().to_string()];
         let output_count = program.output_count();
         assert!(matches!(
-            session.lower_reference_free_program(&program, 0, output_count, &[], None, &options, &platforms, false),
+            session.lower_reference_free_program(&program, 0, output_count, &[], vec![], &options, &platforms, false),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -5244,7 +5247,7 @@ mod tests {
         let lower = |program: &FlatProgram<Session>| {
             let (options, output_count) = (CompilationOptions::new(mesh.clone()), program.output_count());
             session
-                .lower_reference_free_program(program, 0, output_count, &[], None, &options, &platforms, false)
+                .lower_reference_free_program(program, 0, output_count, &[], vec![], &options, &platforms, false)
                 .map(|_| ())
         };
         assert_eq!(lower(&named_call("ryft.tests.xla_cpu_named_square")), Ok(()));

@@ -61,6 +61,23 @@ fn update<V>(destination: &mut impl KernelWrite<V>, replacement: &V) -> Result<(
 
 #[test]
 fn test_kernel_reference_helper_tiles() {
+    /// Binds the tile indices to locals because a helper receives arrays, while a literal index stages a dimension.
+    #[kernel(crate = "kernels_alias")]
+    fn inline(
+        #[input(data_type = I32, rank = 0)] row: &Array,
+        #[input(data_type = I32, rank = 1)] values: &Array,
+        #[inout(data_type = I32, rank = 2)] cache: &mut Array,
+    ) {
+        let dst = cache.dynamic_index(0, row.load()).tiles([4]);
+        let src = values.tiles([4]).pad(0);
+        let first_write = 0i32;
+        let first_read = 0i32;
+        dst.store([first_write], src.load([first_read]));
+        let second_write = 1i32;
+        let second_read = 1i32;
+        dst.store([second_write], src.load([second_read]));
+    }
+
     /// Extracts the two loads and stores from the inline update of the runtime-selected cache row.
     #[kernel(crate = "kernels_alias")]
     fn extracted(
@@ -77,7 +94,7 @@ fn test_kernel_reference_helper_tiles() {
     let scalar = ArrayType::scalar(DataType::I32);
     let vector = ArrayType::new_static(DataType::I32, [6]);
     let matrix = ArrayType::new_static(DataType::I32, [3, 6]);
-    let inline = update_cache::definition(&scalar, &vector, &matrix).unwrap();
+    let inline = inline::definition(&scalar, &vector, &matrix).unwrap();
     let helper = extracted::definition(&scalar, &vector, &matrix).unwrap();
     helper.verify().unwrap();
     assert_eq!(helper.semantic_key().unwrap(), inline.semantic_key().unwrap());

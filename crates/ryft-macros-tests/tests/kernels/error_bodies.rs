@@ -192,12 +192,12 @@ fn read_only_tile_store(
 }
 
 #[kernel(crate = "ryft_kernels")]
-fn missing_tile_padding(
+fn incorrect_tile_rank(
     #[input(data_type = I32, rank = 1)] input: &Array,
     #[output(data_type = I32, shape = [2])] output: &mut Array,
 ) {
     let tiles = input.tiles([2]);
-    output.store(tiles.load([0]));
+    output.store(tiles.load([0, 0]));
 }
 
 #[kernel(crate = "ryft_kernels", grid(i = 2))]

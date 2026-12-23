@@ -356,7 +356,30 @@ impl ArrayAddressing {
     #[inline]
     pub fn ranges<'a>(&'a self, axes: &'a [ArraySliceAxis]) -> Result<ArrayIndexRanges<'a>, ProgramError> {
         let element_count = self.selection_element_count(axes)?;
-        Ok(ArrayIndexRanges { addressing: self, axes, element_count, ordinals: 0..element_count, pending: None })
+
+        // In dense storage, complete trailing axes and the contiguous axis before them form one block. Such a block is
+        // mapped as a whole. Its size divides the element count and cannot overflow because the selection is not empty.
+        let mut block_element_count = 1;
+        if self.is_dense_row_major() && element_count > 0 {
+            for (axis, slice_axis) in axes.iter().enumerate().rev() {
+                if slice_axis.size > 1 && slice_axis.stride != 1 {
+                    break;
+                }
+                block_element_count *= slice_axis.size;
+                if slice_axis.size != self.dimension(axis) {
+                    break;
+                }
+            }
+        }
+
+        Ok(ArrayIndexRanges {
+            addressing: self,
+            axes,
+            element_count,
+            block_element_count,
+            blocks: 0..element_count / block_element_count,
+            pending: None,
+        })
     }
 
     /// Returns the maximal contiguous ranges of flat logical element indices selected by `axes` in row-major order.
@@ -941,8 +964,10 @@ impl ArrayIndexRange {
 /// byte ranges are also consecutive in ascending address order, so dense slices use bulk ranges while strided,
 /// permuted, reversed, and tiled layouts split exactly where their storage does.
 ///
-/// The iterator borrows its slice metadata and tracks its position as one flat logical slice index. It allocates
-/// nothing, and every fallible rank, bounds, stride, and overflow check happens during construction.
+/// The iterator borrows its slice metadata and tracks its position as one flat block index. In dense row-major storage
+/// a block spans the complete trailing axes and a contiguous run of the preceding axis. A strided innermost selection
+/// or a different storage layout requires mapping each element separately. The iterator allocates nothing, and every
+/// fallible rank, bounds, stride, and overflow check happens during construction.
 #[derive(Clone, Debug)]
 pub struct ArrayIndexRanges<'a> {
     /// [`ArrayAddressing`] used to map each emitted logical range to physical storage.
@@ -954,10 +979,13 @@ pub struct ArrayIndexRanges<'a> {
     /// Total number of logical elements selected by this slice.
     element_count: usize,
 
-    /// Flat logical slice indices that have not yet been mapped to physical storage.
-    ordinals: Range<usize>,
+    /// Number of consecutive logical elements in each block, which are also consecutive in physical storage.
+    block_element_count: usize,
 
-    /// First non-coalesced element already read while constructing the previous output range.
+    /// Flat indices of the blocks that have not yet been mapped to physical storage.
+    blocks: Range<usize>,
+
+    /// First non-coalesced block already read while constructing the previous output range.
     pending: Option<ArrayIndexRange>,
 }
 
@@ -968,16 +996,23 @@ impl ArrayIndexRanges<'_> {
         self.element_count
     }
 
-    /// Maps one flat logical slice ordinal to its single-element logical and physical ranges.
-    fn element_range(&self, ordinal: usize) -> ArrayIndexRange {
+    /// Maps one block to its logical and physical ranges.
+    fn block_range(&self, block: usize) -> ArrayIndexRange {
+        let ordinal = block * self.block_element_count;
         let coordinate = |axis: usize| {
             let inner = self.axes[axis + 1..].iter().map(|axis| axis.size).product::<usize>();
             let position = (ordinal / inner) % self.axes[axis].size;
             self.axes[axis].start + position * self.axes[axis].stride
         };
         let element = self.addressing.logical_index_unchecked(coordinate);
-        let bytes = self.addressing.byte_range_with_coordinates(coordinate);
-        ArrayIndexRange { elements: element..element + 1, bytes }
+        let width = self.addressing.element_byte_width();
+        let byte = if self.addressing.is_dense_row_major() {
+            element * width
+        } else {
+            self.addressing.byte_offset_unchecked(coordinate)
+        };
+        let byte_count = self.block_element_count * width;
+        ArrayIndexRange { elements: element..element + self.block_element_count, bytes: byte..byte + byte_count }
     }
 }
 
@@ -985,10 +1020,9 @@ impl Iterator for ArrayIndexRanges<'_> {
     type Item = ArrayIndexRange;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut range =
-            self.pending.take().or_else(|| self.ordinals.next().map(|ordinal| self.element_range(ordinal)))?;
-        while let Some(ordinal) = self.ordinals.next() {
-            let next = self.element_range(ordinal);
+        let mut range = self.pending.take().or_else(|| self.blocks.next().map(|block| self.block_range(block)))?;
+        while let Some(block) = self.blocks.next() {
+            let next = self.block_range(block);
             if next.elements.start == range.elements.end && next.bytes.start == range.bytes.end {
                 range.elements.end = next.elements.end;
                 range.bytes.end = next.bytes.end;
@@ -1002,7 +1036,7 @@ impl Iterator for ArrayIndexRanges<'_> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.ordinals.len() + usize::from(self.pending.is_some());
+        let remaining = self.blocks.len() + usize::from(self.pending.is_some());
         (usize::from(remaining > 0), Some(remaining))
     }
 }
@@ -1607,6 +1641,22 @@ mod tests {
                 ArrayIndexRange { elements: 6..7, bytes: 24..28 },
             ],
         );
+
+        // A partial axis joins the complete ones after it. The upper bound counts the remaining blocks.
+        let nested = ArrayAddressing::new(ArrayType::new_static(DataType::U8, [2, 3, 2, 2])).unwrap();
+        let axes = [(0..2).into(), (1..3).into(), (0..2).into(), (0..2).into()];
+        let mut ranges = nested.ranges(&axes).unwrap();
+        assert_eq!(ranges.size_hint(), (1, Some(2)));
+        assert_eq!(ranges.next(), Some(ArrayIndexRange { elements: 4..12, bytes: 4..12 }));
+        assert_eq!(ranges.next(), Some(ArrayIndexRange { elements: 16..24, bytes: 16..24 }));
+        assert_eq!(ranges.next(), None);
+
+        // The stride of a singleton axis cannot split a contiguous block.
+        let singleton = ArrayAddressing::new(ArrayType::new_static(DataType::U16, [2, 1, 4])).unwrap();
+        let axes = [(0..2).into(), ArraySliceAxis::new(0, 1, 3), (0..4).into()];
+        let ranges = singleton.ranges(&axes).unwrap();
+        assert_eq!(ranges.size_hint(), (1, Some(1)));
+        assert_eq!(ranges.collect::<Vec<_>>(), vec![ArrayIndexRange { elements: 0..8, bytes: 0..16 }]);
 
         // Coalescing follows physical storage and therefore splits permuted and reversed layouts.
         let permuted = ArrayAddressing::new(

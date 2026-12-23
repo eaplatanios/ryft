@@ -2668,7 +2668,7 @@ pub(super) mod tests {
         let artifact = output.artifact();
         let kernel = test_kernel();
         let driver = test_driver();
-        let right = shifted_copy(1 << 20, 0x1000000, 0x1000008);
+        let right = shifted_copy(1 << 20, 0x1000000, 0x1000010);
         let distant = shifted_copy(1 << 20, 0x1000000, 0x1200000);
 
         // Copy-free sections need no stream resources. Unsupported graph allocation must stop before issuing any of the
@@ -2690,7 +2690,7 @@ pub(super) mod tests {
         }
 
         // The first launch can reverse direction while the upload is still pending.
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000010, 0x1000000), Ok(()));
         let mut expected = ["cuGraphExecMemcpyNodeSetParams", "cuGraphExecKernelNodeSetParams"].repeat(4);
         expected.extend(["cuGraphLaunch", "cuEventRecord"]);
         assert!(calls().ends_with(&expected));
@@ -2705,7 +2705,7 @@ pub(super) mod tests {
         let artifact = output.artifact();
         let kernel = test_kernel();
         let driver = test_driver();
-        let launch = shifted_copy(1 << 20, 0x1000000, 0x1000008);
+        let launch = shifted_copy(1 << 20, 0x1000000, 0x1000010);
 
         // Synchronize after each upload and launch. A new stream must not discard its idle peer's graph.
         for generation in 0..2 {
@@ -2716,7 +2716,7 @@ pub(super) mod tests {
 
         for generation in [0, 1, 0, 1] {
             set_stream(0, generation);
-            assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008), Ok(()));
+            assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010), Ok(()));
         }
 
         let trace = calls();
@@ -2735,7 +2735,7 @@ pub(super) mod tests {
         let artifact = output.artifact();
         let kernel = test_kernel();
         let driver = test_driver();
-        let launch = shifted_copy(1 << 20, 0x1000000, 0x1000008);
+        let launch = shifted_copy(1 << 20, 0x1000000, 0x1000010);
 
         // A failed upload can leave pending work, but retrying preparation cannot repeat kernel writes.
         fail("cuGraphUpload", [701]);
@@ -2807,7 +2807,7 @@ pub(super) mod tests {
     fn test_cuda_driver_launch_shifted_copy() {
         let output = fixture_output_for(&split_copy(4097).verify().unwrap());
         let artifact = output.artifact();
-        let launch = shifted_copy(4097, 100, 108);
+        let launch = shifted_copy(4097, 96, 112);
         launch.validate(artifact).unwrap();
         let stream = unsafe { launch.stream().to_c_api() }.cast();
         let kernel = test_kernel();
@@ -2869,27 +2869,27 @@ pub(super) mod tests {
         let driver = test_driver();
 
         // Reversing direction must replace all eight bindings, even with the first launch still pending.
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008), Ok(()));
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000010, 0x1000000), Ok(()));
         let addresses = STATE.with_borrow(|state| state.node_addresses.clone());
         assert_eq!(
             addresses,
             [
                 (2, 0x1600000),
-                (3, 0x1600008),
+                (3, 0x1600010),
                 (4, 0x1400000),
-                (5, 0x1400008),
+                (5, 0x1400010),
                 (6, 0x1200000),
-                (7, 0x1200008),
+                (7, 0x1200010),
                 (8, 0x1000000),
-                (9, 0x1000008),
-                (2, 0x1000008),
+                (9, 0x1000010),
+                (2, 0x1000010),
                 (3, 0x1000000),
-                (4, 0x1200008),
+                (4, 0x1200010),
                 (5, 0x1200000),
-                (6, 0x1400008),
+                (6, 0x1400010),
                 (7, 0x1400000),
-                (8, 0x1600008),
+                (8, 0x1600010),
                 (9, 0x1600000),
             ],
         );
@@ -2904,7 +2904,7 @@ pub(super) mod tests {
 
         // A recycled stream handle gets a separate executable while the old submission remains outstanding.
         set_stream(0, 1);
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010), Ok(()));
         assert_eq!(calls().iter().filter(|&&call| call == "cuGraphCreate").count(), 2);
         STATE.with_borrow_mut(|state| state.completed.push(1));
         assert_eq!(driver.is_idle(&kernel), Ok(false));
@@ -2927,7 +2927,7 @@ pub(super) mod tests {
 
         // Unsupported graph memory must leave the arguments untouched for ordinary stream submission.
         fail("cuGraphAddMemAllocNode", [ffi::NOT_SUPPORTED]);
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000010, 0x1000000), Ok(()));
         assert!(calls().ends_with(&commands));
         assert_eq!(calls().iter().filter(|&&call| call == "cuGraphDestroy").count(), 1);
 
@@ -2936,11 +2936,11 @@ pub(super) mod tests {
             .with_launch_dimensions(artifact.launch_dimensions().with_grid([2048, 1, 1]).unwrap())
             .with_input_snapshots(&split_copy(1 << 21).verify().unwrap(), output.arguments())
             .unwrap();
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000010, 0x1000000), Ok(()));
         assert!(calls().ends_with(&["cuGraphLaunch", "cuEventRecord"]));
-        assert_eq!(launch_copy(&driver, &kernel, &larger, 0x1000008, 0x1000000), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, &larger, 0x1000010, 0x1000000), Ok(()));
         assert!(calls().ends_with(&commands));
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000010, 0x1000000), Ok(()));
         assert!(calls().ends_with(&["cuGraphExecKernelNodeSetParams", "cuGraphLaunch", "cuEventRecord"]));
     }
 
@@ -2955,7 +2955,7 @@ pub(super) mod tests {
         // A failed attribute query can report an earlier asynchronous error. Never mask it by launching directly.
         fail("cuPointerGetAttributes", [700]);
         assert!(matches!(
-            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010),
             Err(Error::Driver { operation, code: 700, .. }) if operation == "cuPointerGetAttributes",
         ));
         assert_eq!(calls().last(), Some(&"cuPointerGetAttributes"));
@@ -2963,29 +2963,29 @@ pub(super) mod tests {
         // Failed construction leaves no executable. The next call builds the graph again.
         fail("cuGraphAddMemAllocNode", [2]);
         assert!(matches!(
-            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010),
             Err(Error::Driver { operation, code: 2, .. }) if operation == "cuGraphAddMemAllocNode",
         ));
         assert!(calls().ends_with(&["cuGraphAddMemAllocNode", "cuGraphDestroy"]));
 
         fail("cuGraphAddMemFreeNode", [701]);
         assert!(matches!(
-            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010),
             Err(Error::Driver { operation, code: 701, .. }) if operation == "cuGraphAddMemFreeNode",
         ));
         assert!(calls().ends_with(&["cuGraphAddMemFreeNode", "cuGraphDestroy"]));
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010), Ok(()));
 
         // Do not launch a partially updated graph or retry a launch that may have modified device memory.
         fail("cuGraphExecMemcpyNodeSetParams", [ffi::SUCCESS, 702]);
         assert!(matches!(
-            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010),
             Err(Error::Driver { operation, code: 702, .. }) if operation == "cuGraphExecMemcpyNodeSetParams",
         ));
         assert_eq!(calls().last(), Some(&"cuGraphExecMemcpyNodeSetParams"));
 
         fail("cuGraphExecKernelNodeSetParams", [ffi::SUCCESS, 704]);
-        let failed = launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000);
+        let failed = launch_copy(&driver, &kernel, artifact, 0x1000010, 0x1000000);
         assert!(matches!(
             failed,
             Err(Error::Driver { operation, code: 704, .. }) if operation == "cuGraphExecKernelNodeSetParams",
@@ -2996,17 +2996,17 @@ pub(super) mod tests {
         // Retry with new addresses. Replace both the first section's successful update and the untouched final sections
         // from the original right shift.
         STATE.with_borrow_mut(|state| state.node_addresses.clear());
-        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1600008, 0x1600000), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1600010, 0x1600000), Ok(()));
         assert_eq!(
             STATE.with_borrow(|state| state.node_addresses.clone()),
             [
-                (2, 0x1600008),
+                (2, 0x1600010),
                 (3, 0x1600000),
-                (4, 0x1800008),
+                (4, 0x1800010),
                 (5, 0x1800000),
-                (6, 0x1a00008),
+                (6, 0x1a00010),
                 (7, 0x1a00000),
-                (8, 0x1c00008),
+                (8, 0x1c00010),
                 (9, 0x1c00000),
             ],
         );
@@ -3015,7 +3015,7 @@ pub(super) mod tests {
         // A launch error can indicate that the kernel already wrote to device memory.
         fail("cuGraphLaunch", [703]);
         assert!(matches!(
-            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010),
             Err(Error::Submission { cause })
                 if matches!(*cause, Error::Driver { ref operation, code: 703, .. } if operation == "cuGraphLaunch"),
         ));
@@ -3035,7 +3035,7 @@ pub(super) mod tests {
         // Without node updates, the first section may have written its result when the second copy fails.
         STATE.with_borrow_mut(|state| state.missing_node_updates = true);
         fail("cuMemcpyDtoDAsync", [ffi::SUCCESS, 701]);
-        let result = launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008);
+        let result = launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000010);
         assert!(matches!(result, Err(Error::Submission { cause })
             if matches!(*cause, Error::Driver { ref operation, code: 701, .. } if operation == "cuMemcpyDtoDAsync")));
         assert_eq!(STATE.with_borrow(|state| state.launch.unwrap().1), [256, 1, 1]);
@@ -3340,7 +3340,7 @@ pub(super) mod tests {
         let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
         let kernel = test_kernel();
         let driver = test_driver();
-        assert_eq!(launch_copy(&driver, &kernel, output.artifact(), 0x1000000, 0x1000008), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, output.artifact(), 0x1000000, 0x1000010), Ok(()));
         STATE.with_borrow_mut(|state| state.completed.push(1));
 
         // Losing the executable handle to a failed destroy precludes unloading its module, even after a wait.

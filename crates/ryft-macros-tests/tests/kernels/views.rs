@@ -4,7 +4,7 @@ use pretty_assertions::assert_eq;
 
 use ryft_core::{
     Array, ArrayIrValue, ArrayType, Context, DIMENSION_FROM_SCALAR_OPERATION_NAME, DataType, DimensionError,
-    InstructionId, Operation, ProgramError, ReferenceRead, ReferenceRoot, ReferenceView, TypeError,
+    DimensionValue, InstructionId, Operation, ProgramError, ReferenceRead, ReferenceRoot, ReferenceView, TypeError,
 };
 use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError,
@@ -255,6 +255,21 @@ fn scratch_tile(
     output.store(tiles.load([0]));
 }
 
+/// Copies two columns of each selected row. The table supplies the only index that needs a runtime check.
+#[kernel(crate = "kernels_alias")]
+fn selected_rows(
+    #[input(data_type = I32, rank = 1)] table: &Array,
+    #[input(data_type = I32, rank = 2)] values: &Array,
+    #[output(data_type = I32, shape = [table.shape()[0], WIDTH], tile = [1, WIDTH], boundary = in_bounds)]
+    output: &mut Array,
+) {
+    let [entry, _column] = output.tile_index();
+    let entries = table.tiles([1]);
+    let rows = values.tiles([1, WIDTH]);
+    let row = entries.load([entry]).reshape([]);
+    output.store(rows.load([row, 1i32]));
+}
+
 /// The boundary of the destination window and the end of the selected view can both clip the same write.
 #[kernel(crate = "kernels_alias", grid(i = 2))]
 fn masked_tile_store(
@@ -392,12 +407,14 @@ fn test_update_cache() {
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
         let context = references[0].context();
         let row = ReferenceView::new(references[2].clone())?.dynamic_index(0, &references[0].read()?)?;
-        for index in [0i32, 1] {
-            let coordinate = || context.lift(ArrayIrValue::Array(Array::scalar(index)?));
-            let destination = coordinate()?;
-            let tile = context.tile_load(&references[1], [4], &[coordinate()?], 0i32)?;
+
+        for index in [0, 1] {
+            let destination = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(index)?))?;
+            let source = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(index)?))?;
+            let tile = context.tile_load(&references[1], [4], &[source], Some(0i32))?;
             context.tile_store(&row, [4], &[destination], &tile)?;
         }
+
         Ok(())
     })
     .unwrap();
@@ -454,6 +471,34 @@ fn test_tile_coordinates() {
     assert_eq!(
         scratch_tile(&Array::vector(vec![1i32, 2, 3, 4]).unwrap()),
         Ok(Array::vector(vec![3i32, 4, 5, -1]).unwrap()),
+    );
+}
+
+#[test]
+fn test_complete_tile_loads() {
+    let values = Array::matrix(3, 5, (0i32..15).collect()).unwrap();
+    let table = Array::vector(vec![2i32, 0]).unwrap();
+    assert_eq!(selected_rows(&table, &values), Ok(Array::matrix(2, 2, vec![12i32, 13, 2, 3]).unwrap()));
+
+    for row in [-1i32, 3] {
+        assert_eq!(
+            selected_rows(&Array::vector(vec![0, row]).unwrap(), &values),
+            Err(ProgramError::custom(DimensionError::RequirementViolation {
+                message: format!(
+                    "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `tile_index_0` = {row} is \
+                     outside its declared bounds [0, 3)",
+                ),
+            })),
+        );
+    }
+
+    // One column is too narrow for a tile of two, so tracing rejects the kernel.
+    let vector = ArrayType::new_static(DataType::I32, [2]);
+    assert_eq!(
+        selected_rows::definition(&vector, &ArrayType::new_static(DataType::I32, [3, 1])).unwrap_err(),
+        KernelError::Program(ProgramError::Type(TypeError::invalid(
+            "kernel tile load without padding requires a complete tile of extent 2 along axis 1 of extent 1",
+        ))),
     );
 }
 

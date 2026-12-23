@@ -247,6 +247,7 @@ impl PtxKernel {
         }
 
         digest.update(launch.dynamic_shared_memory_bytes().to_le_bytes());
+        digest.update(self.artifact.pointer_alignment().to_le_bytes());
         digest.update([u8::from(self.per_shard)]);
 
         for map in &self.tensor_maps {
@@ -268,6 +269,7 @@ impl PtxKernel {
             || options.occupancy().is_some()
             || !options.pointer_loads().is_empty()
             || !options.tma_stores()
+            || options.clamped_indices()
         {
             return Err(Error::Invalid { message: "explicit PTX does not accept Tile IR tuning options".into() });
         }
@@ -442,14 +444,18 @@ mod tests {
         let other = changed.verify().unwrap();
         let artifact = ptx_artifact(PtxKernel::abi(&kernel, false, 0).unwrap(), 1);
         let launch = artifact.launch_dimensions().with_dynamic_shared_memory_bytes(256);
+        let aligned = artifact.clone().with_pointer_alignment(64).unwrap();
 
         // SAFETY: The fixtures are only hashed. The PTX image is never compiled or executed.
         let binding = unsafe { PtxKernel::bind(&kernel, artifact.clone()) }.unwrap();
+        // SAFETY: Only the declared pointer alignment changes in this metadata fixture.
+        let aligned = unsafe { PtxKernel::bind(&kernel, aligned) }.unwrap();
         // SAFETY: Only the declared launch dimensions change in this metadata fixture.
         let resized = unsafe { PtxKernel::bind(&kernel, artifact.with_launch_dimensions(launch)) }.unwrap();
         // SAFETY: The alternative body has the same ABI and is used only to check the digest.
         let rebound = unsafe { PtxKernel::bind(&other, artifact) }.unwrap();
         assert_eq!(binding.digest(), binding.clone().digest());
+        assert_ne!(binding.digest(), aligned.digest());
         assert_ne!(binding.digest(), resized.digest());
         assert_ne!(binding.digest(), rebound.digest());
     }
@@ -489,7 +495,8 @@ mod tests {
             options.clone().with_worker_warps(Some(4)).unwrap(),
             options.clone().with_occupancy(Some(2)).unwrap(),
             options.clone().with_pointer_loads([1]),
-            options.with_tma_stores(false),
+            options.clone().with_tma_stores(false),
+            options.with_clamped_indices(true),
         ] {
             assert!(matches!(
                 binding.validate(&key, target, &tuned),

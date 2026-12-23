@@ -12,6 +12,8 @@ cuTile. It assumes [Using Kernels in Programs](using-kernels-in-programs.md) and
 cuTile. The first program compares compiler reports on a host without a GPU or the CUDA toolkit. The second needs an
 NVIDIA GPU. It measures two schedules, saves the winning kernel and its configuration, then reloads them and checks all
 five squares. A later process can skip the measurements and run the same bundle without the toolkit.
+[Choosing a Tile Size](#choosing-a-tile-size) shows how to compare different definitions when the tile
+size changes the kernel itself.
 
 Use the following dependency entry for the first program.
 
@@ -186,6 +188,74 @@ The default run also tries a live binding with a different cluster size. Expect
 `invalid compiled kernel: compiler binding configuration mismatch` after the squares. The [GB10
 run](../reference/platform-support.md#evidence) checked both the squares and this diagnostic using the original live
 binding for the successful load. It did not test rebuilding the binding from disk or running in a fresh process.
+
+## Choosing a Tile Size
+
+How many terms should a matrix product add to each output per iteration? A larger tile takes fewer iterations,
+but the assembler may run out of shared memory for bulk copies. The
+[tile size example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/tile_sizes.rs)
+tries five depths on one GPU. Run it from the Ryft checkout with the [CUDA tools](cuda.md#the-toolchain) and
+the CUDA 13 PJRT plugin.
+
+```sh
+export RYFT_CUTILE_TILEIRAS=/path/to/tileiras
+cargo run --release -p ryft --no-default-features --features cutile,cuda-13 \
+    --example kernels_tile_sizes
+```
+
+Each program owns a 128 by 64 output tile. With `product::definition::<32>`, each iteration loads a 128 by 32 tile from
+the left matrix and a 32 by 64 tile from the right. The update `total += left_tile.dot::<f32>(right_tile)` lets the
+tensor cores [accumulate the products](cuda.md#summing-matrix-products) directly. Doubling the depth to 64 halves the
+number of iterations from 14 to 7 without changing the output tile.
+
+Three observations from attention kernels on one NVIDIA B200 suggest which sizes to try first.
+
+- **Keep one running sum per loop.** Computing the key and value gradients in separate kernels was faster even though
+  they read the same inputs.
+- **Make the side the program owns the long one.** The forward kernel owned 128 queries and visited 64 keys at a time.
+  The key gradient kernel reversed the roles, owning 128 keys and visiting 32 queries at a time. Each iteration spread
+  its fixed cost over more results.
+- **Grow the input tiles as long as the assembler keeps the bulk loads.** Increasing the tile size one step too far cost
+  the gradient kernels both bulk loads and fast tensor core instructions. Some took three to six times as long.
+
+Use these observations to choose candidates. The best size can change with the device, the kernel or the compiler.
+
+### Filtering and Measuring the Candidates
+
+The example multiplies two `BF16` matrices of shapes `[1024, 448]` and `[448, 1024]`. All five depths share the same
+input and output types, so the binder from `product::specialize::<4>` supplies one contract for the search. Depths 4,
+16, 32 and 64 divide 448 evenly. At depth 128 the fourth iteration has only 64 terms left. Zero padding keeps the result
+correct, but the [compiler report](cuda.md#options-and-the-report) shows that the inputs lose their partition views. The
+example requires all three views, including the output, and uses
+[`KernelRegion::unsupported`](../api/ryft_xla/kernels/selection/struct.KernelRegion.html#method.unsupported) to record
+the reason for skipping depth 128 before compilation. The reason is part of the cache key, so the example prints the
+source location separately. Moving a compiled kernel can still cause a cache miss because its XLA custom call records
+source locations.
+
+[`KernelTuner::prepare_contract`](../api/ryft_xla/kernels/tuning/struct.KernelTuner.html#method.prepare_contract) checks
+the remaining kernels against an ordinary XLA product on the same inputs. The entries vary by row and column so that
+loading the wrong tile can change the result. Small integers keep every partial sum exact in `F32`. The tuner measures
+the reference and each matching kernel, with 10 warmups and 101 timed calls apiece. The lowest median wins. The 95th
+percentile breaks ties, followed by declaration order.
+
+### Reading the Results
+
+XLA can win the search, but only cuTile produces `tileiras` remarks. After timing, the example recompiles the fastest
+qualifying cuTile kernel and a slower one with `with_remarks(true)`. A partition view lets the assembler use the Tensor
+Memory Accelerator (TMA). Check the remarks to see whether it did and which instructions computed the products.
+
+In one run of the release build on a DGX Spark with an NVIDIA GB10, depth 32 won with a median of 611µs. The median for
+depth 4 was 1,644µs. For depth 32, `tileiras` 13.3 reported two TMA loads and a tensor core product. At depth 4 the
+product was too small for the tensor cores, so the assembler used fused multiply-add instructions. That kernel also ran
+112 iterations instead of 14.
+
+Two fresh searches both selected depth 16. Depth 4 was slowest in all three runs. The times include submission and the
+wait for completion, so repeat the search on your workload before drawing conclusions from small differences. Use the
+remarks to investigate the timings. Their wording can change between toolkits.
+
+Set `RYFT_COMPILATION_CACHE_DIR` to a private directory to reuse the measurements. Run the same command twice and look
+for `cache hit: true` on the second run. The example still asks for remarks because the cache does not store them. Use
+a fresh directory to measure again after changing the driver or other settings outside Ryft.
 
 ## Further Examples
 

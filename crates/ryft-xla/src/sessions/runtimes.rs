@@ -774,17 +774,17 @@ impl RuntimeRegistry {
     ///
     /// Propagates errors from normalizing `requirements` or resolving an extension through [`Self::instance`].
     pub(crate) fn ensure(&self, requirements: &[RuntimeRequirement]) -> Result<(), Error> {
-        self.ensure_with_kernel(requirements, None)
+        self.ensure_with_kernels(requirements, &[])
     }
 
-    /// Resolves ordinary providers and, for a local compilation, its private kernel runtime.
-    pub(crate) fn ensure_with_kernel(
+    /// Resolves ordinary providers and, for a local compilation, its private kernel runtimes.
+    pub(crate) fn ensure_with_kernels(
         &self,
         requirements: &[RuntimeRequirement],
-        kernel: Option<&KernelRuntime>,
+        kernels: &[KernelRuntime],
     ) -> Result<(), Error> {
         for requirement in normalize_runtime_requirements(requirements.iter().cloned())? {
-            self.instance(&requirement, kernel)?;
+            self.instance(&requirement, kernels)?;
         }
         Ok(())
     }
@@ -803,12 +803,12 @@ impl RuntimeRegistry {
         &self,
         requirements: &[RuntimeRequirement],
         mesh: &DeviceMesh,
-        kernel: Option<&KernelRuntime>,
+        kernels: &[KernelRuntime],
     ) -> Result<ExecutionResources, Error> {
         let mut resources =
             ExecutionResources { client: self.client, context: None, user_data: HashSet::new(), retained: Vec::new() };
         for requirement in normalize_runtime_requirements(requirements.iter().cloned())? {
-            let runtime = self.instance(&requirement, kernel)?;
+            let runtime = self.instance(&requirement, kernels)?;
             runtime.validate(mesh)?;
             runtime.prepare(&mut resources)?;
         }
@@ -851,7 +851,7 @@ impl RuntimeRegistry {
     fn instance(
         &self,
         requirement: &RuntimeRequirement,
-        kernel: Option<&KernelRuntime>,
+        kernels: &[KernelRuntime],
     ) -> Result<Arc<dyn RuntimeExtension>, Error> {
         // Check the current invocation before consulting the cache. A previous launch can leave a live launcher
         // in the slot, but a hand-authored call or a deserialized program cannot use it by naming its identifier.
@@ -859,7 +859,9 @@ impl RuntimeRegistry {
             .extensions
             .providers
             .get(requirement.identifier())
-            .or_else(|| kernel.map(KernelRuntime::provider).filter(|p| p.identifier() == requirement.identifier()))
+            .or_else(|| {
+                kernels.iter().map(KernelRuntime::provider).find(|p| p.identifier() == requirement.identifier())
+            })
             .ok_or_else(|| RuntimeError::MissingProvider { identifier: requirement.identifier.clone() })?;
 
         let slot = {
@@ -1137,7 +1139,7 @@ mod tests {
     /// Prepares one single-device invocation without runtime requirements.
     fn prepare_without_requirements(registry: &RuntimeRegistry) -> ExecutionResources {
         let client = registry.client;
-        registry.prepare(&[], &domain_mesh(client, "x", 1), None).unwrap()
+        registry.prepare(&[], &domain_mesh(client, "x", 1), &[]).unwrap()
     }
 
     /// Poisons `mutex` by unwinding while holding its lock.
@@ -1864,34 +1866,37 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_registry_ensure_with_kernel() {
+    fn test_runtime_registry_ensure_with_kernels() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let provider = Arc::new(CountingProvider::new("test.kernel"));
+        let other = Arc::new(CountingProvider::new("test.other"));
 
-        // SAFETY: This registration-only provider counts initializations and launches no native code.
-        let runtime = unsafe { KernelRuntime::new::<(), ()>(provider.clone()) };
-        let requirements = [RuntimeRequirement::builtin("test.kernel")];
+        // SAFETY: These registration-only providers count initializations and launch no native code.
+        let runtimes =
+            unsafe { [KernelRuntime::new::<(), ()>(provider.clone()), KernelRuntime::new::<(), ()>(other.clone())] };
+        let requirements = [RuntimeRequirement::builtin("test.kernel"), RuntimeRequirement::builtin("test.other")];
         let registry = RuntimeRegistry::new(client, RuntimeExtensions::empty());
-        registry.ensure_with_kernel(&requirements, Some(&runtime)).unwrap();
-        registry.prepare(&requirements, &mesh, Some(&runtime)).unwrap();
+        registry.ensure_with_kernels(&requirements, &runtimes).unwrap();
+        registry.prepare(&requirements, &mesh, &runtimes).unwrap();
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other.calls.load(Ordering::SeqCst), 1);
 
         // Warming the cache authorizes neither a later raw call nor a different requirement in the same program.
         assert!(matches!(registry.ensure(&requirements), Err(Error::Runtime(RuntimeError::MissingProvider { .. }))));
         assert!(matches!(
-            registry.prepare(&requirements, &mesh, None),
+            registry.prepare(&requirements, &mesh, &[]),
             Err(Error::Runtime(RuntimeError::MissingProvider { .. }))
         ));
         assert!(matches!(
-            registry.ensure_with_kernel(&[RuntimeRequirement::builtin("test.other")], Some(&runtime)),
+            registry.ensure_with_kernels(&requirements, &runtimes[..1]),
             Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == "test.other"
         ));
 
         let explicit = Arc::new(CountingProvider::new("test.kernel"));
         let configuration = RuntimeExtensions::empty().with_provider(explicit.clone()).unwrap();
         let registry = RuntimeRegistry::new(client, configuration);
-        registry.ensure_with_kernel(&requirements, Some(&runtime)).unwrap();
+        registry.ensure_with_kernels(&requirements, &runtimes).unwrap();
         assert_eq!(explicit.calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
@@ -2204,7 +2209,7 @@ mod tests {
         let configuration = RuntimeExtensions::empty().with_provider(provider.clone()).unwrap();
         let registry = RuntimeRegistry::new(client, configuration);
         let requirements = [RuntimeRequirement::builtin("test.provider")];
-        let mut resources = registry.prepare(&requirements, &mesh, None).unwrap();
+        let mut resources = registry.prepare(&requirements, &mesh, &[]).unwrap();
         let (context, _, retained) = resources.take_for_submission();
 
         // A registration-only extension still initializes, but its invocation needs no context or retained resources.
@@ -2219,8 +2224,8 @@ mod tests {
         let providers = state_providers(&Arc::default(), &Arc::default(), false);
         let registry = RuntimeRegistry::new(client, providers);
         let requirement = RuntimeRequirement::builtin(LEFT_STATE_IDENTIFIER);
-        let runtime = Arc::downgrade(&registry.instance(&requirement, None).unwrap());
-        let mut resources = registry.prepare(&[requirement], &domain_mesh(client, "x", 1), None).unwrap();
+        let runtime = Arc::downgrade(&registry.instance(&requirement, &[]).unwrap());
+        let mut resources = registry.prepare(&[requirement], &domain_mesh(client, "x", 1), &[]).unwrap();
         let (context, _, retained) = resources.take_for_submission();
         assert!(context.is_some());
         let (event, promise) = client.event(()).unwrap();
@@ -2287,7 +2292,7 @@ mod tests {
         let registry = RuntimeRegistry::new(client, configuration);
         let mesh = domain_mesh(client, "invocation", 1);
         assert!(matches!(
-            registry.prepare(&[RuntimeRequirement::builtin("test.mesh")], &mesh, None),
+            registry.prepare(&[RuntimeRequirement::builtin("test.mesh")], &mesh, &[]),
             Err(error) if error.downcast_custom::<std::io::Error>()
                 .is_some_and(|error| error.to_string() == "fixture rejected the invocation mesh"),
         ));

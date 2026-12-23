@@ -1,7 +1,7 @@
 //! Authenticated artifacts for managed kernel calls. A [`KernelCompilerBinding`](crate::KernelCompilerBinding) can
 //! reuse the output of a local compiler through the session's [`DiskCache`]. Only the adapter attributes persist.
-//! Each hit rebuilds the call against the current verified signature, including its aliases, layouts, effects, and
-//! source locations. The [`KernelCustomCallAdapter`] checks the native payload before lowering continues.
+//! Each hit rebuilds the call against the current verified signature, including its aliases, layouts and effects.
+//! The [`KernelCustomCallAdapter`] checks the native payload before selection attaches the current source locations.
 
 use std::borrow::Cow;
 
@@ -14,8 +14,7 @@ use ryft_kernels::{KERNEL_KEY_VERSION, KernelExtension, VerifiedKernel};
 use crate::compilation::authentication::{CacheKey, Purpose};
 use crate::compilation::persistence::PersistentEnvelope;
 use crate::kernels::{
-    CustomCallOperationKernelExtension, KERNEL_PROVENANCE_ATTRIBUTE, KernelCallError, KernelCustomCallAdapter,
-    validate_kernel_effects, with_kernel_provenance,
+    CustomCallOperationKernelExtension, KERNEL_PROVENANCE_ATTRIBUTE, KernelCustomCallAdapter, validate_kernel_effects,
 };
 use crate::{CustomCallOperationExtension, RuntimeRequirement};
 
@@ -42,26 +41,25 @@ impl<'o> KernelArtifact<'o> {
     const MAGIC: &[u8; 8] = b"RYFTKER1";
 
     /// Binds the verified source to its runtime and complete producer configuration, including live execution facts.
-    pub(super) fn new<Extension: KernelExtension>(
+    pub(super) fn new(
         disk: &'o DiskCache,
         authentication: &'o CacheKey,
         target: &'o str,
-        kernel: &VerifiedKernel<'_, Extension>,
+        semantic: &str,
         configuration: &[u8],
         adapter_configuration: &[u8],
-    ) -> Result<Self, KernelCallError> {
+    ) -> Self {
         let mut digest = Sha256::new();
         digest.update(Self::MAGIC);
         digest.update(KERNEL_KEY_VERSION.to_le_bytes());
         digest.update(RuntimeRequirement::builtin(target).abi_version().to_le_bytes());
 
-        let semantic = kernel.definition().semantic_key()?;
         for bytes in [target.as_bytes(), semantic.as_bytes(), configuration, adapter_configuration] {
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(bytes);
         }
 
-        Ok(Self { disk, authentication, target, key: digest.finalize().into() })
+        Self { disk, authentication, target, key: digest.finalize().into() }
     }
 
     /// Rejects incompatible or unverifiable records before handing any native bytes to the adapter.
@@ -104,7 +102,6 @@ impl<'o> KernelArtifact<'o> {
         }
 
         call.validate_kernel_identity(kernel, Some((configuration, adapter_configuration))).ok()?;
-        let call = with_kernel_provenance(kernel, call).ok()?;
         adapter.accepts_cached_call(kernel, &call).then_some(call)
     }
 
@@ -188,7 +185,8 @@ mod tests {
         let adapter = ImageAdapter::default();
         let target = ORDERED_IO_RUNTIME_IDENTIFIER;
         let key = adapter.configuration_key().unwrap();
-        let entry = KernelArtifact::new(&disk, &authentication, target, &kernel, b"first", &key).unwrap();
+        let semantic = source.semantic_key().unwrap();
+        let entry = KernelArtifact::new(&disk, &authentication, target, &semantic, b"first", &key);
         let call = KernelCustomCall::from_output(&kernel, b"first", &(), &adapter).unwrap();
         assert!(entry.store(&kernel, &adapter, call.operation()));
         assert_eq!(entry.load(&kernel, b"first", &adapter, &key).as_ref(), Some(call.operation()));
@@ -197,7 +195,7 @@ mod tests {
         // Recompute the ordinary disk checksum for every substitution. Only the authenticated record binds the
         // complete binary image to the producer and distinguishes it from an executable.
         let mut bytes = disk.get_auxiliary(KernelArtifact::NAMESPACE, &entry.key).unwrap().unwrap();
-        let other = KernelArtifact::new(&disk, &authentication, target, &kernel, b"second", &key).unwrap();
+        let other = KernelArtifact::new(&disk, &authentication, target, &semantic, b"second", &key);
         disk.put_auxiliary(KernelArtifact::NAMESPACE, &other.key, &bytes).unwrap();
         assert!(other.load(&kernel, b"second", &adapter, &key).is_none());
 

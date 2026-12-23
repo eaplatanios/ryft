@@ -479,9 +479,9 @@ impl CudaKernelAbi {
 /// Immutable CUDA artifact and its backend-neutral launch metadata.
 ///
 /// Equality compares [`Self::format`], canonical image bytes (i.e., treating NUL-terminated and unterminated PTX text
-/// identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], [`Self::abi`] and any
-/// input snapshot requirements supplied by the compiler. Hashing uses a precomputed digest of the format, canonical
-/// image and symbol alongside the other metadata.
+/// identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], [`Self::abi`],
+/// [`Self::pointer_alignment`] and any input snapshot requirements supplied by the compiler. Hashing uses a
+/// precomputed digest of the format, canonical image and symbol alongside the other metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaKernelArtifact {
     /// Shared immutable artifact payload, including the digest used to identify a loaded function.
@@ -489,6 +489,9 @@ pub struct CudaKernelArtifact {
 
     /// Per-variant execution defaults, independent of the shared compiled image.
     launch_dimensions: CudaKernelLaunchDimensions,
+
+    /// Power-of-two alignment in bytes that every device pointer of a launch must have.
+    pointer_alignment: u64,
 
     /// Dense array spans for maps that require a snapshot when an input partially overlaps the output.
     snapshots: Option<Arc<CudaInputSnapshots>>,
@@ -601,6 +604,7 @@ impl CudaKernelArtifact {
 
         Ok(Self {
             launch_dimensions,
+            pointer_alignment: 1,
             snapshots: None,
             payload: Arc::new(CudaKernelArtifactPayload {
                 image_digest: image_digest(format, image, &symbol),
@@ -626,6 +630,25 @@ impl CudaKernelArtifact {
     /// dimensions still cover the full logical domain. Fewer blocks can silently leave outputs unwritten.
     pub fn with_launch_dimensions(&self, launch_dimensions: CudaKernelLaunchDimensions) -> Self {
         Self { launch_dimensions, ..self.clone() }
+    }
+
+    /// Returns an artifact whose launches require every device pointer to be a multiple of `alignment` bytes.
+    /// A new artifact accepts any address, which corresponds to an alignment of 1.
+    ///
+    /// Declare the alignment that the image assumes so the launcher can reject misaligned pointers. The cuTile compiler
+    /// does this for arrays in kernels that it generates for a single device. If a launch needs a temporary copy of an
+    /// overlapping input, the launcher can guarantee at most 256 bytes of alignment and rejects stricter requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] if `alignment` is not a power of two.
+    pub fn with_pointer_alignment(self, alignment: u64) -> Result<Self, Error> {
+        if !alignment.is_power_of_two() {
+            return Err(Error::invalid_argument(format!(
+                "CUDA pointer alignment must be a power of two, got {alignment}",
+            )));
+        }
+        Ok(Self { pointer_alignment: alignment, ..self })
     }
 
     /// Binds the overlap checks for direct execution of a subdivided map.
@@ -689,6 +712,12 @@ impl CudaKernelArtifact {
     /// Returns the default launch resources, which can be changed with [`Self::with_launch_dimensions`].
     pub fn launch_dimensions(&self) -> CudaKernelLaunchDimensions {
         self.launch_dimensions
+    }
+
+    /// Returns the alignment in bytes that every device pointer of a launch must have, which can be changed with
+    /// [`Self::with_pointer_alignment`].
+    pub fn pointer_alignment(&self) -> u64 {
+        self.pointer_alignment
     }
 
     /// Returns the immutable flattened kernel ABI.
@@ -1841,6 +1870,23 @@ mod tests {
     }
 
     #[test]
+    fn test_cuda_kernel_artifact_with_pointer_alignment() {
+        let artifact = test_artifact(Vec::new());
+        let aligned = artifact.clone().with_pointer_alignment(16).unwrap();
+        assert_eq!(aligned.pointer_alignment(), 16);
+        assert_eq!(aligned.with_launch_dimensions(artifact.launch_dimensions()), aligned);
+        assert_ne!(aligned, artifact);
+        assert_eq!(aligned.content_address(), artifact.content_address());
+        for alignment in [0, 12] {
+            assert!(matches!(
+                artifact.clone().with_pointer_alignment(alignment),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == format!("CUDA pointer alignment must be a power of two, got {alignment}"),
+            ));
+        }
+    }
+
+    #[test]
     fn test_cuda_kernel_artifact_format() {
         assert_eq!(test_artifact(Vec::new()).format(), CudaArtifactFormat::Cubin);
     }
@@ -1907,6 +1953,11 @@ mod tests {
             test_artifact(Vec::new()).launch_dimensions(),
             CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 128).unwrap(),
         );
+    }
+
+    #[test]
+    fn test_cuda_kernel_artifact_pointer_alignment() {
+        assert_eq!(test_artifact(Vec::new()).pointer_alignment(), 1);
     }
 
     #[test]
