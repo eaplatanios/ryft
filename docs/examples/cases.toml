@@ -53,6 +53,11 @@ object_store = { version = "0.14.2", default-features = false, features = ["aws"
 ryft-datasets = {}
 tempfile = { version = "3.27.0" }
 
+[dependency-sets.datasets-files]
+ryft-datasets = {}
+serde = { version = "1.0.230", features = ["derive"] }
+tempfile = { version = "3.27.0" }
+
 [dependency-sets.xla-datasets]
 ryft = {}
 ryft-datasets = { features = ["xla"] }
@@ -2504,6 +2509,14 @@ id = "datasets-example"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Example", index = 1 }
 dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-reading-files"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Reading Files", index = 1 }
+dependencies = "datasets-files"
 group = "host"
 check = "run"
 
