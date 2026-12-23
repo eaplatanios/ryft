@@ -1,6 +1,7 @@
 """Builds deterministic native release archives."""
 
 load("@com_google_protobuf//bazel/common:proto_info.bzl", "ProtoInfo")
+load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 
 _LLVM_REPO = Label("@llvm-project//mlir:c_headers").repo_name
@@ -152,6 +153,19 @@ HEADERS = [
     "src/c++/profiler.h",
     "src/c++/triton_compiler.h",
 ]
+
+def _archive_inputs_impl(ctx):
+    inputs = ctx.attr.library[CcInfo].linking_context.linker_inputs.to_list()
+    linker_inputs = depset([entry for entry in inputs if entry.owner != ctx.attr.exclude.label], order = "topological")
+    return [CcInfo(linking_context = cc_common.create_linking_context(linker_inputs = linker_inputs))]
+
+archive_inputs = rule(
+    implementation = _archive_inputs_impl,
+    attrs = {
+        "exclude": attr.label(mandatory = True, providers = [CcInfo]),
+        "library": attr.label(mandatory = True, providers = [CcInfo]),
+    },
+)
 
 def _build_archive_impl(ctx):
     output = ctx.actions.declare_file(ctx.label.name + ".tar.gz")

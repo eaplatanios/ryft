@@ -3,6 +3,7 @@
 
 The static archive keeps CPU PJRT and may include GPU compilers. CUDA and cuTile execution runtimes ship only in the
 Linux CUDA PJRT plugins, so the archive defines all source-derived bridges and none of the runtime symbols below.
+Cargo supplies Zstandard through `zstd-sys`.
 """
 
 from __future__ import annotations
@@ -474,7 +475,7 @@ def forbidden_symbols(emitted_symbols: Iterable[str]) -> list[str]:
 
 
 def check_archive_symbols(archive_path: Path, required_symbols: set[str]) -> None:
-    """Checks required exports, unique MLIR C API definitions, and CPU-only restrictions."""
+    """Checks required exports, unique MLIR C API definitions, and dependencies supplied outside the archive."""
     tool, arguments = symbol_tool()
 
     with tempfile.TemporaryDirectory() as temporary_directory:
@@ -504,6 +505,8 @@ def check_archive_symbols(archive_path: Path, required_symbols: set[str]) -> Non
         fields = line.split()
         emitted_symbol = fields[-1]
         c_symbol = emitted_symbol.removeprefix("_")
+        if c_symbol.startswith("ZSTD_"):
+            raise AssertionError(f"archive defines Zstandard symbol {c_symbol}")
         if len(fields) >= 2 and fields[-2] == "T" and c_symbol.startswith("mlir"):
             mlir_definitions[c_symbol] += 1
         if emitted_symbol.startswith("_") and emitted_symbol[1:] in required_symbols:
@@ -1080,7 +1083,7 @@ class ContractTests(unittest.TestCase):
         )
 
     def test_main_rejects_invalid_archive_symbols(self) -> None:
-        """Rejects missing exports, CUDA-only exports, and mixed MLIR C API target families."""
+        """Rejects missing or unexpected exports and mixed MLIR C API target families."""
         arguments = self.fixture.args()
         archive_path = arguments.ryft_xla_sys_root / "archive.tar.gz"
         with tarfile.open(archive_path, "w:gz") as archive:
@@ -1089,6 +1092,8 @@ class ContractTests(unittest.TestCase):
         missing = "mlirMosaicGpuRegisterSerdePass"
         for emitted, message in (
             (symbols - {missing}, "missing required symbols"),
+            (symbols | {"ZSTD_compress"}, "archive defines Zstandard symbol ZSTD_compress"),
+            (symbols | {"_ZSTD_decompress"}, "archive defines Zstandard symbol ZSTD_decompress"),
             (symbols | {"cuLaunchKernel"}, "CPU archive defines CUDA-only runtime symbols"),
             (sorted(symbols) + ["mlirContextCreate"] * 2, "duplicate MLIR C API definitions"),
             (

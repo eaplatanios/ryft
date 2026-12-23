@@ -126,6 +126,8 @@ toml = { version = "1.0.3", features = ["preserve_order"] }
 trybuild = "1.0.127"
 zip = "9.9.0"
 zstd = "0.14.5"
+# Riegeli uses Zstandard's static-only API. Keep the bundled version in sync with `ryft-xla-sys/MODULE.bazel`.
+zstd-sys = { version = "=2.2.0", default-features = false, features = ["vendored", "zstdmt"] }
 
 [profile.test]
 debug = 0
