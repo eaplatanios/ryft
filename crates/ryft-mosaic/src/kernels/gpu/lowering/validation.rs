@@ -7,7 +7,7 @@
 //!
 //! Matrix products can read complete parameter windows directly or prefetch them into shared slots. A completed
 //! operation can also lend its barrier and packed inputs to a later product. The shared memory layout lists only
-//! physical allocations. Their alignments determine the buffer offsets and the padding required at the base.
+//! physical allocations. Their alignments determine the buffer offsets and the alignment of the shared base.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -673,8 +673,6 @@ impl SharedMemory {
             alignment = alignment.max(requested);
         }
 
-        // The dynamic base is at least 16-byte aligned. Reserve the correction once, outside the view offsets.
-        let padding = alignment - 16;
         let mut offsets = vec![0; buffers.len()];
         let mut place = |end: usize, index: usize| {
             let (r#type, requested) = &buffers[index];
@@ -686,21 +684,19 @@ impl SharedMemory {
             offset.checked_add(bytes).ok_or(Error::SharedMemory { required: usize::MAX, maximum })
         };
 
-        let mut end = 0;
+        let mut required = 0;
         for priority in ALIGNMENTS {
             for (index, &(_, requested)) in buffers.iter().enumerate() {
                 if requested == priority {
-                    end = place(end, index)?;
+                    required = place(required, index)?;
                 }
             }
         }
 
         // A barrier between two TMA destinations can occupy an alignment gap in declaration order.
-        if alignment > 16 && end > maximum.saturating_sub(padding) {
-            end = end.min((0..buffers.len()).try_fold(0, place)?);
+        if required > maximum && alignment > 16 {
+            required = required.min((0..buffers.len()).try_fold(0, place)?);
         }
-
-        let required = end.checked_add(padding).ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
         if required > maximum {
             return Err(Error::SharedMemory { required, maximum });
         }
@@ -2381,7 +2377,7 @@ mod tests {
         let options = Options::default().with_tma(true);
         let plan = Plan::new(&kernel, &Target::new(12, 1).unwrap(), &options, &KernelSchedule::default()).unwrap();
         assert_eq!(plan.tma_copies.len(), 1);
-        assert_eq!(plan.shared_memory.bytes, 376);
+        assert_eq!(plan.shared_memory.bytes, 264);
         assert_eq!(
             plan.storage,
             [
@@ -2396,9 +2392,9 @@ mod tests {
                 &kernel,
                 &Target::new(12, 1).unwrap(),
                 &options,
-                &KernelSchedule::default().with_maximum_scratch_bytes(375),
+                &KernelSchedule::default().with_maximum_scratch_bytes(263),
             ),
-            Err(Error::SharedMemory { required: 376, maximum: 375 }),
+            Err(Error::SharedMemory { required: 264, maximum: 263 }),
         ));
     }
 
@@ -2720,7 +2716,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert!(plan.uses_tmem);
-        assert_eq!(plan.shared_memory.bytes, 904);
+        assert_eq!(plan.shared_memory.bytes, 664);
         assert_eq!(
             plan.instruction_scratch.iter().map(|(_, types)| types.clone()).collect::<Vec<_>>(),
             vec![vec![ArrayType::new_static(DataType::U8, [512])]],
@@ -2736,7 +2732,7 @@ mod tests {
 
         let signs = ArrayType::new_static(DataType::U8, [128, 1]);
         let transport = ArrayType::new_static(DataType::U8, [512]);
-        assert_eq!(plan.shared_memory.bytes, 1160);
+        assert_eq!(plan.shared_memory.bytes, 920);
         assert_eq!(
             plan.shared_memory.buffers.iter().map(|&(_, alignment)| alignment).collect::<Vec<_>>(),
             [16, 16, 16, 256, 256],
@@ -2751,9 +2747,9 @@ mod tests {
                 &kernel,
                 &target,
                 &Options::default(),
-                &KernelSchedule::default().with_maximum_scratch_bytes(1159),
+                &KernelSchedule::default().with_maximum_scratch_bytes(919),
             ),
-            Err(Error::SharedMemory { required: 1160, maximum: 1159 }),
+            Err(Error::SharedMemory { required: 920, maximum: 919 }),
         ));
     }
 
@@ -2945,20 +2941,16 @@ mod tests {
 
     #[test]
     fn test_shared_memory_new() {
-        // Two complete TMA copies fit under 48 KiB only if the first barrier occupies the gap before the second tile.
-        let barrier = ArrayType::scalar(DataType::U64);
-        let buffers = vec![
-            (ArrayType::new_static(DataType::F32, [4]), 128),
-            (barrier.clone(), 16),
-            (ArrayType::new_static(DataType::F32, [191, 64]), 128),
-            (barrier, 16),
-        ];
-        let layout = SharedMemory::new(buffers, DEFAULT_SHARED_MEMORY_BYTES).unwrap();
-        assert_eq!(layout.bytes, 49_144);
-        assert_eq!(layout.offsets, [0, 16, 128, 49_024]);
+        // Place the first barrier in the gap before the second tile when grouping the tiles would exceed the budget.
+        let tile = (ArrayType::new_static(DataType::F32, [4]), 128);
+        let barrier = (ArrayType::scalar(DataType::U64), 16);
+        let buffers = vec![tile.clone(), barrier.clone(), tile, barrier];
+        let layout = SharedMemory::new(buffers, 152).unwrap();
+        assert_eq!(layout.bytes, 152);
+        assert_eq!(layout.offsets, [0, 16, 128, 144]);
         assert!(matches!(
-            SharedMemory::new(layout.buffers, 49_143),
-            Err(Error::SharedMemory { required: 49_144, maximum: 49_143 }),
+            SharedMemory::new(layout.buffers, 151),
+            Err(Error::SharedMemory { required: 152, maximum: 151 }),
         ));
     }
 

@@ -167,7 +167,7 @@ where
 
     let launch_types = [(index_type.as_ref(), location); 18];
     let mut launch_block = mlir_context.block(if clustered { &launch_types } else { &launch_types[..12] });
-    let shared = dynamic_shared_memory(mlir_context, &mut launch_block, shared_memory)?;
+    let shared = dynamic_shared_memory(&module, &mut launch_block, shared_memory)?;
     let descriptors = tma_descriptors(
         mlir_context,
         &mut function_block,
@@ -467,7 +467,7 @@ fn tma_descriptors<'c, 't>(
 
 /// Returns typed views of the shared allocation in buffer order.
 fn dynamic_shared_memory<'c, 't>(
-    mlir_context: &'c Context<'t>,
+    module: &Module<'c, 't>,
     block: &mut DetachedBlock<'c, 't>,
     shared_memory: &SharedMemory,
 ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
@@ -475,41 +475,31 @@ fn dynamic_shared_memory<'c, 't>(
         return Ok(Vec::new());
     }
 
+    // The pinned conversion of `gpu.dynamic_shared_memory` defines an internal symbol that consumes one static
+    // byte. An external zero-length array lowers to an unsized PTX declaration with the requested base alignment.
+    let mlir_context = module.context();
     let location = mlir_context.unknown_location();
     let byte = mlir_context.signless_integer_type(8);
-    let workgroup = mlir_context.gpu_address_space_attribute(gpu::AddressSpace::Workgroup)?;
-    let storage = mlir_context.mem_ref_type(byte, &[Size::Dynamic], None, Some(workgroup.as_ref()), location)?;
-    let base = append(block, gpu::dynamic_shared_memory(storage, location)?)?;
-
-    // The GPU operation requires the symbolic workgroup space. NVVM lowers this to the same address space `3` used by
-    // the existing shared buffers, so the descriptor cast disappears during conversion.
     let space = mlir_context.integer_attribute(mlir_context.signless_integer_type(64), 3);
-    let storage = mlir_context.mem_ref_type(byte, &[Size::Dynamic], None, Some(space.as_ref()), location)?;
-    let base = append(block, builtin::unrealized_conversion_cast(&[base], &[storage.as_ref()], location)?)?;
+    let storage = mlir_context.mem_ref_type(byte, &[Size::Static(0)], None, Some(space.as_ref()), location)?;
+    module.body()?.append_operation(memref::global(
+        "dynamic_smem",
+        SymbolVisibility::Public,
+        storage,
+        None,
+        false,
+        Some(shared_memory.alignment as i64),
+        location,
+    )?)?;
 
-    // The pinned GPU-to-NVVM conversion aligns the dynamic base to 16 bytes. Compute the correction once for stricter
-    // TMA and matrix alignments. All view offsets are relative to this aligned origin.
+    let base = append(block, memref::get_global("dynamic_smem", storage, location)?)?;
+
     let index = mlir_context.index_type();
-    let alignment = shared_memory.alignment;
-    let padding = if alignment > 16 {
-        let address = append(block, memref::extract_aligned_pointer_as_index(base, location)?)?;
-        let zero = append(block, arith::constant(mlir_context.integer_attribute(index, 0), location)?)?;
-        let mask = mlir_context.integer_attribute(index, (alignment - 1) as i64);
-        let mask = append(block, arith::constant(mask, location)?)?;
-        let negative = append(block, arith::subi(zero, address, location)?)?;
-        Some(append(block, arith::andi(negative, mask, location)?)?)
-    } else {
-        None
-    };
-
     let mut shared = Vec::with_capacity(shared_memory.buffers.len());
     for ((r#type, _), &offset) in shared_memory.buffers.iter().zip(&shared_memory.offsets) {
         let (view, _) = memref_type(mlir_context, r#type, true)?;
-        let mut shift =
-            append(block, arith::constant(mlir_context.integer_attribute(index, offset as i64), location)?)?;
-        if let Some(padding) = padding {
-            shift = append(block, arith::addi(shift, padding, location)?)?;
-        }
+        let shift = mlir_context.integer_attribute(index, offset as i64);
+        let shift = append(block, arith::constant(shift, location)?)?;
         shared.push(append(block, memref::view(base, shift, &[], view, location)?)?);
     }
 
@@ -621,7 +611,7 @@ mod tests {
             assert_eq!(integer_constant(launch.operand_value(7).unwrap()), bytes);
             let allocations = operations(&restored)
                 .iter()
-                .filter(|operation| operation.name().as_str() == Ok("gpu.dynamic_shared_memory"))
+                .filter(|operation| operation.name().as_str() == Ok("memref.global"))
                 .count();
             assert_eq!(allocations, usize::from(bytes != 0));
         }
@@ -630,9 +620,8 @@ mod tests {
     #[test]
     fn test_build_dynamic_shared_memory_alignment() {
         // The 256-byte aligned transport comes first in memory, followed by the tile and then the barrier.
-        // The launch reserves another 240 bytes to align the 16-byte aligned dynamic base.
         let mlir_context = Context::new();
-        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(49_672).unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(49_432).unwrap();
         let storage = vec![
             (ArrayType::scalar(DataType::U64), 16),
             (ArrayType::new_static(DataType::F32, [12_289]), 128),
@@ -651,12 +640,7 @@ mod tests {
                 for value in shared {
                     let view = producer(*value);
                     assert_eq!(view.name().as_str(), Ok("memref.view"));
-                    let shift = producer(view.operand_value(1).unwrap());
-                    assert_eq!(shift.name().as_str(), Ok("arith.addi"));
-                    let padding = producer(shift.operand_value(1).unwrap());
-                    assert_eq!(padding.name().as_str(), Ok("arith.andi"));
-                    assert_eq!(integer_constant(padding.operand_value(1).unwrap()), 255);
-                    shifts.push(integer_constant(shift.operand_value(0).unwrap()));
+                    shifts.push(integer_constant(view.operand_value(1).unwrap()));
                 }
                 assert_eq!(shifts, [49_424, 256, 0]);
                 Ok(())
@@ -667,8 +651,10 @@ mod tests {
         let restored_context = Context::new();
         let restored = deserialize(&restored_context, &serialize(&module).unwrap());
         let [launch] = named_operations(&restored, "gpu.launch");
-        assert_eq!(integer_constant(launch.operand_value(7).unwrap()), 49_672);
-        let [_] = named_operations(&restored, "gpu.dynamic_shared_memory");
+        assert_eq!(integer_constant(launch.operand_value(7).unwrap()), 49_432);
+        let [storage] = named_operations(&restored, "memref.global");
+        assert!(!storage.has_attribute("initial_value"));
+        assert_eq!(storage.integer_attribute("alignment").unwrap().signless_value(), 256);
         let [_, _, _] = named_operations(&restored, "memref.view");
     }
 

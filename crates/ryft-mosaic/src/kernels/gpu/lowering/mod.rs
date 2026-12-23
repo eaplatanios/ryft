@@ -2629,31 +2629,30 @@ mod tests {
         assert_eq!(
             launch_body(&module),
             indoc! {"
-                %26 = gpu.dynamic_shared_memory : memref<?xi8, #gpu.address_space<workgroup>>
-                %27 = unrealized_conversion_cast %26 : memref<?xi8, #gpu.address_space<workgroup>> to memref<?xi8, 3>
+                %26 = memref.get_global @dynamic_smem : memref<0xi8, 3>
                 %c0 = arith.constant 0 : index
-                %view = memref.view %27[%c0][] : memref<?xi8, 3> to memref<1xi32, 3>
+                %view = memref.view %26[%c0][] : memref<0xi8, 3> to memref<1xi32, 3>
                 %c0_4 = arith.constant 0 : index
                 %c0_5 = arith.constant 0 : index
                 %c1_6 = arith.constant 1 : index
                 scf.for %arg14 = %arg5 to %c1_6 step %arg11 {
                   %true = arith.constant true
-                  %28 = scf.if %true -> (i32) {
-                    %29 = memref.load %24[%c0_5] : memref<1xi32>
-                    scf.yield %29 : i32
+                  %27 = scf.if %true -> (i32) {
+                    %28 = memref.load %24[%c0_5] : memref<1xi32>
+                    scf.yield %28 : i32
                   } else {
                     %c0_i32 = arith.constant 0 : i32
                     scf.yield %c0_i32 : i32
                   }
-                  memref.store %28, %view[%arg14] : memref<1xi32, 3>
+                  memref.store %27, %view[%arg14] : memref<1xi32, 3>
                 }
                 gpu.barrier
                 %c1_7 = arith.constant 1 : index
                 scf.for %arg14 = %arg5 to %c1_7 step %arg11 {
                   %true = arith.constant true
                   scf.if %true {
-                    %28 = memref.load %view[%arg14] : memref<1xi32, 3>
-                    memref.store %28, %24[%c0_5] : memref<1xi32>
+                    %27 = memref.load %view[%arg14] : memref<1xi32, 3>
+                    memref.store %27, %24[%c0_5] : memref<1xi32>
                   }
                 }
                 gpu.barrier
