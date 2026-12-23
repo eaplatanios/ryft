@@ -50,8 +50,8 @@
 //! and the CTA publishes the copy. Reuse also requires a barrier after the last reader, including a product that reads
 //! the tile directly.
 //!
-//! The compiler's private pipeline for two dependent products uses per-slot publication between warps. Its replay
-//! checks physical column ranges and the generations of each handoff between the block barriers around the loop.
+//! The compiler's private pipeline for dependent products uses per-slot publication between warps. Replay checks
+//! physical column ranges and the generation of each handoff for every possible tail of the copy ring.
 //!
 //! Cluster replay keeps each CTA's storage and pending resources separate. Each cluster barrier follows a local
 //! completion barrier. Distributed row copies involve both CTAs between these barriers. The simulator compares byte
@@ -572,6 +572,12 @@ impl CtaSynchronization {
                 !matches!(event, SynchronizationEvent::Barrier { .. } | SynchronizationEvent::PipelineBarrier { .. })
             })
         })
+    }
+
+    /// Describes the next logical tile in a reserved scale allocation. Recording checks the copy size against this
+    /// tile. Replay tracks the same allocation across tiles so changing the shape cannot hide a pending reader.
+    pub(super) fn describe_scale(&mut self, owner: ValueId, array: ArrayType) {
+        *self.storage.get_mut(&owner).unwrap() = array;
     }
 
     /// Records one operation for one thread. The CTA budget is 65,536 units. Each selection may span at most 4,096
@@ -2554,7 +2560,7 @@ impl<'o> CtaState<'o> {
     }
 }
 
-/// Barrier arrays for a pair of dependent products. The copy ring can be deeper than the two intermediate tiles.
+/// Barrier arrays for dependent products. The copy ring can be deeper than the two intermediate slots.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProductBarrier {
     /// All computation warps have published the invariant input and the current sum.
@@ -2563,13 +2569,13 @@ pub(super) enum ProductBarrier {
     /// The copy issuer has published the metadata and the transfers for one input slot have finished.
     Input,
 
-    /// The first product has written an intermediate tile for the computation warps to read.
+    /// The projections have written their intermediate tiles for the computation warps to read.
     Projection,
 
     /// All computation warps have published the converted rows and any changes to the sum.
     Rows,
 
-    /// The second product has updated the sum and released its input slot.
+    /// The accumulating product has updated the sum and released its input slot.
     Release,
 }
 
@@ -2611,7 +2617,7 @@ impl ProductBarrier {
 /// One synchronization site in the copy issuer, matrix issuer or computation warps, in their respective program orders.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProductAction {
-    /// The copy issuer waits for the second product to finish reading a slot before refilling it.
+    /// The copy issuer waits for the accumulating product to finish reading a slot before refilling it.
     WaitForReuse,
 
     /// The copy issuer publishes one slot. A padded tile contributes no bytes to either count at runtime.
@@ -2626,16 +2632,16 @@ pub(super) enum ProductAction {
     /// The matrix issuer waits for the invariant input and the initial sum.
     WaitForInitial,
 
-    /// The matrix issuer acquires the input slot for the first product.
+    /// The matrix issuer acquires the input slot for the projections.
     WaitForInput,
 
-    /// The matrix issuer starts the first product in the next intermediate tile.
+    /// The matrix issuer starts the projections in the next intermediate slot.
     Project,
 
-    /// The matrix issuer waits for all converted rows before starting the second product.
+    /// The matrix issuer waits for all converted rows before starting the accumulating product.
     WaitForRows,
 
-    /// The second product adds to the sum and signals the release of its input slot on completion.
+    /// The accumulating product adds to the sum and signals the release of its input slot on completion.
     Accumulate,
 
     /// The computation warps publish the starting contents of tensor memory.
@@ -2644,7 +2650,7 @@ pub(super) enum ProductAction {
         warps: usize,
     },
 
-    /// The computation warps acquire the intermediate tile written by the first product.
+    /// The computation warps acquire the intermediate tiles written by the projections.
     WaitForProjection,
 
     /// The computation warps acquire the same input slot as the matrix issuer for their own row calculations.
@@ -2672,6 +2678,23 @@ impl ProductAction {
             Self::WaitForInitial | Self::Initialize { .. } => ProductBarrier::Initial,
             Self::Project | Self::WaitForProjection => ProductBarrier::Projection,
             Self::WaitForRows | Self::Publish { .. } => ProductBarrier::Rows,
+        }
+    }
+
+    /// Number of iterations between the issuing loop step and the slot it accesses. Lowering and replay count the
+    /// final drain as the step just past the last iteration.
+    pub(super) fn distance(self, stages: usize) -> usize {
+        match self {
+            Self::WaitForReuse => stages,
+            Self::WaitForRows | Self::Accumulate | Self::WaitForPrevious | Self::Drain => 1,
+            Self::Copy { .. }
+            | Self::WaitForInitial
+            | Self::WaitForInput
+            | Self::Project
+            | Self::Initialize { .. }
+            | Self::WaitForProjection
+            | Self::WaitForData
+            | Self::Publish { .. } => 0,
         }
     }
 
@@ -2716,26 +2739,26 @@ impl ProductSynchronization {
         Self { instruction, stages, copies: Vec::new(), products: Vec::new(), rows: Vec::new() }
     }
 
-    /// The invariant, both intermediate tiles and the sum are simultaneously live. Only the packed rows may reuse
-    /// intermediate columns, and only after the computation warps have read their own rows.
+    /// The invariant, both intermediate slots and the sum are simultaneously live. Each slot must fit all projections
+    /// before the computation warps replace their rows with a narrower packed input.
     pub(super) fn validate_columns(
         &self,
         allocated: usize,
         invariant: Range<usize>,
         intermediates: [Range<usize>; 2],
         sum: Range<usize>,
-        packed_width: usize,
+        projection_columns: usize,
     ) -> Result<(), SynchronizationError> {
         let [first, second] = intermediates;
         if !(32..=512).contains(&allocated)
             || !allocated.is_power_of_two()
             || first.len() != second.len()
-            || packed_width == 0
-            || packed_width > first.len()
+            || projection_columns == 0
+            || projection_columns > first.len()
         {
             return Err(SynchronizationError::Barrier {
                 instruction: self.instruction,
-                reason: "requires two equal intermediate tiles large enough for the packed rows",
+                reason: "requires two equal intermediate slots large enough for the projections",
             });
         }
 
@@ -2831,11 +2854,16 @@ impl ProductSynchronization {
             });
         }
 
-        // Check the prologue and drain separately. Four rotations restore parity of both the input and intermediate
-        // slots even for an odd stage count.
-        for count in [0, 1, 4 * self.stages + 1] {
+        // Try each possible drain point. Four rotations restore parity of both rings even for an odd stage count.
+        // Padded visits still publish and acquire a slot, including when no transfer contributes bytes.
+        for count in 0..=4 * self.stages + 1 {
             let mut slots = [ProductSlot::default(); ProductBarrier::count(MAXIMUM_COPY_GROUPS)];
-            let mut apply = |action: ProductAction, iteration: usize| {
+            let mut apply = |action: ProductAction, step: usize| {
+                let iteration =
+                    step.checked_sub(action.distance(self.stages)).ok_or(SynchronizationError::Barrier {
+                        instruction,
+                        reason: "accesses a product slot before the first iteration",
+                    })?;
                 let barrier = action.barrier();
                 let width = barrier.slots(self.stages);
                 let index = barrier.offset(self.stages) + iteration % width;
@@ -2866,21 +2894,22 @@ impl ProductSynchronization {
                 apply(data, iteration)?;
 
                 if iteration > 0 {
-                    apply(previous, iteration - 1)?;
+                    apply(previous, iteration)?;
                 }
 
                 apply(publish, iteration)?;
-                apply(rows, iteration)?;
-                apply(accumulate, iteration)?;
+                apply(rows, step)?;
+                apply(accumulate, step)?;
 
-                if iteration + self.stages < count {
-                    apply(reuse, iteration)?;
-                    apply(copy, iteration + self.stages)?;
+                let next = iteration + self.stages;
+                if next < count {
+                    apply(reuse, next)?;
+                    apply(copy, next)?;
                 }
             }
 
             if count != 0 {
-                apply(drain, count - 1)?;
+                apply(drain, count)?;
             }
 
             if slots.iter().any(|slot| slot.readers != [false; 2]) {
@@ -3204,6 +3233,31 @@ mod tests {
         }
         collective(&mut synchronization, 1, SynchronizationEvent::Barrier { site: 0 });
         synchronization
+    }
+
+    /// Allocates and publishes one tile of scales copied from shared memory.
+    fn tensor_scale(synchronization: &mut CtaSynchronization, start: usize, destination: ValueId, token: ValueId) {
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(start), SynchronizationEvent::AllocateTensorMemory { value: destination })
+                .unwrap();
+        }
+        collective(synchronization, start + 1, SynchronizationEvent::Barrier { site: start + 1 });
+
+        synchronization
+            .record(
+                0,
+                instruction(start + 2),
+                SynchronizationEvent::CopyTensorMemory { token, source: (value(0), transform(0, 16)), destination },
+            )
+            .unwrap();
+        synchronization
+            .record(0, instruction(start + 3), SynchronizationEvent::CommitTensorMemory { token })
+            .unwrap();
+        synchronization
+            .record(0, instruction(start + 4), SynchronizationEvent::WaitTensorMemory { token })
+            .unwrap();
+        collective(synchronization, start + 5, SynchronizationEvent::Barrier { site: start + 5 });
     }
 
     /// Records an issue, commit and wait by the elected thread followed by CTA publication.
@@ -4975,30 +5029,7 @@ mod tests {
     #[test]
     fn test_cta_synchronization_simulate_tensor_memory_scale_copy() {
         let mut synchronization = tensor_plan();
-        for thread in 0..32 {
-            synchronization
-                .record(thread, instruction(2), SynchronizationEvent::AllocateTensorMemory { value: value(4) })
-                .unwrap();
-        }
-        collective(&mut synchronization, 3, SynchronizationEvent::Barrier { site: 3 });
-        synchronization
-            .record(
-                0,
-                instruction(4),
-                SynchronizationEvent::CopyTensorMemory {
-                    token: value(5),
-                    source: (value(0), transform(0, 16)),
-                    destination: value(4),
-                },
-            )
-            .unwrap();
-        synchronization
-            .record(0, instruction(5), SynchronizationEvent::CommitTensorMemory { token: value(5) })
-            .unwrap();
-        synchronization
-            .record(0, instruction(6), SynchronizationEvent::WaitTensorMemory { token: value(5) })
-            .unwrap();
-        collective(&mut synchronization, 7, SynchronizationEvent::Barrier { site: 7 });
+        tensor_scale(&mut synchronization, 2, value(4), value(5));
 
         // The two scales can share a read-only allocation, but neither can be the accumulator.
         assert_eq!(
@@ -5118,6 +5149,79 @@ mod tests {
             Err(SynchronizationError::TensorMemory {
                 value: value(2),
                 instruction: instruction(4),
+                reason: "scale initialization is not published to the CTA",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_scale_reuse() {
+        let mut synchronization = tensor_plan();
+        synchronization.describe_scale(value(3), ArrayType::new_static(DataType::F8E8M0FNU, [16]));
+        tensor_scale(&mut synchronization, 2, value(3), value(5));
+        tensor_scale(&mut synchronization, 8, value(4), value(6));
+
+        // A narrower product reuses the left scales and replaces only the right scales.
+        synchronization.describe_scale(value(4), ArrayType::new_static(DataType::F8E8M0FNU, [8]));
+        synchronization
+            .record(
+                0,
+                instruction(14),
+                SynchronizationEvent::CopyTensorMemory {
+                    token: value(7),
+                    source: (value(1), transform(8, 8)),
+                    destination: value(4),
+                },
+            )
+            .unwrap();
+        synchronization
+            .record(0, instruction(15), SynchronizationEvent::CommitTensorMemory { token: value(7) })
+            .unwrap();
+
+        // The next prefetch cannot overwrite the shared source until the scale copy completes.
+        let mut overwritten = synchronization.clone();
+        overwritten
+            .record(
+                0,
+                instruction(16),
+                SynchronizationEvent::AsyncCopy {
+                    source: (value(0), transform(0, 8)),
+                    destination: (value(1), transform(8, 8)),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            overwritten.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(1),
+                instruction: instruction(16),
+                reason: "operand is reserved by unfinished matrix work",
+            }),
+        );
+
+        // The old initialization cannot satisfy the product before publication of the replacement.
+        synchronization
+            .record(0, instruction(16), SynchronizationEvent::WaitTensorMemory { token: value(7) })
+            .unwrap();
+        synchronization
+            .record(
+                0,
+                instruction(17),
+                SynchronizationEvent::IssueTensorMemory {
+                    token: value(8),
+                    destination: value(2),
+                    left: (value(0), transform(0, 16)),
+                    right: (value(1), transform(0, 8)),
+                    accumulate: false,
+                    scales: vec![value(3), value(4)],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(17),
                 reason: "scale initialization is not published to the CTA",
             }),
         );
@@ -5792,11 +5896,20 @@ mod tests {
     #[test]
     fn test_product_synchronization_validate_columns() {
         let pipeline = ProductSynchronization::new(instruction(1), 2);
-        assert_eq!(pipeline.validate_columns(256, 0..64, [64..96, 96..128], 128..256, 16), Ok(()));
+        assert_eq!(pipeline.validate_columns(256, 0..64, [64..96, 96..128], 128..256, 32), Ok(()));
+
+        // The packed input fits in either slot, but two simultaneous projections need all 64 columns.
+        assert_eq!(
+            pipeline.validate_columns(256, 0..64, [64..96, 96..128], 128..256, 64),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires two equal intermediate slots large enough for the projections",
+            }),
+        );
 
         // The second intermediate tile is still live while the previous product reads the first.
         assert_eq!(
-            pipeline.validate_columns(256, 0..64, [64..96, 80..112], 128..256, 16),
+            pipeline.validate_columns(256, 0..64, [64..96, 80..112], 128..256, 32),
             Err(SynchronizationError::Barrier {
                 instruction: instruction(1),
                 reason: "requires disjoint product tiles within the tensor memory allocation",
@@ -5839,6 +5952,8 @@ mod tests {
             }),
         );
 
+        // Even an entirely padded visit advances the barrier in the deepest ring.
+        pipeline.stages = MAXIMUM_COPY_GROUPS;
         pipeline.copies[1] = ProductAction::Copy { expected: 0, transferred: 0 };
         assert_eq!(pipeline.simulate(), Ok(()));
 
@@ -5878,5 +5993,26 @@ mod tests {
             }),
         );
         assert_eq!(release.apply(id, ProductAction::Drain, 2, false), Ok(()));
+    }
+
+    #[test]
+    fn test_product_slot_apply_input_reuse() {
+        let mut input = ProductSlot::default();
+        let id = instruction(1);
+        let copy = ProductAction::Copy { expected: 128, transferred: 128 };
+        let padding = ProductAction::Copy { expected: 0, transferred: 0 };
+        input.apply(id, copy, 0, true).unwrap();
+        input.apply(id, ProductAction::WaitForInput, 0, true).unwrap();
+
+        // Padding still overwrites the tile while the computation warps may be reading it.
+        assert_eq!(
+            input.apply(id, padding, 1, true),
+            Err(SynchronizationError::Barrier { instruction: id, reason: "reuses an unobserved product generation" }),
+        );
+        input.apply(id, ProductAction::WaitForData, 0, true).unwrap();
+        input.apply(id, padding, 1, true).unwrap();
+        input.apply(id, ProductAction::WaitForData, 1, true).unwrap();
+        input.apply(id, ProductAction::WaitForInput, 1, true).unwrap();
+        assert_eq!(input.apply(id, copy, 2, false), Ok(()));
     }
 }

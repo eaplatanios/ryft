@@ -26,14 +26,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `Mma::Tmem` for portable matrix products with `F32` accumulation. The compiler reports where it places the
   left-hand side input and how it splits the output channels to fit the memory budget.
 - Added `cp.async.bulk` for large contiguous tiles in pipelined loops. The compiler report identifies these loads.
-- Added pipelining for pairs of dependent `Mma::Tmem` products. A 192-thread block can keep a rescaled sum in tensor
-  memory while overlapping copies, matrix products and independent row operations.
+- Added pipelining for one or two independent `Mma::Tmem` products feeding an accumulating product. A 192-thread block
+  can keep a rescaled sum in tensor memory while overlapping copies, matrix products and independent row operations.
+- Added support for reshaping a pipelined product into a complete contiguous output tile and for writing large
+  shared memory tiles to global memory with `cp.async.bulk`.
+- Added `tmem_scaled_matmul` for native `MXFP8` and packed `NVFP4` products. The compiler places both scale arrays,
+  splits wide outputs with their scales and can prefetch the four inputs across loop iterations.
+- Added tile quantization and reconstruction for both formats. Pass `Nvfp4GlobalScaling` and `Nvfp4ScaleSelection`
+  to `nvfp4_quantize` to choose how rows share an outer scale and whether to compare two targets per block. Use
+  `nvfp4_quantize_with_maximum` to share an outer scale across weight tiles.
 
 ### Changed
 
+- Loops with native block-scaled products can now defer pointwise arithmetic and reuse a product's storage for
+  its last pointwise consumer before quantization.
+- Synchronization checks now replay every loop tail through four rotations of the input buffers and check space
+  for both projections in each intermediate slot.
 - Portable loops can retain an invariant input and a running sum in tensor memory across products. Independent array
   calculations can overlap a product, and uniform scalars can stay in registers.
-- Reduced shared memory use for row reductions and final stores that normalize rows or convert the element type.
+- Reduced shared memory use for row reductions and final stores that scale or normalize rows or convert the element
+  type. Multiple warps can now reduce a shared `NVFP4` maximum before encoding a tile.
 
 ## [0.0.1] - 2026-12-21
 

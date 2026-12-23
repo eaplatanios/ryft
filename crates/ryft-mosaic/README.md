@@ -92,11 +92,17 @@ two inputs followed by the output in the order of the native call, so the last e
 `[128, 32]`. Use `Compiler::module` to inspect the MLIR before serialization. The CUDA PJRT plugin compiles the bytecode
 to device code only when a program runs on a compatible GPU.
 
-For packed `E2M1` inputs and signed `E4M3` block scales, `nvfp4_matmul` takes the two inputs, their two scale arrays, an
-`F32` addend and an `F32` tensor scale, in that order. It multiplies the product by the tensor scale before adding the
-addend. Both helpers can trace inside conditionals and loops. The [GPU target checks][gpu] allow native tensor memory
+On the same target, select `Options::default().with_mma(Mma::Tmem)` and use `tmem_scaled_matmul(left, right,
+left_scales, right_scales)` for native `MXFP8` and packed `NVFP4` products. Apply any outer scales after the product
+or the completed sum. The compiler allocates both sets of block scales and the accumulator. A final store such as
+`output.store(product * rows.load() * scale.load())` can multiply each vector by a row factor and a scalar in order
+without allocating a shared array for each intermediate result. The [GPU target checks][gpu] allow tensor memory
 operations in the entry region and bounded loop bodies. They reject those operations in loop predicates and conditional
 branches.
+
+On compute capability 12.0 or 12.1, `nvfp4_matmul` takes two packed `E2M1` inputs, their signed `E4M3` block scales, an
+`F32` addend and an `F32` tensor scale, in that order. It multiplies the product by the tensor scale before adding the
+addend.
 
 With `extension = GpuOperation` the macro generates a definition only. For XLA, import
 `ryft::kernels::KernelCallContext` and use `context.call_kernel(&definition, &inputs)` or
@@ -317,9 +323,12 @@ separate storage. A loop that never runs returns the initial sum.
 With 192 threads per block and at least two pipeline stages, the compiler can also keep a rescaled sum in tensor memory.
 For example, a loop can multiply an invariant matrix by a tile, subtract each row's mean, convert the result to `BF16`
 and multiply by another tile. If each thread can compute one row independently, the block can start the next projection
-while computing those means. The report identifies both products and their tensor memory columns. Use
-`report.require_applied("product_pipeline")?` to check that the compiler paired the products.
-Consecutive loops can share the sum if each passes it and its row state directly to the next.
+while computing those means. A second independent projection can supply values of the same shape to the row operations.
+Its invariant matrix occupies shared memory for the duration of the loop chain. Consecutive loops can share the sum if
+each passes it and its row state directly to the next.
+
+Use `report.require_applied("product_pipeline")?` to check that the compiler selected this schedule. The report
+identifies each product and its tensor memory columns.
 
 If several selections use the same unsigned comparison, each warp can first check bounds for all its columns.
 For example, if the largest column index is below every row's limit, the warp can use the selected values directly.

@@ -61,6 +61,14 @@ pub(super) struct Tmem<'c, 't> {
     scale_signs: Option<Buffer<'c, 't>>,
 }
 
+impl<'c, 't> Tmem<'c, 't> {
+    /// Selects the sign storage for this tile. An unsigned tile can reuse a previous signed allocation.
+    pub(super) fn with_scale_signs(mut self, signs: Option<Buffer<'c, 't>>) -> Self {
+        self.scale_signs = signs;
+        self
+    }
+}
+
 /// One pending multiplication or scale copy and its shared completion barrier.
 #[derive(Clone)]
 pub(super) struct TmemToken<'c, 't> {
@@ -69,6 +77,15 @@ pub(super) struct TmemToken<'c, 't> {
 
     /// Shared mbarrier initialized for one completion arrival.
     barrier: KernelValue<'c, 't>,
+}
+
+/// Left-hand side input of a pipelined product.
+pub(super) enum ProductInput<'c, 't> {
+    /// Column address in tensor memory.
+    Tensor(KernelValue<'c, 't>),
+
+    /// Descriptor of an invariant matrix packed in shared memory.
+    Shared(KernelValue<'c, 't>),
 }
 
 /// Checks the architecture and full participating CTA required by the initial pinned NVVM instruction set.
@@ -300,13 +317,24 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(TmemToken { owner, barrier })
     }
 
+    /// Packs a second invariant matrix before the pipeline publishes the shared stores and initializes its barriers.
+    pub(super) fn tmem_product_input(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        window: &Reference<'c, 't>,
+        transport: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        self.tmem_pack(block, window, transport, 0, 2, None)?;
+        self.tmem_descriptor(block, transport, window.shape[1] * 2)
+    }
+
     /// Issues an unscaled product on the elected lane. The pipeline owns the completion signal and the lifetime of each
-    /// slice. Both tensor memory addresses are in columns and the shared tile address is in bytes.
+    /// slice. Tensor memory addresses are in columns and the shared tile address is in bytes.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tmem_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
-        left: KernelValue<'c, 't>,
+        left: ProductInput<'c, 't>,
         right: KernelValue<'c, 't>,
         destination: KernelValue<'c, 't>,
         layout: TileLayout,
@@ -315,7 +343,10 @@ impl<'c, 't> Lowering<'c, 't> {
         accumulate: bool,
     ) -> Result<(), Error> {
         let pointer = self.mlir_context.llvm_pointer_type(6)?;
-        let left = append(block, llvm::inttoptr(left, pointer, self.location)?)?;
+        let (left, tensor_left) = match left {
+            ProductInput::Tensor(address) => (append(block, llvm::inttoptr(address, pointer, self.location)?)?, true),
+            ProductInput::Shared(descriptor) => (descriptor, false),
+        };
         let destination = append(block, llvm::inttoptr(destination, pointer, self.location)?)?;
         let address = append(block, arith::extui(right, self.mlir_context.signless_integer_type(64), self.location)?)?;
         let right = self.mma_descriptor_at(block, address, layout.descriptor())?;
@@ -324,7 +355,7 @@ impl<'c, 't> Lowering<'c, 't> {
             left,
             right,
             destination,
-            true,
+            tensor_left,
             Some(layout),
             data_type,
             layout.contraction(),
@@ -428,19 +459,20 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Packs groups of four scales, zeroes missing elements and issues `tcgen05.cp.32x128b.warpx4`. Completion remains
     /// pending until explicit commit and wait.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn tmem_scale_copy(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        source: &Buffer<'c, 't>,
+        source: &Reference<'c, 't>,
         destination: &Tmem<'c, 't>,
         owner: ValueId,
         barrier_slot: KernelValue<'c, 't>,
+        transport: KernelValue<'c, 't>,
         partition_rows: bool,
     ) -> Result<TmemToken<'c, 't>, Error> {
-        let transport = self.instruction_scratch[&self.current_instruction.unwrap()][0];
-        let dimensions = shape(&source.r#type)?;
-        let rows = dimensions[0];
-        let blocks = dimensions[1];
+        self.record_copy_read(source)?;
+        let rows = source.shape[0];
+        let blocks = source.shape[1];
         let block_tiles = blocks.div_ceil(4);
         let local_row_tiles = if partition_rows { 1 } else { rows.div_ceil(128) };
 
@@ -496,13 +528,14 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let integer = lowering.mlir_context.signless_integer_type(8);
             let mut present = lowering.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-            let source_index = lowering.row_major_index(&mut present, row, column_bound, column)?;
-            let value = lowering.load(&mut present, source, source_index)?;
+            let source_index = lowering.tmem_source_index(&mut present, source, row, column)?;
+            let value = lowering.load(&mut present, &source.buffer, source_index)?;
             let value = if let Some(signs) = &destination.scale_signs {
-                // Native scales are unsigned. Keep each sign in logical order for the corresponding packed input.
+                // The packed input reads signs in tile order even when the source starts partway through a matrix.
                 let sign_mask = lowering.integer(&mut present, 8, 0x80)?;
                 let sign = append(&mut present, arith::andi(value, sign_mask, lowering.location)?)?;
-                lowering.store(&mut present, signs, source_index, sign)?;
+                let index = lowering.row_major_index(&mut present, row, column_bound, column)?;
+                lowering.store(&mut present, signs, index, sign)?;
                 let magnitude_mask = lowering.integer(&mut present, 8, 0x7f)?;
                 append(&mut present, arith::andi(value, magnitude_mask, lowering.location)?)?
             } else {
@@ -569,14 +602,13 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
 
-        // Reserve the logical scale array in each reading CTA. The physical transport can be smaller.
-        let source = (
-            source.owner,
-            ArrayReferenceTransform::Slice {
-                axes: vec![ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(0, blocks, 1)],
-            },
-        );
-
+        // The simulator checks the exact byte count of the logical copy. For an immutable parameter with a runtime
+        // origin, the first tile represents every complete window of the same shape.
+        let selection = source.static_transform.clone().unwrap_or_else(|| {
+            debug_assert!(matches!(source.buffer.storage, Storage::Global(_)));
+            ArrayReferenceTransform::Slice { axes: vec![(0..rows).into(), (0..blocks).into()] }
+        });
+        let source = (source.buffer.owner, selection);
         let destination = destination.owner;
 
         if self.cluster_rank.is_some() {
@@ -649,12 +681,13 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
     }
 
-    /// Loads one tensor memory row per computation thread and waits for the data before using the registers.
+    /// Loads one tensor memory row per computation thread and publishes this slice before reusing its columns.
     pub(super) fn tmem_load(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         source: &Tmem<'c, 't>,
         output: &Reference<'c, 't>,
+        factors: &[&Reference<'c, 't>],
     ) -> Result<(), Error> {
         for rank in 0..self.synchronization.len() {
             for thread in 0..128 {
@@ -675,13 +708,10 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         self.with_participants(block, Participants::Compute, |lowering, body| {
-            lowering.tmem_load_rows(body, source, output)
+            lowering.tmem_load_rows(body, source, output, factors)
         })?;
-        if self.cluster_rank.is_some() && matches!(output.buffer.storage, Storage::Shared(_)) {
-            self.cluster_gather_rows(block, &output.buffer, 128)
-        } else {
-            self.barrier(block)
-        }
+
+        self.barrier(block)
     }
 
     /// Transfers one complete row per lane of the four computation warps.
@@ -690,10 +720,27 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         source: &Tmem<'c, 't>,
         output: &Reference<'c, 't>,
+        factors: &[&Reference<'c, 't>],
     ) -> Result<(), Error> {
-        let (row_start, base) = self.tmem_row(block, output, source)?;
+        let (row, row_start, base) = self.tmem_row(block, output, source)?;
+        let mut scales = Vec::with_capacity(factors.len());
+        for factor in factors {
+            let index = if factor.shape[0] == 1 {
+                factor.offset
+            } else {
+                let stride = self.index(block, factor.strides[0])?;
+                self.row_major_index(block, row, stride, factor.offset)?
+            };
+            let value = self.load(block, &factor.buffer, index)?;
+            scales.push(self.broadcast_vector(block, value, LOAD_WIDTH)?);
+        }
+
         for column in (0..source.columns).step_by(LOAD_WIDTH) {
-            let values = self.tmem_load_vector(block, base, column, LOAD_WIDTH)?;
+            let mut values = self.tmem_load_vector(block, base, column, LOAD_WIDTH)?;
+            for &scale in &scales {
+                values = append(block, arith::mulf(values, scale, self.location)?)?;
+            }
+
             let column = self.index(block, column)?;
             let index = append(block, arith::addi(row_start, column, self.location)?)?;
             block.append_operation(vector::store(
@@ -762,7 +809,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let element = element_type(self.mlir_context, data_type)?;
         let values = self.mlir_context.vector_type(element, &[VectorTypeDimension::Fixed(width)], self.location)?;
         let words = self.tmem_words(STORE_WIDTH)?;
-        let (row_start, base) = self.tmem_row(block, source, destination)?;
+        let (_, row_start, base) = self.tmem_row(block, source, destination)?;
 
         // Order the overwrite after earlier readers. The smallest packed input uses only half of its allocation.
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
@@ -947,6 +994,23 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
+    /// Resolves a logical element of a complete matrix or scale tile against its original allocation.
+    fn tmem_source_index(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        window: &Reference<'c, 't>,
+        row: KernelValue<'c, 't>,
+        mut column: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        if window.strides[1] != 1 {
+            let stride = self.index(block, window.strides[1])?;
+            column = append(block, arith::muli(column, stride, self.location)?)?;
+        }
+        let stride = self.index(block, window.strides[0])?;
+        let index = self.row_major_index(block, row, stride, column)?;
+        append(block, arith::addi(window.offset, index, self.location)?)
+    }
+
     /// Packs one CTA's portion of an input into shared memory, with the contraction dimension varying fastest.
     fn tmem_pack(
         &mut self,
@@ -963,9 +1027,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let source = &window.buffer;
 
         // A transposed tile already stores the contracting dimension contiguously. Pack it like the left matrix.
-        let transposed = window.strides[1] != 1;
-
-        let contraction_minor = major_axis == 0 || transposed;
+        let contraction_minor = major_axis == 0 || window.strides[1] != 1;
         let contraction = window.shape[1 - major_axis];
         let local_major = window.shape[major_axis] / if self.cluster_rank.is_some() { 2 } else { 1 };
         let local_columns = if contraction_minor { contraction } else { local_major };
@@ -994,21 +1056,17 @@ impl<'c, 't> Lowering<'c, 't> {
             let (major, reduction) = if contraction_minor { (row, column) } else { (column, row) };
             let swizzled = lowering.mma_swizzled_index(body, major, reduction, contraction, element_bytes)?;
 
-            let (source_row, source_column) = if let Some(rank) = lowering.cluster_rank {
+            let source_major = if let Some(rank) = lowering.cluster_rank {
                 let extent = lowering.index(body, local_major)?;
                 let offset = append(body, arith::muli(rank, extent, lowering.location)?)?;
-                if contraction_minor {
-                    (append(body, arith::addi(row, offset, lowering.location)?)?, column)
-                } else {
-                    (row, append(body, arith::addi(column, offset, lowering.location)?)?)
-                }
+                append(body, arith::addi(major, offset, lowering.location)?)?
             } else {
-                (row, column)
+                major
             };
 
-            let stride = lowering.index(body, window.strides[usize::from(transposed)])?;
-            let source_index = lowering.row_major_index(body, source_row, stride, source_column)?;
-            let source_index = append(body, arith::addi(window.offset, source_index, lowering.location)?)?;
+            let (source_row, source_column) =
+                if major_axis == 0 { (source_major, reduction) } else { (reduction, source_major) };
+            let source_index = lowering.tmem_source_index(body, window, source_row, source_column)?;
 
             if vector_width > 1 {
                 let element = element_type(lowering.mlir_context, source.r#type.data_type())?;
@@ -1092,28 +1150,26 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Copies the peer's completed rows into this CTA's replicated result, with cluster rendezvous around all reads.
-    /// The native collective load has already written exactly this CTA's `rows_per_cta` contiguous rows.
-    fn cluster_gather_rows(
+    /// Replicates shared results once both CTAs have published every slice of their 128 contiguous rows.
+    pub(super) fn cluster_gather_rows(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         buffer: &Buffer<'c, 't>,
-        rows_per_cta: usize,
     ) -> Result<(), Error> {
+        let Some(rank) = self.cluster_rank else { return Ok(()) };
+        if !matches!(buffer.storage, Storage::Shared(_)) {
+            return Ok(());
+        }
+
+        let rows_per_cta = 128;
         let dimensions = shape(&buffer.r#type)?;
         let participants = self.synchronization[0].participants().get();
-        if !matches!(buffer.storage, Storage::Shared(_))
-            || dimensions.len() != 2
-            || dimensions[0] != 2 * rows_per_cta
-            || rows_per_cta != participants as usize
-            || self.cluster_rank.is_none()
-        {
+        if dimensions.len() != 2 || dimensions[0] != 2 * rows_per_cta || rows_per_cta != participants as usize {
             return Err(Error::Invalid {
                 message: "cluster row replication requires one shared row per declared thread in each CTA".to_owned(),
             });
         }
 
-        self.barrier(block)?;
         let columns = dimensions[1];
         for cta_index in 0..2 {
             for thread in 0..participants {
@@ -1133,7 +1189,6 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
-        let rank = self.cluster_rank.unwrap();
         let one = self.index(block, 1)?;
         let peer = append(block, arith::subi(one, rank, self.location)?)?;
         let peer_rank =
@@ -1252,13 +1307,13 @@ impl<'c, 't> Lowering<'c, 't> {
         self.mma_descriptor(block, value, ((row_bytes as u64 / 2) << 32) | (1 << 46) | (6 << 61))
     }
 
-    /// Returns the first array element for this thread and the tensor memory base shared by its warp.
+    /// Returns this thread's logical row, its first array element and the tensor memory base shared by its warp.
     fn tmem_row(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         array: &Reference<'c, 't>,
         tensor: &Tmem<'c, 't>,
-    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
         let width = self.index(block, array.strides[0])?;
         let row = if let Some(rank) = self.cluster_rank {
             let rows = self.index(block, 128)?;
@@ -1272,7 +1327,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let integer = self.mlir_context.signless_integer_type(32);
         let base = append(block, llvm::ptrtoint(tensor.address, integer, self.location)?)?;
-        Ok((row_start, self.tmem_lane(block, base)?))
+        Ok((row, row_start, self.tmem_lane(block, base)?))
     }
 
     /// The high 16 bits select a tensor memory lane. Each warp advances by 32 lanes at the same column.
@@ -1384,7 +1439,7 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{BlockArgumentRef, Context, Operation};
 
-    use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
+    use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul, with_tmem_accumulator};
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, deserialize, integer_constant, is_shared, lowering, producer,
     };
@@ -1392,9 +1447,9 @@ mod tests {
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
-    use crate::kernels::gpu::tests::operations;
+    use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::tmem::TmemOperation;
-    use crate::kernels::gpu::{Compiler, Options};
+    use crate::kernels::gpu::{Compiler, Mma, Options};
 
     use super::*;
 
@@ -2076,7 +2131,8 @@ mod tests {
                     && operation.result_type(0).unwrap().to_string() == "i8"
                     && is_shared(operation.operand_value(0).unwrap())
                 {
-                    let index = producer(operation.operand_value(1).unwrap());
+                    let address = producer(operation.operand_value(1).unwrap());
+                    let index = producer(address.operand_value(1).unwrap());
                     let row_start = producer(index.operand_value(0).unwrap());
                     let row = producer(row_start.operand_value(0).unwrap());
                     let quarter = producer(row.operand_value(0).unwrap());
@@ -2159,6 +2215,61 @@ mod tests {
                 assert_serializes(&module);
             }
         }
+    }
+
+    #[test]
+    fn test_lowering_tmem_scale_copy_window() {
+        /// Each program reads four of twelve scale columns for its right-hand side input.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(row = 2, column = 3))]
+        fn mapped(
+            #[input(data_type = U8, rank = 2)] left: &Array,
+            #[input(data_type = U8, rank = 2)] right: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2, block = [32, 4], index = [row, column])] right_scales: &Array,
+            #[output(data_type = F32, shape = [256, 96], block = [128, 32], index = [row, column])] output: &mut Array,
+        ) {
+            output.store(tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load()));
+        }
+
+        let definition = mapped::definition(
+            &ArrayType::new_static(DataType::U8, [128, 32]),
+            &ArrayType::new_static(DataType::U8, [32, 32]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [128, 4]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [64, 12]),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+
+        // Follow the sign stores to their original scale reads. Only the reads include the mapped origin and stride.
+        let mut strides = Vec::new();
+        for store in operations(&module) {
+            if store.name().as_str() != Ok("memref.store") {
+                continue;
+            }
+            let sign = producer(store.operand_value(0).unwrap());
+            if sign.name().as_str() != Ok("arith.andi") {
+                continue;
+            }
+            let load = producer(sign.operand_value(0).unwrap());
+            assert!(!is_shared(load.operand_value(0).unwrap()));
+            let address = producer(load.operand_value(1).unwrap());
+            let source = producer(address.operand_value(1).unwrap());
+            let destination = producer(store.operand_value(2).unwrap());
+            let input_row = producer(source.operand_value(0).unwrap());
+            let output_row = producer(destination.operand_value(0).unwrap());
+            assert_eq!(input_row.operand_value(0).unwrap(), output_row.operand_value(0).unwrap());
+            assert_eq!(source.operand_value(1).unwrap(), destination.operand_value(1).unwrap());
+            strides.push((
+                integer_constant(input_row.operand_value(1).unwrap()),
+                integer_constant(output_row.operand_value(1).unwrap()),
+            ));
+        }
+        assert_eq!(strides, [(4, 4), (12, 4)]);
+        assert_serializes(&module);
     }
 
     #[test]
@@ -2295,6 +2406,85 @@ mod tests {
             assert_eq!(sequence, ["commit", "store", "wait", "retire", "barrier"]);
             assert_serializes(&module);
         }
+    }
+
+    #[test]
+    fn test_lowering_tmem_load_row_factors() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(tile = 2))]
+        fn scaled(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = F32, rank = 2, block = [128, 1], index = [0, tile])] rows: &Array,
+            #[input(data_type = F32, rank = 2, block = [1, 1], index = [0, tile])] scale: &Array,
+            #[output(data_type = F32, shape = [128, 64], block = [128, 32], index = [0, tile])] output: &mut Array,
+        ) {
+            output.store(tmem_matmul(left.load(), right.load()) * rows.load() * scale.load());
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let rows = ArrayType::new_static(DataType::F32, [128, 2]);
+        let scale = ArrayType::new_static(DataType::F32, [1, 2]);
+        let definition = scaled::definition(&left, &right, &rows, &scale).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let module = Compiler
+            .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+            .unwrap();
+        assert_eq!(module.verify(), Ok(true));
+
+        // Multiply the loaded vector twice in the original order before writing it directly to the output.
+        let [_, store] = named_operations(&module, "vector.store");
+        assert!(!is_shared(store.operand_value(1).unwrap()));
+        let [first, second] = named_operations(&module, "arith.mulf");
+        assert_eq!(producer(store.operand_value(0).unwrap()), second);
+        assert_eq!(producer(second.operand_value(0).unwrap()), first);
+        assert_eq!(producer(first.operand_value(0).unwrap()).name().as_str(), Ok("arith.bitcast"));
+
+        // The first factor advances by the physical row stride even though the window is one column wide.
+        let [rows, _] = [first, second].map(|multiply| {
+            let broadcast = producer(multiply.operand_value(1).unwrap());
+            assert_eq!(broadcast.name().as_str(), Ok("vector.broadcast"));
+            let load = producer(broadcast.operand_value(0).unwrap());
+            assert!(!is_shared(load.operand_value(0).unwrap()));
+            producer(load.operand_value(1).unwrap())
+        });
+        let offset = producer(rows.operand_value(0).unwrap());
+        assert_eq!(offset.name().as_str(), Ok("arith.muli"));
+        assert_eq!(integer_constant(offset.operand_value(1).unwrap()), 2);
+    }
+
+    #[test]
+    fn test_lowering_tmem_load_multiple_uses() {
+        #[kernel(crate = "ryft_kernels")]
+        fn scaled(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = F32, rank = 2)] rows: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+            #[output(data_type = F32, shape = [128, 32])] original: &mut Array,
+        ) {
+            let product = left.load().dot::<f32>(right.load());
+            output.store(product * rows.load());
+            original.store(product);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let rows = ArrayType::new_static(DataType::F32, [128, 1]);
+        let definition = scaled::definition(&left, &right, &rows).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+        assert_eq!(module.verify(), Ok(true));
+
+        // Keep the unscaled product available for the second reader.
+        let [_, store] = named_operations(&module, "vector.store");
+        assert!(is_shared(store.operand_value(1).unwrap()));
+        assert_eq!(producer(store.operand_value(0).unwrap()).name().as_str(), Ok("arith.bitcast"));
     }
 
     #[test]

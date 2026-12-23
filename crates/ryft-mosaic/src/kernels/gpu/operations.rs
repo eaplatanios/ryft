@@ -1,21 +1,22 @@
-//! Matrix operations that require native GPU instructions.
+//! Matrix products and quantization operations for Mosaic GPU kernels.
 //!
-//! [`GpuOperation`] extends [`KernelOperation`](ryft_kernels::KernelOperation) with products that select a particular
-//! instruction family. Its [`Operation`] implementation checks the input types and records effects during staging.
+//! [`GpuOperation`] extends [`KernelOperation`](ryft_kernels::KernelOperation) with native matrix products and tile
+//! conversions. Its [`Operation`] implementation checks the input types and records effects during staging.
 //! [`KernelExtension`] describes when writes become visible and encodes the payload for the kernel's semantic key.
-//! [`Compiler`](crate::kernels::gpu::Compiler) then checks the target and tile sizes before lowering the product.
+//! [`Compiler`](crate::kernels::gpu::Compiler) then checks the target and tile sizes before lowering the kernel.
 
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 
 use ryft_core::{
-    ArrayIrType, ArrayReferenceTransform, DataType, DimensionVariable, DotOperation, EffectClass, EffectClasses,
-    Effects, Operation, OperationFormatter, ProgramError, ReferenceAccessDescriptor, ReferenceAccessOperation,
-    RegionInterface, TypeError,
+    ArrayIrType, ArrayReferenceTransform, ArrayType, DataType, DimensionVariable, DotDimensionNumbers, DotOperation,
+    EffectClass, EffectClasses, Effects, Nvfp4GlobalScaling, Nvfp4ScaleSelection, Operation, OperationFormatter,
+    ProgramError, ReferenceAccessDescriptor, ReferenceAccessOperation, RegionInterface, TypeError,
 };
 use ryft_kernels::{KernelExtension, KernelExtensionMemorySemantics, NoKernelExtension};
 
-use crate::kernels::gpu::tmem::TmemOperation;
+use crate::kernels::gpu::quantization::QuantizationOperation;
+use crate::kernels::gpu::tmem::{TmemOperation, block_scaled_shape};
 
 /// Operations whose instruction selection is part of the kernel contract.
 ///
@@ -27,11 +28,29 @@ pub enum GpuOperation {
     /// A [`TmemOperation`] that manages tensor memory or issues an asynchronous product on datacenter Blackwell.
     Tmem(TmemOperation),
 
+    /// Encodes a tile of activations or weights, or reconstructs one for a matrix product.
+    Quantization(QuantizationOperation),
+
     /// Hopper warpgroup matrix multiplication of two rank-2 `F16` or `BF16` arrays, with `F32` accumulation and result.
     /// The left-hand side input has shape `[64, K]` and the right-hand side input has shape `[K, N]`. Target admission
     /// requires positive `K` divisible by 16, positive `N` divisible by 8 and no larger than 256, and one warpgroup of
     /// 128 threads. The accumulator starts at zero and follows the native WGMMA instruction's rounding rules.
     Wgmma,
+
+    /// Multiplies two immutable tiles with block scales on datacenter Blackwell. Both formats produce an `F32` array of
+    /// shape `[M, N]` with native rounding. The accumulator starts at zero unless the product accumulates directly into
+    /// an exclusive loop sum. Apply any outer scales separately.
+    ///
+    ///   - `MXFP8` uses [`TmemOperation::MmaBlockScaled`] with `F8E4M3FN` arrays `[M, K]` and `[K, N]`, followed by
+    ///     `F8E8M0FNU` scales `[M, K / 32]` and `[N, K / 32]`. Only the right scales are transposed.
+    ///   - `NVFP4` uses [`TmemOperation::MmaNvfp4`] with packed `U8` arrays `[M, K / 2]` and `[N, K / 2]`, followed by
+    ///     signed `F8E4M3FN` scales `[M, K / 16]` and `[N, K / 16]`. Both right inputs are transposed. Each byte holds
+    ///     two `E2M1` values with the earlier contraction element in the low nibble.
+    ///
+    /// `M` must be 128 or 256, `N` a power of two from 32 through 512, and `K` a positive multiple of 32 for `MXFP8` or
+    /// 64 for `NVFP4`. Scale storage supports up to 128 blocks along `K`. The compiler may split the output columns and
+    /// their scales across instructions.
+    BlockScaledMatmul,
 
     /// Dense Blackwell `NVFP4` multiplication with `F32` accumulation, tensor scaling, and an `F32` addend.
     ///
@@ -93,7 +112,9 @@ impl Operation for GpuOperation {
     fn name(&self) -> &'static str {
         match self {
             Self::Tmem(operation) => operation.name(),
+            Self::Quantization(operation) => operation.name(),
             Self::Wgmma => "mosaic_gpu.wgmma",
+            Self::BlockScaledMatmul => "mosaic_gpu.block_scaled_matmul",
             Self::Nvfp4 { .. } => "mosaic_gpu.nvfp4",
             Self::Nvfp4Sparse { .. } => "mosaic_gpu.nvfp4_sparse",
         }
@@ -110,6 +131,7 @@ impl Operation for GpuOperation {
 
         match self {
             Self::Tmem(operation) => operation.infer_output_types(input_types, region_interfaces),
+            Self::Quantization(operation) => operation.infer_output_types(input_types),
             Self::Wgmma => {
                 let [ArrayIrType::Array(left), ArrayIrType::Array(right)] = input_types else {
                     return Err(TypeError::invalid("`mosaic_gpu.wgmma` requires two array inputs"));
@@ -128,6 +150,36 @@ impl Operation for GpuOperation {
                 DotOperation::matmul()
                     .with_accumulation_type(DataType::F32)
                     .infer_output_types(&[left.clone(), right.clone()], &[])
+                    .map(|outputs| outputs.into_iter().map(ArrayIrType::Array).collect())
+            }
+            Self::BlockScaledMatmul => {
+                let [
+                    ArrayIrType::Array(left),
+                    ArrayIrType::Array(right),
+                    ArrayIrType::Array(left_scales),
+                    ArrayIrType::Array(right_scales),
+                ] = input_types
+                else {
+                    return Err(TypeError::invalid("`mosaic_gpu.block_scaled_matmul` requires four array inputs"));
+                };
+
+                let packed = left.data_type() == DataType::U8;
+                if block_scaled_shape(left, right, left_scales, right_scales, packed).is_none() {
+                    return Err(TypeError::invalid(format!(
+                        "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
+                         with 128 or 256 rows and a power of two in [32, 512] columns but got `{left}`, `{right}`, \
+                         `{left_scales}` and `{right_scales}`",
+                    )));
+                }
+
+                ArrayType::check_matching_manual_variation(self.name(), &[left, right, left_scales, right_scales])?;
+
+                // The contracted extent drops out of the result, so contracting packed pairs gives the same output
+                // shape and placement as contracting logical elements. Only the right axis changes.
+                let dimensions = DotDimensionNumbers::new(vec![1], vec![usize::from(packed)], vec![], vec![]);
+                let inputs = [left, right].map(|input| input.clone().with_data_type(DataType::F32));
+                DotOperation::new(dimensions)
+                    .infer_output_types(&inputs, &[])
                     .map(|outputs| outputs.into_iter().map(ArrayIrType::Array).collect())
             }
             Self::Nvfp4 { tensor_scale } | Self::Nvfp4Sparse { tensor_scale } => {
@@ -214,7 +266,9 @@ impl Operation for GpuOperation {
     fn effects(&self) -> Cow<'_, Effects> {
         match self {
             Self::Tmem(operation) => operation.effects(),
-            Self::Wgmma | Self::Nvfp4 { .. } => Cow::Borrowed(Effects::empty()),
+            Self::Quantization(_) | Self::Wgmma | Self::BlockScaledMatmul | Self::Nvfp4 { .. } => {
+                Cow::Borrowed(Effects::empty())
+            }
             Self::Nvfp4Sparse { .. } => {
                 Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)))
             }
@@ -224,7 +278,17 @@ impl Operation for GpuOperation {
     fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
         match self {
             Self::Tmem(operation) => operation.render(formatter, indentation),
-            Self::Wgmma => formatter.write_str(self.name()),
+            Self::Quantization(QuantizationOperation::Nvfp4Quantize { global_scaling, scale_selection }) => {
+                OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
+                    operation.field("global_scaling", format_args!("{global_scaling:?}"))?;
+                    operation.field("scale_selection", format_args!("{scale_selection:?}"))
+                })
+            }
+            Self::Quantization(QuantizationOperation::Nvfp4QuantizeWithMaximum(scale_selection)) => {
+                OperationFormatter::new(formatter, indentation, self.name())?
+                    .bracketed(|operation| operation.field("scale_selection", format_args!("{scale_selection:?}")))
+            }
+            Self::Quantization(_) | Self::Wgmma | Self::BlockScaledMatmul => formatter.write_str(self.name()),
             Self::Nvfp4 { tensor_scale } | Self::Nvfp4Sparse { tensor_scale } => {
                 OperationFormatter::new(formatter, indentation, self.name())?
                     .bracketed(|operation| operation.field("tensor_scale", tensor_scale))
@@ -239,7 +303,9 @@ impl ReferenceAccessOperation for GpuOperation {
     fn base_input_count(&self) -> usize {
         match self {
             Self::Tmem(operation) => operation.base_input_count(),
+            Self::Quantization(operation) => operation.base_input_count(),
             Self::Wgmma => 2,
+            Self::BlockScaledMatmul => 4,
             Self::Nvfp4 { tensor_scale } => 5 + usize::from(*tensor_scale),
             Self::Nvfp4Sparse { tensor_scale } => 6 + usize::from(*tensor_scale),
         }
@@ -275,7 +341,28 @@ impl KernelExtension for GpuOperation {
     fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
         match self {
             Self::Tmem(operation) => operation.semantic_key(identity),
+            Self::Quantization(operation) => {
+                let mut key = format!("ryft-mosaic.gpu.operations.v1\0{}\0", operation.name()).into_bytes();
+                // Preserve the four-over-six keys, including the empty suffix for a supplied maximum.
+                match *operation {
+                    QuantizationOperation::Nvfp4Quantize { global_scaling, scale_selection } => {
+                        key.push(match (global_scaling, scale_selection) {
+                            (Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::Six) => 4,
+                            (Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix) => 2,
+                            (Nvfp4GlobalScaling::PerGroup, Nvfp4ScaleSelection::Six) => 5,
+                            (Nvfp4GlobalScaling::PerGroup, Nvfp4ScaleSelection::FourOverSix) => 3,
+                        });
+                    }
+                    QuantizationOperation::Nvfp4QuantizeWithMaximum(Nvfp4ScaleSelection::Six) => key.push(4),
+                    QuantizationOperation::Nvfp4QuantizeWithMaximum(Nvfp4ScaleSelection::FourOverSix)
+                    | QuantizationOperation::Nvfp4Dequantize
+                    | QuantizationOperation::Mxfp8Quantize
+                    | QuantizationOperation::Mxfp8Dequantize => {}
+                }
+                Ok(key)
+            }
             Self::Wgmma => Ok(b"ryft-mosaic.gpu.operations.v1\0wgmma\0".to_vec()),
+            Self::BlockScaledMatmul => Ok(b"ryft-mosaic.gpu.operations.v1\0block_scaled_matmul\0".to_vec()),
             Self::Nvfp4 { tensor_scale } => {
                 let mut key = b"ryft-mosaic.gpu.operations.v1\0nvfp4\0".to_vec();
                 key.push(u8::from(*tensor_scale));
@@ -307,15 +394,32 @@ impl KernelExtension for GpuOperation {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayType, ReferenceType};
+
+    use ryft_core::ReferenceType;
 
     use super::*;
 
     #[test]
     fn test_gpu_operation() {
         assert_eq!(GpuOperation::Tmem(TmemOperation::Wait).to_string(), "mosaic_gpu.tmem.wait");
+
+        let quantize = QuantizationOperation::Nvfp4Quantize {
+            global_scaling: Nvfp4GlobalScaling::PerSlice,
+            scale_selection: Nvfp4ScaleSelection::FourOverSix,
+        };
+        assert_eq!(
+            GpuOperation::Quantization(quantize).to_string(),
+            "mosaic_gpu.nvfp4_quantize [global_scaling=PerSlice, scale_selection=FourOverSix]",
+        );
+        let supplied = QuantizationOperation::Nvfp4QuantizeWithMaximum(Nvfp4ScaleSelection::Six);
+        assert_eq!(
+            GpuOperation::Quantization(supplied).to_string(),
+            "mosaic_gpu.nvfp4_quantize_with_maximum [scale_selection=Six]",
+        );
+
         assert_eq!(GpuOperation::Wgmma.name(), "mosaic_gpu.wgmma");
         assert_eq!(GpuOperation::Wgmma.to_string(), "mosaic_gpu.wgmma");
+        assert_eq!(GpuOperation::BlockScaledMatmul.to_string(), "mosaic_gpu.block_scaled_matmul");
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.to_string(), "mosaic_gpu.nvfp4 [tensor_scale=false]");
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: true }.to_string(), "mosaic_gpu.nvfp4 [tensor_scale=true]");
         assert_eq!(
@@ -350,6 +454,58 @@ mod tests {
             GpuOperation::Wgmma.infer_output_types(&inputs, &[]),
             Err(TypeError::invalid(
                 "`mosaic_gpu.wgmma` requires two rank-2 inputs with the same `f16` or `bf16` element type",
+            )),
+        );
+    }
+
+    #[test]
+    fn test_gpu_operation_block_scaled_matmul_type_inference() {
+        let operation = GpuOperation::BlockScaledMatmul;
+        let mut inputs = [
+            ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [256, 64])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [64, 512])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F8E8M0FNU, [256, 2])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F8E8M0FNU, [512, 2])),
+        ];
+        assert_eq!(
+            operation.infer_output_types(&inputs, &[]),
+            Ok(vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [256, 512]))]),
+        );
+        assert_eq!(
+            operation.infer_output_types(&inputs[..3], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.block_scaled_matmul` requires four array inputs")),
+        );
+
+        // The right scales are transposed even when the elements are in contraction-major order.
+        inputs[3] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E8M0FNU, [2, 512]));
+        assert_eq!(
+            operation.infer_output_types(&inputs, &[]),
+            Err(TypeError::invalid(
+                "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
+                 with 128 or 256 rows and a power of two in [32, 512] columns but got `f8e4m3fn[256, 64]`, \
+                 `f8e4m3fn[64, 512]`, `f8e8m0fnu[256, 2]` and `f8e8m0fnu[2, 512]`",
+            )),
+        );
+
+        let mut inputs = [
+            ArrayIrType::Array(ArrayType::new_static(DataType::U8, [128, 64])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::U8, [32, 64])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [128, 8])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [32, 8])),
+        ];
+        assert_eq!(
+            operation.infer_output_types(&inputs, &[]),
+            Ok(vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [128, 32]))]),
+        );
+
+        // A logical four-bit element cannot stand in for a packed pair.
+        inputs[0] = ArrayIrType::Array(ArrayType::new_static(DataType::F4E2M1FN, [128, 64]));
+        assert_eq!(
+            operation.infer_output_types(&inputs, &[]),
+            Err(TypeError::invalid(
+                "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
+                 with 128 or 256 rows and a power of two in [32, 512] columns but got `f4e2m1fn[128, 64]`, \
+                 `u8[32, 64]`, `f8e4m3fn[128, 8]` and `f8e4m3fn[32, 8]`",
             )),
         );
     }
@@ -443,6 +599,7 @@ mod tests {
     fn test_gpu_operation_effects() {
         assert_eq!(GpuOperation::Tmem(TmemOperation::Release).effects(), TmemOperation::Release.effects());
         assert_eq!(GpuOperation::Wgmma.effects().as_ref(), Effects::empty());
+        assert_eq!(GpuOperation::BlockScaledMatmul.effects().as_ref(), Effects::empty());
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.effects().as_ref(), Effects::empty());
         assert_eq!(
             GpuOperation::Nvfp4Sparse { tensor_scale: false }.effects().classes(),
@@ -454,6 +611,7 @@ mod tests {
     fn test_gpu_operation_base_input_count() {
         assert_eq!(GpuOperation::Tmem(TmemOperation::CopyScales).base_input_count(), 2);
         assert_eq!(GpuOperation::Wgmma.base_input_count(), 2);
+        assert_eq!(GpuOperation::BlockScaledMatmul.base_input_count(), 4);
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.base_input_count(), 5);
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: true }.base_input_count(), 6);
         assert_eq!(GpuOperation::Nvfp4Sparse { tensor_scale: false }.base_input_count(), 6);
@@ -486,7 +644,46 @@ mod tests {
     fn test_gpu_operation_semantic_key() {
         let cases: &[(GpuOperation, &[u8])] = &[
             (GpuOperation::Tmem(TmemOperation::Commit), b"ryft-mosaic.gpu.tmem.v1\0\x02"),
+            (
+                GpuOperation::Quantization(QuantizationOperation::Nvfp4Quantize {
+                    global_scaling: Nvfp4GlobalScaling::PerSlice,
+                    scale_selection: Nvfp4ScaleSelection::FourOverSix,
+                }),
+                b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.nvfp4_quantize\0\x02",
+            ),
+            (
+                GpuOperation::Quantization(QuantizationOperation::Nvfp4Quantize {
+                    global_scaling: Nvfp4GlobalScaling::PerGroup,
+                    scale_selection: Nvfp4ScaleSelection::FourOverSix,
+                }),
+                b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.nvfp4_quantize\0\x03",
+            ),
+            (
+                GpuOperation::Quantization(QuantizationOperation::Nvfp4Quantize {
+                    global_scaling: Nvfp4GlobalScaling::PerSlice,
+                    scale_selection: Nvfp4ScaleSelection::Six,
+                }),
+                b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.nvfp4_quantize\0\x04",
+            ),
+            (
+                GpuOperation::Quantization(QuantizationOperation::Nvfp4Quantize {
+                    global_scaling: Nvfp4GlobalScaling::PerGroup,
+                    scale_selection: Nvfp4ScaleSelection::Six,
+                }),
+                b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.nvfp4_quantize\0\x05",
+            ),
+            (
+                GpuOperation::Quantization(QuantizationOperation::Nvfp4QuantizeWithMaximum(
+                    Nvfp4ScaleSelection::FourOverSix,
+                )),
+                b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.nvfp4_quantize_with_maximum\0",
+            ),
+            (
+                GpuOperation::Quantization(QuantizationOperation::Nvfp4QuantizeWithMaximum(Nvfp4ScaleSelection::Six)),
+                b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.nvfp4_quantize_with_maximum\0\x04",
+            ),
             (GpuOperation::Wgmma, b"ryft-mosaic.gpu.operations.v1\0wgmma\0"),
+            (GpuOperation::BlockScaledMatmul, b"ryft-mosaic.gpu.operations.v1\0block_scaled_matmul\0"),
             (GpuOperation::Nvfp4 { tensor_scale: false }, b"ryft-mosaic.gpu.operations.v1\0nvfp4\0\0"),
             (GpuOperation::Nvfp4 { tensor_scale: true }, b"ryft-mosaic.gpu.operations.v1\0nvfp4\0\x01"),
             (GpuOperation::Nvfp4Sparse { tensor_scale: false }, b"ryft-mosaic.gpu.operations.v1\0nvfp4_sparse\0\0"),
@@ -505,6 +702,7 @@ mod tests {
         );
         for operation in [
             GpuOperation::Wgmma,
+            GpuOperation::BlockScaledMatmul,
             GpuOperation::Nvfp4 { tensor_scale: false },
             GpuOperation::Nvfp4Sparse { tensor_scale: false },
         ] {

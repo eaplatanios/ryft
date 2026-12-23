@@ -70,6 +70,7 @@ pub mod memory;
 pub mod mma;
 pub mod module;
 pub mod nvfp4;
+pub mod quantization;
 pub mod tmem;
 pub mod validation;
 
@@ -136,6 +137,9 @@ pub(super) struct Plan {
     /// TMA descriptor and transaction-barrier owners in canonical instruction order.
     tma_copies: Vec<TmaCopyPlan>,
 
+    /// Transfer size in bytes for each complete global store that can read directly from shared memory.
+    bulk_stores: HashMap<InstructionId, usize>,
+
     /// Aligned operand transport allocations for each native matrix or scale-transfer instruction.
     instruction_scratch: Vec<(InstructionId, Vec<ArrayType>)>,
 
@@ -155,8 +159,11 @@ enum LoopLoad {
     /// The kernel default permits a synchronous load.
     Ordinary,
 
+    /// The tile must be read synchronously for the given reason.
+    Fallback(&'static str),
+
     /// The loop explicitly requires this load to run ahead.
-    Required,
+    Required(Option<&'static str>),
 
     /// The copy issuer reads the index of a future tile.
     Index,
@@ -389,11 +396,17 @@ struct MatrixPlan {
     /// Matrix operands and results that use a complete global window directly.
     direct: HashMap<ValueId, AtomId>,
 
+    /// Read-only parameters to multiply into each row of a direct matrix result, in evaluation order.
+    store_factors: HashMap<ValueId, Vec<AtomId>>,
+
     /// Shared snapshots of the next two matrix inputs taken between an earlier commit and its matching wait.
     prefetches: HashSet<ValueId>,
 
     /// Products whose right input can use the original shared tile without rearranging its elements.
     tiles: HashMap<InstructionId, TileLayout>,
+
+    /// Products sharing a tile with other readers. Only the product pipeline guarantees a complete copy for all uses.
+    shared_tiles: HashMap<InstructionId, TileLayout>,
 
     /// Physical owner of a matrix operand, result or completion barrier reused after its previous lifetime.
     slots: HashMap<ValueId, ValueId>,
@@ -1485,12 +1498,24 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         };
 
+        let store_factors = || {
+            plan.matrix
+                .store_factors
+                .get(&output_ids[0])
+                .into_iter()
+                .flatten()
+                .map(|input| values[input.index()].as_ref().unwrap().reference())
+                .collect::<Vec<_>>()
+        };
+
         let results = match operation {
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_)))
+            | KernelOperation::Extension(_)
                 if plan.matrix.placement.contains(id) =>
             {
                 let left = matrix_input(0)?;
                 let right = matrix_input(1)?;
+                let scales = if inputs.len() == 4 { Some([matrix_input(2)?, matrix_input(3)?]) } else { None };
                 let destination = match plan.matrix.direct.get(&output_ids[0]) {
                     Some(input) => values[input.index()].as_ref().unwrap().reference().clone(),
                     None => {
@@ -1502,8 +1527,22 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                 };
                 let result = destination.buffer.clone();
-                self.product(block, &plan.matrix, left, right, destination, independent.take())?;
+                self.product(
+                    block,
+                    &plan.matrix,
+                    [left, right],
+                    scales,
+                    destination,
+                    &store_factors(),
+                    independent.take(),
+                )?;
                 vec![Lowered::Array(result)]
+            }
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_)))
+                if plan.matrix.direct.contains_key(&output_ids[0]) =>
+            {
+                // The tensor memory load applied this factor before writing the vector.
+                vec![Lowered::Array(output.unwrap().clone())]
             }
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_)))
                 if instruction_index > 0
@@ -1613,6 +1652,10 @@ impl<'c, 't> Lowering<'c, 't> {
                         self.window(block, destination, &[zero, first], &dimensions)?
                     };
                     self.write(block, &window, input, None)?;
+                } else if let Some(&bytes) = plan.bulk_stores.get(&id)
+                    && matches!(inputs[1].array().storage, Storage::Shared(_))
+                {
+                    self.bulk_store(block, inputs[1].array(), inputs[0].reference(), bytes)?;
                 } else if !plan.matrix.direct.contains_key(&ValueId::new(region.id(), instruction.inputs()[1])) {
                     self.write(block, inputs[0].reference(), inputs[1].array(), None)?;
                 }
@@ -1776,12 +1819,14 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                     TmemOperation::CopyScales => {
                         let Lowered::Tmem(destination) = &inputs[1] else { unreachable!() };
+                        let source = self.reference(block, inputs[0].array().clone())?;
                         vec![Lowered::TmemToken(self.tmem_scale_copy(
                             block,
-                            inputs[0].array(),
+                            &source,
                             destination,
                             output_ids[0],
                             output.unwrap().memref(),
+                            self.instruction_scratch[&id][0],
                             plan.matrix.partitioned.contains(&ValueId::new(region.id(), instruction.inputs()[1])),
                         )?)]
                     }
@@ -1837,7 +1882,8 @@ impl<'c, 't> Lowering<'c, 't> {
                             Some(input) => values[input.index()].as_ref().unwrap().reference().clone(),
                             None => self.reference(block, output.clone())?,
                         };
-                        self.tmem_load(block, source, &destination)?;
+                        self.tmem_load(block, source, &destination, &store_factors())?;
+                        self.cluster_gather_rows(block, &destination.buffer)?;
                         vec![Lowered::Array(output.clone())]
                     }
                     TmemOperation::Store => {
@@ -1853,6 +1899,10 @@ impl<'c, 't> Lowering<'c, 't> {
                         Vec::new()
                     }
                 },
+                GpuOperation::Quantization(operation) => {
+                    self.quantization(block, operation, &inputs, &output_buffers)?
+                }
+                GpuOperation::BlockScaledMatmul => unreachable!(),
                 GpuOperation::Wgmma => {
                     let output = output.unwrap();
                     let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
@@ -1970,7 +2020,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
-        let resident = self.begin_product_loop(block, &plan.matrix.placement, source_body, &carries)?;
+        let resident = self.begin_product_loop(block, &plan.matrix, source_body, &carries)?;
         if let Some((position, range)) = counted {
             // A runtime limit is an invariant scalar. Clip it once so the producer and consumer use the same range,
             // including when a negative limit or the semantic bound shortens the loop.
@@ -2093,7 +2143,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         if let Some((sum, output)) = resident {
-            self.tmem_load(block, &sum, &output)?;
+            self.tmem_load(block, &sum, &output, &[])?;
+            self.cluster_gather_rows(block, &output.buffer)?;
         }
 
         self.mma_stages = enclosing;
@@ -2344,6 +2395,59 @@ mod tests {
             total += tile as f32;
         }
         output.store(total);
+    }
+
+    /// Combines two projections with a row bias. The update reuses the first packed tile in the opposite orientation.
+    pub(super) fn double_projection_definition(contraction: usize, additional_contraction: usize) -> KernelDefinition {
+        #[kernel(crate = "ryft_kernels")]
+        fn project(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = BF16, rank = 2)] first: &Array,
+            #[input(data_type = BF16, rank = 2)] second: &Array,
+            #[input(data_type = F32, rank = 1)] bias: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F32, shape = [128, left.shape()[1]])] output: &mut Array,
+        ) {
+            let input = left.load();
+            let additional = right.load();
+            let projections = first.tiles([1, first.shape()[1]]).pad(0.0);
+            let weights = second.tiles([1, second.shape()[1]]).pad(0.0);
+            let offset = bias.load();
+            let end = limit.load();
+
+            let mut total = zeros::<f32>([128, left.shape()[1]]);
+            let mut index = 0u32;
+            #[bound(3)]
+            while index < end {
+                let projection = projections
+                    .load([index, 0u32])
+                    .reshape([left.shape()[1] / 8, 4, 8, 8])
+                    .transpose([1, 2, 0, 3])
+                    .reshape([32, left.shape()[1]]);
+                let weight = weights
+                    .load([index, 0u32])
+                    .reshape([right.shape()[1] / 8, 4, 8, 8])
+                    .transpose([1, 2, 0, 3])
+                    .reshape([32, right.shape()[1]]);
+                let values = input.dot::<f32>(projection.transpose([1, 0]));
+                let factors = additional.dot::<f32>(weight.transpose([1, 0])) - offset.reshape([128, 1]);
+                total += ((values * factors) as bf16).dot::<f32>(projection);
+                index += 1u32;
+            }
+
+            output.store(total);
+        }
+
+        project::definition(
+            &ArrayType::new_static(DataType::BF16, [128, contraction]),
+            &ArrayType::new_static(DataType::BF16, [128, additional_contraction]),
+            &ArrayType::new_static(DataType::BF16, [3, 32 * contraction]),
+            &ArrayType::new_static(DataType::BF16, [3, 32 * additional_contraction]),
+            &ArrayType::new_static(DataType::F32, [128]),
+            &ArrayType::scalar(DataType::U32),
+        )
+        .unwrap()
     }
 
     /// Returns the only loop in a test kernel.

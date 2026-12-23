@@ -4,9 +4,10 @@
 //! entry region or a nested trace. The compiler checks the target and region when it admits the kernel. It can lower
 //! tensor memory operations in the entry region and in bounded loop bodies.
 //!
-//! Use [`nvfp4_matmul`] with packed inputs or [`tmem_matmul`] with `F16` or `BF16` matrices. To sum several products
-//! in a single tensor memory allocation, pass input references to [`tmem_matmul_sum`] or control the reads and waits
-//! inside [`with_tmem_accumulator`].
+//! Use [`tmem_matmul`] for `F16` or `BF16` matrices and [`tmem_scaled_matmul`] for `MXFP8` or `NVFP4` matrices. To sum
+//! several `F16` or `BF16` products in a single tensor memory allocation, pass input references to [`tmem_matmul_sum`]
+//! or control the reads and waits inside [`with_tmem_accumulator`]. On compute capabilities 12.0 and 12.1, use
+//! [`nvfp4_matmul`] for packed `NVFP4` inputs.
 
 use ryft_core::{
     ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer, TypeError, Typed, ValueProjection,
@@ -40,6 +41,37 @@ where
 {
     let inputs = [left, right, left_scales, right_scales, addend, tensor_scale].map(|input| input.value().clone());
     let operation = KernelOperation::Extension(GpuOperation::Nvfp4 { tensor_scale: true });
+    let result = left.value().context().bind(operation, vec![], &inputs)?.remove(0);
+    Ok(ValueProjection::<ArrayType>::into_projected(result)?)
+}
+
+/// Multiplies a tile of shape `[M, K]` by the transpose of a weight tile of shape `[N, K]` with native tensor memory
+/// rounding. Returns an `F32` array of shape `[M, N]`. Pass both element tiles followed by both scale tiles.
+///
+///   - For `NVFP4`, pass packed `U8` elements `[M, K / 2]` and `[N, K / 2]` and `F8E4M3FN` block scales `[M, K / 16]`
+///     and `[N, K / 16]`. Use the first two outputs of [`nvfp4_quantize`](crate::kernels::gpu::nvfp4_quantize).
+///   - For `MXFP8`, pass `F8E4M3FN` elements `[M, K]` and `[K, N]` and `F8E8M0FNU` block scales `[M, K / 32]` and
+///     `[N, K / 32]`. After [`mxfp8_quantize`](crate::kernels::gpu::mxfp8_quantize) on the weights, transpose only
+///     the elements.
+///
+/// Native execution requires [`Mma::Tmem`](crate::kernels::gpu::Mma::Tmem), one block per 128 rows in the cluster and
+/// the tile sizes of [`GpuOperation::BlockScaledMatmul`]. Apply any outer scales explicitly to the product or to the
+/// completed sum. For logical elements and portable rounding, use [`ryft_kernels::scaled_dot`].
+///
+/// # Errors
+///
+/// Returns a [`ProgramError`] for incompatible input types or traces, or if staging the product fails.
+pub fn tmem_scaled_matmul<C>(
+    left: &ProjectedValue<ArrayType, Tracer<C>>,
+    right: &ProjectedValue<ArrayType, Tracer<C>>,
+    left_scales: &ProjectedValue<ArrayType, Tracer<C>>,
+    right_scales: &ProjectedValue<ArrayType, Tracer<C>>,
+) -> Result<ProjectedValue<ArrayType, Tracer<C>>, ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    let inputs = [left, right, left_scales, right_scales].map(|input| input.value().clone());
+    let operation = KernelOperation::Extension(GpuOperation::BlockScaledMatmul);
     let result = left.value().context().bind(operation, vec![], &inputs)?.remove(0);
     Ok(ValueProjection::<ArrayType>::into_projected(result)?)
 }
@@ -318,7 +350,7 @@ mod tests {
     use ryft_core::{Array, ArrayIrValue, Context, DataType, ReferenceRead, ReferenceWrite, TracingContext};
     use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelParameterAccess,
+        Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelParameterAccess, scaled_dot,
     };
     use ryft_macros::kernel;
 
@@ -526,6 +558,54 @@ mod tests {
                 in ()"
             },
         );
+    }
+
+    #[test]
+    fn test_tmem_scaled_matmul() {
+        /// Multiplies packed pairs with the right elements and scales transposed.
+        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+        fn packed(
+            #[input(data_type = U8, rank = 2)] left: &Array,
+            #[input(data_type = U8, rank = 2)] right: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            output.store(tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load()));
+        }
+
+        /// Multiplies the corresponding logical elements with portable rounding.
+        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+        fn logical(
+            #[input(data_type = F4E2M1FN, rank = 2)] left: &Array,
+            #[input(data_type = F4E2M1FN, rank = 2)] right: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            output.store(scaled_dot(left.load(), right.load(), left_scales.load(), right_scales.load()));
+        }
+
+        let left_scales = ArrayType::new_static(DataType::F8E4M3FN, [128, 8]);
+        let packed = packed::definition(
+            &ArrayType::new_static(DataType::U8, [128, 64]),
+            &ArrayType::new_static(DataType::U8, [32, 64]),
+            &left_scales,
+            &ArrayType::new_static(DataType::F8E4M3FN, [32, 8]),
+        )
+        .unwrap();
+        let logical = logical::definition(
+            &ArrayType::new_static(DataType::F4E2M1FN, [128, 128]),
+            &ArrayType::new_static(DataType::F4E2M1FN, [128, 32]),
+            &left_scales,
+            &ArrayType::new_static(DataType::F8E4M3FN, [8, 32]),
+        )
+        .unwrap();
+
+        packed.verify().unwrap();
+        logical.verify().unwrap();
+        assert_eq!(packed.operation().output_types(), logical.operation().output_types());
+        assert_ne!(packed.semantic_key().unwrap(), logical.semantic_key().unwrap());
     }
 
     #[test]

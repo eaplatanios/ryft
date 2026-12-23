@@ -2,8 +2,8 @@
 //!
 //! Each [`Initializer`] supplies a matrix or a scalar per row before the first iteration. The invariant matrix and
 //! running sum stay in tensor memory until the [`Epilogue`] writes the outputs. Only complete parameter windows can
-//! bypass the ordinary masking code. Each row uses the stride of the original parameter, even when the block owns only
-//! a few of its columns.
+//! bypass the ordinary masking code. Ordinary matrix stores retain the parameter's row stride. A final reshape can
+//! cross row boundaries only when the entire output tile occupies one aligned, contiguous interval.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -11,13 +11,14 @@ use std::ops::Range;
 use ryft_core::{
     ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, DivOperation, Typed,
 };
-use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
+use ryft_kernels::{KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess, VerifiedKernel};
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, vector};
 use ryft_mlir::{DetachedBlock, Type, Value};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::arrays::{one_bits, splat};
+use crate::kernels::gpu::lowering::memory::contiguous_tile_bytes;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Participants, append};
 
 /// The initial value of a matrix or a scalar per row. The entry region computes any broadcast scalar once.
@@ -95,6 +96,14 @@ impl Initializer {
         Some(Self { instruction, source, data_type, width })
     }
 
+    /// Returns the read-only parameter that supplies this value, if it comes from a mapped window.
+    pub(super) fn parameter(&self) -> Option<AtomId> {
+        match self.source {
+            Source::Parameter(input) => Some(input),
+            Source::Literal(_) | Source::Scalar(_) => None,
+        }
+    }
+
     /// Returns the entry instruction replaced by the initial register or tensor memory value.
     pub(super) fn instructions(&self) -> impl Iterator<Item = usize> {
         self.instruction.into_iter()
@@ -122,6 +131,9 @@ pub(super) struct Epilogue {
     /// Entry reference to the parameter that receives the matrix.
     output: AtomId,
 
+    /// Original row width when a reshape writes the matrix to one contiguous interval.
+    reshaped_width: Option<usize>,
+
     /// Position of the row scalar that divides the sum before conversion, if normalization is required.
     divisor: Option<usize>,
 
@@ -131,8 +143,8 @@ pub(super) struct Epilogue {
 }
 
 impl Epilogue {
-    /// Accepts a direct store or a row normalization followed by an optional narrowing conversion. Reshapes of the row
-    /// state preserve its flat index. Every store must name a distinct write-only parameter.
+    /// Accepts a direct store or a row normalization followed by an optional narrowing conversion. Reshapes preserve
+    /// the flat index of a contiguous matrix or row state. Every store must name a distinct write-only parameter.
     pub(super) fn new<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         sum: AtomId,
@@ -151,15 +163,17 @@ impl Epilogue {
         let mut value = sum;
         let mut divisor = None;
         let mut converted = false;
+        let mut reshaped_width = None;
         let mut output = None;
         let mut statistics = Vec::new();
         let mut destinations = HashSet::new();
         for instruction in &instructions[last + 1..] {
             let KernelOperation::Portable(operation) = instruction.operation() else { return None };
             let inputs = instruction.inputs();
+            let matrix = output.is_none() && inputs.first() == Some(&value);
             match operation {
                 ArrayIrOperation::Array(ArrayOperation::Div(_))
-                    if inputs[0] == value && output.is_none() && !converted && divisor.is_none() =>
+                    if matrix && !converted && divisor.is_none() && reshaped_width.is_none() =>
                 {
                     let factor = entry.atoms()[inputs[1].index()].r#type();
                     if factor.as_array_type().ok()?.static_shape()?.dimensions() != [128, 1] {
@@ -169,7 +183,7 @@ impl Epilogue {
                     value = instruction.outputs()[0];
                 }
                 ArrayIrOperation::Array(ArrayOperation::ConvertElementType(conversion))
-                    if inputs[0] == value && output.is_none() && !converted && !conversion.bitcast() =>
+                    if matrix && !converted && !conversion.bitcast() =>
                 {
                     value = instruction.outputs()[0];
                     let result = entry.atoms()[value.index()].r#type();
@@ -177,6 +191,11 @@ impl Epilogue {
                         return None;
                     }
                     converted = true;
+                }
+                ArrayIrOperation::Array(ArrayOperation::Reshape(reshape)) if matrix && reshaped_width.is_none() => {
+                    let [_, width] = reshape.input_shape().dimensions() else { return None };
+                    reshaped_width = Some(width.value()?);
+                    value = instruction.outputs()[0];
                 }
                 ArrayIrOperation::Array(ArrayOperation::Reshape(_)) => {
                     positions[instruction.outputs()[0].index()] = Some(positions[inputs[0].index()]?);
@@ -186,8 +205,11 @@ impl Epilogue {
                     if !destinations.insert(destination) {
                         return None;
                     }
-                    complete_parameter(kernel, destination, KernelParameterAccess::WriteOnly)?;
+                    let parameter = complete_parameter(kernel, destination, KernelParameterAccess::WriteOnly)?;
                     if inputs[1] == value && output.is_none() {
+                        if reshaped_width.is_some() {
+                            contiguous_tile_bytes(parameter)?;
+                        }
                         output = Some(destination);
                     } else {
                         statistics.push((destination, positions[inputs[1].index()]?));
@@ -197,7 +219,7 @@ impl Epilogue {
             }
         }
 
-        Some(Self { instructions: last + 1..instructions.len(), output: output?, divisor, statistics })
+        Some(Self { instructions: last + 1..instructions.len(), output: output?, reshaped_width, divisor, statistics })
     }
 
     /// Returns the entry instructions replaced by the final stores.
@@ -276,15 +298,19 @@ impl<'c, 't> Lowering<'c, 't> {
         values: &[Option<Lowered<'c, 't>>],
     ) -> Result<(), Error> {
         let window = values[outputs.output.index()].as_ref().unwrap().reference();
-        let stride = self.index(block, window.strides[0])?;
+        let (channels, stride) = match outputs.reshaped_width {
+            Some(width) => (width, width),
+            None => (window.shape[1], window.strides[0]),
+        };
+        let stride = self.index(block, stride)?;
         let start = self.row_major_index(block, self.thread, stride, window.offset)?;
         let data_type = window.buffer.r#type.data_type();
-        let width = window.shape[1].min(64);
+        let width = channels.min(64);
         let columns = width / (32 / data_type.bit_width());
         let divisor =
             outputs.divisor.map(|position| self.broadcast_vector(block, rows[position], width)).transpose()?;
 
-        for column in (0..window.shape[1]).step_by(width) {
+        for column in (0..channels).step_by(width) {
             let mut row = self.tmem_load_vector(block, lane, first_column + column, width)?;
             if let Some(divisor) = divisor {
                 let operation = ArrayOperation::Div(DivOperation::new());
@@ -329,11 +355,11 @@ impl<'c, 't> Lowering<'c, 't> {
 
 /// Requires a complete window on every grid point. Matrix transfers also require the outer stride to preserve the
 /// 16-byte alignment of every vector. Both the tile width and the vector length are multiples of 16 bytes.
-fn complete_parameter<Extension: KernelExtension>(
-    kernel: &VerifiedKernel<'_, Extension>,
+fn complete_parameter<'a, Extension: KernelExtension>(
+    kernel: &'a VerifiedKernel<'_, Extension>,
     reference: AtomId,
     access: KernelParameterAccess,
-) -> Option<()> {
+) -> Option<&'a KernelParameter> {
     let definition = kernel.definition();
     let index = definition.body().input_ids().iter().position(|&input| input == reference)?;
     let parameter = definition.operation().parameters().get(index)?;
@@ -351,7 +377,7 @@ fn complete_parameter<Extension: KernelExtension>(
         return None;
     }
 
-    Some(())
+    Some(parameter)
 }
 
 #[cfg(test)]
@@ -359,6 +385,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::ArrayType;
+    use ryft_kernels::KernelDefinition;
     use ryft_macros::kernel;
 
     use super::*;
@@ -387,10 +414,11 @@ mod tests {
         let matrix = Initializer::new(&kernel, uniform.outputs()[0]).unwrap();
         assert_eq!(matrix.width, 32);
         assert!(matches!(matrix.source, Source::Scalar(input) if input == scalar.outputs()[0]));
+        assert_eq!(matrix.parameter(), None);
 
         let row = Initializer::new(&kernel, rows.outputs()[0]).unwrap();
         assert_eq!(row.width, 1);
-        assert!(matches!(row.source, Source::Parameter(input) if input == entry.input_ids()[1]));
+        assert_eq!(row.parameter(), Some(entry.input_ids()[1]));
         assert!(Initializer::new(&kernel, varying.outputs()[0]).is_none());
     }
 
@@ -433,6 +461,32 @@ mod tests {
 
         // A result needed outside the schedule cannot be silently dropped.
         assert!(Epilogue::new(&kernel, sum, &[divisor]).is_none());
+    }
+
+    #[test]
+    fn test_epilogue_new_reshape() {
+        /// A reshape can change row boundaries only when consecutive output rows have no gaps.
+        #[kernel(crate = "ryft_kernels", grid(tile = TILES))]
+        fn reshape<const TILES: usize>(
+            #[output(data_type = F32, shape = [64, TILES * 64], block = [64, 64], index = [0, tile])]
+            output: &mut Array,
+        ) {
+            let mut total = zeros::<f32>([128, 32]);
+            for _index in 0..2 {
+                total += 1.0;
+            }
+            output.store(total.reshape([64, 64]));
+        }
+
+        let check = |definition: KernelDefinition| {
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region();
+            let [.., reshape, _] = entry.instructions() else { unreachable!() };
+            Epilogue::new(&kernel, reshape.inputs()[0], &[])
+        };
+        let output = check(reshape::definition::<1>().unwrap()).unwrap();
+        assert_eq!(output.reshaped_width, Some(32));
+        assert!(check(reshape::definition::<2>().unwrap()).is_none());
     }
 
     #[test]

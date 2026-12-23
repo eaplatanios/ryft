@@ -1,8 +1,8 @@
-//! Register values between two matrix products. Each computation thread owns one row of the first product.
+//! Register values between matrix products. Each computation thread owns the same row of every projection.
 //!
-//! Walk back from the second product's input and the loop updates to find the elements the thread needs. A single
-//! register holds a uniform scalar or the thread's own row statistic. A full row holds consecutive columns of the
-//! product or a read-only tile. Keep the original instructions and their evaluation order.
+//! Walk back from the accumulating product's input and the loop updates to find the elements the thread needs. A single
+//! register holds a uniform scalar or the thread's own row statistic. A full row holds consecutive columns of a product
+//! or a read-only tile. Keep the original instructions and their evaluation order.
 
 use std::iter::once;
 
@@ -28,13 +28,13 @@ pub(super) struct Rows {
     /// Number of elements each thread needs per body atom. Zero skips the atom and one selects a scalar.
     widths: Vec<usize>,
 
-    /// Output atom of the first product, supplied by a tensor memory load.
-    product: AtomId,
+    /// Equal-width projections in column order within a single tensor memory load.
+    products: Vec<AtomId>,
 
-    /// Atom holding the converted left-hand side input to the second product.
+    /// Atom holding the converted left-hand side input to the accumulating product.
     left: AtomId,
 
-    /// Scalar applied to this row of the running sum before the second product, if the loop rescales the sum.
+    /// Scalar applied to this row of the running sum before the update, if the loop rescales the sum.
     factor: Option<AtomId>,
 
     /// Body outputs that replace the row scalars together at the end of each iteration, in carry order.
@@ -55,7 +55,7 @@ impl Rows {
     pub(super) fn new<Extension: KernelExtension>(
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         columns: usize,
-        product: AtomId,
+        products: Vec<AtomId>,
         left: AtomId,
         factor: Option<AtomId>,
         carries: &[usize],
@@ -63,10 +63,7 @@ impl Rows {
     ) -> Option<Self> {
         let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().ok().cloned();
         let dimensions = |id| array(id)?.static_dimensions();
-        if dimensions(product)? != [128, columns]
-            || dimensions(left)? != [128, columns]
-            || !matches!(array(left)?.data_type(), DataType::F16 | DataType::BF16)
-        {
+        if dimensions(left)? != [128, columns] || !matches!(array(left)?.data_type(), DataType::F16 | DataType::BF16) {
             return None;
         }
 
@@ -92,7 +89,7 @@ impl Rows {
         for instruction in body.instructions().iter().rev() {
             let [output] = instruction.outputs() else { continue };
             let width = widths[output.index()];
-            if width == 0 || *output == product {
+            if width == 0 || products.contains(output) {
                 continue;
             }
 
@@ -201,13 +198,24 @@ impl Rows {
             }
         }
 
+        for &product in &products {
+            if widths[product.index()] != columns || dimensions(product)? != [128, columns] {
+                return None;
+            }
+        }
+
         for (position, input) in body.input_ids().iter().enumerate() {
             if widths[input.index()] == 0 {
                 continue;
             }
 
             let valid = match body.atoms()[input.index()].r#type().as_ref() {
-                ArrayIrType::Array(array) => array.rank() == 0 || carries.contains(&position),
+                ArrayIrType::Array(array) => {
+                    array.rank() == 0
+                        || carries.contains(&position)
+                        || body.output_ids().get(position) == Some(input)
+                            && matches!(array.static_shape()?.dimensions(), [128] | [128, 1])
+                }
                 ArrayIrType::Dimension(_) => true,
                 ArrayIrType::Reference(_) => false,
             };
@@ -235,16 +243,7 @@ impl Rows {
             work = work.checked_mul(selections[predicate.index()])?;
         }
 
-        (widths[product.index()] == columns).then_some(Self {
-            widths,
-            product,
-            left,
-            factor,
-            updates,
-            predicate,
-            relative,
-            work,
-        })
+        Some(Self { widths, products, left, factor, updates, predicate, relative, work })
     }
 
     /// Charges each scalar evaluation, including the unrolled steps of a row reduction.
@@ -328,7 +327,7 @@ impl Rows {
 
         for instruction in body.instructions().iter().rev() {
             let [output] = instruction.outputs() else { continue };
-            if widths[output.index()] == 0 || *output == self.product {
+            if widths[output.index()] == 0 || self.products.contains(output) {
                 continue;
             }
 
@@ -597,19 +596,19 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let data_type = array(id).data_type();
             let element = element_type(self.mlir_context, data_type)?;
-            let row = if id == rows.product {
-                input
+            let (row, offset) = if let Some(index) = rows.products.iter().position(|&product| product == id) {
+                (input, index * width)
             } else {
                 // Every lane reads the same row. A single aligned vector lets the backend use wide shared loads.
                 let pointer = self.shared_pointer_at(block, input)?;
                 let dimensions = [VectorTypeDimension::Fixed(width)];
                 let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
-                append(block, llvm::load(pointer, vector, Some(16), false, location)?)?
+                (append(block, llvm::load(pointer, vector, Some(16), false, location)?)?, 0)
             };
 
             values[id.index()].reserve(width);
 
-            for position in 0..width {
+            for position in offset..offset + width {
                 let index = self.integer(block, 32, position as u64)?;
                 values[id.index()].push(append(block, llvm::extract_element(row, index, element, location)?)?);
             }
@@ -637,7 +636,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for instruction in body.instructions() {
             let [output] = instruction.outputs() else { continue };
             let width = widths[output.index()];
-            if width == 0 || *output == rows.product {
+            if width == 0 || rows.products.contains(output) {
                 continue;
             }
 
@@ -833,13 +832,13 @@ fn require_width(widths: &mut [usize], input: AtomId, width: usize) -> Option<()
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::ArrayType;
+    use ryft_core::{ArrayType, bf16};
     use ryft_kernels::KernelDefinition;
     use ryft_macros::kernel;
     use ryft_mlir::dialects::{builtin, func};
     use ryft_mlir::{Block, Context, Operation, Value};
 
-    use crate::kernels::gpu::lowering::tests::{integer_constant, lowering, producer};
+    use crate::kernels::gpu::lowering::tests::{integer_constant, loop_id, lowering, producer};
     use crate::kernels::gpu::tests::named_operations;
 
     use super::*;
@@ -863,7 +862,7 @@ mod tests {
         let body = definition.body().entry_region_ref();
         let [_, _, product, .., difference, conversion, _] = body.instructions() else { unreachable!() };
         let factor = difference.inputs()[1];
-        Rows::new(body, 128, product.outputs()[0], conversion.outputs()[0], Some(factor), &[], &[])
+        Rows::new(body, 128, product.outputs().to_vec(), conversion.outputs()[0], Some(factor), &[], &[])
     }
 
     #[test]
@@ -871,9 +870,41 @@ mod tests {
         let left = ArrayType::new_static(DataType::BF16, [128, 32]);
         let right = ArrayType::new_static(DataType::BF16, [32, 128]);
         let rows = plan(&subtract_sum::definition::<0>(&left, &right).unwrap()).unwrap();
-        assert_eq!(rows.widths[rows.product.index()], 128);
+        assert_eq!(rows.widths[rows.products[0].index()], 128);
         assert_eq!(rows.widths[rows.factor.unwrap().index()], 1);
         assert!(plan(&subtract_sum::definition::<1>(&left, &right).unwrap()).is_none());
+    }
+
+    #[test]
+    fn test_rows_new_invariant() {
+        /// One invariant element per lane suffices only when the broadcast varies along the row axis.
+        #[kernel(crate = "ryft_kernels")]
+        fn scale<const AXIS: usize>(
+            #[input(data_type = BF16, rank = 2)] input: &Array,
+            #[input(data_type = F32, rank = 1)] scales: &Array,
+            #[output(data_type = BF16, shape = [128, 128])] output: &mut Array,
+        ) {
+            let matrix = input.load();
+            let factors = scales.load();
+            let mut total = zeros::<bf16>([128, 128]);
+            for _index in 0..2 {
+                let product = matrix.dot::<f32>(matrix);
+                total += (product * factors.broadcast([128, 128], [AXIS])) as bf16;
+            }
+            output.store(total);
+        }
+
+        let rows = |definition: &KernelDefinition| {
+            let program = definition.body();
+            let instruction = program.instruction(loop_id(definition)).unwrap();
+            let body = program.region_ref(instruction.regions()[1]).unwrap();
+            let [product, _, _, conversion, ..] = body.instructions() else { unreachable!() };
+            Rows::new(body, 128, product.outputs().to_vec(), conversion.outputs()[0], None, &[], &[])
+        };
+        let matrix = ArrayType::new_static(DataType::BF16, [128, 128]);
+        let scales = ArrayType::new_static(DataType::F32, [128]);
+        assert!(rows(&scale::definition::<0>(&matrix, &scales).unwrap()).is_some());
+        assert!(rows(&scale::definition::<1>(&matrix, &scales).unwrap()).is_none());
     }
 
     #[test]
@@ -892,7 +923,7 @@ mod tests {
         let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
         let input = block.argument(2).unwrap().as_ref();
         let body = definition.body().entry_region_ref();
-        let (result, factor, _) = lowering.compute_rows(&mut block, body, &rows, &[(rows.product, input)]).unwrap();
+        let (result, factor, _) = lowering.compute_rows(&mut block, body, &rows, &[(rows.products[0], input)]).unwrap();
 
         let converted = producer(producer(result).operand_value(1).unwrap());
         assert_eq!(converted.name().as_str(), Ok("arith.truncf"));
@@ -935,7 +966,7 @@ mod tests {
         let definition = select_columns::definition(&left, &right).unwrap();
         let body = definition.body().entry_region_ref();
         let [_, _, product, .., conversion, _] = body.instructions() else { unreachable!() };
-        let rows = Rows::new(body, 32, product.outputs()[0], conversion.outputs()[0], None, &[], &[]).unwrap();
+        let rows = Rows::new(body, 32, product.outputs().to_vec(), conversion.outputs()[0], None, &[], &[]).unwrap();
         let predicate = rows.predicate.unwrap();
 
         // Only the ordering comparison needs a correction when one input wraps.

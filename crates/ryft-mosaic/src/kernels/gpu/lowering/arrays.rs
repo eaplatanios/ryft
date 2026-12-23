@@ -555,7 +555,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Accumulates a reduction or dot product over a static set of indices in an SCF loop with a scalar carry.
-    fn accumulate(
+    pub(super) fn accumulate(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         count: usize,

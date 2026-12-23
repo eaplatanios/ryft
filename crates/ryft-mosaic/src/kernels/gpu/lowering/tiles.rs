@@ -76,8 +76,15 @@ impl TileLayout {
     }
 }
 
-/// Recognizes a single-use chain from one copied row to a right-hand side input. All shape changes stay local to the
-/// product's region, so no layout metadata crosses control flow or changes the interpretation of another use.
+impl MatrixPlan {
+    /// Returns the layout for a product reading a complete tile from the copy ring.
+    pub(super) fn product_tile(&self, id: InstructionId) -> Option<TileLayout> {
+        self.tiles.get(&id).or_else(|| self.shared_tiles.get(&id)).copied()
+    }
+}
+
+/// Recognizes a chain from one copied row to a right-hand side input. All shape changes stay local to the product's
+/// region, so no layout metadata crosses control flow or changes the interpretation of another use.
 pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     uses: &[usize],
@@ -100,9 +107,6 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
     }
 
     let unary = |value: AtomId| {
-        if uses[value.index()] != 1 {
-            return None;
-        }
         let instruction = producers[value.index()]?;
         let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else {
             return None;
@@ -134,6 +138,7 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
         // A plain transpose can pack directly from the original rows. Other users can still read the source tile
         // because only the single-use transpose becomes a view.
         if restored != right
+            && uses[right.index()] == 1
             && matrix.placement.contains(id)
             && producers[restored.index()].is_some_and(|load| matches!(load.operation(), KernelOperation::TileLoad(_)))
         {
@@ -156,8 +161,7 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
         let &[rows, columns] = shape.dimensions() else { continue };
         let cell_type = region.atoms()[cells.index()].r#type();
         let Some(shape) = cell_type.as_array_type().unwrap().static_shape() else { continue };
-        if uses[source.index()] != 1
-            || !matches!(array.data_type(), DataType::BF16 | DataType::F16)
+        if !matches!(array.data_type(), DataType::BF16 | DataType::F16)
             || !matches!(load.block_shape(), [1, _])
             || rows > MAX_DESCRIPTOR_STRIDE
             || !rows.is_multiple_of(8)
@@ -165,11 +169,6 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
             || shape.dimensions() != [columns / 8, rows / 8, 8, 8]
             || !transpose.permutation().normalize(4).is_ok_and(|axes| axes == [1, 2, 0, 3])
         {
-            continue;
-        }
-
-        // A later product may reuse both packing buffers from this issue.
-        if matrix.transports.values().any(|&owner| owner == id) {
             continue;
         }
 
@@ -181,6 +180,18 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
             contiguous_columns,
             column_offset: 0,
         };
+
+        // The product pipeline can read the same tile in both orientations. The ordinary path may partition the
+        // physical copy by output column, so it must retain the original layout when another reader needs the tile.
+        if [source, cells, ordered, restored, right].iter().any(|input| uses[input.index()] != 1) {
+            matrix.shared_tiles.insert(id, layout);
+            continue;
+        }
+
+        // A later product may reuse both packing buffers from this issue.
+        if matrix.transports.values().any(|&owner| owner == id) {
+            continue;
+        }
         matrix.tiles.insert(id, layout);
 
         // Only the original load needs a physical slot, even if the ordinary scalar path would defer its read.
@@ -336,14 +347,16 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
-        // Four rows per cell change the physical order. A second use requires keeping the ordinary matrix layout.
-        for definition in [
-            product::definition::<4, 1>(&left, &rows, &output).unwrap(),
-            product::definition::<8, 2>(&left, &rows, &output).unwrap(),
+        // Four rows per cell change the physical order. Two readers can share the packed cells only in a product
+        // pipeline. The ordinary path must keep both packing buffers.
+        for (definition, shared) in [
+            (product::definition::<4, 1>(&left, &rows, &output).unwrap(), 0),
+            (product::definition::<8, 2>(&left, &rows, &output).unwrap(), 2),
         ] {
             let kernel = definition.verify().unwrap();
             let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
             assert!(plan.matrix.tiles.is_empty());
+            assert_eq!(plan.matrix.shared_tiles.len(), shared);
             assert_eq!(plan.instruction_scratch[0].1.len(), 2);
 
             let mlir_context = Context::new();

@@ -157,12 +157,6 @@ impl Operation for TmemOperation {
         inputs: &[ArrayIrType],
         regions: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
-        /// Extracts the two static extents without allocating a temporary shape for each input.
-        fn matrix_shape(array: &ArrayType) -> Option<[usize; 2]> {
-            let [rows, columns] = array.shape().dimensions() else { return None };
-            Some([rows.value()?, columns.value()?])
-        }
-
         /// Checks the logical shape before packing two elements into each tensor memory column.
         fn validate_input(array: &ArrayType) -> Result<(), TypeError> {
             if !matches!(array.data_type(), DataType::F16 | DataType::BF16)
@@ -295,35 +289,10 @@ impl Operation for TmemOperation {
                 let scale_right = <&ReferenceType<ArrayType>>::try_from(&inputs[3])?.referent();
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[4])?.referent();
 
-                // Each instruction consumes 32 bytes per row. `NVFP4` packs two values per byte and stores the
-                // right-hand side input transposed. Its scales cover eight bytes instead of 32.
                 let packed = matches!(self, Self::MmaNvfp4 { .. });
-                let data_type = if packed { DataType::U8 } else { DataType::F8E4M3FN };
-                let scale_type = if packed { DataType::F8E4M3FN } else { DataType::F8E8M0FNU };
-                let valid = match (matrix_shape(left), matrix_shape(right)) {
-                    (Some([rows, bytes]), Some(right)) => {
-                        let [width, columns] = if packed { [right[1], right[0]] } else { right };
-                        let blocks = bytes / if packed { 8 } else { 32 };
-                        matches!(rows, 128 | 256)
-                            && bytes > 0
-                            && bytes.is_multiple_of(32)
-                            && (!packed || bytes.checked_mul(2).is_some())
-                            && width == bytes
-                            && (32..=256).contains(&columns)
-                            && columns.is_power_of_two()
-                            && matrix_shape(scale_left) == Some([rows, blocks])
-                            && matrix_shape(scale_right) == Some([columns, blocks])
-                            && matrix_shape(destination) == Some([rows, columns])
-                    }
-                    _ => false,
-                };
-
-                if left.data_type() != data_type
-                    || right.data_type() != data_type
-                    || scale_left.data_type() != scale_type
-                    || scale_right.data_type() != scale_type
-                    || destination.data_type() != DataType::F32
-                    || !valid
+                let shape = block_scaled_shape(left, right, scale_left, scale_right, packed);
+                if destination.data_type() != DataType::F32
+                    || !shape.is_some_and(|shape| shape[1] <= 256 && matrix_shape(destination) == Some(shape))
                 {
                     return Err(TypeError::invalid(if packed {
                         concat!(
@@ -610,6 +579,49 @@ impl KernelExtension for TmemOperation {
 const TMEM_COMPLETION_PROTOCOL: KernelExtensionCompletionProtocol =
     KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit();
 
+/// Returns the shape of a native block-scaled product. An immutable product can split 512 columns across multiple
+/// instructions. A product with an explicit destination must fit the 256 columns of one instruction.
+pub(super) fn block_scaled_shape(
+    left: &ArrayType,
+    right: &ArrayType,
+    left_scales: &ArrayType,
+    right_scales: &ArrayType,
+    packed: bool,
+) -> Option<[usize; 2]> {
+    // Each instruction consumes 32 bytes per row. `NVFP4` packs two values per byte and stores the right-hand side
+    // input transposed. Its scales cover eight bytes instead of 32.
+    let [rows, bytes] = matrix_shape(left)?;
+    let [first, second] = matrix_shape(right)?;
+    let [width, columns] = if packed { [second, first] } else { [first, second] };
+    let data_type = if packed { DataType::U8 } else { DataType::F8E4M3FN };
+    let scale_type = if packed { DataType::F8E4M3FN } else { DataType::F8E8M0FNU };
+    let blocks = bytes / if packed { 8 } else { 32 };
+    if left.data_type() != data_type
+        || right.data_type() != data_type
+        || left_scales.data_type() != scale_type
+        || right_scales.data_type() != scale_type
+        || !matches!(rows, 128 | 256)
+        || bytes == 0
+        || !bytes.is_multiple_of(32)
+        || (packed && bytes.checked_mul(2).is_none())
+        || width != bytes
+        || !(32..=512).contains(&columns)
+        || !columns.is_power_of_two()
+        || matrix_shape(left_scales) != Some([rows, blocks])
+        || matrix_shape(right_scales) != Some([columns, blocks])
+    {
+        return None;
+    }
+
+    Some([rows, columns])
+}
+
+/// Extracts the two static extents without allocating a temporary shape for each input.
+fn matrix_shape(array: &ArrayType) -> Option<[usize; 2]> {
+    let [rows, columns] = array.shape().dimensions() else { return None };
+    Some([rows.value()?, columns.value()?])
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -868,6 +880,12 @@ mod tests {
         assert_eq!(operation.infer_output_types(&inputs, &[]), Err(TypeError::invalid(diagnostic)));
         inputs[1] = ArrayType::new_static(DataType::U8, [32, 64]).into();
         inputs[3] = ReferenceType::new(ArrayType::new_static(DataType::F8E8M0FNU, [32, 8])).into();
+        assert_eq!(operation.infer_output_types(&inputs, &[]), Err(TypeError::invalid(diagnostic)));
+
+        // An explicit destination still describes one instruction, even when an immutable product can split it.
+        inputs[1] = ArrayType::new_static(DataType::U8, [512, 64]).into();
+        inputs[3] = ReferenceType::new(ArrayType::new_static(DataType::F8E4M3FN, [512, 8])).into();
+        inputs[4] = ReferenceType::new(ArrayType::new_static(DataType::F32, [128, 512])).into();
         assert_eq!(operation.infer_output_types(&inputs, &[]), Err(TypeError::invalid(diagnostic)));
     }
 

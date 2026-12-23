@@ -2,8 +2,8 @@
 //! tile for a product with a different contracting dimension. All helpers use contiguous blocks along the last axis.
 
 use ryft_core::{
-    ArrayIrType, ArrayType, DataType, ElementType, ProgramError, ProjectedValue, StagingContext, Tracer, TypeError,
-    ValueProjection,
+    ArrayIrType, ArrayType, DataType, ElementType, Nvfp4GlobalScaling, Nvfp4ScaleSelection, ProgramError,
+    ProjectedValue, StagingContext, Tracer, TypeError, ValueProjection,
 };
 use ryft_kernels::KernelOperation;
 
@@ -13,11 +13,17 @@ use crate::kernels::gpu::operations::GpuOperation;
 /// The encoder expects finite values and rounds to nearest with ties to even.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum QuantizationOperation {
-    /// Encodes activations with an independent outer scale for each row. See [`nvfp4_quantize`].
-    Nvfp4Quantize,
+    /// Encodes a tile with one outer scale per row or one for the entire tile. See [`nvfp4_quantize`].
+    Nvfp4Quantize {
+        /// Determines which elements share the outer scale and how to compute it.
+        global_scaling: Nvfp4GlobalScaling,
 
-    /// Encodes one expert with an outer scale shared by all rows. See [`nvfp4_quantize_weights`].
-    Nvfp4QuantizeWeights,
+        /// Chooses the target magnitude for each block.
+        scale_selection: Nvfp4ScaleSelection,
+    },
+
+    /// Encodes a weight tile with a maximum shared across tiles. See [`nvfp4_quantize_with_maximum`].
+    Nvfp4QuantizeWithMaximum(Nvfp4ScaleSelection),
 
     /// Reconstructs a tile from packed elements, block scales and outer scales. See [`nvfp4_dequantize`].
     Nvfp4Dequantize,
@@ -30,11 +36,11 @@ pub enum QuantizationOperation {
 }
 
 impl QuantizationOperation {
-    /// Returns the instruction name used for rendering and semantic identity.
+    /// Returns the instruction name used for rendering and diagnostics.
     pub(super) fn name(self) -> &'static str {
         match self {
-            Self::Nvfp4Quantize => "mosaic_gpu.nvfp4_quantize",
-            Self::Nvfp4QuantizeWeights => "mosaic_gpu.nvfp4_quantize_weights",
+            Self::Nvfp4Quantize { .. } => "mosaic_gpu.nvfp4_quantize",
+            Self::Nvfp4QuantizeWithMaximum(_) => "mosaic_gpu.nvfp4_quantize_with_maximum",
             Self::Nvfp4Dequantize => "mosaic_gpu.nvfp4_dequantize",
             Self::Mxfp8Quantize => "mosaic_gpu.mxfp8_quantize",
             Self::Mxfp8Dequantize => "mosaic_gpu.mxfp8_dequantize",
@@ -44,9 +50,9 @@ impl QuantizationOperation {
     /// Returns the number of arrays consumed by this instruction.
     pub(super) fn base_input_count(self) -> usize {
         match self {
-            Self::Nvfp4Quantize | Self::Nvfp4QuantizeWeights | Self::Mxfp8Quantize => 1,
+            Self::Nvfp4Quantize { .. } | Self::Mxfp8Quantize => 1,
+            Self::Nvfp4QuantizeWithMaximum(_) | Self::Mxfp8Dequantize => 2,
             Self::Nvfp4Dequantize => 3,
-            Self::Mxfp8Dequantize => 2,
         }
     }
 
@@ -132,53 +138,78 @@ impl QuantizationOperation {
 
         let scales = output(scale_type, [rows, blocks]);
 
-        if mxfp8 {
-            Ok(vec![output(DataType::F8E4M3FN, [rows, width]), scales])
-        } else {
-            let groups = if self == Self::Nvfp4QuantizeWeights { 1 } else { rows };
-            Ok(vec![output(DataType::U8, [rows, width / 2]), scales, output(DataType::F32, [groups, 1])])
-        }
+        let groups = match self {
+            Self::Nvfp4Quantize { global_scaling: Nvfp4GlobalScaling::PerSlice, .. } => rows,
+            Self::Nvfp4Quantize { global_scaling: Nvfp4GlobalScaling::PerGroup, .. } => 1,
+            Self::Nvfp4QuantizeWithMaximum(_) => {
+                let maximum = array(1)?;
+                if maximum.data_type() != DataType::F32 || maximum.static_dimensions().as_deref() != Some(&[1, 1]) {
+                    return Err(TypeError::invalid(
+                        "`mosaic_gpu.nvfp4_quantize_with_maximum` requires an `f32` maximum of shape `[1, 1]`",
+                    ));
+                }
+                ArrayType::check_matching_manual_variation(self.name(), &[input, maximum])?;
+                1
+            }
+            Self::Mxfp8Quantize => return Ok(vec![output(DataType::F8E4M3FN, [rows, width]), scales]),
+            Self::Nvfp4Dequantize | Self::Mxfp8Dequantize => unreachable!(),
+        };
+        Ok(vec![output(DataType::U8, [rows, width / 2]), scales, output(DataType::F32, [groups, 1])])
     }
 }
 
-/// Encodes an `F32` or `BF16` activation tile of shape `[M, K]` into packed `U8` elements of shape `[M, K / 2]`,
-/// `F8E4M3FN` block scales of shape `[M, K / 16]` and `F32` outer scales of shape `[M, 1]`. Place one token per row.
-/// The earlier element in each pair occupies the low nibble.
+/// Encodes a tile of finite `F32` or `BF16` values of shape `[M, K]`. The encoder widens `BF16` inputs to `F32` and
+/// returns packed `U8` elements of shape `[M, K / 2]`, `F8E4M3FN` block scales of shape `[M, K / 16]` and `F32` outer
+/// scales. The earlier element in each pair occupies the low nibble.
 ///
-/// Each row uses its largest magnitude times `1 / 1536` as the outer scale. Each block targets an `E2M1` maximum of six
-/// unless targeting four gives a strictly smaller sum of absolute reconstruction errors.
+/// Both choices are fixed while tracing. [`Nvfp4GlobalScaling::PerSlice`] returns `[M, 1]` scales, each equal to the
+/// largest magnitude in its row times `1 / 1536`. [`Nvfp4GlobalScaling::PerGroup`] returns one `[1, 1]` scale equal
+/// to the largest magnitude in the tile divided by `2688`. Use [`nvfp4_quantize_with_maximum`] to share an outer
+/// scale across tiles.
+///
+/// [`Nvfp4ScaleSelection::Six`] targets an `E2M1` magnitude of six for each block of 16 elements.
+/// [`Nvfp4ScaleSelection::FourOverSix`] also tries four and keeps it only if it gives a smaller sum of absolute
+/// reconstruction errors in that block.
 ///
 /// # Errors
 ///
 /// Returns a [`ProgramError`] if the tile is empty, has an incompatible type or incomplete blocks, or staging fails.
 pub fn nvfp4_quantize<C>(
     input: &ArrayTracer<C>,
+    global_scaling: Nvfp4GlobalScaling,
+    scale_selection: Nvfp4ScaleSelection,
 ) -> Result<(ArrayTracer<C>, ArrayTracer<C>, ArrayTracer<C>), ProgramError>
 where
     C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
 {
-    let [elements, scales, outer] = bind(QuantizationOperation::Nvfp4Quantize, &[input])?;
+    let operation = QuantizationOperation::Nvfp4Quantize { global_scaling, scale_selection };
+    let [elements, scales, outer] = bind(operation, &[input])?;
     Ok((elements, scales, outer))
 }
 
-/// Encodes a complete expert's weights using the same packing and scale selection as [`nvfp4_quantize`]. The outer
-/// scale has shape `[1, 1]` and equals the largest magnitude in the entire tile divided by `2688`.
+/// Encodes a tile as in [`nvfp4_quantize`] with [`Nvfp4GlobalScaling::PerGroup`]. Pass the largest magnitude
+/// across all tiles in the group as an `F32` array of shape `[1, 1]`. The maximum must be finite and non-negative. Each
+/// tile returns the same outer scale `maximum / 2688` and rounds `2688 / maximum` independently. A zero maximum
+/// produces a positive zero outer scale and saturates the encoder at `f32::MAX`.
 ///
 /// # Errors
 ///
-/// Returns a [`ProgramError`] if the tile is empty, has an incompatible type or incomplete blocks, or staging fails.
-pub fn nvfp4_quantize_weights<C>(
+/// Returns a [`ProgramError`] for incompatible shapes, element types or traces, or if staging fails.
+pub fn nvfp4_quantize_with_maximum<C>(
     input: &ArrayTracer<C>,
+    maximum: &ArrayTracer<C>,
+    scale_selection: Nvfp4ScaleSelection,
 ) -> Result<(ArrayTracer<C>, ArrayTracer<C>, ArrayTracer<C>), ProgramError>
 where
     C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
 {
-    let [elements, scales, outer] = bind(QuantizationOperation::Nvfp4QuantizeWeights, &[input])?;
+    let operation = QuantizationOperation::Nvfp4QuantizeWithMaximum(scale_selection);
+    let [elements, scales, outer] = bind(operation, &[input, maximum])?;
     Ok((elements, scales, outer))
 }
 
-/// Reconstructs a `BF16` tile from the three outputs of [`nvfp4_quantize`] or [`nvfp4_quantize_weights`]. Multiplies
-/// each element by its block scale, then by its outer scale in `F32` before rounding once to `BF16`.
+/// Reconstructs a `BF16` tile from the three outputs of [`nvfp4_quantize`]. Multiplies each element by its block scale,
+/// then by its outer scale in `F32` before rounding once to `BF16`.
 ///
 /// # Errors
 ///
@@ -290,7 +321,11 @@ mod tests {
     fn test_quantization_operation_infer_output_types_row_major() {
         let layout = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
         let input = ArrayType::new_static(DataType::BF16, [3, 64]).with_layout(layout.clone());
-        let packed = QuantizationOperation::Nvfp4Quantize.infer_output_types(&[input.clone().into()]).unwrap();
+        let operation = QuantizationOperation::Nvfp4Quantize {
+            global_scaling: Nvfp4GlobalScaling::PerSlice,
+            scale_selection: Nvfp4ScaleSelection::FourOverSix,
+        };
+        let packed = operation.infer_output_types(&[input.clone().into()]).unwrap();
         let elements = ArrayType::new_static(DataType::U8, [3, 32]).with_layout(layout.clone());
         let scales = ArrayType::new_static(DataType::F8E4M3FN, [3, 4]).with_layout(layout.clone());
         let outer = ArrayType::new_static(DataType::F32, [3, 1]).with_layout(layout);
@@ -332,18 +367,34 @@ mod tests {
     fn test_nvfp4_quantize() {
         let context = TestContext::new();
         let input = matrix(&context, DataType::F32, [3, 48]);
-        let (elements, scales, outer) = nvfp4_quantize(&input).unwrap();
+        let (elements, scales, outer) =
+            nvfp4_quantize(&input, Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix).unwrap();
         assert_eq!(elements.r#type().as_ref(), &ArrayType::new_static(DataType::U8, [3, 24]));
         assert_eq!(scales.r#type().as_ref(), &ArrayType::new_static(DataType::F8E4M3FN, [3, 3]));
         assert_eq!(outer.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [3, 1]));
+
+        let input = matrix(&context, DataType::BF16, [3, 64]);
+        let (_, _, outer) = nvfp4_quantize(&input, Nvfp4GlobalScaling::PerGroup, Nvfp4ScaleSelection::Six).unwrap();
+        assert_eq!(outer.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [1, 1]));
     }
 
     #[test]
-    fn test_nvfp4_quantize_weights() {
+    fn test_nvfp4_quantize_with_maximum() {
         let context = TestContext::new();
         let input = matrix(&context, DataType::BF16, [3, 64]);
-        let (_, _, outer) = nvfp4_quantize_weights(&input).unwrap();
-        assert_eq!(outer.r#type().as_ref(), &ArrayType::new_static(DataType::F32, [1, 1]));
+        let maximum = matrix(&context, DataType::F32, [1, 1]);
+        let (_, _, outer) = nvfp4_quantize_with_maximum(&input, &maximum, Nvfp4ScaleSelection::Six).unwrap();
+        assert_eq!(outer.r#type(), maximum.r#type());
+
+        for (data_type, shape) in [(DataType::F32, [3, 1]), (DataType::BF16, [1, 1])] {
+            let maximum = matrix(&context, data_type, shape);
+            assert!(matches!(
+                nvfp4_quantize_with_maximum(&input, &maximum, Nvfp4ScaleSelection::FourOverSix),
+                Err(ProgramError::Type(error)) if error == TypeError::invalid(
+                    "`mosaic_gpu.nvfp4_quantize_with_maximum` requires an `f32` maximum of shape `[1, 1]`",
+                ),
+            ));
+        }
     }
 
     #[test]

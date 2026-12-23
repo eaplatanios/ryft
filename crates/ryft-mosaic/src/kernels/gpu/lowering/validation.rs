@@ -25,12 +25,14 @@ use ryft_kernels::{
 
 use crate::kernels::gpu::lowering::dimensions::validate_dimension;
 use crate::kernels::gpu::lowering::memory::{
-    plan_tma_copies, validate_async_copies, validate_copy, validate_copy_source, validate_source_window,
+    plan_bulk_stores, plan_tma_copies, validate_async_copies, validate_copy, validate_copy_source,
+    validate_source_window,
 };
 use crate::kernels::gpu::lowering::{
     LoopLoad, MatrixPlan, Plan, SharedMemory, arrays, copy_depth, mma, pipeline, shape, tiles, tmem,
 };
 use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::quantization::QuantizationOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, LoopResources, MAXIMUM_COPY_GROUPS, Mma, Options, SPECIALIZED_THREADS, Target};
 
@@ -129,6 +131,7 @@ impl Plan {
             parallel_count,
             channel_groups: None,
             tma_copies: Vec::new(),
+            bulk_stores: plan_bulk_stores(kernel, target),
             instruction_scratch: Vec::new(),
             uses_tmem: false,
             matrix: MatrixPlan::default(),
@@ -159,18 +162,23 @@ impl Plan {
 
         // The paired schedule can prefetch padded tiles that cannot use ordinary copy groups. Diagnose unmet
         // requests only after both plans have had a chance to establish the physical source of each load.
-        if let Some(id) = plan
+        if let Some((id, reason)) = plan
             .pipeline_loads
             .iter()
-            .filter_map(|(&id, &load)| (load == LoopLoad::Required).then_some(id))
+            .filter_map(|(&id, &load)| match load {
+                LoopLoad::Required(reason) => Some((id, reason)),
+                _ => None,
+            })
             .min()
         {
             let instruction = body.instruction(id)?;
-            return Err(Error::Unsupported {
-                operation: instruction.operation().name(),
-                reason: "the loop requests multiple pipeline stages but this tile load cannot run ahead".to_owned(),
+            let mut message =
+                "the loop requests multiple pipeline stages but this tile load cannot run ahead".to_owned();
+            if let Some(reason) = reason {
+                message.push_str(&format!(" ({reason})"));
             }
-            .at_instruction(id, instruction.provenance()));
+            return Err(Error::Unsupported { operation: instruction.operation().name(), reason: message }
+                .at_instruction(id, instruction.provenance()));
         }
 
         if paired {
@@ -334,7 +342,15 @@ impl Plan {
 
     /// Returns the decision for a loop tile load when the caller requested lookahead.
     pub(crate) fn pipelines_load(&self, id: InstructionId) -> Option<bool> {
-        self.pipeline_loads.get(&id).map(|load| *load != LoopLoad::Ordinary)
+        self.pipeline_loads.get(&id).map(|load| matches!(load, LoopLoad::Index | LoopLoad::Prefetched))
+    }
+
+    /// Returns the failed copy requirement for a load kept in its own iteration.
+    pub(crate) fn pipeline_fallback(&self, id: InstructionId) -> Option<&'static str> {
+        match self.pipeline_loads.get(&id) {
+            Some(LoopLoad::Fallback(reason)) => Some(reason),
+            _ => None,
+        }
     }
 
     /// Returns the native instruction family for a prefetched tile.
@@ -425,6 +441,18 @@ impl Plan {
                 self.uses_tmem = true;
             }
 
+            if let KernelOperation::Extension(extension) = instruction.operation()
+                && extension.clone().into() == GpuOperation::BlockScaledMatmul
+            {
+                let region = body.region_ref(id.region())?;
+                let inputs = [0, 1, 2, 3].map(|index| array_type(region, instruction.inputs()[index]));
+                self.matrix
+                    .placement
+                    .add_scaled(id, target, options, &inputs)
+                    .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+                self.uses_tmem = true;
+            }
+
             if let Some(operation) = tmem_operation(instruction) {
                 if !self.uses_tmem {
                     tmem::admit(target).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
@@ -481,7 +509,9 @@ impl Plan {
                     parent = Some(id.region());
                 }
 
-                if let Some(pipeline) = pipeline::plan_loop(kernel, id, bounds.clone(), stages, &captures) {
+                if let Some(pipeline) =
+                    pipeline::plan_loop(kernel, id, bounds.clone(), stages, &captures, &mut self.pipeline_loads)
+                {
                     self.pipelines.insert(region, pipeline);
                 }
             }
@@ -523,7 +553,11 @@ impl Plan {
 
                 if matches!(instruction.operation(), KernelOperation::TileLoad(_)) {
                     let id = InstructionId::new(region.id(), position);
-                    self.pipeline_loads.insert(id, if required { LoopLoad::Required } else { LoopLoad::Ordinary });
+                    if required {
+                        self.pipeline_loads.insert(id, LoopLoad::Required(self.pipeline_fallback(id)));
+                    } else {
+                        self.pipeline_loads.entry(id).or_insert(LoopLoad::Ordinary);
+                    }
                 }
             }
         }
@@ -535,7 +569,8 @@ impl Plan {
                 let (id, instruction) = body
                     .entry_region_ref()
                     .instructions_in_closure()
-                    .find(|(id, _)| self.matrix.placement.contains(*id))
+                    .filter(|(id, _)| self.matrix.placement.contains(*id))
+                    .min_by_key(|(_, instruction)| !matches!(instruction.operation(), KernelOperation::Extension(_)))
                     .unwrap();
                 error.at_instruction(id, instruction.provenance())
             })?;
@@ -687,7 +722,9 @@ impl Plan {
                     (Some(Mma::Tmem), ArrayOperation::ScaledDot(_)) => {
                         return Err(Error::Unsupported {
                             operation: operation.name(),
-                            reason: "`tcgen05` requires an ordinary `dot`".to_owned(),
+                            reason: "`tcgen05` cannot preserve `scaled_dot` rounding. Use `tmem_scaled_matmul` for \
+                                     native rounding"
+                                .to_owned(),
                         });
                     }
                     (Some(Mma::Wgmma), ArrayOperation::Dot(operation)) => {
@@ -712,6 +749,23 @@ impl Plan {
             }
             KernelOperation::Extension(extension) => match extension.clone().into() {
                 GpuOperation::Tmem(_) => {}
+                GpuOperation::Quantization(operation) => {
+                    if matches!(
+                        operation,
+                        QuantizationOperation::Nvfp4Quantize { .. }
+                            | QuantizationOperation::Nvfp4QuantizeWithMaximum(_)
+                            | QuantizationOperation::Mxfp8Quantize
+                    ) && !target.threads_per_block().is_multiple_of(32)
+                    {
+                        return Err(Error::Unsupported {
+                            operation: operation.name(),
+                            reason: "block quantization requires whole warps".to_owned(),
+                        });
+                    }
+                }
+                GpuOperation::BlockScaledMatmul => {
+                    self.instruction_scratch.push((id, self.matrix.placement.transports(id, false)));
+                }
                 GpuOperation::Wgmma => {
                     target.validate_wgmma(schedule, Some(GpuOperation::Wgmma.name()))?;
                     let operation = DotOperation::matmul().with_accumulation_type(DataType::F32);
@@ -1666,9 +1720,9 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
     Ok(())
 }
 
-/// Forwards a complete, immutable tile directly to operand packing and a final load directly to its sole store. A
-/// deferred read cannot change the observed value. The only instruction that can move past the write is the private
-/// release of the same accumulator. Keep separate snapshots for copies, views and all other consumers.
+/// Forwards complete, immutable tiles to operand packing and a final tensor memory load to its sole store. The store
+/// can precede a private release of the same accumulator and incorporate multiplications by immutable row factors.
+/// Keep separate snapshots for copies, views and all other consumers.
 fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
     kernel: &VerifiedKernel<'_, Extension>,
     target: &Target,
@@ -1779,14 +1833,39 @@ fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
             remaining = rest;
         }
 
+        // Each factor is constant across columns. Read it once per lane and preserve the rounding of each multiply.
+        let mut value = load.outputs()[0];
+        let mut factors = Vec::new();
+        while let [read, multiply, rest @ ..] = remaining
+            && let KernelOperation::Portable(ArrayIrOperation::ReferenceRead(access)) = read.operation()
+            && access.transforms().is_empty()
+            && let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_))) = multiply.operation()
+            && multiply.inputs() == [value, read.outputs()[0]]
+            && uses[value.index()] == 1
+            && uses[read.outputs()[0].index()] == 1
+            && let Some(shape) = array_type(entry, read.outputs()[0]).static_shape()
+            && matches!(shape.dimensions(), [_, 1])
+            && complete(read.inputs()[0], KernelParameterAccess::ReadOnly)
+        {
+            value = multiply.outputs()[0];
+            factors.push((read.inputs()[0], read.outputs()[0], value));
+            remaining = rest;
+        }
+
         if let Some(store) = remaining.first()
             && let KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(write)) = store.operation()
-            && load.outputs() == &store.inputs()[1..]
-            && uses[load.outputs()[0].index()] == 1
+            && value == store.inputs()[1]
+            && uses[value.index()] == 1
             && write.transforms().is_empty()
             && complete(store.inputs()[0], KernelParameterAccess::WriteOnly)
         {
-            plan.direct.insert(ValueId::new(entry.id(), load.outputs()[0]), store.inputs()[0]);
+            let result = ValueId::new(entry.id(), load.outputs()[0]);
+            plan.direct.insert(result, store.inputs()[0]);
+            for (parameter, factor, scaled) in factors {
+                plan.direct.insert(ValueId::new(entry.id(), factor), parameter);
+                plan.direct.insert(ValueId::new(entry.id(), scaled), store.inputs()[0]);
+                plan.store_factors.entry(result).or_default().push(parameter);
+            }
         }
     }
 }
@@ -2021,16 +2100,17 @@ fn defer_reductions<Extension: KernelExtension>(
 /// adjacent addition in a region with writes, since the reduction uses immutable arrays and crosses no other operation.
 /// Single use prevents expressions from growing through repeated uses. A broadcast of an already materialized array can
 /// serve several pointwise consumers without repeating the computation that produced its input.
-fn deferred_depths<Extension: KernelExtension>(
+fn deferred_depths<Extension: KernelExtension + Into<GpuOperation>>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     options: &Options,
 ) -> Vec<u8> {
     let mut depth = vec![0; region.atoms().len()];
-    let has_dot = region.instructions().iter().any(|instruction| {
-        matches!(
-            instruction.operation(),
-            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_))),
-        )
+    let has_dot = region.instructions().iter().any(|instruction| match instruction.operation() {
+        KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
+            matches!(operation, ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_))
+        }
+        KernelOperation::Extension(extension) => extension.clone().into() == GpuOperation::BlockScaledMatmul,
+        _ => false,
     });
     if has_dot && options.mma() == Some(Mma::Wgmma) {
         return depth;
@@ -2049,8 +2129,13 @@ fn deferred_depths<Extension: KernelExtension>(
     let mut uses = vec![0u8; depth.len()];
     for instruction in region.instructions() {
         let output = match instruction.operation() {
-            // Native products read physical inputs. Only a proven cell layout can bypass packing.
+            // Native products and quantization read physical inputs. They leave unrelated views valid.
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) if tmem => None,
+            KernelOperation::Extension(extension) => {
+                let operation = extension.clone().into();
+                defer_views &= matches!(operation, GpuOperation::BlockScaledMatmul | GpuOperation::Quantization(_));
+                None
+            }
             KernelOperation::Portable(ArrayIrOperation::Array(_)) => instruction.outputs().first(),
             KernelOperation::TileLoad(_)
             | KernelOperation::Portable(

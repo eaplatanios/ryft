@@ -43,6 +43,11 @@
 //! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
 //! In particular, packed `NVFP4` inputs require their own extension, separate from portable scaled dot operations.
 //!
+//! With [`Mma::Tmem`], [`tmem_scaled_matmul`] takes two element tiles and two block scale tiles. The compiler reserves
+//! tensor memory for the accumulator and both sets of scales. Each product waits for its scale copies. A split product
+//! keeps the left-hand side scales and advances the other scales with the output channels. Use [`quantization`] to
+//! encode or reconstruct tiles in the same kernel.
+//!
 //! Each instruction family has its own admission rules:
 //!
 //!   | Family            | Compute Capability | Threads per Block | Requirements                      |
@@ -103,15 +108,17 @@
 //! invariant left-hand side input and an exclusive sum in tensor memory across products. The predicate must be
 //! independent of the sum. Other products can reuse the remaining columns after each wait.
 //!
-//! With 192 threads and at least two pipeline stages, the compiler can pair two dependent products and keep the sum
-//! resident even when each row rescales it before the addition. The first product needs an invariant left-hand side
-//! input. Both products must read their right-hand side inputs directly from contiguous, aligned tiles. The four
-//! computation warps convert the first result to the second input, one row per thread, preserving reduction order.
-//! A warp skips rescaling only if every factor equals one. It can also skip repeated selections when unsigned bounds
-//! prove the predicate true in every column of every row it owns. The matrix warp can start the next iteration's first
-//! product in a separate set of columns. The report marks `product_pipeline` as applied when it selects this schedule.
-//! The copy warp can fill wholly out-of-bounds tiles with padding. Partial tiles, ordered checks and dependencies
-//! between rows require ordinary lowering.
+//! With 192 threads and at least two pipeline stages, one or two independent projections can feed an accumulating
+//! matrix product in tensor memory. Each projection needs an invariant left-hand side input. The first stays in tensor
+//! memory and the optional second stays in shared memory. All products must read their right-hand side inputs directly
+//! from contiguous, aligned tiles. A tile can serve both a projection and the update.
+//!
+//! The four computation warps combine the projections and any read-only row scalars into the next matrix input, one
+//! row per thread, preserving reduction order. A warp skips rescaling the sum only if every factor equals one. It can
+//! also skip repeated selections when unsigned bounds prove the predicate true in every column of every row it owns.
+//! The matrix warp can start the next iteration's projections in a separate set of columns. The report marks
+//! `product_pipeline` as applied when it selects this schedule. The copy warp can fill wholly out-of-bounds tiles with
+//! padding. Partial tiles, ordered checks and dependencies between rows require ordinary lowering.
 //!
 //! A zero-initialized sum can also span several blocks when its full width exceeds the shared memory budget. Each block
 //! computes independent channels of the same logical program, including the original loop limits and checks. The
@@ -158,11 +165,18 @@ use crate::kernels::gpu::synchronization::SynchronizationError;
 pub mod authoring;
 pub mod lowering;
 pub mod operations;
+pub mod quantization;
 pub mod synchronization;
 pub mod tmem;
 
-pub use authoring::{TmemAccumulator, nvfp4_matmul, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
+pub use authoring::{
+    TmemAccumulator, nvfp4_matmul, tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul, with_tmem_accumulator,
+};
 pub use operations::GpuOperation;
+pub use quantization::{
+    QuantizationOperation, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize, nvfp4_quantize,
+    nvfp4_quantize_with_maximum,
+};
 pub use tmem::TmemOperation;
 
 /// GPU target, lowering and native source verification errors. When an instruction fails, the error preserves its
@@ -361,7 +375,7 @@ impl Target {
     }
 }
 
-/// Exact native matrix multiplication implementation selected for portable dot operations.
+/// Native matrix instructions selected for kernel products.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Mma {
     /// Hopper warpgroup matrix multiplication with explicit `F32` accumulation.
@@ -369,7 +383,8 @@ pub enum Mma {
 
     /// Blackwell tensor memory for ordinary `F16` or `BF16` matrix multiplication with default precision and explicit
     /// `F32` accumulation. Each block computes 128 rows. The contraction must be a positive multiple of 16 below 16,384
-    /// and the output width a power of two from 32 through 512. The compiler can split the output across products.
+    /// and the output width a power of two from 32 through 512. The compiler can split the output across products. This
+    /// setting also enables [`tmem_scaled_matmul`] with its own packing and rounding requirements.
     Tmem,
 }
 
@@ -722,7 +737,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             effective = effective.without_pipeline_stages();
         }
 
-        let mut has_portable_dot = false;
+        let mut uses_mma = false;
         let mut uses_tma = false;
         let mut overrides = Vec::new();
         let mut report = KernelCompilerReport::new(*schedule, effective).with_dense_body(kernel, |id, operation| {
@@ -779,7 +794,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 KernelOperation::Portable(ArrayIrOperation::Array(
                     ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
                 )) => {
-                    has_portable_dot = true;
+                    uses_mma = true;
                     Some(KernelSetting::Applied(match options.mma() {
                         None => "scalar dot".into(),
                         Some(Mma::Wgmma) => "WGMMA".into(),
@@ -802,10 +817,11 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
 
                     let location =
                         KernelInstructionLocation::new(id, body.instruction(id).unwrap().provenance().clone());
-                    Some(KernelSetting::Emulated {
-                        requested: "cp.async".into(),
-                        effective: format!("ordinary tile load at {location}"),
-                    })
+                    let mut effective = format!("ordinary tile load at {location}");
+                    if let Some(reason) = plan.pipeline_fallback(id) {
+                        effective.push_str(&format!(" ({reason})"));
+                    }
+                    Some(KernelSetting::Emulated { requested: "cp.async".into(), effective })
                 }
                 KernelOperation::AsyncCopy(_) if options.tma() => {
                     uses_tma = true;
@@ -818,6 +834,12 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                     requested: "async copy".into(),
                     effective: "no committed copy group".into(),
                 }),
+                KernelOperation::Extension(extension)
+                    if extension.clone().into() == GpuOperation::BlockScaledMatmul =>
+                {
+                    uses_mma = true;
+                    Some(KernelSetting::Applied(plan.as_ref().ok()?.product_description(id)))
+                }
                 KernelOperation::Extension(extension) => Some(KernelSetting::Applied(extension.name().into())),
                 _ => None,
             }
@@ -875,11 +897,13 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                                 ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_)
                             )))
                         )
-                        || has_portable_dot && matches!(error, Error::SharedMemory { .. }) =>
+                        || matches!(rejected, Some(KernelOperation::Extension(extension))
+                            if extension.clone().into() == GpuOperation::BlockScaledMatmul)
+                        || uses_mma && matches!(error, Error::SharedMemory { .. }) =>
                 {
                     KernelSetting::Rejected { requested: name.into(), reason: error.to_string() }
                 }
-                _ if has_portable_dot => KernelSetting::Applied(name.into()),
+                _ if uses_mma => KernelSetting::Applied(name.into()),
                 _ => KernelSetting::Ignored(name.into()),
             };
 
@@ -996,11 +1020,13 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/pipeline.rs"),
     include_str!("lowering/placement.rs"),
     include_str!("lowering/products.rs"),
+    include_str!("lowering/quantization.rs"),
     include_str!("lowering/rows.rs"),
     include_str!("lowering/tiles.rs"),
     include_str!("lowering/tmem.rs"),
     include_str!("lowering/validation.rs"),
     include_str!("operations.rs"),
+    include_str!("quantization.rs"),
     include_str!("synchronization.rs"),
     include_str!("tmem.rs"),
 );

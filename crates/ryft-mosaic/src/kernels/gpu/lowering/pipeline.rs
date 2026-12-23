@@ -5,6 +5,7 @@
 //! tile with padding when an indirect index falls outside that window. The compiler reconstructs element starts from
 //! the future counter, unchanged inputs and a read-only index table. The original ordered checks stay in place.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use ryft_core::{
@@ -20,7 +21,7 @@ use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, llvm, scf, vector};
 use ryft_mlir::{Block, DetachedBlock, Type, Value};
 
-use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, arrays};
+use crate::kernels::gpu::lowering::{KernelValue, LoopLoad, Lowered, Lowering, append, arrays};
 use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS};
 
 /// A loop whose eligible loads share a single completion signal per iteration.
@@ -210,11 +211,11 @@ pub(super) fn capture_starts<Extension: KernelExtension>(
     induction: Option<(usize, Range<usize>)>,
 ) -> Vec<Option<Start>> {
     let mut starts = literals(region);
-    for (position, &input) in region.input_ids().iter().enumerate() {
+    for &input in region.input_ids() {
         if let ArrayIrType::Dimension(dimension) = region.atoms()[input.index()].r#type().as_ref()
             && let Some(maximum) = dimension.maximum_extent()
         {
-            starts[input.index()] = Some(Start::new(Index::Input(position), maximum));
+            starts[input.index()] = Some(Start::new(Index::Capture, maximum));
         }
     }
 
@@ -222,7 +223,7 @@ pub(super) fn capture_starts<Extension: KernelExtension>(
         && !range.is_empty()
     {
         let input = region.input_ids()[position];
-        starts[input.index()] = Some(Start::new(Index::Input(position), range.end - 1));
+        starts[input.index()] = Some(Start::new(Index::Capture, range.end - 1));
     }
 
     for instruction in region.instructions() {
@@ -235,15 +236,17 @@ pub(super) fn capture_starts<Extension: KernelExtension>(
 }
 
 /// Returns a plan only when at least two iterations can overlap. The caller supplies a single-use body in a
-/// single-block cluster and the scalar bounds in the region containing the loop.
+/// single-block cluster and the scalar bounds in the region containing the loop. Record why a packed tile or scale must
+/// stay in the original iteration even if no other tile can run ahead.
 pub(super) fn plan_loop<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
     bounds: (usize, Range<usize>, Option<usize>),
     requested: usize,
     captures: &[Option<Start>],
+    decisions: &mut HashMap<InstructionId, LoopLoad>,
 ) -> Option<Pipeline> {
-    plan_copies(kernel, id, bounds, requested, captures, false)
+    plan_copies(kernel, id, bounds, requested, captures, CopySchedule::Ordinary(decisions))
 }
 
 /// A product pipeline must supply every tile in the body from a single contiguous ring. Its producer can fill wholly
@@ -254,7 +257,7 @@ pub(super) fn plan_product_loop<Extension: KernelExtension>(
     requested: usize,
     entry: &[Option<Start>],
 ) -> Option<Pipeline> {
-    plan_copies(kernel, id, kernel.loop_bounds(id)?, requested, entry, true)
+    plan_copies(kernel, id, kernel.loop_bounds(id)?, requested, entry, CopySchedule::Product)
 }
 
 /// Proves the common bounds, index expressions and immutable storage for both copy schedules.
@@ -264,9 +267,10 @@ fn plan_copies<Extension: KernelExtension>(
     bounds: (usize, Range<usize>, Option<usize>),
     requested: usize,
     captures: &[Option<Start>],
-    product: bool,
+    mut schedule: CopySchedule<'_>,
 ) -> Option<Pipeline> {
     let program = kernel.definition().body();
+    let product = matches!(schedule, CopySchedule::Product);
     if product && id.region() != program.entry() {
         return None;
     }
@@ -358,15 +362,28 @@ fn plan_copies<Extension: KernelExtension>(
         let parameter = &call.parameters()[parameter];
         let shape = parameter.r#type().static_shape().unwrap();
         let mapping = parameter.mapping();
-        if parameter.access() != KernelParameterAccess::ReadOnly
-            || !mapping.has_complete_tiles(call.grid(), shape.dimensions())
-        {
+        if parameter.access() != KernelParameterAccess::ReadOnly {
+            continue;
+        }
+
+        let instruction = InstructionId::new(body.id(), index);
+        let tile = body.atoms()[output.index()].r#type().as_array_type().unwrap().clone();
+        let mut fallback = |reason| {
+            if let CopySchedule::Ordinary(decisions) = &mut schedule
+                && tile.data_type().bit_width() == 8
+            {
+                decisions.insert(instruction, LoopLoad::Fallback(reason));
+            }
+        };
+        if !mapping.has_complete_tiles(call.grid(), shape.dimensions()) {
+            fallback("the mapped window may extend beyond the source");
             continue;
         }
 
         let Some(coordinates) =
             inputs[1..=block.len()].iter().map(|input| starts[input.index()]).collect::<Option<Vec<_>>>()
         else {
+            fallback("tile coordinates cannot be bounded before the iteration");
             continue;
         };
 
@@ -388,56 +405,55 @@ fn plan_copies<Extension: KernelExtension>(
                 && extent.is_multiple_of(*size)
         });
         if !eligible {
+            fallback("tile may extend beyond the source window");
             continue;
         }
 
         // Read a single byte only after proving its address. Keep the original load for the loop's own consumers.
-        let tile = body.atoms()[output.index()].r#type().as_array_type().unwrap().clone();
         if table.is_none() && tile.data_type() == DataType::U8 && block.iter().all(|&size| size == 1) {
-            table = Some(IndexTable {
-                instruction: InstructionId::new(body.id(), index),
-                output: *output,
-                source,
-                starts: coordinates,
-            });
+            fallback("tile rows are not aligned for a 4-byte copy");
+            table = Some(IndexTable { instruction, output: *output, source, starts: coordinates });
             starts[output.index()] = Some(Start::new(Index::Table(None), u8::MAX as usize));
             continue;
         }
 
-        // Every row, mapped block and indexed tile must begin at a transfer boundary. No transfer crosses a row.
+        // Each ordinary transfer stays within one row, including for packed elements and scale bytes.
         let bytes = match tile.data_type() {
+            DataType::U8 | DataType::F8E4M3FN | DataType::F8E8M0FNU if !product => 1,
             DataType::BF16 | DataType::F16 => 2,
             DataType::I32 | DataType::U32 | DataType::F32 => 4,
             DataType::I64 | DataType::U64 | DataType::F64 => 8,
             _ => continue,
         };
         let last = block.len() - 1;
-        let Some(width) =
-            [16, 8, 4].into_iter().filter(|&size| size >= bytes).map(|size| size / bytes).find(|&width| {
-                [
-                    shape.dimensions()[last],
-                    mapping.block_shape()[last],
-                    block[last],
-                    coordinates[last].scale,
-                    coordinates[last].offset,
-                ]
-                .into_iter()
-                .all(|elements| elements.is_multiple_of(width))
-            })
+        let aligned = |axis: usize, width| {
+            [
+                shape.dimensions()[axis],
+                mapping.block_shape()[axis],
+                block[axis],
+                coordinates[axis].scale,
+                coordinates[axis].offset,
+            ]
+            .into_iter()
+            .all(|elements| elements.is_multiple_of(width))
+        };
+        let Some(width) = [16, 8, 4]
+            .into_iter()
+            .filter(|&size| size >= bytes)
+            .map(|size| size / bytes)
+            .find(|&width| aligned(last, width))
         else {
+            fallback("tile rows are not aligned for a 4-byte copy");
             continue;
         };
 
-        // After the first non-singleton axis, a contiguous tile must cover every trailing dimension of the physical
-        // parameter, including any part outside the mapped window.
-        let contiguous = block
-            .iter()
-            .zip(shape.dimensions())
-            .skip_while(|(size, _)| **size == 1)
-            .skip(1)
-            .all(|(size, extent)| size == extent);
+        // A bulk transfer can span narrow scale rows. After the first non-singleton axis the tile must cover every
+        // physical dimension. Requiring whole tiles along that axis also aligns each leading stride.
+        let first = block.iter().position(|&extent| extent > 1).unwrap_or(last);
+        let contiguous = block[first + 1..] == shape.dimensions()[first + 1..];
         let size = block.iter().try_fold(bytes, |size, &extent| size.checked_mul(extent))?;
-        bulk_bytes = bulk_bytes.filter(|_| contiguous && width * bytes == 16).and_then(|total| total.checked_add(size));
+        let bulk = width * bytes == 16 || (bytes == 1 && size.is_multiple_of(16) && aligned(first, block[first]));
+        bulk_bytes = bulk_bytes.filter(|_| contiguous && bulk).and_then(|total| total.checked_add(size));
 
         let padding = if padded {
             let input = ValueId::new(body.id(), inputs[block.len() + 1]);
@@ -447,7 +463,7 @@ fn plan_copies<Extension: KernelExtension>(
             None
         };
         loads.push(PipelineLoad {
-            instruction: InstructionId::new(body.id(), index),
+            instruction,
             output: ValueId::new(body.id(), *output),
             source,
             tile,
@@ -670,6 +686,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let mut value = match start.index {
+            Index::Capture => unreachable!(),
             Index::Counter => index,
             Index::Table(None) => row.unwrap(),
             Index::Input(position) | Index::Table(Some(position)) => {
@@ -704,6 +721,15 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
+/// How the loop handles a load that cannot run ahead.
+enum CopySchedule<'a> {
+    /// Keep the load in its own iteration and report the reason.
+    Ordinary(&'a mut HashMap<InstructionId, LoopLoad>),
+
+    /// Require one contiguous ring for all product inputs.
+    Product,
+}
+
 /// A single byte read for each iteration's indirect tile coordinates.
 struct IndexTable {
     /// Load instruction in the body.
@@ -722,6 +748,9 @@ struct IndexTable {
 /// One coordinate available to the producer before the loop body runs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Index {
+    /// A bound in the enclosing region. The loop receives the computed value through one immutable input.
+    Capture,
+
     /// Future induction value.
     Counter,
 
@@ -894,17 +923,18 @@ fn start<Extension: KernelExtension>(
                         return None;
                     }
 
-                    // An invariant base can translate the table index into the enclosing parameter.
+                    // A captured sum needs only a bound. Inside the loop, the issuer must also reproduce the
+                    // addition from an invariant base and the current table entry.
                     if constant.scale != 0 {
-                        let ((Index::Input(base), Index::Table(None)) | (Index::Table(None), Index::Input(base))) =
-                            (value.index, constant.index)
-                        else {
-                            return None;
+                        value.index = match (value.index, constant.index) {
+                            (Index::Capture, Index::Capture) => Index::Capture,
+                            (Index::Input(base), Index::Table(None)) | (Index::Table(None), Index::Input(base))
+                                if value.scale == 1 && constant.scale == 1 =>
+                            {
+                                Index::Table(Some(base))
+                            }
+                            _ => return None,
                         };
-                        if value.scale != 1 || constant.scale != 1 {
-                            return None;
-                        }
-                        value.index = Index::Table(Some(base));
                     }
                     value.offset = value.offset.checked_add(constant.offset)?;
                     value.maximum = value.maximum.checked_add(constant.maximum)?;
@@ -945,7 +975,8 @@ mod tests {
 
     use ryft_core::{Add, Compare, Mul, ReferenceRead, bf16};
     use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelParameter, KernelSchedule, ParameterWindow,
+        Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelInstructionLocation,
+        KernelParameter, KernelSchedule, KernelSetting, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation, Type, Value};
@@ -953,7 +984,7 @@ mod tests {
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, loop_id, producer};
     use crate::kernels::gpu::lowering::{Plan, module};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Mma, Options, Target};
+    use crate::kernels::gpu::{Compiler, Mma, Options, Target};
 
     use super::*;
 
@@ -962,7 +993,7 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
         let id = loop_id(definition);
-        plan_loop(&kernel, id, kernel.loop_bounds(id)?, 4, &capture_starts(entry, None))
+        plan_loop(&kernel, id, kernel.loop_bounds(id)?, 4, &capture_starts(entry, None), &mut HashMap::new())
     }
 
     #[test]
@@ -1045,7 +1076,8 @@ mod tests {
             })
             .unwrap();
         let starts = capture_starts(entry.with_id(id.region()).unwrap(), None);
-        let pipeline = plan_loop(&kernel, id, kernel.loop_bounds(id).unwrap(), 4, &starts).unwrap();
+        let pipeline =
+            plan_loop(&kernel, id, kernel.loop_bounds(id).unwrap(), 4, &starts, &mut HashMap::new()).unwrap();
         assert_eq!(pipeline.loads().len(), 1);
         assert_eq!(pipeline.loads()[0].source(), 2);
     }
@@ -1098,17 +1130,18 @@ mod tests {
     #[test]
     fn test_plan_loop_index_table() {
         /// Fetch two tiles from the same row of a packed window.
-        #[kernel(crate = "ryft_kernels", grid(group = 2))]
+        #[kernel(crate = "ryft_kernels", grid(group = 2, member = 2))]
         fn gather(
             #[input(data_type = U8, rank = 2)] table: &Array,
             #[input(data_type = U32, rank = 2)] left: &Array,
             #[input(data_type = U32, rank = 2)] right: &Array,
-            #[output(data_type = U32, shape = [2, 4], block = [1, 4], index = [group, 0])] output: &mut Array,
+            #[output(data_type = U32, shape = [4, 4], block = [1, 4], index = [group * 2 + member, 0])]
+            output: &mut Array,
         ) {
             let rows = table.tiles([1, 1]).pad(0);
             let x = left.tiles([1, 4]).pad(0);
             let y = right.tiles([1, 4]).pad(0);
-            let head = group as u32;
+            let head = (group as u32) * 2u32 + (member as u32);
             let base = head * 512u32;
             let first = 256u32;
             let mut sum = zeros::<u32>([1, 4]);
@@ -1121,20 +1154,20 @@ mod tests {
         }
 
         let definition = |slots, rows| {
-            let table = ArrayType::new_static(DataType::U8, [2, slots]);
+            let table = ArrayType::new_static(DataType::U8, [4, slots]);
             let values = ArrayType::new_static(DataType::U32, [rows, 4]);
             gather::definition(&table, &values, &values).unwrap()
         };
 
         // The table must cover all three iterations and the last window must fit even when the byte is 255.
-        assert!(plan(&definition(258, 1024)).is_none());
-        assert!(plan(&definition(259, 1023)).is_none());
-        let definition = definition(259, 1024);
+        assert!(plan(&definition(258, 2048)).is_none());
+        assert!(plan(&definition(259, 2047)).is_none());
+        let definition = definition(259, 2048);
         let pipeline = plan(&definition).unwrap();
         let table = definition.body().instruction(pipeline.table_instruction().unwrap()).unwrap();
         assert_eq!(table.outputs(), &[pipeline.table_entry().unwrap()]);
         assert_eq!(pipeline.loads().len(), 2);
-        assert_eq!(pipeline.loads()[0].starts[0].maximum, 1023);
+        assert_eq!(pipeline.loads()[0].starts[0].maximum, 2047);
 
         // Each issue reads just one byte for the two transfers, including during warmup.
         let mlir_context = Context::new();
@@ -1159,6 +1192,65 @@ mod tests {
                 && operation.operand_value(0).unwrap().r#type().unwrap() == byte
         }));
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_plan_loop_scale_rows() {
+        let parameters = [
+            ArrayType::new_static(DataType::U8, [96, 16]),
+            ArrayType::new_static(DataType::F8E4M3FN, [96, 5]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [95, 4]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [3, 129, 4]),
+        ]
+        .into_iter()
+        .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
+        .collect();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            context.for_loop(0..3, None, references.clone(), |index, state| {
+                let body = index.context();
+                let zero = body.scalar::<i64>(0)?;
+                let indices = [index.clone(), zero.clone()];
+                body.tile_load(&state[0], [32, 16], &indices, Some(0u8))?;
+                body.tile_load(&state[1], [32, 4], &indices, Some(1u8))?;
+                body.tile_load(&state[2], [32, 4], &indices, Some(1u8))?;
+                body.tile_load(&state[3], [1, 128, 4], &[index.clone(), zero.clone(), zero], Some(1u8))?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        // The fourth source has complete rows, but its 516-byte stride can misalign the next bulk transfer.
+        let pipeline = plan(&definition).unwrap();
+        assert_eq!(pipeline.loads().iter().map(PipelineLoad::width).collect::<Vec<_>>(), [16, 4]);
+        assert_eq!(pipeline.bulk_bytes(32), None);
+
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
+        let loads = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .enumerate()
+            .filter(|(_, (_, instruction))| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+            .collect::<Vec<_>>();
+        for (position, reason) in
+            [(1, "tile rows are not aligned for a 4-byte copy"), (2, "tile may extend beyond the source window")]
+        {
+            let (ordinal, (id, load)) = loads[position];
+            let location = KernelInstructionLocation::new(id, load.provenance().clone());
+            assert_eq!(
+                report.settings()[&format!("instruction[{ordinal}]")],
+                KernelSetting::Emulated {
+                    requested: "cp.async".into(),
+                    effective: format!("ordinary tile load at {location} ({reason})"),
+                },
+            );
+        }
     }
 
     #[test]
