@@ -18,7 +18,7 @@ use crate::helpers::tokens::TokensHelpers;
 use crate::kernels::functions::CallResults;
 use crate::kernels::generics::{InlineHelper, parse_data_type};
 use crate::kernels::shapes::{StaticDependency, integer_literal, parse_integer};
-use crate::kernels::specialization::has_directive;
+use crate::kernels::specialization::{has_directive, is_directive};
 use crate::kernels::views::{TileView, View, is_view};
 
 mod capabilities;
@@ -2590,7 +2590,7 @@ impl KernelParser {
             /// First unsupported construct encountered in the body.
             error: Option<syn::Error>,
 
-            /// Whether the first attribute visited on the current statement is a supported control flow directive.
+            /// Whether the next attribute is a supported control flow directive.
             directive: bool,
         }
 
@@ -2634,7 +2634,7 @@ impl KernelParser {
                     } else if attribute.path().is_ident("unroll") {
                         "use a single `#[unroll]` or `#[unroll(...)]` on a `for` loop"
                     } else if attribute.path().is_ident("pipeline") {
-                        "use a single `#[pipeline(...)]` on a `for` loop"
+                        "use a single `#[pipeline(...)]` on a tile `for` loop or a bounded `while` loop"
                     } else if attribute.path().is_ident("bound") {
                         "use a single `#[bound(...)]` on a `while` loop"
                     } else {
@@ -2650,6 +2650,29 @@ impl KernelParser {
             }
 
             fn visit_stmt(&mut self, statement: &'ast syn::Stmt) {
+                if let syn::Stmt::Expr(syn::Expr::While(expression), _) = statement {
+                    let mut bound = false;
+                    let mut pipeline = false;
+                    for attribute in &expression.attrs {
+                        if !pipeline && is_directive(attribute, "pipeline") {
+                            pipeline = true;
+                            match PipelineArguments::parse_stages(attribute) {
+                                Ok(stages) => self.visit_expr(&stages),
+                                Err(error) => {
+                                    self.error.get_or_insert(error);
+                                }
+                            }
+                        } else {
+                            self.directive = !bound && is_directive(attribute, "bound");
+                            bound |= self.directive;
+                            self.visit_attribute(attribute);
+                        }
+                    }
+                    self.visit_expr(&expression.cond);
+                    self.visit_block(&expression.body);
+                    return;
+                }
+
                 self.directive = has_directive(statement);
                 syn::visit::visit_stmt(self, statement);
             }
@@ -3401,6 +3424,20 @@ struct PipelineArguments {
 }
 
 impl PipelineArguments {
+    /// A `while` loop supplies its own bound and accepts only a stage count.
+    fn parse_stages(attribute: &syn::Attribute) -> syn::Result<syn::Expr> {
+        let invalid =
+            || syn::Error::new_spanned(attribute, "kernel `while` pipelines require `#[pipeline(stages = N)]`");
+        let mut options = attribute
+            .parse_args_with(Punctuated::<syn::MetaNameValue, syn::Token![,]>::parse_terminated)
+            .map_err(|_| invalid())?;
+        let option = options.pop().ok_or_else(invalid)?;
+        if !options.is_empty() || option.path.get_ident().is_none_or(|name| name.unraw() != "stages") {
+            return Err(invalid());
+        }
+        Ok(option.value)
+    }
+
     /// Parse a single positional bound followed by named options in any order.
     fn parse(attribute: &syn::Attribute) -> syn::Result<Self> {
         let invalid = || syn::Error::new_spanned(attribute, "kernel `#[pipeline(...)]` requires one static extent");
@@ -5816,6 +5853,39 @@ mod tests {
                 KernelParser::validate_body(&function).unwrap_err().to_string(),
                 "kernel body macros are unsupported"
             );
+        }
+    }
+
+    #[test]
+    fn test_kernel_parser_validate_body_while() {
+        let bound = "use a single `#[bound(...)]` on a `while` loop";
+        let pipeline = "kernel `while` pipelines require `#[pipeline(stages = N)]`";
+        for (attributes, expected) in [
+            (quote!(#[bound]), bound),
+            (quote!(#[bound = 2]), bound),
+            (quote!(#[bound(1, 2)]), "kernel `#[bound(...)]` requires one static extent"),
+            (quote!(#[bound(8)] #[pipeline(stages = 2)] #[bound(4)]), bound),
+            (quote!(#[bound(size!())]), "kernel body macros are unsupported"),
+            (quote!(#[bound(#[cfg(any())] 3)]), "kernel body attributes are unsupported"),
+            (quote!(#[bound(8)] #[pipeline()]), pipeline),
+            (quote!(#[bound(8)] #[pipeline(8)]), pipeline),
+            (quote!(#[bound(8)] #[pipeline(8, stages = 2)]), pipeline),
+            (quote!(#[bound(8)] #[pipeline(window = 2)]), pipeline),
+            (quote!(#[bound(8)] #[pipeline(stages = 2, results = 1)]), pipeline),
+            (quote!(#[bound(8)] #[pipeline(stages = 2, stages = 3)]), pipeline),
+            (quote!(#[pipeline(stages = size!())] #[bound(8)]), "kernel body macros are unsupported"),
+            (
+                quote!(#[pipeline(stages = 2)] #[bound(8)] #[pipeline(stages = 3)]),
+                "use a single `#[pipeline(...)]` on a tile `for` loop or a bounded `while` loop",
+            ),
+        ] {
+            let function = parse_quote! {
+                fn example() {
+                    #attributes
+                    while running {}
+                }
+            };
+            assert_eq!(KernelParser::validate_body(&function).unwrap_err().to_string(), expected);
         }
     }
 

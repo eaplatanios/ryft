@@ -3,8 +3,10 @@
 use pretty_assertions::assert_eq;
 use ryft_macros::kernel;
 
-use core_alias::{Array, ArrayType, DataType, MAX_DIMENSION_EXTENT, ProgramError, TypeError, WHILE_OPERATION_NAME};
-use kernels_alias::{KernelDefinition, KernelError, KernelInitializationError};
+use core_alias::{
+    Array, ArrayIrOperation, ArrayType, DataType, MAX_DIMENSION_EXTENT, ProgramError, TypeError, WHILE_OPERATION_NAME,
+};
+use kernels_alias::{KernelDefinition, KernelError, KernelInitializationError, KernelOperation};
 
 use super::helpers::{CALLS, count};
 
@@ -74,6 +76,45 @@ fn test_kernel_while_loop() {
     assert_eq!(CALLS.get(), 2);
     assert_eq!(triangle::<1, _>(&Array::scalar(8i32).unwrap()), Ok(Array::scalar(1i32).unwrap()));
     assert_ne!(definition.semantic_key().unwrap(), triangle::definition::<3>(&scalar).unwrap().semantic_key().unwrap());
+}
+
+#[test]
+fn test_kernel_while_loop_pipeline_stages() {
+    /// Both attribute orders attach the hint to the loop whose bound controls the number of updates.
+    #[kernel(crate = "kernels_alias")]
+    fn accumulate<const STAGES: usize>(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        let mut total = 0i32;
+
+        #[bound(4)]
+        #[pipeline(stages = STAGES)]
+        while true {
+            total += 1i32;
+        }
+
+        #[pipeline(r#stages = 1)]
+        #[bound(2)]
+        while true {
+            total += 10i32;
+        }
+
+        output.store(total);
+    }
+
+    let definition = accumulate::definition::<3>().unwrap();
+    let loops = definition.body().instructions().iter().filter_map(|instruction| {
+        let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+            return None;
+        };
+        Some((operation.iteration_bound().unwrap(), operation.pipeline_stages().unwrap().get()))
+    });
+    assert_eq!(loops.collect::<Vec<_>>(), vec![(4, 3), (2, 1)]);
+    assert_eq!(definition.interpret(vec![], 1), Ok(vec![Array::scalar(24i32).unwrap()]));
+    assert_eq!(
+        accumulate::definition::<0>().unwrap_err(),
+        KernelError::Program(ProgramError::Type(TypeError::invalid(
+            "kernel `while` pipeline stage count must be at least 1",
+        ))),
+    );
 }
 
 #[test]

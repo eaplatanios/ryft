@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Specialized branches and unrolled iterations can now update dimensions in the enclosing scope.
 - Rust helpers and inline kernels now accept and return dimensions. Use `let tile: Dimension = value;` to declare the
   result of a helper or a static expression as a dimension.
+- Added `#[pipeline(stages = N)]` to override the kernel's pipeline stage count on a bounded `while` loop. The hint can
+  appear before or after `#[bound(...)]`.
 
 ### Changed
 

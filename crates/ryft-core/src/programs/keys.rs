@@ -1,16 +1,17 @@
 //! Deterministic semantic keys for [`Program`]s and [`Operation`](crate::Operation)s.
 //!
 //! A semantic key is a structural record of everything that decides what a program computes, and of nothing else. Two
-//! programs with equal keys can share derived state, such as a compiled kernel, across processes. A key is therefore
-//! a one-way encoding. It is serialized and hashed, and it is never decoded.
+//! programs with equal keys can share derived state across processes. A cache of compiled kernels must also account for
+//! the schedule and target. A key is a one-way encoding. It is serialized and hashed, and it is never decoded.
 //!
 //! Keys reuse the wire records of the [`serialization`](crate::programs::serialization) module for every construct that
-//! has one, so that a field added to a wire record is part of the key without further work. They differ from a portable
-//! wire representation in three ways:
+//! has one, so that a field added to a wire record is part of the key without further work. The following differences
+//! apply to semantic keys:
 //!
 //!   - Diagnostic metadata is projected out. Nominal [`DimensionVariable`](crate::DimensionVariable)s are numbered in
 //!     first-occurrence order and lose their names, and [`Provenance`](crate::programs::provenance::Provenance) is
 //!     replaced by an unknown origin.
+//!   - Scheduling hints such as the [pipeline stage count](crate::WhileOperation::pipeline_stages) are omitted.
 //!   - The resource budgets of a portable encoder are not enforced, because a key is produced from a trusted in-memory
 //!     program and is not parsed back.
 //!   - Operations that have no wire record can still have a key record. [`SemanticKeyOperation`] is the extension point

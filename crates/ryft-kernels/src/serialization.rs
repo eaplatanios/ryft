@@ -19,14 +19,14 @@
 //!   - Each nominal [`DimensionVariable`](ryft_core::DimensionVariable) is recorded once with its bounds in a shared
 //!     identity table spanning the call metadata, every parameter mapping program, and every region of the body.
 //!     Symbolic dimensions index that table directly and reconstruct one fresh variable per entry.
-//!   - Mapping programs serialize as [`SerializedProgram`]s over [`ArrayIrOperation`](ryft_core::ArrayIrOperation), and
-//!     the kernel body serializes as a [`SerializedProgram`] over [`KernelOperation`], preserving shared region edges,
+//!   - Mapping programs serialize as [`SerializedProgram`]s over [`ArrayIrOperation`]. The kernel body serializes
+//!     as a [`SerializedProgram`] over [`KernelOperation`], preserving shared region edges,
 //!     exact literal bytes, instruction provenance, and canonical reference access transform paths.
 //!   - Portable operations delegate to [`SerializedArrayIrOperation`](ryft_core::SerializedArrayIrOperation), while
 //!     kernel memory and tile operations use their colocated wire records and revalidate omitted runtime window checks
 //!     against the reconstructed input types.
-//!   - Explicit layouts on dynamically shaped arrays are checked at the lower bounds of the dynamic extents, as
-//!     described by [`ArrayType::encode`](ryft_core::ArrayType::encode).
+//!   - Explicit layouts on dynamically shaped arrays are checked at the lower bounds of the dynamic extents,
+//!     as described by [`ArrayType::encode`](ryft_core::ArrayType::encode).
 //!   - Runtime device placements, operations outside the transport subset (e.g., guards, calls, custom calls,
 //!     composites, and rematerialization), nested kernel calls, static dimensions exceeding
 //!     [`MAX_DIMENSION_EXTENT`](ryft_core::MAX_DIMENSION_EXTENT), and definitions exceeding the transport budgets for
@@ -35,16 +35,18 @@
 //! # Semantic Keys and Schema Versions
 //!
 //! [`KernelDefinition::semantic_key`] encodes a separate, one-way family of records with the same envelope. A key
-//! reuses the wire record of every construct that has one, projects out diagnostic provenance, nominal variable names,
-//! and grid axis names, ignores transport size budgets, and holds structural key records for nested kernel calls,
-//! kernel extensions, custom calls, composites, and guards, which have no wire record. A key is serialized and
-//! compared, and it is never decoded.
+//! reuses wire records, omits diagnostic provenance, nominal variable names, grid axis names, and loop pipeline hints,
+//! and ignores transport size budgets. It holds structural key records for nested kernel calls, kernel extensions,
+//! custom calls, composites, and guards, which have no wire record. A key is serialized and compared, and it is never
+//! decoded.
 //!
-//! Every [`KernelSource`] records [`KERNEL_SOURCE_VERSION`], which is independent of [`KERNEL_KEY_VERSION`].
-//! [`KernelDefinition::from_source`] rejects any other source version with [`KernelSerializationError::Schema`] before
-//! reconstructing the call or the body.
+//! [`KernelDefinition::to_source`] writes [`KERNEL_SOURCE_VERSION`], which is independent of [`KERNEL_KEY_VERSION`].
+//! [`KernelDefinition::from_source`] also accepts version 1 records from formats such as JSON that allow the pipeline
+//! field to be absent. For positional formats that do not record field counts, read version 1 loops with the original
+//! reader and convert them to JSON before upgrading.
 
 use std::fmt::{Debug, Formatter};
+use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -53,7 +55,8 @@ use ryft_core::programs::serialization::{
     SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, deserialize_bounded_records,
 };
 use ryft_core::{
-    Array, ArrayIrValue, Program, ProgramError, ProgramKey, SemanticKeyEncoder, SerializedDimensionVariable, TypeError,
+    Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, Program, ProgramError, ProgramKey, SemanticKeyEncoder,
+    SerializedDimensionVariable, TypeError,
 };
 
 use crate::calls::{
@@ -94,10 +97,9 @@ impl From<SerializationError> for KernelSerializationError {
     }
 }
 
-/// Version of the encoding of a [`KernelSource`], which is independent of [`KERNEL_KEY_VERSION`]. The version stays at
-/// 1 until the first release of `ryft-kernels`, and after that release every incompatible change to the produced
-/// records increments it.
-pub const KERNEL_SOURCE_VERSION: u32 = 1;
+/// Version of the encoding of a [`KernelSource`], independent of [`KERNEL_KEY_VERSION`]. Every incompatible change to
+/// the produced records increments this version. Version 2 adds the pipeline stage count to `while` operations.
+pub const KERNEL_SOURCE_VERSION: u32 = 2;
 
 /// Version of the encoding of kernel semantic keys, which [`KernelDefinition::semantic_key`] writes in its header and
 /// in its JSON key envelope. The version stays at 1 until the first release of `ryft-kernels`, and unreleased encoding
@@ -150,14 +152,14 @@ impl KernelDefinition {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelSerializationError::Schema`] when the source has a different schema version,
-    /// [`KernelSerializationError::Invalid`] when it is internally inconsistent (e.g., an index is out of bounds, an
-    /// instruction output signature disagrees with type inference, or a literal exceeds its allocation budget),
+    /// Returns [`KernelSerializationError::Schema`] when the source has an unsupported schema version,
+    /// [`KernelSerializationError::Invalid`] when it is internally inconsistent (e.g., an index is out of bounds,
+    /// an instruction output signature disagrees with type inference, or a literal exceeds its allocation budget),
     /// [`KernelSerializationError::Unsupported`] when it describes a payload outside the transport schema, and
-    /// [`KernelSerializationError::Program`] or [`KernelSerializationError::Kernel`] when canonical reconstruction or
-    /// kernel boundary validation fails.
+    /// [`KernelSerializationError::Program`] or [`KernelSerializationError::Kernel`] when canonical reconstruction
+    /// or kernel boundary validation fails.
     pub fn from_source(source: KernelSource) -> Result<Self, KernelSerializationError> {
-        if source.version != KERNEL_SOURCE_VERSION {
+        if !matches!(source.version, 1 | KERNEL_SOURCE_VERSION) {
             return Err(KernelSerializationError::Schema { version: source.version });
         }
 
@@ -199,8 +201,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// defaults. Mesh axis names remain significant.
     ///
     /// The key preserves dimension constants in mappings, the exact logical bytes of array literals in body atoms and
-    /// operation payloads, and the IEEE bits of floating-point metadata. Compiler options, schedules, and invocation
-    /// values are external to the definition.
+    /// operation payloads, and the IEEE bits of floating-point metadata. Compiler options, the kernel schedule, and
+    /// invocation values are external to the definition. Keys for compiled artifacts must also account for the
+    /// [loop pipeline hints](Self::loop_pipeline_stages), which affect compilation only.
     ///
     /// This one-way encoding ignores transport budgets. Nested kernel calls, calls without a device mesh, custom calls,
     /// attached and named composites, and guards have structural key records even though they have no wire records.
@@ -221,6 +224,22 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         })?;
         let key = serde_json::to_string(&key).map_err(|error| TypeError::invalid(error.to_string()))?;
         Ok(format!("kernel key {KERNEL_KEY_VERSION}\n{key}"))
+    }
+
+    /// Returns each explicit loop pipeline hint paired with the zero-based position of its instruction in the body.
+    /// Positions count all instructions in region arena order, the same order as [`Self::semantic_key`]. This lets a
+    /// compiler distinguish hints on different loops independently of source locations.
+    pub fn loop_pipeline_stages(&self) -> impl Iterator<Item = (usize, NonZeroUsize)> + '_ {
+        let instructions = self.body().regions().iter().flat_map(|region| region.instructions());
+        instructions.enumerate().filter_map(|(index, instruction)| {
+            let KernelOperation::Portable(operation) = instruction.operation() else { return None };
+            let stages = match operation {
+                ArrayIrOperation::While(operation) => operation.pipeline_stages(),
+                ArrayIrOperation::Array(ArrayOperation::While(operation)) => operation.pipeline_stages(),
+                _ => None,
+            };
+            Some((index, stages?))
+        })
     }
 }
 
@@ -279,21 +298,21 @@ mod tests {
         MAXIMUM_SERIALIZED_LITERAL_BYTES, MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_STRING_BYTES,
     };
     use ryft_core::{
-        ADD_OPERATION_NAME, AddOperation, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayReferenceTransform,
-        ArrayReferenceTransformIndex, ArrayType, BROADCAST_OPERATION_NAME, BroadcastOperation, CALL_OPERATION_NAME,
-        COMPOSITE_OPERATION_NAME, COMPOSITE_TRANSPOSE_OPERATION_NAME, CallOperation, CompositeAttribute,
-        CompositeJvpRule, CompositeKey, CompositeOperation, CompositeTransposeOperation, ConditionOperation,
-        ConstantOperation, Context, CustomCallAttribute, CustomCallOperation, CustomRuleDefinition,
-        CustomRuleRegistration, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionMulOperation,
-        DimensionType, DimensionValue, DimensionVariable, DynamicBroadcastOperation, EffectClass, GUARD_OPERATION_NAME,
-        GatherDimensionNumbers, GatherMode, GatherOperation, GuardOperation, InstructionId, Layout, LogicalMesh,
-        MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType, NamedComposite, NothingSavable, Operation, Placeholder,
-        PrintOperation, ProgramBuilder, Provenance, ProvenanceScope, REFERENCE_READ_OPERATION_NAME,
-        REFERENCE_SWAP_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, REMATERIALIZE_OPERATION_NAME, ReduceOperation,
-        ReductionKind, ReferenceAccessMode, ReferenceAccessOperation, ReferenceRead, ReferenceReadOperation,
-        ReferenceSwapOperation, ReferenceWrite, ReferenceWriteOperation, RematerializeOperation, ReshapeOperation,
-        ResidualPolicyReference, ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterReductionKind, Shape,
-        Sharding, ShardingDimension, StridedLayout, Tile, TileDimension, TiledLayout, Tracer, TracingContext, Typed,
+        ADD_OPERATION_NAME, AddOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex,
+        ArrayType, BROADCAST_OPERATION_NAME, BroadcastOperation, CALL_OPERATION_NAME, COMPOSITE_OPERATION_NAME,
+        COMPOSITE_TRANSPOSE_OPERATION_NAME, CallOperation, CompositeAttribute, CompositeJvpRule, CompositeKey,
+        CompositeOperation, CompositeTransposeOperation, ConditionOperation, ConstantOperation, Context,
+        CustomCallAttribute, CustomCallOperation, CustomRuleDefinition, CustomRuleRegistration, DataType, Device,
+        DeviceMesh, Dimension, DimensionBounds, DimensionMulOperation, DimensionType, DimensionValue,
+        DimensionVariable, DynamicBroadcastOperation, EffectClass, GUARD_OPERATION_NAME, GatherDimensionNumbers,
+        GatherMode, GatherOperation, GuardOperation, InstructionId, Layout, LogicalMesh, MAX_DIMENSION_EXTENT,
+        MeshAxis, MeshAxisType, NamedComposite, NothingSavable, Operation, Placeholder, PrintOperation, ProgramBuilder,
+        Provenance, ProvenanceScope, REFERENCE_READ_OPERATION_NAME, REFERENCE_SWAP_OPERATION_NAME,
+        REFERENCE_WRITE_OPERATION_NAME, REMATERIALIZE_OPERATION_NAME, ReduceOperation, ReductionKind,
+        ReferenceAccessMode, ReferenceAccessOperation, ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation,
+        ReferenceWrite, ReferenceWriteOperation, RematerializeOperation, ReshapeOperation, ResidualPolicyReference,
+        ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterReductionKind, Shape, Sharding,
+        ShardingDimension, StridedLayout, Tile, TileDimension, TiledLayout, Tracer, TracingContext, Typed,
         TypedProgram, UnreducedKind, ZeroOperation, bf16, f8e4m3fn, i4,
     };
     use ryft_macros::kernel;
@@ -1380,7 +1399,7 @@ mod tests {
             serde_json::to_string_pretty(&definition.to_source().unwrap()).unwrap(),
             indoc! {r#"
                 {
-                  "version": 1,
+                  "version": 2,
                   "variables": [],
                   "call": {
                     "grid": [],
@@ -2214,6 +2233,38 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_definition_loop_pipeline_stages() {
+        /// Swapping the two hints changes the schedule while preserving the arithmetic of both loops.
+        #[kernel(crate = "crate")]
+        fn count<const FIRST: usize, const SECOND: usize>(#[output(data_type = U32, shape = [])] output: &mut Array) {
+            let mut total = 0u32;
+            #[bound(4)]
+            #[pipeline(stages = FIRST)]
+            while true {
+                total += 1u32;
+            }
+
+            #[bound(4)]
+            #[pipeline(stages = SECOND)]
+            while true {
+                total += 2u32;
+            }
+            output.store(total);
+        }
+
+        let first = count::definition::<1, 3>().unwrap();
+        let second = count::definition::<3, 1>().unwrap();
+        assert_eq!(first.semantic_key().unwrap(), second.semantic_key().unwrap());
+
+        let decoded = roundtrip(&first);
+        let hints = decoded.loop_pipeline_stages().collect::<Vec<_>>();
+        let [(left, one), (right, three)] = hints[..] else { panic!("expected two loop hints") };
+        assert!(left < right);
+        assert_eq!((one.get(), three.get()), (1, 3));
+        assert_eq!(second.loop_pipeline_stages().collect::<Vec<_>>(), [(left, three), (right, one)]);
+    }
+
+    #[test]
     fn test_kernel_definition_serialize() {
         let definition = literal_definition(Array::scalar(-0.0f32).unwrap());
         let source = definition.to_source().unwrap();
@@ -2391,6 +2442,13 @@ mod tests {
             decoded.body().entry_region().instructions()[0].provenance(),
             definition.body().entry_region().instructions()[0].provenance(),
         );
+
+        // Version 1 used the same JSON record for a loop without a pipeline hint.
+        let mut legacy = serde_json::to_value(&definition).unwrap();
+        legacy["version"] = json!(1);
+        let restored = serde_json::from_value::<KernelDefinition>(legacy).unwrap();
+        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+        assert_eq!(restored.to_source().unwrap().version(), 2);
     }
 
     #[test]

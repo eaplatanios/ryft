@@ -322,7 +322,8 @@ impl KernelCodeGenerator {
         scope: &mut Scope,
     ) -> syn::Result<TokenStream> {
         let kernels = &self.kernels;
-        let Some(attribute) = loop_expression.attrs.first() else {
+        let attributes = &loop_expression.attrs;
+        let Some(attribute) = attributes.iter().find(|attribute| attribute.path().is_ident("bound")) else {
             return Err(syn::Error::new_spanned(
                 loop_expression.while_token,
                 "kernel `while` loops require `#[bound(...)]`",
@@ -338,6 +339,13 @@ impl KernelCodeGenerator {
         }
 
         let bound = self.generate_size(&attribute.parse_args()?, Some(scope))?;
+        let stages = if let Some(pipeline) = attributes.iter().find(|attr| attr.path().is_ident("pipeline")) {
+            let stages = self.generate_size(&PipelineArguments::parse_stages(pipeline)?, Some(scope))?;
+            quote!(::core::option::Option::Some(#stages))
+        } else {
+            quote!(::core::option::Option::None)
+        };
+
         let mut region = scope.region();
         let predicate = self.generate_value(&loop_expression.cond, &region)?;
         let body = self.generate_statements(&loop_expression.body.stmts, &mut region)?;
@@ -355,6 +363,7 @@ impl KernelCodeGenerator {
                 #kernels::KernelContextExtension::while_loop(
                     &__kernel_context,
                     #bound,
+                    #stages,
                     ::std::vec![#(#names.clone()),*],
                     |__kernel_context, __kernel_values| {
                         #initialization
@@ -931,6 +940,7 @@ mod tests {
                     kernels::KernelContextExtension::while_loop(
                         &__kernel_context,
                         LIMIT,
+                        ::core::option::Option::None,
                         ::std::vec![left.clone(), indices.clone(), accumulator.clone()],
                         |__kernel_context, __kernel_values| {
                             #initialization
@@ -960,7 +970,22 @@ mod tests {
         assert_eq!(error(parse_quote!(while true {})), "kernel `while` loops require `#[bound(...)]`");
         assert_eq!(
             error(parse_quote! {
+                #[pipeline(stages = 2)]
+                while true {}
+            }),
+            "kernel `while` loops require `#[bound(...)]`",
+        );
+        assert_eq!(
+            error(parse_quote! {
                 #[bound(accumulator)]
+                while true {}
+            }),
+            "staged kernel binding cannot be used as static shape metadata",
+        );
+        assert_eq!(
+            error(parse_quote! {
+                #[bound(2)]
+                #[pipeline(stages = accumulator)]
                 while true {}
             }),
             "staged kernel binding cannot be used as static shape metadata",

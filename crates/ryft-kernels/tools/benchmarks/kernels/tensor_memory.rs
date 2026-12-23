@@ -380,6 +380,7 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
         let state = vec![context.scalar::<i64>(0)?, limit.read()?, accumulator, operand, first.clone(), second.clone()];
         let results = context.while_loop(
             LOOP_ITERATIONS,
+            None,
             state,
             |_, state| state[0].less_than(&state[1]),
             |body, mut state| {

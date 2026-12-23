@@ -25,9 +25,9 @@
 //! instructions with the same name may have different source locations.
 //!
 //! To identify reusable artifacts, execution integrations combine [`KernelDefinition::semantic_key`],
-//! [`KernelCompilerConfiguration::configuration_key`] and their own execution requirements. A compiler can include the
-//! digest computed by [`sources_sha256!`] in its configuration key to invalidate cached artifacts when its lowering
-//! changes.
+//! [`KernelDefinition::loop_pipeline_stages`], [`KernelCompilerConfiguration::configuration_key`] and their own
+//! execution requirements. A compiler can include the digest computed by [`sources_sha256!`] in its configuration
+//! key to invalidate cached artifacts when its lowering changes.
 //!
 //! [`VerifiedKernel::compile`] delegates to [`KernelCompiler::compile`], which checks admission as part of compilation.
 //! This lets a compiler reuse the plan it builds during admission. Callers that bypass the cache can compile directly
@@ -54,9 +54,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex, Atom,
-    ComparisonDirection, Concretizable, DataType, EffectClass, EffectClasses, Effects, EffectsSummary, InstructionId,
-    ProgramError, Provenance, Typed, ValueId,
+    ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayReferenceTransform,
+    ArrayReferenceTransformIndex, Atom, ComparisonDirection, Concretizable, DataType, EffectClass, EffectClasses,
+    Effects, EffectsSummary, Instruction, InstructionId, ProgramError, Provenance, Typed, ValueId,
 };
 use ryft_macros::sources_sha256;
 
@@ -144,9 +144,9 @@ impl<E: std::error::Error> KernelCompilationError<E> {
     }
 }
 
-/// Identifies a rejected instruction in the submitted kernel body. Its [provenance](Provenance) can include the outer
-/// call sites of an inline helper or several origins fused by a transformation. These details belong to diagnostics
-/// only. They never participate in a kernel's [semantic key](KernelDefinition::semantic_key).
+/// Identifies an instruction in the submitted kernel body. Its [provenance](Provenance) can include the outer
+/// call sites of an inline helper or several origins fused by a transformation. These details appear in compiler
+/// reports and diagnostics. They never participate in a kernel's [semantic key](KernelDefinition::semantic_key).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelInstructionLocation {
     /// Region and position within the region.
@@ -157,7 +157,7 @@ pub struct KernelInstructionLocation {
 }
 
 impl KernelInstructionLocation {
-    /// Records the identity and provenance of the instruction that failed validation or lowering.
+    /// Records the identity and provenance of an instruction for a compiler report or diagnostic.
     #[inline]
     pub fn new(instruction: InstructionId, provenance: Provenance) -> Self {
         Self { instruction, provenance }
@@ -224,12 +224,13 @@ impl KernelSchedule {
         }
     }
 
-    /// Requests a non-zero pipeline stage count without changing the semantic definition.
+    /// Requests a non-zero pipeline stage count for the kernel. Compilers that support a
+    /// [loop's own stage count](ryft_core::WhileOperation::pipeline_stages) use it in preference to this default.
     pub const fn with_pipeline_stages(self, stages: NonZeroUsize) -> Self {
         Self { pipeline_stages: Some(stages), ..self }
     }
 
-    /// Returns this schedule without an explicit pipeline stage count, leaving the choice to the compiler.
+    /// Removes the kernel's default pipeline stage count. Explicit hints on individual loops remain in the body.
     pub const fn without_pipeline_stages(self) -> Self {
         Self { pipeline_stages: None, ..self }
     }
@@ -425,7 +426,8 @@ impl KernelCompilerReport {
     /// Records the Application Binary Interface (ABI) layout and element precision for each input and result of a
     /// compiler requiring contiguous row-major buffers. Records dot precision, accumulation type and compiler-specific
     /// instruction decisions in body traversal order, including nested regions. The compiler can omit operations with
-    /// no special handling.
+    /// no special handling. Returning [`None`] for a loop with an explicit
+    /// [pipeline hint](ryft_core::WhileOperation::pipeline_stages) reports that hint as [`KernelSetting::Ignored`].
     pub fn with_dense_body<Extension: KernelExtension>(
         mut self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -447,9 +449,9 @@ impl KernelCompilerReport {
         }
 
         let body = kernel.definition().body().entry_region_ref();
-        for (index, (id, operation)) in body.instructions_in_closure().enumerate() {
-            let operation = operation.operation();
-            let choice = instruction(id, operation);
+        for (index, (id, current)) in body.instructions_in_closure().enumerate() {
+            let operation = current.operation();
+            let choice = instruction(id, operation).or_else(|| ignored_loop_pipeline(id, current));
             if let Some(choice) = &choice {
                 self.settings.insert(format!("instruction[{index}]"), choice.clone());
             }
@@ -476,6 +478,23 @@ impl KernelCompilerReport {
             self.settings.insert(format!("precision[{index}]"), setting);
         }
 
+        self
+    }
+
+    /// Reports every explicit [loop pipeline hint](ryft_core::WhileOperation::pipeline_stages) as
+    /// [`KernelSetting::Ignored`] at its [instruction location](KernelInstructionLocation). Use this when the
+    /// compiler bypasses the body, e.g., for a precompiled kernel. [`Self::with_dense_body`] already records
+    /// ignored hints for loops with no compiler decision.
+    pub fn with_ignored_loop_pipelines<Extension: KernelExtension>(
+        mut self,
+        kernel: &VerifiedKernel<'_, Extension>,
+    ) -> Self {
+        let body = kernel.definition().body().entry_region_ref();
+        for (index, (id, instruction)) in body.instructions_in_closure().enumerate() {
+            if let Some(setting) = ignored_loop_pipeline(id, instruction) {
+                self.settings.insert(format!("instruction[{index}]"), setting);
+            }
+        }
         self
     }
 
@@ -516,7 +535,7 @@ impl KernelCompilerReport {
 
     /// Returns decisions by name. Schedule names match the [`KernelSchedule`] accessors. Other names belong to the
     /// compiler. [`Self::with_dense_body`] uses `layout[i]` and `element_type[i]` for ABI slots and `precision[i]` and
-    /// `instruction[i]` for body instructions.
+    /// `instruction[i]` for body instructions. [`Self::with_ignored_loop_pipelines`] uses the same instruction keys.
     #[inline]
     pub fn settings(&self) -> &BTreeMap<String, KernelSetting> {
         &self.settings
@@ -741,6 +760,22 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// perform the comparison. Returns [`None`] for other instructions or when this cannot be proved. Include
     /// [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this result.
     pub fn counted_loop(&self, instruction: InstructionId) -> Option<(usize, Range<usize>)> {
+        let (position, range, runtime) = self.loop_bounds(instruction)?;
+        let program = self.definition.body();
+        let input = program.instruction(instruction).ok()?.inputs()[position];
+        let r#type = program.region(instruction.region()).ok()?.atoms()[input.index()].r#type();
+        (runtime.is_none() && r#type.as_array_type().ok()?.data_type() == DataType::I64).then_some((position, range))
+    }
+
+    /// Returns the counter position, its bounded range and the optional position of an invariant limit in the loop
+    /// state. With a runtime limit, the range starts at zero and ends at the smaller of the bound and the largest
+    /// counter value. Clamp the limit to that interval to obtain the actual exclusive end, including for negative
+    /// limits. Without a runtime limit the range is exact.
+    ///
+    /// Accepts the same predicate and increment as [`Self::counted_loop`] on scalar `I64` and `U32` counters. A `U32`
+    /// counter must start at zero. Compilers can omit the condition but must preserve all body effects and final
+    /// carries. Include [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this result.
+    pub fn loop_bounds(&self, instruction: InstructionId) -> Option<(usize, Range<usize>, Option<usize>)> {
         let program = self.definition.body();
         let parent = instruction.region();
         let instruction = program.instruction(instruction).ok()?;
@@ -772,7 +807,7 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
                 }
             };
 
-            if array.r#type().data_type() != DataType::I64 || array.r#type().rank() != 0 {
+            if array.r#type().rank() != 0 {
                 return None;
             }
             array.concretize().ok()
@@ -791,11 +826,19 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
         // A bounded while loop can capture references or other values before its induction variable.
         let position = condition.input_ids().iter().position(|input| input == index)?;
 
+        let r#type = condition.atoms()[index.index()].r#type();
+        let data_type = r#type.as_array_type().ok()?.data_type();
+        let maximum = match data_type {
+            DataType::I64 => i64::MAX as usize,
+            DataType::U32 => u32::MAX as usize,
+            _ => return None,
+        };
+
         // A compiler can omit the entire predicate. Even an unused instruction might trap, so accept only the
         // comparison and the instruction for the limit when it is not already a constant atom.
-        let limit = ValueId::new(condition.id(), *limit);
-        let limit_instructions = usize::from(condition.atoms()[limit.atom().index()].is_variable());
-        if condition.instructions().len() != 1 + limit_instructions {
+        let runtime = condition.input_ids().iter().position(|input| input == limit);
+        let literal = runtime.is_none() && condition.atoms()[limit.index()].is_variable();
+        if condition.instructions().len() != 1 + usize::from(literal) {
             return None;
         }
 
@@ -810,12 +853,23 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
         }
 
         let start = constant(ValueId::new(parent, *instruction.inputs().get(position)?))?;
-        let limit = constant(limit)?;
+        if start != 0 && (runtime.is_some() || data_type == DataType::U32) {
+            return None;
+        }
 
-        // Clip the trip count before adding it. Even the last increment then fits the signed index domain.
-        let count = limit.saturating_sub(start).min(operation.iteration_bound()?);
+        let bound = operation.iteration_bound()?;
+        if let Some(limit) = runtime {
+            if body.input_ids()[limit] != body.output_ids()[limit] {
+                return None;
+            }
 
-        Some((position, start..start + count))
+            return Some((position, 0..bound.min(maximum), Some(limit)));
+        }
+
+        // Clip the trip count before adding it. Even the last increment then fits the counter's type.
+        let limit = constant(ValueId::new(condition.id(), *limit))?;
+        let count = limit.saturating_sub(start).min(bound);
+        Some((position, start..start + count, None))
     }
 
     /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
@@ -871,9 +925,10 @@ pub trait KernelCompilerConfiguration {
     /// or compilation.
     ///
     /// After [admission](KernelCompiler::admit), combine this key with the kernel's
-    /// [semantic key](KernelDefinition::semantic_key) and the execution environment's ABI and plugin requirements when
-    /// looking up a compiled artifact. Different configurations can generate equivalent code for a particular body. To
-    /// compare tuning candidates, pass the result of [`Self::code_generation_key`] to
+    /// [semantic key](KernelDefinition::semantic_key), [loop hints](KernelDefinition::loop_pipeline_stages) and the
+    /// execution environment's ABI and plugin requirements when looking up a compiled artifact. Different
+    /// configurations can generate equivalent code for a particular body. To compare tuning candidates, pass the
+    /// result of [`Self::code_generation_key`] to
     /// [`KernelCompilerReport::tuning_key`] for the same request.
     ///
     /// # Errors
@@ -945,8 +1000,9 @@ pub trait KernelCompiler<Extension: KernelExtension = NoKernelExtension>: Kernel
     /// Ready artifact or deferred compiler input, along with its physical argument mapping.
     type Output;
 
-    /// Describes how this compiler handles requested settings without emitting code. The default reports no guarantees.
-    /// Call [`KernelCompilerReport::require_applied`] for mandatory settings and [`Self::admit`] for semantic, target
+    /// Describes how this compiler handles requested settings without emitting code. The default marks schedule
+    /// requests and explicit loop pipeline hints as [`KernelSetting::Unreported`]. Call
+    /// [`KernelCompilerReport::require_applied`] for mandatory settings and [`Self::admit`] for semantic, target
     /// and installation checks.
     fn report(
         &self,
@@ -955,8 +1011,9 @@ pub trait KernelCompiler<Extension: KernelExtension = NoKernelExtension>: Kernel
         options: &Self::Options,
         schedule: &KernelSchedule,
     ) -> KernelCompilerReport {
-        let _ = (kernel, target, options);
-        let mut report = KernelCompilerReport::new(*schedule, KernelSchedule::new());
+        let _ = (target, options);
+        let mut report =
+            KernelCompilerReport::new(*schedule, KernelSchedule::new()).with_ignored_loop_pipelines(kernel);
 
         for setting in report.settings.values_mut() {
             if let KernelSetting::Ignored(requested) = setting {
@@ -1001,6 +1058,18 @@ pub trait KernelCompiler<Extension: KernelExtension = NoKernelExtension>: Kernel
     ) -> Result<Self::Output, KernelCompilationError<Self::Error>>;
 }
 
+/// A loop without its own hint leaves the decision to the kernel schedule.
+fn ignored_loop_pipeline<Extension: KernelExtension>(
+    id: InstructionId,
+    instruction: &Instruction<KernelOperation<Extension>>,
+) -> Option<KernelSetting> {
+    let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else { return None };
+    let stages = operation.pipeline_stages()?;
+    let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
+    let unit = if stages == NonZeroUsize::MIN { "stage" } else { "stages" };
+    Some(KernelSetting::Ignored(format!("{stages} pipeline {unit} at {location}")))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1016,6 +1085,7 @@ mod tests {
         AddOperation, Array, ArrayIrType, ArrayType, AssertOperation, CompareOperation, Context, PrintOperation,
         ProgramError, ProvenanceScope, ReferenceRead, ReferenceRoot, ReferenceView, ReferenceWrite, RegionId,
     };
+    use ryft_macros::kernel;
 
     use crate::authoring::{KernelContextExtension, KernelReferenceTarget, MappingExpression, ParameterWindow};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelError, KernelParameter};
@@ -1108,6 +1178,38 @@ mod tests {
             Ok(())
         })
         .unwrap()
+    }
+
+    /// Only the inner loop requests a pipeline. Its report key counts instructions across region boundaries.
+    fn nested_loops() -> (KernelDefinition, String, KernelInstructionLocation) {
+        #[kernel(crate = "crate")]
+        fn count(#[output(data_type = U32, shape = [])] output: &mut Array) {
+            let mut total = 0u32;
+
+            #[bound(2)]
+            while true {
+                #[bound(4)]
+                #[pipeline(stages = 3)]
+                while true {
+                    total += 1u32;
+                }
+            }
+
+            output.store(total);
+        }
+
+        let definition = count::definition().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let (index, (id, instruction)) = entry
+            .instructions_in_closure()
+            .enumerate()
+            .find(|(_, (id, instruction))| {
+                id.region() != entry.id()
+                    && matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            })
+            .unwrap();
+        let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
+        (definition, format!("instruction[{index}]"), location)
     }
 
     /// The start `i * (1 - i)` is zero at both grid points. Enumeration verifies the windows, but the inferred bounds
@@ -1427,6 +1529,28 @@ mod tests {
             KernelCompilerReport::default(),
             KernelCompilerReport::new(KernelSchedule::new(), KernelSchedule::new())
         );
+    }
+
+    #[test]
+    fn test_kernel_compiler_report_with_dense_body() {
+        let (definition, key, location) = nested_loops();
+        let kernel = definition.verify().unwrap();
+        let report = KernelCompilerReport::default().with_dense_body(&kernel, |_, _| None);
+        assert_eq!(report.settings()[&key], KernelSetting::Ignored(format!("3 pipeline stages at {location}")));
+
+        let applied = KernelSetting::Applied("3".into());
+        let report = KernelCompilerReport::default()
+            .with_dense_body(&kernel, |id, _| (id == location.instruction()).then(|| applied.clone()));
+        assert_eq!(report.settings()[&key], applied);
+    }
+
+    #[test]
+    fn test_kernel_compiler_report_with_ignored_loop_pipelines() {
+        let (definition, key, location) = nested_loops();
+        let kernel = definition.verify().unwrap();
+        let report = KernelCompilerReport::default().with_ignored_loop_pipelines(&kernel);
+        let ignored = KernelSetting::Ignored(format!("3 pipeline stages at {location}"));
+        assert_eq!(report.settings(), &BTreeMap::from([(key, ignored)]));
     }
 
     #[test]
@@ -1940,6 +2064,7 @@ mod tests {
                 };
                 let values = context.while_loop(
                     3,
+                    None,
                     vec![references[0].read()?, initial],
                     |condition, inputs| {
                         let limit = condition.lift(ArrayIrValue::Array(Array::scalar(limit)?))?;
@@ -1995,6 +2120,49 @@ mod tests {
     }
 
     #[test]
+    fn test_verified_kernel_loop_bounds() {
+        // Only the first limit remains unchanged. The second predicate must still run after every increment.
+        #[kernel(crate = "crate")]
+        fn count(
+            #[input(data_type = U32, rank = 0)] length: &Array,
+            #[output(data_type = U32, shape = [])] output: &mut Array,
+        ) {
+            let mut limit = length.load();
+            let mut first = 0u32;
+            #[bound(7)]
+            while first < limit {
+                first += 1u32;
+            }
+
+            let mut second = 0u32;
+            #[bound(5)]
+            while second < limit {
+                second += 1u32;
+                limit = second;
+            }
+
+            output.store(first + second);
+        }
+
+        let definition = count::definition(&ArrayType::scalar(DataType::U32)).unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let loops = entry
+            .instructions_in_closure()
+            .filter(|(_, instruction)| {
+                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            })
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(loops.len(), 2);
+        let (counter, range, limit) = kernel.loop_bounds(loops[0]).unwrap();
+        assert_eq!(range, 0..7);
+        assert_ne!(counter, limit.unwrap());
+        assert_eq!(kernel.counted_loop(loops[0]), None);
+        assert_eq!(kernel.loop_bounds(loops[1]), None);
+    }
+
+    #[test]
     fn test_verified_kernel_compile() {
         let definition = copy_definition();
         let verified = definition.verify().unwrap();
@@ -2038,7 +2206,7 @@ mod tests {
 
     #[test]
     fn test_kernel_compiler_report() {
-        let definition = copy_definition();
+        let (definition, key, location) = nested_loops();
         let kernel = definition.verify().unwrap();
         let compiler = Compiler::default();
         let report = compiler.report(&kernel, &true, &1, &SCHEDULE);
@@ -2046,6 +2214,7 @@ mod tests {
         assert_eq!(report.requested_schedule(), SCHEDULE);
         assert_eq!(report.effective_schedule(), KernelSchedule::new());
         assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Unreported("2".into()));
+        assert_eq!(report.settings()[&key], KernelSetting::Unreported(format!("3 pipeline stages at {location}")));
         assert_eq!(report.settings()["producer_warps"], KernelSetting::Unreported("1".into()));
         assert_eq!(report.settings()["persistent_workers"], KernelSetting::Unreported("4".into()));
         assert!(report.require_applied("pipeline_stages").is_err());

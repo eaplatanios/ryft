@@ -703,6 +703,11 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// predicate evaluation. A false initial predicate runs the body zero times. If the static bound could be zero, guard
 /// the loop with a `#[specialize]` condition. An empty range remains valid in a `for` loop.
 ///
+/// Add `#[pipeline(stages = N)]` before or after `#[bound(limit)]` to override the kernel's pipeline stage count
+/// for this loop. Use a positive [static size](#shape-metadata) such as `3` or a `usize` const parameter. One stage
+/// disables prefetching across iterations. The interpreter and compilers without support for this hint ignore it. The
+/// positional limit, `window` and `results` options belong to [tile pipelines](#static-control-flow) on `for` loops.
+///
 /// The predicate and body trace once in separate regions. Loop state must preserve its types and reference identities
 /// across iterations. Initialize any required output outside the loop because the predicate may be `false` immediately.
 /// Complete each asynchronous copy in its original region. Labels, `while let`, `break`, `continue` and `return` are

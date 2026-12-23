@@ -65,7 +65,8 @@ use ryft_pjrt::Execution;
 use crate::kernels::execution::BoundKernel;
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, kernel_program};
 use crate::kernels::{
-    KernelCallError, validate_kernel_effects, validate_kernel_input_placements, validate_kernel_input_sharding,
+    KernelCallError, loop_configuration, validate_kernel_effects, validate_kernel_input_placements,
+    validate_kernel_input_sharding,
 };
 use crate::{
     Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, KernelRuntime, RuntimeRequirement, Session,
@@ -155,7 +156,7 @@ pub struct KernelCompilationReport {
     /// SHA-256 of the canonical semantic identity.
     semantic_digest: String,
 
-    /// SHA-256 of the identity of the selected compiler, target, options, and custom call adapter.
+    /// SHA-256 of the selected compiler, target, options, custom call adapter, and loop pipeline hints.
     configuration_digest: String,
 
     /// Requested and effective settings recorded by the kernel compiler.
@@ -181,7 +182,7 @@ impl KernelCompilationReport {
         &self.semantic_digest
     }
 
-    /// Returns the SHA-256 of the identity of the selected compiler, target, options, and custom call adapter.
+    /// Returns the SHA-256 of the selected compiler, target, options, custom call adapter, and loop pipeline hints.
     #[inline]
     pub fn configuration_digest(&self) -> &str {
         &self.configuration_digest
@@ -376,7 +377,7 @@ impl CompiledKernel {
             return Err(CompiledKernelError::Invalid { message: "source semantic identity mismatch".to_owned() });
         }
 
-        if manifest.report.configuration_digest != hex::encode(Sha256::digest(&manifest.configuration)) {
+        if manifest.report.configuration_digest != Self::configuration_digest(&definition, &manifest.configuration) {
             return Err(CompiledKernelError::Invalid { message: "report configuration identity mismatch".to_owned() });
         }
 
@@ -396,6 +397,12 @@ impl CompiledKernel {
             .semantic_key()
             .map_err(|error| CompiledKernelError::Invalid { message: error.to_string() })?;
         Ok(hex::encode(Sha256::digest(key)))
+    }
+
+    /// Includes source-level pipeline hints after the selected binding's length-prefixed configuration.
+    fn configuration_digest(definition: &KernelDefinition, configuration: &[u8]) -> String {
+        let hash = Sha256::new().chain_update(configuration).chain_update(loop_configuration(definition));
+        hex::encode(hash.finalize())
     }
 
     /// Computes the checksum of the section lengths and contents. The header must be complete. The magic bytes are
@@ -559,7 +566,7 @@ impl Session {
 
         let report = KernelCompilationReport {
             semantic_digest: semantic_digest.clone(),
-            configuration_digest: hex::encode(Sha256::digest(&configuration)),
+            configuration_digest: CompiledKernel::configuration_digest(definition, &configuration),
             compiler_report,
             provenance,
             lowering_duration,
@@ -678,10 +685,18 @@ impl Session {
             }
         }
 
+        let manifest = &kernel.manifest;
+        let loops = loop_configuration(&kernel.definition);
+        let identity = if loops.is_empty() {
+            serde_json::to_vec(&(&manifest.semantic_digest, &manifest.configuration))?
+        } else {
+            serde_json::to_vec(&(&manifest.semantic_digest, &manifest.configuration, loops))?
+        };
+
         Ok(LoadedKernel {
             session: self.clone(),
             program: Arc::new(program),
-            identity: serde_json::to_vec(&(&kernel.manifest.semantic_digest, &kernel.manifest.configuration))?,
+            identity,
             execution: kernel.manifest.execution.clone(),
             effects: kernel.effects,
         })
@@ -841,7 +856,7 @@ pub(super) mod tests {
     };
     use ryft_pjrt::{Client, Error as PjrtError};
 
-    use crate::kernels::tests::{binding, cpu_binding, definition, mapping_assertion_definition};
+    use crate::kernels::tests::{binding, cpu_binding, definition, loop_definition, mapping_assertion_definition};
     use crate::kernels::unbound_kernel_axis_message;
     use crate::sessions::tests::{replicated_vector_type, two_device_mesh};
     use crate::tests::{
@@ -992,7 +1007,7 @@ pub(super) mod tests {
     fn report_for(definition: &KernelDefinition, configuration: &[u8]) -> KernelCompilationReport {
         KernelCompilationReport {
             semantic_digest: CompiledKernel::digest(definition).unwrap(),
-            configuration_digest: hex::encode(Sha256::digest(configuration)),
+            configuration_digest: CompiledKernel::configuration_digest(definition, configuration),
             compiler_report: KernelCompilerReport::default(),
             provenance: Vec::new(),
             lowering_duration: Duration::from_millis(1),
@@ -1449,10 +1464,9 @@ pub(super) mod tests {
             Err(CompiledKernelError::Invalid { message }) if message == "source semantic identity mismatch",
         ));
 
-        // A mismatched report configuration digest is rejected even when the semantic digests match the source.
-        let mut configuration_mismatch = compiled_kernel(definition());
-        configuration_mismatch.manifest.report.configuration_digest =
-            "different report configuration identity".to_owned();
+        // Changing a loop hint invalidates the report configuration even though the semantic digests still match.
+        let mut configuration_mismatch = compiled_kernel(loop_definition::<1>());
+        configuration_mismatch.source = serde_json::to_vec(&loop_definition::<3>()).unwrap();
         assert!(matches!(
             CompiledKernel::deserialize(&configuration_mismatch.serialize().unwrap(), 1),
             Err(CompiledKernelError::Invalid { message }) if message == "report configuration identity mismatch",

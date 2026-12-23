@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- The compiler report now lists each loop's explicit pipeline hint as `Ignored`. Triton still uses the kernel's
+  pipeline stage count.
+
 ## [0.0.1] - 2026-12-21
 
 ### Added

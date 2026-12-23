@@ -499,8 +499,10 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
   first immutable `let` binding. Its initializer uses the current tiles. The rest of the body consumes results in order.
 - Use `#[pipeline(4096, window = 4, stages = 2)]` for longer sequences. The body receives an absolute staged `I64` index
   and a loaded tile. Each window rotates two buffers and drains its copies before the next window. Only one complete
-  window and any shorter final window count toward the unrolling limit. Both settings are positive static integers. The
-  default is two buffers, including when you omit `window`.
+  window and any shorter final window count toward the unrolling limit. Both settings are positive static integers.
+  The default is two buffers, including when you omit `window`.
+- On a bounded `while` loop, put `#[pipeline(stages = 3)]` before or after `#[bound(limit)]` to request three stages
+  for that loop. Use `stages = 1` to disable prefetching across iterations. Other loops keep the kernel's default.
 
 #### Axes and Grids
 

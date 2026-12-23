@@ -133,6 +133,25 @@ Their writes never overlap, so they can run in parallel, and together they cover
 examine all three grid points. A kernel compiler would take the same verified definition and produce device code
 instead. The interpreter is the reference its results are compared against.
 
+### Prefetching Tiles in a Bounded Loop
+
+Suppose a `while` loop reads one tile per iteration. A GPU can start loading the next tile while it computes with the
+current one. Put `#[bound(64)]` and `#[pipeline(stages = 3)]` above `while index < count` in either order. The bound
+limits the loop to 64 iterations. Three stages let the compiler load up to two tiles ahead. If `count` is zero and
+`index` starts at zero, the loop reads no tiles.
+
+Choose a positive static size for `stages`, such as a `usize` const parameter. The hint overrides the
+[`KernelSchedule`](../api/ryft_kernels/compilation/struct.KernelSchedule.html) default for that loop alone. If a second
+loop uses larger tiles, give it `#[pipeline(stages = 1)]` to disable prefetching across iterations. The interpreter and
+compilers without support for the hint ignore it.
+
+On [Mosaic GPU](mosaic-gpu.md#prefetching-tiles-across-iterations), an explicit request for multiple stages produces an
+error at a load that cannot run ahead, for example if its index depends on the running sum. Omit the attribute to let
+the compiler prefetch eligible loads and report which loads it left in place.
+
+[Triton](triton.md#pipeline-stages-per-loop) accepts one to eight stages for counted loops. An explicit hint can
+enable prefetching of loads that do not feed a dot product, even if the requested count matches the kernel default.
+
 ## Breaking a Mapping
 
 The next program changes the output annotation from `boundary = masked` to `boundary = in_bounds`. That policy promises

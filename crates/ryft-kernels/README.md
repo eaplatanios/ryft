@@ -1025,10 +1025,13 @@ needed, but the loop reaches its bound and returns three without testing the pre
 capacity before processing real data and ensure the token offsets fit in `U32`. Initialize any required outputs even
 when the body never runs. A copy started in a loop body must finish in that body.
 
-For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, initial state and two
-closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same
-order. Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type, and
-each reference must still identify the same allocation.
+For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, an optional pipeline depth,
+the initial state and two closures. Pass `None` to inherit the kernel schedule or `Some(stages)` to override it for
+this loop. One stage disables lookahead.
+
+Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same order.
+Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type, and each
+reference must still identify the same allocation.
 
 ### Accumulating Matrix Products
 
