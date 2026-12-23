@@ -158,6 +158,93 @@ The planner groups rows of similar cost into the same step, because devices wait
 earlier run. Call `with_order` on the first two planners to shuffle the examples. Pass `Remainder::Drop` to leave out
 the examples that do not fill the last batch, or `Remainder::Pad` to keep them in a batch with empty rows.
 
+## Loading Batches
+
+A `DataLoader` loads the examples of the planned batches on worker threads. You pass it a function that combines the
+examples of one row. The following example pads each row to four tokens and continues a run after its first step:
+
+```rust
+use ryft_datasets::{DataLoader, DatasetError, FixedPlanner, Remainder};
+
+fn loader() -> Result<DataLoader<Vec<u32>>, DatasetError> {
+    let examples = vec![vec![1, 2], vec![3], vec![4, 5, 6], vec![7], vec![8, 9]];
+    let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad)?;
+    DataLoader::new(examples, planner, |_, examples| {
+        let mut tokens = examples.concat();
+        tokens.resize(4, 0);
+        Ok(tokens)
+    })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut training = loader()?;
+    let batch = training.next().transpose()?.ok_or("there are no batches")?;
+    assert_eq!(batch.value(), &[[1, 2, 0, 0], [3, 0, 0, 0]]);
+
+    let mut resumed = loader()?;
+    resumed.restore(training.state().clone())?;
+    let batches = resumed.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(batches[0].value(), &[[4, 5, 6, 0], [7, 0, 0, 0]]);
+    assert_eq!(batches[1].value(), &[[8, 9, 0, 0], [0, 0, 0, 0]]);
+
+    Ok(())
+}
+```
+
+Five examples do not fill three batches of two rows. `Remainder::Pad` therefore adds a row without examples, for which
+the function returns only padding. Replace it with `Remainder::Drop` and the last batch disappears.
+
+The state describes the last batch that you received, even if the loader is already working on later ones. You can
+serialize it, and the `checkpoints` feature lets `ryft-checkpoints` save it with the rest of the training state.
+Restoring fails if the planner has changed. Call `with_key` with the version of your data to detect other changes.
+
+The loader stops after one epoch unless you call `with_epoch_count`. By default, it works on two batches ahead of the
+current one and uses a thread for each processor. `wait_time` returns the time that your loop has spent waiting for
+batches. If it keeps growing, try `with_worker_count` or `with_prefetch_count`.
+
+## Placing Batches on Devices
+
+Enable the `xla` feature to receive each batch as global arrays on the devices of a mesh. The following example also
+needs the `ryft` crate. It splits the four rows of a batch between two simulated CPU devices:
+
+```rust
+use ryft::pjrt::{ClientOptions, CpuClientOptions};
+use ryft::xla::{Platform, Session};
+use ryft::{Array, MeshAxis, MeshAxisType};
+use ryft_datasets::{DataLoader, DatasetError, FixedPlanner, PlacedDataLoader, Remainder};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+    let session = Session::builder().platform(Platform::Cpu).client_options(ClientOptions::CPU(options)).build()?;
+    let mesh = session.mesh([MeshAxis::new("data", 2, MeshAxisType::Auto)?])?;
+
+    let examples = vec![1f32, 2.0, 3.0, 4.0];
+    let planner = FixedPlanner::new(&examples, 1, 4, Remainder::Pad)?;
+    let loader = DataLoader::new(examples, planner, |_, examples| {
+        let inputs = Array::vector(vec![examples[0], -examples[0]]).map_err(DatasetError::custom)?;
+        let target = Array::scalar(2.0 * examples[0]).map_err(DatasetError::custom)?;
+        Ok((inputs, target))
+    })?;
+
+    let mut loader = PlacedDataLoader::new(loader, &session, mesh, "data")?;
+    let batch = loader.next().transpose()?.ok_or("there are no batches")?;
+    let (inputs, targets) = batch.into_value();
+    assert_eq!(inputs.copy_to_host()?, Array::matrix(4, 2, vec![1f32, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0])?);
+    assert_eq!(targets.copy_to_host()?, Array::vector(vec![2f32, 4.0, 6.0, 8.0])?);
+
+    Ok(())
+}
+```
+
+The function returns the host arrays of one row. They can form any `Parameterized` structure, such as the pair above,
+and each batch has the same structure. The rows become the leading dimension of its arrays. A thread uploads the next
+batch while your training step runs.
+
+In a distributed run, create the same loader on every process. Each of them loads only the rows of its own devices.
+Before the first batch, the processes compare their planners and positions through the distributed runtime of the
+session, and all of them return an error if there is a difference. The state does not depend on the number of processes,
+so a run can continue with more or fewer of them.
+
 ## Reusing Statistics
 
 The file belongs to the key and to the number of examples that you pass to `ExampleStatistics::load_or_compute`. The key

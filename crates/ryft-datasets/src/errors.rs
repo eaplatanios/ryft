@@ -7,8 +7,9 @@ use ryft_core::FileSystemError;
 
 /// A failure while opening a dataset, reading its examples or running a caller's function on them.
 ///
-/// [`Self::Example`] adds the index of an example to the failure that it caused. A panic in a caller's function
-/// on a worker thread becomes [`Self::WorkerPanicked`].
+/// [`Self::Example`] adds the index of an example to the failure that it caused. [`Self::Row`] adds the position of a
+/// row in a batch, and its source is a [`Self::Example`] if one of the examples in the row could not be loaded. A panic
+/// in a caller's function on a worker thread becomes [`Self::WorkerPanicked`].
 ///
 /// Datasets and functions defined outside this crate can preserve a typed cause with [`Self::custom`]. Two
 /// [`Self::Custom`] errors compare equal only when they share the same payload, as they do after cloning.
@@ -23,6 +24,18 @@ pub enum DatasetError {
     #[error("failed to process example {index}: {source}")]
     Example {
         index: usize,
+
+        #[source]
+        source: Box<Self>,
+    },
+
+    #[error("failed to prepare row {row} at step {step} of epoch {epoch}: {source}")]
+    Row {
+        epoch: u64,
+
+        step: usize,
+
+        row: usize,
 
         #[source]
         source: Box<Self>,
@@ -99,6 +112,12 @@ mod tests {
         let error = DatasetError::Example { index: 3, source: Box::new(error) };
         assert_eq!(error.to_string(), "failed to process example 3: unknown role `narrator`");
         assert_eq!(error.source().unwrap().to_string(), "unknown role `narrator`");
+
+        let error = DatasetError::Row { epoch: 2, step: 5, row: 1, source: Box::new(error) };
+        assert_eq!(
+            error.to_string(),
+            "failed to prepare row 1 at step 5 of epoch 2: failed to process example 3: unknown role `narrator`",
+        );
     }
 
     #[test]

@@ -73,6 +73,18 @@
 //! into rows with fixed capacities and balances the cost of the rows in a step. Refer to the documentation of the
 //! [`planners`] module for more information.
 //!
+//! # Loading Batches
+//!
+//! A [`DataLoader`] loads the examples of the planned batches on worker threads and combines those of each row. It
+//! yields the batches in order and loads the next ones ahead of time. Its [state](DataLoader::state) is small and
+//! continues a run after any step. Refer to the documentation of the [`loaders`] module for more information.
+//!
+//! Two features connect the loader to the rest of Ryft:
+//!
+//!   - `xla` adds `PlacedDataLoader`, which places the batches on the devices of a mesh. In a distributed run,
+//!     each process loads only the rows of its own devices.
+//!   - `checkpoints` saves and restores the position of a loader with `ryft-checkpoints`.
+//!
 //! # Failures
 //!
 //! Reading an example returns a [`DatasetError`] if it cannot be loaded or a function passed to an adapter fails. Wrap
@@ -82,16 +94,27 @@
 pub mod adapters;
 pub mod datasets;
 pub mod errors;
+pub mod loaders;
 pub mod orders;
 pub mod planners;
 pub mod statistics;
 
+#[cfg(feature = "checkpoints")]
+pub mod checkpoints;
+
+#[cfg(feature = "xla")]
+pub mod xla;
+
 pub use adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, MappedIterator, SelectedDataset};
 pub use datasets::{Dataset, DatasetIterator, IndexedDataset, IndexedIterator};
 pub use errors::{CustomDatasetError, DatasetError};
+pub use loaders::{Batch, DataLoader, DataLoaderState, RowContext};
 pub use orders::{EpochOrder, Order};
 pub use planners::{
     BatchPlan, BatchPlanner, EpochPlan, ExampleSize, FixedEpochPlan, FixedPlanner, PackedEpochPlan, PackedPlanner,
     RecordedEpochPlan, RecordedPlanner, Remainder,
 };
 pub use statistics::ExampleStatistics;
+
+#[cfg(feature = "xla")]
+pub use xla::PlacedDataLoader;
