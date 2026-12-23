@@ -72,6 +72,18 @@ buffering-depth override". A report never fails. It records what the compiler wo
 refuses the rejected buffering depth. Remove `.with_buffering_depth(2.try_into()?)` to see the compiler availability
 check again.
 
+### Pipeline Stages per Loop
+
+A [bounded loop](kernel-language.md#prefetching-tiles-in-a-bounded-loop) can override the kernel default. For
+example, `#[pipeline(stages = 3)]` on `while i < count` requests three stages if `i` starts at zero, advances by one
+and `count` stays fixed. The runtime count can be zero or exceed the bound. The bound still limits execution.
+
+For a loop with [proven bounds](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.loop_bounds),
+the report marks the hint as `Applied` and gives its source location. This means Ryft passed `tt.num_stages` to
+Triton. An explicit count can make additional loads eligible for pipelining, even if it matches the kernel default.
+Triton decides which loads to move. A loop with a changing limit keeps its original predicate and reports the hint as
+`Ignored`.
+
 ### Targets
 
 [`Target`](../api/ryft_triton/kernels/enum.Target.html) names a CUDA compute capability or an AMD processor. Triton

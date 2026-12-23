@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, Atom, DataType, EffectClass,
-    InstructionId, RegionRef, Typed, ValueId,
+    InstructionId, RegionId, RegionRef, Typed, ValueId,
 };
 use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
@@ -19,15 +19,15 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, TypeRef, UnknownLoca
 use crate::kernels::gpu::lowering::arrays::one_bits;
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::module::element_type;
-use crate::kernels::gpu::lowering::pipeline::{Pipeline, entry_starts, plan_product_loop};
+use crate::kernels::gpu::lowering::pipeline::{Pipeline, capture_starts, plan_product_loop};
 use crate::kernels::gpu::lowering::placement::{Pair, slot};
 use crate::kernels::gpu::lowering::rows::Rows;
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only};
 use crate::kernels::gpu::lowering::{
-    KernelValue, Lowered, Lowering, Participants, Plan, ScalarView, SharedMemory, Storage, append,
+    KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, ScalarView, SharedMemory, Storage, append,
 };
 use crate::kernels::gpu::synchronization::{ProductAction, ProductBarrier, ProductSynchronization};
-use crate::kernels::gpu::{Error, Options};
+use crate::kernels::gpu::{Error, LoopResources, Options};
 
 /// A chain of loops that share an invariant input, a running sum and the same tensor memory layout.
 pub(super) struct ProductPipeline {
@@ -68,7 +68,7 @@ impl ProductPipeline {
             return None;
         }
 
-        let starts = entry_starts(entry);
+        let starts = capture_starts(entry, None);
         let uses = atom_use_counts(entry);
         let mut setup = vec![true; entry.instructions().len()];
         let mut loops = Vec::new();
@@ -78,9 +78,9 @@ impl ProductPipeline {
         let mut seeds = Vec::new();
         let mut work = 0usize;
         for (index, instruction) in entry.instructions().iter().enumerate() {
-            if !matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
+            let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
                 continue;
-            }
+            };
 
             let id = InstructionId::new(entry.id(), index);
             let body = entry.with_id(instruction.regions()[1]).ok()?;
@@ -91,7 +91,8 @@ impl ProductPipeline {
             }
 
             plan.product_fallback = Some((pair.first(), "requires a bounded loop with aligned, contiguous tiles"));
-            let copies = plan_product_loop(kernel, id, kernel.counted_loop(id), requested, &starts)?;
+            let stages = operation.pipeline_stages().map_or(requested, |stages| stages.get());
+            let copies = plan_product_loop(kernel, id, stages, &starts)?;
             if copies.range().len() >= i32::MAX as usize
                 || [pair.first(), pair.second()]
                     .iter()
@@ -233,6 +234,18 @@ impl ProductPipeline {
         self.loops.iter().map(|step| step.copies.stages()).max().unwrap()
     }
 
+    /// Returns the storage and copy depth of each loop in the chain.
+    pub(super) fn resources(&self) -> impl Iterator<Item = (RegionId, LoopResources)> {
+        self.loops.iter().map(|step| {
+            let usage = LoopResources {
+                stages: step.copies.stages(),
+                shared_bytes: step.bytes(),
+                columns: step.pair.columns(),
+            };
+            (step.pair.first().region(), usage)
+        })
+    }
+
     /// Returns the pair containing the matrix instruction, if any.
     pub(super) fn pair(&self, id: InstructionId) -> Option<Pair> {
         self.loops.iter().map(|step| step.pair).find(|pair| pair.first() == id || pair.second() == id)
@@ -307,16 +320,18 @@ impl Plan {
         };
 
         self.storage = storage;
-        self.storage_slots = (0..self.storage.len()).collect();
         self.pipeline_barriers = Some(self.storage.len());
         self.shared_memory = layout;
+
         self.instruction_scratch.clear();
         self.pipelines.clear();
-        self.pipeline_loads.values_mut().for_each(|value| *value = false);
 
         for step in &products.loops {
+            if let Some(table) = step.copies.table_instruction() {
+                self.pipeline_loads.insert(table, LoopLoad::Index);
+            }
             for load in step.copies.loads() {
-                self.pipeline_loads.insert(load.instruction(), true);
+                self.pipeline_loads.insert(load.instruction(), LoopLoad::Prefetched);
             }
         }
 
@@ -858,7 +873,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_kernels::KernelSchedule;
+    use ryft_kernels::{KernelDefinition, KernelSchedule};
     use ryft_mlir::Context;
 
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
@@ -971,11 +986,36 @@ mod tests {
 
     #[test]
     fn test_lowering_product_pipeline_chain() {
-        let definition = projection_definition::<1, 64, 2>(32, 32);
+        // Override just the first window. The second can reuse its ring with fewer slots.
+        let (call, body, _) = projection_definition::<1, 64, 2>(32, 32).into_parts();
+        let mut stages = NonZeroUsize::new(3);
+        let body = body
+            .map_operations(|operation| {
+                if let KernelOperation::Portable(ArrayIrOperation::While(loop_operation)) = operation
+                    && let Some(stages) = stages.take()
+                {
+                    return Ok(KernelOperation::Portable(ArrayIrOperation::While(
+                        loop_operation.with_pipeline_stages(stages),
+                    )));
+                }
+                Ok(operation.clone())
+            })
+            .unwrap();
+        let definition = KernelDefinition::new(call, body).unwrap();
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        let windows = plan
+            .paired
+            .as_ref()
+            .unwrap()
+            .resources()
+            .map(|(_, usage)| (usage.stages, usage.columns))
+            .collect::<Vec<_>>();
+        assert_eq!(windows, [(3, 256), (2, 256)]);
+
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
 

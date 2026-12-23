@@ -421,7 +421,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 SerializedArrayOperation::ConstrainSharding(Box::new(inner.clone()))
             }
             Self::Condition(_) => SerializedArrayOperation::Condition,
-            Self::While(inner) => SerializedArrayOperation::While(*inner),
+            Self::While(inner) => SerializedArrayOperation::While(inner.encode(encoder)),
             Self::Scan(inner) => SerializedArrayOperation::Scan(inner.encode(encoder)?),
             Self::StopGradient(_) => SerializedArrayOperation::StopGradient,
             Self::Tag(inner) => {
@@ -1799,7 +1799,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
             }
             Self::ShardMap(inner) => SerializedArrayIrOperation::ShardMap(Box::new(inner.encode(encoder)?)),
             Self::Condition(_) => SerializedArrayIrOperation::Condition,
-            Self::While(inner) => SerializedArrayIrOperation::While(*inner),
+            Self::While(inner) => SerializedArrayIrOperation::While(inner.encode(encoder)),
             Self::Scan(inner) => SerializedArrayIrOperation::Scan(inner.encode(encoder)?),
             Self::Rematerialize(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
             Self::LinearCall(inner) => SerializedArrayIrOperation::LinearCall(inner.clone()),
@@ -3758,6 +3758,10 @@ mod tests {
         });
         for (operation, expected_json) in [
             (ArrayOperation::<Array>::Add(AddOperation::new()), serde_json::json!({ "Wire": "Add" })),
+            (
+                ArrayOperation::While(WhileOperation::new().with_pipeline_stages(NonZeroUsize::MIN)),
+                serde_json::json!({ "Wire": { "While": { "iteration_bound": null } } }),
+            ),
             (
                 ArrayOperation::Guard(GuardOperation::new("region", vec![ArrayType::new_static(DataType::F32, [2])])),
                 serde_json::json!({
@@ -5871,12 +5875,14 @@ mod tests {
             ArrayIrOperation::<Array>::from(ArrayOperation::Condition(ConditionOperation::new())),
             ArrayIrOperation::Condition(_),
         ));
-        let while_operation = WhileOperation::new().with_iteration_bound(7).unwrap();
+        let while_operation =
+            WhileOperation::new().with_iteration_bound(7).unwrap().with_pipeline_stages(NonZeroUsize::MIN);
         let promoted_while = ArrayIrOperation::<Array>::from(ArrayOperation::While(while_operation));
         assert!(matches!(
             promoted_while,
             ArrayIrOperation::While(operation)
-                if operation.iteration_bound() == while_operation.iteration_bound(),
+                if operation.iteration_bound() == while_operation.iteration_bound()
+                    && operation.pipeline_stages() == while_operation.pipeline_stages(),
         ));
         let scan_operation = ScanOperation::<ArrayType>::new(1, 4).with_reverse(true).with_unroll(2).unwrap();
         let promoted_scan = ArrayIrOperation::<Array>::from(ArrayOperation::Scan(scan_operation));
@@ -6352,6 +6358,15 @@ mod tests {
             .encode_operation_key(&[], &mut SemanticKeyEncoder::new())
             .unwrap();
         assert_eq!(serde_json::to_value(&condition_key).unwrap(), serde_json::json!({ "Wire": "Condition" }));
+
+        // The iteration bound changes results. The pipeline stage count only changes scheduling.
+        let bounded = WhileOperation::new().with_iteration_bound(4).unwrap();
+        let pipelined = ArrayIrOperation::<Array>::While(bounded.with_pipeline_stages(NonZeroUsize::MIN));
+        assert_eq!(
+            pipelined.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap(),
+            ArrayIrOperationKey::Wire(SerializedArrayIrOperation::While(bounded)),
+        );
+
         let dynamic_slice_key =
             ArrayIrOperation::<Array>::DynamicSlice(DynamicSliceOperation::<ArrayIrType>::from_rank(1))
                 .encode_operation_key(&[], &mut SemanticKeyEncoder::new())

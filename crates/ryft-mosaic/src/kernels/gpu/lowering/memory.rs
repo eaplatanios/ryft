@@ -350,7 +350,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     lowering.copy_issuer(),
                     SynchronizationEvent::InitializeBarrier { barrier, arrival_count: 1 },
                 )?;
-                let index = lowering.index(body, stage)?;
+                let index = lowering.index(body, pipeline.barrier_offset() + stage)?;
                 let pointer = lowering.element_pointer(body, barriers, index, 8, 3)?;
                 body.append_operation(nvvm::mbarrier_init(&[pointer, one], &[], &[], false, lowering.location)?)?;
             }
@@ -397,8 +397,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 SynchronizationEvent::ArriveExpectTransaction { barrier, bytes },
             )?;
             let stages = self.index(&mut issue, pipeline.stages())?;
-            let slot = append(&mut issue, arith::remui(future, stages, self.location)?)?;
-            let pointer = self.element_pointer(&mut issue, barriers, slot, 8, 3)?;
+            let pointer = self.pipeline_barrier(&mut issue, pipeline, barriers, future, stages)?;
             let bytes = self.integer(&mut issue, 32, bytes as u64)?;
             self.expect_transfer(&mut issue, pointer, bytes)?;
             Some(pointer)
@@ -466,6 +465,15 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let remaining = if current.is_some() { pipeline.stages() - 1 } else { 0 };
+        self.wait_pipeline_groups(block, remaining)
+    }
+
+    /// Publishes completed tiles while retaining at most `remaining` groups in the per-thread copy queue.
+    pub(super) fn wait_pipeline_groups(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        remaining: usize,
+    ) -> Result<(), Error> {
         let depth = self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(32), remaining as i64);
         self.record_uniform_synchronization(SynchronizationEvent::WaitGroup { remaining })?;
         block.append_operation(nvvm::cp_async_wait_group(&[], &[], &[("n", depth.as_ref())], false, self.location)?)?;
@@ -495,8 +503,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if let Some(index) = current {
             self.with_participants(block, Participants::CopyIssuer, |lowering, body| {
                 let stages = lowering.index(body, pipeline.stages())?;
-                let slot = append(body, arith::remui(index, stages, lowering.location)?)?;
-                let barrier = lowering.element_pointer(body, barriers, slot, 8, 3)?;
+                let barrier = lowering.pipeline_barrier(body, pipeline, barriers, index, stages)?;
                 let start = lowering.index(body, pipeline.range().start)?;
                 let relative = append(body, arith::subi(index, start, lowering.location)?)?;
                 let rotation = append(body, arith::divui(relative, stages, lowering.location)?)?;
@@ -518,7 +525,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         lowering.copy_issuer(),
                         SynchronizationEvent::InvalidateBarrier { barrier },
                     )?;
-                    let index = lowering.index(body, stage)?;
+                    let index = lowering.index(body, pipeline.barrier_offset() + stage)?;
                     let pointer = lowering.element_pointer(body, barriers, index, 8, 3)?;
                     body.append_operation(nvvm::mbarrier_inval(&[pointer], &[], &[], false, lowering.location)?)?;
                 }
@@ -527,6 +534,23 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         self.barrier(block)
+    }
+
+    /// Rotates within this loop's ring before skipping the slots still owned by enclosing loops.
+    fn pipeline_barrier(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
+        barriers: KernelValue<'c, 't>,
+        index: KernelValue<'c, 't>,
+        stages: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let mut slot = append(block, arith::remui(index, stages, self.location)?)?;
+        if pipeline.barrier_offset() != 0 {
+            let offset = self.index(block, pipeline.barrier_offset())?;
+            slot = append(block, arith::addi(slot, offset, self.location)?)?;
+        }
+        self.element_pointer(block, barriers, slot, 8, 3)
     }
 
     /// Returns a typed view of a single tile in the shared byte buffer reserved for this load.

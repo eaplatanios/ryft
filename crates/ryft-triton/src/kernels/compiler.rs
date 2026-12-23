@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, EffectClass, Typed};
 use ryft_kernels::{
     KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration,
-    KernelCompilerReport, KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
+    KernelCompilerReport, KernelInstructionLocation, KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_mlir::{Context, StringRef};
 use ryft_xla_sys::JAX_COMMIT;
@@ -304,6 +304,16 @@ impl KernelCompilerConfiguration for Compiler {
         configuration["maximum_scratch_bytes"] = Value::Null;
         configuration["limits"]["maximum_instructions"] = Value::Null;
         configuration["limits"]["maximum_tile_elements"] = Value::Null;
+
+        // An explicit stage count can enable pipelining of non-dot loads even when it equals the kernel default.
+        for (name, decision) in report.settings() {
+            if name.starts_with("pipeline_stages[")
+                && let KernelSetting::Applied(stages) = decision
+            {
+                configuration[name] = Value::String(stages.clone());
+            }
+        }
+
         serde_json::to_vec(&configuration).map_err(Error::from).map_err(KernelCompilationError::from)
     }
 }
@@ -330,9 +340,23 @@ impl KernelCompiler for Compiler {
             effective = effective.with_pipeline_stages(stages);
         }
 
+        let mut overrides = Vec::new();
         let mut report = KernelCompilerReport::new(*schedule, effective)
             .with_setting("warp_count", KernelSetting::Applied(options.warp_count().to_string()))
             .with_dense_body(kernel, |id, operation| match operation {
+                KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
+                    let stages = operation.pipeline_stages()?;
+                    let pipeline = lowering::Pipeline::new(kernel, id, stages.get())?;
+                    let instruction = kernel.definition().body().instruction(id).unwrap();
+                    let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
+                    let requested = format!("tt.num_stages = {stages} at {location}");
+                    if let Err(reason) = pipeline {
+                        return Some(KernelSetting::Rejected { requested, reason: reason.into() });
+                    }
+
+                    overrides.push((id, stages));
+                    Some(KernelSetting::Applied(requested))
+                }
                 KernelOperation::AsyncCopy(_) => Some(KernelSetting::Emulated {
                     requested: "async copy".into(),
                     effective: "private snapshot published at wait".into(),
@@ -358,6 +382,13 @@ impl KernelCompiler for Compiler {
                 }
                 _ => None,
             });
+
+        for (id, stages) in overrides {
+            report = report.with_setting(
+                format!("pipeline_stages[{},{}]", id.region().index(), id.index()),
+                KernelSetting::Applied(stages.to_string()),
+            );
+        }
 
         if stages.get() > 8 {
             report = report.with_setting(
@@ -842,10 +873,12 @@ mod tests {
     use serde_json::to_vec;
 
     use ryft_core::{
-        Array, ArrayIrType, ArrayIrValue, CustomCallOperation, DataType, DotAlgorithmPreset, InstructionId, Layout,
-        Operation, ProgramBuilder, ProgramError, ReferenceRead, ReferenceWrite, StridedLayout,
+        Add, Array, ArrayIrType, ArrayIrValue, Compare, CustomCallOperation, DataType, DotAlgorithmPreset,
+        InstructionId, Layout, Operation, ProgramBuilder, ProgramError, ReferenceRead, ReferenceWrite, StridedLayout,
     };
-    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess,
+    };
     use ryft_macros::kernel;
 
     #[cfg(all(feature = "xla", any(feature = "cuda", feature = "rocm")))]
@@ -941,6 +974,29 @@ mod tests {
             value = root(value);
         }
         output.store(value);
+    }
+
+    /// The first two loops accept independent depths. The last takes a non-unit step and keeps its predicate.
+    fn loop_kernel(stages: [Option<usize>; 3]) -> KernelDefinition {
+        let output = KernelParameter::whole_array(ArrayType::scalar(DataType::U32), KernelParameterAccess::WriteOnly);
+        let call = KernelCallOperation::new(Grid::empty(), vec![output.unwrap()]).unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let mut total = context.scalar::<u32>(0)?;
+            for (stages, step) in stages.into_iter().zip([1, 1, 2]) {
+                let count = context.while_loop(
+                    7,
+                    stages,
+                    vec![context.scalar::<u32>(0)?],
+                    |condition, state| state[0].less_than(&condition.scalar::<u32>(5)?),
+                    |body, state| Ok(vec![state[0].add(&body.scalar::<u32>(step)?)?]),
+                )?;
+                total = total.add(&count[0])?;
+            }
+
+            references[0].write(&total)
+        })
+        .unwrap()
     }
 
     #[test]
@@ -1240,6 +1296,26 @@ mod tests {
         assert_eq!(report.tuning_key(key), Some(tuning));
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_compiler_code_generation_key_loop_pipeline_stages() {
+        let compiler = Compiler { configuration: Configuration::Linked(versions()), cancellation: Arc::default() };
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let options = Options::default();
+        let key = |stages| {
+            let definition = loop_kernel(stages);
+            let kernel = definition.verify().unwrap();
+            let report = compiler.report(&kernel, &target, &options, &KernelSchedule::new());
+            compiler.code_generation_key(&target, &options, &report).unwrap()
+        };
+
+        // An explicit two stages can pipeline additional loads even though the kernel default is also two.
+        let default = key([None; 3]);
+        assert_ne!(default, key([Some(2), None, None]));
+        assert_eq!(default, key([None, None, Some(3)]));
+        assert_ne!(key([Some(2), Some(3), None]), key([Some(3), Some(2), None]));
+    }
+
     #[test]
     fn test_compiler_report() {
         let compiler = Compiler::new();
@@ -1263,6 +1339,32 @@ mod tests {
         assert!(matches!(report.settings()["pipeline_stages"], KernelSetting::Rejected { .. }));
         assert!(matches!(report.settings()["buffering_depth"], KernelSetting::Rejected { .. }));
         assert_eq!(report.effective_schedule(), KernelSchedule::new().with_maximum_scratch_bytes(4096));
+    }
+
+    #[test]
+    fn test_compiler_report_loop_pipeline_stages() {
+        let definition = loop_kernel([Some(2), Some(9), Some(3)]);
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let report = Compiler::new().report(&kernel, &target, &Options::default(), &KernelSchedule::new());
+        let entry = definition.body().entry_region_ref();
+        let [first, second, third] = [0, 2, 4].map(|index| InstructionId::new(entry.id(), index));
+
+        assert_eq!(
+            report.settings()["instruction[0]"],
+            KernelSetting::Applied(format!("tt.num_stages = 2 at {first}"))
+        );
+        assert_eq!(
+            report.settings()["instruction[2]"],
+            KernelSetting::Rejected {
+                requested: format!("tt.num_stages = 9 at {second}"),
+                reason: "Triton supports at most eight pipeline stages".into(),
+            },
+        );
+        assert_eq!(
+            report.settings()["instruction[4]"],
+            KernelSetting::Ignored(format!("3 pipeline stages at {third}"))
+        );
     }
 
     #[test]
@@ -1354,6 +1456,19 @@ mod tests {
             ),
             Err(KernelCompilationError::Unsupported { operation: "ordered_assertion", requested, .. })
                 if requested == "AMD assertion hostcall services have not been qualified"
+        ));
+    }
+
+    #[test]
+    fn test_compiler_admit_loop_pipeline_stages() {
+        let definition = loop_kernel([None, Some(9), None]);
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let id = InstructionId::new(definition.body().entry_region_ref().id(), 2);
+        assert!(matches!(
+            Compiler::new().admit(&kernel, &target, &Options::default(), &KernelSchedule::new()),
+            Err(KernelCompilationError::Unsupported { operation: "while", requested, location: Some(location), .. })
+                if requested == "Triton supports at most eight pipeline stages" && location.instruction() == id
         ));
     }
 

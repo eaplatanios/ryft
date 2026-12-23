@@ -86,7 +86,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
 
         logical.validate_dense_row_major_buffers("Mosaic GPU")?;
 
-        if Sha256::digest(kernel.definition().semantic_key()?).as_slice() != compiled.semantic_hash() {
+        if !compiled.matches(kernel)? {
             return Err(KernelCallError::Invalid {
                 message: "Mosaic GPU source differs from the verified kernel definition".to_owned(),
             });

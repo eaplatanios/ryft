@@ -154,11 +154,10 @@ matrix of shape `[128, 64]` occupies 32 physical columns because each column hol
 accumulator of shape `[128, 32]` also occupies 32 columns.
 
 Allocate the left input with `AllocateInput` and the accumulator with `Allocate`. Initialize each with `Store` and pass
-both references to [`while_loop`](../api/ryft_kernels/authoring/trait.KernelContextExtension.html#method.while_loop).
-In the body, pass the left reference, a `BF16` array of shape `[64, 32]` and the accumulator reference to `MmaFromTmem`
-with `accumulate` set to `true`. Commit and wait for the product, then return both references unchanged. After the loop,
-load the accumulator, write it to the output and release both allocations. A false initial predicate leaves the initial
-sum intact.
+both references to [`while_loop`][while-loop]. In the body, pass the left reference, a `BF16` array of shape `[64, 32]`
+and the accumulator reference to `MmaFromTmem` with `accumulate` set to `true`. Commit and wait for the product, then
+return both references unchanged. After the loop, load the accumulator, write it to the output and release both
+allocations. A false initial predicate leaves the initial sum intact.
 
 ### Prefetching Tiles Across Iterations
 
@@ -174,8 +173,17 @@ the first tile, and a limit of zero reads none.
 
 Inspect `Compiler::report` to see which loads use `cp.async` or `cp.async.bulk`. For large contiguous tiles the compiler
 can reserve a completion barrier per stage and issue each copy from one thread. If a tile depends on the accumulator,
-the compiler reports the source location and loads it in its original iteration. Set the stage count to one to disable
-prefetching across iterations.
+the compiler reports the source location and loads it in its original iteration.
+
+To override the default, use [`#[pipeline(stages = 3)]`](kernel-language.md#prefetching-tiles-in-a-bounded-loop)
+or pass `Some(3)` after the bound in [`while_loop`][while-loop]. A request for multiple stages on the loop requires
+every tile load to run ahead. The compiler rejects a dependent load at its source location. One stage disables
+lookahead for that loop.
+
+The report gives each loop's effective depth, local shared bytes before alignment and live tensor memory columns.
+Sequential loops can reuse storage after all copies and products complete. A nested loop needs its own slots while its
+parent's tiles are still live. If two loops reuse a packed matrix input, each loop reports the bytes it uses. The
+block reserves the buffer once. Use `CompiledKernel::shared_memory_bytes` to check the block budget.
 
 ## Running on a GPU
 
@@ -216,3 +224,5 @@ storage required by the kernel, including alignment gaps and barriers.
 - The [native contract](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#mosaic-gpu-contract)
   of `ryft-xla-sys` records the format versions and the plugin requirements of the Mosaic GPU runtime.
 - [CUDA](cuda.md) and [Triton](triton.md) compile the same kernel with the other two GPU compilers.
+
+[while-loop]: ../api/ryft_kernels/authoring/trait.KernelContextExtension.html#method.while_loop

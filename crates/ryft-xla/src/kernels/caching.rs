@@ -14,7 +14,8 @@ use ryft_kernels::{KERNEL_KEY_VERSION, KernelExtension, VerifiedKernel};
 use crate::compilation::authentication::{CacheKey, Purpose};
 use crate::compilation::persistence::PersistentEnvelope;
 use crate::kernels::{
-    CustomCallOperationKernelExtension, KERNEL_PROVENANCE_ATTRIBUTE, KernelCustomCallAdapter, validate_kernel_effects,
+    CustomCallOperationKernelExtension, KERNEL_PROVENANCE_ATTRIBUTE, KernelCallKey, KernelCustomCallAdapter,
+    validate_kernel_effects,
 };
 use crate::{CustomCallOperationExtension, RuntimeRequirement};
 
@@ -45,7 +46,7 @@ impl<'o> KernelArtifact<'o> {
         disk: &'o DiskCache,
         authentication: &'o CacheKey,
         target: &'o str,
-        semantic: &str,
+        key: &KernelCallKey,
         configuration: &[u8],
         adapter_configuration: &[u8],
     ) -> Self {
@@ -54,10 +55,11 @@ impl<'o> KernelArtifact<'o> {
         digest.update(KERNEL_KEY_VERSION.to_le_bytes());
         digest.update(RuntimeRequirement::builtin(target).abi_version().to_le_bytes());
 
-        for bytes in [target.as_bytes(), semantic.as_bytes(), configuration, adapter_configuration] {
+        for bytes in [target.as_bytes(), key.semantic.as_bytes(), configuration, adapter_configuration] {
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(bytes);
         }
+        digest.update(&key.loops);
 
         Self { disk, authentication, target, key: digest.finalize().into() }
     }
@@ -185,8 +187,8 @@ mod tests {
         let adapter = ImageAdapter::default();
         let target = ORDERED_IO_RUNTIME_IDENTIFIER;
         let key = adapter.configuration_key().unwrap();
-        let semantic = source.semantic_key().unwrap();
-        let entry = KernelArtifact::new(&disk, &authentication, target, &semantic, b"first", &key);
+        let call_key = KernelCallKey { semantic: source.semantic_key().unwrap(), loops: String::new() };
+        let entry = KernelArtifact::new(&disk, &authentication, target, &call_key, b"first", &key);
         let call = KernelCustomCall::from_output(&kernel, b"first", &(), &adapter).unwrap();
         assert!(entry.store(&kernel, &adapter, call.operation()));
         assert_eq!(entry.load(&kernel, b"first", &adapter, &key).as_ref(), Some(call.operation()));
@@ -195,7 +197,7 @@ mod tests {
         // Recompute the ordinary disk checksum for every substitution. Only the authenticated record binds the
         // complete binary image to the producer and distinguishes it from an executable.
         let mut bytes = disk.get_auxiliary(KernelArtifact::NAMESPACE, &entry.key).unwrap().unwrap();
-        let other = KernelArtifact::new(&disk, &authentication, target, &semantic, b"second", &key);
+        let other = KernelArtifact::new(&disk, &authentication, target, &call_key, b"second", &key);
         disk.put_auxiliary(KernelArtifact::NAMESPACE, &other.key, &bytes).unwrap();
         assert!(other.load(&kernel, b"second", &adapter, &key).is_none());
 

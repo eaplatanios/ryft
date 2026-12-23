@@ -39,9 +39,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
@@ -86,6 +88,7 @@ use crate::partial::{
     PartialEvaluation, PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationInput,
     PartialEvaluationOutput, PartialEvaluationValue, PartialValue, PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::SerializationEncoder;
 use crate::programs::{
     AtomId, AttachedRegions, Concretizable, InputRegionProvenance, MaybeZero, Operation, OperationFormatter,
     OperationProjection, OperationProvider, OutputRegionProvenance, Program, ProgramBuilder, ProgramError,
@@ -512,12 +515,16 @@ pub const WHILE_OPERATION_NAME: &str = "while";
 /// The `T` parameter fixes the type universe of the loop in the payload itself. Consequently, one concrete
 /// [`WhileOperation<T>`](WhileOperation) has exactly one [`Operation<Type = T>`](Operation) contract even
 /// though the shared implementation supports homogeneous array and array IR loops.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(deny_unknown_fields, bound = "")]
 pub struct WhileOperation<T: Type> {
     /// Optional bound for the number of iterations of the loop.
     #[serde(deserialize_with = "deserialize_iteration_bound")]
     iteration_bound: Option<usize>,
+
+    /// Requested number of pipeline stages for this loop.
+    #[serde(default)]
+    pipeline_stages: Option<NonZeroUsize>,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
     #[serde(skip)]
@@ -529,7 +536,7 @@ impl<T: Type> WhileOperation<T> {
     /// are supplied separately as the attached regions of the operation, through the region driver passed to
     /// [`Context::bind`], and [`Operation::infer_output_types`] validates the loop contract over their interfaces.
     pub const fn new() -> Self {
-        Self { iteration_bound: None, marker: PhantomData }
+        Self { iteration_bound: None, pipeline_stages: None, marker: PhantomData }
     }
 
     /// Returns this [`WhileOperation`] with its semantic iteration bound set to `bound`. Passing [`None`] restores the
@@ -568,11 +575,33 @@ impl<T: Type> WhileOperation<T> {
         Ok(self)
     }
 
+    /// Requests `stages` pipeline stages for this loop, overriding the compiler's default. One stage disables
+    /// lookahead. This hint leaves the iteration bound and results unchanged. The interpreter and compilers that do not
+    /// support pipelining ignore it.
+    pub const fn with_pipeline_stages(mut self, stages: NonZeroUsize) -> Self {
+        self.pipeline_stages = Some(stages);
+        self
+    }
+
     /// Returns the semantic iteration bound of this [`WhileOperation`], if any. Refer to the documentation
     /// of [`Self::with_iteration_bound`] for the truncation semantics a bound carries.
     #[inline]
     pub fn iteration_bound(&self) -> Option<usize> {
         self.iteration_bound
+    }
+
+    /// Returns the number of pipeline stages requested for this loop, or [`None`] to use the kernel's default.
+    ///
+    /// Note that this hint applies only to kernel compilation. One stage disables lookahead. The interpreter and
+    /// lowerings outside kernels, including StableHLO, ignore it. It does not change the loop's iteration bound or
+    /// results.
+    pub const fn pipeline_stages(&self) -> Option<NonZeroUsize> {
+        self.pipeline_stages
+    }
+
+    /// Preserves the scheduling hint in portable programs and omits it from semantic keys.
+    pub(crate) fn encode(self, encoder: &SerializationEncoder) -> Self {
+        if encoder.is_portable() { self } else { Self { pipeline_stages: None, ..self } }
     }
 }
 
@@ -857,10 +886,9 @@ impl<T: WhileType> WhileOperation<T> {
 
         // Bind the known loop into the enclosing known-side context over the original known initial values, and emit
         // the original loop unchanged into the residual program for the unknown state elements' finals.
-        let known_while = WhileOperation::new().with_iteration_bound(self.iteration_bound())?;
         let known_inputs = known_state_indices.iter().map(|&index| inputs[index].clone()).collect::<Vec<_>>();
         let known_outputs = context.fold_or_residualize(
-            O::from(known_while),
+            O::from(*self),
             vec![known_condition, known_body],
             known_inputs.as_slice(),
             None,
@@ -902,6 +930,20 @@ impl<T: WhileType> Display for WhileOperation<T> {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
+    }
+}
+
+impl<T: Type> Serialize for WhileOperation<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Positional binary formats need a slot even for an absent hint. Omitting it in JSON preserves the original
+        // semantic key, which always encodes the operation without a hint.
+        let include_stages = self.pipeline_stages.is_some() || !serializer.is_human_readable();
+        let mut operation = serializer.serialize_struct("WhileOperation", 1 + usize::from(include_stages))?;
+        operation.serialize_field("iteration_bound", &self.iteration_bound)?;
+        if include_stages {
+            operation.serialize_field("pipeline_stages", &self.pipeline_stages)?;
+        }
+        operation.end()
     }
 }
 
@@ -1010,12 +1052,18 @@ impl<T: WhileType> Operation for WhileOperation<T> {
 
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
         let operation = OperationFormatter::new(formatter, indentation, WHILE_OPERATION_NAME)?;
-        match self.iteration_bound {
-            Some(iteration_bound) => {
-                operation.bracketed(|operation| operation.field("iteration_bound", iteration_bound))
-            }
-            None => Ok(()),
+        if self.iteration_bound.is_none() && self.pipeline_stages.is_none() {
+            return Ok(());
         }
+        operation.bracketed(|operation| {
+            if let Some(bound) = self.iteration_bound {
+                operation.field("iteration_bound", bound)?;
+            }
+            if let Some(stages) = self.pipeline_stages {
+                operation.field("pipeline_stages", stages)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1263,7 +1311,7 @@ impl<
                 let mut outputs = match rotated_bound {
                     Some(0) => discharged_inputs,
                     rotated_bound => context.parent().bind(
-                        WhileOperation::<T>::new().with_iteration_bound(rotated_bound)?,
+                        self.with_iteration_bound(rotated_bound)?,
                         vec![rotated_condition, rotated_body],
                         discharged_inputs.as_slice(),
                     )?,
@@ -1600,13 +1648,11 @@ impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>>> Part
             vec![Placeholder; state_count],
         )?;
 
-        let while_operation = WhileOperation::new().with_iteration_bound(self.iteration_bound)?;
-
         // The folded loop may still have a closed known state subset (e.g., a counter that the folded limit bounds),
         // which the split recovers on the known side. The two rewrites compose, so the split runs over the rebuilt
         // regions. Otherwise the residual while's inputs are exactly the guarded while inputs, with each state
         // element's initial value (now a known residual for the folded elements) in state order.
-        if let Some(outputs) = while_operation.split_by_closed_knownness(
+        if let Some(outputs) = self.split_by_closed_knownness(
             context,
             residual_condition.entry_region_ref(),
             residual_body.entry_region_ref(),
@@ -1616,8 +1662,7 @@ impl<C: Context<Type: WhileType, Operation: From<WhileOperation<C::Type>>>> Part
             return PartialEvaluationValue::with_declared_output_types(outputs, &output_types);
         }
 
-        let outputs =
-            context.fold_or_residualize(while_operation, vec![residual_condition, residual_body], inputs, None)?;
+        let outputs = context.fold_or_residualize(*self, vec![residual_condition, residual_body], inputs, None)?;
         PartialEvaluationValue::with_declared_output_types(outputs, &output_types)
     }
 }
@@ -1756,7 +1801,7 @@ where
                         if !condition_effects.classes().is_empty() || condition_effects.has_deferred_work() {
                             return Err(error.into());
                         }
-                        let remaining = WhileOperation::new()
+                        let remaining = self
                             .with_iteration_bound(self.iteration_bound().map(|bound| bound - completed_iterations))?;
                         return WhileJvp::new(driver, &remaining, &carries)?
                             .bind(condition, body, context, driver, &carries);
@@ -1886,7 +1931,11 @@ where
 impl From<WhileOperation<ArrayType>> for WhileOperation<ArrayIrType> {
     #[inline]
     fn from(operation: WhileOperation<ArrayType>) -> Self {
-        Self { iteration_bound: operation.iteration_bound, marker: PhantomData }
+        Self {
+            iteration_bound: operation.iteration_bound,
+            pipeline_stages: operation.pipeline_stages,
+            marker: PhantomData,
+        }
     }
 }
 
@@ -3010,7 +3059,7 @@ where
             primal_inputs.push(context.primal().zero(zero_state_type)?);
         }
         let mut while_outputs = context.primal().bind(
-            WhileOperation::new().with_iteration_bound(bound)?,
+            self.operation,
             vec![extended_condition, augmented_body],
             primal_inputs.as_slice(),
         )?;
@@ -3270,7 +3319,6 @@ where
         // order, restoring structural zeros for the omitted zero-space state elements. The fused body takes each of
         // those tangents as a real program input, so their structural zeros are materialized against their own primal,
         // which supplies the runtime extents a reference-bearing tangent type omits.
-        let fused_while = WhileOperation::new().with_iteration_bound(self.operation.iteration_bound())?;
         let mut fused_inputs = Vec::with_capacity(fused_state_count);
         fused_inputs.extend(inputs.iter().map(|input| input.primal().clone()));
         for &index in activity.input_indices() {
@@ -3280,7 +3328,7 @@ where
         let fused_regions = [Arc::new(fused_condition), fused_body];
         let (primal_outputs, tangent_outputs) = if std::ptr::eq(context.primal(), context.tangent()) {
             let mut outputs =
-                context.primal().bind(fused_while, AttachedRegions::Callees(&fused_regions), &fused_inputs)?;
+                context.primal().bind(self.operation, AttachedRegions::Callees(&fused_regions), &fused_inputs)?;
             check_count!("output", outputs, fused_state_count, ProgramError);
             let tangent_outputs = outputs.split_off(state_count);
             (outputs, tangent_outputs)
@@ -3305,7 +3353,7 @@ where
             }
             tangent_inputs.extend_from_slice(&fused_inputs[state_count..]);
             let mut outputs =
-                context.tangent().bind(fused_while, AttachedRegions::Callees(&fused_regions), &tangent_inputs)?;
+                context.tangent().bind(self.operation, AttachedRegions::Callees(&fused_regions), &tangent_inputs)?;
             check_count!("output", outputs, fused_state_count, ProgramError);
             let tangent_outputs = outputs.split_off(state_count);
             let primal_outputs =
@@ -4643,7 +4691,7 @@ mod tests {
         assert_eq!(bounded.to_string(), "while [iteration_bound=2]");
         assert_eq!(
             format!("{operation:?}"),
-            "WhileOperation { iteration_bound: None, marker: PhantomData<fn() -> \
+            "WhileOperation { iteration_bound: None, pipeline_stages: None, marker: PhantomData<fn() -> \
              ryft_core::arrays::types::arrays::ArrayType> }",
         );
 
@@ -4713,10 +4761,26 @@ mod tests {
     }
 
     #[test]
+    fn test_while_with_pipeline_stages() {
+        let operation = WhileOperation::<ArrayType>::new().with_pipeline_stages(NonZeroUsize::MIN);
+        assert_eq!(operation.to_string(), "while [pipeline_stages=1]");
+
+        let bounded = operation.with_iteration_bound(5).unwrap().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        assert_eq!(bounded.to_string(), "while [iteration_bound=5, pipeline_stages=3]");
+    }
+
+    #[test]
     fn test_while_iteration_bound() {
         // The iteration bound reads back as configured, and a loop without one reports `None`.
         assert_eq!(WhileOperation::<ArrayType>::new().iteration_bound(), None);
         assert_eq!(WhileOperation::<ArrayType>::new().with_iteration_bound(5).unwrap().iteration_bound(), Some(5));
+    }
+
+    #[test]
+    fn test_while_pipeline_stages() {
+        let operation = WhileOperation::<ArrayType>::new();
+        assert_eq!(operation.pipeline_stages(), None);
+        assert_eq!(operation.with_pipeline_stages(NonZeroUsize::MIN).pipeline_stages(), Some(NonZeroUsize::MIN));
     }
 
     #[test]
@@ -4751,6 +4815,21 @@ mod tests {
             assert_eq!(encoded_ir, serde_json::json!({ "iteration_bound": bound }));
             assert_eq!(serde_json::from_value::<WhileOperation<ArrayIrType>>(encoded_ir).unwrap(), bounded_ir);
         }
+
+        let pipelined = WhileOperation::<ArrayType>::new()
+            .with_iteration_bound(5)
+            .unwrap()
+            .with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let encoded = serde_json::to_value(pipelined).unwrap();
+        assert_eq!(encoded, serde_json::json!({ "iteration_bound": 5, "pipeline_stages": 3 }));
+        assert_eq!(serde_json::from_value::<WhileOperation<ArrayType>>(encoded).unwrap(), pipelined);
+        assert!(
+            serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({
+                "iteration_bound": 5,
+                "pipeline_stages": 0,
+            }))
+            .is_err()
+        );
 
         // Zero and out-of-range bounds are rejected during deserialization with the messages of
         // `with_iteration_bound`, and unknown fields are rejected by serde.
@@ -8189,7 +8268,8 @@ mod tests {
                 .build::<Vec<Array>, Vec<Array>>(vec![next_counter, k], vec![Placeholder; 2], vec![Placeholder; 2])
                 .unwrap()
         };
-        let program = while_program(WhileOperation::new(), &[condition, body], vec![scalar(); 2]);
+        let operation = WhileOperation::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let program = while_program(operation, &[condition, body], vec![scalar(); 2]);
 
         let evaluation = program
             .partially_evaluate(&[PartialValue::Unknown(scalar()), PartialValue::Known(Array::scalar(3.0).unwrap())])
@@ -8198,7 +8278,7 @@ mod tests {
             evaluation.program().to_string(),
             indoc! {"
                 lambda %0:f64[], %1:f64[] .
-                let %2:f64[], %3:f64[] = while %0 %1 [
+                let %2:f64[], %3:f64[] = while [pipeline_stages=2] %0 %1 [
                     condition={
                         lambda %0:f64[], %1:f64[] .
                         let %2:f64[] = const 3.0
