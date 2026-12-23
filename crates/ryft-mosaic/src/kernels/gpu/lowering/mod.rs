@@ -1408,7 +1408,7 @@ impl<'c, 't> Lowering<'c, 't> {
         independent: &mut Option<IndependentArray<'o, 'c, 't>>,
     ) -> Result<(), Error> {
         let instruction = &region.instructions()[instruction_index];
-        if let Some(sum) = &plan.matrix.placement.scaled_sum
+        if let Some(sum) = plan.matrix.placement.scaled_sum()
             && self.scaled_sum_instruction(block, sum, instruction, values)?
         {
             return Ok(());
@@ -1523,7 +1523,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let right = matrix_input(1)?;
                 let scales = if inputs.len() == 4 { Some([matrix_input(2)?, matrix_input(3)?]) } else { None };
                 let destination =
-                    if let Some(factors) = plan.matrix.placement.scaled_sum.as_ref().and_then(|sum| sum.factors(id)) {
+                    if let Some(factors) = plan.matrix.placement.scaled_sum().and_then(|sum| sum.factors(id)) {
                         ProductOutput::Sum(factors.map(|atom| values[atom.index()].as_ref().unwrap().array()))
                     } else {
                         let array = match plan.matrix.direct.get(&output_ids[0]) {
@@ -2176,7 +2176,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for (position, (((input, output), carry), result)) in updates.zip(carries).zip(&results).enumerate() {
             if Some(position) != induction
                 && input != output
-                && !plan.matrix.placement.scaled_sum.as_ref().is_some_and(|sum| sum.updates(body.id(), position))
+                && !plan.matrix.placement.scaled_sum().is_some_and(|sum| sum.updates(body.id(), position))
             {
                 let source = if body.input_ids().contains(output) {
                     self.storage[&ValueId::new(body.id(), *output)].clone()

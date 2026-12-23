@@ -78,7 +78,7 @@ pub(super) struct ScaledSum {
 impl ScaledSum {
     /// The second allocation normally holds a packed input. When every product uses block scales, it can
     /// hold the carry instead. Leave enough columns for at least one issue and its two sets of scales.
-    pub(super) fn new<Extension: KernelExtension>(
+    fn new<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         placement: &Placement,
         id: InstructionId,
@@ -373,7 +373,7 @@ pub(super) struct Placement {
     products: HashMap<InstructionId, Product>,
 
     /// Sum accumulated by the computation warps after applying both external factors.
-    pub(super) scaled_sum: Option<ScaledSum>,
+    scaled_sum: Option<ScaledSum>,
 
     /// Largest simultaneous use by explicit allocations, in columns.
     peak: usize,
@@ -402,6 +402,11 @@ impl Placement {
     /// Returns the loop carry that receives this product directly.
     pub(super) fn accumulator(&self, id: InstructionId) -> Option<AtomId> {
         Some(self.products.get(&id)?.accumulator?.input)
+    }
+
+    /// Returns the resident sum with separate row and column factors, if any.
+    pub(super) fn scaled_sum(&self) -> Option<&ScaledSum> {
+        self.scaled_sum.as_ref()
     }
 
     /// A private array output can wait for the following product if neither the product nor an intervening transpose
@@ -563,11 +568,20 @@ impl Placement {
         self.minimum = self.minimum.max(columns);
     }
 
+    /// Selects a scaled sum for the loop before reserving tensor memory for its products.
+    pub(super) fn plan_scaled_sum<Extension: KernelExtension>(
+        &mut self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        id: InstructionId,
+    ) {
+        self.scaled_sum = ScaledSum::new(kernel, self, id);
+    }
+
     /// Prefers a full result before reserving columns for a packed input. The native allocator requires decreasing
     /// powers of two even across releases, so each reservation must be at least as wide as every explicit allocation.
     pub(super) fn reserve(&mut self, storage: &mut Vec<(ValueId, ArrayType)>) -> Result<(), Error> {
         let Some(width) = self.products.values().map(|product| product.width).max() else { return Ok(()) };
-        let sum = self.scaled_sum.as_ref().map_or(0, |sum| self.products[&sum.product].channels);
+        let sum = self.scaled_sum().map_or(0, |sum| self.products[&sum.product].channels);
         let mut available = 512 - self.peak - sum;
         let minimum = self.minimum.max(32);
         let scaled = self.columns[2] != 0;
@@ -1181,7 +1195,7 @@ impl Plan {
         };
         let mut description = format!("{instruction}, left in {left} memory, {count} × {channels} output channels");
 
-        if self.matrix.placement.scaled_sum.as_ref().is_some_and(|sum| sum.product == id) {
+        if self.matrix.placement.scaled_sum().is_some_and(|sum| sum.product == id) {
             description.push_str(", resident sum with row and column factors");
         }
 

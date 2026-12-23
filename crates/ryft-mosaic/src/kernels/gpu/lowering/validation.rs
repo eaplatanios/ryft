@@ -28,7 +28,6 @@ use crate::kernels::gpu::lowering::memory::{
     plan_bulk_stores, plan_tma_copies, validate_async_copies, validate_copy, validate_copy_source,
     validate_source_window,
 };
-use crate::kernels::gpu::lowering::placement::ScaledSum;
 use crate::kernels::gpu::lowering::{
     LoopLoad, MatrixPlan, Plan, SharedMemory, arrays, copy_depth, mma, pipeline, shape, tiles, tmem,
 };
@@ -575,7 +574,7 @@ impl Plan {
                 && target.blocks_per_cluster() == 1
                 && uses[instruction.regions()[1].index()] == 1
             {
-                self.matrix.placement.scaled_sum = ScaledSum::new(kernel, &self.matrix.placement, *id);
+                self.matrix.placement.plan_scaled_sum(kernel, *id);
             }
             self.matrix.placement.reserve(&mut self.storage).map_err(|error| {
                 let (id, instruction) = body
@@ -619,7 +618,7 @@ impl Plan {
                 }
             }
 
-            if let Some(sum) = &self.matrix.placement.scaled_sum {
+            if let Some(sum) = self.matrix.placement.scaled_sum() {
                 sum.plan_storage(region, &mut skip_storage, &mut depths);
             }
 
