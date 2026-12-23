@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Changed
+
+- Only `xla` is enabled by default. Add `checkpoints` to the features of `ryft` to keep using `ryft::checkpoints`
+  and `#[derive(Checkpointable)]`, and add `optimizers` to keep using `ryft::optimizers`.
+- The `object-store` feature now exposes `ryft::ObjectStoreFileSystem` without enabling `checkpoints`.
+  Enable both features to save checkpoints to object stores.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

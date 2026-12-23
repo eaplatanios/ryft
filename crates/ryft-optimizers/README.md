@@ -41,9 +41,9 @@ Start at `[0, 1]` and minimize the sum of `(x − 3)²` over both elements. The 
 with a constant learning rate of `0.1`. Its default weight decay would also shrink both values toward zero, so
 `with_weight_decay(0.0)` turns it off.
 
-Ryft includes `ryft::optimizers` by default. This example uses only host arrays, so you can skip XLA and checkpointing.
-Run `cargo add ryft --no-default-features --features optimizers` in a Cargo project, put the following code in
-`src/main.rs` and run `cargo run`.
+The `optimizers` feature of `ryft` exposes this crate as `ryft::optimizers`. This example uses only host arrays, so you
+can skip XLA. Run `cargo add ryft --no-default-features --features optimizers` in a Cargo project, put the following
+code in `src/main.rs` and run `cargo run`.
 
 ```rust
 use ryft::optimizers::{AdamW, Optimizable, Optimizer};

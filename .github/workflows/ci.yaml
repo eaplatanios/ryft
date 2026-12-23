@@ -106,6 +106,9 @@ jobs:
             export RUST_TEST_THREADS=1
           fi
           if [[ "$GROUP" == Facade ]]; then
+            # The facade enables XLA by default. Adding `checkpoints` makes the checkpoint tests run with XLA as well.
+            args+=(--features=ryft/checkpoints,ryft/optimizers)
+
             # Linking the entire native library into each example can exhaust the runner's disk.
             /usr/bin/time -v cargo test "${args[@]}" --tests
             /usr/bin/time -v cargo test "${args[@]}" --doc

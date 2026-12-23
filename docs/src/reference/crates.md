@@ -18,9 +18,10 @@ entries.
 | None | `ryft-core`, `ryft-macros` and `ryft-kernels` | The crate root, `ryft::core`, `ryft::macros` and `ryft::kernels` |
 | `xla` (default) | `ryft-xla`, `ryft-mlir` and `ryft-pjrt`, which bring in `ryft-xla-sys` | `ryft::xla`, `ryft::mlir` and `ryft::pjrt` |
 | `ryft-mlir` and `ryft-pjrt` | The individual low-level bindings, each of which brings in `ryft-xla-sys` | `ryft::mlir` and `ryft::pjrt` |
-| `optimizers` (default) | `ryft-optimizers` | `ryft::optimizers` |
-| `checkpoints` (default) | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
-| `object-store`, `zarr` and `zstd` | Object storage, Zarr and Zstandard compression for `ryft-checkpoints` | `ryft::ObjectStoreFileSystem` and `ryft::checkpoints` |
+| `optimizers` | `ryft-optimizers` | `ryft::optimizers` |
+| `checkpoints` | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
+| `zarr` and `zstd` | `checkpoints` with Zarr support and Zstandard compression | `ryft::checkpoints` |
+| `object-store` | The object store file system of `ryft-core`, which `checkpoints` can also use | `ryft::ObjectStoreFileSystem` |
 | `cuda` and `rocm` | `ryft-cuda` and `ryft-rocm` | `ryft::cuda` and `ryft::rocm` |
 | `cuda-12`, `cuda-13` and `rocm-10` | `cuda` or `rocm`, `xla` and the matching PJRT plugin | `ryft::xla` with `Platform::Cuda` or `Platform::Rocm` |
 | `tpu`, `neuron`, `metal` and `mps` | `xla` and the matching PJRT plugin | `ryft::xla` with the matching `Platform` |

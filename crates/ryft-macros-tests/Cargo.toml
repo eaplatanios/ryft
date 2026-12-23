@@ -12,7 +12,7 @@ categories.workspace = true
 license.workspace = true
 
 [dependencies]
-ryft = { path = "../ryft" }
+ryft = { path = "../ryft", features = ["checkpoints"] }
 ryft-core = { path = "../ryft-core" }
 ryft-kernels = { path = "../ryft-kernels" }
 ryft-macros = { path = "../ryft-macros" }
