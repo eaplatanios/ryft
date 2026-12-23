@@ -18,6 +18,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   device.
 - Added prefetching of complete tiles from read-only inputs across loop iterations. The compiler report identifies
   loads that must stay in their original iteration.
+- Added per-loop pipeline stages and reports of each loop's shared and tensor memory use. Requesting more than
+  one stage on a loop diagnoses tile loads that cannot run ahead. Sequential loops can reuse storage across
+  different tile shapes and depths. Nested loops keep their live slots and barriers separate.
 - Added a 192-thread launch for tensor memory products with separate warps for matrix instructions and copies.
 - Added direct matrix reads of tiles packed in 8 × 8 cells, including transposed tiles.
 - Added `Mma::Tmem` for portable matrix products with `F32` accumulation. The compiler reports where it places the

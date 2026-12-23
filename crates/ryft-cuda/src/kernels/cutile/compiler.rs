@@ -692,7 +692,7 @@ impl<E: CuTileExtension> KernelCompiler<E> for Compiler {
                 Ok(()) => KernelSetting::Applied(ptx.digest()),
                 Err(error) => KernelSetting::Rejected { requested: ptx.digest(), reason: error.to_string() },
             };
-            report = report.with_setting("ptx", setting);
+            report = report.with_setting("ptx", setting).with_ignored_loop_pipelines(kernel);
         } else {
             // Only the lowering knows which indices are proven and which accesses use partition views. Admission
             // returns the error of a kernel that cannot be lowered.

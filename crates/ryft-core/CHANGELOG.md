@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on the Hugging Face Hub at one commit.
 - Added `RandomState<P>`, a single-parameter generator state with `from_seed` for host arrays and `split` for a fixed
   number of independent streams.
+- Added `WhileOperation::with_pipeline_stages` to request a pipeline stage count for one loop, which is only relevant
+  for loops that appear within kernel implementations. Portable programs preserve the hint and semantic keys omit it.
+  Binary formats reserve a field for the optional stage count.
 
 ### Changed
 

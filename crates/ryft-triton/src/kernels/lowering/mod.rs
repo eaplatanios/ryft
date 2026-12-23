@@ -22,10 +22,12 @@
 //!
 //! Sequential grid axes become `scf.for` loops inside each program, nested in declared axis order, so every program
 //! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. A flat block
-//! index such as `worker + workers * step` tiles both axes when
-//! [`BlockMapping::has_mixed_radix_tiling`](ryft_kernels::BlockMapping::has_mixed_radix_tiling) proves that every grid
-//! point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded `while`
-//! loops with scalar predicates become `scf.while` loops and conditions become `scf.if` operations.
+//! index such as `worker + workers * step` tiles both axes when [`BlockMapping::has_mixed_radix_tiling`] proves that
+//! every grid point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded
+//! `while` loops with scalar predicates become `scf.while` loops and conditions become `scf.if` operations. A loop with
+//! an explicit pipeline hint and [proven bounds](VerifiedKernel::loop_bounds) becomes an `scf.for` with
+//! `tt.num_stages`. Even when the requested count matches the kernel default, this attribute lets Triton
+//! pipeline additional loads.
 //!
 //! Dot products accumulate in `F32`. The arithmetic lowering checks both input precision and the requested algorithm.
 //! The exponential takes and produces `F32`. Explicit conversions can widen an `F32` tile for an `F64` sum and narrow
@@ -140,6 +142,7 @@
 //! Swaps can yield unobservable placeholders so that nested regions still have well-typed outputs.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
@@ -282,6 +285,37 @@ struct PromotedWindow<'c, 't> {
     value: Native<'c, 't>,
 }
 
+/// A loop whose predicate and semantic bound can be replaced by a single trip count.
+#[derive(Clone)]
+pub(super) struct Pipeline {
+    /// Position of the induction variable in the portable loop state.
+    counter: usize,
+
+    /// Range after applying the semantic bound, before clamping to any runtime limit.
+    range: Range<usize>,
+
+    /// Position of an invariant runtime limit, if any.
+    limit: Option<usize>,
+
+    /// Explicit stage count for this loop.
+    stages: usize,
+}
+
+impl Pipeline {
+    /// Checks the requested depth only when the loop can use it. Other loops keep their predicate and ignore the hint.
+    pub(super) fn new(
+        kernel: &VerifiedKernel<'_>,
+        id: InstructionId,
+        stages: usize,
+    ) -> Option<Result<Self, &'static str>> {
+        let (counter, range, limit) = kernel.loop_bounds(id)?;
+        if stages > 8 {
+            return Some(Err("Triton supports at most eight pipeline stages"));
+        }
+        Some(Ok(Self { counter, range, limit, stages }))
+    }
+}
+
 /// Bounded construction state. It owns no runtime buffers or compiler resources.
 struct Lowering<'c, 't> {
     /// Context owning the complete generated module.
@@ -304,6 +338,9 @@ struct Lowering<'c, 't> {
 
     /// Instructions that require a workgroup barrier before their memory access.
     barriers_before: HashSet<InstructionId>,
+
+    /// Counted loops with an explicit stage count, indexed by the instruction that binds their initial state.
+    pipelines: HashMap<InstructionId, Pipeline>,
 
     /// Promoted windows whose scope encloses the current point of construction, in the order in which they started.
     windows: Vec<PromotedWindow<'c, 't>>,
@@ -1095,7 +1132,8 @@ impl<'c, 't> Lowering<'c, 't> {
                         })?;
                     let condition = region.with_id(instruction.regions()[0])?;
                     let body = region.with_id(instruction.regions()[1])?;
-                    self.bounded_while(block, condition, body, &inputs, bound as i64, empty_grid)?
+                    let pipeline = self.pipelines.get(&InstructionId::new(region.id(), index)).cloned();
+                    self.bounded_while(block, [condition, body], &inputs, bound as i64, pipeline, empty_grid)?
                 }
                 operation => {
                     return Err(Error::Unsupported {
@@ -1203,14 +1241,14 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(outputs)
     }
 
-    /// Carries the loop state through a scalar predicate evaluated at most `bound` times.
+    /// Carries the loop state through at most `bound` iterations. Only a proven counted loop can skip its predicate.
     fn bounded_while(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        condition_region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
-        body_region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+        [condition_region, body_region]: [RegionRef<'_, ArrayIrValue<Array>, KernelOperation>; 2],
         inputs: &[LoweringValue<'c, 't>],
         bound: i64,
+        pipeline: Option<Pipeline>,
         empty_grid: bool,
     ) -> Result<Vec<LoweringValue<'c, 't>>, Error> {
         let predicate = &condition_region.atoms()[condition_region.output_ids()[0].index()];
@@ -1222,31 +1260,103 @@ impl<'c, 't> Lowering<'c, 't> {
         }
         let location = self.location;
 
-        // The loop carries its ordinary inputs, the promoted window values and the iteration counter, in that order.
+        // A counted loop takes its counter from the induction variable. The other loop carries and promoted windows
+        // have the same order in both forms. Only the general loop needs a separate iteration counter.
+        let counter = pipeline.as_ref().map(|pipeline| pipeline.counter);
         let mut initial = inputs
             .iter()
-            .filter_map(|input| match input {
-                LoweringValue::Native(value) => Some(*value),
+            .enumerate()
+            .filter_map(|(index, input)| match input {
+                LoweringValue::Native(value) if Some(index) != counter => Some(*value),
                 _ => None,
             })
             .collect::<Vec<_>>();
         let count = initial.len();
         initial.extend(self.windows.iter().map(|window| window.value));
-        initial.push(self.integer(block, 0)?);
-        let types = initial.iter().map(|value| value.r#type()).collect::<Result<Vec<_>, _>>()?;
-        let arguments = types.iter().map(|r#type| (*r#type, location)).collect::<Vec<_>>();
+        let mut arguments =
+            initial.iter().map(|value| Ok((value.r#type()?, location))).collect::<Result<Vec<_>, Error>>()?;
+        let wide = self.context.signless_integer_type(64);
 
-        let mut before = self.context.block(&arguments);
-        let before_values = carried_values(&before, inputs)?;
+        let (operation, final_counter) = if let Some(Pipeline { counter, range, limit, stages }) = pipeline {
+            let lower = self.integer(block, range.start as i64)?;
+            let mut upper = self.integer(block, range.end as i64)?;
+            let step = self.integer(block, 1)?;
+            let counter_type = inputs[counter].native()?.r#type()?;
+            let narrow = counter_type != wide.as_ref();
+
+            // Use signed I64 bounds even for U32 counters so limits above i32::MAX remain positive. Clamping a
+            // negative I64 limit to zero also gives the correct final counter when the body never executes.
+            if let Some(limit) = limit {
+                let value = inputs[limit].native()?;
+                let limit = if narrow {
+                    append(block, arith::extui(value, wide, location)?)?
+                } else {
+                    append(block, arith::maxsi(value, lower, location)?)?
+                };
+                upper = append(block, arith::minsi(upper, limit, location)?)?;
+            }
+
+            arguments.insert(0, (wide.as_ref(), location));
+            let mut body = self.context.block(&arguments);
+            let mut induction = body.argument(0)?.as_ref();
+            let mut end = upper;
+            if narrow {
+                induction = append(&mut body, arith::trunci(induction, counter_type, location)?)?;
+                end = append(block, arith::trunci(upper, counter_type, location)?)?;
+            }
+
+            let yielded =
+                self.loop_body(&mut body, body_region, inputs, Some((counter, induction)), count, empty_grid)?;
+            body.append_operation(scf::r#yield(&yielded, location)?)?;
+            let mut operation = scf::r#for(lower, upper, step, &initial, false, body.try_into()?, location)?;
+            let stages = self.context.integer_attribute(self.context.signless_integer_type(32), stages as i64);
+            operation.set_discardable_attribute("tt.num_stages", stages);
+            (block.append_operation(operation)?, Some((counter, end)))
+        } else {
+            initial.push(self.integer(block, 0)?);
+            arguments.push((wide.as_ref(), location));
+            let types = arguments.iter().map(|(r#type, _)| *r#type).collect::<Vec<_>>();
+            let mut before = self.context.block(&arguments);
+            self.while_condition(&mut before, condition_region, inputs, &types, bound, empty_grid)?;
+
+            let mut after = self.context.block(&arguments);
+            let mut yielded = self.loop_body(&mut after, body_region, inputs, None, count, empty_grid)?;
+            let counter = after.argument(types.len() - 1)?.as_ref();
+            let one = self.integer(&mut after, 1)?;
+            yielded.push(append(&mut after, arith::addi(counter, one, location)?)?);
+            after.append_operation(scf::r#yield(&yielded, location)?)?;
+
+            let operation = scf::r#while(&initial, &types, before.try_into()?, after.try_into()?, location)?;
+            (block.append_operation(operation)?, None)
+        };
+
+        for (index, window) in self.windows.iter_mut().enumerate() {
+            window.value = operation.result(count + index)?.as_ref();
+        }
+
+        carried_values(inputs, final_counter, |index| Ok(operation.result(index)?.as_ref()))
+    }
+
+    /// Checks the semantic bound before evaluating a general predicate, including any effects in that predicate.
+    fn while_condition(
+        &mut self,
+        before: &mut DetachedBlock<'c, 't>,
+        condition_region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+        inputs: &[LoweringValue<'c, 't>],
+        types: &[TypeRef<'c, 't>],
+        bound: i64,
+        empty_grid: bool,
+    ) -> Result<(), Error> {
+        let location = self.location;
+        let count = types.len() - self.windows.len() - 1;
+        let before_values = carried_values(inputs, None, |index| Ok(before.argument(index)?.as_ref()))?;
         let entering = (count..types.len() - 1)
             .map(|index| before.argument(index).map(|value| value.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
         let counter = before.argument(types.len() - 1)?.as_ref();
-        let limit = self.integer(&mut before, bound)?;
-        let within = append(
-            &mut before,
-            arith::cmpi(counter, limit, arith::IntegerComparisonPredicate::SignedLessThan, location)?,
-        )?;
+        let limit = self.integer(before, bound)?;
+        let within =
+            append(before, arith::cmpi(counter, limit, arith::IntegerComparisonPredicate::SignedLessThan, location)?)?;
 
         // The semantic bound is checked before the condition, including reference writes or assertions in that
         // condition. A Boolean conjunction would evaluate the condition once too often.
@@ -1285,15 +1395,32 @@ impl<'c, 't> Lowering<'c, 't> {
         forwarded.push(counter);
         before.append_operation(scf::condition(predicate.result(0)?.as_ref(), &forwarded, location)?)?;
 
-        let mut after = self.context.block(&arguments);
-        let after_values = carried_values(&after, inputs)?;
+        Ok(())
+    }
+
+    /// Lowers one iteration with the current state and returns the native carries and promoted windows.
+    fn loop_body(
+        &mut self,
+        after: &mut DetachedBlock<'c, 't>,
+        body_region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+        inputs: &[LoweringValue<'c, 't>],
+        induction: Option<(usize, Native<'c, 't>)>,
+        count: usize,
+        empty_grid: bool,
+    ) -> Result<Vec<Native<'c, 't>>, Error> {
+        let offset = usize::from(induction.is_some());
+        let after_values = carried_values(inputs, induction, |index| Ok(after.argument(offset + index)?.as_ref()))?;
         for (index, window) in self.windows.iter_mut().enumerate() {
-            window.value = after.argument(count + index)?.as_ref();
+            window.value = after.argument(offset + count + index)?.as_ref();
         }
 
-        let next = self.region(&mut after, body_region, &after_values, empty_grid)?;
+        let next = self.region(after, body_region, &after_values, empty_grid)?;
         let mut yielded = Vec::new();
-        for (input, value) in inputs.iter().zip(&next) {
+        for (index, (input, value)) in inputs.iter().zip(&next).enumerate() {
+            if induction.is_some_and(|(counter, _)| index == counter) {
+                continue;
+            }
+
             match (input, value) {
                 (LoweringValue::Native(_), LoweringValue::Native(value)) => yielded.push(*value),
                 (LoweringValue::Reference(left), LoweringValue::Reference(right)) if left == right => {}
@@ -1308,30 +1435,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         yielded.extend(self.windows.iter().map(|window| window.value));
 
-        let counter = after.argument(types.len() - 1)?.as_ref();
-        let one = self.integer(&mut after, 1)?;
-
-        yielded.push(append(&mut after, arith::addi(counter, one, location)?)?);
-        after.append_operation(scf::r#yield(&yielded, location)?)?;
-
-        let operation =
-            block.append_operation(scf::r#while(&initial, &types, before.try_into()?, after.try_into()?, location)?)?;
-        for (index, window) in self.windows.iter_mut().enumerate() {
-            window.value = operation.result(count + index)?.as_ref();
-        }
-
-        let mut position = 0;
-        inputs
-            .iter()
-            .map(|input| match input {
-                LoweringValue::Native(_) => {
-                    let value = operation.result(position)?.as_ref();
-                    position += 1;
-                    Ok(LoweringValue::Native(value))
-                }
-                LoweringValue::Reference(_) => Ok(input.clone()),
-            })
-            .collect()
+        Ok(yielded)
     }
 }
 
@@ -1376,6 +1480,20 @@ pub(super) fn lower_for_target<'c, 't>(
     context.load_dialect(DialectHandle::arith()?)?;
     context.load_dialect(DialectHandle::scf()?)?;
 
+    let mut pipelines = HashMap::new();
+    for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
+        if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation()
+            && let Some(stages) = operation.pipeline_stages()
+            && let Some(pipeline) = Pipeline::new(kernel, id, stages.get())
+        {
+            let pipeline = pipeline.map_err(|reason| {
+                Error::Unsupported { operation: WHILE_OPERATION_NAME, reason: reason.into() }
+                    .at_instruction(id, instruction.provenance())
+            })?;
+            pipelines.insert(id, pipeline);
+        }
+    }
+
     let location = context.unknown_location();
     let module = context.module(location)?;
     let mut lowering = Lowering {
@@ -1386,6 +1504,7 @@ pub(super) fn lower_for_target<'c, 't>(
         explicit_maximum: matches!(target, Target::Cuda { major: 10, minor: 0 }),
         promotions,
         barriers_before,
+        pipelines,
         windows: Vec::new(),
     };
 
@@ -1473,21 +1592,32 @@ fn append<'c, 't, O: DetachedOp<'c, 'c, 't>>(
     Ok(block.append_operation(operation)?.result(0)?.as_ref())
 }
 
-/// Rebinds ordinary loop carries while preserving invariant reference windows.
+/// Rebinds the portable loop state from block arguments or loop results, inserting any separate induction variable
+/// at its original position. Reference windows remain unchanged.
 fn carried_values<'c, 't>(
-    block: &DetachedBlock<'c, 't>,
     inputs: &[LoweringValue<'c, 't>],
+    induction: Option<(usize, Native<'c, 't>)>,
+    mut value: impl FnMut(usize) -> Result<Native<'c, 't>, Error>,
 ) -> Result<Vec<LoweringValue<'c, 't>>, Error> {
     let mut position = 0;
     inputs
         .iter()
-        .map(|input| match input {
-            LoweringValue::Native(_) => {
-                let value = block.argument(position)?.as_ref();
-                position += 1;
-                Ok(LoweringValue::Native(value))
+        .enumerate()
+        .map(|(index, input)| {
+            if let Some((counter, value)) = induction
+                && index == counter
+            {
+                return Ok(LoweringValue::Native(value));
             }
-            LoweringValue::Reference(_) => Ok(input.clone()),
+
+            match input {
+                LoweringValue::Native(_) => {
+                    let native = value(position)?;
+                    position += 1;
+                    Ok(LoweringValue::Native(native))
+                }
+                LoweringValue::Reference(_) => Ok(input.clone()),
+            }
         })
         .collect()
 }
@@ -1633,6 +1763,7 @@ mod tests {
             explicit_maximum: false,
             promotions: Vec::new(),
             barriers_before: HashSet::new(),
+            pipelines: HashMap::new(),
             windows: Vec::new(),
         }
     }
@@ -2621,6 +2752,120 @@ mod tests {
                 "precision `bf16_bf16_f32` requires conversions or accumulation other than an IEEE F32 dot".to_owned(),
             ),
         );
+    }
+
+    #[test]
+    fn test_lower_loop_pipeline_stages() {
+        // The first loop carries a promoted window and returns its final counter. The second uses a literal limit
+        // greater than its semantic bound. The last loop takes the kernel default.
+        #[kernel(crate = "ryft_kernels")]
+        fn count(
+            #[input(data_type = U32, rank = 0)] length: &Array,
+            #[inout(data_type = U32, rank = 0)] total: &mut Array,
+        ) {
+            let limit = length.load();
+            let mut i = 0u32;
+            #[bound(7)]
+            #[pipeline(stages = 3)]
+            while i < limit {
+                total.store(total.load() + i);
+                i += 1u32;
+            }
+
+            let mut j = 0u32;
+            #[bound(4)]
+            #[pipeline(stages = 1)]
+            while j < 9u32 {
+                total.store(total.load() + i);
+                j += 1u32;
+            }
+
+            let mut k = 0u32;
+            #[bound(3)]
+            while k < limit {
+                total.store(total.load() + j);
+                k += 1u32;
+            }
+        }
+
+        let scalar = ArrayType::scalar(DataType::U32);
+        let definition = count::definition(&scalar, &scalar).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let loops = operations(&lowered.module, "scf.for");
+        assert_eq!(loops.len(), 2);
+        for (operation, stages) in loops.iter().zip([3, 1]) {
+            assert_eq!(operation.integer_attribute("tt.num_stages").unwrap().signless_value(), stages);
+        }
+        let general = operations(&lowered.module, "scf.while");
+        assert_eq!(general.len(), 1);
+
+        // The runtime upper bound widens the unsigned limit before clipping it. The literal bound clips exactly.
+        let upper = loops[0].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(upper.name().as_str().unwrap(), "arith.minsi");
+        let value = upper.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(value.name().as_str().unwrap(), "arith.extui");
+        let upper = loops[1].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(upper.integer_attribute("value").unwrap().signless_value(), 4);
+
+        // Each following loop consumes the clipped upper bound converted back to the U32 counter type.
+        for (source, consumer, position) in [(loops[0], loops[1], 3), (loops[1], general[0], 1)] {
+            let input = consumer.operand_value(position).unwrap().cast::<OperationResultRef>().unwrap();
+            let counter = input.operation().unwrap();
+            assert_eq!(counter.name().as_str().unwrap(), "arith.trunci");
+            assert_eq!(counter.operand_value(0).unwrap(), source.operand_value(1).unwrap());
+        }
+
+        assert_eq!(loops[1].operand_value(4).unwrap(), loops[0].result(1).unwrap().as_ref());
+        assert_eq!(operations(&lowered.module, "tt.store").len(), 1);
+    }
+
+    #[test]
+    fn test_lower_loop_pipeline_signed_limit() {
+        // The inner limit ranges from -2 to 2. Its final counter must be zero on the first three iterations and
+        // must stop at the bound on the last one.
+        #[kernel(crate = "ryft_kernels")]
+        fn count(#[output(data_type = U32, shape = [])] output: &mut Array) {
+            let mut total = 0i64;
+            let mut i = 2i64;
+            #[bound(5)]
+            #[pipeline(stages = 2)]
+            while i < 12i64 {
+                let limit = i + (-4i64);
+                let mut j = 0i64;
+                #[bound(1)]
+                #[pipeline(stages = 3)]
+                while j < limit {
+                    j += 1i64;
+                }
+
+                total += j;
+                i += 1i64;
+            }
+
+            output.store(total as u32);
+        }
+
+        let definition = count::definition().unwrap();
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let loops = operations(&lowered.module, "scf.for");
+        assert_eq!(loops.len(), 2);
+
+        let upper = loops[1].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(upper.name().as_str().unwrap(), "arith.minsi");
+        let limit = upper.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(limit.name().as_str().unwrap(), "arith.maxsi");
+        assert_eq!(limit.operand_value(1).unwrap(), loops[1].operand_value(0).unwrap());
+
+        // The outer loop adds the inner loop's final counter even when the inner loop executes zero times.
+        let body = loops[0].region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let total = body.terminator().unwrap().unwrap().operand_value(0).unwrap();
+        let add = total.cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(add.name().as_str().unwrap(), "arith.addi");
+        assert_eq!(add.operand_value(1).unwrap(), loops[1].operand_value(1).unwrap());
     }
 
     #[test]

@@ -6,8 +6,8 @@
 //! expressions and exclusive updates of an accumulator avoid extra allocations.
 //!
 //! Matrix products can read complete parameter windows directly or prefetch them into shared slots. A completed
-//! operation can also lend its barrier and packed inputs to a later product. The shared memory layout lists only
-//! physical allocations. Their alignments determine the buffer offsets and the alignment of the shared base.
+//! operation can also lend its barrier and packed inputs to a later product. The shared memory layout gives each
+//! buffer an aligned offset. Buffers with disjoint lifetimes can occupy the same bytes.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -28,11 +28,11 @@ use crate::kernels::gpu::lowering::memory::{
     plan_tma_copies, validate_async_copies, validate_copy, validate_copy_source, validate_source_window,
 };
 use crate::kernels::gpu::lowering::{
-    MatrixPlan, Plan, SharedMemory, arrays, copy_depth, mma, pipeline, shape, tiles, tmem,
+    LoopLoad, MatrixPlan, Plan, SharedMemory, arrays, copy_depth, mma, pipeline, shape, tiles, tmem,
 };
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
-use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS, Mma, Options, SPECIALIZED_THREADS, Target};
+use crate::kernels::gpu::{Error, LoopResources, MAXIMUM_COPY_GROUPS, Mma, Options, SPECIALIZED_THREADS, Target};
 
 impl Plan {
     /// Plans storage and scheduling before module construction or a cache lookup. Checks source support, compilation
@@ -114,13 +114,13 @@ impl Plan {
 
         let mut plan = Self {
             storage: Vec::new(),
-            storage_slots: Vec::new(),
             counted_loops: HashMap::new(),
             pipelines: HashMap::new(),
             paired: None,
             product_fallback: None,
             pipeline_barriers: None,
             pipeline_loads: HashMap::new(),
+            default_stages: schedule.pipeline_stages().map_or(1, |stages| stages.get()),
             accumulators: HashMap::new(),
             buffer_types,
             buffer_indices,
@@ -151,28 +151,63 @@ impl Plan {
         plan.instruction_scratch.retain(|(id, _)| !plan.matrix.transports.contains_key(id));
 
         let maximum = schedule.maximum_scratch_bytes().unwrap_or(usize::MAX).min(target.maximum_shared_memory_bytes());
-        if plan.specialized(target)
+        let paired = plan.specialized(target)
             && target.blocks_per_cluster() == 1
             && options.mma() == Some(Mma::Tmem)
-            && let Some(stages) = schedule.pipeline_stages()
-            && stages.get() > 1
-            && plan.plan_product_pipeline(kernel, stages.get(), maximum)?
+            && !plan.pipeline_loads.is_empty()
+            && plan.plan_product_pipeline(kernel, plan.default_stages, maximum)?;
+
+        // The paired schedule can prefetch padded tiles that cannot use ordinary copy groups. Diagnose unmet
+        // requests only after both plans have had a chance to establish the physical source of each load.
+        if let Some(id) = plan
+            .pipeline_loads
+            .iter()
+            .filter_map(|(&id, &load)| (load == LoopLoad::Required).then_some(id))
+            .min()
         {
+            let instruction = body.instruction(id)?;
+            return Err(Error::Unsupported {
+                operation: instruction.operation().name(),
+                reason: "the loop requests multiple pipeline stages but this tile load cannot run ahead".to_owned(),
+            }
+            .at_instruction(id, instruction.provenance()));
+        }
+
+        if paired {
             if !options.tma() && copy_depth(schedule) > MAXIMUM_COPY_GROUPS {
                 return Err(Error::CopyDepth);
             }
             return Ok(plan);
         }
 
-        let mut storage = plan.shared_storage(&reusable);
+        // Keep the local storage of each reusable loop together even if splitting changes the tile sizes.
+        let mut regions = Vec::new();
+        if reusable.len() > 1 || !plan.pipelines.is_empty() {
+            regions.extend(body.regions().iter().map(|region| RegionStorage {
+                buffers: 0..0,
+                children: region.instructions().iter().flat_map(Instruction::regions).copied().collect(),
+            }));
+
+            let mut start = 0;
+            for group in plan.storage.chunk_by(|left, right| left.0.region() == right.0.region()) {
+                let region = group[0].0.region();
+                if reusable.contains(&region) {
+                    regions[region.index()].buffers = start..start + group.len();
+                }
+                start += group.len();
+            }
+        }
+
         loop {
             let scratch =
                 plan.instruction_scratch.iter().flat_map(|(_, types)| types).map(|r#type| (r#type.clone(), 256));
-            match SharedMemory::new(storage.iter().cloned().chain(scratch).collect(), maximum) {
+            let buffers = plan.storage.iter().map(|(id, array)| {
+                let alignment = if plan.tma_copies.iter().any(|copy| copy.destination() == *id) { 128 } else { 16 };
+                (array.clone(), alignment)
+            });
+            match SharedMemory::with_reuse(buffers.chain(scratch).collect(), maximum, &regions) {
                 Err(Error::SharedMemory { .. }) if plan.split_product() => {}
-                Err(Error::SharedMemory { .. }) if plan.partition_sum(kernel).is_some() => {
-                    storage = plan.shared_storage(&reusable);
-                }
+                Err(Error::SharedMemory { .. }) if plan.partition_sum(kernel).is_some() => {}
                 layout => {
                     plan.shared_memory = layout?;
                     break;
@@ -194,18 +229,21 @@ impl Plan {
             };
         }
 
-        // Choose bulk transfers after splitting so extra barriers cannot force a smaller tile or prevent a launch.
-        // Each loop can reuse the barriers once the preceding loop drains.
-        let stages = plan
-            .pipelines
-            .values()
-            .filter(|pipeline| pipeline.bulk_bytes(target.threads_per_block()).is_some())
-            .map(|pipeline| pipeline.stages())
-            .max();
-        if let Some(stages) = stages {
+        // Splitting channels can leave gaps between rows. Reserve barriers only for the final contiguous
+        // transfers, and fall back to ordinary copy groups if the barriers would exceed the budget.
+        let stages = RegionStorage::place(&regions, 0, |region, offset| {
+            if let Some(pipeline) = plan.pipelines.get_mut(&region)
+                && pipeline.bulk_bytes(target.threads_per_block()).is_some()
+            {
+                pipeline.set_barrier_offset(offset);
+                return Ok(offset + pipeline.stages());
+            }
+            Ok(offset)
+        })?;
+        if stages != 0 {
             let mut buffers = plan.shared_memory.buffers.clone();
             buffers.push((ArrayType::new_static(DataType::U64, [stages]), 16));
-            match SharedMemory::new(buffers, maximum) {
+            match SharedMemory::with_reuse(buffers, maximum, &regions) {
                 Ok(layout) => {
                     plan.pipeline_barriers = Some(plan.shared_memory.buffers.len());
                     plan.shared_memory = layout;
@@ -228,6 +266,62 @@ impl Plan {
         self.pipelines.values().map(|pipeline| pipeline.stages()).max().unwrap_or(0)
     }
 
+    /// Counts each buffer used by a body once, even when several products share the same transport.
+    pub(crate) fn loop_resources<Extension: KernelExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+    ) -> Vec<LoopResources> {
+        let body = kernel.definition().body();
+        let mut resources = vec![LoopResources::default(); body.regions().len()];
+        if let Some(products) = &self.paired {
+            for (region, usage) in products.resources() {
+                resources[region.index()] = usage;
+            }
+            return resources;
+        }
+
+        let bytes = |array: &ArrayType| ArrayAddressing::new(array.clone()).unwrap().storage_byte_len();
+        for (id, array) in &self.storage {
+            if let Some(usage) = resources.get_mut(id.region().index()) {
+                usage.shared_bytes += bytes(array);
+            }
+        }
+
+        // Only the physical owner retains a scratch allocation. Charge the same bytes to each other body
+        // that uses it, without increasing the launch budget.
+        let mut users = HashMap::new();
+        for (&id, &owner) in &self.matrix.transports {
+            if id.region() != owner.region() {
+                users.entry(owner).or_insert_with(HashSet::new).insert(id.region());
+            }
+        }
+        for (id, arrays) in &self.instruction_scratch {
+            let size = arrays.iter().map(bytes).sum::<usize>();
+            resources[id.region().index()].shared_bytes += size;
+            if let Some(regions) = users.get(id) {
+                for region in regions {
+                    resources[region.index()].shared_bytes += size;
+                }
+            }
+        }
+
+        for (&region, pipeline) in &self.pipelines {
+            let usage = &mut resources[region.index()];
+            usage.stages = pipeline.stages();
+            if self.pipeline_barriers.is_some() && pipeline.bulk_bytes(target.threads_per_block()).is_some() {
+                usage.shared_bytes += usage.stages * 8;
+            }
+        }
+
+        for (index, usage) in resources.iter_mut().enumerate() {
+            let explicit = self.matrix.live_columns.get(&RegionId::new(index)).copied().unwrap_or(0);
+            usage.columns = explicit + self.matrix.placement.reserved_columns();
+        }
+
+        resources
+    }
+
     /// Returns whether the launch overlaps two dependent products with independent row operations.
     pub(crate) fn pairs_products(&self) -> bool {
         self.paired.is_some()
@@ -240,12 +334,14 @@ impl Plan {
 
     /// Returns the decision for a loop tile load when the caller requested lookahead.
     pub(crate) fn pipelines_load(&self, id: InstructionId) -> Option<bool> {
-        self.pipeline_loads.get(&id).copied()
+        self.pipeline_loads.get(&id).map(|load| *load != LoopLoad::Ordinary)
     }
 
     /// Returns the native instruction family for a prefetched tile.
     pub(crate) fn pipeline_copy(&self, id: InstructionId, target: &Target) -> &'static str {
-        if self.paired.is_some()
+        if self.pipeline_loads[&id] == LoopLoad::Index {
+            "index table"
+        } else if self.paired.is_some()
             || self.pipeline_barriers.is_some()
                 && self.pipelines[&id.region()].bulk_bytes(target.threads_per_block()).is_some()
         {
@@ -302,52 +398,7 @@ impl Plan {
         self.parallel_count
     }
 
-    /// Independent loop bodies retire all readers and drain their copy groups before exit. Their local slots can serve
-    /// successive loops because the caller owns any values that survive the backedge.
-    fn shared_storage(&mut self, reusable: &HashSet<RegionId>) -> Vec<(ArrayType, usize)> {
-        self.storage_slots.clear();
-        let mut storage: Vec<(ArrayType, usize)> = Vec::with_capacity(self.storage.len());
-        let mut slots = HashMap::new();
-        let rings = self
-            .pipelines
-            .values()
-            .flat_map(|pipeline| pipeline.loads())
-            .map(|load| (load.output(), load.tile()))
-            .collect::<HashMap<_, _>>();
-        for region in self.storage.chunk_by(|left, right| left.0.region() == right.0.region()) {
-            let reusable = reusable.len() > 1 && reusable.contains(&region[0].0.region());
-            let mut counts = HashMap::new();
-            for (owner, r#type) in region {
-                let mut slot = storage.len();
-                if reusable {
-                    // Match equal tiles in declaration order. A loop that cannot prefetch its last window can borrow
-                    // the first slot of an earlier ring. Keep the largest ring regardless of loop order.
-                    let tile = rings.get(owner).copied().unwrap_or(r#type);
-                    let count = counts.entry(tile).or_insert(0);
-                    slot = *slots.entry((tile, *count)).or_insert(slot);
-                    *count += 1;
-                }
-
-                self.storage_slots.push(slot);
-                if slot == storage.len() {
-                    let alignment =
-                        if self.tma_copies.iter().any(|copy| copy.destination() == *owner) { 128 } else { 16 };
-                    storage.push((r#type.clone(), alignment));
-                } else if rings.contains_key(owner) {
-                    let (current, _) = &mut storage[slot];
-                    if current.data_type() != DataType::U8
-                        || current.element_count().unwrap() < r#type.element_count().unwrap()
-                    {
-                        *current = r#type.clone();
-                    }
-                }
-            }
-        }
-
-        storage
-    }
-
-    /// Collects loop and matrix constraints before validating each region. Returns the entry loops whose local
+    /// Collects loop and matrix constraints before validating each region. Returns the loops whose local
     /// allocations may share storage once the last reader and any outstanding copies have finished.
     fn plan_body<Extension: KernelExtension + Into<GpuOperation>>(
         &mut self,
@@ -357,7 +408,7 @@ impl Plan {
         schedule: &KernelSchedule,
     ) -> Result<HashSet<RegionId>, Error> {
         let body = kernel.definition().body();
-        let mut loop_bodies = vec![false; body.regions().len()];
+        let mut body_loops = vec![None; body.regions().len()];
         let mut uses = vec![0usize; body.regions().len()];
         let mut loops = Vec::new();
         for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
@@ -391,68 +442,88 @@ impl Plan {
                 uses[nested.index()] += 1;
             }
 
-            if matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
-                loop_bodies[instruction.regions()[1].index()] = true;
-                loops.push((id, instruction));
+            if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() {
+                body_loops[instruction.regions()[1].index()] = Some(loops.len());
+                loops.push((id, instruction, operation.pipeline_stages(), kernel.loop_bounds(id)));
             }
         }
 
-        // The loop owns the full copy queue. Only a single caller can establish the physical source and counter.
-        let stages = schedule.pipeline_stages().map_or(1, |stages| stages.get());
+        // A loop chooses its depth independently of its parent. Where callers share a region, even one explicit
+        // request makes lookahead mandatory. A later caller using the kernel default cannot relax that requirement.
         let mut counted = vec![None; body.regions().len()];
-        let mut in_loop = (stages > 1).then(|| vec![false; body.regions().len()]);
-        let starts = (stages > 1 && target.blocks_per_cluster() == 1 && !loops.is_empty())
-            .then(|| pipeline::entry_starts(body.entry_region_ref()));
+        let mut requests = vec![None; body.regions().len()];
+        let mut parent = None;
+        let mut captures = Vec::new();
         let mut reusable = HashSet::new();
-        for (id, instruction) in loops {
-            if let Some(in_loop) = &mut in_loop {
+        for &(id, instruction, hint, ref bounds) in &loops {
+            let stages = hint.map_or(self.default_stages, |stages| stages.get());
+            if stages > 1 {
                 for nested in instruction.regions() {
-                    in_loop[nested.index()] = true;
+                    *requests[nested.index()].get_or_insert(false) |= hint.is_some();
                 }
             }
 
             let region = instruction.regions()[1];
-            let mut bounds = kernel.counted_loop(id);
-            let exclusive = id.region() == body.entry_region_ref().id() && uses[region.index()] == 1;
-            if exclusive
-                && let Some(starts) = &starts
-                && let Some(pipeline) = pipeline::plan_loop(kernel, id, bounds.clone(), stages, starts)
+            let exclusive = uses[region.index()] == 1;
+            if stages > 1
+                && exclusive
+                && target.blocks_per_cluster() == 1
+                && let Some(bounds) = bounds
             {
-                bounds = Some((pipeline.counter(), pipeline.range()));
-                self.pipelines.insert(region, pipeline);
-                reusable.insert(region);
-            } else if exclusive
-                && body.region(region)?.instructions().iter().all(|instruction| read_only(instruction.operation()))
+                // Sibling loops share the same capture bounds. The enclosing counter is available even
+                // when its loop does not prefetch any tiles.
+                if parent != Some(id.region()) {
+                    let induction = body_loops[id.region().index()]
+                        .filter(|_| uses[id.region().index()] == 1)
+                        .and_then(|owner| loops[owner].3.as_ref())
+                        .map(|(position, range, _)| (*position, range.clone()));
+                    captures = pipeline::capture_starts(body.region_ref(id.region())?, induction);
+                    parent = Some(id.region());
+                }
+
+                if let Some(pipeline) = pipeline::plan_loop(kernel, id, bounds.clone(), stages, &captures) {
+                    self.pipelines.insert(region, pipeline);
+                }
+            }
+
+            let pipelined = self.pipelines.contains_key(&region);
+            if exclusive
+                && (pipelined
+                    || body.region(region)?.instructions().iter().all(|instruction| read_only(instruction.operation())))
             {
                 reusable.insert(region);
             }
 
-            if let Some((position, range)) = bounds {
-                self.counted_loops.insert(id, (position, range));
-                for nested in instruction.regions() {
-                    counted[nested.index()] = Some(position);
+            // Only a pipeline carries the runtime limit. Ordinary counted loops require an exact I64 range.
+            let Some((position, range, limit)) = bounds else { continue };
+            if !pipelined {
+                let counter = array_type(body.region_ref(id.region())?, instruction.inputs()[*position]);
+                if limit.is_some() || counter.data_type() != DataType::I64 {
+                    continue;
                 }
+            }
+
+            self.counted_loops.insert(id, (*position, range.clone()));
+            for nested in instruction.regions() {
+                counted[nested.index()] = Some(*position);
             }
         }
 
         // Report ordinary loads in predicates and nested branches too. The arena stores regions before their callers,
         // so walking backwards propagates loop membership to every child.
-        if let Some(mut in_loop) = in_loop {
-            for index in (0..in_loop.len()).rev() {
-                if !in_loop[index] {
-                    continue;
+        for index in (0..requests.len()).rev() {
+            let Some(required) = requests[index] else { continue };
+            let region = body.region_ref(RegionId::new(index))?;
+            for (position, instruction) in region.instructions().iter().enumerate() {
+                if !matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
+                    for nested in instruction.regions() {
+                        *requests[nested.index()].get_or_insert(false) |= required;
+                    }
                 }
 
-                let region = body.region_ref(RegionId::new(index))?;
-                for (position, instruction) in region.instructions().iter().enumerate() {
-                    for nested in instruction.regions() {
-                        in_loop[nested.index()] = true;
-                    }
-
-                    if matches!(instruction.operation(), KernelOperation::TileLoad(_)) {
-                        let id = InstructionId::new(region.id(), position);
-                        self.pipeline_loads.insert(id, false);
-                    }
+                if matches!(instruction.operation(), KernelOperation::TileLoad(_)) {
+                    let id = InstructionId::new(region.id(), position);
+                    self.pipeline_loads.insert(id, if required { LoopLoad::Required } else { LoopLoad::Ordinary });
                 }
             }
         }
@@ -478,12 +549,13 @@ impl Plan {
 
             // The same region can receive different inputs at different call sites.
             let exclusive = counted[region_index].filter(|_| uses[region_index] == 1);
-            let induction = exclusive.filter(|_| loop_bodies[region_index]);
-            let predicate = exclusive.is_some() && !loop_bodies[region_index];
-            let updates = loop_bodies[region_index] && uses[region_index] == 1;
+            let loop_body = body_loops[region_index].is_some();
+            let induction = exclusive.filter(|_| loop_body);
+            let predicate = exclusive.is_some() && !loop_body;
+            let updates = loop_body && uses[region_index] == 1;
             let mut depths = deferred_depths(region, options);
             let scalars = uniform_scalars(region, induction, self.pipelines.get(&region.id()), &self.counted_loops);
-            let mut skip_storage = omitted_storage(kernel, region, loop_bodies[region_index], &scalars);
+            let mut skip_storage = omitted_storage(kernel, region, loop_body, &scalars);
             let plan_tiles = self.uses_tmem && target.blocks_per_cluster() == 1;
             if updates || plan_tiles {
                 let mut counts = atom_use_counts(region);
@@ -513,13 +585,16 @@ impl Plan {
             }
 
             if let Some(pipeline) = self.pipelines.get(&region.id()) {
+                if let Some(table) = pipeline.table_instruction() {
+                    self.pipeline_loads.insert(table, LoopLoad::Index);
+                }
                 for load in pipeline.loads() {
                     let bytes = ArrayAddressing::new(load.tile().clone())?.storage_byte_len();
                     let size = bytes.checked_mul(pipeline.stages()).ok_or_else(|| Error::Invalid {
                         message: "loop copy storage exceeds the native address range".to_owned(),
                     })?;
                     self.storage.push((load.output(), ArrayType::new_static(DataType::U8, [size])));
-                    self.pipeline_loads.insert(load.instruction(), true);
+                    self.pipeline_loads.insert(load.instruction(), LoopLoad::Prefetched);
                     skip_storage[load.output().atom().index()] = true;
                 }
             }
@@ -658,9 +733,45 @@ impl Plan {
     }
 }
 
+/// Storage that remains live while a region executes its nested regions.
+struct RegionStorage {
+    /// Local buffer slots that can be reused once the loop drains its copies.
+    buffers: Range<usize>,
+
+    /// Regions called by the instructions in this region.
+    children: Vec<RegionId>,
+}
+
+impl RegionStorage {
+    /// Regions precede their callers. Walking backwards places each child after all live parents and lets
+    /// sequential calls reuse the entire preceding subtree, including any nested loops.
+    fn place(
+        regions: &[Self],
+        base: usize,
+        mut allocate: impl FnMut(RegionId, usize) -> Result<usize, Error>,
+    ) -> Result<usize, Error> {
+        let mut offsets = vec![base; regions.len()];
+        let mut maximum = base;
+        for (index, region) in regions.iter().enumerate().rev() {
+            let end = allocate(RegionId::new(index), offsets[index])?;
+            maximum = maximum.max(end);
+            for child in &region.children {
+                offsets[child.index()] = offsets[child.index()].max(end);
+            }
+        }
+        Ok(maximum)
+    }
+}
+
 impl SharedMemory {
     /// Places stricter alignments first and keeps the offsets in buffer order.
     pub(super) fn new(buffers: Vec<(ArrayType, usize)>, maximum: usize) -> Result<Self, Error> {
+        Self::with_reuse(buffers, maximum, &[])
+    }
+
+    /// Each range owns the local buffers of a drained loop. Keep separate typed views at the same base
+    /// so even loops with different tile shapes and element types can share the largest allocation.
+    fn with_reuse(buffers: Vec<(ArrayType, usize)>, maximum: usize, regions: &[RegionStorage]) -> Result<Self, Error> {
         const ALIGNMENTS: [usize; 3] = [256, 128, 16];
 
         let mut alignment = 16;
@@ -684,18 +795,31 @@ impl SharedMemory {
             offset.checked_add(bytes).ok_or(Error::SharedMemory { required: usize::MAX, maximum })
         };
 
-        let mut required = 0;
-        for priority in ALIGNMENTS {
-            for (index, &(_, requested)) in buffers.iter().enumerate() {
-                if requested == priority {
-                    required = place(required, index)?;
+        let mut shared = vec![false; regions.iter().map(|region| region.buffers.end).max().unwrap_or(0)];
+        for region in regions {
+            shared[region.buffers.clone()].fill(true);
+        }
+
+        let mut layout = |ordered: bool| -> Result<usize, Error> {
+            let mut end = 0;
+            for &priority in if ordered { ALIGNMENTS.as_slice() } else { &[0] } {
+                for (index, &(_, requested)) in buffers.iter().enumerate() {
+                    if (!ordered || requested == priority) && !shared.get(index).copied().unwrap_or(false) {
+                        end = place(end, index)?;
+                    }
                 }
             }
-        }
+
+            RegionStorage::place(regions, end, |region, base| {
+                regions[region.index()].buffers.clone().try_fold(base, &mut place)
+            })
+        };
+
+        let mut required = layout(true)?;
 
         // A barrier between two TMA destinations can occupy an alignment gap in declaration order.
         if required > maximum && alignment > 16 {
-            required = required.min((0..buffers.len()).try_fold(0, place)?);
+            required = required.min(layout(false)?);
         }
         if required > maximum {
             return Err(Error::SharedMemory { required, maximum });
@@ -1266,6 +1390,10 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
             if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() {
                 let condition = region.with_id(instruction.regions()[0])?;
                 let body = region.with_id(instruction.regions()[1])?;
+                if !live.is_empty() {
+                    let columns = live.iter().map(|(value, _)| matrix.columns[value]).sum();
+                    matrix.live_columns.insert(body.id(), columns);
+                }
                 let mut carried = HashSet::new();
                 for (position, &input) in instruction.inputs().iter().enumerate() {
                     let allocation = owner(input, &aliases);
@@ -1340,6 +1468,8 @@ fn plan_tensor_allocations<Extension: KernelExtension + Into<GpuOperation>>(
             matrix.columns.insert(result, columns);
             live.push((result, id));
             let allocated = live.iter().map(|(value, _)| matrix.columns[value]).sum::<usize>();
+            let peak = matrix.live_columns.entry(region.id()).or_default();
+            *peak = (*peak).max(allocated);
             matrix.placement.observe(allocated, columns);
             if allocated > 512 {
                 return Err(unsupported("live tensor memory allocations exceed 512 columns per CTA"));
@@ -2038,7 +2168,7 @@ mod tests {
         dimension_loop, rejection, render_module, scalar_extent_definition, tile_load_definition, tma_definition,
     };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
-    use crate::kernels::gpu::tests::copy_definition;
+    use crate::kernels::gpu::tests::{copy_definition, product_loops};
 
     use super::*;
 
@@ -2464,6 +2594,7 @@ mod tests {
                 let allocation = context.bind(Extension(Tmem(allocate)), vec![], &[])?;
                 context.while_loop(
                     4,
+                    None,
                     vec![context.scalar::<i64>(0)?],
                     |condition, state| state[0].less_than(&condition.scalar::<i64>(iterations)?),
                     |body, state| {
@@ -2568,6 +2699,7 @@ mod tests {
             )?;
             let result = context.while_loop(
                 2,
+                None,
                 allocation,
                 |condition, state| {
                     state[0].read()?;
@@ -2882,6 +3014,22 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_loop_resources_shared_transport() {
+        let definition = product_loops::<128>();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let plan = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        let resources = plan.loop_resources(&kernel, &target);
+
+        assert_eq!(plan.matrix.transports.len(), 1);
+        let (&user, &owner) = plan.matrix.transports.iter().next().unwrap();
+        assert_ne!(owner.region(), user.region());
+        assert_eq!(resources[owner.region().index()].shared_bytes, 4096);
+        assert_eq!(resources[user.region().index()].shared_bytes, 4096);
+    }
+
+    #[test]
     fn test_plan_drains_copy_groups() {
         let grid = Grid::new(vec![GridAxis::sequential(2)]).unwrap();
         let call = KernelCallOperation::from_windows(
@@ -2961,6 +3109,22 @@ mod tests {
             SharedMemory::new(buffers, DEFAULT_SHARED_MEMORY_BYTES),
             Err(Error::Invalid { message }) if message == "shared memory alignment must be 16, 128, or 256 bytes",
         ));
+    }
+
+    #[test]
+    fn test_shared_memory_with_reuse() {
+        // A small parent holds a tile across a nested loop. A later top-level loop can reuse both allocations.
+        let ring = (ArrayType::new_static(DataType::F32, [8192]), 16);
+        let tile = (ArrayType::new_static(DataType::F32, [4]), 16);
+        let regions = [
+            RegionStorage { buffers: 0..1, children: vec![] },
+            RegionStorage { buffers: 1..2, children: vec![RegionId::new(0)] },
+            RegionStorage { buffers: 2..3, children: vec![] },
+            RegionStorage { buffers: 0..0, children: vec![RegionId::new(1), RegionId::new(2)] },
+        ];
+        let layout = SharedMemory::with_reuse(vec![ring.clone(), tile, ring], 48 * 1024, &regions).unwrap();
+        assert_eq!(layout.bytes, 32_784);
+        assert_eq!(layout.offsets, [16, 0, 0]);
     }
 
     #[test]

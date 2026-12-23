@@ -144,6 +144,7 @@
 //! receivers can check their size, and the service retains records for the lifetime of the runtime launch.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -283,7 +284,7 @@ const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";
 /// Custom call attribute recording the semantic digest of a Ryft kernel.
 const KERNEL_SEMANTIC_ATTRIBUTE: &str = "ryft.kernel.semantic";
 
-/// Custom call attribute recording the digest of the compiler and adapter configurations.
+/// Custom call attribute recording the digest of the compiler and adapter configurations and loop pipeline hints.
 const KERNEL_CONFIGURATION_ATTRIBUTE: &str = "ryft.kernel.configuration";
 
 /// Custom call attribute recording the serialized provenance of a Ryft kernel.
@@ -301,9 +302,9 @@ const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 /// Registration and target capability checks must precede native loading or execution.
 ///
 /// Both [`KernelCustomCall`] and [`KernelCompilerBinding`] check the logical signature, aliases and effects after the
-/// adapter returns. They record the compiler configuration and the kernel's semantic digest. A binding can reuse the
-/// same operation across calls with the same semantic key in one program. Without an exact key, the binding submits
-/// each call separately to the compiler and omits the digest if compilation succeeds.
+/// adapter returns. They record the compiler configuration, loop pipeline hints, and the kernel's semantic digest.
+/// A binding can reuse the same operation across calls with the same semantic key and loop hints in one program.
+/// Without an exact key, the binding submits each call separately and omits the digest if compilation succeeds.
 ///
 /// An adapter must preserve the kernel's logical inputs and outputs. The XLA integration discharges only the reference
 /// state that the definition proves local. An adapter implementing native checked assertions must return precisely
@@ -414,7 +415,7 @@ impl<Extension: PortableKernelExtension> KernelCustomCall<Extension> {
     /// Builds a custom call from an available typed output, permitting use with only a runtime when the output format
     /// supports it. `configuration` must be the complete key emitted by the compiler that produced `output`. Before
     /// using this constructor on reloaded output, the caller must validate the persisted adapter, schema, and plugin
-    /// compatibility. The resulting custom call identity includes the adapter configuration separately.
+    /// compatibility. The resulting custom call identity also includes the adapter configuration and loop hints.
     ///
     /// # Errors
     ///
@@ -491,9 +492,9 @@ pub trait CustomCallOperationKernelExtension {
     ///
     /// A reusable call must carry the current schema and both SHA-256 digests. The semantic digest must identify
     /// `kernel`. Staged calls without an exact semantic key omit that digest and fail this check. Supply the producer
-    /// and adapter keys in `expected_configuration` to check the configuration digest. For staged calls the producer
-    /// key includes the execution facts. A raw call may omit all three annotations only when `expected_configuration`
-    /// is [`None`]. Matching digests do not authenticate a native image.
+    /// and adapter keys in `expected_configuration` to check the configuration digest, including the loop hints in
+    /// `kernel`. For staged calls the producer key includes the execution facts. A raw call may omit all three
+    /// annotations only when `expected_configuration` is [`None`]. Matching digests do not authenticate a native image.
     ///
     /// # Errors
     ///
@@ -563,9 +564,9 @@ impl CustomCallOperationKernelExtension for CustomCallOperation {
             });
         }
 
-        if expected_configuration
-            .is_some_and(|(producer, adapter)| configuration_digest(producer, adapter) != *configuration)
-        {
+        if expected_configuration.is_some_and(|(producer, adapter)| {
+            configuration_digest(kernel.definition(), producer, adapter) != *configuration
+        }) {
             return Err(KernelCallError::Invalid {
                 message: "kernel configuration digest differs from the expected binding".into(),
             });
@@ -777,8 +778,8 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
         if let Some(semantic) = semantic {
             custom_call = custom_call.with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, hex::encode(Sha256::digest(semantic)));
         }
-        custom_call = custom_call
-            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration_digest(configuration, adapter_configuration));
+        let digest = configuration_digest(self.definition(), configuration, adapter_configuration);
+        custom_call = custom_call.with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, digest);
 
         let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
         custom_call.infer_output_types(&input_types, &[])?;
@@ -947,13 +948,37 @@ fn validate_kernel_input_placements(inputs: &[ArrayType], options: &CompilationO
     Ok(())
 }
 
-/// Hashes the two length-delimited components of the compiler configuration recorded on a custom call.
-fn configuration_digest(producer: &[u8], adapter: &[u8]) -> String {
+/// Identifies reusable output from a single compiler binding. The semantic key alone selects the binding.
+#[derive(PartialEq, Eq, Hash)]
+struct KernelCallKey {
+    /// Exact portable kernel semantics.
+    semantic: String,
+
+    /// Explicit pipeline settings in instruction order.
+    loops: String,
+}
+
+/// Encodes explicit loop hints as a suffix to a complete key. Unhinted kernels retain their original identities.
+fn loop_configuration<Extension: PortableKernelExtension>(definition: &KernelDefinition<Extension>) -> String {
+    let mut key = String::new();
+    for (index, stages) in definition.loop_pipeline_stages() {
+        write!(key, "\n{index}={stages}").unwrap();
+    }
+    key
+}
+
+/// Hashes the length-delimited producer and adapter keys followed by any explicit loop hints.
+fn configuration_digest<Extension: PortableKernelExtension>(
+    definition: &KernelDefinition<Extension>,
+    producer: &[u8],
+    adapter: &[u8],
+) -> String {
     let mut hash = Sha256::new();
     for component in [producer, adapter] {
         hash.update((component.len() as u64).to_le_bytes());
         hash.update(component);
     }
+    hash.update(loop_configuration(definition));
     hex::encode(hash.finalize())
 }
 
@@ -992,6 +1017,7 @@ pub(crate) mod tests {
         KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess, MappingExpression,
         ParameterWindow,
     };
+    use ryft_macros::kernel;
 
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client, hash_of};
     use crate::{
@@ -1270,6 +1296,23 @@ pub(crate) mod tests {
             KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap();
         let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         KernelDefinition::trace(operation, |(references, _)| references[0].write(&references[0].read()?)).unwrap()
+    }
+
+    /// Varies only the pipeline hint on a bounded loop, keeping its arithmetic and signature fixed.
+    pub(super) fn loop_definition<const STAGES: usize>() -> KernelDefinition {
+        /// Increments a scalar four times.
+        #[kernel(crate = "ryft_kernels")]
+        fn count<const STAGES: usize>(#[inout(data_type = I32, rank = 0)] input: &mut Array) {
+            let mut value = input.load();
+            #[bound(4)]
+            #[pipeline(stages = STAGES)]
+            while true {
+                value += 1i32;
+            }
+            input.store(value);
+        }
+
+        count::definition::<STAGES>(&ArrayType::scalar(DataType::I32)).unwrap()
     }
 
     /// An in-place copy over two grid points whose window starts at `1 - coordinate`. The coordinate type admits
@@ -1778,7 +1821,7 @@ pub(crate) mod tests {
         let (module, boundary_mapping, _requirements) = lowered.into_parts();
         assert!(boundary_mapping.requires_assertion_handler());
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
-        let configuration = configuration_digest(b"configuration", b"ryft.test.fixed.schema1");
+        let configuration = configuration_digest(&definition, b"configuration", b"ryft.test.fixed.schema1");
         assert_eq!(
             module,
             formatdoc! {r#"
@@ -2102,7 +2145,7 @@ pub(crate) mod tests {
         ));
 
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
-        let configuration = configuration_digest(b"producer", &adapter_key);
+        let configuration = configuration_digest(&definition, b"producer", &adapter_key);
         let mistyped = CustomCallOperation::new("ryft.test.raw", vec![])
             .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, "1")
             .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, semantic.clone())

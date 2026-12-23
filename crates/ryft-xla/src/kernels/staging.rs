@@ -37,7 +37,7 @@ use ryft_core::{
     NamedAxis, Operation as CoreOperation, OperationBoundaryPruning, OperationFoldOutput, OperationProvider,
     OutputRegionProvenance, ParallelAllGather, ParallelAllGatherOutputVariance, ParallelPermute, ParallelReduce,
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
-    PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder, ProgramError, ReductionKind,
+    PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder, ProgramError, Provenance, ReductionKind,
     ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceDischargeContext,
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
     Region, RegionArena, RegionDataFlow, RegionId, RegionInterface, RegionLiveness, RegionRef, RegionRole, RegionSlot,
@@ -59,8 +59,9 @@ use crate::compilation::authentication::CacheKey;
 use crate::kernels::caching::KernelArtifact;
 use crate::kernels::tuning::SharedKernelCompiler;
 use crate::kernels::{
-    CustomCallOperationKernelExtension, KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension,
-    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding, with_kernel_provenance,
+    CustomCallOperationKernelExtension, KernelCallError, KernelCallKey, KernelCustomCallAdapter,
+    VerifiedKernelCompilationExtension, loop_configuration, placed_custom_call, unbound_kernel_axis_message,
+    validate_kernel_input_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -1847,8 +1848,8 @@ impl KernelCompilerBinding {
 
             let execution = facts.execution_key()?;
             let configuration = encode_length_prefixed_pair(compiler_configuration, execution.as_bytes());
-            let semantic = entry.as_ref().map(|entry| entry.key().as_str());
-            let artifact = if let Some(((disk, authentication, handler), key)) = cache.zip(semantic) {
+            let key = entry.as_ref().map(|entry| entry.key());
+            let artifact = if let Some(((disk, authentication, handler), key)) = cache.zip(key) {
                 admit()?;
                 Some(KernelArtifact::new(disk, authentication, handler, key, &configuration, adapter_configuration))
             } else {
@@ -1869,6 +1870,7 @@ impl KernelCompilerBinding {
                     &schedule,
                     compiler_configuration,
                 )?;
+                let semantic = key.map(|key| key.semantic.as_str());
                 let call =
                     verified.build_custom_call(semantic, &configuration, &output, adapter, adapter_configuration)?;
                 if let Some(artifact) = artifact {
@@ -2060,7 +2062,8 @@ impl KernelCompilerBinding {
     ) -> Result<Cow<'o, CustomCallOperation>, KernelCallError> {
         let key = definition.semantic_key().ok();
         let binding = self.for_key(key.as_deref());
-        let entry = key.map(|key| calls.compiled.entry(key));
+        let entry =
+            key.map(|semantic| calls.compiled.entry(KernelCallKey { semantic, loops: loop_configuration(definition) }));
         let runtime = binding.runtime();
 
         // A repeated call still needs live admission, but its runtime requirements are already known.
@@ -2156,7 +2159,7 @@ type CompileKernel = dyn Send
     + for<'o> Fn(
         &KernelDefinition<KernelExtension>,
         &KernelExecutionFacts,
-        Option<Entry<'o, String, CustomCallOperation>>,
+        Option<Entry<'o, KernelCallKey, CustomCallOperation>>,
         Option<(&DiskCache, &CacheKey, &str)>,
     ) -> Result<Cow<'o, CustomCallOperation>, KernelCallError>;
 
@@ -2184,8 +2187,8 @@ enum Inspection<'a> {
 /// Resources shared by all reachable calls during one selection.
 #[derive(Default)]
 struct KernelCalls {
-    /// Unplaced calls keyed by exact semantics. Each key selects exactly one binding.
-    compiled: HashMap<String, CustomCallOperation>,
+    /// Unplaced calls available for reuse.
+    compiled: HashMap<KernelCallKey, CustomCallOperation>,
 
     /// Loaded once, only if a selected binding can use the disk cache.
     authentication: OnceCell<Option<CacheKey>>,
@@ -2449,7 +2452,17 @@ pub(crate) fn select_kernels(
                         // the types that the kernel call gave them, since the instruction keeps its output atoms.
                         let compiled = binding.compile(&definition, &facts, &mut calls, disk_cache)?;
                         let compiled = placed_custom_call(&compiled, &actual_input_types, &output_types)?;
-                        let compiled = with_kernel_provenance(&definition, compiled)?;
+
+                        // Keep the call site and the kernel body in MLIR locations. Adding them to the handler's
+                        // attributes would change the persistent compilation key when a source line moves.
+                        let origins = definition
+                            .body()
+                            .regions()
+                            .iter()
+                            .flat_map(|region| region.instructions())
+                            .map(|instruction| instruction.provenance().clone());
+                        let provenance =
+                            Provenance::fused(std::iter::once(instruction.provenance().clone()).chain(origins));
 
                         return Ok(Instruction::new(
                             compiled.into(),
@@ -2457,7 +2470,7 @@ pub(crate) fn select_kernels(
                             instruction.outputs().to_vec(),
                             vec![],
                         )
-                        .with_provenance(instruction.provenance().clone()));
+                        .with_provenance(provenance));
                     }
 
                     Ok(instruction.clone())
@@ -2958,11 +2971,9 @@ mod tests {
 
     use crate::kernels::tests::{
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, ImageAdapter, binding, cpu_binding,
-        definition, mapping_assertion_definition,
+        definition, loop_definition, mapping_assertion_definition,
     };
-    use crate::kernels::{
-        KERNEL_PROVENANCE_ATTRIBUTE, KERNEL_SCHEMA_ATTRIBUTE, KERNEL_SEMANTIC_ATTRIBUTE, configuration_digest,
-    };
+    use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, KERNEL_SEMANTIC_ATTRIBUTE, configuration_digest};
     use crate::lowering::programs::ProgramLoweringAnalysisExtension;
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::test_manual_mesh;
@@ -8044,7 +8055,7 @@ mod tests {
         let producer =
             encode_length_prefixed_pair(&compiler_configuration, facts().unwrap().execution_key().unwrap().as_bytes());
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
-        let configuration = configuration_digest(&producer, b"fixture");
+        let configuration = configuration_digest(&definition, &producer, b"fixture");
         assert_eq!(
             selected.to_string(),
             formatdoc! {r#"
@@ -8550,6 +8561,8 @@ mod tests {
 
         // Only the first copy has a source location and only the last has a placed input.
         let [first, squared, last] = selected.instructions() else { panic!("expected three calls") };
+        assert_eq!(first.provenance().to_string(), "copy");
+        assert!(last.provenance().is_unknown());
         let (Operation::CustomCall(first), Operation::CustomCall(squared), Operation::CustomCall(last)) =
             (first.operation(), squared.operation(), last.operation())
         else {
@@ -8558,10 +8571,7 @@ mod tests {
         assert_eq!(first.output_types(), &[scalar]);
         assert_eq!(last.output_types(), &[placed]);
         assert_eq!(first.input_output_aliases(), last.input_output_aliases());
-        assert_eq!(
-            first.attributes(),
-            last.clone().with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, r#"["copy"]"#).attributes(),
-        );
+        assert_eq!(first.attributes(), last.attributes());
         assert_ne!(squared.attributes(), last.attributes());
 
         // A new selection starts empty. With a disk cache only the first selection needs the compiler.
@@ -8579,6 +8589,43 @@ mod tests {
         assert_eq!(select(Some(&cache)).to_string(), expected);
         assert_eq!(adapter.validations() - validations, 2);
         assert_eq!(compilations.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn test_select_kernels_loop_pipeline_stages() {
+        let first = loop_definition::<1>();
+        let second = loop_definition::<3>();
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let context = inputs[0].context();
+                let outputs = context.call_kernel(&first, &inputs)?;
+                context.call_kernel(&second, &outputs)
+            },
+            first.operation().input_types(),
+        )
+        .unwrap();
+
+        // Both calls select the same compiler but require separate entries in both caches.
+        let adapter = Arc::new(ImageAdapter::default());
+        let image = image_binding(FixtureTarget::Available, 1, &adapter);
+        let binding = cpu_binding(b"copy", "copy", 1).with_kernel(&first, image).unwrap();
+        let directory = tempdir().unwrap();
+        let cache = DiskCache::open(directory.path()).unwrap();
+        for _ in 0..2 {
+            let selected = select_kernels(
+                &program,
+                Some(&binding),
+                &["fixture".to_owned()],
+                LoweringRules::builtin(),
+                Some(&cache),
+                facts,
+            )
+            .unwrap()
+            .unwrap();
+            let [left, right] = selected.program().instructions() else { panic!("expected two calls") };
+            assert_ne!(left.operation(), right.operation());
+            assert_eq!(adapter.builds(), 2);
+        }
     }
 
     #[test]

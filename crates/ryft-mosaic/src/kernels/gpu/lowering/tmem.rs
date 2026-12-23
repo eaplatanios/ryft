@@ -1847,6 +1847,7 @@ mod tests {
                 let state = vec![context.scalar::<i64>(0)?, limit.read()?, operand, right.clone(), accumulator];
                 let results = context.while_loop(
                     4,
+                    None,
                     state,
                     |_, state| state[0].less_than(&state[1]),
                     |body, mut state| {

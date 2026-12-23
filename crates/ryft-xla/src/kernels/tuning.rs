@@ -48,7 +48,8 @@ use crate::kernels::staging::{
     KernelCompilerBinding, KernelExecutionFacts, KernelExtension, KernelTarget, kernel_program,
 };
 use crate::kernels::{
-    KernelCallError, KernelCustomCallAdapter, validate_kernel_effects, validate_kernel_input_placements,
+    KernelCallError, KernelCustomCallAdapter, loop_configuration, validate_kernel_effects,
+    validate_kernel_input_placements,
 };
 use crate::{
     Array, CompilationOptions, CompiledProgram, Error, ExtentBucketing, FeedbackDirectedProfile,
@@ -325,7 +326,7 @@ impl KernelTuningRequest {
     ///
     /// # Parameters
     ///
-    ///   - `kernel`: verified kernel whose semantic key is included in the request identity.
+    ///   - `kernel`: verified kernel whose semantic key and loop pipeline hints are included in the request identity.
     ///   - `compiler`: kernel compiler queried for each candidate schedule's configuration key.
     ///   - `target`: execution target validated against `facts`.
     ///   - `options`: compiler options folded into each candidate's configuration key.
@@ -444,7 +445,7 @@ impl KernelTuningRequest {
         let identity = serde_json::to_vec(&(
             1,
             "host-submit-completion-upper-median-v1",
-            semantic,
+            semantic + &loop_configuration(kernel.definition()),
             &adapter_configuration,
             facts.execution_key()?,
             environment,
@@ -1481,7 +1482,7 @@ pub(super) mod tests {
     use ryft_pjrt::protos::OptionValue;
     use ryft_pjrt::{Client, Error as PjrtError, Version};
 
-    use crate::kernels::tests::FixtureAdapter;
+    use crate::kernels::tests::{FixtureAdapter, loop_definition};
     use crate::kernels::unbound_kernel_axis_message;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{cpu_client, hash_of, other_cpu_client, session_with_remote_devices};
@@ -1629,6 +1630,18 @@ pub(super) mod tests {
         result
     }
 
+    /// Gives the fixture compiler a stable execution identity without a live device.
+    fn request_facts(platform_version: &str) -> KernelExecutionFacts {
+        KernelExecutionFacts::new(
+            "fixture",
+            platform_version,
+            Version { major: 0, minor: 115 },
+            false,
+            Default::default(),
+            vec![],
+        )
+    }
+
     /// Constructs a fingerprinted empty kernel workload without external state or device dependencies.
     fn request() -> KernelTuningRequest {
         request_with_budget(
@@ -1679,14 +1692,7 @@ pub(super) mod tests {
             &Target::Accepted,
             &options,
             &Adapter(adapter),
-            &KernelExecutionFacts::new(
-                "fixture",
-                platform_version,
-                Version { major: 0, minor: 115 },
-                false,
-                Default::default(),
-                vec![],
-            ),
+            &request_facts(platform_version),
             environment,
             candidates,
             budget,
@@ -2139,14 +2145,7 @@ pub(super) mod tests {
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(Grid::empty(), vec![]).unwrap(), |_| Ok(())).unwrap();
         let compiler = CountingCompiler { dynamic_tag: Arc::new(AtomicU8::new(1)), ..Default::default() };
-        let facts = KernelExecutionFacts::new(
-            "fixture",
-            "1",
-            Version { major: 0, minor: 115 },
-            false,
-            Default::default(),
-            vec![],
-        );
+        let facts = request_facts("1");
         let [first, second]: [KernelSchedule; 2] = session_candidates().try_into().unwrap();
         let alias = first.with_buffering_depth(NonZeroUsize::MIN);
         let producers = first.with_producer_warps(NonZeroUsize::MIN);
@@ -2214,6 +2213,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_kernel_tuning_request_new_loop_pipeline_stages() {
+        let [first, second] = [loop_definition::<1>(), loop_definition::<3>()].map(|definition| {
+            KernelTuningRequest::new(
+                &definition.verify().unwrap(),
+                &Compiler::default(),
+                &Target::Accepted,
+                &1,
+                &Adapter(2),
+                &request_facts("1"),
+                b"workload",
+                session_candidates(),
+                KernelTuningBudget::new(2, 1, 2, Duration::from_secs(10)).unwrap(),
+            )
+            .unwrap()
+        });
+        assert_eq!(measurements(&first).best_schedule(&second), None);
+    }
+
+    #[test]
     fn test_kernel_tuning_request_new_search_validation() {
         assert!(matches!(
             request_with(1, 2, "1", b"workload", vec![]),
@@ -2251,14 +2269,7 @@ pub(super) mod tests {
             KernelDefinition::trace(KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(), |_| Ok(()))
                 .unwrap();
         let kernel = definition.verify().unwrap();
-        let facts = KernelExecutionFacts::new(
-            "fixture",
-            "1",
-            Version { major: 0, minor: 115 },
-            false,
-            Default::default(),
-            vec![],
-        );
+        let facts = request_facts("1");
         let budget = KernelTuningBudget::new(2, 1, 2, Duration::from_secs(10)).unwrap();
         assert!(matches!(
             KernelTuningRequest::new(

@@ -182,6 +182,11 @@ impl Placement {
         self.products.contains_key(&id)
     }
 
+    /// Returns the tensor memory reserved across the launch for portable products and their inputs.
+    pub(super) fn reserved_columns(&self) -> usize {
+        self.columns.iter().sum()
+    }
+
     /// Returns the loop carry that receives this product directly.
     pub(super) fn accumulator(&self, id: InstructionId) -> Option<AtomId> {
         Some(self.products.get(&id)?.accumulator?.input)
@@ -1474,6 +1479,7 @@ mod tests {
             assert_eq!(plan.parallel_count(), 2 * groups);
             assert_eq!(plan.channel_groups, Some((groups, 512 / groups)));
             assert_eq!(plan.pipelines.len(), 2);
+            assert_eq!(plan.pipeline_barriers, None);
 
             for pipeline in plan.pipelines.values() {
                 let [tile] = pipeline.loads() else { panic!("expected one tile per loop") };
@@ -1563,7 +1569,7 @@ mod tests {
         let mut slots = Vec::new();
         for layout in plan.matrix.tiles.values() {
             let index = plan.storage.iter().position(|(id, _)| *id == layout.source()).unwrap();
-            slots.push(plan.storage_slots[index]);
+            slots.push(index);
 
             // The masked scores and weights reuse one product slot after the reduction reads the scores.
             let owners =
@@ -1571,8 +1577,19 @@ mod tests {
             assert_eq!(owners.len(), 2);
             assert_eq!(owners[0], owners[1]);
         }
-        assert_eq!(slots[0], slots[1]);
-        assert_eq!(plan.shared_memory.buffers[slots[0]].0, ArrayType::new_static(DataType::U8, [3 * 8192]));
+
+        // The two loops have different local scalars before the tile. The entire padded tile still fits in
+        // the preceding loop's ring.
+        let ring = slots
+            .iter()
+            .copied()
+            .find(|&index| plan.shared_memory.buffers[index].0.data_type() == DataType::U8)
+            .unwrap();
+        let tile = slots.into_iter().find(|&index| index != ring).unwrap();
+        let layout = &plan.shared_memory;
+        assert_eq!(layout.buffers[ring].0, ArrayType::new_static(DataType::U8, [3 * 8192]));
+        assert!(layout.offsets[ring] <= layout.offsets[tile]);
+        assert!(layout.offsets[tile] + 8192 <= layout.offsets[ring] + 3 * 8192);
 
         // The division runs inside the guarded store, once per element in this block's half of the result.
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
