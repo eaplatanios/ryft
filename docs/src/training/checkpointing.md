@@ -20,8 +20,8 @@ backend you want to run. Each choice has its own dependency entries and a comple
 
 ### Reference
 
-The dependencies are `ryft` with the `checkpoints` feature, `ryft-optimizers` and `tempfile`, which provides the
-temporary directory that holds the run.
+Enable the `checkpoints` and `optimizers` features of `ryft`. Set `default-features = false` to run without XLA. The
+program uses `tempfile` for the directory that holds the checkpoints.
 
 ```toml
 {{#include ../../generated/checkpointing-resume-reference.toml}}
@@ -43,7 +43,7 @@ temporary directory that holds the run.
 
 ### XLA
 
-Add the `xla` feature to the `ryft` dependency and keep the other dependencies.
+Enable `xla` on `ryft` alongside `checkpoints` and `optimizers`.
 
 ```toml
 {{#include ../../generated/checkpointing-resume-xla.toml}}

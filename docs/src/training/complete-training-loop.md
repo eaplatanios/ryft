@@ -13,8 +13,8 @@ means for reusing a compiled step.
 
 ## Example
 
-The program needs `ryft` with its `xla`, `checkpoints` and `datasets` features, the optimizer crate, and `tempfile` for
-the directory that holds the checkpoints. The first build downloads a native library of about 160 MB unless a copy is
+Enable the `xla`, `checkpoints`, `datasets` and `optimizers` features of `ryft`. The program uses `tempfile` for the
+directory that holds the checkpoints. The first build downloads a native library of about 160 MB unless a copy is
 already cached.
 
 ```toml

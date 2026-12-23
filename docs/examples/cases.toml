@@ -21,18 +21,13 @@ ryft = { default-features = false, features = ["xla"] }
 tempfile = { version = "3.27.0" }
 
 [dependency-sets.reference-training]
-ryft = { default-features = false }
-ryft-optimizers = {}
+ryft = { default-features = false, features = ["optimizers"] }
 
 [dependency-sets.xla-training]
-ryft = { default-features = false, features = ["xla"] }
-ryft-optimizers = {}
+ryft = { default-features = false, features = ["xla", "optimizers"] }
 
 [dependency-sets.ryft-defaults]
 ryft = {}
-
-[dependency-sets.reference-optimizers]
-ryft = { default-features = false, features = ["optimizers"] }
 
 [dependency-sets.reference-checkpoints]
 ryft = { default-features = false, features = ["checkpoints"] }
@@ -49,36 +44,29 @@ tempfile = { version = "3.27.0" }
 ryft = { default-features = false, features = ["checkpoints", "object-store"] }
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 
-[dependency-sets.datasets]
-ryft-datasets = {}
+[dependency-sets.reference-datasets]
+ryft = { default-features = false, features = ["datasets"] }
+
+[dependency-sets.reference-datasets-hugging-face]
+ryft = { default-features = false, features = ["datasets", "hugging-face"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
 [dependency-sets.datasets-tempfile]
-ryft-datasets = {}
+ryft = { default-features = false, features = ["datasets"] }
 tempfile = { version = "3.27.0" }
 
 [dependency-sets.datasets-files]
-ryft-datasets = {}
-serde = { version = "1.0.230", features = ["derive"] }
-tempfile = { version = "3.27.0" }
-
-[dependency-sets.datasets-parquet]
-ryft-datasets = { features = ["parquet"] }
+ryft = { default-features = false, features = ["datasets"] }
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = { version = "3.27.0" }
 
 [dependency-sets.datasets-compression]
-ryft-datasets = { features = ["compression"] }
+ryft = { default-features = false, features = ["datasets"] }
 flate2 = { version = "1.1.11" }
 tempfile = { version = "3.27.0" }
 
-[dependency-sets.datasets-hugging-face]
-ryft-core = { features = ["hugging-face"] }
-ryft-datasets = { features = ["hugging-face"] }
-serde = { version = "1.0.230", features = ["derive"] }
-
 [dependency-sets.xla-datasets]
-ryft = {}
-ryft-datasets = { features = ["xla"] }
+ryft = { default-features = false, features = ["datasets", "xla"] }
 
 [dependency-sets.reference-cuda]
 ryft = { default-features = false, features = ["cuda"] }
@@ -107,21 +95,12 @@ ryft = { features = ["triton", "cuda-13"] }
 [dependency-sets.triton-rocm-10]
 ryft = { features = ["triton", "rocm-10"] }
 
-[dependency-sets.reference-datasets]
-ryft = { default-features = false, features = ["datasets"] }
-
-[dependency-sets.reference-datasets-hugging-face]
-ryft = { default-features = false, features = ["datasets", "hugging-face"] }
-serde = { version = "1.0.230", features = ["derive"] }
-
 [dependency-sets.xla-training-checkpoints]
-ryft = { default-features = false, features = ["xla", "checkpoints"] }
-ryft-optimizers = {}
+ryft = { default-features = false, features = ["xla", "checkpoints", "optimizers"] }
 tempfile = { version = "3.27.0" }
 
 [dependency-sets.xla-training-datasets]
-ryft = { default-features = false, features = ["xla", "checkpoints", "datasets"] }
-ryft-optimizers = {}
+ryft = { default-features = false, features = ["xla", "checkpoints", "datasets", "optimizers"] }
 tempfile = { version = "3.27.0" }
 
 [dependency-sets.cutile-cuda-13]
@@ -131,8 +110,7 @@ ryft = { features = ["cutile", "cuda-13"] }
 ryft = { features = ["triton", "cuda"] }
 
 [dependency-sets.reference-training-checkpoints]
-ryft = { default-features = false, features = ["checkpoints"] }
-ryft-optimizers = {}
+ryft = { default-features = false, features = ["checkpoints", "optimizers"] }
 tempfile = { version = "3.27.0" }
 
 [dependency-sets.xla-cuda-13]
@@ -205,7 +183,7 @@ shown-in = ["training/xor.md"]
 id = "xor-xla"
 owner = "guide"
 backend = "xla"
-sources = ["xor/xla.rs:imports", "xor/model.rs:imports", "xor/model.rs:model", "xor/xla.rs:main"]
+sources = ["xor/xla.rs:imports", "xor/model.rs:model", "xor/xla.rs:main"]
 dependencies = "xla-training"
 group = "xla-cpu"
 check = "run"
@@ -1188,7 +1166,6 @@ owner = "guide"
 backend = "xla"
 sources = [
   "jit/xor_step.rs:imports",
-  "xor/model.rs:imports",
   "jit/xor_step.rs:model",
   "xor/model.rs:forward",
   "jit/xor_step.rs:functions",
@@ -1206,7 +1183,6 @@ owner = "guide"
 backend = "xla"
 sources = [
   "jit/xor_step.rs:imports",
-  "xor/model.rs:imports",
   "xor/model.rs:forward",
   "jit/xor_step.rs:functions",
   "jit/xor_step.rs:main",
@@ -1453,7 +1429,6 @@ owner = "guide"
 backend = "xla"
 sources = [
   "optimizers/xla.rs:imports",
-  "optimizers/problem.rs:imports",
   "optimizers/problem.rs:point",
   "optimizers/xla.rs:coordinates",
   "optimizers/xla.rs:main",
@@ -2587,7 +2562,7 @@ expected-output-text = "MLIR dialect = stablehlo\nPJRT platform = cpu\n"
 id = "optimizers-example"
 owner = "ryft-optimizers"
 markdown = { path = "crates/ryft-optimizers/README.md", heading = "Example", index = 1 }
-dependencies = "reference-optimizers"
+dependencies = "reference-training"
 group = "host"
 check = "run"
 
@@ -2611,7 +2586,7 @@ check = "run"
 id = "datasets-writing-files"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Writing Files", index = 1 }
-dependencies = "datasets-parquet"
+dependencies = "datasets-files"
 group = "host"
 check = "run"
 
@@ -2619,7 +2594,7 @@ check = "run"
 id = "datasets-hugging-face-hub"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Hugging Face Hub", index = 1 }
-dependencies = "datasets-hugging-face"
+dependencies = "reference-datasets-hugging-face"
 group = "host"
 check = "check-only"
 
@@ -2627,7 +2602,7 @@ check = "check-only"
 id = "datasets-shuffling"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Shuffling", index = 1 }
-dependencies = "datasets"
+dependencies = "reference-datasets"
 group = "host"
 check = "run"
 
@@ -2635,7 +2610,7 @@ check = "run"
 id = "datasets-mixing"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Mixing", index = 1 }
-dependencies = "datasets"
+dependencies = "reference-datasets"
 group = "host"
 check = "run"
 
@@ -2643,7 +2618,7 @@ check = "run"
 id = "datasets-planning-batches"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Planning Batches", index = 1 }
-dependencies = "datasets"
+dependencies = "reference-datasets"
 group = "host"
 check = "run"
 
@@ -2651,7 +2626,7 @@ check = "run"
 id = "datasets-loading-batches"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Loading Batches", index = 1 }
-dependencies = "datasets"
+dependencies = "reference-datasets"
 group = "host"
 check = "run"
 

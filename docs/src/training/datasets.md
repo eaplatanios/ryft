@@ -140,10 +140,10 @@ to do it in parallel and keep the results in a file.
 
 ## Reading From the Hugging Face Hub
 
-With the `hugging-face` feature, a
+With the `datasets` and `hugging-face` features of `ryft`, a
 [`HuggingFaceDataset`](../api/ryft_datasets/files/hugging_face/struct.HuggingFaceDataset.html) opens one split of a
 dataset on the [Hugging Face Hub](https://huggingface.co/datasets). It decodes each row of the split into your own type.
-The program also needs `serde` and a network connection.
+The program also needs `serde` with its `derive` feature and a network connection.
 
 ```toml
 {{#include ../../generated/datasets-hugging-face.toml}}

@@ -31,9 +31,8 @@ entries.
 | `mosaic` | `xla` and `ryft-mosaic` | `ryft::mosaic` |
 | `triton` | `ryft-triton` | `ryft::triton` |
 
-`ryft` does not re-export `ryft-xla-sys`. You can depend directly on a crate that `ryft` re-exports. [Training a Network
-on XOR](../training/xor.md) imports `ryft_optimizers::Adam` this way and leaves the `optimizers` feature of `ryft`
-disabled.
+`ryft` does not re-export `ryft-xla-sys`. You can also depend on individual crates when you need finer control over
+their features. For example, `ryft-datasets` lets you enable `parquet` and `compression` independently.
 
 The [feature flags](https://github.com/eaplatanios/ryft/blob/main/README.md#feature-flags) of the root README describe
 each feature in more detail, and [Platform Support](platform-support.md) records which platform features have been run.

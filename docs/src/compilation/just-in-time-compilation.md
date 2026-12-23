@@ -139,22 +139,21 @@ executable and how a later process can reuse it.
 
 ## Compiling a Training Step
 
-The XOR program of [Training a Network on XOR](../training/xor.md#xla) runs each XLA operation as the loop reaches
-it. The program below compiles the whole step instead, which computes the loss and the gradients, updates the Adam
-state and applies the updates. Add `ryft-optimizers` to the dependencies:
+The program in [Training a Network on XOR](../training/xor.md#xla) runs each XLA operation as the loop reaches it. The
+program below compiles the whole step, which computes the loss and the gradients, updates the Adam state and applies the
+updates. Both programs use the `xla` and `optimizers` features of `ryft`.
 
 ```toml
 {{#include ../../generated/jit-xor-step.toml}}
 ```
 
-The model is the one of the XOR chapter, with three more derives on its two structures that `jit` needs, as
-[When a Structure Cannot Be a Key](#when-a-structure-cannot-be-a-key) explains. The XOR chapter's file does not have
-them, so this program carries its own copy of the two structures and of `loss` and `xor_problem`, which are unchanged,
-and takes only the imports and `forward` from that file. The new parts are `train_step` and `main`:
+The model comes from the XOR chapter. Here `Linear` and `Mlp` also derive `PartialEq`, `Eq` and `Hash` so that `jit` can
+use their parameter structure in the specialization key. [When a Structure Cannot Be a
+Key](#when-a-structure-cannot-be-a-key) shows what happens without these derives. The functions `forward`, `loss` and
+`xor_problem` are unchanged. The new parts are `train_step` and `main`.
 
 ```rust
 {{#include ../../examples/jit/xor_step.rs:imports}}
-{{#include ../../examples/xor/model.rs:imports}}
 
 {{#include ../../examples/jit/xor_step.rs:model}}
 

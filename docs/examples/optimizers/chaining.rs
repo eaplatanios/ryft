@@ -1,9 +1,9 @@
 // ANCHOR: imports
+use ryft::optimizers::{Chain, ClipByGlobalNorm, Optimizer, Sgd};
 use ryft::{
     Array, ArrayOperations, Parameter, Parameterized, ProgramError,
     differentiate_at,
 };
-use ryft_optimizers::{Chain, ClipByGlobalNorm, Optimizer, Sgd};
 // ANCHOR_END: imports
 
 // ANCHOR: main

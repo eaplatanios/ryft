@@ -21,8 +21,7 @@ Each choice has its own dependency entries and a complete program for `src/main.
 
 ### Reference
 
-The dependencies are `ryft` and `ryft-optimizers`. Setting `default-features = false` on `ryft` runs the example without
-XLA.
+Enable the `optimizers` feature of `ryft`. Set `default-features = false` to run the example without XLA.
 
 ```toml
 {{#include ../../generated/optimizers-point-reference.toml}}
@@ -40,7 +39,7 @@ XLA.
 
 ### XLA
 
-Add `features = ["xla"]` to the `ryft` dependency and keep the same optimizer dependency.
+Enable both `optimizers` and `xla` on `ryft`.
 
 ```toml
 {{#include ../../generated/optimizers-point-xla.toml}}
@@ -51,7 +50,6 @@ the point and the target on a device. The optimizer calls are the same as in the
 
 ```rust
 {{#include ../../examples/optimizers/xla.rs:imports}}
-{{#include ../../examples/optimizers/problem.rs:imports}}
 
 {{#include ../../examples/optimizers/problem.rs:point}}
 

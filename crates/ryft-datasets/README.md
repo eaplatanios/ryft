@@ -28,22 +28,23 @@ statistics for each example. You can read a `Dataset` in sequence and continue f
 ends. An `IndexedDataset` also has a known length and can load the example at any index. Vectors, slices, JSON Lines
 files, Parquet files and Arrow datasets support random access. You can implement the traits for your own data.
 
-The `datasets` feature of `ryft` exposes this crate as `ryft::datasets` and enables `parquet` and `compression`.
-The examples below depend directly on `ryft-datasets` so you can choose which file formats to include.
+The `datasets` feature of `ryft` exposes this crate as `ryft::datasets` and includes support for Parquet, Arrow and
+compressed files. To choose the `parquet` and `compression` features independently, depend on `ryft-datasets` directly.
 
 ## Example
 
 This example splits four documents into words and keeps the documents with at most three words. It saves the word counts
 in a temporary file. Use a persistent path to reuse the counts across runs.
 
-Run `cargo add ryft-datasets tempfile` in a Cargo project, put the following code in `src/main.rs` and run `cargo run`.
+You can skip XLA for this example. In a Cargo project, run `cargo add ryft --no-default-features --features datasets`
+and `cargo add tempfile`. Put the following code in `src/main.rs` and run `cargo run`.
 
 ```rust
 use std::error::Error;
 
 use tempfile::tempdir;
 
-use ryft_datasets::{Dataset, DatasetIterator, ExampleStatistics, IndexedDataset};
+use ryft::datasets::{Dataset, DatasetIterator, ExampleStatistics, IndexedDataset};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let documents = vec!["a short one", "a document with many words", "short", "two words"];
@@ -108,7 +109,7 @@ use std::fs;
 use serde::Deserialize;
 use tempfile::tempdir;
 
-use ryft_datasets::{Dataset, FileOptions, IndexedDataset, JsonLinesDataset};
+use ryft::datasets::{Dataset, FileOptions, IndexedDataset, JsonLinesDataset};
 
 #[derive(Debug, PartialEq, Deserialize)]
 struct Problem {
@@ -134,25 +135,24 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 If you change the type of `answer` to `i64`, reading the second example fails. The error names the file and the line.
 
-The `parquet` feature adds two more datasets, which work the same way. `ParquetDataset` reads Parquet files, and
-`ArrowDataset` reads a directory that `save_to_disk` of the Hugging Face `datasets` library wrote. Both match the
-columns with the fields of your type, and `ParquetDataset` does not read the other columns at all.
+Two other datasets work the same way. `ParquetDataset` reads Parquet files, and `ArrowDataset` reads a directory that
+`save_to_disk` of the Hugging Face `datasets` library wrote. Both match the columns with the fields of your type, and
+`ParquetDataset` does not read the other columns at all.
 
-To read remote files, pass paths of an `ObjectStoreFileSystem` from `ryft-core`. This needs the `object-store` feature
-and, for a cloud backend, the `aws`, `gcp`, or `azure` feature of the `object_store` crate.
+To read remote files, enable the `object-store` feature of `ryft` and pass paths from a `ryft::ObjectStoreFileSystem`.
+For a cloud backend, also enable the `aws`, `gcp` or `azure` feature of the `object_store` crate.
 
 By default, datasets read files in blocks of about 256 KiB or more. Shuffling all examples of a remote dataset can
 download the same block many times. Pass the `block_lengths` of the dataset to `Order::BlockShuffled` to keep reads
 within a window of blocks that fits in the cache. With `FileOptions::with_index_path`, later runs can reuse the index.
 Delete it if the contents of a file change without a change in size.
 
-Compressed JSON Lines files provide no random access. The `compression` feature adds a `CompressedJsonLinesDataset` for
-them, which you can use for [streaming](#streaming).
+Compressed JSON Lines files provide no random access. Use `CompressedJsonLinesDataset` for [streaming](#streaming).
 
 ## Writing Files
 
-With the `parquet` feature, a `ParquetWriter` writes each split of a dataset as one or more Parquet files. The example
-also needs `serde` with its `derive` feature and `tempfile`.
+A `ParquetWriter` writes each split of a dataset as one or more Parquet files. The example also needs `serde` with its
+`derive` feature and `tempfile`.
 
 ```rust
 use std::error::Error;
@@ -160,7 +160,7 @@ use std::error::Error;
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 
-use ryft_datasets::{FileOptions, IndexedDataset, ParquetDataset, ParquetWriter};
+use ryft::datasets::{FileOptions, IndexedDataset, ParquetDataset, ParquetWriter};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Problem {
@@ -192,16 +192,16 @@ limit with `with_file_size`.
 
 ## Hugging Face Hub
 
-The `hugging-face` feature opens a dataset on the [Hugging Face Hub](https://huggingface.co/datasets) by its name. The
-example also needs `ryft-core` with the same feature, `serde` with its `derive` feature and a network connection.
+To open a dataset on the [Hugging Face Hub](https://huggingface.co/datasets) by name, enable both `datasets` and
+`hugging-face` on `ryft`. This example also needs `serde` with its `derive` feature and a network connection.
 
 ```rust
 use std::error::Error;
 
 use serde::Deserialize;
 
-use ryft_core::HuggingFaceFileSystem;
-use ryft_datasets::{DataLoader, FixedPlanner, HuggingFaceDataset, HuggingFaceOptions, IndexedDataset, Remainder};
+use ryft::HuggingFaceFileSystem;
+use ryft::datasets::{DataLoader, FixedPlanner, HuggingFaceDataset, HuggingFaceOptions, IndexedDataset, Remainder};
 
 #[derive(Deserialize)]
 struct Problem {
@@ -237,8 +237,7 @@ position from another revision.
 The dataset reads Parquet and uncompressed JSON Lines files directly. For other formats, it needs a Parquet conversion
 on the Hub that matches the requested commit. If the Hub converted only the beginning of a split, you must opt in with
 `with_partial_conversion(true)`. Datasets that need a Python script are unsupported. To stream compressed JSON Lines
-files directly, enable `compression` and pass the result of `HuggingFaceOptions::find_files` to
-`CompressedJsonLinesDataset::open`.
+files directly, pass the result of `HuggingFaceOptions::find_files` to `CompressedJsonLinesDataset::open`.
 
 Private and gated datasets need an access token. Call `with_token_from_environment` on the file system to read it from
 `HF_TOKEN`, or pass it to `with_token`. The Hub also allows more requests with a token, which helps with datasets that
@@ -260,7 +259,7 @@ examples. A reader can continue from the middle of the second epoch.
 ```rust
 use std::error::Error;
 
-use ryft_datasets::Order;
+use ryft::datasets::Order;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let examples = ["a", "b", "c", "d", "e", "f"];
@@ -296,7 +295,7 @@ three math problems and one code problem, even though the code dataset is larger
 use std::error::Error;
 use std::sync::Arc;
 
-use ryft_datasets::{IndexedDataset, MixtureComponent, Order};
+use ryft::datasets::{IndexedDataset, MixtureComponent, Order};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let math = vec!["m1", "m2"];
@@ -332,7 +331,7 @@ several examples into each row. Here six examples with a total of 18 tokens fit 
 ```rust
 use std::error::Error;
 
-use ryft_datasets::{BatchPlanner, EpochPlan, ExampleSize, ExampleStatistics, PackedPlanner, Remainder};
+use ryft::datasets::{BatchPlanner, EpochPlan, ExampleSize, ExampleStatistics, PackedPlanner, Remainder};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let token_counts = [5, 4, 3, 3, 2, 1];
@@ -370,7 +369,7 @@ examples of one row. Here the function pads each row to four tokens, even when t
 ```rust
 use std::error::Error;
 
-use ryft_datasets::{DataLoader, DatasetError, FixedPlanner, Remainder};
+use ryft::datasets::{DataLoader, DatasetError, FixedPlanner, Remainder};
 
 fn loader() -> Result<DataLoader<Vec<u32>>, DatasetError> {
     let examples = vec![vec![1, 2], vec![3], vec![4, 5, 6], vec![7], vec![8, 9]];
@@ -400,9 +399,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 Five examples do not fill three batches of two rows. `Remainder::Pad` therefore adds a row without examples, for which
 the function returns only padding. Replace it with `Remainder::Drop` and the last batch disappears.
 
-The state names the next batch after the last one you received, even if the loader has prepared later batches. The
-`checkpoints` feature lets `ryft-checkpoints` save this position with the weights, as the [training example][training]
-shows. Restoring fails if the planner has changed. Pass the version of your data to `with_key` to detect other changes.
+The state names the next batch after the last one you received, even if the loader has prepared later batches. Enable
+the `checkpoints` feature of `ryft` to save this position with the weights, as the [training example][training] shows.
+Restoring fails if the planner has changed. Pass the version of your data to `with_key` to detect other changes.
 
 The loader stops after one epoch unless you call `with_epoch_count`. By default, it works on two batches ahead of the
 current one and uses a thread for each processor. `wait_time` returns the time that your loop has spent waiting for
@@ -412,7 +411,7 @@ batches. If waiting accounts for a large fraction of the run, try `with_worker_c
 
 A `StreamLoader` builds batches from any `Dataset`, such as compressed files or a generator that never ends. Each row
 reads its own shards of the dataset, and a compressed file is one shard. This example reads two files into batches of
-two rows with room for four words each. It needs the `compression` feature, `flate2` and `tempfile`.
+two rows with room for four words each. It also needs `flate2` and `tempfile`.
 
 ```rust
 use std::error::Error;
@@ -423,7 +422,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use tempfile::tempdir;
 
-use ryft_datasets::{CompressedJsonLinesDataset, StreamLoader};
+use ryft::datasets::{CompressedJsonLinesDataset, StreamLoader};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
@@ -477,21 +476,21 @@ The rows start new passes independently. If the files differ in size, examples i
 For evaluation, use a `DataLoader` with random access to visit each example exactly once.
 
 The state contains the position of every row. Restoring decompresses the current file of each row up to that position.
-Each process of a distributed run only knows its own rows. To save all of them with `ryft-checkpoints`, use the
-`StreamLoaderHandler` of the `checkpoints` feature. The run can then continue with another number of processes.
+Each process of a distributed run only knows its own rows. To save all the positions, enable the `checkpoints` feature
+of `ryft` and use `ryft::datasets::StreamLoaderHandler`. The run can then continue with another number of processes.
 
 ## Placing Batches on Devices
 
-Enable the `xla` feature to receive each batch as global arrays on the devices of a mesh. This example also needs the
-`ryft` crate. It splits the four rows of a batch between two simulated CPU devices.
+Enable both `datasets` and `xla` on `ryft` to receive each batch as global arrays on the devices of a mesh. This example
+splits the four rows of a batch between two simulated CPU devices.
 
 ```rust
 use std::error::Error;
 
+use ryft::datasets::{DataLoader, DatasetError, FixedPlanner, PlacedDataLoader, Remainder};
 use ryft::pjrt::{ClientOptions, CpuClientOptions};
 use ryft::xla::{Platform, Session};
 use ryft::{Array, MeshAxis, MeshAxisType};
-use ryft_datasets::{DataLoader, DatasetError, FixedPlanner, PlacedDataLoader, Remainder};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let options = CpuClientOptions { device_count: Some(2), ..Default::default() };

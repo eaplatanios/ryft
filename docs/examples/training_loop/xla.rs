@@ -14,6 +14,7 @@ use ryft::checkpoints::{
 use ryft::datasets::{
     DataLoader, DatasetError, FixedPlanner, PlacedDataLoader, Remainder,
 };
+use ryft::optimizers::{Adam, AdamState, Optimizable, Optimizer};
 use ryft::xla::{
     Array as DeviceArray, ArrayCompilationTracer, CompilationOptions,
     Error as XlaError, PlacementOptions, Session, jit,
@@ -23,7 +24,6 @@ use ryft::{
     MeshAxis, MeshAxisType, Parameter, Parameterized, Placement, ProgramError,
     ReductionKind, Sharding, differentiate_at,
 };
-use ryft_optimizers::{Adam, AdamState, Optimizable, Optimizer};
 // ANCHOR_END: imports
 
 // ANCHOR: step
