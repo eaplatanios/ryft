@@ -301,7 +301,7 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::xori(packed, bits, self.location)?)
     }
 
-    /// Combines an aligned shared memory address in units of 16 bytes with the instruction's descriptor fields.
+    /// Builds a matrix descriptor for an aligned shared memory buffer.
     pub(super) fn mma_descriptor(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -309,6 +309,16 @@ impl<'c, 't> Lowering<'c, 't> {
         fields: u64,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let pointer = self.shared_address(block, buffer)?;
+        self.mma_descriptor_at(block, pointer, fields)
+    }
+
+    /// Bits 4 through 17 of the byte address encode the tile's starting position in units of 16 bytes.
+    pub(super) fn mma_descriptor_at(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        pointer: KernelValue<'c, 't>,
+        fields: u64,
+    ) -> Result<KernelValue<'c, 't>, Error> {
         let mask = self.integer(block, 64, 0x3ffff)?;
         let shift = self.integer(block, 64, 4)?;
         let address = append(block, arith::andi(pointer, mask, self.location)?)?;

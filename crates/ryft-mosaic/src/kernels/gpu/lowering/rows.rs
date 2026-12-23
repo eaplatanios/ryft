@@ -836,9 +836,11 @@ mod tests {
     use ryft_core::ArrayType;
     use ryft_kernels::KernelDefinition;
     use ryft_macros::kernel;
+    use ryft_mlir::dialects::{builtin, func};
     use ryft_mlir::{Block, Context, Operation, Value};
 
     use crate::kernels::gpu::lowering::tests::{integer_constant, lowering, producer};
+    use crate::kernels::gpu::tests::named_operations;
 
     use super::*;
 
@@ -922,8 +924,9 @@ mod tests {
         ) {
             let product = left.load().dot::<f32>(right.load());
             let columns = (iota::<u32>(32) + 4_294_967_280u32).broadcast([128, 32], [1]);
+            let values = select(columns == 0u32, product, 0.0);
             let keep = columns < 20u32;
-            let sum = select(keep, product, 0.0).sum_keep_dims([1]);
+            let sum = select(keep, values, 0.0).sum_keep_dims([1]);
             output.store(select(keep, product - sum, 0.0) as bf16);
         }
 
@@ -934,7 +937,10 @@ mod tests {
         let [_, _, product, .., conversion, _] = body.instructions() else { unreachable!() };
         let rows = Rows::new(body, 32, product.outputs()[0], conversion.outputs()[0], None, &[], &[]).unwrap();
         let predicate = rows.predicate.unwrap();
+
+        // Only the ordering comparison needs a correction when one input wraps.
         assert!(rows.relative[predicate.index()]);
+        assert_eq!(rows.relative.iter().filter(|&&relative| relative).count(), 1);
         assert_eq!(rows.direct_widths(body, predicate)[predicate.index()], 0);
 
         let context = Context::new();
@@ -965,34 +971,43 @@ mod tests {
         let index = context.index_type().as_ref();
         let mut block = context.block(&[(index, location), (index, location)]);
         let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
-        let first = lowering.integer(&mut block, 32, u64::from(u32::MAX)).unwrap();
-        let next = lowering.integer(&mut block, 32, 0).unwrap();
-        let bound = lowering.integer(&mut block, 32, 1).unwrap();
-        let columns = [first, next];
-        let row = lowering.compare_columns(&mut block, &columns, bound, ComparisonDirection::LessThanOrEqual).unwrap();
+        let last = lowering.integer(&mut block, 32, u64::from(u32::MAX)).unwrap();
+        let zero = lowering.integer(&mut block, 32, 0).unwrap();
+        let columns = [last, zero];
 
-        // Both the second column and the bound wrap when translated. The first column stays at zero.
-        let result = producer(row[1]);
-        assert_eq!(result.name().as_str(), Ok("arith.xori"));
-        let comparison = producer(result.operand_value(0).unwrap());
-        assert_eq!(
-            comparison.integer_attribute("predicate").unwrap().signless_value(),
-            IntegerComparisonPredicate::UnsignedLessThanOrEqual as i64,
-        );
-        let reverse = producer(result.operand_value(1).unwrap());
-        assert_eq!(reverse.name().as_str(), Ok("arith.xori"));
-        for (index, input) in [next, bound].into_iter().enumerate() {
-            let offset = producer(comparison.operand_value(index).unwrap());
-            assert_eq!(offset.name().as_str(), Ok("arith.subi"));
-            let wrapped = producer(reverse.operand_value(1 - index).unwrap());
-            assert_eq!(
-                wrapped.integer_attribute("predicate").unwrap().signless_value(),
-                IntegerComparisonPredicate::UnsignedLessThan as i64,
-            );
-            for operation in [offset, wrapped] {
-                assert_eq!(operation.operand_value(0).unwrap(), input);
-                assert_eq!(operation.operand_value(1).unwrap(), first);
+        // Both columns serve as bounds so each subtraction wraps independently. Equality distinguishes the
+        // strict comparisons from the inclusive ones.
+        let mut results = Vec::new();
+        let mut expected = Vec::new();
+        for (direction, comparisons) in [
+            (ComparisonDirection::LessThan, [false, true, false, false]),
+            (ComparisonDirection::LessThanOrEqual, [true, true, false, true]),
+            (ComparisonDirection::GreaterThan, [false, false, true, false]),
+            (ComparisonDirection::GreaterThanOrEqual, [true, false, true, true]),
+        ] {
+            expected.extend(comparisons);
+            for bound in columns {
+                results.extend(lowering.compare_columns(&mut block, &columns, bound, direction).unwrap());
             }
         }
+
+        // Fold the emitted arithmetic to check its results independently of the order of the XOR inputs.
+        let predicate = context.signless_integer_type(1).as_ref();
+        let attributes = func::FuncAttributes {
+            arguments: vec![index.into(), index.into()],
+            results: vec![predicate.into(); results.len()],
+            ..Default::default()
+        };
+        block.append_operation(func::r#return(&results, location).unwrap()).unwrap();
+        let module = context.module(location).unwrap();
+        let function = func::func("compare", attributes, block.try_into().unwrap(), location).unwrap();
+        module.body().unwrap().append_operation(function).unwrap();
+        let mut manager = context.pass_manager().unwrap();
+        manager.add_pass(builtin::create_transforms_canonicalizer_pass().unwrap());
+        assert!(manager.run(&module.as_operation().unwrap()).is_success());
+
+        let [result] = named_operations(&module, "func.return");
+        let values = result.operand_values().map(|value| integer_constant(value.unwrap()) != 0).collect::<Vec<_>>();
+        assert_eq!(values, expected);
     }
 }

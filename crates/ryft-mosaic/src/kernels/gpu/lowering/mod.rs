@@ -48,13 +48,15 @@ use ryft_core::{
 use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, KernelSchedule, VerifiedKernel};
 use ryft_mlir::dialects::{arith, gpu, llvm, memref, nvvm, scf};
 use ryft_mlir::{
-    Block, Context, DetachedBlock, DetachedOp, Module, Operation, Type, TypeRef, UnknownLocationRef, Value, ValueRef,
+    Attribute, Block, Context, DetachedBlock, DetachedOp, Module, Operation, Type, TypeRef, UnknownLocationRef, Value,
+    ValueRef,
 };
 
 use crate::kernels::gpu::lowering::memory::{CopyToken, TmaCopyPlan};
 use crate::kernels::gpu::lowering::module::{element_type, memref_type};
 use crate::kernels::gpu::lowering::pipeline::Pipeline;
 use crate::kernels::gpu::lowering::placement::{Placement, Products};
+use crate::kernels::gpu::lowering::products::ProductPipeline;
 use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::tmem::{Tmem, TmemToken};
 use crate::kernels::gpu::operations::GpuOperation;
@@ -71,8 +73,11 @@ pub mod nvfp4;
 pub mod tmem;
 pub mod validation;
 
+mod epilogue;
 mod pipeline;
 mod placement;
+mod products;
+mod rows;
 mod tiles;
 
 pub(super) use module::serialize;
@@ -94,6 +99,15 @@ pub(super) struct Plan {
 
     /// Copy pipelines keyed by their single-use loop body.
     pipelines: HashMap<RegionId, Pipeline>,
+
+    /// A chain of dependent products whose row state and sum stay in the computation warps and tensor memory.
+    paired: Option<Box<ProductPipeline>>,
+
+    /// First product of a candidate that requires ordinary lowering and the unmet scheduling constraint.
+    product_fallback: Option<(InstructionId, &'static str)>,
+
+    /// Shared buffer index for the transaction barriers. Paired products also keep their copy ring in this buffer.
+    pipeline_barriers: Option<usize>,
 
     /// Whether each tile load in a loop uses asynchronous lookahead when multiple stages are requested.
     pipeline_loads: HashMap<InstructionId, bool>,
@@ -217,7 +231,9 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                 *storage = reference.referent().clone();
             }
 
-            plan.matrix.placement.describe_storage(&mut synchronization_storage);
+            if plan.paired.is_none() {
+                plan.matrix.placement.describe_storage(&mut synchronization_storage);
+            }
             let specialized = plan.specialized(target);
             let synchronization =
                 CtaSynchronization::new(NonZeroU32::new(target.threads_per_block()).unwrap(), synchronization_storage)?
@@ -252,6 +268,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                 },
                 copy_depth: copy_depth(schedule),
                 copy_groups: Vec::new(),
+                pipeline_barriers: plan.pipeline_barriers.map(|index| shared[index]),
                 pipeline_groups: 0,
                 copy_destinations: HashSet::new(),
                 products: Products::default(),
@@ -304,9 +321,13 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                 }
             }
 
-            lowering.allocate_products(block, &plan.matrix.placement)?;
+            if plan.paired.is_none() {
+                lowering.allocate_products(block, &plan.matrix.placement)?;
+            }
             lowering.grid(block, kernel, &plan, globals, &mut coordinates, 0)?;
-            lowering.release_products(block, &plan.matrix.placement)?;
+            if plan.paired.is_none() {
+                lowering.release_products(block, &plan.matrix.placement)?;
+            }
             if plan.uses_tmem {
                 lowering.tmem_relinquish(block)?;
             }
@@ -381,10 +402,10 @@ struct Buffer<'c, 't> {
 }
 
 impl<'c, 't> Buffer<'c, 't> {
-    /// Returns the uniform index value if it can be used without reading shared storage.
-    fn uniform_index(&self) -> Option<KernelValue<'c, 't>> {
+    /// Returns the scalar if every thread already has its value.
+    fn uniform_scalar(&self) -> Option<KernelValue<'c, 't>> {
         if let Storage::View(view) = &self.storage
-            && let ScalarView::Index(value) = view.as_ref()
+            && let ScalarView::Uniform(value) = view.as_ref()
         {
             Some(*value)
         } else {
@@ -418,14 +439,26 @@ enum Storage<'c, 't> {
 /// A uniform value or a deferred expression evaluated at the logical index requested by its consumer.
 /// Deferred expressions have bounded depth. Their operands remain valid through every use in the same region.
 enum ScalarView<'c, 't> {
-    /// A uniform integer literal, dimension, induction variable or arithmetic on these values.
-    Index(KernelValue<'c, 't>),
+    /// A single element with the same value in every thread.
+    Uniform(KernelValue<'c, 't>),
 
     /// Read the selected element or its padding without touching an invalid address.
     Tile { window: Reference<'c, 't>, padding: Buffer<'c, 't> },
 
     /// Apply an immutable array operation to its scalar inputs.
     Array { operation: ArrayOperation<Array>, inputs: Vec<Buffer<'c, 't>> },
+}
+
+/// An independent array calculation that the compute warps can run while the tensor cores work on a product.
+struct IndependentArray<'o, 'c, 't> {
+    /// Source operation deferred until the following product has been issued.
+    operation: &'o ArrayOperation<Array>,
+
+    /// Inputs that remain available while the product runs.
+    inputs: Vec<Buffer<'c, 't>>,
+
+    /// Destination reserved for the deferred operation.
+    output: Buffer<'c, 't>,
 }
 
 /// A logical view of an allocation. Each physical reference access checks the validity of the selected elements.
@@ -505,6 +538,9 @@ enum Participants {
     /// The thread responsible for products and their completion in the first block.
     TensorIssuer,
 
+    /// One thread in the copy warp, or thread zero without warp specialization.
+    CopyIssuer,
+
     /// All threads in warp zero of each block.
     FirstWarp,
 
@@ -549,6 +585,9 @@ struct Lowering<'c, 't> {
 
     /// Committed groups in FIFO order. Every thread participates in a group, even if it moves no data.
     copy_groups: Vec<(ValueId, KernelValue<'c, 't>)>,
+
+    /// One transaction barrier per ring slot, shared by all bulk transfers for that iteration.
+    pipeline_barriers: Option<KernelValue<'c, 't>>,
 
     /// Outstanding lookahead groups that belong to the loop rather than explicit copy tokens.
     pipeline_groups: usize,
@@ -598,6 +637,31 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::constant(value, self.location)?)
     }
 
+    /// Emits a native integer result for operations without a round-trippable NVVM wrapper.
+    fn integer_intrinsic(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        name: &str,
+        inputs: &[KernelValue<'c, 't>],
+        width: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        append(
+            block,
+            llvm::call_intrinsic(
+                inputs,
+                &[],
+                Some(self.mlir_context.signless_integer_type(width).as_ref()),
+                self.mlir_context.string_attribute(name).as_ref(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                self.location,
+            )?,
+        )
+    }
+
     /// Returns the aligned byte address used by shared memory descriptors and pointers.
     fn shared_address(
         &self,
@@ -608,6 +672,20 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::index_castui(address, self.mlir_context.signless_integer_type(64), self.location)?)
     }
 
+    /// Adds a constant byte or column offset to a native 32-bit address.
+    fn add_offset(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        address: KernelValue<'c, 't>,
+        offset: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        if offset == 0 {
+            return Ok(address);
+        }
+        let offset = self.integer(block, 32, offset as u64)?;
+        append(block, arith::addi(address, offset, self.location)?)
+    }
+
     /// Converts the shared address to the pointer used by native copies and barriers.
     fn shared_pointer(
         &self,
@@ -615,6 +693,15 @@ impl<'c, 't> Lowering<'c, 't> {
         value: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let address = self.shared_address(block, value)?;
+        self.shared_pointer_at(block, address)
+    }
+
+    /// Forms a pointer to an element, slot or barrier at a computed byte address in shared memory.
+    fn shared_pointer_at(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        address: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
         append(block, llvm::inttoptr(address, self.mlir_context.llvm_pointer_type(3)?, self.location)?)
     }
 
@@ -628,7 +715,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         if let Storage::View(view) = &buffer.storage {
             return match view.as_ref() {
-                ScalarView::Index(value) => Ok(*value),
+                ScalarView::Uniform(value) => Ok(*value),
                 ScalarView::Tile { window, padding } => self.read_element(block, window, index, Some(padding), None),
                 ScalarView::Array { operation, inputs } => {
                     self.view_element(block, operation, inputs, &buffer.r#type, index)
@@ -676,6 +763,7 @@ impl<'c, 't> Lowering<'c, 't> {
             Participants::TensorIssuer if self.specialized => {
                 (tensor_issuer(SPECIALIZED_THREADS) as usize, arith::IntegerComparisonPredicate::Equal)
             }
+            Participants::CopyIssuer => (self.copy_issuer() as usize, arith::IntegerComparisonPredicate::Equal),
             Participants::FirstWarp => (32, arith::IntegerComparisonPredicate::UnsignedLessThan),
             Participants::FirstThread | Participants::ClusterLeader | Participants::TensorIssuer => {
                 (1, arith::IntegerComparisonPredicate::UnsignedLessThan)
@@ -695,6 +783,20 @@ impl<'c, 't> Lowering<'c, 't> {
         };
         let mut body = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
         function(self, &mut body)?;
+        body.append_operation(scf::r#yield(&[], self.location)?)?;
+        block.append_operation(scf::r#if(predicate, &[], body.try_into()?, None, self.location)?)?;
+        Ok(())
+    }
+
+    /// Emits a conditional operation that does not change the compiler's synchronization state.
+    fn when(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        predicate: KernelValue<'c, 't>,
+        emit: impl FnOnce(&mut DetachedBlock<'c, 't>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut body = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+        emit(&mut body)?;
         body.append_operation(scf::r#yield(&[], self.location)?)?;
         block.append_operation(scf::r#if(predicate, &[], body.try_into()?, None, self.location)?)?;
         Ok(())
@@ -1191,23 +1293,40 @@ impl<'c, 't> Lowering<'c, 't> {
         inputs: &[Lowered<'c, 't>],
     ) -> Result<Vec<Lowered<'c, 't>>, Error> {
         let mut values = vec![None; region.atoms().len()];
-        for (id, input) in region.input_ids().iter().zip(inputs) {
-            values[id.index()] = Some(input.clone());
+        let pipeline = plan.pipelines.get(&region.id());
+        for (position, (&id, input)) in region.input_ids().iter().zip(inputs).enumerate() {
+            // The pipeline owns the invariant's slot through the final drain, even for a zero-trip loop.
+            values[id.index()] = Some(
+                if pipeline.is_some()
+                    && region.output_ids()[position] == id
+                    && let Lowered::Array(input) = input
+                    && input.r#type.rank() == 0
+                    && input.uniform_scalar().is_none()
+                {
+                    let zero = self.index(block, 0)?;
+                    let value = self.load(block, input, zero)?;
+                    let storage = Storage::View(Rc::new(ScalarView::Uniform(value)));
+                    Lowered::Array(Buffer { storage, ..input.clone() })
+                } else {
+                    input.clone()
+                },
+            );
         }
 
         for (index, atom) in region.atoms().iter().enumerate() {
             if let Atom::Constant(value) = atom {
                 values[index] = Some(match value {
                     ArrayIrValue::Dimension(value) => Lowered::Dimension(self.index(block, value.extent())?),
-                    ArrayIrValue::Array(value) if validation::index_literal(value) => {
+                    ArrayIrValue::Array(value) if value.r#type().rank() == 0 => {
                         let bits = arrays::element_bits(value.storage_bytes());
                         let scalar = self.literal(block, value.r#type().data_type(), bits)?;
                         Lowered::Array(Buffer {
                             owner: ValueId::new(region.id(), AtomId::new(index)),
-                            storage: Storage::View(Rc::new(ScalarView::Index(scalar))),
+                            storage: Storage::View(Rc::new(ScalarView::Uniform(scalar))),
                             r#type: value.r#type().into_owned(),
                         })
                     }
+                    ArrayIrValue::Array(_) if plan.paired.is_some() => continue,
                     ArrayIrValue::Array(value) => {
                         let buffer = self.storage[&ValueId::new(region.id(), AtomId::new(index))].clone();
                         self.array(
@@ -1230,25 +1349,36 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         // Nested regions borrow the parent location for setup. Restore it before publishing their outputs.
+        let mut independent = None;
         for (index, instruction) in region.instructions().iter().enumerate() {
+            if plan.paired.as_ref().is_some_and(|products| !products.setup(index)) {
+                continue;
+            }
             let id = InstructionId::new(region.id(), index);
             let parent = self.current_instruction.replace(id);
-            let result = self.instruction(block, plan, region, index, &mut values);
+            let result = self.instruction(block, plan, region, index, &mut values, &mut independent);
             self.current_instruction = parent;
             result.map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+        }
+        debug_assert!(independent.is_none());
+
+        if let Some(products) = &plan.paired {
+            self.product_pipeline(block, plan, products, region, &values)?;
+            return Ok(Vec::new());
         }
 
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
     }
 
     /// Resolves the instruction's inputs and binds its outputs in the enclosing region.
-    fn instruction<Extension: KernelExtension + Into<GpuOperation>>(
+    fn instruction<'o, Extension: KernelExtension + Into<GpuOperation>>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         plan: &Plan,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        region: RegionRef<'o, ArrayIrValue<Array>, KernelOperation<Extension>>,
         instruction_index: usize,
         values: &mut [Option<Lowered<'c, 't>>],
+        independent: &mut Option<IndependentArray<'o, 'c, 't>>,
     ) -> Result<(), Error> {
         let instruction = &region.instructions()[instruction_index];
         let mut inputs = instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
@@ -1316,11 +1446,15 @@ impl<'c, 't> Lowering<'c, 't> {
         let view = |position: usize, expression| {
             let r#type = region.atoms()[instruction.outputs()[position].index()].r#type();
             let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
-            Lowered::Array(Buffer {
-                owner: output_ids[position],
-                storage: Storage::View(Rc::new(expression)),
-                r#type: r#type.clone(),
-            })
+
+            // A store of a partitioned sum evaluates only this block's columns.
+            let r#type = if plan.channel_groups.is_some() && validation::store_view(region, instruction) {
+                inputs[0].array().r#type.clone().with_data_type(r#type.data_type())
+            } else {
+                r#type.clone()
+            };
+
+            Lowered::Array(Buffer { owner: output_ids[position], storage: Storage::View(Rc::new(expression)), r#type })
         };
 
         let mut matrix_input = |index: usize| {
@@ -1354,7 +1488,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                 };
                 let result = destination.buffer.clone();
-                self.product(block, &plan.matrix, left, right, destination)?;
+                self.product(block, &plan.matrix, left, right, destination, independent.take())?;
                 vec![Lowered::Array(result)]
             }
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_)))
@@ -1369,27 +1503,23 @@ impl<'c, 't> Lowering<'c, 't> {
                 vec![Lowered::Array(output.unwrap().clone())]
             }
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(constant)))
-                if validation::index_literal(constant.value()) =>
+                if constant.value().r#type().rank() == 0 =>
             {
                 let value = constant.value();
                 let bits = arrays::element_bits(value.storage_bytes());
-                vec![view(0, ScalarView::Index(self.literal(block, value.r#type().data_type(), bits)?))]
-            }
-            KernelOperation::Portable(ArrayIrOperation::Array(
-                operation @ (ArrayOperation::Add(_) | ArrayOperation::Mul(_)),
-            )) if output.is_none()
-                && let Some(left) = inputs[0].array().uniform_index()
-                && let Some(right) = inputs[1].array().uniform_index() =>
-            {
-                let result = match operation {
-                    ArrayOperation::Add(_) => append(block, arith::addi(left, right, self.location)?)?,
-                    _ => append(block, arith::muli(left, right, self.location)?)?,
-                };
-                vec![view(0, ScalarView::Index(result))]
+                vec![view(0, ScalarView::Uniform(self.literal(block, value.r#type().data_type(), bits)?))]
             }
             KernelOperation::Portable(ArrayIrOperation::Array(operation)) if output.is_none() => {
-                let inputs = inputs.iter().map(|input| input.array().clone()).collect();
-                vec![view(0, ScalarView::Array { operation: operation.clone(), inputs })]
+                let inputs = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
+                let r#type = region.atoms()[instruction.outputs()[0].index()].r#type();
+                let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
+                if r#type.rank() == 0 && inputs.iter().all(|input| input.uniform_scalar().is_some()) {
+                    let zero = self.index(block, 0)?;
+                    let scalar = self.view_element(block, operation, &inputs, r#type, zero)?;
+                    vec![view(0, ScalarView::Uniform(scalar))]
+                } else {
+                    vec![view(0, ScalarView::Array { operation: operation.clone(), inputs })]
+                }
             }
             KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
                 let output = output.unwrap();
@@ -1408,6 +1538,11 @@ impl<'c, 't> Lowering<'c, 't> {
                         [None, None]
                     };
                     self.wgmma(block, &arrays[..2], output, scales)?;
+                } else if independent.is_none()
+                    && self.storage.contains_key(&output_ids[0])
+                    && plan.matrix.placement.can_overlap(region, instruction_index)
+                {
+                    *independent = Some(IndependentArray { operation, inputs: arrays, output: output.clone() });
                 } else {
                     self.array(block, operation, &arrays, output)?;
                     if !validation::overlaps_tensor_memory(region.instructions(), instruction_index) {
@@ -1430,7 +1565,7 @@ impl<'c, 't> Lowering<'c, 't> {
             KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => {
                 let integer = self.mlir_context.signless_integer_type(64);
                 let value = append(block, arith::index_cast(inputs[0].dimension(), integer, self.location)?)?;
-                vec![view(0, ScalarView::Index(value))]
+                vec![view(0, ScalarView::Uniform(value))]
             }
             KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_) | ArrayIrOperation::ReferenceFreeze(_)) => {
                 let output = output.unwrap();
@@ -1544,7 +1679,15 @@ impl<'c, 't> Lowering<'c, 't> {
                     vec![Lowered::Array(output.clone())]
                 } else {
                     let window = self.window(block, inputs[0].reference(), &starts, operation.block_shape())?;
-                    vec![view(0, ScalarView::Tile { window, padding: padding.clone() })]
+                    if plan.pipelines.get(&region.id()).and_then(Pipeline::table_entry)
+                        == Some(instruction.outputs()[0])
+                    {
+                        let zero = self.index(block, 0)?;
+                        let entry = self.read_element(block, &window, zero, Some(padding), None)?;
+                        vec![view(0, ScalarView::Uniform(entry))]
+                    } else {
+                        vec![view(0, ScalarView::Tile { window, padding: padding.clone() })]
+                    }
                 }
             }
             KernelOperation::TileStore(operation) => {
@@ -1686,6 +1829,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         let Lowered::Tmem(destination) = &inputs[1] else { unreachable!() };
                         let source = matrix_input(0)?;
                         self.tmem_store(block, &source, destination)?;
+                        self.barrier(block)?;
                         Vec::new()
                     }
                     TmemOperation::Release => {
@@ -1728,7 +1872,7 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         input: &Buffer<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        if let Some(value) = input.uniform_index() {
+        if let Some(value) = input.uniform_scalar() {
             return Ok(value);
         }
 
@@ -1797,8 +1941,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
-        let condition = region.with_id(instruction.regions()[0])?;
-        let resident = self.begin_product_loop(block, &plan.matrix.placement, condition, source_body, &carries)?;
+        let resident = self.begin_product_loop(block, &plan.matrix.placement, source_body, &carries)?;
         if let Some((position, range)) = counted {
             // A runtime limit is an invariant scalar. Clip it once so the producer and consumer use the same range,
             // including when a negative limit or the semantic bound shortens the loop.
@@ -1825,15 +1968,16 @@ impl<'c, 't> Lowering<'c, 't> {
                 let start = append(block, arith::index_cast(lower, index_type, self.location)?)?;
                 let end = append(block, arith::index_cast(upper, index_type, self.location)?)?;
                 let ahead = pipeline.stages() - 1;
+                self.begin_pipeline(block, pipeline)?;
                 for distance in 0..ahead {
                     self.issue_pipeline(block, pipeline, &carries, start, end, distance)?;
                 }
 
-                // Issue the farthest tile before waiting on the oldest. A full ring keeps the same wait depth
-                // throughout the loop, including the iterations whose future copy groups are empty.
+                // Issue the farthest tile before waiting on the oldest. The wait for a bulk copy follows its ring slot,
+                // while ordinary groups use a constant queue depth even at the tail.
                 let current = append(&mut body, arith::index_cast(counter, index_type, self.location)?)?;
                 self.issue_pipeline(&mut body, pipeline, &carries, current, end, ahead)?;
-                self.wait_pipeline(&mut body, ahead)?;
+                self.wait_pipeline(&mut body, pipeline, Some(current))?;
                 self.pipeline_inputs(&mut body, pipeline, &plan.matrix, current)?;
             }
 
@@ -1847,7 +1991,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 };
                 Ok(Lowered::Array(Buffer {
                     owner: ValueId::new(region.id(), atom),
-                    storage: Storage::View(Rc::new(ScalarView::Index(value))),
+                    storage: Storage::View(Rc::new(ScalarView::Uniform(value))),
                     r#type: r#type.clone(),
                 }))
             };
@@ -1861,8 +2005,8 @@ impl<'c, 't> Lowering<'c, 't> {
             body.append_operation(scf::r#yield(&[], self.location)?)?;
             block.append_operation(scf::r#for(lower, upper, step, &[], false, body.try_into()?, self.location)?)?;
 
-            if pipeline.is_some() {
-                self.wait_pipeline(block, 0)?;
+            if let Some(pipeline) = pipeline {
+                self.wait_pipeline(block, pipeline, None)?;
             }
 
             carries[position] = final_index;
@@ -1922,8 +2066,8 @@ impl<'c, 't> Lowering<'c, 't> {
             )?)?;
         }
 
-        if let Some(output) = resident {
-            self.end_product_loop(block, &output)?;
+        if let Some((sum, output)) = resident {
+            self.tmem_load(block, &sum, &output)?;
         }
         Ok(carries)
     }
@@ -2137,8 +2281,8 @@ mod tests {
         AddOperation, ArrayElement, CompareOperation, ComparisonDirection, Condition, ConditionOperation,
         Context as CoreContext, Dimension, DimensionBounds, DimensionFromScalarOperation, DimensionSizeOperation,
         DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, NestedTracingContext,
-        Placeholder, ProgramBuilder, ReferenceRead, ReferenceSwap, ReferenceWrite, ReferenceWriteOperation, Reshape,
-        Shape, WhileOperation, bf16, f16,
+        OneOperation, Placeholder, ProgramBuilder, ReferenceRead, ReferenceSwap, ReferenceWrite,
+        ReferenceWriteOperation, Reshape, Shape, WhileOperation, bf16, f16,
     };
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
@@ -2172,6 +2316,18 @@ mod tests {
         output.store(total);
     }
 
+    /// Returns the only loop in a test kernel.
+    pub(super) fn loop_id(definition: &KernelDefinition) -> InstructionId {
+        let entry = definition.body().entry_region_ref();
+        let (id, _) = entry
+            .instructions_in_closure()
+            .find(|(_, instruction)| {
+                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            })
+            .unwrap();
+        id
+    }
+
     /// Creates a lowering with one block for isolated operation tests without native transport.
     pub(super) fn lowering<'c, 't>(
         mlir_context: &'c Context<'t>,
@@ -2189,6 +2345,7 @@ mod tests {
             instruction_scratch: HashMap::new(),
             copy_depth: 1,
             copy_groups: Vec::new(),
+            pipeline_barriers: None,
             pipeline_groups: 0,
             copy_destinations: HashSet::new(),
             products: Products::default(),
@@ -2713,7 +2870,12 @@ mod tests {
                         == mlir_context.signless_integer_type(64).as_ref() =>
                 {
                     let body = operation.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
-                    let names = body.operations().unwrap().map(|child| child.unwrap().name()).collect::<Vec<_>>();
+                    let names = body
+                        .operations()
+                        .unwrap()
+                        .map(|child| child.unwrap().name())
+                        .filter(|name| name.as_str() != Ok("arith.constant"))
+                        .collect::<Vec<_>>();
 
                     // Only the register increment follows the store's barrier before the backedge.
                     let tail = names[names.len() - 4..].iter().map(|name| name.as_str().unwrap()).collect::<Vec<_>>();
@@ -2766,7 +2928,7 @@ mod tests {
             sequence,
             [
                 "copy", "commit", "copy", "commit", "loop", "copy", "commit", "publish", "mma", "complete", "read",
-                "read", "drain"
+                "drain"
             ],
         );
         assert_serializes(&module);
@@ -3473,7 +3635,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_instruction_uniform_indices() {
+    fn test_lowering_instruction_uniform_scalars() {
         let grid = Grid::new(vec![GridAxis::sequential(2)]).unwrap();
         let call = KernelCallOperation::new(grid, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(_, coordinates)| {
@@ -3691,7 +3853,7 @@ mod tests {
 
         // A single `BF16` page of 64 rows would consume the entire budget if materialized.
         let target = Target::new(12, 1).unwrap().with_maximum_shared_memory_bytes(16_384).unwrap();
-        for (rows, expected_bytes) in [(16, 1872), (32, 2656), (64, 4224)] {
+        for (rows, expected_bytes) in [(16, 1840), (32, 2624), (64, 4192)] {
             let definition = product::definition(
                 &ArrayType::new_static(DataType::BF16, [4, 128]),
                 &ArrayType::new_static(DataType::BF16, [3, rows, 128]),
@@ -3727,20 +3889,16 @@ mod tests {
             let mlir_context = Context::new();
             let module = lower_module(&mlir_context, &definition);
 
-            // The false branch retrieves the stored padding value even for a wholly invalid window.
+            // The false branch uses the padding literal directly, even for a wholly invalid window.
             let operations = operations(&module);
-            let padding = operations.iter().find(|operation| operation.name().as_str() == Ok("memref.store")).unwrap();
-            let encoding = producer(padding.operand_value(0).unwrap());
-            assert_eq!(encoding.name().as_str(), Ok("arith.bitcast"));
-            assert_eq!(integer_constant(encoding.operand_value(0).unwrap()) as u32, (-1f32).to_bits());
             let read = operations.iter().find(|operation| operation.name().as_str() == Ok("memref.load")).unwrap();
             let guard = read.parent_operation().unwrap().unwrap();
             assert_eq!(guard.name().as_str(), Ok("scf.if"));
             let fallback = guard.region(1).unwrap().blocks().unwrap().next().unwrap().unwrap();
             let result = fallback.operations().unwrap().last().unwrap().unwrap();
-            let load = producer(result.operand_value(0).unwrap());
-            assert_eq!(load.name().as_str(), Ok("memref.load"));
-            assert_eq!(load.operand_value(0).unwrap(), padding.operand_value(1).unwrap());
+            let encoding = producer(result.operand_value(0).unwrap());
+            assert_eq!(encoding.name().as_str(), Ok("arith.bitcast"));
+            assert_eq!(integer_constant(encoding.operand_value(0).unwrap()) as u32, (-1f32).to_bits());
             assert_serializes(&module);
         }
     }
@@ -4054,8 +4212,8 @@ mod tests {
         )
         .unwrap();
 
-        // The sum updates the initial load in place. Only the predicate needs another slot.
-        assert_eq!(bytes, 2 * 16);
+        // The sum updates the initial load in place and the predicate stays in a register.
+        assert_eq!(bytes, 16);
 
         // The source predicate must not run again after the third iteration.
         let [condition] = named_operations(&module, "scf.condition");
@@ -4179,7 +4337,10 @@ mod tests {
             let types = vec![references[0].r#type().into_owned()];
             let (_, condition) = NestedTracingContext::trace(
                 context.clone(),
-                |inputs: Vec<_>| Ok(vec![inputs[0].context().lift(ArrayIrValue::Array(Array::scalar(true)?))?]),
+                |inputs: Vec<_>| {
+                    let predicate = ArrayOperation::One(OneOperation::new(ArrayType::scalar(DataType::Boolean)));
+                    inputs[0].context().bind(ArrayIrOperation::Array(predicate), vec![], &[])
+                },
                 types.clone(),
             )?;
             let (_, body) = NestedTracingContext::trace(context.clone(), |inputs: Vec<_>| Ok(inputs), types)?;
@@ -4301,9 +4462,9 @@ mod tests {
         )
         .unwrap();
 
-        // Reuse the initial load and borrow the unchanged predicate. The second carry needs a writable slot for its
+        // Reuse the initial load and keep the predicate in a register. The second carry needs a writable slot for its
         // initial literal, and both swapped values still need snapshots.
-        assert_eq!(bytes, 5 * 16);
+        assert_eq!(bytes, 4 * 16);
         let mut copies = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             if operation.name().as_str() == Ok("scf.while") {
@@ -4365,9 +4526,8 @@ mod tests {
         )
         .unwrap();
 
-        // Each carry reuses its initial read. The predicate and the snapshot of the overwritten input need one
-        // additional slot each, even though two results read the snapshot.
-        assert_eq!(bytes, 7 * 16);
+        // Each carry reuses its initial read. Two results share one snapshot of the overwritten input.
+        assert_eq!(bytes, 6 * 16);
 
         let operations = operations(&module);
         let loop_operation = operations.iter().find(|operation| operation.name().as_str() == Ok("scf.while")).unwrap();

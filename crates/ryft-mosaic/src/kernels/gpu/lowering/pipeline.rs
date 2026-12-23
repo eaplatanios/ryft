@@ -1,8 +1,9 @@
 //! Proves which tile loads a Mosaic GPU loop can issue ahead of their consumers.
 //!
 //! An eligible loop has a known counter range or a runtime limit that can only shorten that range. Each tile must come
-//! from a read-only parameter and fit its mapped window for every iteration. The compiler reconstructs element starts
-//! from the future counter, unchanged inputs and a read-only index table. The original ordered checks stay in place.
+//! from a read-only parameter and fit its mapped window for every iteration. A product pipeline can also fill a whole
+//! tile with padding when an indirect index falls outside that window. The compiler reconstructs element starts from
+//! the future counter, unchanged inputs and a read-only index table. The original ordered checks stay in place.
 
 use std::ops::Range;
 
@@ -11,14 +12,18 @@ use ryft_core::{
     ComparisonDirection, Concretizable, DataType, DimensionOperation, Instruction, InstructionId, RegionRef, Typed,
     ValueId,
 };
-use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
-use ryft_mlir::DetachedBlock;
-use ryft_mlir::dialects::arith;
+use ryft_kernels::{
+    BoundaryPolicy, KernelDefinition, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel,
+};
+use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
+use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::{arith, llvm, scf, vector};
+use ryft_mlir::{Block, DetachedBlock, Type, Value};
 
-use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append};
+use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, arrays};
 use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS};
 
-/// A loop whose eligible loads share a single asynchronous copy group per iteration.
+/// A loop whose eligible loads share a single completion signal per iteration.
 pub(super) struct Pipeline {
     /// Position of the induction variable in the loop state.
     counter: usize,
@@ -33,10 +38,13 @@ pub(super) struct Pipeline {
     stages: usize,
 
     /// Read-only byte table supplying an indirect tile index. All dependent loads share one lookup per copy group.
-    table: Option<(usize, Vec<Start>)>,
+    table: Option<(usize, Vec<Start>, AtomId)>,
 
     /// Eligible tiles in body instruction order.
     loads: Vec<PipelineLoad>,
+
+    /// Combined transfer size when every tile occupies one contiguous interval aligned to 16 bytes.
+    bulk_bytes: Option<usize>,
 }
 
 impl Pipeline {
@@ -60,22 +68,65 @@ impl Pipeline {
         self.stages
     }
 
+    /// Returns the single byte read by the current iteration to index its tiles.
+    pub(super) fn table_entry(&self) -> Option<AtomId> {
+        self.table.as_ref().map(|(_, _, output)| *output)
+    }
+
     /// Returns the loads to issue together for each iteration, in source order.
     pub(super) fn loads(&self) -> &[PipelineLoad] {
         &self.loads
+    }
+
+    /// The transaction barrier has a 20-bit byte count. Keep ordinary copies when one 16-byte transfer per thread
+    /// suffices for the whole iteration.
+    pub(super) fn bulk_bytes(&self, threads: u32) -> Option<usize> {
+        self.bulk_bytes.filter(|&bytes| bytes > 16 * threads as usize && bytes < 1 << 20)
+    }
+
+    /// Returns the maximum transaction size of a product pipeline, excluding its locally written metadata.
+    pub(super) fn total_bytes(&self) -> usize {
+        self.bulk_bytes.unwrap()
+    }
+
+    /// Keeps the next slot aligned even when the copy issuer also publishes the table entry as a 32-bit word.
+    pub(super) fn slot_bytes(&self) -> usize {
+        (self.total_bytes() + 4 * usize::from(self.table.is_some())).next_multiple_of(16)
+    }
+
+    /// Product inputs appear in the slot in load order, regardless of the order of the products that use them.
+    pub(super) fn load_offset(&self, value: ValueId) -> Option<usize> {
+        let mut offset = 0;
+        for load in &self.loads {
+            if load.output == value {
+                return Some(offset);
+            }
+            offset += load.bytes();
+        }
+        None
+    }
+
+    /// Each simulated stage needs a distinct transaction identity within the body, outside its source atoms.
+    pub(super) fn barrier(&self, stage: usize) -> ValueId {
+        ValueId::new(self.loads[0].output.region(), AtomId::new(usize::MAX - stage))
     }
 
     /// Narrows an exclusive matrix operand to the columns owned by this block and returns the new ring size.
     pub(super) fn partition(&mut self, value: ValueId, width: usize, stride: usize) -> Option<usize> {
         let load = self.loads.iter_mut().find(|load| load.output == value)?;
         let rows = load.tile.static_shape()?.dimensions()[0];
+        let previous = load.bytes();
         load.tile = ArrayType::new_static(load.tile.data_type(), [rows, width * stride]);
         load.channel_stride = stride;
-        Some(rows * width * stride * 2 * self.stages)
+
+        // Narrowing a tile that spans several rows leaves a gap between consecutive source rows.
+        let bytes = load.bytes();
+        self.bulk_bytes = self.bulk_bytes.filter(|_| rows == 1).map(|total| total - previous + bytes);
+        Some(bytes * self.stages)
     }
 }
 
-/// A complete, aligned tile read from an immutable global window.
+/// An aligned tile read from an immutable global window.
 pub(super) struct PipelineLoad {
     /// Load instruction in the body.
     instruction: InstructionId,
@@ -97,6 +148,9 @@ pub(super) struct PipelineLoad {
 
     /// First element along each axis, relative to the source window.
     starts: Vec<Start>,
+
+    /// Literal element bits for an indirect tile that can lie wholly outside the source.
+    padding: Option<u64>,
 }
 
 impl PipelineLoad {
@@ -123,6 +177,11 @@ impl PipelineLoad {
     /// Returns the number of elements to copy per transfer.
     pub(super) fn width(&self) -> usize {
         self.width
+    }
+
+    /// Returns the size of one slot. Admission checks the size of the full ring before selecting bulk copies.
+    pub(super) fn bytes(&self) -> usize {
+        self.tile.element_count().unwrap().unwrap() * (self.tile.data_type().bit_width() / 8)
     }
 }
 
@@ -158,17 +217,41 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
     requested: usize,
     entry: &[Option<Start>],
 ) -> Option<Pipeline> {
+    plan_copies(kernel, id, counted, requested, entry, false)
+}
+
+/// A product pipeline must supply every tile in the body from a single contiguous ring. Its producer can fill wholly
+/// invalid tiles and stores the index used by the row computations alongside the tiles.
+pub(super) fn plan_product_loop<Extension: KernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    id: InstructionId,
+    counted: Option<(usize, Range<usize>)>,
+    requested: usize,
+    entry: &[Option<Start>],
+) -> Option<Pipeline> {
+    plan_copies(kernel, id, counted, requested, entry, true)
+}
+
+/// Proves the common bounds, index expressions and immutable storage for both copy schedules.
+fn plan_copies<Extension: KernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    id: InstructionId,
+    counted: Option<(usize, Range<usize>)>,
+    requested: usize,
+    entry: &[Option<Start>],
+    product: bool,
+) -> Option<Pipeline> {
     let program = kernel.definition().body();
     let instruction = program.instruction(id).ok()?;
     let body = program.region_ref(instruction.regions()[1]).ok()?;
-    let mut has_load = false;
+    let mut tile_count = 0;
     for instruction in body.instructions() {
         if !instruction.regions().is_empty() || matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
             return None;
         }
-        has_load |= matches!(instruction.operation(), KernelOperation::TileLoad(_));
+        tile_count += usize::from(matches!(instruction.operation(), KernelOperation::TileLoad(_)));
     }
-    if !has_load {
+    if tile_count == 0 {
         return None;
     }
 
@@ -206,6 +289,7 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
     let call = kernel.definition().operation();
     let mut comparisons = vec![None; body.atoms().len()];
     let mut loads = Vec::new();
+    let mut bulk_bytes = Some(0usize);
     let mut table = None;
     for (index, current) in body.instructions().iter().enumerate() {
         let [output] = current.outputs() else { continue };
@@ -246,19 +330,31 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
             continue;
         };
 
-        if coordinates
-            .iter()
-            .zip(block)
-            .zip(mapping.block_shape())
-            .any(|((start, size), extent)| start.maximum.checked_add(*size).is_none_or(|end| end > *extent))
-        {
+        // A masked tile index may be capped at the first wholly invalid tile. Keep the original coordinate for the
+        // guard and for any other consumers. An unaligned edge could require both a transfer and a partial fill.
+        let mut padded = false;
+        let eligible = coordinates.iter().zip(block).zip(mapping.block_shape()).all(|((start, size), extent)| {
+            if start.maximum.checked_add(*size).is_some_and(|end| end <= *extent) {
+                return start.limit.is_none();
+            }
+            padded = true;
+            product
+                && load.boundary_policy() == BoundaryPolicy::Masked
+                && !load.requires_runtime_assertion()
+                && matches!(start.index, Index::Table(_))
+                && start.limit.is_none_or(|limit| limit == *extent)
+                && start.scale.is_multiple_of(*size)
+                && start.offset.is_multiple_of(*size)
+                && extent.is_multiple_of(*size)
+        });
+        if !eligible {
             continue;
         }
 
         // Read a single byte only after proving its address. Keep the original load for the loop's own consumers.
         let tile = body.atoms()[output.index()].r#type().as_array_type().unwrap().clone();
         if table.is_none() && tile.data_type() == DataType::U8 && block.iter().all(|&size| size == 1) {
-            table = Some((source, coordinates));
+            table = Some((source, coordinates, *output));
             starts[output.index()] = Some(Start::new(Index::Table(None), u8::MAX as usize));
             continue;
         }
@@ -287,6 +383,24 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
             continue;
         };
 
+        // After the first non-singleton axis, a contiguous tile must cover every trailing dimension of the physical
+        // parameter, including any part outside the mapped window.
+        let contiguous = block
+            .iter()
+            .zip(shape.dimensions())
+            .skip_while(|(size, _)| **size == 1)
+            .skip(1)
+            .all(|(size, extent)| size == extent);
+        let size = block.iter().try_fold(bytes, |size, &extent| size.checked_mul(extent))?;
+        bulk_bytes = bulk_bytes.filter(|_| contiguous && width * bytes == 16).and_then(|total| total.checked_add(size));
+
+        let padding = if padded {
+            let input = ValueId::new(body.id(), inputs[block.len() + 1]);
+            let value = array_literal(kernel.definition(), input)?;
+            Some(arrays::element_bits(value.storage_bytes()))
+        } else {
+            None
+        };
         loads.push(PipelineLoad {
             instruction: InstructionId::new(body.id(), index),
             output: ValueId::new(body.id(), *output),
@@ -295,6 +409,7 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
             channel_stride: 0,
             width,
             starts: coordinates,
+            padding,
         });
     }
 
@@ -305,23 +420,160 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
             .any(|start| start.scale != 0 && matches!(start.index, Index::Table(_)))
     });
 
-    (!loads.is_empty()).then_some(Pipeline { counter, range, limit, stages, table, loads })
+    if product && (tile_count != loads.len() + usize::from(table.is_some()) || bulk_bytes? >= 1 << 20) {
+        return None;
+    }
+
+    (!loads.is_empty()).then_some(Pipeline { counter, range, limit, stages, table, loads, bulk_bytes })
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Reads the indirect index inside the same trip-count guard as its dependent transfers.
-    pub(super) fn pipeline_row(
+    /// Issues a single iteration from the copy lane after the preceding readers release the slot. Every issued tile
+    /// shares the same transaction barrier. The ordinary stores of the table entry and padding precede its arrival.
+    pub(super) fn issue_product_copies(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
-        carries: &[Lowered<'c, 't>],
+        carries: &[Option<Lowered<'c, 't>>],
+        index: KernelValue<'c, 't>,
+        slot: KernelValue<'c, 't>,
+        ready: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let row = self.pipeline_row(block, pipeline, |position| carries[position].as_ref().unwrap(), index)?;
+        if let Some(row) = row {
+            let pointer = self.table_pointer(block, pipeline, slot)?;
+            let value =
+                append(block, arith::index_castui(row, self.mlir_context.signless_integer_type(32), self.location)?)?;
+            block.append_operation(llvm::store(value, pointer, Some(4), false, self.location)?)?;
+        }
+
+        let mut transfers = Vec::with_capacity(pipeline.loads.len());
+        let mut bytes = self.integer(block, 32, pipeline.total_bytes() as u64)?;
+        let mut offset = 0;
+        for load in &pipeline.loads {
+            let source = carries[load.source].as_ref().unwrap().reference();
+            let starts =
+                self.pipeline_starts(block, load, |position| carries[position].as_ref().unwrap(), index, row)?;
+            let address = self.add_offset(block, slot, offset)?;
+            let mut valid = None;
+            if let Some(padding) = load.padding {
+                for ((start, &coordinate), &extent) in load.starts.iter().zip(&starts).zip(&source.shape) {
+                    if start.maximum < extent {
+                        continue;
+                    }
+                    let end = self.index(block, extent)?;
+                    let inside = append(
+                        block,
+                        arith::cmpi(coordinate, end, IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
+                    )?;
+                    valid = Some(match valid {
+                        None => inside,
+                        Some(previous) => append(block, arith::andi(previous, inside, self.location)?)?,
+                    });
+                }
+
+                // Use the transfer predicate itself for the transaction count, including when no bytes are copied.
+                let inside = valid.unwrap();
+                let one = self.integer(block, 1, 1)?;
+                let invalid = append(block, arith::xori(inside, one, self.location)?)?;
+                self.when(block, invalid, |body| self.fill_tile(body, load, address, padding))?;
+                let size = self.integer(block, 32, load.bytes() as u64)?;
+                let zero = self.integer(block, 32, 0)?;
+                let skipped = append(block, arith::select(inside, zero, size, self.location)?)?;
+                bytes = append(block, arith::subi(bytes, skipped, self.location)?)?;
+            }
+
+            transfers.push((load, source, starts, address, valid));
+            offset += load.bytes();
+        }
+
+        // Even an entirely padded iteration must advance the ready barrier so the consumers can proceed.
+        self.expect_transfer(block, ready, bytes)?;
+        for (load, source, starts, address, valid) in transfers {
+            let copy = |body: &mut DetachedBlock<'c, 't>| {
+                let dimensions = load.tile.static_shape().unwrap();
+                let source = self.window(body, source, &starts, dimensions.dimensions())?;
+                let destination = self.shared_pointer_at(body, address)?;
+                self.bulk_copy(body, &source, destination, ready, load.bytes())
+            };
+            if let Some(valid) = valid {
+                self.when(block, valid, copy)?;
+            } else {
+                copy(block)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the original table byte, including for an iteration whose dependent tile needed padding.
+    pub(super) fn product_table_entry(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
+        slot: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let pointer = self.table_pointer(block, pipeline, slot)?;
+        let word = self.mlir_context.signless_integer_type(32);
+        let value = append(block, llvm::load(pointer, word, Some(4), false, self.location)?)?;
+        append(block, arith::trunci(value, self.mlir_context.signless_integer_type(8), self.location)?)
+    }
+
+    /// The table word follows all copied tiles in its slot.
+    fn table_pointer(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
+        slot: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let address = self.add_offset(block, slot, pipeline.total_bytes())?;
+        self.shared_pointer_at(block, address)
+    }
+
+    /// The single producer lane fills an invalid tile with aligned stores of the original element bits.
+    fn fill_tile(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        load: &PipelineLoad,
+        address: KernelValue<'c, 't>,
+        padding: u64,
+    ) -> Result<(), Error> {
+        let width = load.tile.data_type().bit_width();
+        let source = self.integer(block, width, padding)?;
+        let element = self.mlir_context.signless_integer_type(width);
+        let dimensions = [VectorTypeDimension::Fixed(load.width)];
+        let result_type = self.mlir_context.vector_type(element, &dimensions, self.location)?.as_ref();
+        let value =
+            append(block, vector::broadcast(vector::BroadcastArguments { source, result_type }, self.location)?)?;
+
+        let start = self.integer(block, 32, 0)?;
+        let end = self.integer(block, 32, load.bytes() as u64)?;
+        let step = self.integer(block, 32, 16)?;
+        let mut body =
+            self.mlir_context.block(&[(self.mlir_context.signless_integer_type(32).as_ref(), self.location)]);
+        let offset = body.argument(0)?.as_ref();
+        let destination = append(&mut body, arith::addi(address, offset, self.location)?)?;
+        let pointer = self.shared_pointer_at(&mut body, destination)?;
+        body.append_operation(llvm::store(value, pointer, Some(16), false, self.location)?)?;
+        body.append_operation(scf::r#yield(&[], self.location)?)?;
+        block.append_operation(scf::r#for(start, end, step, &[], false, body.try_into()?, self.location)?)?;
+
+        // Padding can feed a matrix instruction through the asynchronous proxy.
+        self.fence_async_shared(block)
+    }
+
+    /// Reads the indirect index inside the same trip-count guard as its dependent transfers.
+    pub(super) fn pipeline_row<'o>(
+        &'o self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
+        carry: impl Fn(usize) -> &'o Lowered<'c, 't> + Copy,
         index: KernelValue<'c, 't>,
     ) -> Result<Option<KernelValue<'c, 't>>, Error> {
-        let Some((source, starts)) = &pipeline.table else { return Ok(None) };
-        let source = carries[*source].reference();
+        let Some((source, starts, _)) = &pipeline.table else { return Ok(None) };
+        let source = carry(*source).reference();
         let mut offset = source.offset;
         for (start, &stride) in starts.iter().zip(&source.strides) {
-            let coordinate = self.pipeline_start(block, start, carries, index, None)?;
+            let coordinate = self.pipeline_start(block, start, carry, index, None)?;
             let stride = self.index(block, stride)?;
             let step = append(block, arith::muli(coordinate, stride, self.location)?)?;
             offset = append(block, arith::addi(offset, step, self.location)?)?;
@@ -331,18 +583,18 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Reconstructs the proven element starts for one future counter without reading any mutable loop state.
-    pub(super) fn pipeline_starts(
-        &self,
+    pub(super) fn pipeline_starts<'o>(
+        &'o self,
         block: &mut DetachedBlock<'c, 't>,
         load: &PipelineLoad,
-        carries: &[Lowered<'c, 't>],
+        carry: impl Fn(usize) -> &'o Lowered<'c, 't> + Copy,
         index: KernelValue<'c, 't>,
         row: Option<KernelValue<'c, 't>>,
     ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
         let mut starts = load
             .starts
             .iter()
-            .map(|start| self.pipeline_start(block, start, carries, index, row))
+            .map(|start| self.pipeline_start(block, start, carry, index, row))
             .collect::<Result<Vec<_>, _>>()?;
         if load.channel_stride != 0 {
             self.shift_channels(block, &mut starts, load.channel_stride)?;
@@ -351,11 +603,11 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Emits a single coordinate. All scalar captures are immutable for the lifetime of the loop.
-    fn pipeline_start(
-        &self,
+    fn pipeline_start<'o>(
+        &'o self,
         block: &mut DetachedBlock<'c, 't>,
         start: &Start,
-        carries: &[Lowered<'c, 't>],
+        carry: impl Fn(usize) -> &'o Lowered<'c, 't>,
         index: KernelValue<'c, 't>,
         row: Option<KernelValue<'c, 't>>,
     ) -> Result<KernelValue<'c, 't>, Error> {
@@ -367,7 +619,7 @@ impl<'c, 't> Lowering<'c, 't> {
             Index::Counter => index,
             Index::Table(None) => row.unwrap(),
             Index::Input(position) | Index::Table(Some(position)) => {
-                let base = match &carries[position] {
+                let base = match carry(position) {
                     Lowered::Dimension(extent) => *extent,
                     Lowered::Array(input) => {
                         let zero = self.index(block, 0)?;
@@ -425,17 +677,34 @@ pub(super) struct Start {
 
     /// Inclusive upper bound over the entire counter range.
     maximum: usize,
+
+    /// Cap applied by a masked indirect load, in elements. The original upper bound still checks arithmetic overflow.
+    limit: Option<usize>,
 }
 
 impl Start {
     /// Returns the coordinate before scaling or adding a constant.
     fn new(index: Index, maximum: usize) -> Self {
-        Self { index, scale: 1, offset: 0, maximum }
+        Self { index, scale: 1, offset: 0, maximum, limit: None }
     }
 
     /// Returns an exact constant independent of the loop state.
     fn constant(value: usize) -> Self {
-        Self { index: Index::Counter, scale: 0, offset: value, maximum: value }
+        Self { index: Index::Counter, scale: 0, offset: value, maximum: value, limit: None }
+    }
+
+    /// Keep a cap only for indirect inputs. The window check must prove that the cap is the first invalid start.
+    fn capped(mut self, limit: Self) -> Option<Self> {
+        if limit.scale != 0 || limit.limit.is_some() {
+            return None;
+        }
+        if self.maximum > limit.offset {
+            if !matches!(self.index, Index::Table(_)) || self.limit.is_some() {
+                return None;
+            }
+            self.limit = Some(limit.offset);
+        }
+        Some(self)
     }
 }
 
@@ -492,31 +761,39 @@ fn runtime_bounds<Extension: KernelExtension>(
         return None;
     }
 
-    let constant = |value: ValueId| -> Option<usize> {
-        let region = program.region(value.region()).ok()?;
-        if let Atom::Constant(ArrayIrValue::Array(array)) = &region.atoms()[value.atom().index()] {
-            return integer_literal(array);
-        }
-        let producer = program.instruction(program.producer(value).ok()??).ok()?;
-        let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(value))) = producer.operation()
-        else {
-            return None;
-        };
-        integer_literal(value.value())
-    };
     let next = program.producer(ValueId::new(body.id(), body.output_ids()[counter])).ok()??;
     let increment = program.instruction(next).ok()?;
     let [input, step] = increment.inputs() else { return None };
+    let initial = array_literal(kernel.definition(), ValueId::new(id.region(), instruction.inputs()[counter]))?;
+    let step = array_literal(kernel.definition(), ValueId::new(body.id(), *step))?;
     if !matches!(increment.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))))
         || *input != body.input_ids()[counter]
-        || constant(ValueId::new(id.region(), instruction.inputs()[counter]))? != 0
-        || constant(ValueId::new(body.id(), *step))? != 1
+        || integer_literal(initial)? != 0
+        || integer_literal(step)? != 1
     {
         return None;
     }
 
     // The counter stops at its same-type limit even if the iteration bound exceeds the largest such value.
     Some((counter, 0..operation.iteration_bound()?.min(maximum), Some(limit)))
+}
+
+/// The authoring API can represent a literal as either a constant atom or a constant instruction.
+fn array_literal<Extension: KernelExtension>(
+    definition: &KernelDefinition<Extension>,
+    value: ValueId,
+) -> Option<&Array> {
+    let program = definition.body();
+    let region = program.region(value.region()).ok()?;
+    if let Atom::Constant(ArrayIrValue::Array(array)) = &region.atoms()[value.atom().index()] {
+        return Some(array);
+    }
+    let producer = program.instruction(program.producer(value).ok()??).ok()?;
+    let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(value))) = producer.operation()
+    else {
+        return None;
+    };
+    Some(value.value())
 }
 
 /// Returns the non-negative value of a scalar integer literal, ignoring unrelated arrays in the body.
@@ -550,7 +827,8 @@ fn start<Extension: KernelExtension>(
             let start = starts[input.index()]?;
             let data_type = body.atoms()[input.index()].r#type().as_array_type().ok()?.data_type();
             let range = conversion.input_extent_range(data_type)?;
-            (range.contains(&start.offset) && range.contains(&start.maximum)).then_some(start)?
+            let upper = start.limit.unwrap_or(start.maximum);
+            (range.contains(&start.offset.min(upper)) && range.contains(&upper)).then_some(start)?
         }
         (ArrayIrOperation::DimensionToScalar(_), [input]) => starts[input.index()]?,
         (ArrayIrOperation::Array(ArrayOperation::Reshape(_)), [input]) => starts[input.index()]?,
@@ -561,9 +839,7 @@ fn start<Extension: KernelExtension>(
             if comparisons.get(predicate.index()).copied().flatten() == Some(&inputs[1..])
                 && body.atoms()[value.index()].r#type() == body.atoms()[limit.index()].r#type() =>
         {
-            let value = starts[value.index()]?;
-            let limit = starts[limit.index()]?;
-            (limit.scale == 0 && value.maximum <= limit.offset).then_some(value)?
+            starts[value.index()]?.capped(starts[limit.index()]?)?
         }
         (_, [left, right]) => {
             let (mut value, mut constant) = (starts[left.index()]?, starts[right.index()]?);
@@ -573,7 +849,11 @@ fn start<Extension: KernelExtension>(
             match operation {
                 ArrayIrOperation::Array(ArrayOperation::Add(_))
                 | ArrayIrOperation::Dimension(DimensionOperation::Add(_)) => {
-                    // Packed rows belonging to one head have a common base in the enclosing region.
+                    if value.limit.is_some() || constant.limit.is_some() {
+                        return None;
+                    }
+
+                    // An invariant base can translate the table index into the enclosing parameter.
                     if constant.scale != 0 {
                         let ((Index::Input(base), Index::Table(None)) | (Index::Table(None), Index::Input(base))) =
                             (value.index, constant.index)
@@ -590,14 +870,14 @@ fn start<Extension: KernelExtension>(
                 }
                 ArrayIrOperation::Array(ArrayOperation::Mul(_))
                 | ArrayIrOperation::Dimension(DimensionOperation::Mul(_))
-                    if constant.scale == 0 =>
+                    if constant.scale == 0 && constant.limit.is_none() =>
                 {
                     value.scale = value.scale.checked_mul(constant.offset)?;
                     value.offset = value.offset.checked_mul(constant.offset)?;
                     value.maximum = value.maximum.checked_mul(constant.offset)?;
+                    value.limit = value.limit.map(|limit| limit * constant.offset);
                 }
-                ArrayIrOperation::Dimension(DimensionOperation::Min(_))
-                    if constant.scale == 0 && value.maximum <= constant.offset => {}
+                ArrayIrOperation::Dimension(DimensionOperation::Min(_)) => value = value.capped(constant)?,
                 _ => return None,
             }
             value
@@ -624,16 +904,15 @@ mod tests {
 
     use ryft_core::{Add, Compare, Mul, ReferenceRead, bf16};
     use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter, KernelSchedule,
-        ParameterWindow,
+        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelParameter, KernelSchedule, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation, Type, Value};
 
     use crate::kernels::gpu::lowering::module;
-    use crate::kernels::gpu::lowering::tests::assert_serializes;
-    use crate::kernels::gpu::tests::operations;
-    use crate::kernels::gpu::{Options, Target};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, loop_id, producer};
+    use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::{Mma, Options, Target};
 
     use super::*;
 
@@ -641,12 +920,7 @@ mod tests {
     fn plan(definition: &KernelDefinition) -> Option<Pipeline> {
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
-        let (id, _) = entry
-            .instructions_in_closure()
-            .find(|(_, instruction)| {
-                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
-            })
-            .unwrap();
+        let id = loop_id(definition);
         plan_loop(&kernel, id, kernel.counted_loop(id), 4, &entry_starts(entry))
     }
 
@@ -728,14 +1002,21 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let (module, _, _, _) = module(&mlir_context, &kernel, &target, &Options::default(), &schedule).unwrap();
         let byte = mlir_context.signless_integer_type(8).as_ref();
-        let lookups = operations(&module)
-            .into_iter()
+        let operations = operations(&module);
+        let lookups = operations
+            .iter()
             .filter(|operation| {
                 operation.name().as_str() == Ok("arith.index_castui")
                     && operation.operand_value(0).unwrap().r#type().unwrap() == byte
             })
             .count();
         assert_eq!(lookups, 3);
+
+        // The current iteration also uses the index directly, without publishing it through a shared slot.
+        assert!(!operations.iter().any(|operation| {
+            operation.name().as_str() == Ok("memref.store")
+                && operation.operand_value(0).unwrap().r#type().unwrap() == byte
+        }));
         assert_serializes(&module);
     }
 
@@ -772,7 +1053,7 @@ mod tests {
         };
 
         // The row stride restricts even an aligned tile to the widest transfer that aligns every row.
-        for (columns, width) in [(32, 8), (36, 4), (34, 2)] {
+        for (columns, width) in [(32, 8), (40, 8), (36, 4), (34, 2)] {
             let plan = pipeline(224, columns, 1, false).unwrap();
             assert_eq!(plan.counter(), 1);
             assert_eq!(plan.range(), 0..7);
@@ -781,6 +1062,7 @@ mod tests {
             let load = &plan.loads()[0];
             assert_eq!(load.source(), 0);
             assert_eq!(load.width(), width);
+            assert_eq!(plan.bulk_bytes(32), (columns == 32).then_some(2048));
         }
         assert!(pipeline(224, 33, 1, false).is_none());
 
@@ -788,5 +1070,109 @@ mod tests {
         assert!(pipeline(223, 32, 1, false).is_none());
         assert!(pipeline(224, 32, 2, false).is_none());
         assert!(pipeline(224, 32, 1, true).is_none());
+    }
+
+    #[test]
+    fn test_plan_product_loop() {
+        /// Combine an indirect tile with a direct tile that must always transfer.
+        #[kernel(crate = "ryft_kernels")]
+        fn gather(
+            #[input(data_type = U8, rank = 1)] table: &Array,
+            #[input(data_type = F32, rank = 1)] source: &Array,
+            #[input(data_type = F32, rank = 2)] direct: &Array,
+            #[output(data_type = F32, shape = [8])] output: &mut Array,
+        ) {
+            let slots = table.tiles([1]).pad(0);
+            let rows = source.tiles([8]).pad(-3.5);
+            let tiles = direct.tiles([2, 4]).pad(0.0);
+            let mut total = zeros::<f32>([8]);
+            for index in 0..4 {
+                let row = slots.load([index]).reshape([]);
+                total += rows.load([row]) + tiles.load([index, 0]).reshape([8]);
+            }
+            output.store(total);
+        }
+
+        let pipeline = |slots, elements, columns| {
+            let table = ArrayType::new_static(DataType::U8, [slots]);
+            let source = ArrayType::new_static(DataType::F32, [elements]);
+            let direct = ArrayType::new_static(DataType::F32, [8, columns]);
+            let definition = gather::definition(&table, &source, &direct).unwrap();
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region_ref();
+            let id = loop_id(&definition);
+            plan_product_loop(&kernel, id, kernel.counted_loop(id), 4, &entry_starts(entry))
+        };
+
+        // The table must fit, and every input tile must be wholly valid and contiguous or wholly padded.
+        assert!(pipeline(3, 16, 4).is_none());
+        assert!(pipeline(4, 20, 4).is_none());
+        assert!(pipeline(4, 16, 8).is_none());
+
+        let plan = pipeline(4, 16, 4).unwrap();
+        let [indirect, direct] = plan.loads() else { panic!("expected two tiles") };
+        assert_eq!(indirect.starts[0].maximum, 255 * 8);
+        assert_eq!(indirect.padding, Some((-3.5f32).to_bits() as u64));
+        assert_eq!(direct.padding, None);
+        assert_eq!(plan.load_offset(indirect.output()), Some(0));
+        assert_eq!(plan.load_offset(direct.output()), Some(32));
+        assert_eq!(plan.total_bytes(), 64);
+        assert_eq!(plan.slot_bytes(), 80);
+    }
+
+    #[test]
+    fn test_lowering_issue_product_copies() {
+        /// Only the indirect tile can need padding. Both products share a transaction barrier.
+        #[kernel(crate = "ryft_kernels")]
+        fn gather(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = U8, rank = 1)] table: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let tiles = right.tiles([1, 1024]).pad(0.0);
+            let slots = table.tiles([1]).pad(0);
+            let mut total = zeros::<f32>([128, 32]);
+
+            // An unsigned index avoids an ordered check for negative coordinates.
+            for iteration in 0..2 {
+                let index = iteration as u32;
+                let row = slots.load([index]).reshape([]);
+                let first = tiles.load([row, 0]).reshape([4, 4, 8, 8]).transpose([1, 2, 0, 3]).reshape([32, 32]);
+                let second = tiles.load([index, 0]).reshape([4, 4, 8, 8]).transpose([1, 2, 0, 3]).reshape([32, 32]);
+                let values = matrix.dot::<f32>(first) as bf16;
+                total += values.dot::<f32>(second);
+            }
+            output.store(total);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [2, 1024]);
+        let table = ArrayType::new_static(DataType::U8, [2]);
+        let definition = gather::definition(&left, &right, &table).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let (module, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+
+        // The same predicate must guard the indirect copy and remove its bytes from the expected transfer.
+        let [arrival] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
+        let [indirect, direct] = named_operations(&module, "nvvm.cp.async.bulk.shared.cluster.global");
+        let bytes = producer(arrival.operand_value(1).unwrap());
+        assert_eq!(bytes.name().as_str(), Ok("arith.subi"));
+        assert_eq!(integer_constant(bytes.operand_value(0).unwrap()), 4096);
+
+        let skipped = producer(bytes.operand_value(1).unwrap());
+        assert_eq!(skipped.name().as_str(), Ok("arith.select"));
+        let guard = indirect.parent_operation().unwrap().unwrap();
+        assert_eq!(guard.name().as_str(), Ok("scf.if"));
+        assert_eq!(skipped.operand_value(0).unwrap(), guard.operand_value(0).unwrap());
+        assert_eq!(integer_constant(skipped.operand_value(1).unwrap()), 0);
+        assert_eq!(integer_constant(skipped.operand_value(2).unwrap()), 2048);
+        assert_eq!(direct.parent_operation().unwrap(), arrival.parent_operation().unwrap());
+        assert_serializes(&module);
     }
 }

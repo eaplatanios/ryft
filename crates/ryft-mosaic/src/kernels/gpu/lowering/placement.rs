@@ -1,9 +1,9 @@
 //! Tensor memory placement for portable matrix products.
 //!
-//! The compiler reserves an accumulator and optionally a packed left-hand side input before the first source
-//! instruction. Each product completes its load before the next product starts. Their allocations and completion
-//! barrier can therefore be shared across products and loop iterations. Explicit tensor memory allocations keep their
-//! identities.
+//! For ordinary products, the compiler reserves an accumulator and optionally a packed left-hand side input before the
+//! first source instruction. Products share the leading columns of each allocation and a completion barrier. A loop can
+//! retain its sum or invariant input in disjoint columns across iterations. Paired products keep both and alternate two
+//! intermediate tiles in a single allocation. Explicit allocations keep their identities.
 
 use std::collections::HashMap;
 
@@ -16,10 +16,12 @@ use ryft_mlir::DetachedBlock;
 use ryft_mlir::dialects::arith;
 
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
+use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::tmem::Tmem;
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only};
 use crate::kernels::gpu::lowering::{
-    KernelValue, Lowered, Lowering, MatrixPlan, Plan, Reference, ScalarView, Storage, append, shape, tmem,
+    IndependentArray, KernelValue, Lowered, Lowering, MatrixPlan, Plan, Reference, ScalarView, Storage, append, shape,
+    tmem,
 };
 use crate::kernels::gpu::{Error, Target};
 
@@ -41,7 +43,118 @@ struct Product {
     tensor_input: bool,
 
     /// Exclusive loop carry updated by the following addition, if any.
-    accumulator: Option<AtomId>,
+    accumulator: Option<Accumulator>,
+
+    /// Position of the unscaled sum in the loop inputs and its first tensor memory column.
+    resident_sum: Option<(usize, usize)>,
+
+    /// Position of the invariant left-hand side input in the loop inputs and its first tensor memory column.
+    resident_input: Option<(usize, usize)>,
+}
+
+/// An exclusive loop carry updated by adding one product to its previous value or a row-wise multiple of it.
+#[derive(Copy, Clone)]
+struct Accumulator {
+    /// Array that receives the product, after any rescaling.
+    input: AtomId,
+
+    /// Position of the carry in the loop inputs and outputs.
+    position: usize,
+
+    /// Factor applied to each row before adding the product.
+    scale: Option<AtomId>,
+}
+
+/// Two dependent products sharing one tensor memory allocation. The sum starts at column zero, followed by two
+/// intermediate tiles and the packed invariant input. Each intermediate can hold its own converted rows.
+#[derive(Copy, Clone)]
+pub(super) struct Pair {
+    /// Instruction that writes the next intermediate tile.
+    first: InstructionId,
+
+    /// Instruction that consumes the converted tile and adds its product to the sum.
+    second: InstructionId,
+
+    /// Position of the invariant left-hand side input in the loop state.
+    input: usize,
+
+    /// Exclusive carry updated by the second product, including any row scale.
+    sum: Accumulator,
+
+    /// Element type shared by the matrix inputs of both products.
+    data_type: DataType,
+
+    /// Number of elements contracted by the first product.
+    contraction: usize,
+
+    /// Number of columns in each intermediate tile before packing, also the second product's contraction extent.
+    width: usize,
+
+    /// Number of output columns held by the running sum.
+    channels: usize,
+}
+
+impl Pair {
+    /// Returns the product that generates each intermediate tile.
+    pub(super) fn first(&self) -> InstructionId {
+        self.first
+    }
+
+    /// Returns the product that updates the running sum.
+    pub(super) fn second(&self) -> InstructionId {
+        self.second
+    }
+
+    /// Returns the position of the invariant left-hand side input in the loop.
+    pub(super) fn input(&self) -> usize {
+        self.input
+    }
+
+    /// Returns the position of the running sum in the loop.
+    pub(super) fn sum(&self) -> usize {
+        self.sum.position
+    }
+
+    /// Returns the row factors in the loop body, if the update rescales the sum.
+    pub(super) fn scale(&self) -> Option<AtomId> {
+        self.sum.scale
+    }
+
+    /// Returns the element type of both products' inputs.
+    pub(super) fn data_type(&self) -> DataType {
+        self.data_type
+    }
+
+    /// Returns the number of elements in each row of the invariant input.
+    pub(super) fn contraction(&self) -> usize {
+        self.contraction
+    }
+
+    /// Returns the width of the first product and the contraction dimension of the second.
+    pub(super) fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Returns the width of the running sum.
+    pub(super) fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Returns the first column of the intermediate tile in the selected slot.
+    pub(super) fn intermediate(&self, slot: usize) -> usize {
+        debug_assert!(slot < 2);
+        self.channels + slot * self.width
+    }
+
+    /// Returns the first column of the invariant input.
+    pub(super) fn invariant(&self) -> usize {
+        self.channels + 2 * self.width
+    }
+
+    /// Returns the native allocation width. Two input elements fit in each column.
+    pub(super) fn columns(&self) -> usize {
+        (self.invariant() + self.contraction / 2).next_power_of_two()
+    }
 }
 
 /// Layout shared by all portable products in a block.
@@ -71,7 +184,31 @@ impl Placement {
 
     /// Returns the loop carry that receives this product directly.
     pub(super) fn accumulator(&self, id: InstructionId) -> Option<AtomId> {
-        self.products.get(&id)?.accumulator
+        Some(self.products.get(&id)?.accumulator?.input)
+    }
+
+    /// A private array output can wait for the following product if neither the product nor an intervening transpose
+    /// reads it. Keep in-place sums in source order since the calculation could read their carry.
+    pub(super) fn can_overlap<Extension: KernelExtension>(
+        &self,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        index: usize,
+    ) -> bool {
+        let instructions = region.instructions();
+        let output = instructions[index].outputs()[0];
+        let mut next = index + 1;
+        if let Some(instruction) = instructions.get(next)
+            && matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Transpose(_))),
+            )
+            && !instruction.inputs().contains(&output)
+        {
+            next += 1;
+        }
+
+        let id = InstructionId::new(region.id(), next);
+        self.contains(id) && self.accumulator(id).is_none() && !instructions[next].inputs().contains(&output)
     }
 
     /// Returns the operand transports that cannot be read directly by this product.
@@ -140,6 +277,8 @@ impl Placement {
                 width: right[1].min(256),
                 tensor_input: false,
                 accumulator: None,
+                resident_sum: None,
+                resident_input: None,
             },
         );
         Ok(())
@@ -236,15 +375,15 @@ impl Placement {
             }
 
             let id = ValueId::new(region.id(), *sum);
-            let input = if let Some(&input) = accumulators.get(&id) {
-                input
+            let Some(position) = region.output_ids().iter().position(|end| end == sum) else { continue };
+            let accumulator = if let Some(&input) = accumulators.get(&id) {
+                Accumulator { input, position, scale: None }
             } else {
                 let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))) = pair[1].operation()
                 else {
                     continue;
                 };
 
-                let Some(position) = region.output_ids().iter().position(|end| end == sum) else { continue };
                 let carry = region.input_ids()[position];
                 let scaled = pair[1].inputs()[0];
                 if uses[carry.index()] != 1 || uses[scaled.index()] != 1 || uses[sum.index()] != 1 || scaled == output {
@@ -268,12 +407,223 @@ impl Placement {
                 accumulators.insert(ValueId::new(region.id(), scaled), carry);
                 accumulators.insert(id, carry);
 
-                scaled
+                Accumulator { input: scaled, position, scale: Some(scale.inputs()[1]) }
             };
 
-            product.accumulator = Some(input);
+            product.accumulator = Some(accumulator);
             skip_storage[output.index()] = true;
         }
+    }
+
+    /// Finds the one product updating an exclusive carry. A predicate reading the carry would need an up-to-date array
+    /// even when the product keeps the sum in tensor memory or computes only some of its columns.
+    fn loop_sum<Extension: KernelExtension>(
+        &self,
+        condition: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    ) -> Option<(InstructionId, Accumulator)> {
+        if !condition
+            .instructions()
+            .iter()
+            .chain(body.instructions())
+            .all(|instruction| read_only(instruction.operation()))
+        {
+            return None;
+        }
+
+        let mut sums = (0..body.instructions().len()).filter_map(|index| {
+            let id = InstructionId::new(body.id(), index);
+            Some((id, self.products.get(&id)?.accumulator?))
+        });
+        let (id, sum) = sums.next()?;
+        let carry = condition.input_ids()[sum.position];
+        if sums.next().is_some()
+            || condition.instructions().iter().any(|instruction| instruction.inputs().contains(&carry))
+        {
+            return None;
+        }
+
+        Some((id, sum))
+    }
+
+    /// Tries a single allocation for two dependent products before narrowing any channels. Both right-hand side inputs
+    /// must admit direct reads from the copy ring. The row planner checks the indexing of the intervening operations.
+    pub(super) fn pair<Extension: KernelExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        id: InstructionId,
+        tiles: &HashMap<InstructionId, TileLayout>,
+    ) -> Option<Pair> {
+        let program = kernel.definition().body();
+        let instruction = program.instruction(id).ok()?;
+        if self.peak != 0 || !matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
+            return None;
+        }
+
+        let condition = program.region_ref(instruction.regions()[0]).ok()?;
+        let body = program.region_ref(instruction.regions()[1]).ok()?;
+        let (second, sum) = self.loop_sum(condition, body)?;
+        let mut products = (0..body.instructions().len())
+            .map(|index| InstructionId::new(body.id(), index))
+            .filter(|&id| self.contains(id));
+        let first = products.next()?;
+        if products.next() != Some(second) || products.next().is_some() {
+            return None;
+        }
+
+        let projection = &self.products[&first];
+        let update = &self.products[&second];
+        if !tiles.contains_key(&first)
+            || !tiles.contains_key(&second)
+            || projection.data_type != update.data_type
+            || !projection.contraction.is_multiple_of(32)
+            || !matches!(projection.channels, 32 | 64 | 128)
+            || update.contraction != projection.channels
+            || update.channels > 256
+        {
+            return None;
+        }
+
+        let source = &body.instructions()[first.index()];
+        let left = source.inputs()[0];
+        let input = body.input_ids().iter().position(|&atom| atom == left)?;
+        if body.output_ids()[input] != left
+            || condition
+                .instructions()
+                .iter()
+                .any(|instruction| instruction.inputs().contains(&condition.input_ids()[input]))
+        {
+            return None;
+        }
+
+        // Two independent products can have matching shapes. Trace dependence through the row operations, including any
+        // views or selections after conversion to the second product's input type.
+        let mut dependent = vec![false; body.atoms().len()];
+        dependent[source.outputs()[0].index()] = true;
+        for operation in &body.instructions()[first.index() + 1..second.index()] {
+            let inputs = match operation.operation() {
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::ZeroLike(_)
+                    | ArrayOperation::OneLike(_)
+                    | ArrayOperation::FillLike(_)
+                    | ArrayOperation::IotaLike(_),
+                )) => continue,
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::BroadcastLike(_))) => {
+                    &operation.inputs()[..1]
+                }
+                _ => operation.inputs(),
+            };
+            if inputs.iter().any(|input| dependent[input.index()]) {
+                for output in operation.outputs() {
+                    dependent[output.index()] = true;
+                }
+            }
+        }
+        if !dependent[body.instructions()[second.index()].inputs()[0].index()] {
+            return None;
+        }
+
+        let pair = Pair {
+            first,
+            second,
+            input,
+            sum,
+            data_type: projection.data_type,
+            contraction: projection.contraction,
+            width: projection.channels,
+            channels: update.channels,
+        };
+        (pair.columns() <= 512).then_some(pair)
+    }
+
+    /// Once the channel split is known, reserve disjoint columns for one sum and one invariant input per loop. All
+    /// other products use the leading columns in turn. A rescaled sum still needs its ordinary array between
+    /// iterations, and a predicate must always see the latest value of a carry it reads.
+    pub(super) fn plan_residency<Extension: KernelExtension>(
+        &mut self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        channel_groups: Option<(usize, usize)>,
+    ) -> Result<(), Error> {
+        if self.products.is_empty() {
+            return Ok(());
+        }
+
+        let entry = kernel.definition().body().entry_region_ref();
+        for (_, instruction) in entry.instructions_in_closure() {
+            if !matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
+                continue;
+            }
+            let condition = entry.with_id(instruction.regions()[0])?;
+            let body = entry.with_id(instruction.regions()[1])?;
+            if body.instructions().iter().any(|instruction| !instruction.regions().is_empty()) {
+                continue;
+            }
+
+            let products = body
+                .instructions()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, instruction)| {
+                    let id = InstructionId::new(body.id(), index);
+                    self.products.contains_key(&id).then(|| (id, instruction.inputs()[0]))
+                })
+                .collect::<Vec<_>>();
+
+            for &(id, _) in &products {
+                let product = &self.products[&id];
+                let Some(Accumulator { position, scale: None, .. }) = product.accumulator else { continue };
+                if condition
+                    .instructions()
+                    .iter()
+                    .any(|instruction| instruction.inputs().contains(&condition.input_ids()[position]))
+                {
+                    continue;
+                }
+
+                let width = channel_groups.map_or(product.channels, |(_, width)| width);
+                let start = products
+                    .iter()
+                    .filter(|&&(other, _)| other != id)
+                    .map(|(other, _)| self.products[other].width)
+                    .max()
+                    .unwrap_or(0);
+                let columns = (start + width).next_power_of_two().max(self.columns[0]);
+                if self.peak + columns + self.columns[1] <= 512 {
+                    self.products.get_mut(&id).unwrap().resident_sum = Some((position, start));
+                    self.columns[0] = columns;
+                    break;
+                }
+            }
+
+            for &(id, left) in &products {
+                let product = &self.products[&id];
+                let Some(position) = body.input_ids().iter().position(|&input| input == left) else { continue };
+                if !product.tensor_input || body.output_ids()[position] != left {
+                    continue;
+                }
+
+                let start = products
+                    .iter()
+                    .filter(|&&(_, input)| input != left)
+                    .map(|(other, _)| &self.products[other])
+                    .filter(|product| product.tensor_input)
+                    .map(|product| product.contraction / 2)
+                    .max()
+                    .unwrap_or(0);
+                let columns = (start + product.contraction / 2).next_power_of_two().max(self.columns[1]);
+                if self.peak + self.columns[0] + columns <= 512 {
+                    for &(other, input) in &products {
+                        if input == left {
+                            self.products.get_mut(&other).unwrap().resident_input = Some((position, start));
+                        }
+                    }
+                    self.columns[1] = columns;
+                    break;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Each 32-bit input column stores two elements. A lane transfers a full vector of 32 elements at a time.
@@ -338,18 +688,40 @@ impl MatrixPlan {
 impl Plan {
     /// Describes the physical operands and the output width of each native multiplication.
     pub(crate) fn product_description(&self, id: InstructionId) -> String {
+        if let Some(pair) = self.paired.as_ref().and_then(|pipeline| pipeline.pair(id)) {
+            return if pair.first() == id {
+                format!(
+                    "tcgen05, paired products, {} channels alternating between tensor memory columns {}..{} and {}..{}",
+                    pair.width(),
+                    pair.intermediate(0),
+                    pair.intermediate(1),
+                    pair.intermediate(1),
+                    pair.invariant(),
+                )
+            } else {
+                format!("tcgen05, paired products, resident sum in tensor memory columns 0..{}", pair.channels())
+            };
+        }
+
         let product = &self.matrix.placement.products[&id];
         let left = if product.tensor_input { "tensor" } else { "shared" };
         let channels = product.width;
         let count = product.channels / channels;
-        let description = format!("tcgen05, left in {left} memory, {count} × {channels} output channels");
+        let mut description = format!("tcgen05, left in {left} memory, {count} × {channels} output channels");
+
         if let Some((groups, _)) = self.channel_groups
             && product.accumulator.is_some()
         {
-            format!("{description} across {groups} blocks")
-        } else {
-            description
+            description.push_str(&format!(" across {groups} blocks"));
         }
+
+        if let Some((product, reason)) = self.product_fallback
+            && product == id
+        {
+            description.push_str(&format!(", unpaired ({reason})"));
+        }
+
+        description
     }
 
     /// Each portable product waits before returning. Equally shaped operand transports can therefore share storage even
@@ -485,34 +857,8 @@ impl Plan {
                 (KernelOperation::Portable(ArrayIrOperation::While(_)), Some(position)) => {
                     let condition = entry.with_id(instruction.regions()[0]).ok()?;
                     let body = entry.with_id(instruction.regions()[1]).ok()?;
-                    if condition
-                        .instructions()
-                        .iter()
-                        .any(|instruction| instruction.inputs().contains(&condition.input_ids()[position]))
-                    {
-                        return None;
-                    }
-
-                    if !condition
-                        .instructions()
-                        .iter()
-                        .chain(body.instructions())
-                        .all(|instruction| read_only(instruction.operation()))
-                    {
-                        return None;
-                    }
-
-                    // The accumulator proof excludes any other use in the body. No second sum may share this block's
-                    // column offset, even when it happens to have the same shape.
-                    let mut sums = body.instructions().iter().enumerate().filter_map(|(index, instruction)| {
-                        let id = InstructionId::new(body.id(), index);
-                        let input = placement.accumulator(id)?;
-                        Some((id, input, instruction.inputs()[1]))
-                    });
-
-                    let (id, input, right) = sums.next()?;
-                    let carry = self.accumulator(ValueId::new(body.id(), input)).unwrap_or(input);
-                    if sums.next().is_some() || carry != body.input_ids()[position] {
+                    let (id, sum) = placement.loop_sum(condition, body)?;
+                    if sum.position != position {
                         return None;
                     }
 
@@ -526,6 +872,7 @@ impl Plan {
                         }
                         tiles.push((layout.source(), product.contraction));
                     } else {
+                        let right = body.instructions()[id.index()].inputs()[1];
                         let uses = body.instructions().iter().flat_map(Instruction::inputs).chain(body.output_ids());
                         if uses.filter(|&&input| input == right).count() == 1
                             && body.instructions().iter().any(|op| {
@@ -557,11 +904,13 @@ impl Plan {
             return None;
         }
 
+        // Scalar views at the store inherit the narrowed shape from the sum.
         for atom in narrowed {
             let owner = ValueId::new(entry.id(), atom);
-            let index = self.storage.binary_search_by_key(&owner, |(id, _)| *id).unwrap();
-            let (_, array) = &mut self.storage[index];
-            *array = ArrayType::new_static(array.data_type(), [128, width]);
+            if let Ok(index) = self.storage.binary_search_by_key(&owner, |(id, _)| *id) {
+                let (_, array) = &mut self.storage[index];
+                *array = ArrayType::new_static(array.data_type(), [128, width]);
+            }
         }
 
         // A single-use right-hand side tile needs only the columns consumed by this block. In a packed tile all cells
@@ -596,9 +945,6 @@ impl Plan {
 pub(super) struct Products<'c, 't> {
     /// Physical result and optional packed left-hand side input.
     slots: [Option<Tmem<'c, 't>>; 2],
-
-    /// Whether the current loop keeps its sum and its invariant left-hand side input in the corresponding slots.
-    resident: [bool; 2],
 
     /// Number of completion tokens emitted so far.
     issued: usize,
@@ -664,69 +1010,44 @@ impl<'c, 't> Lowering<'c, 't> {
         self.reference(block, array.clone())
     }
 
-    /// Keeps a loop's exclusive sum in tensor memory when neither another product nor the predicate can observe or
-    /// replace it. Seeding the allocation before entering the loop also preserves the zero-iteration result.
+    /// Seeds the sum even for a zero-trip loop. The invariant input and the sum can belong to different products.
     pub(super) fn begin_product_loop<Extension: KernelExtension>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         placement: &Placement,
-        condition: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         carries: &[Lowered<'c, 't>],
-    ) -> Result<Option<Reference<'c, 't>>, Error> {
-        if placement.products.is_empty()
-            || body.instructions().iter().any(|instruction| !instruction.regions().is_empty())
-        {
+    ) -> Result<Option<(Tmem<'c, 't>, Reference<'c, 't>)>, Error> {
+        if placement.products.is_empty() {
             return Ok(None);
         }
 
-        let mut products = body.instructions().iter().enumerate().filter_map(|(index, instruction)| {
-            let product = placement.products.get(&InstructionId::new(body.id(), index))?;
-            Some((product, instruction))
-        });
+        let mut result = None;
+        let mut stored_input = false;
+        for index in 0..body.instructions().len() {
+            let Some(product) = placement.products.get(&InstructionId::new(body.id(), index)) else { continue };
+            if let Some((position, start)) = product.resident_sum {
+                let output = self.reference(block, carries[position].array().clone())?;
+                let allocation = self.products.slots[0].as_ref().unwrap();
+                let sum = self.tmem_slice(block, allocation, start, output.shape[1])?;
+                self.tmem_store(block, &output, &sum)?;
+                result = Some((sum, output));
+            }
 
-        let Some((product, instruction)) = products.next() else { return Ok(None) };
-        let Some(sum) = product.accumulator else { return Ok(None) };
-
-        // A rescaled sum must publish its current value before the next iteration can multiply it.
-        let Some(position) = body.input_ids().iter().position(|&id| id == sum) else { return Ok(None) };
-        if products.next().is_some()
-            || carries[position].array().r#type.shape().dimensions()[1].value() != Some(product.width)
-            || condition
-                .instructions()
-                .iter()
-                .any(|instruction| instruction.inputs().contains(&condition.input_ids()[position]))
-        {
-            return Ok(None);
+            if !stored_input && let Some((position, start)) = product.resident_input {
+                let left = self.matrix_reference(block, &carries[position])?;
+                let allocation = self.products.slots[1].as_ref().unwrap();
+                let input = self.tmem_slice(block, allocation, start, product.contraction / 2)?;
+                self.tmem_store(block, &left, &input)?;
+                stored_input = true;
+            }
         }
 
-        let output = self.reference(block, carries[position].array().clone())?;
-        let result = self.products.slots[0].as_ref().unwrap().prefix(product.width);
-        self.tmem_store(block, &output, &result)?;
-        self.products.resident[0] = true;
-
-        if product.tensor_input
-            && let Some(index) = body.input_ids().iter().position(|&input| input == instruction.inputs()[0])
-            && body.output_ids()[index] == instruction.inputs()[0]
-        {
-            let left = self.matrix_reference(block, &carries[index])?;
-            let input = self.products.slots[1].clone().unwrap();
-            self.tmem_store(block, &left, &input)?;
-            self.products.resident[1] = true;
+        if result.is_some() || stored_input {
+            self.barrier(block)?;
         }
 
-        Ok(Some(output))
-    }
-
-    /// Publishes a resident loop sum to its ordinary array slot for subsequent users.
-    pub(super) fn end_product_loop(
-        &mut self,
-        block: &mut DetachedBlock<'c, 't>,
-        output: &Reference<'c, 't>,
-    ) -> Result<(), Error> {
-        let result = self.products.slots[0].as_ref().unwrap().prefix(output.shape[1]);
-        self.products.resident = [false; 2];
-        self.tmem_load(block, &result, output)
+        Ok(result)
     }
 
     /// Issues one product at a time and writes each channel interval using the original full row strides.
@@ -737,14 +1058,18 @@ impl<'c, 't> Lowering<'c, 't> {
         left: Reference<'c, 't>,
         right: Reference<'c, 't>,
         output: Reference<'c, 't>,
+        mut independent: Option<IndependentArray<'_, 'c, 't>>,
     ) -> Result<(), Error> {
         let id = self.current_instruction.unwrap();
         let product = &matrix.placement.products[&id];
         let tile = matrix.tiles.get(&id).copied();
-        let destination = self.products.slots[0].as_ref().unwrap().prefix(product.width);
+
+        // The issue barrier publishes both tensor memory stores and the packed right-hand side input together.
         let left = if product.tensor_input {
-            let input = self.products.slots[1].clone().unwrap();
-            if !self.products.resident[1] {
+            let allocation = self.products.slots[1].as_ref().unwrap();
+            let start = product.resident_input.map_or(0, |(_, start)| start);
+            let input = self.tmem_slice(block, allocation, start, product.contraction / 2)?;
+            if product.resident_input.is_none() {
                 self.tmem_store(block, &left, &input)?;
             }
             Lowered::Tmem(input)
@@ -775,7 +1100,10 @@ impl<'c, 't> Lowering<'c, 't> {
             output.offset = append(block, arith::addi(output.offset, offset, self.location)?)?;
             output.shape[1] = product.width;
 
-            if product.accumulator.is_some() && !self.products.resident[0] {
+            let allocation = self.products.slots[0].as_ref().unwrap();
+            let column = product.resident_sum.map_or(0, |(_, first)| first + start);
+            let destination = self.tmem_slice(block, allocation, column, product.width)?;
+            if product.accumulator.is_some() && product.resident_sum.is_none() {
                 self.tmem_store(block, &output, &destination)?;
             }
 
@@ -795,8 +1123,13 @@ impl<'c, 't> Lowering<'c, 't> {
             self.products.issued += 1;
 
             self.tmem_commit(block, &token)?;
+
+            // The first wait also publishes the independent result, including when channels require several issues.
+            if let Some(array) = independent.take() {
+                self.array(block, array.operation, &array.inputs, &array.output)?;
+            }
             self.tmem_wait(block, &token)?;
-            if !self.products.resident[0] {
+            if product.resident_sum.is_none() {
                 self.tmem_load(block, &destination, &output)?;
             }
         }
@@ -825,7 +1158,7 @@ impl<'c, 't> Lowering<'c, 't> {
 }
 
 /// Uses the launch's reserved region for physical slots without a source-level result.
-fn slot(index: usize) -> ValueId {
+pub(super) fn slot(index: usize) -> ValueId {
     ValueId::new(RegionId::new(usize::MAX), AtomId::new(index))
 }
 
@@ -857,9 +1190,9 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation as MlirOperation};
 
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, loop_id};
     use crate::kernels::gpu::operations::GpuOperation;
-    use crate::kernels::gpu::tests::operations;
+    use crate::kernels::gpu::tests::{named_operations, operations, projection_definition};
     use crate::kernels::gpu::{Compiler, Mma, Options, TmemOperation};
 
     use super::*;
@@ -960,6 +1293,93 @@ mod tests {
         for key in ["mma", "instruction[4]"] {
             assert!(matches!(&report.settings()[key], KernelSetting::Rejected { reason, .. }
                 if reason.contains("requires 256 columns but only 0 are available")));
+        }
+    }
+
+    #[test]
+    fn test_placement_pair() {
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+        let pair = |contraction| {
+            let definition = projection_definition::<1, 32, 1>(contraction, 256);
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            plan.matrix.placement.pair(&kernel, loop_id(&definition), &plan.matrix.tiles)
+        };
+
+        // The sum and both intermediates leave exactly 192 columns for the packed invariant input.
+        let placement = pair(384).unwrap();
+        assert_eq!(placement.intermediate(0), 256);
+        assert_eq!(placement.intermediate(1), 288);
+        assert_eq!(placement.invariant(), 320);
+        assert_eq!(placement.columns(), 512);
+        assert!(pair(416).is_none());
+    }
+
+    #[test]
+    fn test_placement_plan_residency() {
+        /// The first product uses the same input throughout the loop. Only the second updates a sum.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = BF16, rank = 2)] values: &Array,
+            #[output(data_type = F32, shape = [128, values.shape()[1]])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let keys = right.load();
+            let tiles = values.tiles([32, values.shape()[1]]).pad(0.0);
+            let mut total = zeros::<f32>([128, values.shape()[1]]);
+            for index in 0..3 {
+                let weights = matrix.dot::<f32>(keys) as bf16;
+                total += weights.dot::<f32>(tiles.load([index, 0]));
+            }
+            output.store(total);
+        }
+
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+        let context = Context::new();
+
+        // Reserve the first 32 result columns for scores and 16 input columns for packed weights. Extending either live
+        // range past 256 columns would require all 512 columns for that allocation alone.
+        for (contraction, channels, input, result) in
+            [(256, 128, Some(16), Some(32)), (512, 128, None, Some(32)), (256, 256, Some(16), None)]
+        {
+            let left = ArrayType::new_static(DataType::BF16, [128, contraction]);
+            let right = ArrayType::new_static(DataType::BF16, [contraction, 32]);
+            let values = ArrayType::new_static(DataType::BF16, [96, channels]);
+            let definition = sum::definition(&left, &right, &values).unwrap();
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            let placement = &plan.matrix.placement;
+            assert_eq!(plan.channel_groups, None);
+            assert_eq!(placement.columns, [256, 256]);
+            assert_eq!(placement.products.len(), 2);
+            for product in placement.products.values() {
+                if product.accumulator.is_some() {
+                    assert_eq!(product.resident_sum.map(|(_, start)| start), result);
+                    assert_eq!(product.resident_input, None);
+                } else {
+                    assert_eq!(product.resident_sum, None);
+                    assert_eq!(product.resident_input.map(|(_, start)| start), input);
+                }
+            }
+
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert_serializes(&module);
         }
     }
 
@@ -1127,6 +1547,12 @@ mod tests {
         let options = Options::default().with_mma(Mma::Tmem);
         let context = Context::new();
         let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+
+        // Folding the division and conversion into the store lets the whole sum fit in one block.
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(plan.channel_groups, None);
+
+        let schedule = schedule.with_maximum_scratch_bytes(160 * 1024);
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         assert_eq!(plan.channel_groups, Some((2, 128)));
 
@@ -1148,7 +1574,13 @@ mod tests {
         assert_eq!(slots[0], slots[1]);
         assert_eq!(plan.shared_memory.buffers[slots[0]].0, ArrayType::new_static(DataType::U8, [3 * 8192]));
 
+        // The division runs inside the guarded store, once per element in this block's half of the result.
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let [division] = named_operations(&module, "arith.divf");
+        let guard = division.parent_operation().unwrap().unwrap();
+        assert_eq!(guard.name().as_str(), Ok("scf.if"));
+        let elements = guard.parent_operation().unwrap().unwrap();
+        assert_eq!(integer_constant(elements.operand_value(1).unwrap()), 128 * 128);
         assert_serializes(&module);
     }
 
@@ -1208,8 +1640,58 @@ mod tests {
         assert_eq!(accumulation, [true, true]);
 
         // Store the sum and invariant input before the first iteration. Read the final sum once after the loop.
-        assert_eq!(transfers, [true, true, true, true, true, false, false, false, false]);
+        assert_eq!(transfers, [true, true, true, true, true, false, false]);
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_product_overlap() {
+        /// The first product needs the conversion. The second can run while the first result is exponentiated.
+        #[kernel(crate = "ryft_kernels")]
+        fn weighted_product(
+            #[input(data_type = F32, rank = 2)] input: &Array,
+            #[input(data_type = BF16, rank = 2)] weights: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let matrix = weights.load();
+            let left = input.load() as bf16;
+            let first = left.dot::<f32>(matrix);
+            let scale = first.exp();
+            let second = left.dot::<f32>(matrix.transpose([1, 0]));
+            output.store(second * scale);
+        }
+
+        let definition = weighted_product::definition(
+            &ArrayType::new_static(DataType::F32, [128, 32]),
+            &ArrayType::new_static(DataType::BF16, [32, 32]),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::default();
+        for threads in [128, 192] {
+            let target = Target::new(10, 0)
+                .unwrap()
+                .with_threads_per_block(threads)
+                .unwrap()
+                .with_maximum_shared_memory_bytes(227 * 1024)
+                .unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let mut sequence = Vec::new();
+            for operation in operations(&module) {
+                match operation.name().as_str().unwrap() {
+                    "arith.truncf" => sequence.push("convert"),
+                    "nvvm.tcgen05.commit" => sequence.push("commit"),
+                    "math.exp" => sequence.push("exp"),
+                    "gpu.barrier" if matches!(sequence.last(), Some(&"commit" | &"exp")) => sequence.push("barrier"),
+                    "nvvm.mbarrier.try_wait.parity" => sequence.push("wait"),
+                    _ => {}
+                }
+            }
+            assert_eq!(sequence, ["convert", "commit", "wait", "commit", "exp", "wait"]);
+            assert_serializes(&module);
+        }
     }
 
     #[test]
@@ -1259,24 +1741,29 @@ mod tests {
         assert_eq!(counts, [1, 2]);
         assert_eq!(plan.matrix.transports.len(), 1);
 
-        // Splitting the largest right transport must change both its users. Neither may retain a sum or a left operand
-        // across iterations because the intervening product overwrites the same physical allocations.
+        // Splitting the largest transfer of a right-hand side input affects both users. They can share the invariant
+        // left-hand side input, but only the first sum can stay in tensor memory alongside the column range used by the
+        // other two.
         let schedule = schedule.with_maximum_scratch_bytes(plan.shared_memory.bytes - 1);
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
         let mut products = Vec::new();
+        let mut transfers = Vec::new();
         for operation in operations(&module) {
             match operation.name().as_str().unwrap() {
                 "llvm.call_intrinsic" => products.push(
                     operation.string_attribute("intrin").unwrap().string().as_str().unwrap().ends_with(".tensor"),
                 ),
-                "nvvm.tcgen05.st" | "nvvm.tcgen05.ld" => {
-                    assert_eq!(operation.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.for"));
+                name @ ("nvvm.tcgen05.st" | "nvvm.tcgen05.ld")
+                    if operation.parent_operation().unwrap().unwrap().name().as_str() == Ok("gpu.launch") =>
+                {
+                    transfers.push(name == "nvvm.tcgen05.st");
                 }
                 _ => {}
             }
         }
         assert_eq!(products, [true, true, true, true, false, true, true, true, true]);
+        assert_eq!(transfers, [true, true, true, true, true, false, false]);
         assert_serializes(&module);
     }
 }

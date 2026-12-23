@@ -675,10 +675,15 @@ impl<'c, 't> Lowering<'c, 't> {
             block,
             arith::cmpi(iteration, stages, IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, self.location)?,
         )?;
+
         self.when(block, reuse, |body| {
             let previous = append(body, arith::subi(iteration, stages, self.location)?)?;
-            self.product_event(body, run, ProductAction::WaitForReuse, previous)
+            self.product_event(body, run, ProductAction::WaitForReuse, previous)?;
+
+            // The row warps can read staged inputs through the generic proxy before releasing the slot.
+            self.fence_async_shared(body)
         })?;
+
         let expected = pipeline.total_bytes();
         let transferred = pipeline.loads().iter().map(|load| load.bytes()).sum();
         self.product_event(block, run, ProductAction::Copy { expected, transferred }, iteration)
@@ -723,16 +728,22 @@ impl<'c, 't> Lowering<'c, 't> {
                 _ => {}
             }
         }
+
         for (&position, &value) in step.carries.iter().zip(state) {
             inputs.push((body.input_ids()[position], value));
         }
+
         let slot = self.product_slot(block, run.shared, iteration, copies.stages(), copies.slot_bytes())?;
+
         if let Some(atom) = copies.table_entry() {
             inputs.push((atom, self.product_table_entry(block, copies, slot)?));
         }
+
+        let mut offset = 0;
         for load in copies.loads() {
-            let address = self.add_offset(block, slot, copies.load_offset(load.output()).unwrap())?;
+            let address = self.add_offset(block, slot, offset)?;
             inputs.push((load.output().atom(), address));
+            offset += load.bytes();
         }
 
         let output = body.instructions()[pair.first().index()].outputs()[0];
@@ -758,6 +769,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let lanes = self.integer(block, 32, u64::from(u32::MAX))?;
             let rescale = self.integer_intrinsic(block, "llvm.nvvm.vote.any.sync", &[lanes, changed], 1)?;
             self.when(block, rescale, |block| {
+                // The next input stays live across this loop. Rescaling 128 columns at once caused spills on the B200.
                 let width = pair.channels().min(64);
                 let scale = self.broadcast_vector(block, scale, width)?;
                 for column in (0..pair.channels()).step_by(width) {
@@ -775,6 +787,7 @@ impl<'c, 't> Lowering<'c, 't> {
             append(block, vector::bit_cast(vector::BitCastArguments { source: left, result_type: words }, location)?)?;
         self.tmem_store_vector(block, tile, 0, packed)?;
         self.product_event(block, run, ProductAction::Publish { warps: 4 }, iteration)?;
+
         Ok(updated)
     }
 
@@ -836,5 +849,167 @@ impl<'c, 't> Lowering<'c, 't> {
 
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use pretty_assertions::assert_eq;
+
+    use ryft_kernels::KernelSchedule;
+    use ryft_mlir::Context;
+
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
+    use crate::kernels::gpu::tests::{named_operations, operations, projection_definition};
+    use crate::kernels::gpu::{Compiler, Mma, Target};
+
+    use super::*;
+
+    #[test]
+    fn test_plan_plan_product_pipeline() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
+
+        // Three pairs of input tiles, eleven barriers and two scalar slots, each allocation aligned to 16 bytes.
+        let bytes = 3 * 2 * 32 * 32 * 2 + 96 + 2 * 16;
+        let exact = schedule.with_maximum_scratch_bytes(bytes);
+        let plan = Plan::new(&kernel, &target, &options, &exact).unwrap();
+        assert!(plan.pairs_products());
+        assert_eq!(plan.shared_memory.bytes, bytes);
+        assert!(plan.pipelines.is_empty());
+        assert!(plan.instruction_scratch.is_empty());
+
+        let limited = schedule.with_maximum_scratch_bytes(bytes - 1);
+        assert!(matches!(
+            Plan::new(&kernel, &target, &options, &limited),
+            Err(Error::SharedMemory { required, maximum }) if maximum == bytes - 1 && required > maximum,
+        ));
+    }
+
+    #[test]
+    fn test_plan_plan_product_pipeline_fallback() {
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+
+        // A reduction across rows needs other lanes. A writable input cannot be held as an immutable snapshot.
+        let columns = projection_definition::<0, 32, 1>(32, 32);
+        let rows = projection_definition::<1, 32, 1>(32, 32);
+        let writable = rows.with_parameter_access(0, KernelParameterAccess::ReadWrite).unwrap();
+        for (definition, reason) in [
+            (columns, "requires exclusive carries and independent rows"),
+            (writable, "a read-write parameter can change a staged input"),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            assert!(!plan.pairs_products());
+            assert_eq!(plan.pipelines.len(), 1);
+            assert_eq!(plan.pipeline_stages(), 3);
+
+            let (first, _) = definition
+                .body()
+                .entry_region_ref()
+                .instructions_in_closure()
+                .find(|(id, _)| plan.matrix.placement.contains(*id))
+                .unwrap();
+            assert_eq!(plan.product_fallback, Some((first, reason)));
+        }
+    }
+
+    #[test]
+    fn test_lowering_product_pipeline() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+
+        let [launch] = named_operations(&module, "gpu.launch");
+        assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 1);
+        let [allocation] = named_operations(&module, "nvvm.tcgen05.alloc");
+        assert_eq!(integer_constant(allocation.operand_value(1).unwrap()), 128);
+
+        // The copy issuer must acquire the previous use of the slot before fencing its readers.
+        let [_, fence] = named_operations(&module, "nvvm.fence.proxy");
+        let reuse = fence.parent_block().unwrap().unwrap();
+        let mut before = reuse.operations().unwrap().map(Result::unwrap).take_while(|operation| *operation != fence);
+        assert!(before.any(|operation| operation.name().as_str() == Ok("nvvm.mbarrier.try_wait.parity")));
+
+        // Start the next projection before adding the preceding update. Only the projection overwrites its tile.
+        let mut sequence = Vec::new();
+        for operation in operations(&module) {
+            match operation.name().as_str().unwrap() {
+                "llvm.call_intrinsic"
+                    if operation.string_attribute("intrin").unwrap().string().as_str()
+                        == Ok("llvm.nvvm.tcgen05.mma.tensor") =>
+                {
+                    let accumulate = integer_constant(operation.operand_value(4).unwrap()) != 0;
+                    sequence.push(if accumulate { "add" } else { "overwrite" });
+                }
+                "nvvm.tcgen05.commit" => sequence.push("commit"),
+                "gpu.barrier" => {
+                    assert_eq!(operation.parent_operation().unwrap().unwrap().name().as_str(), Ok("gpu.launch"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(sequence, ["overwrite", "add", "commit", "add", "add", "commit"]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_product_pipeline_chain() {
+        let definition = projection_definition::<1, 64, 2>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+
+        // Both windows update the same resident sum. Pass the first loop's final scale directly to the second.
+        let [allocation] = named_operations(&module, "nvvm.tcgen05.alloc");
+        assert_eq!(integer_constant(allocation.operand_value(1).unwrap()), 256);
+        let operations = operations(&module);
+        let loops = operations
+            .iter()
+            .filter(|operation| operation.name().as_str() == Ok("scf.for") && operation.result_count() == 1)
+            .collect::<Vec<_>>();
+        let [first, second] = loops.as_slice() else { panic!("expected one row loop per window") };
+        let rows = first.parent_operation().unwrap().unwrap();
+        assert_eq!(rows.name().as_str(), Ok("scf.if"));
+        assert_eq!(second.operand_value(3).unwrap(), rows.result(0).unwrap().as_ref());
+
+        // Each warp must rescale even when the only factor different from one is a NaN.
+        for multiply in named_operations::<2>(&module, "arith.mulf") {
+            let branch = multiply.parent_operation().unwrap().unwrap();
+            assert_eq!(branch.name().as_str(), Ok("scf.if"));
+            let vote = producer(branch.operand_value(0).unwrap());
+            assert_eq!(vote.string_attribute("intrin").unwrap().string().as_str(), Ok("llvm.nvvm.vote.any.sync"));
+            let changed = producer(vote.operand_value(1).unwrap());
+            assert_eq!(changed.name().as_str(), Ok("arith.cmpf"));
+            assert_eq!(
+                changed.integer_attribute("predicate").unwrap().signless_value(),
+                FloatingPointComparisonPredicate::NotEqual as i64,
+            );
+            let factor = producer(multiply.operand_value(1).unwrap());
+            assert_eq!(changed.operand_value(0).unwrap(), factor.operand_value(0).unwrap());
+            let one = producer(changed.operand_value(1).unwrap());
+            assert_eq!(integer_constant(one.operand_value(0).unwrap()), i64::from(1.0f32.to_bits()));
+        }
+
+        assert_serializes(&module);
     }
 }

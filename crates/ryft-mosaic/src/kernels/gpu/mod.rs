@@ -632,6 +632,13 @@ impl KernelCompilerConfiguration for Compiler {
         let mut key = self.configuration_key(target, &options, &schedule)?;
         if report.settings().contains_key("product_pipeline") {
             key.extend_from_slice(b"; paired products");
+        } else if report
+            .settings()
+            .values()
+            .any(|setting| matches!(setting, KernelSetting::Applied(copy) if copy == "cp.async.bulk"))
+        {
+            // The same ring can fit with or without the transaction barriers required for bulk copies.
+            key.extend_from_slice(b"; cp.async.bulk");
         }
 
         Ok(key)
@@ -2040,8 +2047,14 @@ pub(crate) mod tests {
             .entry_region_ref()
             .instructions_in_closure()
             .enumerate()
+            .filter(|(_, (_, instruction))| {
+                matches!(
+                    instruction.operation(),
+                    KernelOperation::TileLoad(_)
+                        | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_)))
+                )
+            })
             .map(|(index, _)| format!("instruction[{index}]"))
-            .filter(|name| settings.contains_key(name))
             .collect::<Vec<_>>();
         let [weights, projection, first, second] = names.as_slice() else {
             panic!("expected two loads and two products")

@@ -635,16 +635,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let issuer = if self.specialized { Participants::TensorIssuer } else { Participants::FirstThread };
         self.tmem_issue_event(SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
         self.with_participants(block, issuer, |lowering, body| {
-            // Each issue starts at phase zero. The suspend hint bounds one try and the loop retries until completion.
+            // Each issue starts at phase zero.
             let phase = lowering.integer(body, 32, 0)?;
-            let ticks = lowering.integer(body, 32, 10_000_000)?;
-            body.append_operation(nvvm::mbarrier_try_wait_parity(
-                &[token.barrier, phase, ticks],
-                &[],
-                &[],
-                false,
-                lowering.location,
-            )?)?;
+            lowering.await_transfer(body, token.barrier, phase)?;
 
             // Only this thread waits on the local barrier. Retire it before publishing completion so the same
             // rendezvous also orders reuse of the barrier storage.
