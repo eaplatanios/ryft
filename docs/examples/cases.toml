@@ -49,6 +49,10 @@ tempfile = { version = "3.27.0" }
 ryft = { default-features = false, features = ["checkpoints", "object-store"] }
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 
+[dependency-sets.datasets-tempfile]
+ryft-datasets = {}
+tempfile = { version = "3.27.0" }
+
 [dependency-sets.reference-cuda]
 ryft = { default-features = false, features = ["cuda"] }
 
@@ -2492,6 +2496,14 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "datasets-example"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Example", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "checkpoints-example"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Example", index = 1 }
@@ -2960,6 +2972,9 @@ path = "crates/ryft-core/README.md"
 path = "crates/ryft-cuda/README.md"
 
 [[readmes]]
+path = "crates/ryft-datasets/README.md"
+
+[[readmes]]
 path = "crates/ryft-kernels/README.md"
 
 [[readmes]]
@@ -3007,6 +3022,10 @@ group = "host"
 
 [[doctests]]
 package = "ryft-checkpoints"
+group = "host"
+
+[[doctests]]
+package = "ryft-datasets"
 group = "host"
 
 [[doctests]]

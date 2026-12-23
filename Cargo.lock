@@ -1937,6 +1937,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryft-datasets"
+version = "0.0.1"
+dependencies = [
+ "indoc",
+ "pretty_assertions",
+ "ryft-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ryft-docs"
 version = "0.0.1"
 dependencies = [

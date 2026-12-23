@@ -1,9 +1,10 @@
 # Crates
 
-The Ryft workspace contains 14 libraries and two unpublished crates that run from a checkout of the
-[repository](https://github.com/eaplatanios/ryft). This page lists every crate with its purpose, Cargo features, README,
-the chapters that use it and its [API reference](api-reference.md). The details come from the manifests and READMEs at
-the commit that this guide documents.
+The Ryft workspace contains 15 libraries and two unpublished crates that run from a checkout of the
+[repository](https://github.com/eaplatanios/ryft). One of the libraries, `ryft-datasets`, is not ready for release,
+and this guide does not cover it yet. This page lists every other crate with its purpose, Cargo features, README, the
+chapters that use it and its [API reference](api-reference.md). The details come from the manifests and READMEs at the
+commit that this guide documents.
 
 ## Start with `ryft`
 

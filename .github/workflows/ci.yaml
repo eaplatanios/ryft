@@ -54,8 +54,8 @@ jobs:
           groups = {
               "Core": ["ryft-core"],
               "Host": [
-                  "ryft-checkpoints", "ryft-kernels", "ryft-macros", "ryft-optimizers", "ryft-cuda",
-                  "ryft-rocm", "ryft-docs",
+                  "ryft-checkpoints", "ryft-datasets", "ryft-kernels", "ryft-macros", "ryft-optimizers",
+                  "ryft-cuda", "ryft-rocm", "ryft-docs",
               ],
               "Native Bindings": ["ryft-xla-sys", "ryft-mlir", "ryft-pjrt"],
               "Backends": ["ryft-xla", "ryft-mosaic", "ryft-triton"],

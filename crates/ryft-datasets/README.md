@@ -1,0 +1,114 @@
+<p align="center">
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-datasets-wordmark.svg"
+    alt="ryft-datasets" width="525">
+</p>
+
+---
+
+<p align="center">
+  Datasets for Training Models in Ryft
+</p>
+
+---
+
+<p align="center">
+  <a href="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml"><img
+    src="https://github.com/eaplatanios/ryft/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://crates.io/crates/ryft-datasets"><img
+    src="https://img.shields.io/crates/v/ryft-datasets.svg" alt="Crates.io"></a>
+  <a href="https://docs.rs/ryft-datasets"><img
+    src="https://docs.rs/ryft-datasets/badge.svg" alt="API Reference"></a>
+  <a href="https://platanios.ai/ryft/"><img
+    src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
+</p>
+
+`ryft-datasets` reads and transforms training examples of any type and computes statistics of them. A `Dataset` can be
+read in sequence and continue from a saved position, even if it never ends. An `IndexedDataset` also has a known length
+and can load the example at any index. Vectors and slices are datasets, and you can implement the traits for your own
+data.
+
+## Example
+
+This example splits four documents into words and keeps the documents with at most three words. It saves the word counts
+in a file, so that a later run can load them instead of computing them again.
+
+Run `cargo add ryft-datasets tempfile` in a Cargo project, put the following code in `src/main.rs` and run `cargo run`.
+
+```rust
+use ryft_datasets::{Dataset, DatasetIterator, ExampleStatistics, IndexedDataset};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let documents = vec!["a short one", "a document with many words", "short", "two words"];
+    let examples = documents.map(|document| Ok(document.split(' ').collect::<Vec<_>>()));
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("lengths.jsonl");
+    let lengths = ExampleStatistics::load_or_compute(&path, "words", &examples, |words| Ok(words.len()))?;
+    assert_eq!(*lengths, [3, 5, 1, 2]);
+
+    let indices = (0..examples.len()).filter(|index| lengths[*index] <= 3);
+    let examples = examples.select(indices)?;
+    assert_eq!(examples.len(), 3);
+
+    let mut iterator = examples.iterate(0, None)?;
+    assert_eq!(iterator.next().transpose()?, Some(vec!["a", "short", "one"]));
+
+    let position = iterator.position();
+    let remaining = examples.iterate(0, Some(position))?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(remaining, [vec!["short"], vec!["two", "words"]]);
+
+    Ok(())
+}
+```
+
+`documents.map` returns a dataset that splits a document each time it is read. `ExampleStatistics::load_or_compute`
+reads all four documents on worker threads and writes `[3, 5, 1, 2]` to the file. The second document has five words, so
+`select` keeps the indices `0`, `2` and `3`. The first argument of `iterate` chooses a shard, and a dataset with random
+access usually has just one. After the first example, the position is `1`. A new iterator that starts there returns the
+other two documents.
+
+Change the limit from `3` to `2` and the first document disappears as well. The program then stops at the assertion that
+three documents remain.
+
+## Combining Datasets
+
+These functions return a new dataset and compute its examples when they are read.
+
+| Function | Result |
+|---|---|
+| `map` | Applies a function to each example |
+| `select` | Keeps the examples at the given indices, in the given order |
+| `expand` | Turns each example into a given number of outputs |
+| `concatenate` | Appends another dataset with the same type of examples |
+
+`map` works for every `Dataset` and the other three require an `IndexedDataset`. Each function consumes the dataset.
+Call it on a reference or an `Arc` to keep using the original, as in `(&examples).select(indices)`.
+
+A function that fails returns a `DatasetError`. Wrap your own error type with `DatasetError::custom`. The error takes
+the place of the example, so no failure is skipped silently.
+
+## Reusing Statistics
+
+The file belongs to the key and to the number of examples that you pass to `ExampleStatistics::load_or_compute`. The key
+in the example is `"words"`. If either one changes, the next call computes every statistic again and replaces the file.
+The function cannot tell when the contents of the examples change. Include everything that affects the results in the
+key, such as the version of the data and the name of a tokenizer.
+
+The statistics follow the order of the dataset that they were computed from, so they do not line up with the result of
+`select`. Pass the statistics of the selected examples to `ExampleStatistics::new` to get a value that does.
+
+#### License
+
+<sup>
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
+</sup>
+
+<br>
+
+<sub>
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+</sub>
