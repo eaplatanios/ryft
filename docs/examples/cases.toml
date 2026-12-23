@@ -58,6 +58,11 @@ ryft-datasets = {}
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = { version = "3.27.0" }
 
+[dependency-sets.datasets-compression]
+ryft-datasets = { features = ["compression"] }
+flate2 = { version = "1.1.11" }
+tempfile = { version = "3.27.0" }
+
 [dependency-sets.datasets-hugging-face]
 ryft-core = { features = ["hugging-face"] }
 ryft-datasets = { features = ["hugging-face"] }
@@ -2562,6 +2567,14 @@ id = "datasets-loading-batches"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Loading Batches", index = 1 }
 dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-streaming"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Streaming", index = 1 }
+dependencies = "datasets-compression"
 group = "host"
 check = "run"
 

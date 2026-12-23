@@ -71,6 +71,24 @@ impl HuggingFaceOptions {
         self.allow_partial_conversion = allow;
         self
     }
+
+    /// Returns the paths of the files in `repository` that belong to the split, in the order of their examples.
+    ///
+    /// [`HuggingFaceDataset`] does this itself. Use this function to read the original files of a split
+    /// in a format that it does not support. For example, pass the paths of compressed JSON Lines files to
+    /// `CompressedJsonLinesDataset::open`, which needs the `compression` feature. Then identify the data by the
+    /// [commit](HuggingFaceFileSystem::commit) of the repository in
+    /// [`StreamLoader::with_key`](crate::StreamLoader::with_key).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatasetError::InvalidArgument`] if the configuration or the split does not exist. Returns
+    /// [`DatasetError::FileSystem`] if the repository cannot be accessed or if it needs a script.
+    pub fn find_files(&self, repository: HuggingFaceFileSystem) -> Result<Vec<FileSystemPath>, DatasetError> {
+        let card = repository.card()?.unwrap_or_default();
+        let files = find_files(repository.name(), &repository.files()?, card, &self.configuration, &self.split)?;
+        Ok(join_files(repository, files))
+    }
 }
 
 /// Examples of type `T` in one split of a dataset on the [Hugging Face Hub](https://huggingface.co/datasets).
@@ -116,7 +134,8 @@ impl HuggingFaceOptions {
 /// The latter must have the extension `jsonl` or `ndjson`. For all other splits, it reads the
 /// [Parquet files](https://huggingface.co/docs/dataset-viewer/parquet) that the Hub created from them. The Hub only
 /// does this for the latest commit of the `main` branch, and only for the beginning of a large split. Refer to
-/// [`HuggingFaceOptions::with_partial_conversion`] for the latter case.
+/// [`HuggingFaceOptions::with_partial_conversion`] for the latter case. [`HuggingFaceOptions::find_files`] provides the
+/// original files, such as compressed JSON Lines files.
 ///
 /// Images and audio are structs that contain the encoded bytes. This dataset does not decode them.
 ///
@@ -145,33 +164,27 @@ impl<T: DeserializeOwned> HuggingFaceDataset<T> {
     /// converted only the beginning of the split and the options do not accept that. Returns
     /// [`DatasetError::FileSystem`] if a file cannot be read or if the repository needs a script.
     pub fn open(repository: HuggingFaceFileSystem, options: HuggingFaceOptions) -> Result<Self, DatasetError> {
+        let mut paths = options.find_files(repository.clone())?;
         let HuggingFaceOptions { configuration, split, mut file_options, allow_partial_conversion } = options;
         let mut key = format!("{}@{}/{configuration}/{split}", repository.name(), repository.commit()?);
-
-        let card = repository.card()?.unwrap_or_default();
-        let files = find_files(repository.name(), &repository.files()?, card, &configuration, &split)?;
         let has_extension = |extensions: &[&str]| {
-            files.iter().all(|file| {
-                let extension = Path::new(file).extension().and_then(|extension| extension.to_str());
+            paths.iter().all(|path| {
+                let extension = path.path().extension().and_then(|extension| extension.to_str());
                 extension.is_some_and(|extension| extensions.iter().any(|other| other.eq_ignore_ascii_case(extension)))
             })
         };
 
         let open_json_lines = has_extension(&["jsonl", "ndjson"]);
-        let (repository, files) = if open_json_lines || has_extension(&["parquet"]) {
-            (repository, files)
-        } else {
+        if !open_json_lines && !has_extension(&["parquet"]) {
             let conversion = repository.parquet_conversion()?;
             let files = conversion.files()?;
             let files =
                 find_converted_files(conversion.name(), files, &configuration, &split, allow_partial_conversion)?;
             key.push_str(&format!("/parquet@{}", conversion.commit()?));
-            (conversion, files)
-        };
+            paths = join_files(conversion, files);
+        }
 
         file_options.key = Some(key.clone());
-        let root = FileSystemPath::new(Arc::new(repository), "");
-        let paths = files.iter().map(|file| root.join(file));
         let examples = if open_json_lines {
             Examples::JsonLines(JsonLinesDataset::open(paths, file_options)?)
         } else {
@@ -358,6 +371,12 @@ fn find_files(
     }
 
     Ok(paths)
+}
+
+/// Returns the paths of the given `files` on the file system of `repository`.
+fn join_files(repository: HuggingFaceFileSystem, files: Vec<String>) -> Vec<FileSystemPath> {
+    let root = FileSystemPath::new(Arc::new(repository), "");
+    files.iter().map(|file| root.join(file)).collect()
 }
 
 /// Returns the paths of the Parquet files that the Hub created for a split. `files` are the paths of all files in the
@@ -573,6 +592,31 @@ mod tests {
         let files = files.iter().map(|file| file.to_string()).collect::<Vec<_>>();
         find_files("team/data", &files, Card::deserialize(card).unwrap(), configuration, split)
             .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn test_hugging_face_options_find_files() {
+        let files = vec![
+            ("test.jsonl.gz", b"1".to_vec()),
+            ("train/0.jsonl.gz", b"2".to_vec()),
+            ("train/1.jsonl.gz", b"3".to_vec()),
+        ];
+        let (repository, requests) = test_repository(Value::Null, files, Vec::new());
+        let paths = HuggingFaceOptions::new("default", "train").find_files(repository.clone()).unwrap();
+        assert_eq!(
+            paths.iter().map(FileSystemPath::path).collect::<Vec<_>>(),
+            ["train/0.jsonl.gz", "train/1.jsonl.gz"]
+        );
+        assert_eq!(paths[1].read(), Ok(b"3".to_vec()));
+        assert!(!requests.lock().unwrap().contains(&"/parquet".to_string()));
+
+        assert_eq!(
+            HuggingFaceOptions::new("other", "train").find_files(repository).err(),
+            Some(DatasetError::InvalidArgument {
+                message: "`team/data` has no configuration with the name `other`. The available ones are `default`"
+                    .to_string(),
+            }),
+        );
     }
 
     #[test]

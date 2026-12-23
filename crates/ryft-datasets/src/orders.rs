@@ -466,7 +466,7 @@ fn component_count(position_count: u128, weight: u32, total_weight: u64) -> u128
 /// result is in range. This takes fewer than two attempts on average unless the minimum applies. Saved training states
 /// rely on the results, so changing them breaks resuming.
 #[derive(Clone, Debug)]
-struct Permutation {
+pub(crate) struct Permutation {
     /// Number of integers to permute.
     len: u64,
 
@@ -485,7 +485,7 @@ struct Permutation {
 
 impl Permutation {
     /// Creates the permutation of the integers below `len` for `key`.
-    fn new(len: usize, key: u64) -> Self {
+    pub(crate) fn new(len: usize, key: u64) -> Self {
         let len = len as u64;
         let bit_count = (u64::BITS - len.saturating_sub(1).leading_zeros()).max(PERMUTATION_MINIMUM_BIT_COUNT);
 
@@ -503,7 +503,7 @@ impl Permutation {
     }
 
     /// Returns the integer that `position` maps to. `position` must be less than the length.
-    fn get(&self, position: usize) -> usize {
+    pub(crate) fn get(&self, position: usize) -> usize {
         debug_assert!((position as u64) < self.len);
 
         // The network permutes its whole range, so following it from a position in range leads back into the range.
@@ -532,7 +532,7 @@ pub(crate) fn fingerprint<V: IntoIterator<Item = u64>>(values: V) -> u64 {
 
 /// Derives a key from `key` for the purpose or step that `index` identifies. The results for different indices are
 /// unrelated to each other.
-fn derive_key(key: u64, index: u64) -> u64 {
+pub(crate) fn derive_key(key: u64, index: u64) -> u64 {
     mix(mix(key) ^ index)
 }
 

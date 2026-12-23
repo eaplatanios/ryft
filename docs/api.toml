@@ -85,14 +85,15 @@ gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html"
 [[packages]]
 name = "ryft-datasets"
 features = [
-  "checkpoints", "hugging-face", "object-store", "parquet", "xla", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
-  "metal", "mps",
+  "checkpoints", "compression", "hugging-face", "object-store", "parquet", "xla", "cuda-12", "cuda-13", "rocm-10",
+  "tpu", "neuron", "metal", "mps",
 ]
 pages = false
 reason = "It is not ready for release, and the guide does not cover it yet."
 gated-pages = [
   "ryft_datasets/checkpoints/index.html",
   "ryft_datasets/files/arrow/index.html",
+  "ryft_datasets/files/compressed/index.html",
   "ryft_datasets/files/hugging_face/index.html",
   "ryft_datasets/files/parquet/index.html",
   "ryft_datasets/xla/index.html",
