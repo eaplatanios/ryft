@@ -123,7 +123,7 @@ The features of `ryft` decide which backends and native libraries a build includ
 |---|---|---|
 | `default-features = false` | Built-in arrays, transforms, parameterized structures and the kernel language | None |
 | No `default-features` key, or `features = ["xla"]` | Also `ryft::xla`, `ryft::mlir` and `ryft::pjrt` | The native library |
-| `"checkpoints"` or `"optimizers"` in `features` | Also `ryft::checkpoints` or `ryft::optimizers` | None of their own |
+| `"checkpoints"`, `"datasets"` or `"optimizers"` in `features` | Also `ryft::checkpoints`, `ryft::datasets` or `ryft::optimizers` | None of their own |
 | An accelerator feature, such as `"cuda-13"` | XLA with that accelerator | The native library and one plugin |
 
 The accelerator features are `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`, and each one enables

@@ -675,7 +675,9 @@ impl ArrayFormat for SafetensorsFormat {
     }
 }
 
-/// Stores whole arrays in numbered safetensors files beside a [weight index](IndexedSafetensorsCheckpoint).
+/// Stores whole arrays in numbered safetensors files beside a [weight index](IndexedSafetensorsCheckpoint). If all
+/// arrays fit into one file, it writes `model.safetensors` without an index. Models on the Hugging Face Hub use the
+/// same layout.
 ///
 /// Each writer groups its assigned arrays in specification order. The [size target](Self::with_shard_byte_size) counts
 /// payload bytes only. An oversized array can share its file only with empty arrays. The primary writes the index after
@@ -712,10 +714,20 @@ impl IndexedSafetensorsFormat {
     /// Name of the JSON index alongside the numbered shards.
     pub const INDEX_FILE_NAME: &str = "model.safetensors.index.json";
 
+    /// Name of the file that holds all arrays if they fit into one. There is no index in this case.
+    pub(crate) const SINGLE_FILE_NAME: &str = "model.safetensors";
+
     /// Creates a format with a target of five billion payload bytes per file.
     #[inline]
     pub fn new() -> Self {
         Self { shard_byte_size: 5_000_000_000 }
+    }
+
+    /// Returns whether this format could have written a file with the given `name`.
+    pub(crate) fn is_exported_file(name: &str) -> bool {
+        name == Self::SINGLE_FILE_NAME
+            || name == Self::INDEX_FILE_NAME
+            || (name.starts_with("model-") && name.ends_with(".safetensors"))
     }
 
     /// Sets the payload target for each file. A zero target fails validation on write.
@@ -796,7 +808,14 @@ impl ArrayFormat for IndexedSafetensorsFormat {
     }
 
     fn open(&self, directory: &FileSystemPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
-        Ok(Box::new(IndexedSafetensorsCheckpoint::from_file_system_path(&directory.join(Self::INDEX_FILE_NAME))?))
+        // Earlier versions also wrote an index for a single file, which then has a number.
+        let index = directory.join(Self::INDEX_FILE_NAME);
+        if index.exists()? {
+            Ok(Box::new(IndexedSafetensorsCheckpoint::from_file_system_path(&index)?))
+        } else {
+            let file = directory.join(Self::SINGLE_FILE_NAME);
+            Ok(Box::new(SafetensorsCheckpoint::from_file_system_path(&file)?))
+        }
     }
 
     fn write<'o>(
@@ -884,7 +903,7 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
             /// Shared destination for all arrays in this shard.
             writer: &'o mut dyn Write,
 
-            /// Numbered file to identify in errors. The callback knows only the checkpoint directory.
+            /// File to identify in errors. The callback knows only the checkpoint directory.
             path: &'o FileSystemPath,
 
             /// Bytes accepted since the start of this array, including partial writes.
@@ -920,10 +939,21 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
 
         let written = (|| {
             let (shards, total_size) = self.shards(specifications, owners, count)?;
+            let is_single = shards.len() == 1;
+
+            // Some versions of `transformers` reject files that do not name a framework.
+            let metadata = BTreeMap::from([("format".to_string(), "pt".to_string())]);
+
             let mut weight_map = BTreeMap::new();
             for (index, shard) in shards.iter().enumerate() {
                 context.validate_not_canceled()?;
-                let name = format!("model-{:05}-of-{:05}.safetensors", index + 1, shards.len());
+
+                let name = if is_single {
+                    Self::SINGLE_FILE_NAME.to_string()
+                } else {
+                    format!("model-{:05}-of-{:05}.safetensors", index + 1, shards.len())
+                };
+
                 if multiprocessing.is_primary() {
                     for &(array, _) in &shard.arrays {
                         weight_map.insert(specifications[array].name().to_string(), name.clone());
@@ -938,7 +968,7 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
                 let mut writer = path.writer()?;
 
                 let header = shard.arrays.iter().map(|&(array, _)| &specifications[array]);
-                write_header(context, &path, &mut writer, header, &BTreeMap::new())?;
+                write_header(context, &path, &mut writer, header, &metadata)?;
 
                 for &(array, expected) in &shard.arrays {
                     context.validate_not_canceled()?;
@@ -955,11 +985,14 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
                 writer.finish()?;
             }
 
-            Ok(SafetensorsIndex { metadata: IndexMetadata { total_size: Some(total_size) }, weight_map })
+            let metadata = IndexMetadata { total_size: Some(total_size) };
+            Ok((!is_single).then_some(SafetensorsIndex { metadata, weight_map }))
         })();
 
         let index = multiprocessing.agree(&format!("safetensors_files:{directory}"), written, context.recorder())?;
-        if multiprocessing.is_primary() {
+        if multiprocessing.is_primary()
+            && let Some(index) = index
+        {
             index.write(&directory.join(Self::INDEX_FILE_NAME))?;
         }
 
@@ -967,7 +1000,7 @@ impl WholeArrayWriter for IndexedSafetensorsFormat {
     }
 }
 
-/// The writer, array indices and payload size of one numbered file in an [`IndexedSafetensorsFormat`] checkpoint.
+/// The writer, array indices and payload size of one file in an [`IndexedSafetensorsFormat`] checkpoint.
 struct SafetensorsShard {
     /// Position in the selected participants.
     owner: usize,
@@ -2054,6 +2087,25 @@ mod tests {
     }
 
     #[test]
+    fn test_indexed_safetensors_format_open_single_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = FileSystemPath::local(temporary.path());
+        let format = IndexedSafetensorsFormat::new();
+        let array = Array::vector(vec![1i32, 2]).unwrap();
+        let specifications = [ArraySpecification::new("a", array.r#type().into_owned())];
+        format.write(&root, &specifications, &mut |_| Ok(Cow::Borrowed(&array))).unwrap();
+        assert_eq!(root.list().unwrap(), ["model.safetensors"]);
+        assert_eq!(format.open(&root).unwrap().read("a"), Ok(array.clone()));
+
+        // Version 0.0.1 gave the file a number and wrote an index.
+        let file = "model-00001-of-00001.safetensors";
+        root.join("model.safetensors").rename(&root.join(file)).unwrap();
+        let index = json!({ "metadata": {"total_size": 8}, "weight_map": {"a": file} });
+        root.join("model.safetensors.index.json").write(index.to_string().as_bytes()).unwrap();
+        assert_eq!(format.open(&root).unwrap().read("a"), Ok(array));
+    }
+
+    #[test]
     fn test_indexed_safetensors_format_write() {
         let temporary = tempfile::tempdir().unwrap();
         let root = FileSystemPath::local(temporary.path());
@@ -2092,6 +2144,7 @@ mod tests {
             })
         );
         let file = SafetensorsCheckpoint::from_file_system_path(&root.join(first)).unwrap();
+        assert_eq!(file.metadata(), &BTreeMap::from([("format".to_string(), "pt".to_string())]));
         assert_eq!(file.array("z").unwrap().byte_range(), 0..3);
         assert_eq!(file.array("a").unwrap().byte_range(), 3..4);
         assert_eq!(file.array("empty").unwrap().byte_range(), 4..4);
@@ -2281,10 +2334,7 @@ mod tests {
         });
 
         // Both headers fit beside the oversized payload, even with an idle writer available.
-        assert_eq!(
-            root.list().unwrap(),
-            ["model-00001-of-00001.safetensors", IndexedSafetensorsFormat::INDEX_FILE_NAME]
-        );
+        assert_eq!(root.list().unwrap(), ["model.safetensors"]);
         let restored = format.open(&root).unwrap();
         for name in ["before", "values", "after"] {
             assert_eq!(restored.read(name), source.read(name));

@@ -3310,7 +3310,7 @@ mod tests {
         context.save(root.path().join("4"), &number(4), &with_loss(0.5)).unwrap();
         context.save(root.path().join("2"), &number(2), &SaveOptions::new()).unwrap();
         fs::create_dir(root.path().join("6")).unwrap();
-        fs::create_dir(root.path().join("8.ryft-checkpoint-tmp")).unwrap();
+        fs::create_dir(root.path().join("8.ryft-publication")).unwrap();
 
         let checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
         assert_eq!(checkpointer.directory(), &FileSystemPath::from(root.path()));
@@ -3321,12 +3321,12 @@ mod tests {
         assert_eq!(checkpointer.latest().unwrap().path(), &FileSystemPath::from(root.path().join("4")));
         assert_eq!(checkpointer.checkpoints()[1].metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
         assert_eq!(checkpointer.checkpoints()[0].metrics(), None);
-        assert!(root.path().join("8.ryft-checkpoint-tmp").exists());
+        assert!(root.path().join("8.ryft-publication").exists());
 
         // Cleanup must handle both an unfinished step directory and a temporary directory left by a rename.
         let options = CheckpointerOptions::new().with_cleanup_temporary_directories(true);
         Checkpointer::new(root.path(), Context::without_handler(), options).unwrap();
-        assert!(!root.path().join("8.ryft-checkpoint-tmp").exists());
+        assert!(!root.path().join("8.ryft-publication").exists());
         assert!(!root.path().join("6").exists());
     }
 
@@ -3757,7 +3757,7 @@ mod tests {
 
     #[test]
     fn test_checkpointer_save_checkpointables_with() {
-        for mode in [PublicationMode::AtomicRename, PublicationMode::CommitFile] {
+        for mode in [PublicationMode::Atomic, PublicationMode::CommitFile] {
             let root = tempfile::tempdir().unwrap();
             let context = Context::new(JsonHandler::default()).with_publication_mode(mode);
             let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(1));
@@ -3765,7 +3765,7 @@ mod tests {
             assert_eq!(checkpointer.save(1, &json!(1), &SaveOptions::new()), Ok(true));
 
             let path = checkpointer.directory().join("2");
-            let working = if mode == PublicationMode::AtomicRename { path.temporary_path() } else { path.clone() };
+            let working = if mode == PublicationMode::Atomic { path.temporary_path() } else { path.clone() };
             let handler = JsonHandler::default();
             let value = json!(2);
             let entries = Checkpointables::new().with("state", &handler, &value);

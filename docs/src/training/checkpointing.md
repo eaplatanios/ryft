@@ -215,7 +215,11 @@ These were not run for this chapter.
   store save becomes visible when Ryft writes a commit file last.
 - **Hugging Face Hub.** With the `hugging-face` feature,
   [`HuggingFaceFileSystem`](../api/ryft_core/filesystems/hugging_face/struct.HuggingFaceFileSystem.html) reads the
-  safetensors files of a model repository on demand. It cannot write.
+  safetensors files of a model repository on demand. It can also write files, with one commit per save. Object stores
+  suit frequent saves better, because the Hub keeps every commit.
+- **Model export.** Other libraries cannot read a Ryft checkpoint. `Context::export` in the
+  [`exports` module](../api/ryft_checkpoints/exports/index.html) writes the parameters of a model as safetensors files
+  with the names that they expect.
 - **Weight import.** Released weights often use names that differ from the paths of your model. An
   [`Importer`](../api/ryft_checkpoints/importers/trait.Importer.html) maps stored array names to parameters and can
   split, combine or initialize them, and a [`Manifest`](../api/ryft_checkpoints/manifests/struct.Manifest.html) checks

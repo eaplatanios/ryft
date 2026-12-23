@@ -58,6 +58,11 @@ ryft-datasets = {}
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = { version = "3.27.0" }
 
+[dependency-sets.datasets-parquet]
+ryft-datasets = { features = ["parquet"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tempfile = { version = "3.27.0" }
+
 [dependency-sets.datasets-compression]
 ryft-datasets = { features = ["compression"] }
 flate2 = { version = "1.1.11" }
@@ -96,8 +101,20 @@ ryft = { features = ["triton", "cuda-13"] }
 [dependency-sets.triton-rocm-10]
 ryft = { features = ["triton", "rocm-10"] }
 
+[dependency-sets.reference-datasets]
+ryft = { default-features = false, features = ["datasets"] }
+
+[dependency-sets.reference-datasets-hugging-face]
+ryft = { default-features = false, features = ["datasets", "hugging-face"] }
+serde = { version = "1.0.230", features = ["derive"] }
+
 [dependency-sets.xla-training-checkpoints]
 ryft = { default-features = false, features = ["xla", "checkpoints"] }
+ryft-optimizers = {}
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.xla-training-datasets]
+ryft = { default-features = false, features = ["xla", "checkpoints", "datasets"] }
 ryft-optimizers = {}
 tempfile = { version = "3.27.0" }
 
@@ -1518,7 +1535,7 @@ sources = [
   "training_loop/xla.rs:step",
   "training_loop/xla.rs:main",
 ]
-dependencies = "xla-training-checkpoints"
+dependencies = "xla-training-datasets"
 group = "xla-cpu"
 check = "run"
 expected-output = "training_loop/xla_output.txt"
@@ -1538,6 +1555,50 @@ group = "xla-cpu"
 check = "run"
 expected-output = "training_loop/masked_loss_output.txt"
 shown-in = ["training/complete-training-loop.md"]
+
+[[cases]]
+id = "datasets-loading"
+owner = "guide"
+backend = "reference"
+sources = [
+  "datasets/loading.rs:imports",
+  "datasets/sentences.rs:sentences",
+  "datasets/loading.rs:loader",
+  "datasets/loading.rs:main",
+]
+dependencies = "reference-datasets"
+group = "host"
+check = "run"
+expected-output = "datasets/loading_output.txt"
+shown-in = ["training/datasets.md"]
+
+[[cases]]
+id = "datasets-packing"
+owner = "guide"
+backend = "reference"
+sources = [
+  "datasets/packing.rs:imports",
+  "datasets/sentences.rs:sentences",
+  "datasets/packing.rs:main",
+]
+dependencies = "reference-datasets"
+group = "host"
+check = "run"
+expected-output = "datasets/packing_output.txt"
+shown-in = ["training/datasets.md"]
+
+[[cases]]
+id = "datasets-hugging-face"
+owner = "guide"
+backend = "reference"
+sources = [
+  "datasets/hugging_face.rs:imports",
+  "datasets/hugging_face.rs:main",
+]
+dependencies = "reference-datasets-hugging-face"
+group = "host"
+check = "check-only"
+shown-in = ["training/datasets.md"]
 
 [[cases]]
 id = "checkpointing-resume-reference"
@@ -2531,6 +2592,14 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "datasets-writing-files"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Writing Files", index = 1 }
+dependencies = "datasets-parquet"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "datasets-hugging-face-hub"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Hugging Face Hub", index = 1 }
@@ -2766,6 +2835,14 @@ check = "excerpt"
 of = "example-checkpoints-multi-tier"
 
 [[cases]]
+id = "checkpoints-exporting-models"
+owner = "ryft-checkpoints"
+markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Exporting Models", index = 1 }
+dependencies = "reference-checkpoints-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
 id = "cuda-introduction"
 owner = "ryft-cuda"
 markdown = { path = "crates/ryft-cuda/README.md", heading = "Introduction", index = 1 }
@@ -2946,6 +3023,23 @@ let %1:f32[2, 3] = mul %0 %0
     %2:f32[2] = reduce [kind=sum, axes=[1]] %1
 in (%2)
 """
+
+[[cases]]
+id = "example-datasets-hugging-face"
+owner = "ryft"
+example = "datasets_hugging_face"
+group = "host"
+check = "environment-required"
+manual = true
+environment = """\
+  a network connection to the Hugging Face Hub"""
+
+[[cases]]
+id = "example-datasets-training"
+owner = "ryft"
+example = "datasets_training"
+group = "host"
+check = "run"
 
 [[cases]]
 id = "example-kernels-cutile"

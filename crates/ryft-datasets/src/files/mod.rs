@@ -1,4 +1,4 @@
-//! Read examples from files.
+//! Read examples from files and write them.
 //!
 //! Each dataset in this module reads the files of one format as one [`IndexedDataset`](crate::IndexedDataset). It
 //! decodes every example into a type that implements `serde::Deserialize`, so the same type works for all formats.
@@ -15,6 +15,8 @@
 //! The `compression` feature adds `CompressedJsonLinesDataset` for JSON Lines files that are compressed with gzip or
 //! Zstandard. Such files provide no random access. The dataset therefore only implements [`Dataset`](crate::Dataset),
 //! with one shard per file, and has none of the blocks that the next section describes.
+//!
+//! `ParquetWriter` writes the splits of any dataset as Parquet files, to a directory or to a dataset on the Hub.
 //!
 //! The files can be on a local disk or on any other [`FileSystem`](ryft_core::FileSystem). They must not change while
 //! a dataset uses them.
@@ -82,6 +84,8 @@ pub mod compressed;
 pub mod hugging_face;
 #[cfg(feature = "parquet")]
 pub mod parquet;
+#[cfg(feature = "parquet")]
+pub mod writer;
 
 mod cache;
 
@@ -95,6 +99,8 @@ pub use compressed::{CompressedJsonLinesDataset, CompressedJsonLinesIterator};
 pub use hugging_face::{HuggingFaceDataset, HuggingFaceOptions};
 #[cfg(feature = "parquet")]
 pub use parquet::ParquetDataset;
+#[cfg(feature = "parquet")]
+pub use writer::ParquetWriter;
 
 use cache::Cache;
 

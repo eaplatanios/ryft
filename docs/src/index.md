@@ -108,9 +108,10 @@ Start with [Installation](getting-started/installation.md) to set up a project f
 - **Train and resume a model.** In [Quickstart](getting-started/quickstart.md), differentiate and batch one loss
   function. Follow one weight through its first Adam update in [Training a Network on XOR](training/xor.md). Use
   [Parameter Structures](concepts/parameter-structures.md) to find the weight in the gradient and
-  [Optimizers](training/optimizers.md) to see what the next update remembers. [Checkpointing](training/checkpointing.md)
-  and [A Complete Training Loop](training/complete-training-loop.md) show how to save that state and verify the first
-  update after a restart.
+  [Optimizers](training/optimizers.md) to see what the next update remembers.
+  [Datasets](training/datasets.md) turns examples into batches. [Checkpointing](training/checkpointing.md) and
+  [A Complete Training Loop](training/complete-training-loop.md) show how to save the state and verify the first update
+  after a restart.
 - **Understand how Ryft transforms a function.** Follow `energy` into [Backends and
   Contexts](concepts/backends-and-contexts.md). In [Transforms and Programs](concepts/transforms-and-programs.md), find
   the multiplication and sum in the trace and see which instructions differentiation adds. [Arrays and Array IR

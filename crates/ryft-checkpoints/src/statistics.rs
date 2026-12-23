@@ -39,16 +39,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use ryft_core::filesystems::publications::PUBLICATION_SUFFIX;
 use ryft_core::{MemoryLimits, TransferContext};
 
 use crate::CheckpointError;
 use crate::contexts::CheckpointObserver;
-use crate::paths::{SHARDS_DIRECTORY_NAME, TEMPORARY_DIRECTORY_SUFFIX};
+use crate::paths::SHARDS_DIRECTORY_NAME;
 
 /// Work requested from a [context](crate::Context) or [checkpointer](crate::Checkpointer).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CheckpointOperation {
-    /// Save one or more named values, including any retention work for the new step.
+    /// Save one or more named values, including any retention work for the new step, or export a model.
     Save,
 
     /// Load one or more named values from a single checkpoint.
@@ -500,7 +501,7 @@ struct Counters {
 fn is_temporary(path: &Path) -> bool {
     path.iter().any(|part| {
         part == SHARDS_DIRECTORY_NAME
-            || part.to_str().is_some_and(|name| name.to_ascii_lowercase().ends_with(TEMPORARY_DIRECTORY_SUFFIX))
+            || part.to_str().is_some_and(|name| name.to_ascii_lowercase().ends_with(PUBLICATION_SUFFIX))
     })
 }
 
@@ -802,8 +803,8 @@ mod tests {
 
     #[test]
     fn test_is_temporary() {
-        assert!(is_temporary(Path::new("run/1.ryft-checkpoint-tmp/file")));
-        assert!(is_temporary(Path::new("run/2.RYFT-CHECKPOINT-TMP/file")));
+        assert!(is_temporary(Path::new("run/1.ryft-publication/file")));
+        assert!(is_temporary(Path::new("run/2.RYFT-PUBLICATION/file")));
         assert!(is_temporary(Path::new("run/3/_shards/file")));
         assert!(!is_temporary(Path::new("run/4/not_shards/file")));
     }

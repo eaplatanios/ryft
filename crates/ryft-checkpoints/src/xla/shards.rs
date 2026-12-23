@@ -426,14 +426,16 @@ impl ShardedCheckpoint {
         for &index in staged {
             let array = &self.arrays[index];
             for tile in &self.tiles[array.name()].1 {
-                let Some(source) = &tile.local else { continue };
+                if tile.local.is_none() {
+                    continue;
+                }
                 let path = directory.join(&tile.file);
                 let mut file = path.writer()?;
-                source.read(
+                tile.read(
                     path.context(),
                     handler,
                     array,
-                    tile.source.clone(),
+                    0..tile.source.len(),
                     handler.chunk_byte_size(),
                     |_, bytes| file.write_all(bytes).map_err(|error| CheckpointError::from_stream_error(&path, error)),
                 )?;
@@ -468,30 +470,26 @@ impl ShardedCheckpoint {
             let chunk_byte_size = chunk_byte_size.min(limit);
             let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
             for tile in &self.tiles[array.name()].1 {
-                let Some(source) = &tile.local else { continue };
-                source.read(
-                    context,
-                    handler,
-                    array,
-                    tile.source.clone(),
-                    chunk_byte_size,
-                    |mut start, mut bytes| {
-                        validate_chunk(array.data_type(), bytes)?;
+                if tile.local.is_none() {
+                    continue;
+                }
 
-                        // A transfer can span rows of a column shard. At each block boundary, skip the other writers'
-                        // columns before resuming in the next row.
-                        while !bytes.is_empty() {
-                            context.validate_not_canceled()?;
-                            let offset = tile.global_offset(array.shape(), width, start);
-                            let count = bytes.len().min(tile.block_bytes - start % tile.block_bytes);
-                            writer.write_at(index, offset as u64, &bytes[..count])?;
-                            bytes = &bytes[count..];
-                            start += count;
-                        }
+                tile.read(context, handler, array, 0..tile.source.len(), chunk_byte_size, |mut start, mut bytes| {
+                    validate_chunk(array.data_type(), bytes)?;
 
-                        Ok(())
-                    },
-                )?;
+                    // A transfer can span rows of a column shard. At each block boundary, skip the other writers'
+                    // columns before resuming in the next row.
+                    while !bytes.is_empty() {
+                        context.validate_not_canceled()?;
+                        let offset = tile.global_offset(array.shape(), width, start);
+                        let count = bytes.len().min(tile.block_bytes - start % tile.block_bytes);
+                        writer.write_at(index, offset as u64, &bytes[..count])?;
+                        bytes = &bytes[count..];
+                        start += count;
+                    }
+
+                    Ok(())
+                })?;
             }
         }
 
@@ -499,14 +497,18 @@ impl ShardedCheckpoint {
     }
 }
 
-/// A view of the temporary tile files as dense arrays. [`ArrayCheckpoint::read_bytes`] can read only arrays written by
-/// [`ShardedCheckpoint::stage_tiles`]. Direct writes leave no tile files to read.
+/// A view of the tiles as dense arrays. Without a [`Self::handler`], [`ArrayCheckpoint::read_bytes`] can read only
+/// arrays written by [`ShardedCheckpoint::stage_tiles`]. Direct writes leave no tile files to read.
 struct TileFiles<'o> {
     /// Global positions of the tiles in each array.
     checkpoint: &'o ShardedCheckpoint,
 
     /// Directory containing the dense tile files.
     directory: &'o FileSystemPath,
+
+    /// Handler that reads the tiles from their local sources, or [`None`] to read them from their files.
+    /// The sources are sufficient if a single process writes the checkpoint.
+    handler: Option<&'o XlaArrayHandler>,
 }
 
 impl ArrayCheckpoint for TileFiles<'_> {
@@ -537,6 +539,23 @@ impl ArrayCheckpoint for TileFiles<'_> {
             let start = tile.local_offset(array, byte_range.start);
             let end = tile.local_offset(array, byte_range.end);
             if start == end {
+                continue;
+            }
+
+            if let Some(handler) = self.handler {
+                let context = self.directory.context();
+                let range = start as usize..end as usize;
+                tile.read(context, handler, array, range, handler.chunk_byte_size(), |offset, data| {
+                    let mut copied = 0;
+                    while copied < data.len() {
+                        let local = start as usize + offset + copied;
+                        let offset = tile.global_offset(array.shape(), width, local) - byte_range.start as usize;
+                        let count = (data.len() - copied).min(tile.block_bytes - local % tile.block_bytes);
+                        bytes[offset..offset + count].copy_from_slice(&data[copied..copied + count]);
+                        copied += count;
+                    }
+                    Ok(())
+                })?;
                 continue;
             }
 
@@ -582,32 +601,6 @@ enum TileSource {
     Host(Vec<u8>),
 }
 
-impl TileSource {
-    /// Streams the assigned interval or lends the caller's completed download directly to the writer.
-    fn read(
-        &self,
-        context: &TransferContext,
-        handler: &XlaArrayHandler,
-        array: &ArrayDescriptor,
-        source: Range<usize>,
-        chunk_byte_size: usize,
-        mut consume: impl FnMut(usize, &[u8]) -> Result<(), CheckpointError>,
-    ) -> Result<(), CheckpointError> {
-        match self {
-            Self::Device(shard) => read_tile(context, handler, shard, array, source, chunk_byte_size, consume),
-            Self::Host(bytes) => {
-                let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
-                let size = (chunk_byte_size / width).max(1) * width;
-                for (index, chunk) in bytes.chunks(size).enumerate() {
-                    context.validate_not_canceled()?;
-                    consume(index * size, chunk)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 /// One distinct, non-empty rectangular slice of the global array.
 struct Tile {
     /// Temporary path for this tile's dense row-major, little-endian bytes. Direct writes leave it unused.
@@ -630,6 +623,37 @@ struct Tile {
 }
 
 impl Tile {
+    /// Streams `range` of the dense tile from its source on this process. Each call to `consume` receives an offset
+    /// relative to that range. Fails if this process does not own the tile.
+    fn read(
+        &self,
+        context: &TransferContext,
+        handler: &XlaArrayHandler,
+        array: &ArrayDescriptor,
+        range: Range<usize>,
+        chunk_byte_size: usize,
+        mut consume: impl FnMut(usize, &[u8]) -> Result<(), CheckpointError>,
+    ) -> Result<(), CheckpointError> {
+        match &self.local {
+            Some(TileSource::Device(shard)) => {
+                let range = self.source.start + range.start..self.source.start + range.end;
+                read_tile(context, handler, shard, array, range, chunk_byte_size, consume)
+            }
+            Some(TileSource::Host(bytes)) => {
+                let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
+                let size = (chunk_byte_size / width).max(1) * width;
+                for (index, chunk) in bytes[range].chunks(size).enumerate() {
+                    context.validate_not_canceled()?;
+                    consume(index * size, chunk)?;
+                }
+                Ok(())
+            }
+            None => Err(CheckpointError::InvalidArgument {
+                message: format!("this writer does not own array `{}`", array.name()),
+            }),
+        }
+    }
+
     /// Counts tile bytes before a global byte boundary, even if the boundary falls inside an element or outside the
     /// tile. Once a coordinate leaves the slice, that index contributes either all or none of the inner dimensions.
     /// The remaining coordinates can no longer change the count.
@@ -777,7 +801,15 @@ fn write(
     let recorder = context.recorder();
     let chunk_byte_size = handler.chunk_byte_size();
     let staging = directory.join(SHARDS_DIRECTORY_NAME);
-    let files = TileFiles { checkpoint, directory: &staging };
+
+    // A single writer can assemble split arrays from its devices. This avoids temporary files on file systems that have
+    // to upload them and may not be able to read them back before the save completes. Under memory limits, a nested
+    // download would have to wait while it holds the assembled chunk, so such a save still needs the files.
+    let is_direct = multiprocessing.participant_count() == 1
+        && !directory.filesystem().supports_shared_writes()
+        && MemoryBudget::Download.limit(context) == usize::MAX
+        && MemoryBudget::Staging.limit(context) == usize::MAX;
+    let files = TileFiles { checkpoint, directory: &staging, handler: is_direct.then_some(handler) };
     let whole = format.whole_array_writer();
 
     // Whole-array writers use the agreed assignments directly. Only range writers need a storage layout vote.
@@ -841,7 +873,8 @@ fn write(
     }
 
     // Direct writes need neither a temporary directory nor a rendezvous to make tile files visible to their readers.
-    if !staged.is_empty() {
+    let is_staging = !staged.is_empty() && !is_direct;
+    if is_staging {
         let result = staging
             .create_directory()
             .map_err(CheckpointError::from)
@@ -877,10 +910,7 @@ fn write(
             }
 
             for tile in &checkpoint.tiles[array.name()].1 {
-                let source = tile.local.as_ref().ok_or_else(|| CheckpointError::InvalidArgument {
-                    message: format!("this writer does not own array `{}`", array.name()),
-                })?;
-                source.read(context, handler, array, tile.source.clone(), chunk_byte_size, |_, bytes| {
+                tile.read(context, handler, array, 0..tile.source.len(), chunk_byte_size, |_, bytes| {
                     validate_chunk(array.data_type(), bytes)?;
                     write(bytes)
                 })?;
@@ -896,7 +926,7 @@ fn write(
     };
 
     multiprocessing.agree(&format!("written:{staging}"), written, recorder)?;
-    if !staged.is_empty() && multiprocessing.is_primary() && staging.exists()? {
+    if is_staging && multiprocessing.is_primary() && staging.exists()? {
         staging.remove()?;
     }
 
@@ -960,7 +990,7 @@ fn read_tile(
     })?;
 
     let layout = Layout::dense_major_to_minor(shape.rank());
-    let whole = source_range == (0..length) && length <= chunk_byte_size;
+    let mut whole = source_range == (0..length) && length <= chunk_byte_size;
     let size = if whole {
         length
     } else {
@@ -971,22 +1001,27 @@ fn read_tile(
             message: error.to_string(),
         })?;
 
-        if specification.layout != layout
-            || buffer.on_device_size_in_bytes().map_err(|error| CheckpointError::ParameterConversion {
+        let is_dense = specification.layout == layout
+            && buffer.on_device_size_in_bytes().map_err(|error| CheckpointError::ParameterConversion {
                 path: path.to_string(),
                 message: error.to_string(),
-            })? != length
-        {
+            })? == length;
+        if !is_dense && length > chunk_byte_size {
             return Err(CheckpointError::ParameterConversion {
                 path: path.to_string(),
                 message: "partial readback requires dense row-major device storage".to_string(),
             });
         }
 
-        // Another save can retain tiles after the first limit check. Request at least one element and let the
-        // reservation below reject it if the remaining budget can no longer hold one.
-        let limit = chunk_byte_size.min(MemoryBudget::Download.transfer_limit(context, width));
-        source_range.len().min((limit / width).max(1) * width)
+        if is_dense {
+            // Another save can retain tiles after the first limit check. Request at least one element and let the
+            // reservation below reject it if the remaining budget can no longer hold one.
+            let limit = chunk_byte_size.min(MemoryBudget::Download.transfer_limit(context, width));
+            source_range.len().min((limit / width).max(1) * width)
+        } else {
+            whole = true;
+            length
+        }
     };
 
     let client = handler.session().client();
@@ -994,7 +1029,7 @@ fn read_tile(
     let mut destination = DownloadBuffer::new(context, path, size, client)?;
     for start in (source_range.start..source_range.end).step_by(size) {
         context.validate_not_canceled()?;
-        destination.length = size.min(source_range.end - start);
+        destination.length = if whole { length } else { size.min(source_range.end - start) };
 
         let copy = if whole {
             buffer.copy_to_host_buffer(Some(layout.clone()), destination)
@@ -1006,7 +1041,7 @@ fn read_tile(
 
         let bytes = destination.as_mut();
         convert_byte_order_in_place(bytes, data_type);
-        consume(start - source_range.start, bytes)?;
+        consume(start - source_range.start, if whole { &bytes[source_range.clone()] } else { bytes })?;
     }
 
     Ok(())
@@ -1036,12 +1071,12 @@ mod tests {
 
     #[cfg(feature = "safetensors")]
     use crate::IndexedSafetensorsFormat;
-    #[cfg(all(feature = "safetensors", feature = "object-store"))]
-    use crate::SafetensorsFormat;
     #[cfg(feature = "zarr")]
     use crate::ZarrFormat;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::tests::test_object_store_root;
+    #[cfg(all(feature = "safetensors", feature = "object-store"))]
+    use crate::{ExportOptions, SafetensorsCheckpoint, SafetensorsFormat};
 
     use super::*;
 
@@ -1475,6 +1510,43 @@ mod tests {
 
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     #[test]
+    fn test_save_object_store_without_staging() {
+        // Both devices hold two columns, so the rows of the matrix alternate between them.
+        let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(options))
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let dimensions = vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])];
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), dimensions).unwrap();
+        let values = (0u8..20).collect::<Vec<_>>();
+        let matrix = ArrayType::new_static(DataType::U8, [5, 4]);
+        let state = Array::from_host_buffer(&session, matrix, mesh.clone(), Some(sharding), &values).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(7);
+        let (send, reports) = sync_channel(1);
+        let context = Context::new(ParameterizedHandler::new(handler, Arc::new(SafetensorsFormat)))
+            .with_statistics_reporter(move |report| send.send(report.temporary_bytes_written()).unwrap());
+        let root = test_object_store_root();
+        let expected = HostArray::matrix(5, 4, values).unwrap();
+
+        let path = root.join("checkpoint");
+        assert_eq!(context.save(&path, &state, &SaveOptions::new()), Ok(()));
+        assert_eq!(reports.try_recv(), Ok(0));
+        assert_eq!(SafetensorsFormat.open(&path.join("state")).unwrap().read("$"), Ok(expected.clone()));
+
+        // An export writes whole arrays instead of ranges.
+        let path = root.join("model");
+        let options = ExportOptions::new().with_names(|_| Some("weight".to_string()));
+        assert_eq!(context.export(&path, &state, &options), Ok(()));
+        assert_eq!(reports.try_recv(), Ok(0));
+        let exported = SafetensorsCheckpoint::from_file_system_path(&path.join("model.safetensors")).unwrap();
+        assert_eq!(exported.read("weight"), Ok(expected));
+    }
+
+    #[cfg(all(feature = "safetensors", feature = "object-store"))]
+    #[test]
     fn test_save_indexed_safetensors_object_store() {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
@@ -1603,10 +1675,7 @@ mod tests {
             assert_eq!(run(3), Ok(()));
             assert_eq!(primary.join().unwrap(), Ok(()));
         });
-        assert_eq!(
-            root.list().unwrap(),
-            ["model-00001-of-00001.safetensors", IndexedSafetensorsFormat::INDEX_FILE_NAME]
-        );
+        assert_eq!(root.list().unwrap(), ["model.safetensors"]);
         let restored = format.open(&root).unwrap();
         assert_eq!(restored.read("before"), Ok(HostArray::vector(Vec::<u8>::new()).unwrap()));
         assert_eq!(restored.read("scalar"), Ok(HostArray::scalar(5u8).unwrap()));

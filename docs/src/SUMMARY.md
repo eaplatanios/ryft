@@ -71,6 +71,7 @@
 # Training
 
 - [Optimizers](training/optimizers.md)
+- [Datasets](training/datasets.md)
 - [Checkpointing](training/checkpointing.md)
 - [A Complete Training Loop](training/complete-training-loop.md)
 

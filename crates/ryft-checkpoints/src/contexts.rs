@@ -151,8 +151,9 @@ impl<H> Context<H> {
         self
     }
 
-    /// Overrides the file system's default publication mode. [`PublicationMode::AtomicRename`] requires a file system
-    /// that supports atomic directory renames. Readers recognize checkpoints written in either mode.
+    /// Overrides the file system's default publication mode. [`PublicationMode::Atomic`] requires a file system that
+    /// [supports publications](ryft_core::FileSystem::supports_publications). Readers recognize checkpoints written in
+    /// either mode.
     pub fn with_publication_mode(mut self, publication_mode: PublicationMode) -> Self {
         self.publication_mode = Some(publication_mode);
         self

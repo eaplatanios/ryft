@@ -1,0 +1,19 @@
+epoch 0, step 0:
+  sentence [3] -> [3, 3, 2, 2, 0, 0]
+  sentence [0] -> [3, 0, 0, 0, 0, 0]
+epoch 0, step 1:
+  sentence [1] -> [2, 2, 0, 0, 0, 0]
+  sentence [4] -> [2, 4, 4, 2, 5, 0]
+epoch 0, step 2:
+  sentence [2] -> [1, 3, 3, 0, 0, 0]
+  sentence [] -> [0, 0, 0, 0, 0, 0]
+epoch 1, step 0:
+  sentence [2] -> [1, 3, 3, 0, 0, 0]
+  sentence [4] -> [2, 4, 4, 2, 5, 0]
+resume at epoch 1, step 1
+epoch 1, step 1:
+  sentence [0] -> [3, 0, 0, 0, 0, 0]
+  sentence [1] -> [2, 2, 0, 0, 0, 0]
+epoch 1, step 2:
+  sentence [3] -> [3, 3, 2, 2, 0, 0]
+  sentence [] -> [0, 0, 0, 0, 0, 0]

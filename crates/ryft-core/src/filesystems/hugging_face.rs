@@ -1,5 +1,5 @@
-//! Use [`HuggingFaceFileSystem`] to read the files of a model or dataset repository on the
-//! [Hugging Face Hub](https://huggingface.co) without downloading the repository first. Enable the `hugging-face`
+//! Use [`HuggingFaceFileSystem`] to read and write the files of a model or dataset repository on the
+//! [Hugging Face Hub](https://huggingface.co) without a local copy of the repository. Enable the `hugging-face`
 //! feature.
 //!
 //! ```rust,no_run
@@ -25,7 +25,45 @@
 //!
 //! [`HuggingFaceFileSystem::commit`] returns the commit. Record it if you want to read the same files again later.
 //!
-//! The file system is read-only. Every function that would change a file returns [`FileSystemError::Unsupported`].
+//! # Writing Files
+//!
+//! Every change is a commit. Use a [`Publication`] to change several files with one commit:
+//!
+//! ```rust,no_run
+//! # use std::sync::Arc;
+//! # use ryft_core::{FileSystemPath, HuggingFaceFileSystem, RepositoryVisibility};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let filesystem = HuggingFaceFileSystem::model("team/classifier")?
+//!     .with_token_from_environment()?
+//!     .with_commit_message("Upload the first version");
+//! filesystem.create_repository(RepositoryVisibility::Private)?;
+//!
+//! let root = FileSystemPath::new(Arc::new(filesystem), "");
+//! let publication = root.publication()?;
+//! publication.directory().join("config.json").write(b"{}")?;
+//! publication.directory().join("labels.txt").write(b"cat")?;
+//! publication.finish()?;
+//! assert_eq!(root.join("labels.txt").read()?, b"cat");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Outside of a publication, each write and each removal creates its own commit. After a commit, the file system and
+//! its clones read from it. The first operation then lists the files again.
+//!
+//! The Hub rejects a commit with [`FileSystemError::Conflict`] if someone else has changed the branch since the commit
+//! that the file system reads. Create another file system to continue from the updated branch.
+//! [`FileSystem::compare_and_swap`] has the same condition, so it fails after any other change to the branch. If the
+//! Hub does not answer a request for a commit, the file system checks whether the commit exists before it tries again.
+//!
+//! Call [`HuggingFaceFileSystem::with_pull_request`] to open a pull request instead of changing the branch. You cannot
+//! change files if the revision is a commit.
+//!
+//! The Hub stores most files in [Xet](https://huggingface.co/docs/hub/xet), which splits them into chunks and only
+//! receives those that it does not have yet. A file of more than 16 MiB goes there while you write it. Its commit then
+//! only refers to it, so you cannot read it before that. A commit keeps up to 64 MiB of smaller files in memory, in
+//! addition to small text files, which are part of its last request. The [memory limits](TransferContext) of an
+//! operation do not include these buffers. A canceled or failed upload leaves the repository unchanged.
 //!
 //! # Access Tokens
 //!
@@ -33,7 +71,8 @@
 //! and the Hub allows more requests with one. Pass it to [`HuggingFaceFileSystem::with_token`], or let
 //! [`HuggingFaceFileSystem::with_token_from_environment`] read it from `HF_TOKEN`. The file system never looks for a
 //! token by itself. It does not include the token in errors or debug output, and it only sends the token to the Hub.
-//! The Hub redirects most downloads to other hosts, which receive a signed address instead.
+//! The Hub redirects most downloads to other hosts, which receive a signed address instead. Xet receives a temporary
+//! token that the Hub creates for each upload. Changing files needs a token with write access to the repository.
 //!
 //! # Requests
 //!
@@ -54,27 +93,36 @@ use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fmt::{Debug, Formatter};
+use std::io::{Error as IoError, Write};
 use std::iter;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use futures_util::{TryStreamExt, stream};
 use lru::LruCache;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LINK, RANGE, RETRY_AFTER};
-use reqwest::{Client, Error as ClientError, Response, StatusCode, Url};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, LINK, RANGE, RETRY_AFTER};
+use reqwest::{Client, Error as ClientError, Method, Request, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+use tempfile::TempDir;
 use tokio::time::sleep;
+use xet::XetError;
+use xet::xet_session::{Sha256Policy, XetConfig, XetFileMetadata, XetSessionBuilder, XetStreamUpload, XetUploadCommit};
 
+use crate::filesystems::publications::Publication;
 use crate::filesystems::runtimes::BlockingRuntime;
 use crate::filesystems::transfers::TransferContext;
 use crate::filesystems::{
-    DirectoryEntry, FileSystem, FileSystemError, FileWriter, ListingMode, StorageLocation, buffer_range, child_names,
-    read_buffer, read_ranges, validate_range, validate_read_length,
+    DirectoryEntry, FileSystem, FileSystemError, FileSystemPath, FileWriter, ListingMode, StorageLocation,
+    buffer_range, child_names, read_buffer, read_ranges, validate_range, validate_read_length,
 };
 
 /// Address of the Hub.
@@ -88,6 +136,19 @@ const ADDRESS_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(16 << 10).unwrap();
 
 /// Largest number of bytes to request at once.
 const PART_SIZE: usize = 16 << 20;
+
+/// Largest file to keep in memory until the commit. The Hub never accepts files of this size in a commit request,
+/// so larger ones do not need its decision.
+const MAXIMUM_BUFFER_SIZE: usize = 16 << 20;
+
+/// Total size of the files to keep in memory before asking the Hub which of them can go to the content store.
+const MAXIMUM_PENDING_SIZE: usize = 64 << 20;
+
+/// Number of bytes that the Hub needs to detect the type of a file.
+const SAMPLE_SIZE: usize = 512;
+
+/// Largest number of files in one question about how to upload them.
+const FILES_PER_REQUEST: usize = 256;
 
 /// Number of failures in a row after which an operation gives up.
 const MAXIMUM_ATTEMPT_COUNT: u32 = 5;
@@ -107,11 +168,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time to wait for the next part of a response.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Reads the files of one repository on the Hugging Face Hub at one commit. Clones share their connections and the list
-/// of files. See the [module documentation](self) for revisions, access tokens and requests.
+/// Time to wait for the Hub to create a commit.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Reads the files of one repository on the Hugging Face Hub at one commit and creates new commits. Clones share their
+/// connections, the list of files and the latest commit that one of them created. See the [module documentation](self)
+/// for revisions, writing files, access tokens and requests.
 #[derive(Clone)]
 pub struct HuggingFaceFileSystem {
-    /// Client for all requests.
+    /// Client for all requests except those that create a commit.
     client: Client,
 
     /// Address of the Hub.
@@ -129,6 +194,12 @@ pub struct HuggingFaceFileSystem {
     /// Value of the authorization header, if any. It is marked as sensitive, which hides it from debug output.
     token: Option<HeaderValue>,
 
+    /// First line of the message of each new commit.
+    message: String,
+
+    /// Whether to open a pull request with the first commit.
+    pull_request: bool,
+
     /// Maximum number of simultaneous range reads per batch.
     concurrency: usize,
 
@@ -141,9 +212,12 @@ pub struct HuggingFaceFileSystem {
     /// Delay before the second attempt of a request.
     retry_delay: Duration,
 
-    /// Contents of the repository after the first operation. The lock is held while loading them, so that concurrent
-    /// operations wait instead of listing the repository again.
-    snapshot: Arc<Mutex<Option<Arc<Snapshot>>>>,
+    /// Current state of the revision. The lock is held while loading the list of files, so that concurrent operations
+    /// wait instead of listing the repository again.
+    head: Arc<Mutex<Head>>,
+
+    /// Held while creating a commit, so that clones do not create conflicting ones.
+    commits: Arc<Mutex<()>>,
 
     /// Runtime that drives the client.
     runtime: BlockingRuntime,
@@ -172,11 +246,7 @@ impl HuggingFaceFileSystem {
 
     /// Creates a file system for the repository `name` of the given `kind`.
     fn new(kind: &'static str, name: String) -> Result<Self, FileSystemError> {
-        let client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .referer(false)
-            .build()
+        let client = Self::client(READ_TIMEOUT)
             .map_err(|error| FileSystemError::Io { path: name.clone(), message: describe(error) })?;
         let runtime = BlockingRuntime::new()
             .map_err(|error| FileSystemError::Io { path: name.clone(), message: error.to_string() })?;
@@ -187,11 +257,14 @@ impl HuggingFaceFileSystem {
             name,
             revision: "main".to_string(),
             token: None,
+            message: "Update files using Ryft".to_string(),
+            pull_request: false,
             concurrency: 8,
             maximum_extra_read_bytes: 0,
             part_size: PART_SIZE,
             retry_delay: RETRY_DELAY,
-            snapshot: Arc::default(),
+            head: Arc::default(),
+            commits: Arc::default(),
             runtime,
         })
     }
@@ -199,7 +272,7 @@ impl HuggingFaceFileSystem {
     /// Reads the files at `revision`, which can be a branch, a tag or the full hash of a commit. The default is `main`.
     pub fn with_revision<R: Into<String>>(mut self, revision: R) -> Self {
         self.revision = revision.into();
-        self.snapshot = Arc::default();
+        self.head = Arc::default();
         self
     }
 
@@ -214,7 +287,7 @@ impl HuggingFaceFileSystem {
         })?;
         token.set_sensitive(true);
         self.token = Some(token);
-        self.snapshot = Arc::default();
+        self.head = Arc::default();
         Ok(self)
     }
 
@@ -247,8 +320,23 @@ impl HuggingFaceFileSystem {
             .ok_or_else(|| FileSystemError::InvalidArgument {
                 message: format!("`{endpoint}` is not a valid HTTP address"),
             })?;
-        self.snapshot = Arc::default();
+        self.head = Arc::default();
         Ok(self)
+    }
+
+    /// Uses `message` as the first line of the message of each new commit.
+    pub fn with_commit_message<M: Into<String>>(mut self, message: M) -> Self {
+        self.message = message.into();
+        self
+    }
+
+    /// Opens a pull request with the next commit instead of changing the branch if `pull_request` is `true`. Later
+    /// commits of this file system and its clones go to the same pull request. [`Self::pull_request`] returns its
+    /// address.
+    pub fn with_pull_request(mut self, pull_request: bool) -> Self {
+        self.pull_request = pull_request;
+        self.head = Arc::default();
+        self
     }
 
     /// Limits the number of concurrent requests of each read. The default is eight. Zero has the same effect as one.
@@ -276,7 +364,44 @@ impl HuggingFaceFileSystem {
     ///
     /// Returns [`FileSystemError::Io`] if the repository or the revision does not exist or cannot be accessed.
     pub fn commit(&self) -> Result<String, FileSystemError> {
-        Ok(self.snapshot()?.commit.clone())
+        // Copy the hash first because loading the snapshot needs the same lock.
+        let commit = self.head().commit.clone();
+        commit.map_or_else(|| Ok(self.snapshot()?.commit.clone()), Ok)
+    }
+
+    /// Returns the address of the pull request that this file system or one of its clones has opened, if any.
+    pub fn pull_request(&self) -> Option<String> {
+        self.head().pull_request.clone()
+    }
+
+    /// Creates the repository on the Hub. This is never done automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSystemError::Conflict`] if the repository exists already. Returns [`FileSystemError::Io`] if the
+    /// access token does not allow this or if the request fails. The repository can exist after a lost response.
+    pub fn create_repository(&self, visibility: RepositoryVisibility) -> Result<(), FileSystemError> {
+        let mut url = self.endpoint.clone();
+        url.path_segments_mut().unwrap().pop_if_empty().extend(["api", "repos", "create"]);
+        let mut body = json!({
+            "type": self.kind.trim_end_matches('s'),
+            "name": self.name,
+            "private": visibility == RepositoryVisibility::Private,
+        });
+        if let Some((owner, name)) = self.name.split_once('/') {
+            body["organization"] = owner.into();
+            body["name"] = name.into();
+        }
+
+        // Do not try again after a lost response, because the repository would then exist for the wrong reason.
+        let mut request = Request::new(Method::POST, url);
+        request.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        *request.body_mut() = Some(body.to_string().into());
+        let response = async { Ok(self.send(&self.client, &self.name, request).await.map(drop)) };
+        self.runtime.block_on(response)?.map_err(|error| match error.status {
+            Some(StatusCode::CONFLICT) => FileSystemError::Conflict { path: self.name.clone() },
+            _ => error.source,
+        })
     }
 
     /// Returns the paths of all files in the repository, sorted by their bytes.
@@ -317,7 +442,7 @@ impl HuggingFaceFileSystem {
         viewer.set_path("parquet");
         viewer.query_pairs_mut().append_pair("dataset", &self.name);
 
-        let (headers, _) = self.runtime.block_on(self.get::<IgnoredAny>(&viewer))?;
+        let (headers, _) = self.runtime.block_on(self.request::<IgnoredAny>(&viewer, None))?;
         let converted = headers.get("x-revision").and_then(|revision| revision.to_str().ok()).unwrap_or("unknown");
         if converted != commit {
             return Err(FileSystemError::Unsupported {
@@ -329,31 +454,66 @@ impl HuggingFaceFileSystem {
         Ok(self.clone().with_revision(CONVERSION_REVISION))
     }
 
+    /// Creates an HTTP client that gives up if the server does not send anything for `timeout`.
+    fn client(timeout: Duration) -> Result<Client, ClientError> {
+        Client::builder().connect_timeout(CONNECT_TIMEOUT).read_timeout(timeout).referer(false).build()
+    }
+
+    /// Returns whether the revision is the hash of a commit.
+    fn reads_fixed_commit(&self) -> bool {
+        self.revision.len() == 40 && self.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    /// Returns the branch that receives the next commit.
+    fn branch(&self) -> String {
+        self.head().branch.clone().unwrap_or_else(|| self.revision.clone())
+    }
+
+    /// Returns whether the next commit opens a pull request.
+    fn opens_pull_request(&self) -> bool {
+        self.pull_request && self.head().pull_request.is_none()
+    }
+
+    /// Continues from the new `commit`, along with the address of the `pull_request` that it opened, if any.
+    fn advance(&self, commit: String, pull_request: Option<String>) {
+        let mut head = self.head();
+        head.commit = Some(commit);
+        head.snapshot = None;
+        if let Some(pull_request) = pull_request {
+            // The address ends with the number of the pull request, which also identifies its branch.
+            head.branch = pull_request.rsplit('/').next().map(|number| format!("refs/pr/{number}"));
+            head.pull_request = Some(pull_request);
+        }
+    }
+
+    /// Locks the state of the revision.
+    fn head(&self) -> MutexGuard<'_, Head> {
+        self.head.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Returns the contents of the repository. The first call requests them from the Hub.
     fn snapshot(&self) -> Result<Arc<Snapshot>, FileSystemError> {
-        let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(snapshot) = &*snapshot {
+        let mut head = self.head();
+        if let Some(snapshot) = &head.snapshot {
             return Ok(Arc::clone(snapshot));
         }
 
-        let loaded = Arc::new(self.runtime.block_on(self.load_snapshot())?);
-        *snapshot = Some(Arc::clone(&loaded));
-        Ok(loaded)
+        let revision = head.commit.as_ref().unwrap_or(&self.revision);
+        let snapshot = Arc::new(self.runtime.block_on(self.load_snapshot(revision))?);
+        head.commit = Some(snapshot.commit.clone());
+        head.snapshot = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
     }
 
-    /// Requests the commit of the revision, the metadata of the card and the list of files from the Hub.
-    async fn load_snapshot(&self) -> Result<Snapshot, FileSystemError> {
-        /// Response to a request for a revision.
-        #[derive(Deserialize)]
-        struct Revision {
-            /// Hash of the commit.
-            sha: String,
+    /// Requests the commit of the `revision` and the metadata of its card from the Hub.
+    async fn load_revision(&self, revision: &str) -> Result<Revision, FileSystemError> {
+        let mut url = self.address(["api", self.kind], ["revision", revision]);
+        url.query_pairs_mut().append_pair("expand[]", "sha").append_pair("expand[]", "cardData");
+        Ok(self.request(&url, None).await?.1)
+    }
 
-            /// Metadata of the card.
-            #[serde(rename = "cardData")]
-            card: Option<Value>,
-        }
-
+    /// Requests the commit of the `revision`, the metadata of the card and the list of files from the Hub.
+    async fn load_snapshot(&self, revision: &str) -> Result<Snapshot, FileSystemError> {
         /// File or directory in a listing.
         #[derive(Deserialize)]
         struct Entry {
@@ -368,15 +528,13 @@ impl HuggingFaceFileSystem {
             size: u64,
         }
 
-        let mut url = self.address(["api", self.kind], ["revision", &self.revision]);
-        url.query_pairs_mut().append_pair("expand[]", "sha").append_pair("expand[]", "cardData");
-        let (_, Revision { sha: commit, card }) = self.get::<Revision>(&url).await?;
+        let Revision { commit, card } = self.load_revision(revision).await?;
 
         let mut files = BTreeMap::new();
         let mut url = self.address(["api", self.kind], ["tree", &commit]);
         url.query_pairs_mut().append_pair("recursive", "true");
         loop {
-            let (headers, entries) = self.get::<Vec<Entry>>(&url).await?;
+            let (headers, entries) = self.request::<Vec<Entry>>(&url, None).await?;
             let entries = entries.into_iter().filter(|entry| entry.kind == "file");
             files.extend(entries.map(|entry| (entry.path, entry.size)));
             match next_page(&headers) {
@@ -438,7 +596,7 @@ impl HuggingFaceFileSystem {
         let range = offset + *written as u64..offset + buffer.len() as u64;
         let cached = file.snapshot.addresses.lock().unwrap().get(&file.name).cloned();
         let mut response = if let Some(address) = cached {
-            self.send(&label, &address, Some(range)).await.map_err(|error| {
+            self.send(&self.client, &label, range_request(address, &range)).await.map_err(|error| {
                 // The address has probably expired. Request a new one immediately.
                 file.snapshot.addresses.lock().unwrap().pop(&file.name);
                 RequestError { delay: Some(error.delay.unwrap_or_default()), ..error }
@@ -446,7 +604,8 @@ impl HuggingFaceFileSystem {
         } else {
             let prefix = (self.kind != "models").then_some(self.kind);
             let suffix = ["resolve", &file.snapshot.commit].into_iter().chain(file.name.split('/'));
-            let response = self.send(&label, &self.address(prefix, suffix), Some(range)).await?;
+            let request = range_request(self.address(prefix, suffix), &range);
+            let response = self.send(&self.client, &label, request).await?;
             file.snapshot.addresses.lock().unwrap().put(file.name.clone(), response.url().clone());
             response
         };
@@ -470,15 +629,21 @@ impl HuggingFaceFileSystem {
         Ok(())
     }
 
-    /// Requests the JSON value at `url`, along with the headers of the response. Repeats the request after temporary
-    /// failures.
-    async fn get<T: DeserializeOwned>(&self, url: &Url) -> Result<(HeaderMap, T), FileSystemError> {
+    /// Requests the JSON value at `url`, along with the headers of the response. Sends `body` to the server if there is
+    /// one. Repeats the request after temporary failures.
+    async fn request<T: DeserializeOwned>(
+        &self,
+        url: &Url,
+        body: Option<&Value>,
+    ) -> Result<(HeaderMap, T), FileSystemError> {
         let request = async || {
-            let response = self.send(&self.name, url, None).await?;
-            let headers = response.headers().clone();
-            let bytes = response.bytes().await.map_err(|error| self.connection_error(&self.name, error))?;
-            let value = serde_json::from_slice(&bytes).map_err(|error| self.error(error))?;
-            Ok((headers, value))
+            let mut request = Request::new(if body.is_some() { Method::POST } else { Method::GET }, url.clone());
+            if let Some(body) = body {
+                request.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                *request.body_mut() = Some(body.to_string().into());
+            }
+            let response = self.send(&self.client, &self.name, request).await?;
+            Ok((response.headers().clone(), self.json(response).await?))
         };
 
         let mut attempt = 0;
@@ -493,20 +658,23 @@ impl HuggingFaceFileSystem {
         }
     }
 
-    /// Sends one request for a `range` of the resource at `url`, or for all of it. Follows redirects. The client drops
-    /// the access token if one leads to another host. Errors refer to the resource as `path`.
-    async fn send(&self, path: &str, url: &Url, range: Option<Range<u64>>) -> Result<Response, RequestError> {
-        let mut request = self.client.get(url.clone());
+    /// Reads the JSON value in the body of `response`.
+    async fn json<T: DeserializeOwned>(&self, response: Response) -> Result<T, RequestError> {
+        let bytes = response.bytes().await.map_err(|error| self.connection_error(&self.name, error))?;
+        Ok(serde_json::from_slice(&bytes).map_err(|error| self.error(error))?)
+    }
+
+    /// Sends `request` with `client` once. Follows redirects. The client drops the access token if one leads to another
+    /// host. Errors refer to the resource as `path`.
+    async fn send(&self, client: &Client, path: &str, mut request: Request) -> Result<Response, RequestError> {
+        let origin = request.url().origin();
         if let Some(token) = &self.token
-            && (url.origin() == self.endpoint.origin() || url.origin() == self.viewer().origin())
+            && (origin == self.endpoint.origin() || origin == self.viewer().origin())
         {
-            request = request.header(AUTHORIZATION, token.clone());
-        }
-        if let Some(range) = range {
-            request = request.header(RANGE, format!("bytes={}-{}", range.start, range.end - 1));
+            request.headers_mut().insert(AUTHORIZATION, token.clone());
         }
 
-        let response = request.send().await.map_err(|error| self.connection_error(path, error))?;
+        let response = client.execute(request).await.map_err(|error| self.connection_error(path, error))?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -517,7 +685,7 @@ impl HuggingFaceFileSystem {
             message.push_str(&format!(" ({reason})"));
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            message.push_str(". The repository does not exist or requires an access token with permission to read it");
+            message.push_str(". The repository does not exist or requires an access token with more permissions");
         }
 
         let delay = match status {
@@ -529,7 +697,11 @@ impl HuggingFaceFileSystem {
             | StatusCode::GATEWAY_TIMEOUT => Some(self.retry_delay),
             _ => None,
         };
-        Err(RequestError { source: FileSystemError::Io { path: path.to_string(), message }, delay })
+        Err(RequestError {
+            source: FileSystemError::Io { path: path.to_string(), message },
+            status: Some(status),
+            delay,
+        })
     }
 
     /// Waits before the next attempt after `attempt` failures in a row. Returns the error if there should not be one.
@@ -584,7 +756,7 @@ impl HuggingFaceFileSystem {
     /// Returns a failed connection as an error that allows another attempt.
     fn connection_error(&self, path: &str, error: ClientError) -> RequestError {
         let source = FileSystemError::Io { path: path.to_string(), message: describe(error) };
-        RequestError { source, delay: Some(self.retry_delay) }
+        RequestError { source, status: None, delay: Some(self.retry_delay) }
     }
 }
 
@@ -597,6 +769,8 @@ impl Debug for HuggingFaceFileSystem {
             .field("name", &self.name)
             .field("revision", &self.revision)
             .field("token", &self.token)
+            .field("message", &self.message)
+            .field("pull_request", &self.pull_request)
             .field("concurrency", &self.concurrency)
             .field("maximum_extra_read_bytes", &self.maximum_extra_read_bytes)
             .finish()
@@ -606,6 +780,10 @@ impl Debug for HuggingFaceFileSystem {
 impl FileSystem for HuggingFaceFileSystem {
     fn supports_atomic_renames(&self) -> bool {
         false
+    }
+
+    fn supports_publications(&self) -> bool {
+        true
     }
 
     fn maximum_extra_read_bytes(&self) -> usize {
@@ -621,45 +799,35 @@ impl FileSystem for HuggingFaceFileSystem {
     fn exists(&self, path: &Path) -> Result<bool, FileSystemError> {
         let name = child_names(path)?.join("/");
         let snapshot = self.snapshot()?;
-        Ok(snapshot.files.contains_key(&name) || snapshot.is_directory(&name))
+        Ok(snapshot.files.contains_key(&name) || is_directory(&snapshot.files, &name))
     }
 
     fn is_directory(&self, path: &Path) -> Result<bool, FileSystemError> {
         let name = child_names(path)?.join("/");
-        Ok(self.snapshot()?.is_directory(&name))
+        Ok(is_directory(&self.snapshot()?.files, &name))
     }
 
     fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, FileSystemError> {
-        let name = child_names(path)?.join("/");
-        let snapshot = self.snapshot()?;
-        if mode == ListingMode::Strict && !snapshot.is_directory(&name) {
-            return Err(io_error(path, "no such directory"));
-        }
-
-        // Git does not allow a file and a directory with the same name, so the children of each name are identical.
-        let mut children = snapshot
-            .descendants(&name)
-            .map(|(path, size)| match path.split_once('/') {
-                Some((directory, _)) => DirectoryEntry::new(directory, None),
-                None => DirectoryEntry::new(path, Some(size)),
-            })
-            .collect::<Vec<_>>();
-        children.sort_by(|left, right| left.name().cmp(right.name()));
-        children.dedup();
-        Ok(children)
+        list_files(&self.snapshot()?.files, path, mode)
     }
 
+    /// Checks `path` and does nothing else, because repositories do not contain empty directories.
     fn create_directory(&self, path: &Path) -> Result<(), FileSystemError> {
-        Err(read_only_error(path))
+        child_names(path).map(drop)
     }
 
     fn remove(&self, path: &Path) -> Result<(), FileSystemError> {
-        Err(read_only_error(path))
+        let commit = HuggingFaceCommit::new(self, path)?;
+        commit.remove(path)?;
+        commit.publish(None, &TransferContext::default())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FileSystemError> {
         let _ = to;
-        Err(read_only_error(from))
+        Err(FileSystemError::Unsupported {
+            path: from.display().to_string(),
+            message: "files on the Hugging Face Hub cannot be renamed".to_string(),
+        })
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileSystemError> {
@@ -714,14 +882,796 @@ impl FileSystem for HuggingFaceFileSystem {
     }
 
     fn write(&self, path: &Path, bytes: &[u8], context: &TransferContext) -> Result<(), FileSystemError> {
-        let _ = (bytes, context);
-        Err(read_only_error(path))
+        let commit = HuggingFaceCommit::new(self, path)?;
+        commit.write(path, bytes, context)?;
+        commit.publish(None, context)
+    }
+
+    fn compare_and_swap(
+        &self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        replacement: &[u8],
+    ) -> Result<(), FileSystemError> {
+        // The commit fails if a clone has created another one since this function read the file.
+        let context = TransferContext::default();
+        let parent = self.commit()?;
+        let commit = HuggingFaceCommit::new(self, path)?;
+        let current = if commit.exists(path)? { Some(commit.read(path)?) } else { None };
+        if current.as_deref() != expected {
+            return Err(FileSystemError::Conflict { path: path.display().to_string() });
+        }
+        commit.write(path, replacement, &context)?;
+        commit.publish(Some(&parent), &context)
     }
 
     fn writer(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn FileWriter>, FileSystemError> {
-        let _ = context;
-        Err(read_only_error(path))
+        Ok(Box::new(HuggingFaceFileWriter::new(&HuggingFaceCommit::new(self, path)?, path, true, context)?))
     }
+
+    fn publication(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn Publication>, FileSystemError> {
+        Ok(Box::new(HuggingFacePublication::new(HuggingFaceCommit::new(self, path)?, path, context)))
+    }
+}
+
+/// Who can see a repository that [`HuggingFaceFileSystem::create_repository`] creates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepositoryVisibility {
+    /// Only its owner and the members of the organization that owns it.
+    #[default]
+    Private,
+
+    /// Everyone.
+    Public,
+}
+
+/// Changes that become one commit. It is also a file system that shows the repository with these changes. Clones share
+/// them.
+///
+/// The request for a commit contains small text files and refers to all others in the content store by their digest.
+/// The Hub decides about each file that is small enough to keep in memory. Larger ones always go to the content store.
+#[derive(Clone)]
+struct HuggingFaceCommit {
+    /// Repository to change.
+    repository: HuggingFaceFileSystem,
+
+    /// Repository contents that the changes apply to.
+    base: Arc<Snapshot>,
+
+    /// Changes so far.
+    changes: Arc<Mutex<HuggingFaceCommitChanges>>,
+
+    /// Connection to the content store after the first upload.
+    uploads: Arc<Mutex<Option<XetUploads>>>,
+}
+
+impl HuggingFaceCommit {
+    /// Starts without any changes. `path` is the path that the caller wants to change, for diagnostics.
+    fn new(repository: &HuggingFaceFileSystem, path: &Path) -> Result<Self, FileSystemError> {
+        if repository.reads_fixed_commit() {
+            return Err(FileSystemError::Unsupported {
+                path: path.display().to_string(),
+                message: "the revision is a commit, which never changes. Use a branch instead".to_string(),
+            });
+        }
+
+        let base = repository.snapshot()?;
+        let changes = HuggingFaceCommitChanges { files: base.files.clone(), changes: BTreeMap::new(), failure: None };
+        Ok(Self {
+            repository: repository.clone(),
+            base,
+            changes: Arc::new(Mutex::new(changes)),
+            uploads: Arc::default(),
+        })
+    }
+
+    /// Creates the commit and lets the file system read from it. Without changes, there is no commit.
+    ///
+    /// The Hub only accepts the commit if nobody else has changed the branch since `parent`, which is the commit that
+    /// the file system reads by default.
+    fn publish(&self, parent: Option<&str>, context: &TransferContext) -> Result<(), FileSystemError> {
+        // Clones of the file system wait for each other, so that their commits do not conflict.
+        let repository = &self.repository;
+        let _guard = repository.commits.lock().unwrap_or_else(PoisonError::into_inner);
+        context.validate_not_canceled()?;
+        let mut changes = self.lock();
+        if changes.changes.is_empty() {
+            return Ok(());
+        }
+
+        self.classify(&mut changes)?;
+        if let Some(uploads) = &*self.uploads.lock().unwrap() {
+            let commit = async { uploads.commit.commit().await.map_err(|error| self.upload_error(error)) };
+            repository.runtime.block_on(commit)?;
+        }
+
+        let parent = match parent {
+            Some(parent) => parent.to_string(),
+            None => repository.commit()?,
+        };
+        let (url, opens_pull_request) = self.address("commit");
+        let mut body = Vec::new();
+        let header = json!({ "summary": repository.message, "description": "", "parentCommit": parent });
+        for line in [json!({ "key": "header", "value": header })]
+            .into_iter()
+            .chain(changes.changes.iter().map(|(path, change)| change.operation(path)))
+        {
+            serde_json::to_writer(&mut body, &line).map_err(|error| repository.error(error))?;
+            body.push(b'\n');
+        }
+
+        // Sending a large commit and creating it can both take longer than the other requests may.
+        let client =
+            HuggingFaceFileSystem::client(COMMIT_TIMEOUT).map_err(|error| repository.error(describe(error)))?;
+        let mut attempt = 0;
+        loop {
+            let error = match repository.runtime.block_on(async { Ok(self.send(&client, &url, &body).await) })? {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+
+            // The Hub rejects a commit if the branch has moved. If an earlier attempt failed without a clear answer,
+            // our own commit could have moved it.
+            let conflict = matches!(error.status, Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED));
+            if conflict && attempt == 0 {
+                return Err(FileSystemError::Conflict { path: repository.name.clone() });
+            }
+            if !conflict && error.delay.is_none() {
+                return Err(error.source);
+            }
+
+            // The new branch of a pull request has an unknown name, so there is no safe way to try again.
+            if opens_pull_request && error.status != Some(StatusCode::TOO_MANY_REQUESTS) {
+                return Err(FileSystemError::Recovery {
+                    source: Box::new(error.source),
+                    recovery: Box::new(repository.error("the Hub may already have opened a pull request")),
+                });
+            }
+
+            attempt += 1;
+            let retry =
+                if conflict { Ok(()) } else { repository.runtime.block_on(repository.wait(error, attempt, context)) };
+            match self.find(&parent, &changes) {
+                Ok(Some(commit)) => {
+                    repository.advance(commit, None);
+                    return Ok(());
+                }
+                Ok(None) if conflict => return Err(FileSystemError::Conflict { path: repository.name.clone() }),
+                Ok(None) => retry?,
+                Err(error) => return retry.and(Err(error)),
+            }
+        }
+    }
+
+    /// Makes one attempt to create the commit and lets the file system read from it.
+    async fn send(&self, client: &Client, url: &Url, body: &[u8]) -> Result<(), RequestError> {
+        /// Response of the Hub.
+        #[derive(Deserialize)]
+        struct CommitResponse {
+            /// Hash of the commit.
+            #[serde(rename = "commitOid")]
+            commit: String,
+
+            /// Address of the new pull request, if any.
+            #[serde(rename = "pullRequestUrl")]
+            pull_request: Option<String>,
+        }
+
+        let mut request = Request::new(Method::POST, url.clone());
+        request.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
+        *request.body_mut() = Some(body.to_vec().into());
+        let response = self.repository.send(client, &self.repository.name, request).await?;
+        let CommitResponse { commit, pull_request } = self.repository.json(response).await?;
+        self.repository.advance(commit, pull_request);
+        Ok(())
+    }
+
+    /// Checks whether the branch has all the changes after a commit request without a clear answer. Returns its latest
+    /// commit if it does and [`None`] if the branch is still at `parent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSystemError::Conflict`] if the branch has moved without these changes.
+    fn find(&self, parent: &str, changes: &HuggingFaceCommitChanges) -> Result<Option<String>, FileSystemError> {
+        /// File in the repository.
+        #[derive(Deserialize)]
+        struct Entry {
+            /// Path within the repository.
+            path: String,
+
+            /// Hash that Git computes from the contents.
+            oid: String,
+
+            /// Information about a file in the content store.
+            lfs: Option<Upload>,
+        }
+
+        /// File in the content store.
+        #[derive(Deserialize)]
+        struct Upload {
+            /// SHA-256 digest of the file.
+            oid: String,
+        }
+
+        let repository = &self.repository;
+        repository.runtime.block_on(async {
+            let commit = repository.load_revision(&repository.branch()).await?.commit;
+            if commit == parent {
+                return Ok(None);
+            }
+
+            let url = repository.address(["api", repository.kind], ["paths-info", &commit]);
+            let paths = changes.changes.keys().collect::<Vec<_>>();
+            let (_, entries) = repository.request::<Vec<Entry>>(&url, Some(&json!({ "paths": paths }))).await?;
+            let entries = entries.into_iter().map(|entry| (entry.path.clone(), entry)).collect::<BTreeMap<_, _>>();
+            let complete = changes.changes.iter().all(|(path, change)| match (change, entries.get(path)) {
+                (HuggingFaceFileChange::Write(bytes) | HuggingFaceFileChange::Inline(bytes), Some(entry)) => {
+                    let header = format!("blob {}\0", bytes.len());
+                    entry.oid == hex::encode(Sha1::new().chain_update(header).chain_update(bytes).finalize())
+                }
+                (HuggingFaceFileChange::Upload { digest, .. }, Some(entry)) => {
+                    entry.lfs.as_ref().is_some_and(|upload| upload.oid == *digest)
+                }
+                (HuggingFaceFileChange::Remove, entry) => entry.is_none(),
+                _ => false,
+            });
+            if complete { Ok(Some(commit)) } else { Err(FileSystemError::Conflict { path: repository.name.clone() }) }
+        })
+    }
+
+    /// Asks the Hub where the files in memory belong and uploads those that do not fit into the commit request.
+    fn classify(&self, changes: &mut HuggingFaceCommitChanges) -> Result<(), FileSystemError> {
+        if changes.failure.is_none() {
+            changes.failure = self.upload_pending(changes).err();
+        }
+        changes.failure.clone().map_or(Ok(()), Err)
+    }
+
+    /// Implements [`Self::classify`]. Files can lose their contents after a failure.
+    fn upload_pending(&self, changes: &mut HuggingFaceCommitChanges) -> Result<(), FileSystemError> {
+        /// Response of the Hub.
+        #[derive(Deserialize)]
+        struct Response {
+            /// Decision for each file.
+            files: Vec<Decision>,
+        }
+
+        /// How to upload a file.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Decision {
+            /// Path within the repository.
+            path: String,
+
+            /// Either `regular` or `lfs`. The latter stands for the content store.
+            upload_mode: String,
+        }
+
+        // The Hub does not accept empty files in its content store.
+        let repository = &self.repository;
+        let mut files = Vec::new();
+        for (path, change) in &mut changes.changes {
+            match change {
+                HuggingFaceFileChange::Write(bytes) if bytes.is_empty() => {
+                    *change = HuggingFaceFileChange::Inline(Vec::new())
+                }
+                HuggingFaceFileChange::Write(bytes) => {
+                    let sample = STANDARD.encode(&bytes[..bytes.len().min(SAMPLE_SIZE)]);
+                    files.push(json!({ "path": path, "size": bytes.len(), "sample": sample }));
+                }
+                _ => {}
+            }
+        }
+
+        let (url, _) = self.address("preupload");
+        let mut uploads = Vec::new();
+        for files in files.chunks(FILES_PER_REQUEST) {
+            let body = json!({ "files": files });
+            let (_, response) = repository.runtime.block_on(repository.request::<Response>(&url, Some(&body)))?;
+            for Decision { path, upload_mode } in response.files {
+                let Some(change) = changes.changes.get_mut(&path) else { continue };
+                let HuggingFaceFileChange::Write(bytes) = change else { continue };
+                let bytes = mem::take(bytes);
+                if upload_mode == "lfs" {
+                    uploads.push((path, bytes));
+                } else {
+                    *change = HuggingFaceFileChange::Inline(bytes);
+                }
+            }
+        }
+        if uploads.is_empty() {
+            return Ok(());
+        }
+
+        let commit = self.uploads()?;
+        let error = |error| self.upload_error(error);
+        repository.runtime.block_on(async {
+            let mut handles = Vec::with_capacity(uploads.len());
+            for (path, bytes) in uploads {
+                handles.push((path, commit.upload_bytes(bytes, Sha256Policy::Compute, None).await.map_err(error)?));
+            }
+            for (path, handle) in handles {
+                changes
+                    .changes
+                    .insert(path, HuggingFaceFileChange::upload(handle.finalize_ingestion().await.map_err(error)?));
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns the connection to the content store and opens it if necessary.
+    fn uploads(&self) -> Result<XetUploadCommit, FileSystemError> {
+        let mut uploads = self.uploads.lock().unwrap();
+        if let Some(uploads) = &*uploads {
+            return Ok(uploads.commit.clone());
+        }
+
+        let directory = tempfile::tempdir().map_err(|error| self.repository.error(error))?;
+        let config = XetConfig::builder_from_env().telemetry_enabled(false).build();
+        let session = XetSessionBuilder::new_with_config(config).with_cache_dir(directory.path()).build();
+
+        // The Hub returns the address of the content store along with a token for it, which expires after some time.
+        // Only the requests for new tokens contain the access token.
+        let headers = self.repository.token.iter().map(|token| (AUTHORIZATION, token.clone())).collect::<HeaderMap>();
+        let (url, _) = self.address("xet-write-token");
+        let builder =
+            session.and_then(|session| session.new_upload_commit()).map_err(|error| self.upload_error(error))?;
+        let commit = async { builder.with_token_refresh_url(url, headers).build().await };
+        let commit = async { commit.await.map_err(|error| self.upload_error(error)) };
+        let commit = self.repository.runtime.block_on(commit)?;
+        Ok(uploads.insert(XetUploads { commit, _directory: directory }).commit.clone())
+    }
+
+    /// Returns the address for an `action` that prepares or creates the commit, and whether the commit opens a pull
+    /// request.
+    fn address(&self, action: &str) -> (Url, bool) {
+        let repository = &self.repository;
+        let mut url = repository.address(["api", repository.kind], [action, &repository.branch()]);
+        let opens_pull_request = repository.opens_pull_request();
+        if opens_pull_request {
+            url.query_pairs_mut().append_pair("create_pr", "1");
+        }
+        (url, opens_pull_request)
+    }
+
+    /// Records the `change` of the file `name`.
+    fn insert(&self, name: String, change: HuggingFaceFileChange) -> Result<(), FileSystemError> {
+        let mut changes = self.lock();
+        changes.files.insert(name.clone(), change.size());
+        changes.changes.insert(name, change);
+        let pending = changes.changes.values().map(|change| match change {
+            HuggingFaceFileChange::Write(bytes) => bytes.len(),
+            _ => 0,
+        });
+        if pending.sum::<usize>() > MAXIMUM_PENDING_SIZE {
+            self.classify(&mut changes)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the name of a file that can be written to `path`.
+    fn writable_name(&self, path: &Path) -> Result<String, FileSystemError> {
+        let names = child_names(path)?;
+        let name = names.join("/");
+        let changes = self.lock();
+        if is_directory(&changes.files, &name) {
+            return Err(io_error(path, "a directory with this name exists"));
+        }
+        if (1..names.len()).any(|count| changes.files.contains_key(&names[..count].join("/"))) {
+            return Err(io_error(path, "the parent is not a directory"));
+        }
+        Ok(name)
+    }
+
+    /// Locks the changes.
+    fn lock(&self) -> MutexGuard<'_, HuggingFaceCommitChanges> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns a failure of the content store.
+    fn upload_error(&self, error: XetError) -> FileSystemError {
+        self.repository.error(format!("cannot upload files to the content store: {error}"))
+    }
+}
+
+impl Debug for HuggingFaceCommit {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HuggingFaceCommit")
+            .field("repository", &self.repository)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FileSystem for HuggingFaceCommit {
+    fn supports_atomic_renames(&self) -> bool {
+        false
+    }
+
+    fn maximum_extra_read_bytes(&self) -> usize {
+        self.repository.maximum_extra_read_bytes()
+    }
+
+    fn storage_location(&self, path: &Path) -> Result<StorageLocation, FileSystemError> {
+        self.repository.storage_location(path)
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, FileSystemError> {
+        let name = child_names(path)?.join("/");
+        let changes = self.lock();
+        Ok(changes.files.contains_key(&name) || is_directory(&changes.files, &name))
+    }
+
+    fn is_directory(&self, path: &Path) -> Result<bool, FileSystemError> {
+        let name = child_names(path)?.join("/");
+        Ok(is_directory(&self.lock().files, &name))
+    }
+
+    fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, FileSystemError> {
+        list_files(&self.lock().files, path, mode)
+    }
+
+    fn create_directory(&self, path: &Path) -> Result<(), FileSystemError> {
+        child_names(path).map(drop)
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), FileSystemError> {
+        let name = child_names(path)?.join("/");
+        let mut changes = self.lock();
+        let names = if changes.files.contains_key(&name) {
+            vec![name]
+        } else {
+            let prefix = if name.is_empty() { name.clone() } else { format!("{name}/") };
+            descendants(&changes.files, &name).map(|(child, _)| format!("{prefix}{child}")).collect()
+        };
+        if names.is_empty() {
+            return Err(io_error(path, "no such file or directory"));
+        }
+
+        for name in names {
+            changes.files.remove(&name);
+            if self.base.files.contains_key(&name) {
+                changes.changes.insert(name, HuggingFaceFileChange::Remove);
+            } else {
+                changes.changes.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FileSystemError> {
+        self.repository.rename(from, to)
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>, FileSystemError> {
+        self.read_range(path, 0..self.size(path)?)
+    }
+
+    fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, FileSystemError> {
+        let mut bytes = read_buffer(path.display(), validate_range(path, &range)?)?;
+        self.read_range_into(path, range.start, &mut bytes, &TransferContext::default())?;
+        Ok(bytes)
+    }
+
+    fn read_range_into(
+        &self,
+        path: &Path,
+        offset: u64,
+        buffer: &mut [u8],
+        context: &TransferContext,
+    ) -> Result<(), FileSystemError> {
+        let range = buffer_range(path, offset, buffer.len())?;
+        self.read_ranges_into(path, &mut iter::once(range), buffer, context)
+    }
+
+    fn read_ranges_into(
+        &self,
+        path: &Path,
+        ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
+        buffer: &mut [u8],
+        context: &TransferContext,
+    ) -> Result<(), FileSystemError> {
+        let name = child_names(path)?.join("/");
+        let changes = self.lock();
+        match changes.changes.get(&name) {
+            None => {
+                drop(changes);
+                self.repository.read_ranges_into(path, ranges, buffer, context)
+            }
+            Some(HuggingFaceFileChange::Write(contents) | HuggingFaceFileChange::Inline(contents)) => {
+                read_ranges(path, ranges, buffer).try_for_each(|request| {
+                    let (range, bytes) = request?;
+                    let source = contents.get(range.start as usize..range.end as usize);
+                    bytes.copy_from_slice(source.ok_or_else(|| {
+                        let size = contents.len();
+                        io_error(path, format!("byte range {range:?} exceeds the file size of {size} bytes"))
+                    })?);
+                    Ok(())
+                })
+            }
+            Some(HuggingFaceFileChange::Upload { .. }) => Err(FileSystemError::Unsupported {
+                path: path.display().to_string(),
+                message: "a large file cannot be read before its commit".to_string(),
+            }),
+            Some(HuggingFaceFileChange::Remove) => Err(io_error(path, "no such file")),
+        }
+    }
+
+    fn size(&self, path: &Path) -> Result<u64, FileSystemError> {
+        let name = child_names(path)?.join("/");
+        self.lock().files.get(&name).copied().ok_or_else(|| io_error(path, "no such file"))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8], context: &TransferContext) -> Result<(), FileSystemError> {
+        let mut writer = Box::new(HuggingFaceFileWriter::new(self, path, false, context)?);
+        writer.append(bytes)?;
+        writer.finish()
+    }
+
+    fn writer(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn FileWriter>, FileSystemError> {
+        Ok(Box::new(HuggingFaceFileWriter::new(self, path, false, context)?))
+    }
+}
+
+/// Changes of a [`HuggingFaceCommit`].
+struct HuggingFaceCommitChanges {
+    /// Size of each file in the repository after the commit.
+    files: BTreeMap<String, u64>,
+
+    /// Change of each path. This does not include files that were created and then removed.
+    changes: BTreeMap<String, HuggingFaceFileChange>,
+
+    /// First failed upload. The commit would be incomplete, so nothing can publish it anymore.
+    failure: Option<FileSystemError>,
+}
+
+/// Change of one file.
+enum HuggingFaceFileChange {
+    /// Write these bytes. The Hub has not decided yet where they belong.
+    Write(Vec<u8>),
+
+    /// Write these bytes as part of the commit request.
+    Inline(Vec<u8>),
+
+    /// Refer to a file in the content store.
+    Upload {
+        /// SHA-256 digest of the file in hexadecimal.
+        digest: String,
+
+        /// Size in bytes.
+        size: u64,
+    },
+
+    /// Remove the file.
+    Remove,
+}
+
+impl HuggingFaceFileChange {
+    /// Returns the change for a file that is now in the content store.
+    fn upload(metadata: XetFileMetadata) -> Self {
+        let file = metadata.xet_info;
+        Self::Upload { digest: file.sha256.unwrap_or_default(), size: file.file_size.unwrap_or_default() }
+    }
+
+    /// Returns the size of the file after the commit.
+    fn size(&self) -> u64 {
+        match self {
+            Self::Write(bytes) | Self::Inline(bytes) => bytes.len() as u64,
+            Self::Upload { size, .. } => *size,
+            Self::Remove => 0,
+        }
+    }
+
+    /// Returns the operation on the file at `path` that a commit request contains.
+    fn operation(&self, path: &str) -> Value {
+        match self {
+            Self::Write(bytes) | Self::Inline(bytes) => {
+                let value = json!({ "path": path, "content": STANDARD.encode(bytes), "encoding": "base64" });
+                json!({ "key": "file", "value": value })
+            }
+            Self::Upload { digest, size } => {
+                json!({ "key": "lfsFile", "value": { "path": path, "algo": "sha256", "oid": digest, "size": size } })
+            }
+            Self::Remove => json!({ "key": "deletedFile", "value": { "path": path } }),
+        }
+    }
+}
+
+/// Connection to the content store of the Hub.
+struct XetUploads {
+    /// Group of uploads. The content store only keeps them once the whole group is complete.
+    commit: XetUploadCommit,
+
+    /// Temporary files of the client. They describe the uploaded chunks but do not contain them.
+    _directory: TempDir,
+}
+
+impl Drop for XetUploads {
+    fn drop(&mut self) {
+        // This has no effect on a complete group.
+        drop(self.commit.abort());
+    }
+}
+
+/// Streams one file of a [`HuggingFaceCommit`]. A file that does not fit into the buffer goes to the content store in
+/// parts.
+struct HuggingFaceFileWriter {
+    /// Commit that receives the file.
+    commit: HuggingFaceCommit,
+
+    /// Path within the repository.
+    name: String,
+
+    /// Operation that the file belongs to.
+    context: TransferContext,
+
+    /// Bytes that have not been uploaded yet.
+    bytes: Vec<u8>,
+
+    /// Upload of the file once it does not fit into the buffer.
+    upload: Option<XetStreamUpload>,
+
+    /// First failure, which prevents a later write or [`FileWriter::finish`] from completing the file.
+    failure: Option<FileSystemError>,
+
+    /// Whether the file is the only change of the commit, which [`FileWriter::finish`] then publishes.
+    publish: bool,
+}
+
+impl HuggingFaceFileWriter {
+    /// Starts to write the file at `path`. Set `publish` to `true` if it is the only change of the commit.
+    fn new(
+        commit: &HuggingFaceCommit,
+        path: &Path,
+        publish: bool,
+        context: &TransferContext,
+    ) -> Result<Self, FileSystemError> {
+        Ok(Self {
+            commit: commit.clone(),
+            name: commit.writable_name(path)?,
+            context: context.clone(),
+            bytes: Vec::new(),
+            upload: None,
+            failure: None,
+            publish,
+        })
+    }
+
+    /// Adds `bytes` to the end of the file.
+    fn append(&mut self, mut bytes: &[u8]) -> Result<(), FileSystemError> {
+        while !bytes.is_empty() {
+            if self.bytes.len() == MAXIMUM_BUFFER_SIZE {
+                self.upload_buffer()?;
+            }
+            let count = bytes.len().min(MAXIMUM_BUFFER_SIZE - self.bytes.len());
+            self.bytes.extend_from_slice(&bytes[..count]);
+            bytes = &bytes[count..];
+        }
+        Ok(())
+    }
+
+    /// Sends the buffer to the content store and leaves it empty.
+    fn upload_buffer(&mut self) -> Result<(), FileSystemError> {
+        self.context.validate_not_canceled()?;
+        let bytes = mem::take(&mut self.bytes);
+        let commit = &self.commit;
+        let uploads = if self.upload.is_none() { Some(commit.uploads()?) } else { None };
+        let upload = &mut self.upload;
+        commit.repository.runtime.block_on(async {
+            let error = |error| commit.upload_error(error);
+            if let Some(uploads) = uploads {
+                *upload = Some(uploads.upload_stream(None, Sha256Policy::Compute).await.map_err(error)?);
+            }
+            upload.as_ref().unwrap().write(bytes).await.map_err(error)
+        })
+    }
+}
+
+impl Write for HuggingFaceFileWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.failure.is_none() {
+            self.failure = self.append(bytes).err();
+        }
+        self.failure.clone().map_or(Ok(bytes.len()), |error| Err(IoError::other(error)))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // Keep the last bytes, because a file that fits into the buffer does not need the content store.
+        Ok(())
+    }
+}
+
+impl FileWriter for HuggingFaceFileWriter {
+    fn finish(mut self: Box<Self>) -> Result<(), FileSystemError> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+
+        self.context.validate_not_canceled()?;
+        if self.upload.is_some() {
+            self.upload_buffer()?;
+        }
+        let change = match self.upload.take() {
+            Some(upload) => {
+                let metadata = async { upload.finish().await.map_err(|error| self.commit.upload_error(error)) };
+                HuggingFaceFileChange::upload(self.commit.repository.runtime.block_on(metadata)?)
+            }
+            None => HuggingFaceFileChange::Write(mem::take(&mut self.bytes)),
+        };
+        self.commit.insert(mem::take(&mut self.name), change)?;
+        if self.publish { self.commit.publish(None, &self.context) } else { Ok(()) }
+    }
+}
+
+impl Drop for HuggingFaceFileWriter {
+    fn drop(&mut self) {
+        // The commit fails if it contains an incomplete upload.
+        if let Some(upload) = self.upload.take() {
+            upload.abort();
+        }
+    }
+}
+
+/// [`Publication`] that creates one commit.
+struct HuggingFacePublication {
+    /// Commit that collects the files.
+    commit: HuggingFaceCommit,
+
+    /// Published directory on the file system of the commit.
+    directory: FileSystemPath,
+
+    /// Operation that the publication belongs to.
+    context: TransferContext,
+}
+
+impl HuggingFacePublication {
+    /// Starts a publication of the directory at `path`, whose files `commit` collects.
+    fn new(commit: HuggingFaceCommit, path: &Path, context: &TransferContext) -> Self {
+        let directory = FileSystemPath::new(Arc::new(commit.clone()), path).with_context(context);
+        Self { commit, directory, context: context.clone() }
+    }
+}
+
+impl Publication for HuggingFacePublication {
+    fn directory(&self) -> &FileSystemPath {
+        &self.directory
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), FileSystemError> {
+        self.commit.publish(None, &self.context)
+    }
+
+    fn discard(self: Box<Self>) -> Result<(), FileSystemError> {
+        Ok(())
+    }
+}
+
+/// State of the revision that a [`HuggingFaceFileSystem`] reads. All fields are empty before the first operation.
+#[derive(Default)]
+struct Head {
+    /// Hash of the commit to read.
+    commit: Option<String>,
+
+    /// Contents of the repository at that commit. A new commit removes them until the next operation needs them.
+    snapshot: Option<Arc<Snapshot>>,
+
+    /// Branch of the pull request, which receives later commits.
+    branch: Option<String>,
+
+    /// Address of the pull request.
+    pull_request: Option<String>,
+}
+
+/// Response of the Hub to a request for a revision.
+#[derive(Deserialize)]
+struct Revision {
+    /// Hash of the commit.
+    #[serde(rename = "sha")]
+    commit: String,
+
+    /// Metadata of the model or dataset card, if any.
+    #[serde(rename = "cardData")]
+    card: Option<Value>,
 }
 
 /// Contents of a repository at one commit.
@@ -738,21 +1688,6 @@ struct Snapshot {
     /// Addresses of the files that were read last. Reading from them does not need a redirect. They are often signed
     /// and expire after some time, so they must not appear in errors or debug output.
     addresses: Mutex<LruCache<String, Url>>,
-}
-
-impl Snapshot {
-    /// Returns whether `name` is the root or a directory.
-    fn is_directory(&self, name: &str) -> bool {
-        name.is_empty() || self.descendants(name).next().is_some()
-    }
-
-    /// Returns the path of each file in the directory `name`, relative to that directory, along with its size.
-    fn descendants(&self, name: &str) -> impl Iterator<Item = (&str, u64)> {
-        let prefix = if name.is_empty() { String::new() } else { format!("{name}/") };
-        self.files
-            .range(prefix.clone()..)
-            .map_while(move |(path, size)| Some((path.strip_prefix(&prefix)?, *size)))
-    }
 }
 
 /// File in a [`Snapshot`].
@@ -772,13 +1707,16 @@ struct RequestError {
     /// Failure to report if there is no other attempt.
     source: FileSystemError,
 
+    /// Status of the response, or [`None`] if there was no complete response.
+    status: Option<StatusCode>,
+
     /// Shortest delay before another attempt, or [`None`] if it would fail as well.
     delay: Option<Duration>,
 }
 
 impl From<FileSystemError> for RequestError {
     fn from(source: FileSystemError) -> Self {
-        Self { source, delay: None }
+        Self { source, status: None, delay: None }
     }
 }
 
@@ -787,12 +1725,48 @@ fn io_error<M: ToString>(path: &Path, message: M) -> FileSystemError {
     FileSystemError::Io { path: path.display().to_string(), message: message.to_string() }
 }
 
-/// Returns the error for an attempt to change `path`.
-fn read_only_error(path: &Path) -> FileSystemError {
-    FileSystemError::Unsupported {
-        path: path.display().to_string(),
-        message: "files on the Hugging Face Hub are read-only".to_string(),
+/// Returns whether `name` is the root or a directory that contains some of the `files`.
+fn is_directory(files: &BTreeMap<String, u64>, name: &str) -> bool {
+    name.is_empty() || descendants(files, name).next().is_some()
+}
+
+/// Returns the path of each of the `files` in the directory `name`, relative to that directory, along with its size.
+fn descendants<'f>(files: &'f BTreeMap<String, u64>, name: &str) -> impl Iterator<Item = (&'f str, u64)> + use<'f> {
+    let prefix = if name.is_empty() { String::new() } else { format!("{name}/") };
+    files
+        .range(prefix.clone()..)
+        .map_while(move |(path, size)| Some((path.strip_prefix(&prefix)?, *size)))
+}
+
+/// Implements [`FileSystem::list`] for a repository with the given `files`.
+fn list_files(
+    files: &BTreeMap<String, u64>,
+    path: &Path,
+    mode: ListingMode,
+) -> Result<Vec<DirectoryEntry>, FileSystemError> {
+    let name = child_names(path)?.join("/");
+    if mode == ListingMode::Strict && !is_directory(files, &name) {
+        return Err(io_error(path, "no such directory"));
     }
+
+    // Git does not allow a file and a directory with the same name, so the children of each name are identical.
+    let mut children = descendants(files, &name)
+        .map(|(path, size)| match path.split_once('/') {
+            Some((directory, _)) => DirectoryEntry::new(directory, None),
+            None => DirectoryEntry::new(path, Some(size)),
+        })
+        .collect::<Vec<_>>();
+    children.sort_by(|left, right| left.name().cmp(right.name()));
+    children.dedup();
+    Ok(children)
+}
+
+/// Returns a request for the bytes in `range` of the resource at `url`.
+fn range_request(url: Url, range: &Range<u64>) -> Request {
+    let mut request = Request::new(Method::GET, url);
+    let range = HeaderValue::from_str(&format!("bytes={}-{}", range.start, range.end - 1));
+    request.headers_mut().insert(RANGE, range.unwrap());
+    request
 }
 
 /// Describes `error` and its causes without the address of the request, which can contain a signature.
@@ -827,16 +1801,15 @@ fn retry_delay(headers: &HeaderMap) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
     use pretty_assertions::assert_eq;
-    use serde_json::json;
+    use sha2::Sha256;
     use tokio::runtime::Builder;
-
-    use crate::filesystems::FileSystemPath;
 
     use super::*;
 
@@ -863,6 +1836,9 @@ mod tests {
 
         /// Value of the authorization header.
         token: Option<String>,
+
+        /// Contents of the request, which are empty unless it creates something.
+        body: Vec<u8>,
     }
 
     /// HTTP server on a port that the operating system chose. It runs until the test process ends.
@@ -887,7 +1863,8 @@ mod tests {
                     let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
                     thread::spawn(move || {
                         let mut stream = stream.unwrap();
-                        let lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                        let mut reader = BufReader::new(&stream);
+                        let lines = reader.by_ref().lines().map_while(Result::ok);
                         let lines = lines.take_while(|line| !line.is_empty()).collect::<Vec<_>>();
                         let Some(target) = lines.first().and_then(|line| line.split(' ').nth(1)) else { return };
                         let header = |name| lines.iter().find_map(|line| line.strip_prefix(name)).map(str::to_string);
@@ -895,8 +1872,11 @@ mod tests {
                             let (first, last) = range.split_once('-').unwrap();
                             (first.parse().unwrap(), last.parse().unwrap())
                         });
-                        let request =
-                            TestRequest { target: target.to_string(), range, token: header("authorization: ") };
+                        let length = header("content-length: ").map_or(0, |length| length.parse().unwrap());
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        let token = header("authorization: ");
+                        let request = TestRequest { target: target.to_string(), range, token, body };
                         log.lock().unwrap().push(request.clone());
                         stream.write_all(&handler(&request)).unwrap();
                     });
@@ -907,12 +1887,185 @@ mod tests {
 
         /// Returns the requests since the last call.
         fn take_requests(&self) -> Vec<TestRequest> {
-            std::mem::take(&mut *self.requests.lock().unwrap())
+            mem::take(&mut *self.requests.lock().unwrap())
         }
 
         /// Returns the paths and queries of the requests since the last call.
         fn take_targets(&self) -> Vec<String> {
             self.take_requests().into_iter().map(|request| request.target).collect()
+        }
+    }
+
+    /// What a [`TestRepository`] does with a request for a commit.
+    enum TestResponse {
+        /// Returns this status without creating the commit.
+        Status(&'static str),
+
+        /// Creates the commit but closes the connection without a response.
+        Lost,
+
+        /// Lets another process create a commit with an additional file first and closes the connection.
+        Overtaken,
+    }
+
+    /// Files of one commit. Those with a digest are in the content store.
+    type TestFiles = BTreeMap<String, (Vec<u8>, Option<String>)>;
+
+    /// Model repository `team/model` on a server that stands in for the Hub, along with a content store that accepts
+    /// all uploads. The Hub puts files whose names end in `.bin` into the content store.
+    struct TestRepository {
+        /// Server that stands in for the Hub.
+        hub: TestServer,
+
+        /// Server that stands in for the content store.
+        store: TestServer,
+
+        /// Files of all commits in the order of their creation.
+        commits: Arc<Mutex<Vec<TestFiles>>>,
+
+        /// Unusual responses to the next requests for a commit.
+        responses: Arc<Mutex<VecDeque<TestResponse>>>,
+    }
+
+    impl TestRepository {
+        /// Starts a repository with one commit.
+        fn new() -> Self {
+            Self::with_store(|request| match request.target.as_str() {
+                "/v1/shards" => response("200 OK", &[], br#"{"result":1}"#),
+                target if target.starts_with("/v1/xorbs/") => response("200 OK", &[], br#"{"was_inserted":true}"#),
+                _ => response("404 Not Found", &[], b""),
+            })
+        }
+
+        /// Starts a repository whose content store answers requests with `store`.
+        fn with_store<H: 'static + Fn(&TestRequest) -> Vec<u8> + Send + Sync>(store: H) -> Self {
+            let files = [("README.md", b"---".as_slice()), ("data/a.txt", b"a"), ("data/b.txt", b"b")];
+            let files = files.map(|(path, contents)| (path.to_string(), (contents.to_vec(), None)));
+            let commits = Arc::new(Mutex::new(vec![TestFiles::from(files)]));
+            let responses = Arc::new(Mutex::new(VecDeque::new()));
+            let store = TestServer::new(store);
+            let (state, planned, store_address) = (commits.clone(), responses.clone(), store.address.clone());
+            let hub = TestServer::new(move |request| {
+                let mut commits = state.lock().unwrap();
+                let path = request.target.split('?').next().unwrap();
+                let (action, rest) = match path.strip_prefix("/api/models/team/model/") {
+                    Some(rest) => rest.split_once('/').unwrap(),
+                    None => ("resolve", path.strip_prefix("/team/model/resolve/").unwrap()),
+                };
+                let files = |commits: &[TestFiles]| {
+                    let index = usize::from_str_radix(rest.split('/').next().unwrap(), 16).unwrap();
+                    commits[index].clone()
+                };
+                let entry = |(path, (contents, digest)): (&String, &(Vec<u8>, Option<String>))| {
+                    let header = format!("blob {}\0", contents.len());
+                    let oid = hex::encode(Sha1::new().chain_update(header).chain_update(contents).finalize());
+                    let lfs = digest.as_ref().map(|digest| json!({ "oid": digest }));
+                    json!({ "type": "file", "path": path, "size": contents.len(), "oid": oid, "lfs": lfs })
+                };
+                let body = match action {
+                    "revision" => json!({ "sha": format!("{:040x}", commits.len() - 1) }),
+                    "tree" => files(&commits).iter().map(entry).collect(),
+                    "paths-info" => {
+                        let body = serde_json::from_slice::<Value>(&request.body).unwrap();
+                        let paths = body["paths"].as_array().unwrap();
+                        files(&commits).iter().filter(|(path, _)| paths.contains(&json!(path))).map(entry).collect()
+                    }
+                    "preupload" => {
+                        let body = serde_json::from_slice::<Value>(&request.body).unwrap();
+                        let files = body["files"].as_array().unwrap().iter().map(|file| {
+                            let path = file["path"].as_str().unwrap();
+                            let upload_mode = if path.ends_with(".bin") { "lfs" } else { "regular" };
+                            json!({ "path": path, "uploadMode": upload_mode })
+                        });
+                        json!({ "files": files.collect::<Vec<_>>() })
+                    }
+                    "xet-write-token" => {
+                        json!({ "accessToken": "temporary", "exp": 4_000_000_000_u64, "casUrl": store_address })
+                    }
+                    "commit" => {
+                        let planned = planned.lock().unwrap().pop_front();
+                        match planned {
+                            Some(TestResponse::Status(status)) => return response(status, &[], b""),
+                            Some(TestResponse::Overtaken) => {
+                                let mut files = commits.last().unwrap().clone();
+                                files.insert("other.txt".to_string(), (b"other".to_vec(), None));
+                                commits.push(files);
+                                return Vec::new();
+                            }
+                            _ => {}
+                        }
+                        let lines = request.body.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
+                        let lines = lines.map(|line| serde_json::from_slice::<Value>(line).unwrap());
+                        let mut files = commits.last().unwrap().clone();
+                        for line in lines {
+                            let value = &line["value"];
+                            let text = |name: &str| value[name].as_str().unwrap().to_string();
+                            match line["key"].as_str().unwrap() {
+                                "header" if text("parentCommit") != format!("{:040x}", commits.len() - 1) => {
+                                    return response("412 Precondition Failed", &[], b"");
+                                }
+                                "header" => {}
+                                "file" => {
+                                    files.insert(text("path"), (STANDARD.decode(text("content")).unwrap(), None));
+                                }
+                                "lfsFile" => {
+                                    let contents = vec![0; value["size"].as_u64().unwrap() as usize];
+                                    files.insert(text("path"), (contents, Some(text("oid"))));
+                                }
+                                _ => drop(files.remove(&text("path")).unwrap()),
+                            }
+                        }
+                        commits.push(files);
+                        if matches!(planned, Some(TestResponse::Lost)) {
+                            return Vec::new();
+                        }
+                        let pull_request = request.target.ends_with("?create_pr=1");
+                        let pull_request = pull_request.then_some("https://huggingface.co/team/model/discussions/7");
+                        json!({ "commitOid": format!("{:040x}", commits.len() - 1), "pullRequestUrl": pull_request })
+                    }
+                    _ => {
+                        let (_, path) = rest.split_once('/').unwrap();
+                        let (first, last) = request.range.unwrap();
+                        let contents = &files(&commits)[path].0;
+                        return response("206 Partial Content", &[], &contents[first..=last]);
+                    }
+                };
+                response("200 OK", &[], body.to_string().as_bytes())
+            });
+            Self { hub, store, commits, responses }
+        }
+
+        /// Opens the `main` branch of the repository.
+        fn filesystem(&self) -> HuggingFaceFileSystem {
+            let filesystem = HuggingFaceFileSystem::model("team/model").unwrap();
+            let mut filesystem = filesystem.with_endpoint(&self.hub.address).unwrap();
+            filesystem.retry_delay = Duration::from_millis(1);
+            filesystem
+        }
+
+        /// Returns the hash of the commit at `index`.
+        fn commit(&self, index: usize) -> String {
+            format!("{index:040x}")
+        }
+
+        /// Returns the files of all commits.
+        fn commits(&self) -> Vec<TestFiles> {
+            self.commits.lock().unwrap().clone()
+        }
+
+        /// Answers the next requests for a commit with `responses`.
+        fn respond<const N: usize>(&self, responses: [TestResponse; N]) {
+            self.responses.lock().unwrap().extend(responses);
+        }
+
+        /// Returns the bodies of the requests for a commit since the last call that takes requests.
+        fn take_commit_requests(&self) -> Vec<Vec<Value>> {
+            let requests = self.hub.take_requests().into_iter().filter(|request| request.target.contains("/commit/"));
+            let lines = |request: TestRequest| {
+                let lines = request.body.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
+                lines.map(|line| serde_json::from_slice(line).unwrap()).collect()
+            };
+            requests.map(lines).collect()
         }
     }
 
@@ -977,7 +2130,8 @@ mod tests {
         assert_eq!(
             format!("{filesystem:?}"),
             "HuggingFaceFileSystem { endpoint: \"https://huggingface.co/\", kind: \"models\", \
-             name: \"openai/gpt-oss-20b\", revision: \"main\", token: None, concurrency: 8, \
+             name: \"openai/gpt-oss-20b\", revision: \"main\", token: None, \
+             message: \"Update files using Ryft\", pull_request: false, concurrency: 8, \
              maximum_extra_read_bytes: 0 }",
         );
         assert_eq!(
@@ -1039,7 +2193,7 @@ mod tests {
             Err(FileSystemError::Io {
                 path: "data/train/0.jsonl".to_string(),
                 message: "the server returned the status 403 Forbidden. The repository does not exist or requires an \
-                          access token with permission to read it"
+                          access token with more permissions"
                     .to_string(),
             }),
         );
@@ -1100,6 +2254,40 @@ mod tests {
             }
         });
         assert_eq!(hub.take_requests().len(), 4);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_create_repository() {
+        let hub = TestServer::new(|request| {
+            let body = serde_json::from_slice::<Value>(&request.body).unwrap();
+            match body["name"].as_str().unwrap() {
+                "new" => response("200 OK", &[], b"{}"),
+                "existing" => response("409 Conflict", &[], b""),
+                _ => response("503 Service Unavailable", &[], b""),
+            }
+        });
+        let create = |name: &str, visibility| {
+            let filesystem = HuggingFaceFileSystem::model(name).unwrap().with_endpoint(&hub.address).unwrap();
+            filesystem.create_repository(visibility)
+        };
+        assert_eq!(create("team/new", RepositoryVisibility::default()), Ok(()));
+        assert_eq!(create("new", RepositoryVisibility::Public), Ok(()));
+        let requests = hub.take_requests();
+        assert_eq!(requests[0].target, "/api/repos/create");
+        let bodies = requests.iter().map(|request| serde_json::from_slice(&request.body).unwrap());
+        assert_eq!(
+            bodies.collect::<Vec<Value>>(),
+            [
+                json!({ "type": "model", "organization": "team", "name": "new", "private": true }),
+                json!({ "type": "model", "name": "new", "private": false }),
+            ],
+        );
+
+        // A second attempt could not tell whether the first one created the repository.
+        let error = FileSystemError::Conflict { path: "team/existing".to_string() };
+        assert_eq!(create("team/existing", RepositoryVisibility::Private), Err(error));
+        assert!(matches!(create("team/broken", RepositoryVisibility::Private), Err(FileSystemError::Io { .. })));
+        assert_eq!(hub.take_requests().len(), 2);
     }
 
     #[test]
@@ -1223,22 +2411,108 @@ mod tests {
     }
 
     #[test]
-    fn test_hugging_face_file_system_write() {
-        // None of these functions sends a request.
+    fn test_hugging_face_file_system_rename() {
         let filesystem = HuggingFaceFileSystem::dataset("team/data").unwrap();
         assert!(!filesystem.supports_atomic_renames());
-        let path = FileSystemPath::new(Arc::new(filesystem), "file");
+        assert!(filesystem.supports_publications());
+        assert_eq!(
+            filesystem.rename(Path::new("file"), Path::new("other")),
+            Err(FileSystemError::Unsupported {
+                path: "file".to_string(),
+                message: "files on the Hugging Face Hub cannot be renamed".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_remove() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        assert_eq!(filesystem.remove(Path::new("data")), Ok(()));
+        assert_eq!(filesystem.files(), Ok(vec!["README.md".to_string()]));
+        assert_eq!(
+            filesystem.remove(Path::new("data")),
+            Err(FileSystemError::Io { path: "data".to_string(), message: "no such file or directory".to_string() }),
+        );
+        assert_eq!(hub.commits().len(), 2);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_write() {
+        // Clones read from the new commit, but another file system keeps its own.
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        let (clone, other) = (filesystem.clone(), hub.filesystem());
+        assert_eq!(other.commit(), Ok(hub.commit(0)));
+        assert_eq!(filesystem.write(Path::new("README.md"), b"new", &TransferContext::default()), Ok(()));
+        assert_eq!(clone.commit(), Ok(hub.commit(1)));
+        assert_eq!(clone.read(Path::new("README.md")), Ok(b"new".to_vec()));
+        assert_eq!(other.read(Path::new("README.md")), Ok(b"---".to_vec()));
+
+        // The other file system does not know the current commit.
+        let error = FileSystemError::Conflict { path: "team/model".to_string() };
+        assert_eq!(other.write(Path::new("README.md"), b"other", &TransferContext::default()), Err(error));
+
+        // Clones can write at the same time.
+        thread::scope(|scope| {
+            for index in 0..4 {
+                let clone = &clone;
+                scope.spawn(move || {
+                    let path = format!("{index}.txt");
+                    assert_eq!(clone.write(Path::new(&path), b"text", &TransferContext::default()), Ok(()));
+                });
+            }
+        });
+        assert_eq!(hub.commits().len(), 6);
+        assert_eq!(filesystem.files().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_write_commit_revision() {
+        // This does not need a request.
+        let filesystem = HuggingFaceFileSystem::dataset("team/data").unwrap().with_revision(COMMIT);
         let error = FileSystemError::Unsupported {
             path: "file".to_string(),
-            message: "files on the Hugging Face Hub are read-only".to_string(),
+            message: "the revision is a commit, which never changes. Use a branch instead".to_string(),
         };
+        let path = FileSystemPath::new(Arc::new(filesystem), "file");
         assert_eq!(path.write(b"data"), Err(error.clone()));
-        assert_eq!(path.writer().map(drop), Err(error.clone()));
-        assert_eq!(path.create_directory(), Err(error.clone()));
         assert_eq!(path.remove(), Err(error.clone()));
-        assert_eq!(path.rename(&path.join("other")), Err(error));
-        assert!(matches!(path.compare_and_swap(None, b""), Err(FileSystemError::Unsupported { .. })));
-        assert!(matches!(path.shared_writer().map(drop), Err(FileSystemError::Unsupported { .. })));
+        assert_eq!(path.publication().map(drop), Err(error));
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_compare_and_swap() {
+        let hub = TestRepository::new();
+        let (first, second) = (hub.filesystem(), hub.filesystem());
+        let path = Path::new("latest");
+        let conflict = |path: &str| Err(FileSystemError::Conflict { path: path.to_string() });
+        assert_eq!(second.commit(), Ok(hub.commit(0)));
+        assert_eq!(first.compare_and_swap(path, Some(b"0"), b"1"), conflict("latest"));
+        assert_eq!(first.compare_and_swap(path, None, b"1"), Ok(()));
+        assert_eq!(first.compare_and_swap(path, None, b"2"), conflict("latest"));
+        assert_eq!(first.compare_and_swap(path, Some(b"1"), b"2"), Ok(()));
+        assert_eq!(first.read(path), Ok(b"2".to_vec()));
+
+        // Another process only finds out from the Hub that the file exists by now.
+        assert_eq!(second.compare_and_swap(path, None, b"3"), conflict("team/model"));
+        assert_eq!(hub.commits().len(), 3);
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_writer() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        let mut writer = filesystem.writer(Path::new("notes.txt"), &TransferContext::default()).unwrap();
+        writer.write_all(b"first ").unwrap();
+        writer.write_all(b"second").unwrap();
+        assert_eq!(hub.commits().len(), 1);
+        assert_eq!(writer.finish(), Ok(()));
+        assert_eq!(filesystem.read(Path::new("notes.txt")), Ok(b"first second".to_vec()));
+
+        // There is no commit without `finish`.
+        drop(filesystem.writer(Path::new("other.txt"), &TransferContext::default()).unwrap());
+        assert_eq!(hub.commits().len(), 2);
     }
 
     #[test]
@@ -1394,6 +2668,253 @@ mod tests {
         let file = root.join("main/test-00000-of-00001.parquet");
         assert_eq!(file.read_range(0..4), Ok(b"PAR1".to_vec()));
         assert_eq!(file.read_range(file.size().unwrap() - 4..file.size().unwrap()), Ok(b"PAR1".to_vec()));
+    }
+
+    #[test]
+    fn test_hugging_face_commit_publish() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem().with_commit_message("Upload the model");
+        let root = FileSystemPath::new(Arc::new(filesystem), "");
+        let publication = root.join("data").publication().unwrap();
+        let directory = publication.directory();
+        directory.join("a.txt").write(b"new").unwrap();
+        directory.join("b.txt").remove().unwrap();
+        directory.join("weights.bin").write(b"0123").unwrap();
+        directory.join("temporary").write(b"").unwrap();
+        directory.join("temporary").remove().unwrap();
+        directory.join("empty.bin").write(b"").unwrap();
+
+        // Only the publication shows the changes, and the Hub does not know about them.
+        assert_eq!(directory.list(), Ok(["a.txt", "empty.bin", "weights.bin"].map(str::to_string).to_vec()));
+        assert_eq!(directory.join("a.txt").read(), Ok(b"new".to_vec()));
+        assert_eq!(directory.join("weights.bin").read_range(1..3), Ok(b"12".to_vec()));
+        assert_eq!(root.join("data").list(), Ok(["a.txt", "b.txt"].map(str::to_string).to_vec()));
+        assert!(
+            hub.hub
+                .take_targets()
+                .iter()
+                .all(|target| target.contains("/revision/") || target.contains("/tree/"))
+        );
+
+        assert_eq!(publication.finish(), Ok(()));
+        assert_eq!(
+            hub.take_commit_requests(),
+            [[
+                json!({
+                    "key": "header",
+                    "value": { "summary": "Upload the model", "description": "", "parentCommit": hub.commit(0) },
+                }),
+                json!({ "key": "file", "value": { "path": "data/a.txt", "content": "bmV3", "encoding": "base64" } }),
+                json!({ "key": "deletedFile", "value": { "path": "data/b.txt" } }),
+                json!({ "key": "file", "value": { "path": "data/empty.bin", "content": "", "encoding": "base64" } }),
+                json!({
+                    "key": "lfsFile",
+                    "value": {
+                        "path": "data/weights.bin",
+                        "algo": "sha256",
+                        "oid": hex::encode(Sha256::digest(b"0123")),
+                        "size": 4,
+                    },
+                }),
+            ]],
+        );
+        assert_eq!(root.join("data").list(), Ok(["a.txt", "empty.bin", "weights.bin"].map(str::to_string).to_vec()));
+        assert_eq!(root.join("data/a.txt").read(), Ok(b"new".to_vec()));
+
+        // Without changes, there is no commit.
+        assert_eq!(root.publication().unwrap().finish(), Ok(()));
+        let publication = root.publication().unwrap();
+        publication.directory().join("discarded").write(b"").unwrap();
+        assert_eq!(publication.discard(), Ok(()));
+        assert_eq!(hub.commits().len(), 2);
+    }
+
+    #[test]
+    fn test_hugging_face_commit_publish_conflict() {
+        let hub = TestRepository::new();
+        let root = FileSystemPath::new(Arc::new(hub.filesystem()), "");
+        let publication = root.publication().unwrap();
+        publication.directory().join("a.txt").write(b"a").unwrap();
+        hub.filesystem().write(Path::new("b.txt"), b"b", &TransferContext::default()).unwrap();
+        assert_eq!(publication.finish(), Err(FileSystemError::Conflict { path: "team/model".to_string() }));
+        assert_eq!(hub.commits().len(), 2);
+    }
+
+    #[test]
+    fn test_hugging_face_commit_publish_retries() {
+        // Send the request again only if the first one has not created the commit.
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        let publish = |contents: &[u8]| {
+            let publication = FileSystemPath::new(Arc::new(filesystem.clone()), "").publication().unwrap();
+            publication.directory().join("a.txt").write(contents).unwrap();
+            publication.directory().join("a.bin").write(contents).unwrap();
+            if publication.directory().join("README.md").exists().unwrap() {
+                publication.directory().join("README.md").remove().unwrap();
+            }
+            publication.finish()
+        };
+        hub.respond([TestResponse::Status("503 Service Unavailable"), TestResponse::Lost]);
+        assert_eq!(publish(b"first"), Ok(()));
+        assert_eq!(hub.take_commit_requests().len(), 2);
+        assert_eq!(hub.commits().len(), 2);
+        assert_eq!(filesystem.commit(), Ok(hub.commit(1)));
+
+        // Another process can create a commit in the meantime.
+        hub.respond([TestResponse::Overtaken]);
+        let conflict = FileSystemError::Conflict { path: "team/model".to_string() };
+        assert_eq!(publish(b"second"), Err(conflict));
+        assert_eq!(hub.take_commit_requests().len(), 1);
+        assert_eq!(hub.commits().len(), 3);
+    }
+
+    #[test]
+    fn test_hugging_face_commit_publish_failure() {
+        // The Hub rejects the commit for another reason or never answers.
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem();
+        let write = || filesystem.write(Path::new("a.txt"), b"a", &TransferContext::default());
+        let error = |status: &str| {
+            let message = format!("the server returned the status {status}");
+            Err(FileSystemError::Io { path: "team/model".to_string(), message })
+        };
+        hub.respond([TestResponse::Status("400 Bad Request")]);
+        assert_eq!(write(), error("400 Bad Request"));
+        assert_eq!(hub.take_commit_requests().len(), 1);
+        hub.respond([const { TestResponse::Status("502 Bad Gateway") }; 5]);
+        assert_eq!(write(), error("502 Bad Gateway"));
+        assert_eq!(hub.take_commit_requests().len(), 5);
+
+        // The next attempt starts from the same commit.
+        assert_eq!(write(), Ok(()));
+        assert_eq!(hub.commits().len(), 2);
+    }
+
+    #[test]
+    fn test_hugging_face_commit_publish_canceled() {
+        let hub = TestRepository::new();
+        let context = TransferContext::default();
+        let root = FileSystemPath::new(Arc::new(hub.filesystem()), "").with_context(&context);
+        let publication = root.publication().unwrap();
+        publication.directory().join("a.txt").write(b"a").unwrap();
+        assert!(context.cancel());
+        assert_eq!(publication.finish(), Err(FileSystemError::Canceled));
+        assert_eq!(hub.commits().len(), 1);
+    }
+
+    #[test]
+    fn test_hugging_face_commit_publish_pull_request() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem().with_pull_request(true);
+        assert_eq!(filesystem.pull_request(), None);
+        for index in 0..2 {
+            let path = format!("{index}.bin");
+            assert_eq!(filesystem.write(Path::new(&path), b"0", &TransferContext::default()), Ok(()));
+        }
+        let address = "https://huggingface.co/team/model/discussions/7";
+        assert_eq!(filesystem.pull_request().as_deref(), Some(address));
+        let targets =
+            hub.hub.take_targets().into_iter().filter(|target| {
+                ["preupload", "xet-write-token", "commit"].contains(&target.split('/').nth(5).unwrap())
+            });
+        assert_eq!(
+            targets.collect::<Vec<_>>(),
+            [
+                "/api/models/team/model/preupload/main?create_pr=1",
+                "/api/models/team/model/xet-write-token/main?create_pr=1",
+                "/api/models/team/model/commit/main?create_pr=1",
+                "/api/models/team/model/preupload/refs%2Fpr%2F7",
+                "/api/models/team/model/xet-write-token/refs%2Fpr%2F7",
+                "/api/models/team/model/commit/refs%2Fpr%2F7",
+            ],
+        );
+
+        // A second request could open a second pull request.
+        let hub = TestRepository::new();
+        hub.respond([TestResponse::Lost]);
+        let filesystem = hub.filesystem().with_pull_request(true);
+        let error = filesystem.write(Path::new("a.txt"), b"a", &TransferContext::default()).unwrap_err();
+        assert!(matches!(
+            error,
+            FileSystemError::Recovery { recovery, .. }
+                if recovery.to_string().ends_with("the Hub may already have opened a pull request"),
+        ));
+        assert_eq!(hub.take_commit_requests().len(), 1);
+    }
+
+    #[test]
+    fn test_hugging_face_commit_upload_failure() {
+        // The content store has some of the data, but the Hub never receives a request for the commit.
+        let hub = TestRepository::with_store(|request| match request.target.as_str() {
+            "/v1/shards" => response("400 Bad Request", &[], b""),
+            target if target.starts_with("/v1/xorbs/") => response("200 OK", &[], br#"{"was_inserted":true}"#),
+            _ => response("404 Not Found", &[], b""),
+        });
+        let filesystem = hub.filesystem().with_token("secret").unwrap();
+        let error = filesystem.write(Path::new("a.bin"), b"0123", &TransferContext::default()).unwrap_err();
+        assert!(error.to_string().contains("cannot upload files to the content store"), "{error}");
+        assert!(!format!("{error:?}").contains("secret") && !format!("{error:?}").contains("temporary"), "{error}");
+        assert_eq!(hub.take_commit_requests().len(), 0);
+        assert_eq!(filesystem.commit(), Ok(hub.commit(0)));
+    }
+
+    #[test]
+    fn test_hugging_face_commit_upload_token() {
+        let hub = TestRepository::new();
+        let filesystem = hub.filesystem().with_token("secret").unwrap();
+        assert_eq!(filesystem.write(Path::new("a.bin"), b"0123", &TransferContext::default()), Ok(()));
+        let requests = hub.hub.take_requests();
+        assert!(requests.iter().all(|request| request.token.as_deref() == Some("Bearer secret")));
+        let requests = hub.store.take_requests();
+        assert!(requests.len() >= 2);
+        assert!(requests.iter().all(|request| request.token.as_deref() == Some("Bearer temporary")));
+        assert!(requests.iter().all(|request| !request.body.windows(6).any(|bytes| bytes == b"secret")));
+    }
+
+    #[test]
+    fn test_hugging_face_file_writer() {
+        // This file does not fit into the buffer, so its upload starts before the commit.
+        let hub = TestRepository::new();
+        let root = FileSystemPath::new(Arc::new(hub.filesystem()), "");
+        let contents = (0..MAXIMUM_BUFFER_SIZE as u32 / 4 + 5).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let publication = root.publication().unwrap();
+        let path = publication.directory().join("large.txt");
+        let mut writer = path.writer().unwrap();
+        contents.chunks(5 << 20).for_each(|bytes| writer.write_all(bytes).unwrap());
+        writer.finish().unwrap();
+        assert_eq!(path.size(), Ok(contents.len() as u64));
+        assert_eq!(
+            path.read_range(0..1),
+            Err(FileSystemError::Unsupported {
+                path: "large.txt".to_string(),
+                message: "a large file cannot be read before its commit".to_string(),
+            }),
+        );
+
+        // An unfinished writer does not prevent the commit.
+        let mut writer = publication.directory().join("unfinished.txt").writer().unwrap();
+        writer.write_all(&contents).unwrap();
+        drop(writer);
+        assert_eq!(publication.finish(), Ok(()));
+        let (stored, digest) = hub.commits()[1]["large.txt"].clone();
+        assert_eq!(stored.len(), contents.len());
+        assert_eq!(digest, Some(hex::encode(Sha256::digest(&contents))));
+        assert!(!hub.commits()[1].contains_key("unfinished.txt"));
+    }
+
+    #[test]
+    fn test_hugging_face_file_writer_directory() {
+        let hub = TestRepository::new();
+        let publication = FileSystemPath::new(Arc::new(hub.filesystem()), "").publication().unwrap();
+        let error = |path: &str, message: &str| {
+            Err(FileSystemError::Io { path: path.to_string(), message: message.to_string() })
+        };
+        let directory = publication.directory();
+        assert_eq!(directory.join("data").write(b""), error("data", "a directory with this name exists"));
+        assert_eq!(directory.write(b""), error("", "a directory with this name exists"));
+        let path = directory.join("data/a.txt/b.txt");
+        assert_eq!(path.write(b""), error("data/a.txt/b.txt", "the parent is not a directory"));
+        assert_eq!(directory.join("missing").remove(), error("missing", "no such file or directory"));
     }
 
     #[test]
