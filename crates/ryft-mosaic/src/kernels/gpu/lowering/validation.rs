@@ -443,8 +443,8 @@ impl Plan {
             }
 
             if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() {
-                body_loops[instruction.regions()[1].index()] = Some(id);
-                loops.push((id, instruction, operation.pipeline_stages()));
+                body_loops[instruction.regions()[1].index()] = Some(loops.len());
+                loops.push((id, instruction, operation.pipeline_stages(), kernel.loop_bounds(id)));
             }
         }
 
@@ -455,7 +455,7 @@ impl Plan {
         let mut parent = None;
         let mut captures = Vec::new();
         let mut reusable = HashSet::new();
-        for (id, instruction, hint) in loops {
+        for &(id, instruction, hint, ref bounds) in &loops {
             let stages = hint.map_or(self.default_stages, |stages| stages.get());
             if stages > 1 {
                 for nested in instruction.regions() {
@@ -464,38 +464,48 @@ impl Plan {
             }
 
             let region = instruction.regions()[1];
-            let mut bounds = kernel.counted_loop(id);
             let exclusive = uses[region.index()] == 1;
-            if stages > 1 && exclusive && target.blocks_per_cluster() == 1 {
+            if stages > 1
+                && exclusive
+                && target.blocks_per_cluster() == 1
+                && let Some(bounds) = bounds
+            {
                 // Sibling loops share the same capture bounds. The enclosing counter is available even
                 // when its loop does not prefetch any tiles.
                 if parent != Some(id.region()) {
                     let induction = body_loops[id.region().index()]
                         .filter(|_| uses[id.region().index()] == 1)
-                        .and_then(|owner| kernel.loop_bounds(owner))
-                        .map(|(position, range, _)| (position, range));
+                        .and_then(|owner| loops[owner].3.as_ref())
+                        .map(|(position, range, _)| (*position, range.clone()));
                     captures = pipeline::capture_starts(body.region_ref(id.region())?, induction);
                     parent = Some(id.region());
                 }
 
                 if let Some(pipeline) = pipeline::plan_loop(kernel, id, bounds.clone(), stages, &captures) {
-                    bounds = Some((pipeline.counter(), pipeline.range()));
                     self.pipelines.insert(region, pipeline);
                 }
             }
 
+            let pipelined = self.pipelines.contains_key(&region);
             if exclusive
-                && (self.pipelines.contains_key(&region)
+                && (pipelined
                     || body.region(region)?.instructions().iter().all(|instruction| read_only(instruction.operation())))
             {
                 reusable.insert(region);
             }
 
-            if let Some((position, range)) = bounds {
-                self.counted_loops.insert(id, (position, range));
-                for nested in instruction.regions() {
-                    counted[nested.index()] = Some(position);
+            // Only a pipeline carries the runtime limit. Ordinary counted loops require an exact I64 range.
+            let Some((position, range, limit)) = bounds else { continue };
+            if !pipelined {
+                let counter = array_type(body.region_ref(id.region())?, instruction.inputs()[*position]);
+                if limit.is_some() || counter.data_type() != DataType::I64 {
+                    continue;
                 }
+            }
+
+            self.counted_loops.insert(id, (*position, range.clone()));
+            for nested in instruction.regions() {
+                counted[nested.index()] = Some(*position);
             }
         }
 

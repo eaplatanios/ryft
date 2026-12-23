@@ -755,8 +755,8 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// iteration bound. Compilers must preserve the other carries and all body effects.
     ///
     /// Recognizes the form emitted by [`for_loop`](crate::KernelContextExtension::for_loop). The selected carry starts
-    /// at a non-negative scalar `I64` constant, the pure condition tests it against a non-negative constant with a
-    /// strict less-than comparison, and the body adds one to it. The condition may only materialize its limit and
+    /// at a non-negative scalar `I64` constant, the pure condition tests it against a non-negative `I64` constant with
+    /// a strict less-than comparison, and the body adds `1i64` to it. The condition may only materialize its limit and
     /// perform the comparison. Returns [`None`] for other instructions or when this cannot be proved. Include
     /// [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this result.
     pub fn counted_loop(&self, instruction: InstructionId) -> Option<(usize, Range<usize>)> {
@@ -772,9 +772,10 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// counter value. Clamp the limit to that interval to obtain the actual exclusive end, including for negative
     /// limits. Without a runtime limit the range is exact.
     ///
-    /// Accepts the same predicate and increment as [`Self::counted_loop`] on scalar `I64` and `U32` counters. A `U32`
-    /// counter must start at zero. Compilers can omit the condition but must preserve all body effects and final
-    /// carries. Include [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this result.
+    /// Accepts the same predicate and increment as [`Self::counted_loop`] on scalar `I64` and `U32` counters. The limit
+    /// and increment must have the counter's scalar type. A `U32` counter must start at zero. Compilers can omit the
+    /// condition but must preserve all body effects and final carries. Include [`KERNEL_ANALYSIS_SHA256`] in the
+    /// compiler's configuration key when relying on this result.
     pub fn loop_bounds(&self, instruction: InstructionId) -> Option<(usize, Range<usize>, Option<usize>)> {
         let program = self.definition.body();
         let parent = instruction.region();
@@ -798,21 +799,6 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
             Some((operation, producer.inputs()))
         };
 
-        let constant = |id: ValueId| -> Option<usize> {
-            let array = match &program.region(id.region()).ok()?.atoms()[id.atom().index()] {
-                Atom::Constant(ArrayIrValue::Array(array)) => array,
-                _ => {
-                    let (ArrayOperation::Constant(constant), []) = producer(id)? else { return None };
-                    constant.value()
-                }
-            };
-
-            if array.r#type().rank() != 0 {
-                return None;
-            }
-            array.concretize().ok()
-        };
-
         let (ArrayOperation::Compare(comparison), [index, limit]) =
             producer(ValueId::new(condition.id(), *condition.output_ids().first()?))?
         else {
@@ -832,6 +818,22 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
             DataType::I64 => i64::MAX as usize,
             DataType::U32 => u32::MAX as usize,
             _ => return None,
+        };
+
+        // Replacing the comparison and increment with induction arithmetic bypasses element type promotion.
+        let constant = |id: ValueId| -> Option<usize> {
+            let array = match &program.region(id.region()).ok()?.atoms()[id.atom().index()] {
+                Atom::Constant(ArrayIrValue::Array(array)) => array,
+                _ => {
+                    let (ArrayOperation::Constant(constant), []) = producer(id)? else { return None };
+                    constant.value()
+                }
+            };
+
+            if array.r#type().rank() != 0 || array.r#type().data_type() != data_type {
+                return None;
+            }
+            array.concretize().ok()
         };
 
         // A compiler can omit the entire predicate. Even an unused instruction might trap, so accept only the
@@ -858,12 +860,17 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
         }
 
         let bound = operation.iteration_bound()?;
-        if let Some(limit) = runtime {
-            if body.input_ids()[limit] != body.output_ids()[limit] {
+        if let Some(limit_position) = runtime {
+            let r#type = condition.atoms()[limit.index()].r#type();
+            let array = r#type.as_array_type().ok()?;
+            if array.rank() != 0
+                || array.data_type() != data_type
+                || body.input_ids()[limit_position] != body.output_ids()[limit_position]
+            {
                 return None;
             }
 
-            return Some((position, 0..bound.min(maximum), Some(limit)));
+            return Some((position, 0..bound.min(maximum), runtime));
         }
 
         // Clip the trip count before adding it. Even the last increment then fits the counter's type.
@@ -2160,6 +2167,51 @@ mod tests {
         assert_ne!(counter, limit.unwrap());
         assert_eq!(kernel.counted_loop(loops[0]), None);
         assert_eq!(kernel.loop_bounds(loops[1]), None);
+    }
+
+    #[test]
+    fn test_verified_kernel_loop_bounds_mixed_types() {
+        // A negative I32 limit compares below zero after promotion to I64. Widening it as U32 would run the body.
+        #[kernel(crate = "crate")]
+        fn count(
+            #[input(data_type = I32, rank = 0)] length: &Array,
+            #[output(data_type = U32, shape = [])] output: &mut Array,
+        ) {
+            let limit = length.load();
+            let mut first = 0u32;
+
+            #[bound(7)]
+            while first < limit {
+                first += 1u32;
+            }
+
+            let mut second = 0i64;
+
+            #[bound(7)]
+            while second < 3i32 {
+                second += 1i64;
+            }
+
+            let mut third = 0i64;
+
+            #[bound(7)]
+            while third < 3i64 {
+                third += 1i32;
+            }
+
+            output.store(first + (second + third) as u32);
+        }
+
+        let definition = count::definition(&ArrayType::scalar(DataType::I32)).unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let bounds = entry
+            .instructions_in_closure()
+            .filter(|(_, instruction)| {
+                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            })
+            .map(|(id, _)| kernel.loop_bounds(id));
+        assert_eq!(bounds.collect::<Vec<_>>(), [None, None, None]);
     }
 
     #[test]

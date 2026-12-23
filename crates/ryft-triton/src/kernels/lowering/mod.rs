@@ -287,7 +287,7 @@ struct PromotedWindow<'c, 't> {
 
 /// A loop whose predicate and semantic bound can be replaced by a single trip count.
 #[derive(Clone)]
-struct Pipeline {
+pub(super) struct Pipeline {
     /// Position of the induction variable in the portable loop state.
     counter: usize,
 
@@ -299,6 +299,21 @@ struct Pipeline {
 
     /// Explicit stage count for this loop.
     stages: usize,
+}
+
+impl Pipeline {
+    /// Checks the requested depth only when the loop can use it. Other loops keep their predicate and ignore the hint.
+    pub(super) fn new(
+        kernel: &VerifiedKernel<'_>,
+        id: InstructionId,
+        stages: usize,
+    ) -> Option<Result<Self, &'static str>> {
+        let (counter, range, limit) = kernel.loop_bounds(id)?;
+        if stages > 8 {
+            return Some(Err("Triton supports at most eight pipeline stages"));
+        }
+        Some(Ok(Self { counter, range, limit, stages }))
+    }
 }
 
 /// Bounded construction state. It owns no runtime buffers or compiler resources.
@@ -1469,17 +1484,13 @@ pub(super) fn lower_for_target<'c, 't>(
     for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
         if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation()
             && let Some(stages) = operation.pipeline_stages()
-            && let Some((counter, range, limit)) = kernel.loop_bounds(id)
+            && let Some(pipeline) = Pipeline::new(kernel, id, stages.get())
         {
-            if stages.get() > 8 {
-                return Err(Error::Unsupported {
-                    operation: WHILE_OPERATION_NAME,
-                    reason: "Triton supports at most eight pipeline stages".into(),
-                }
-                .at_instruction(id, instruction.provenance()));
-            }
-
-            pipelines.insert(id, Pipeline { counter, range, limit, stages: stages.get() });
+            let pipeline = pipeline.map_err(|reason| {
+                Error::Unsupported { operation: WHILE_OPERATION_NAME, reason: reason.into() }
+                    .at_instruction(id, instruction.provenance())
+            })?;
+            pipelines.insert(id, pipeline);
         }
     }
 
@@ -2787,7 +2798,8 @@ mod tests {
         for (operation, stages) in loops.iter().zip([3, 1]) {
             assert_eq!(operation.integer_attribute("tt.num_stages").unwrap().signless_value(), stages);
         }
-        assert_eq!(operations(&lowered.module, "scf.while").len(), 1);
+        let general = operations(&lowered.module, "scf.while");
+        assert_eq!(general.len(), 1);
 
         // The runtime upper bound widens the unsigned limit before clipping it. The literal bound clips exactly.
         let upper = loops[0].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
@@ -2796,6 +2808,16 @@ mod tests {
         assert_eq!(value.name().as_str().unwrap(), "arith.extui");
         let upper = loops[1].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
         assert_eq!(upper.integer_attribute("value").unwrap().signless_value(), 4);
+
+        // Each following loop consumes the clipped upper bound converted back to the U32 counter type.
+        for (source, consumer, position) in [(loops[0], loops[1], 3), (loops[1], general[0], 1)] {
+            let input = consumer.operand_value(position).unwrap().cast::<OperationResultRef>().unwrap();
+            let counter = input.operation().unwrap();
+            assert_eq!(counter.name().as_str().unwrap(), "arith.trunci");
+            assert_eq!(counter.operand_value(0).unwrap(), source.operand_value(1).unwrap());
+        }
+
+        assert_eq!(loops[1].operand_value(4).unwrap(), loops[0].result(1).unwrap().as_ref());
         assert_eq!(operations(&lowered.module, "tt.store").len(), 1);
     }
 
@@ -2837,6 +2859,13 @@ mod tests {
         let limit = upper.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
         assert_eq!(limit.name().as_str().unwrap(), "arith.maxsi");
         assert_eq!(limit.operand_value(1).unwrap(), loops[1].operand_value(0).unwrap());
+
+        // The outer loop adds the inner loop's final counter even when the inner loop executes zero times.
+        let body = loops[0].region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let total = body.terminator().unwrap().unwrap().operand_value(0).unwrap();
+        let add = total.cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(add.name().as_str().unwrap(), "arith.addi");
+        assert_eq!(add.operand_value(1).unwrap(), loops[1].operand_value(1).unwrap());
     }
 
     #[test]

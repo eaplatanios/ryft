@@ -92,7 +92,7 @@ impl ProductPipeline {
 
             plan.product_fallback = Some((pair.first(), "requires a bounded loop with aligned, contiguous tiles"));
             let stages = operation.pipeline_stages().map_or(requested, |stages| stages.get());
-            let copies = plan_product_loop(kernel, id, kernel.counted_loop(id), stages, &starts)?;
+            let copies = plan_product_loop(kernel, id, stages, &starts)?;
             if copies.range().len() >= i32::MAX as usize
                 || [pair.first(), pair.second()]
                     .iter()

@@ -239,11 +239,11 @@ pub(super) fn capture_starts<Extension: KernelExtension>(
 pub(super) fn plan_loop<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
-    counted: Option<(usize, Range<usize>)>,
+    bounds: (usize, Range<usize>, Option<usize>),
     requested: usize,
     captures: &[Option<Start>],
 ) -> Option<Pipeline> {
-    plan_copies(kernel, id, counted, requested, captures, false)
+    plan_copies(kernel, id, bounds, requested, captures, false)
 }
 
 /// A product pipeline must supply every tile in the body from a single contiguous ring. Its producer can fill wholly
@@ -251,18 +251,17 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
 pub(super) fn plan_product_loop<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
-    counted: Option<(usize, Range<usize>)>,
     requested: usize,
     entry: &[Option<Start>],
 ) -> Option<Pipeline> {
-    plan_copies(kernel, id, counted, requested, entry, true)
+    plan_copies(kernel, id, kernel.loop_bounds(id)?, requested, entry, true)
 }
 
 /// Proves the common bounds, index expressions and immutable storage for both copy schedules.
 fn plan_copies<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
-    counted: Option<(usize, Range<usize>)>,
+    bounds: (usize, Range<usize>, Option<usize>),
     requested: usize,
     captures: &[Option<Start>],
     product: bool,
@@ -299,10 +298,7 @@ fn plan_copies<Extension: KernelExtension>(
         return None;
     }
 
-    let (counter, range, limit) = match counted {
-        Some((counter, range)) => (counter, range, None),
-        None => kernel.loop_bounds(id)?,
-    };
+    let (counter, range, limit) = bounds;
     let stages = requested.min(MAXIMUM_COPY_GROUPS).min(range.len());
     if stages < 2 {
         return None;
@@ -966,7 +962,7 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
         let id = loop_id(definition);
-        plan_loop(&kernel, id, kernel.counted_loop(id), 4, &capture_starts(entry, None))
+        plan_loop(&kernel, id, kernel.loop_bounds(id)?, 4, &capture_starts(entry, None))
     }
 
     #[test]
@@ -1049,7 +1045,7 @@ mod tests {
             })
             .unwrap();
         let starts = capture_starts(entry.with_id(id.region()).unwrap(), None);
-        let pipeline = plan_loop(&kernel, id, kernel.counted_loop(id), 4, &starts).unwrap();
+        let pipeline = plan_loop(&kernel, id, kernel.loop_bounds(id).unwrap(), 4, &starts).unwrap();
         assert_eq!(pipeline.loads().len(), 1);
         assert_eq!(pipeline.loads()[0].source(), 2);
     }
@@ -1247,7 +1243,7 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region_ref();
             let id = loop_id(&definition);
-            plan_product_loop(&kernel, id, kernel.counted_loop(id), 4, &capture_starts(entry, None))
+            plan_product_loop(&kernel, id, 4, &capture_starts(entry, None))
         };
 
         // The table must fit, and every input tile must be wholly valid and contiguous or wholly padded.
