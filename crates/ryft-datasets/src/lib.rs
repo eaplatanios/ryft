@@ -8,8 +8,9 @@
 //!
 //! A [`Dataset`] is a source of examples of any type. [`Dataset::iterate`] reads the examples of one shard in sequence,
 //! starting at the beginning or at a saved position. An [`IndexedDataset`] also has a known length and can load the
-//! example at any index. Vectors and slices of examples are datasets. To read examples from elsewhere,
-//! [implement the traits](datasets#implementing-a-dataset) for your own type.
+//! example at any index. Vectors and slices of examples are datasets, and so are JSON Lines, Parquet, and Arrow
+//! [files](#reading-files). To read examples from elsewhere, [implement the traits](datasets#implementing-a-dataset)
+//! for your own type.
 //!
 //! # Example
 //!
@@ -25,7 +26,7 @@
 //! let examples = documents.map(|document| Ok(document.split(' ').collect::<Vec<_>>()));
 //!
 //! // Count the words of every document, or load the counts from an earlier run.
-//! let lengths = ExampleStatistics::load_or_compute(&path, "words", &examples, |words| Ok(words.len()))?;
+//! let lengths = ExampleStatistics::load_or_compute(&path, "words", &examples, None, |words| Ok(words.len()))?;
 //! assert_eq!(*lengths, [3, 5, 1, 2]);
 //!
 //! let indices = (0..examples.len()).filter(|index| lengths[*index] <= 3);
@@ -59,6 +60,14 @@
 //! | [`IndexedDataset::concatenate`]   | Append another dataset                   | `a b c d`              |      4 |
 //!
 //! `map` works for every dataset, including an infinite one. The others need the length of their input.
+//!
+//! # Reading Files
+//!
+//! A [`JsonLinesDataset`] provides random access to the lines of JSON Lines files. The `parquet` feature adds
+//! `ParquetDataset` for Parquet files and `ArrowDataset` for directories that the `datasets` library of Hugging Face
+//! saved. All of them decode each example into a type that implements `serde::Deserialize`. The files can be on a local
+//! disk or, with the `object-store` feature, on S3 and similar services. Refer to the documentation of the [`files`]
+//! module for more information.
 //!
 //! # Shuffling
 //!
@@ -94,6 +103,7 @@
 pub mod adapters;
 pub mod datasets;
 pub mod errors;
+pub mod files;
 pub mod loaders;
 pub mod orders;
 pub mod planners;
@@ -108,6 +118,7 @@ pub mod xla;
 pub use adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, MappedIterator, SelectedDataset};
 pub use datasets::{Dataset, DatasetIterator, IndexedDataset, IndexedIterator};
 pub use errors::{CustomDatasetError, DatasetError};
+pub use files::{FileOptions, JsonLinesDataset};
 pub use loaders::{Batch, DataLoader, DataLoaderState, RowContext};
 pub use orders::{EpochOrder, Order};
 pub use planners::{
@@ -115,6 +126,9 @@ pub use planners::{
     RecordedEpochPlan, RecordedPlanner, Remainder,
 };
 pub use statistics::ExampleStatistics;
+
+#[cfg(feature = "parquet")]
+pub use files::{ArrowDataset, ParquetDataset};
 
 #[cfg(feature = "xla")]
 pub use xla::PlacedDataLoader;

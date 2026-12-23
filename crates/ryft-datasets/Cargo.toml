@@ -16,7 +16,7 @@ license.workspace = true
 include.workspace = true
 
 [package.metadata.docs.rs]
-features = ["checkpoints", "xla", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = ["checkpoints", "object-store", "parquet", "xla", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -31,7 +31,15 @@ ryft-checkpoints = { workspace = true, optional = true }
 ryft-core.workspace = true
 ryft-pjrt = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
+arrow-array = { workspace = true, optional = true }
+arrow-buffer = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+lru.workspace = true
+parquet = { workspace = true, optional = true }
 serde.workspace = true
+serde_arrow = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 
@@ -43,6 +51,16 @@ tempfile.workspace = true
 [features]
 default = []
 checkpoints = ["dep:ryft-checkpoints"]
+object-store = ["ryft-core/object-store"]
+parquet = [
+    "dep:arrow-array",
+    "dep:arrow-buffer",
+    "dep:arrow-ipc",
+    "dep:arrow-schema",
+    "dep:bytes",
+    "dep:parquet",
+    "dep:serde_arrow",
+]
 xla = ["dep:ryft-pjrt", "dep:ryft-xla", "ryft-checkpoints?/xla"]
 cuda-12 = ["xla", "ryft-xla/cuda-12"]
 cuda-13 = ["xla", "ryft-xla/cuda-13"]

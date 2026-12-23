@@ -635,7 +635,8 @@ impl<B: 'static + Send> Pipeline<B> {
     }
 
     /// Returns the queue of the jobs. Closing it makes a thread that waits for a batch return early.
-    pub fn queue(&self) -> &Arc<JobQueue> {
+    #[cfg(feature = "xla")]
+    pub(crate) fn queue(&self) -> &Arc<JobQueue> {
         &self.queue
     }
 
