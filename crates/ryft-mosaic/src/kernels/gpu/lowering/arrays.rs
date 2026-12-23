@@ -55,9 +55,16 @@ pub(super) fn validate(
     // precision storage needs its own accumulation and rounding rules.
     let widened_dot = matches!(operation, ArrayOperation::Dot(dot) if dot.accumulation_type() == Some(DataType::F32))
         && matches!(inputs, [left, right] if left.data_type() == DataType::BF16 && right.data_type() == DataType::BF16);
+
+    // A tile table can store a scalar index in one byte. Keep arithmetic on packed arrays and scales unsupported.
+    let byte_index = output.rank() == 0
+        && output.data_type().is_integer()
+        && value_inputs.iter().all(|input| input.data_type().is_integer())
+        && matches!(operation, ArrayOperation::Add(_) | ArrayOperation::Mul(_) | ArrayOperation::ConvertElementType(_));
     for r#type in value_inputs.iter().chain(std::iter::once(output)) {
         match r#type.data_type() {
             DataType::Boolean | DataType::I32 | DataType::I64 | DataType::U32 | DataType::U64 => {}
+            DataType::U8 if byte_index => {}
             DataType::U8 | DataType::F8E4M3FN | DataType::F8E8M0FNU => {
                 if !bit_preserving {
                     return Err(Error::Unsupported {
@@ -296,15 +303,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let coordinates = lowering.coordinates(body, index, &output_shape)?;
                     lowering.argmax(body, &inputs[0], &shape(&inputs[0].r#type)?, coordinates, argmax.axis())?
                 }
-                ArrayOperation::Dot(_)
-                | ArrayOperation::Select(_)
-                | ArrayOperation::Transpose(_)
-                | ArrayOperation::Reshape(_)
-                | ArrayOperation::Broadcast(_)
-                | ArrayOperation::BroadcastLike(_) => {
-                    lowering.view_element(body, operation, inputs, &output.r#type, index)?
-                }
-                _ => lowering.pointwise(body, operation, inputs, &output.r#type, index)?,
+                _ => lowering.view_element(body, operation, inputs, &output.r#type, index)?,
             };
 
             lowering.store(body, output, index, result)
@@ -395,7 +394,6 @@ impl<'c, 't> Lowering<'c, 't> {
                     },
                 )
             }
-            ArrayOperation::Select(_) => self.pointwise(block, operation, inputs, output, index),
             ArrayOperation::Transpose(transpose) => {
                 let input_shape = shape(&inputs[0].r#type)?;
                 let coordinates = self.coordinates(block, index, &shape(output)?)?;
@@ -417,10 +415,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let coordinates = self.coordinates(block, index, &shape(output)?)?;
                 self.broadcast(block, &inputs[0], broadcast.output_axes().iter().copied(), &coordinates)
             }
-            _ => Err(Error::Unsupported {
-                operation: operation.name(),
-                reason: "array operation cannot be loaded as a view".to_owned(),
-            }),
+            _ => self.pointwise(block, operation, inputs, output, index),
         }
     }
 
@@ -1009,7 +1004,7 @@ mod tests {
 
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, lower_module, producer};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, Options, Target};
+    use crate::kernels::gpu::{Compiler, Mma, Options, Target};
 
     use super::*;
 
@@ -1117,9 +1112,9 @@ mod tests {
             (DataType::I8, "element type has no baseline scalar implementation"),
             (DataType::U8, "packed data and scales support only bit-preserving array operations"),
         ] {
-            let scalar = ArrayType::scalar(data_type);
+            let vector = ArrayType::new_static(data_type, [2]);
             assert!(matches!(
-                validate(&operation, &[scalar.clone(), scalar.clone()], &scalar),
+                validate(&operation, &[vector.clone(), vector.clone()], &vector),
                 Err(Error::Unsupported { operation: "add", reason }) if reason == expected,
             ));
         }
@@ -1577,6 +1572,29 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_array_byte_index() {
+        /// Compute a window index in a byte before widening it for addressing.
+        #[kernel(crate = "ryft_kernels")]
+        fn window(
+            #[input(data_type = U32, rank = 0)] head: &Array,
+            #[output(data_type = U32, shape = [])] index: &mut Array,
+        ) {
+            let column = (head.load() as u8) * 4u8 + 3u8;
+            index.store(column as u32);
+        }
+
+        let mlir_context = MlirContext::new();
+        let definition = window::definition(&ArrayType::scalar(DataType::U32)).unwrap();
+        let module = verified_module(&mlir_context, &definition);
+        let [extension] = named_operations(&module, "arith.extui");
+        let [truncation] = named_operations(&module, "arith.trunci");
+        let byte = mlir_context.signless_integer_type(8).as_ref();
+        assert_eq!(truncation.result(0).unwrap().r#type().unwrap(), byte);
+        assert_eq!(extension.operand_value(0).unwrap().r#type().unwrap(), byte);
+        assert_serializes(&module);
+    }
+
+    #[test]
     fn test_lowering_array_saturating_sub() {
         let mlir_context = MlirContext::new();
         let operation = ArrayOperation::SaturatingSub(SaturatingSubOperation::new());
@@ -1951,6 +1969,52 @@ mod tests {
             verified_module(&mlir_context, &definition(transpose, vec![input.clone()], 1)).to_string(),
             verified_module(&mlir_context, &definition(broadcast, vec![input], 1)).to_string(),
         );
+    }
+
+    #[test]
+    fn test_lowering_view_element_between_tensor_memory_products() {
+        /// Normalizes the first product before multiplying by a second matrix.
+        #[kernel(crate = "ryft_kernels")]
+        fn normalize(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = F32, rank = 2)] bias: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let input = left.load();
+            let tiles = right.tiles([32, 32]).pad(0.0);
+            let offset = bias.load();
+            let mut total = zeros::<f32>([128, 32]);
+            for index in 0..2 {
+                let matrix = tiles.load([index, 0]);
+                let scores = input.dot::<f32>(matrix.transpose([1, 0]));
+                let weights = (scores - offset).exp() / offset.exp();
+                total += (weights as bf16).dot::<f32>(matrix);
+            }
+            output.store(total);
+        }
+
+        let definition = normalize::definition(
+            &ArrayType::new_static(DataType::BF16, [128, 32]),
+            &ArrayType::new_static(DataType::BF16, [64, 32]),
+            &ArrayType::new_static(DataType::F32, [1, 32]),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let context = MlirContext::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+
+        // The conversion consumes the full matrix expression directly. The denominator is shared across 128 rows.
+        let [conversion] = named_operations(&module, "arith.truncf");
+        let division = producer(conversion.operand_value(0).unwrap());
+        assert_eq!(division.name().as_str(), Ok("arith.divf"));
+        let numerator = producer(division.operand_value(0).unwrap());
+        assert_eq!(numerator.name().as_str(), Ok("math.exp"));
+        assert_eq!(producer(numerator.operand_value(0).unwrap()).name().as_str(), Ok("arith.subf"));
+        assert_eq!(producer(division.operand_value(1).unwrap()).name().as_str(), Ok("memref.load"));
+        assert_serializes(&module);
     }
 
     #[test]

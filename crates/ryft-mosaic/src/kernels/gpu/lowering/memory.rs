@@ -24,7 +24,7 @@ use crate::kernels::gpu::lowering::module::{TMA_DESCRIPTOR_BYTES, memref_type};
 use crate::kernels::gpu::lowering::pipeline::{Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::validation::validate_array;
 use crate::kernels::gpu::lowering::{
-    Buffer, KernelValue, Lowered, Lowering, Participants, Reference, Storage, append, element_count,
+    Buffer, KernelValue, Lowered, Lowering, MatrixPlan, Participants, Reference, Storage, append, element_count,
     is_whole_reference_transforms, is_whole_slice, shape,
 };
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
@@ -91,8 +91,8 @@ impl<'c, 't> Lowering<'c, 't> {
             mode: ReferenceAccessMode::Read,
         };
 
-        let participants = self.synchronization[0].participants().get();
-        if count >= participants as usize {
+        let readers = if self.specialized { 128 } else { self.synchronization[0].participants().get() };
+        if count >= readers as usize {
             return self.record_uniform_synchronization(event);
         }
 
@@ -244,7 +244,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let transfers = element_count(&source.shape) / width;
         let participants = self.synchronization[0].participants().get();
-        let producers = producers.unwrap_or(participants);
+        let producers = if self.specialized { 32 } else { producers.unwrap_or(participants) };
         let start = participants - producers;
         for thread in start..participants {
             for index in ((thread - start) as usize..transfers).step_by(producers as usize) {
@@ -324,9 +324,10 @@ impl<'c, 't> Lowering<'c, 't> {
         )?;
 
         let mut issue = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+        let row = self.pipeline_row(&mut issue, pipeline, carries, future)?;
         for load in pipeline.loads() {
             let parent = self.current_instruction.replace(load.instruction());
-            let starts = self.pipeline_starts(&mut issue, load, carries, future)?;
+            let starts = self.pipeline_starts(&mut issue, load, carries, future, row)?;
             let dimensions = shape(load.tile())?;
             let mut source = self.window(&mut issue, carries[load.source()].reference(), &starts, &dimensions)?;
             let tile = self.pipeline_slot(&mut issue, load, pipeline.stages(), future)?;
@@ -388,11 +389,15 @@ impl<'c, 't> Lowering<'c, 't> {
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
+        matrix: &MatrixPlan,
         index: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
         for load in pipeline.loads() {
             let tile = self.pipeline_slot(block, load, pipeline.stages(), index)?;
-            self.record_tile_read(&tile, tile.r#type.element_count()?.unwrap())?;
+            // A product reading packed cells records its own access on the issuing lane.
+            if !matrix.tiles.values().any(|layout| layout.source() == tile.owner) {
+                self.record_tile_read(&tile, tile.r#type.element_count()?.unwrap())?;
+            }
             self.storage.insert(tile.owner, tile);
         }
         Ok(())

@@ -85,12 +85,12 @@ can detect the mismatch before you supply any matrix values.
 The calls in the kernel describe work for the GPU. When the kernel runs, `tmem_matmul` commits the multiplication,
 waits for it, loads the result and releases the accumulator.
 
-`kernel.compile` is the last step that runs on the host. Tensor memory needs compute capability 10.0, 10.1 or 11.0 and
-128 threads per block, so the example selects `Target::new(10, 0)?.with_threads_per_block(128)?`. The compiler checks
-the kernel against that target, lowers it to Mosaic GPU MLIR, verifies the module and serializes it as bytecode.
-`buffer_types` lists the two inputs followed by the output in the order of the native call, so the last entry is the
-`F32` product of shape `[128, 32]`. Use `Compiler::module` to inspect the MLIR before serialization. The CUDA PJRT
-plugin compiles the bytecode to device code only when a program runs on a compatible GPU.
+`kernel.compile` is the last step that runs on the host. Tensor memory needs compute capability 10.0, 10.1 or 11.0. The
+example uses four warps with `Target::new(10, 0)?.with_threads_per_block(128)?`. The compiler checks the kernel against
+that target, lowers it to Mosaic GPU MLIR, verifies the module and serializes it as bytecode. `buffer_types` lists the
+two inputs followed by the output in the order of the native call, so the last entry is the `F32` product of shape
+`[128, 32]`. Use `Compiler::module` to inspect the MLIR before serialization. The CUDA PJRT plugin compiles the bytecode
+to device code only when a program runs on a compatible GPU.
 
 For packed `E2M1` inputs and signed `E4M3` block scales, `nvfp4_matmul` takes the two inputs, their two scale arrays, an
 `F32` addend and an `F32` tensor scale, in that order. It multiplies the product by the tensor scale before adding the
@@ -156,6 +156,10 @@ matrix wait. All warps share the copies by default. Request one to three produce
 `KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero issues the matrix
 instructions. Check the compiler report before relying on a choice.
 
+With `Target::with_threads_per_block(192)`, the first four warps compute and transfer tensor memory rows. The fifth warp
+issues matrix instructions and the sixth issues asynchronous copies. This configuration fixes the number of producer
+warps at one. All six warps participate in block barriers.
+
 A longer series increases the staged program size. Consecutive, equally shaped products using these reads alternate
 between two pairs of input buffers and reuse the storage for the packed matrices and the completion barrier after each
 wait. Changes of shape can require more storage.
@@ -194,8 +198,8 @@ abort the trace. A failed accumulation still invalidates the result if the callb
 Each product takes two `F16` matrices or two `BF16` matrices of shapes `[M, K]` and `[K, N]`. Products can use different
 element types and values of `K`, but must produce the same `F32` shape `[M, N]`. The row count is 128 or 256, `K` is a
 positive multiple of 16 and `N` is a power of two from 32 through 256. Native lowering requires compute capability 10.0,
-10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10 at compute capability 12.1
-rejects this protocol.
+10.1 or 11.0 and one block per 128 rows in the cluster. Two-block clusters require 128 threads per block. The GB10 at
+compute capability 12.1 rejects this protocol.
 
 A call to `tmem_matmul` inside a loop creates a fresh accumulator each iteration. To keep one sum across iterations, use
 `KernelDefinition::trace` and pass the initialized accumulator reference to `KernelContextExtension::while_loop`. Return
@@ -289,16 +293,40 @@ kernel on one device.
 
 ## Compiling for Mosaic GPU
 
-The GPU compiler maps each parallel logical grid point to one CUDA thread block or a two-block cluster and traverses
-sequential grid axes within it. Threads share the work for each array result and synchronize before consuming one
-another's values.
+The GPU compiler normally maps each parallel logical grid point to one CUDA thread block or a two-block cluster and
+traverses sequential grid axes within it. Threads share the work for each array result and synchronize before consuming
+one another's values.
+
+### Selecting Tensor Memory for Portable Products
+
+For matrices of shapes `[128, K]` and `[K, N]`, pass `Options::default().with_mma(Mma::Tmem)` to compile a portable
+`left.dot::<f32>(right)`. Both inputs must use the same type, either `BF16` or `F16`, and the product must use default
+precision. Choose a positive multiple of 16 below 16,384 for `K` and a power of two from 32 through 512 for `N`.
+
+The compiler fits the result and the left-hand side input into 512 tensor memory columns alongside explicit allocations.
+It can pack the input in shared memory or split the result by output channel. For example, a product with `K = N = 512`
+and direct input and output windows can use four products of 128 channels with a 227 KiB shared memory limit.
+`Compiler::report` shows the input placement, number of products and channels per product. Splitting reduces operand
+storage. A full result used by later operations can still require its own shared array.
+
+An exclusive `total += left.dot::<f32>(right)` can accumulate directly in tensor memory. When the product fits in one
+issue and the loop has no other product, the sum can stay there across iterations. A loop that never runs returns the
+initial sum.
+
+If the shared sum still exceeds the budget, the compiler can give separate blocks independent groups of channels.
+This requires a zero initializer, a loop predicate independent of the sum and a single use of the result. The loop can
+multiply each row by a factor before adding the product. The final store can divide each row by a normalizer and convert
+the element type. Each block repeats the read-only work for its own channels and copies only the corresponding columns
+of an exclusive right-hand side tile. The first block also writes any independent statistics stored after the result.
+The report includes the number of blocks per logical program.
 
 ### Array Operations and Control Flow
 
-Inputs require specialized shapes and dense row-major storage. The compiler checks the input types and layouts of each
-operation. For example, the [paged attention kernel][decoder] uses `BF16` matrix products with explicit `F32`
+Inputs require specialized shapes and dense row-major storage. The compiler checks the input types and layouts of
+each operation. For example, the [paged attention kernel][decoder] uses `BF16` matrix products with explicit `F32`
 accumulation. The scalar path widens each input before multiplying. Native instructions can change the order of
-accumulation and rounding. Support for packed `U8` inputs and scale storage does not imply general arithmetic on them.
+accumulation and rounding. Scalar `U8` indices support integer conversions, addition and multiplication.
+Packed arrays and scales support only operations that preserve their bits.
 
 Reductions visit each slice in row-major order. An empty list of axes preserves the input bits. A zero-length reduction
 with a non-empty result returns the operation's identity, except that floating-point mean gives NaN, integer mean gives
@@ -342,10 +370,17 @@ asynchronous copies. A counted loop can start at any nonnegative index. A runtim
 compare an `I64` or `U32` counter with an unchanged exclusive limit and increment the counter by one.
 
 Each complete, aligned tile from a read-only parameter can use `cp.async` if the compiler can compute its address from
-the future counter, constants and unchanged dimensions. A load indexed by the running sum stays in place. Check
+the future counter, constants and unchanged dimensions. The address can also use an entry in a read-only `U8` table when
+every possible byte selects an in-bounds tile. A load indexed by the running sum stays in place. Check
 `Compiler::report` for the source location of each such load. Each prefetched load reserves one shared tile per stage,
 up to eight stages or the maximum trip count, whichever is smaller. With one stage the compiler leaves all loads in
-place.
+place. Successive loops can reuse shared buffers after the last readers finish and all copies complete.
+
+A right-hand side input packed in 8 × 8 cells can use the original shared copy directly. For `rows` and `columns`
+divisible by eight, reshape a loaded row to `[columns / 8, rows / 8, 8, 8]`, transpose with `[1, 2, 0, 3]` and reshape
+to `[rows, columns]`. The product can use that matrix or its transpose. Other layouts and tiles with multiple users keep
+the ordinary packing path. A plain transpose of a loaded matrix can also feed the packer directly without allocating a
+second tile.
 
 The compiler simulates the recorded transfers, waits, selected scratch reads and barriers. See the [GPU module][gpu] for
 the conditions on TMA, loop copies, atomic accumulation and cluster communication.
@@ -357,9 +392,10 @@ to a capacity that every selected device supports. XLA checks this limit against
 execution. If PJRT omits that capacity, the limit remains 48 KiB. A smaller scratch budget in the schedule still
 applies.
 
-Small launches use static shared memory. Above 48 KiB the compiler packs the buffers into one dynamic allocation and
-requests the required bytes at launch. The budget includes temporary arrays, copy slots, barriers and alignment gaps.
-The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache keys.
+When the estimated static layout exceeds 48 KiB, the compiler packs the buffers into one dynamic allocation. Fixed
+offsets can reduce alignment gaps enough to bring the launch request below 48 KiB. The budget includes temporary arrays,
+copy slots, barriers and alignment gaps. The [compiler documentation][gpu] describes how source revisions and lowering
+changes affect cache keys.
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Pipeline stages also control warpgroup
 matrix products. A product with a contraction of 32 elements issues two groups of 16. Requesting more than two stages

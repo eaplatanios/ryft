@@ -654,17 +654,20 @@ mod tests {
     fn test_build_dynamic_shared_memory() {
         let mlir_context = Context::new();
         let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(225 * 1024).unwrap();
-        for (bytes, dynamic) in [(48 * 1024, 0), (225 * 1024, 225 * 1024)] {
+        let tile = ArrayType::new_static(DataType::F32, [51, 120]);
+        let barrier = ArrayType::scalar(DataType::U64);
+        for (buffers, dynamic) in [
+            (vec![(ArrayType::new_static(DataType::F32, [12_288]), 16)], 0),
+            // Static globals need more than 48 KiB. Packing the same three buffers brings the request just below it.
+            (vec![(tile.clone(), 128), (barrier, 16), (tile, 16)], 49_088),
+            (vec![(ArrayType::new_static(DataType::F32, [57_600]), 16)], 225 * 1024),
+        ] {
             let module = build(
                 &mlir_context,
                 &target,
                 "shared_tile",
                 &[],
-                &SharedMemory::new(
-                    vec![(ArrayType::new_static(DataType::F32, [bytes / 4]), 16)],
-                    target.maximum_shared_memory_bytes(),
-                )
-                .unwrap(),
+                &SharedMemory::new(buffers, target.maximum_shared_memory_bytes()).unwrap(),
                 &[],
                 [1, 1, 1],
                 |block, _, shared, _| {

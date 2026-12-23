@@ -1,7 +1,7 @@
 //! Tensor memory transport on Blackwell GPUs using native NVVM instructions.
 //!
-//! Warp zero of each CTA allocates and releases tensor memory collectively. Thread zero of the first CTA issues matrix
-//! products and commits their completion barriers. Each CTA's four warps then load their own 128 accumulator rows with
+//! Warp zero of each CTA allocates and releases tensor memory collectively. One thread of the first CTA issues matrix
+//! products and commits their completion barriers. The four computation warps load their own 128 accumulator rows with
 //! `tcgen05.ld.32x32b` and `wait::ld`. Complete output windows take those rows directly. A shared result requires each
 //! CTA to gather its peer's rows before any thread can consume the full matrix.
 //!
@@ -9,10 +9,11 @@
 //! `32x128b.warpx4` copy replicates the scales across all four warps within the CTA. They become readable after the
 //! explicit completion wait.
 //!
-//! Shared inputs use atoms of eight 32-byte rows with a 32-byte swizzle and 256-byte base alignment. A left-hand
-//! side input in tensor memory packs two consecutive `F16` or `BF16` elements into each 32-bit column. Shared memory
-//! descriptors follow [PTX ISA 8.8] §9.7.16.4.1–2 and the tensor memory layout follows §9.7.16.10.2–5. Cross-thread
-//! ordering and shared memory proxy fences follow §9.7.16.6.4-5.
+//! Packed shared inputs use atoms of eight 32-byte rows with a 32-byte swizzle and 256-byte base alignment.
+//! A right-hand side input already laid out as contiguous 8 by 8 cells can use the original shared tile without
+//! swizzling. A left-hand side input in tensor memory packs two consecutive `F16` or `BF16` elements into each 32-bit
+//! column. Shared memory descriptors follow [PTX ISA 8.8] §9.7.16.4.1–2 and the tensor memory layout follows
+//! §9.7.16.10.2–5. Cross-thread ordering and shared memory proxy fences follow §9.7.16.6.4-5.
 //!
 //! [PTX ISA 8.8]: https://docs.nvidia.com/cuda/archive/12.9.1/parallel-thread-execution/index.html
 
@@ -25,11 +26,12 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationR
 
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::module::element_type;
+use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::{
     Buffer, KernelValue, Lowered, Lowering, Participants, Reference, Storage, append, shape,
 };
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
-use crate::kernels::gpu::{Error, Target};
+use crate::kernels::gpu::{Error, SPECIALIZED_THREADS, Target, tensor_issuer};
 
 /// Number of bytes in one native scale tile of 128 rows by four scale blocks.
 const SCALE_TILE_BYTES: usize = 128 * 4;
@@ -53,6 +55,14 @@ pub(super) struct Tmem<'c, 't> {
     scale_signs: Option<Buffer<'c, 't>>,
 }
 
+impl<'c, 't> Tmem<'c, 't> {
+    /// Selects the leading columns of a reusable allocation for one matrix product and its load.
+    pub(super) fn prefix(&self, columns: usize) -> Self {
+        debug_assert!(columns <= self.columns);
+        Self { columns, ..self.clone() }
+    }
+}
+
 /// One pending multiplication or scale copy and its shared completion barrier.
 #[derive(Clone)]
 pub(super) struct TmemToken<'c, 't> {
@@ -72,10 +82,12 @@ pub(super) fn admit(target: &Target) -> Result<(), Error> {
         });
     }
 
-    if target.threads_per_block() != 128 {
+    if target.threads_per_block() != 128
+        && !(target.threads_per_block() == SPECIALIZED_THREADS && target.blocks_per_cluster() == 1)
+    {
         return Err(Error::Unsupported {
             operation: "mosaic_gpu.tmem",
-            reason: "`tcgen05` requires exactly 128 threads per block".to_owned(),
+            reason: "`tcgen05` requires 128 threads per block or 192 threads in a single-block cluster".to_owned(),
         });
     }
 
@@ -142,7 +154,7 @@ impl<'c, 't> Lowering<'c, 't> {
         scale_signs: Option<Buffer<'c, 't>>,
     ) -> Result<Tmem<'c, 't>, Error> {
         for thread in 0..32 {
-            self.tmem_event(thread, SynchronizationEvent::AllocateTensorMemory { value: owner })?;
+            self.record_synchronization(None, thread, SynchronizationEvent::AllocateTensorMemory { value: owner })?;
         }
 
         let pointer = self.shared_pointer(block, address_slot)?;
@@ -188,6 +200,7 @@ impl<'c, 't> Lowering<'c, 't> {
         owner: ValueId,
         barrier_slot: KernelValue<'c, 't>,
         transport: InstructionId,
+        tile: Option<TileLayout>,
         accumulate: bool,
         scales: Option<&[Tmem<'c, 't>; 2]>,
     ) -> Result<TmemToken<'c, 't>, Error> {
@@ -196,7 +209,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let element_bytes = if scales.is_some() { 1 } else { 2 };
         let collective = self.cluster_rank.is_some();
         let rows = if collective { 256 } else { 128 };
-        let contraction = right.shape[usize::from(packed)];
+        let contraction = tile.map_or(right.shape[usize::from(packed)], TileLayout::contraction);
         let columns = destination.columns;
 
         let signs = [0, 1].map(|index| scales.and_then(|scales| scales[index].scale_signs.as_ref()));
@@ -209,46 +222,54 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Partition the left input by row and the right input by column. The packed right input is transposed.
         let right_axis = usize::from(!packed);
-        let (left_base, right_transport) = match self.instruction_scratch[&transport][..] {
-            [right] => {
-                let Lowered::Tmem(input) = left else { unreachable!() };
-                (input.address, right)
-            }
-            [left_transport, right] => {
-                self.tmem_pack(block, left.reference(), left_transport, 0, element_bytes, signs[0])?;
-                (self.tmem_descriptor(block, left_transport, contraction * element_bytes)?, right)
-            }
-            _ => unreachable!(),
+        let left_base = if let Lowered::Tmem(input) = left {
+            input.address
+        } else {
+            let buffer = self.instruction_scratch[&transport][0];
+            self.tmem_pack(block, left.reference(), buffer, 0, element_bytes, signs[0])?;
+            self.tmem_descriptor(block, buffer, contraction * element_bytes)?
         };
-        self.tmem_pack(block, right, right_transport, right_axis, element_bytes, signs[1])?;
-        let right_base = self.tmem_descriptor(block, right_transport, contraction * element_bytes)?;
+
+        let right_base = if let Some(layout) = tile {
+            self.mma_descriptor(block, right.buffer.memref(), layout.descriptor())?
+        } else {
+            let buffer = *self.instruction_scratch[&transport].last().unwrap();
+            self.tmem_pack(block, right, buffer, right_axis, element_bytes, signs[1])?;
+            self.tmem_descriptor(block, buffer, contraction * element_bytes)?
+        };
+
         let barrier = self.tmem_issue_barrier(block, barrier_slot)?;
 
         // Both instruction descriptors encode N in units of 8 and M in units of 16. Bits 7 and 10 select the two input
-        // formats. Bit 4 selects `F32` accumulation in the ordinary form. The scaled form uses bit 23 for `UE8M0` and
-        // bits 4 and 29 for the right and left scale indices within a group of four.
+        // formats. In the ordinary form, bit 4 selects `F32` accumulation and bit 16 transposes the right input. The
+        // scaled form uses bit 23 for `UE8M0` and bits 4 and 29 for the right and left scale indices within a group of
+        // four.
         let formats = if scales.is_some() {
             if packed { (1 << 7) | (1 << 10) } else { 1 << 23 }
         } else {
             let format = u64::from(data_type == DataType::BF16);
-            (1 << 4) | (format << 7) | (format << 10)
+            let transpose = u64::from(tile.is_some_and(TileLayout::contiguous_columns));
+            (1 << 4) | (format << 7) | (format << 10) | (transpose << 16)
         };
         let descriptor = formats | ((columns as u64 / 8) << 17) | ((rows as u64 / 16) << 24);
 
         let tensor_left = matches!(left, Lowered::Tmem(_));
-        self.with_participants(block, Participants::ClusterLeader, |lowering, body| {
+        self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
             for group in 0..contraction / (32 / element_bytes) {
                 let scale_index = if scales.is_some() && !packed { group as u64 % 4 } else { 0 };
                 let descriptor = lowering.integer(body, 32, descriptor | (scale_index << 4) | (scale_index << 29))?;
 
-                // Each issue advances by 32 bytes per row, or eight packed tensor memory columns.
-                let offset = lowering.integer(body, 64, (group * 16) as u64)?;
+                // Each issue advances by 32 bytes per row, or eight packed tensor memory columns. A tile of unswizzled
+                // cells supplies its own stride along the contracting axis.
+                let offset = tile.map_or(group * 16, |layout| layout.offset(group));
+                let offset = lowering.integer(body, 64, offset as u64)?;
+                let right_input = append(body, arith::addi(right_base, offset, lowering.location)?)?;
                 let left_input = if tensor_left {
                     lowering.tmem_offset(body, left_base, group * 8)?
                 } else {
+                    let offset = if tile.is_some() { lowering.integer(body, 64, (group * 16) as u64)? } else { offset };
                     append(body, arith::addi(left_base, offset, lowering.location)?)?
                 };
-                let right_input = append(body, arith::addi(right_base, offset, lowering.location)?)?;
                 let enabled = lowering.integer(body, 1, u64::from(accumulate || group != 0))?;
 
                 // The pinned Mosaic deserializer cannot reconstruct the NVVM MMA enum attributes. Use the
@@ -320,17 +341,14 @@ impl<'c, 't> Lowering<'c, 't> {
                 },
             )?;
         } else {
-            self.tmem_event(
-                0,
-                SynchronizationEvent::IssueTensorMemory {
-                    token: owner,
-                    destination: destination.owner,
-                    left: left_slice(None),
-                    right: operand_slice(right, right_axis, None),
-                    accumulate,
-                    scales,
-                },
-            )?;
+            self.tmem_issue_event(SynchronizationEvent::IssueTensorMemory {
+                token: owner,
+                destination: destination.owner,
+                left: left_slice(None),
+                right: operand_slice(right, right_axis, None),
+                accumulate,
+                scales,
+            })?;
         }
 
         Ok(TmemToken { owner, barrier })
@@ -445,7 +463,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Scale tiles are unswizzled, with descriptor version one and a 128-byte stride in 16-byte units.
         let descriptor = self.mma_descriptor(block, transport, (1 << 46) | (8 << 32))?;
-        self.with_participants(block, Participants::ClusterLeader, |lowering, body| {
+        self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
             let group = lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?;
             let shape = lowering.mlir_context.nvvm_tcgen05_cp_shape_attribute(nvvm::Tcgen05CpShape::Shape32x128b)?;
             let multicast =
@@ -493,7 +511,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let event = SynchronizationEvent::CopyTensorMemoryCluster { token: owner, source, destination };
             self.record_synchronization(Some(0), 0, event)?;
         } else {
-            self.tmem_event(0, SynchronizationEvent::CopyTensorMemory { token: owner, source, destination })?;
+            self.tmem_issue_event(SynchronizationEvent::CopyTensorMemory { token: owner, source, destination })?;
         }
 
         Ok(TmemToken { owner, barrier })
@@ -505,7 +523,7 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         token: &TmemToken<'c, 't>,
     ) -> Result<(), Error> {
-        self.with_participants(block, Participants::ClusterLeader, |lowering, body| {
+        self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
             let mut operands = vec![token.barrier];
             if lowering.cluster_rank.is_some() {
                 // Multicast one arrival to each CTA's matching barrier using mask bits 0 and 1.
@@ -530,7 +548,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 SynchronizationEvent::CommitTensorMemoryCluster { token: token.owner },
             )?;
         } else {
-            self.tmem_event(0, SynchronizationEvent::CommitTensorMemory { token: token.owner })?;
+            self.tmem_issue_event(SynchronizationEvent::CommitTensorMemory { token: token.owner })?;
         }
 
         Ok(())
@@ -542,8 +560,9 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         token: &TmemToken<'c, 't>,
     ) -> Result<(), Error> {
-        self.tmem_event(0, SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
-        self.with_participants(block, Participants::FirstThread, |lowering, body| {
+        let issuer = if self.specialized { Participants::TensorIssuer } else { Participants::FirstThread };
+        self.tmem_issue_event(SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
+        self.with_participants(block, issuer, |lowering, body| {
             // Each issue starts at phase zero. The suspend hint bounds one try and the loop retries until completion.
             let phase = lowering.integer(body, 32, 0)?;
             let ticks = lowering.integer(body, 32, 10_000_000)?;
@@ -561,7 +580,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
-        self.with_participants(block, Participants::FirstThread, |lowering, body| {
+        self.with_participants(block, issuer, |lowering, body| {
             body.append_operation(nvvm::mbarrier_inval(&[token.barrier], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
@@ -569,7 +588,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Loads one tensor memory row per CTA thread, with explicit per-thread completion before register use.
+    /// Loads one tensor memory row per computation thread and waits for the data before using the registers.
     pub(super) fn tmem_load(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -594,6 +613,23 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
+        self.with_participants(block, Participants::Compute, |lowering, body| {
+            lowering.tmem_load_rows(body, source, output)
+        })?;
+        if self.cluster_rank.is_some() && matches!(output.buffer.storage, Storage::Shared(_)) {
+            self.cluster_gather_rows(block, &output.buffer, 128)
+        } else {
+            self.barrier(block)
+        }
+    }
+
+    /// Transfers one complete row per lane of the four computation warps.
+    fn tmem_load_rows(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Tmem<'c, 't>,
+        output: &Reference<'c, 't>,
+    ) -> Result<(), Error> {
         let integer = self.mlir_context.signless_integer_type(32);
         let dimensions = [VectorTypeDimension::Fixed(TRANSFER_WIDTH)];
         let vector = self.mlir_context.vector_type(integer, &dimensions, self.location)?;
@@ -627,15 +663,10 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Each `wait::ld` completes only the issuing thread's loads. Order all four warps' reads before the first
         // rendezvous so a later issue or collective release cannot reuse columns while another warp is reading.
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
-        if self.cluster_rank.is_some() && matches!(output.buffer.storage, Storage::Shared(_)) {
-            self.cluster_gather_rows(block, &output.buffer, 128)
-        } else {
-            self.barrier(block)
-        }
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
     }
 
-    /// Stores one row per thread, with two consecutive `F16` or `BF16` inputs or one `F32` accumulator per column.
+    /// Stores one row per computation thread, packing two `F16` or `BF16` inputs or one `F32` accumulator per column.
     pub(super) fn tmem_store(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -645,6 +676,19 @@ impl<'c, 't> Lowering<'c, 't> {
         self.record_copy_read(source)?;
         self.record_uniform_synchronization(SynchronizationEvent::StoreTensorMemory { value: destination.owner })?;
 
+        self.with_participants(block, Participants::Compute, |lowering, body| {
+            lowering.tmem_store_rows(body, source, destination)
+        })?;
+        self.barrier(block)
+    }
+
+    /// Writes one complete row per lane before the block publishes the new contents.
+    fn tmem_store_rows(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        destination: &Tmem<'c, 't>,
+    ) -> Result<(), Error> {
         let data_type = source.buffer.r#type.data_type();
         let elements_per_column = if data_type == DataType::F32 { 1 } else { 2 };
         let width = TRANSFER_WIDTH * elements_per_column;
@@ -691,8 +735,7 @@ impl<'c, 't> Lowering<'c, 't> {
         // The wait covers all disjoint stores by this thread. Publish them before any warp can use the tile.
         let wait = self.mlir_context.nvvm_tcgen05_wait_kind_attribute(nvvm::Tcgen05WaitKind::Store)?;
         block.append_operation(nvvm::tcgen05_wait(&[], &[], &[("kind", wait.as_ref())], false, self.location)?)?;
-        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
-        self.barrier(block)
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
     }
 
     /// Releases the allocation collectively after every thread has completed its tensor memory loads.
@@ -703,7 +746,11 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         self.barrier(block)?;
         for thread in 0..32 {
-            self.tmem_event(thread, SynchronizationEvent::ReleaseTensorMemory { value: value.owner })?;
+            self.record_synchronization(
+                None,
+                thread,
+                SynchronizationEvent::ReleaseTensorMemory { value: value.owner },
+            )?;
         }
         self.with_participants(block, Participants::FirstWarp, |lowering, body| {
             let columns = lowering.integer(body, 32, value.columns as u64)?;
@@ -748,7 +795,11 @@ impl<'c, 't> Lowering<'c, 't> {
         self.record_copy_read(window)?;
 
         let source = &window.buffer;
-        let contraction_minor = major_axis == 0;
+
+        // A transposed tile already stores the contracting dimension contiguously. Pack it like the left matrix.
+        let transposed = window.strides[1] != 1;
+
+        let contraction_minor = major_axis == 0 || transposed;
         let contraction = window.shape[1 - major_axis];
         let local_major = window.shape[major_axis] / if self.cluster_rank.is_some() { 2 } else { 1 };
         let local_columns = if contraction_minor { contraction } else { local_major };
@@ -789,7 +840,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 (row, column)
             };
 
-            let stride = lowering.index(body, window.strides[0])?;
+            let stride = lowering.index(body, window.strides[usize::from(transposed)])?;
             let source_index = lowering.row_major_index(body, source_row, stride, source_column)?;
             let source_index = append(body, arith::addi(window.offset, source_index, lowering.location)?)?;
 
@@ -1014,8 +1065,9 @@ impl<'c, 't> Lowering<'c, 't> {
         if self.cluster_rank.is_some() { nvvm::CtaGroupKind::Cta2 } else { nvvm::CtaGroupKind::Cta1 }
     }
 
-    /// Records the actual participants and canonical ownership of a tensor memory instruction.
-    fn tmem_event(&mut self, thread: u32, event: SynchronizationEvent) -> Result<(), Error> {
+    /// Records an operation performed by the issuing lane of each participating CTA.
+    fn tmem_issue_event(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
+        let thread = tensor_issuer(self.synchronization[0].participants().get());
         self.record_synchronization(None, thread, event)
     }
 
@@ -1338,11 +1390,15 @@ mod tests {
                     if reason == "`tcgen05` requires compute capability 10.0, 10.1, or 11.0 in the pinned compiler",
             ));
         }
-        assert!(matches!(
-            admit(&Target::new(10, 0).unwrap()),
+        let specialized = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        admit(&specialized).unwrap();
+        for target in [Target::new(10, 0).unwrap(), specialized.with_blocks_per_cluster(2).unwrap()] {
+            assert!(matches!(
+            admit(&target),
             Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
-                if reason == "`tcgen05` requires exactly 128 threads per block",
-        ));
+                if reason == "`tcgen05` requires 128 threads per block or 192 threads in a single-block cluster",
+            ));
+        }
     }
 
     #[test]
@@ -1437,6 +1493,7 @@ mod tests {
                     if operation.operand_value(0).unwrap().r#type().unwrap()
                         == mlir_context.signless_integer_type(64).as_ref() =>
                 {
+                    assert!(counted.is_none());
                     counted = Some(operation);
                     continue;
                 }

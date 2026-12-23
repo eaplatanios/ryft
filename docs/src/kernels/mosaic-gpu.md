@@ -92,8 +92,8 @@ Each family of native instructions has its own requirements:
 | Family           | Compute capability     | Threads per block | Inputs                              |
 |------------------|------------------------|-------------------|-------------------------------------|
 | WGMMA            | `9.0`                  | 128               | `F16` or `BF16`, `F32` accumulation |
-| `NVFP4` warp MMA | `12.0`, `12.1`         | 32                | Packed `E2M1` with `E4M3` scales    |
-| Tensor memory    | `10.0`, `10.1`, `11.0` | 128               | `F16` or `BF16`, `F32` accumulation |
+| `NVFP4` Warp MMA | `12.0`, `12.1`         | 32                | Packed `E2M1` with `E4M3` scales    |
+| Tensor Memory    | `10.0`, `10.1`, `11.0` | 128 or 192        | `F16` or `BF16`, `F32` accumulation |
 
 The program checks admission of `product` for `[128, 16]` and `[16, 32]` matrices on two Blackwell targets with 128
 threads per block. Compute capability `10.0` admits it. `12.1`, the GB10 of the DGX Spark, is also a Blackwell GPU, but
@@ -106,6 +106,27 @@ product with the portable `dot`, which the host interpreter can run and Mosaic G
 default. The [`ryft-mosaic`
 README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations) shows how to
 call an extension kernel from a traced program, where its definition is all you have.
+
+### Selecting Tensor Memory for a Portable Product
+
+On a compatible Blackwell GPU, keep the portable `left.dot::<f32>(right)` and pass
+`Options::default().with_mma(Mma::Tmem)` to the compiler. Both matrices must use the same element type, either `F16` or
+`BF16`. Use default precision and shapes `[128, K]` and `[K, N]`, with a positive multiple of 16 below 16,384 for `K`
+and a power of two from 32 through 512 for `N`. Native accumulation can change floating-point rounding.
+
+Inspect `Compiler::report` for each product. For example, `tcgen05, left in tensor memory, 4 × 128 output channels`
+means that the compiler packed the left matrix into tensor memory and computed all 512 channels in four parts. Reducing
+the shared memory budget can require smaller parts. If even the smallest choice exceeds the budget, admission reports
+the required and available sizes.
+
+For a zero-initialized loop sum, the compiler can also split channels across blocks. The report then includes the number
+of blocks per logical program. Each block repeats the loop for its own columns. The loop can rescale each row before
+adding the next product. After the loop, the first block also writes any independent row statistics. A second consumer
+of the sum or a predicate that reads it prevents this split.
+
+For a single block, try `target.with_threads_per_block(192)?` to dedicate one warp to asynchronous copies and one to
+matrix instructions. The first four warps handle the other computation. Compare this schedule with 128 threads on your
+own workload. Two-block clusters require 128 threads per block.
 
 ### Reusing Tensor Memory in a Loop
 

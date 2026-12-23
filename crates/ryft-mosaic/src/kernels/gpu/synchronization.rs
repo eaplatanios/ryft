@@ -42,13 +42,18 @@
 //! operations. A CTA barrier publishes each allocation, collective store and completed result. Allocation leaves the
 //! contents undefined, so accumulation requires a completed overwrite. An unscaled product can reserve its left-hand
 //! side input in tensor memory until completion. Each completion token must be committed and waited on exactly once.
-//! Each warp loads its own checked selections. A CTA barrier must order those reads before an overwrite or release.
+//! Four computation warps load their own selections. A CTA barrier orders those reads before an overwrite or release.
 //! Lowering emits the proxy, load and store fences.
+//!
+//! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 threads, thread 128 issues
+//! them and the last warp copies the next tiles of a pipelined loop. Each tile stays reserved until its producer waits
+//! and the CTA publishes the copy. Reuse also requires a barrier after the last reader, including a product that reads
+//! the tile directly.
 //!
 //! Cluster replay keeps each CTA's storage and pending resources separate. Each cluster barrier follows a local
 //! completion barrier. Distributed row copies involve both CTAs between these barriers. The simulator compares byte
-//! ranges to detect conflicting accesses to the same physical storage. A tensor instruction recorded in the elected CTA
-//! updates both allocation states. Each CTA acquires its own completion and reads its own half of the result rows.
+//! ranges to detect conflicting accesses to the same physical storage. A tensor instruction recorded in the elected
+//! CTA updates both allocation states. Each CTA acquires its own completion and reads its own half of the result rows.
 //! Shared scale copies initialize both destinations with a single issue in the elected CTA.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -63,7 +68,7 @@ use ryft_core::{
     ProgramError, ReferenceAccessMode, ValueId,
 };
 
-use crate::kernels::gpu::{MAXIMUM_COPY_GROUPS, WGMMA_MAXIMUM_STAGES};
+use crate::kernels::gpu::{MAXIMUM_COPY_GROUPS, SPECIALIZED_THREADS, WGMMA_MAXIMUM_STAGES, tensor_issuer};
 
 /// Invalid communication, unsynchronized access or incomplete CTA progress.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -364,7 +369,7 @@ pub enum SynchronizationEvent {
         token: ValueId,
     },
 
-    /// Reads this thread's tensor memory selection as part of a uniform load by the entire CTA.
+    /// Reads this thread's tensor memory selection as part of a uniform load by the four computation warps.
     LoadTensorMemory {
         /// Canonical owner of the tensor memory allocation to read.
         value: ValueId,
@@ -373,7 +378,7 @@ pub enum SynchronizationEvent {
         transform: ArrayReferenceTransform,
     },
 
-    /// Overwrites all rows owned by this CTA. All 128 threads participate, and a CTA barrier publishes the store.
+    /// The four computation warps overwrite this CTA's rows. A CTA barrier publishes their stores.
     StoreTensorMemory {
         /// Canonical owner of the tensor memory allocation to initialize or overwrite.
         value: ValueId,
@@ -498,6 +503,9 @@ pub struct CtaSynchronization {
     /// Canonical types of all global and shared transport buffers.
     storage: HashMap<ValueId, ArrayType>,
 
+    /// Whether dedicated warps issue tensor memory products and asynchronous copies.
+    specialized: bool,
+
     /// Checked operations. Each uniform event has one shared record.
     records: Vec<RecordedEvent>,
 
@@ -531,11 +539,20 @@ impl CtaSynchronization {
         Ok(Self {
             participants,
             storage,
+            specialized: false,
             records: vec![],
             cost: 0,
             events: vec![vec![]; participants.get() as usize],
             event_count: 0,
         })
+    }
+
+    /// Assigns separate warps to products and copies before recording events. Ordinary kernels can use the same CTA
+    /// size and distribute copies over all threads.
+    pub(super) fn with_specialized_warps(mut self, specialized: bool) -> Self {
+        debug_assert!(!specialized || self.participants.get() == SPECIALIZED_THREADS);
+        self.specialized = specialized;
+        self
     }
 
     /// Returns the declared CTA participant count.
@@ -574,15 +591,22 @@ impl CtaSynchronization {
         self.record_threads(thread as usize..thread as usize + 1, instruction, event)
     }
 
-    /// Records the same event in every thread. Commit, wait, barrier, tensor memory store and WGMMA events consume one
-    /// budget unit per warp. Ordinary accesses cost one unit per thread because replay checks each reader independently
-    /// against the live reservations and access history.
+    /// Records the same event in every participating thread. Commit, wait, barrier, tensor memory store and WGMMA
+    /// events consume one budget unit per warp. Ordinary accesses cost one unit per thread because replay checks each
+    /// reader independently against the live reservations and access history.
     pub(super) fn record_uniform(
         &mut self,
         instruction: InstructionId,
         event: SynchronizationEvent,
     ) -> Result<(), SynchronizationError> {
-        self.record_threads(0..self.events.len(), instruction, event)
+        let count = if self.specialized
+            && matches!(event, SynchronizationEvent::Access { .. } | SynchronizationEvent::StoreTensorMemory { .. })
+        {
+            128
+        } else {
+            self.events.len()
+        };
+        self.record_threads(0..count, instruction, event)
     }
 
     /// Replays the recorded events in deterministic rounds and returns the thread and instruction of each event.
@@ -787,7 +811,8 @@ impl CtaSynchronization {
             _ => threads.len(),
         };
 
-        // Membership rules restrict elected operations to thread zero or the first warp.
+        let participants = self.participants.get();
+        let supports_tensor_memory = participants == 128 || self.specialized;
         let last_thread = threads.end as u32 - 1;
         let mut accesses = vec![];
         match &event {
@@ -802,7 +827,7 @@ impl CtaSynchronization {
                     reason: "requires between one and eight outstanding copy groups",
                 });
             }
-            event if event.is_wgmma() && self.participants.get() != 128 => {
+            event if event.is_wgmma() && participants != 128 => {
                 return Err(SynchronizationError::Wgmma {
                     instruction,
                     reason: "requires exactly one complete 128-thread warpgroup",
@@ -830,11 +855,11 @@ impl CtaSynchronization {
             | SynchronizationEvent::ReleaseTensorMemory { value }
             | SynchronizationEvent::StoreTensorMemory { value }
             | SynchronizationEvent::LoadTensorMemory { value, .. } => {
-                if self.participants.get() != 128 {
+                if !supports_tensor_memory || last_thread >= 128 {
                     return Err(SynchronizationError::TensorMemory {
                         value: *value,
                         instruction,
-                        reason: "requires exactly one complete 128-thread CTA",
+                        reason: "requires a computation warp in a 128-thread or specialized CTA",
                     });
                 }
 
@@ -867,7 +892,7 @@ impl CtaSynchronization {
             | SynchronizationEvent::CommitTensorMemory { token }
             | SynchronizationEvent::CommitTensorMemoryCluster { token }
             | SynchronizationEvent::WaitTensorMemory { token }
-                if self.participants.get() != 128 || last_thread != 0 =>
+                if !supports_tensor_memory || threads.len() != 1 || last_thread != tensor_issuer(participants) =>
             {
                 return Err(SynchronizationError::TensorMemory {
                     value: *token,
@@ -938,14 +963,30 @@ impl CtaSynchronization {
                 if !matches!(mode, ReferenceAccessMode::Read | ReferenceAccessMode::Write) {
                     return Err(SynchronizationError::AccessMode { mode: *mode });
                 }
+
+                if self.specialized && last_thread >= 128 {
+                    return Err(SynchronizationError::Copy {
+                        instruction,
+                        reason: "ordinary tile accesses require a computation warp",
+                    });
+                }
+
                 accesses.push(self.resolve_access(*value, transform, *mode == ReferenceAccessMode::Write)?);
             }
             SynchronizationEvent::AsyncCopy { source, destination } => {
+                if self.specialized && threads.start < 160 {
+                    return Err(SynchronizationError::Copy {
+                        instruction,
+                        reason: "asynchronous copies require the last warp of a specialized CTA",
+                    });
+                }
+
                 let source = self.resolve_access(source.0, &source.1, false)?;
                 let destination = self.resolve_access(destination.0, &destination.1, true)?;
                 if source.ranges.len() != 1 || destination.ranges.len() != 1 {
                     return Err(SynchronizationError::CopyAlignment);
                 }
+
                 accesses = vec![source, destination];
                 let source = &accesses[0].ranges[0];
                 let destination = &accesses[1].ranges[0];
@@ -1089,7 +1130,7 @@ impl CtaSynchronization {
                 }
 
                 for (block, state) in states.iter_mut().enumerate() {
-                    state.issue_tensor(Some(block), source_record)?;
+                    state.issue_tensor(0, Some(block), source_record)?;
                 }
             }
             _ => return Ok(false),
@@ -1340,6 +1381,9 @@ struct TensorOperation<'o> {
     /// Instruction that created the reservation.
     instruction: InstructionId,
 
+    /// Thread elected to issue the operation and acquire its completion.
+    issuer: usize,
+
     /// Canonical destination allocation.
     destination: ValueId,
 
@@ -1362,7 +1406,8 @@ impl TensorOperation<'_> {
 
     /// Only the elected thread observes its own wait before CTA publication.
     fn visible_to(&self, thread: usize) -> bool {
-        self.completion == TensorCompletion::Published || self.completion == TensorCompletion::Waited && thread == 0
+        self.completion == TensorCompletion::Published
+            || self.completion == TensorCompletion::Waited && thread == self.issuer
     }
 }
 
@@ -1505,7 +1550,7 @@ impl<'o> CtaState<'o> {
                 | SynchronizationEvent::StoreTensorMemory { .. }
                 | SynchronizationEvent::LoadTensorMemory { .. } => continue,
                 SynchronizationEvent::IssueTensorMemory { .. } | SynchronizationEvent::CopyTensorMemory { .. } => {
-                    self.issue_tensor(None, record)?;
+                    self.issue_tensor(thread, None, record)?;
                 }
                 SynchronizationEvent::CommitTensorMemory { token } => self.commit_tensor(*token, instruction, false)?,
                 SynchronizationEvent::WaitTensorMemory { token } => {
@@ -1759,7 +1804,12 @@ impl<'o> CtaState<'o> {
     }
 
     /// Applies one CTA's actual storage effects of a local or collective native tensor instruction.
-    fn issue_tensor(&mut self, block: Option<usize>, record: &'o RecordedEvent) -> Result<(), SynchronizationError> {
+    fn issue_tensor(
+        &mut self,
+        issuer: usize,
+        block: Option<usize>,
+        record: &'o RecordedEvent,
+    ) -> Result<(), SynchronizationError> {
         let (instruction, ref event) = record.operation;
         let (token, destination, accumulate, scales) = match event {
             SynchronizationEvent::IssueTensorMemory { token, destination, accumulate, scales, .. }
@@ -1857,6 +1907,7 @@ impl<'o> CtaState<'o> {
             *token,
             TensorOperation {
                 instruction,
+                issuer,
                 destination: *destination,
                 sources,
                 scales,
@@ -1864,7 +1915,7 @@ impl<'o> CtaState<'o> {
             },
         );
 
-        self.record_accesses(0, instruction, shared, Some(Completion::Tensor(*token)))
+        self.record_accesses(issuer, instruction, shared, Some(Completion::Tensor(*token)))
     }
 
     /// Attaches an issued completion token to its native barrier exactly once.
@@ -2766,9 +2817,10 @@ mod tests {
 
     /// Records an issue, commit and wait by the elected thread followed by CTA publication.
     fn tensor_completion(synchronization: &mut CtaSynchronization, start: usize, token: ValueId, accumulate: bool) {
+        let issuer = tensor_issuer(synchronization.participants().get());
         synchronization
             .record(
-                0,
+                issuer,
                 instruction(start),
                 SynchronizationEvent::IssueTensorMemory {
                     token,
@@ -2781,10 +2833,10 @@ mod tests {
             )
             .unwrap();
         synchronization
-            .record(0, instruction(start + 1), SynchronizationEvent::CommitTensorMemory { token })
+            .record(issuer, instruction(start + 1), SynchronizationEvent::CommitTensorMemory { token })
             .unwrap();
         synchronization
-            .record(0, instruction(start + 2), SynchronizationEvent::WaitTensorMemory { token })
+            .record(issuer, instruction(start + 2), SynchronizationEvent::WaitTensorMemory { token })
             .unwrap();
         collective(synchronization, start + 3, SynchronizationEvent::Barrier { site: start });
     }
@@ -2803,7 +2855,9 @@ mod tests {
         original: &CtaSynchronization,
         mut edit: impl FnMut(&mut CtaSynchronization, u32, InstructionId, &mut SynchronizationEvent) -> bool,
     ) -> CtaSynchronization {
-        let mut result = CtaSynchronization::new(original.participants(), original.storage.clone()).unwrap();
+        let mut result = CtaSynchronization::new(original.participants(), original.storage.clone())
+            .unwrap()
+            .with_specialized_warps(original.specialized);
         for (thread, events) in original.events.iter().enumerate() {
             for index in events {
                 let (instruction, event) = &original.records[*index].operation;
@@ -3072,6 +3126,54 @@ mod tests {
             Err(SynchronizationError::TensorMemory {
                 value: value(3),
                 instruction: instruction(2),
+                reason: "issue, commit, and wait require the elected CTA thread",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_specialized_warps() {
+        let copy = SynchronizationEvent::AsyncCopy {
+            source: (value(0), transform(0, 16)),
+            destination: (value(1), transform(0, 16)),
+        };
+        assert_eq!(fixture(192).record(159, instruction(0), copy.clone()), Ok(()));
+
+        // With specialization the issue warp no longer copies tiles or stores results.
+        let mut synchronization = fixture(192).with_specialized_warps(true);
+        assert_eq!(
+            synchronization.record(159, instruction(0), copy),
+            Err(SynchronizationError::Copy {
+                instruction: instruction(0),
+                reason: "asynchronous copies require the last warp of a specialized CTA",
+            }),
+        );
+        assert_eq!(
+            synchronization.record(128, instruction(1), SynchronizationEvent::StoreTensorMemory { value: value(3) }),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(1),
+                reason: "requires a computation warp in a 128-thread or specialized CTA",
+            }),
+        );
+
+        let read = SynchronizationEvent::Access {
+            value: value(1),
+            transform: transform(0, 16),
+            mode: ReferenceAccessMode::Read,
+        };
+        assert_eq!(
+            synchronization.record(160, instruction(2), read),
+            Err(SynchronizationError::Copy {
+                instruction: instruction(2),
+                reason: "ordinary tile accesses require a computation warp",
+            }),
+        );
+        assert_eq!(
+            synchronization.record(0, instruction(3), SynchronizationEvent::WaitTensorMemory { token: value(4) }),
+            Err(SynchronizationError::TensorMemory {
+                value: value(4),
+                instruction: instruction(3),
                 reason: "issue, commit, and wait require the elected CTA thread",
             }),
         );
@@ -3441,6 +3543,71 @@ mod tests {
             Err(SynchronizationError::Barrier {
                 instruction: instruction(1),
                 reason: "requires matching barrier kinds and wait depths in every thread",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_specialized_tile_reuse() {
+        let mut synchronization = with_storage(192, [(value(2), ArrayType::new_static(DataType::F32, [128, 8]))])
+            .with_specialized_warps(true);
+
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(0), SynchronizationEvent::AllocateTensorMemory { value: value(2) })
+                .unwrap();
+        }
+        collective(&mut synchronization, 1, SynchronizationEvent::Barrier { site: 1 });
+
+        // Two transfers reuse the same slot. Computation reads the first tile and a matrix issue consumes the second.
+        let copy = SynchronizationEvent::AsyncCopy {
+            source: (value(0), transform(0, 16)),
+            destination: (value(1), transform(0, 16)),
+        };
+        synchronization.record(160, instruction(2), copy.clone()).unwrap();
+        collective(&mut synchronization, 3, SynchronizationEvent::CommitGroup);
+        collective(&mut synchronization, 4, SynchronizationEvent::WaitGroup { remaining: 0 });
+        collective(&mut synchronization, 5, SynchronizationEvent::Barrier { site: 5 });
+
+        let read = SynchronizationEvent::Access {
+            value: value(1),
+            transform: transform(0, 16),
+            mode: ReferenceAccessMode::Read,
+        };
+        collective(&mut synchronization, 6, read);
+        collective(&mut synchronization, 7, SynchronizationEvent::Barrier { site: 7 });
+
+        synchronization.record(191, instruction(8), copy).unwrap();
+        collective(&mut synchronization, 9, SynchronizationEvent::CommitGroup);
+        collective(&mut synchronization, 10, SynchronizationEvent::WaitGroup { remaining: 0 });
+        collective(&mut synchronization, 11, SynchronizationEvent::Barrier { site: 11 });
+
+        collective(&mut synchronization, 12, SynchronizationEvent::StoreTensorMemory { value: value(2) });
+        collective(&mut synchronization, 13, SynchronizationEvent::Barrier { site: 13 });
+        tensor_completion(&mut synchronization, 14, value(3), true);
+        tensor_release(&mut synchronization, 18);
+
+        let trace = synchronization.simulate().unwrap();
+        let readers = trace.iter().filter_map(|&(thread, id)| (id == instruction(6)).then_some(thread));
+        assert_eq!(readers.collect::<Vec<_>>(), (0..128).collect::<Vec<_>>());
+        let issuers = trace.iter().filter_map(|&(thread, id)| (id == instruction(14)).then_some(thread));
+        assert_eq!(issuers.collect::<Vec<_>>(), [128]);
+
+        // The copy warp must finish the first transfer, and every reader must finish before reuse.
+        let pending = replay_with(&synchronization, |_, _, id, _| id != instruction(4));
+        assert_eq!(
+            pending.simulate(),
+            Err(SynchronizationError::PendingBarrier { instruction: instruction(5), thread: 160, site: 5 }),
+        );
+        let raced = replay_with(&synchronization, |_, _, id, _| id != instruction(7));
+        assert_eq!(
+            raced.simulate(),
+            Err(SynchronizationError::Race {
+                value: value(1),
+                first_thread: 0,
+                first: instruction(6),
+                second_thread: 191,
+                second: instruction(8),
             }),
         );
     }

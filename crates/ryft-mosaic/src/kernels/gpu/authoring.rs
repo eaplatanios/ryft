@@ -53,8 +53,8 @@ where
 /// enclosing trace. Use [`with_tmem_accumulator`] to sum several products in the same allocation.
 ///
 /// Use this helper in the kernel entry region or in a bounded loop body. Each iteration gets its own accumulator.
-/// Native lowering requires compute capability 10.0, 10.1 or 11.0, 128 threads per block and one block per 128 rows in
-/// each cluster.
+/// Native lowering requires compute capability 10.0, 10.1 or 11.0 and one block of 128 threads per 128 rows in each
+/// cluster. A single block can also use 192 threads to dedicate separate warps to matrix instructions and copies.
 ///
 /// # Errors
 ///

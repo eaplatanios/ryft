@@ -236,6 +236,22 @@ CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --no
     kernels::tensor_memory::test_tensor_memory_loop_on_cuda
 ```
 
+The [attention products](kernels/tensor_memory.rs) compare 128 threads with 192 threads per block for a small value
+gradient. Both use one and three pipeline stages. The test varies the runtime limit from zero to eight, including
+repeated launches after all three slots have wrapped. It also checks 64-token tiles with 256 channels packed in 8 × 8
+cells, using two stages for values and three for transposed keys. With 512 output channels, the packed sum assigns 256
+channels to each of two blocks. A final product computes both groups in one block. Every output must match the integer
+reference exactly and every input must remain unchanged.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_tensor_memory_attention_on_cuda
+```
+
+Each `tensor_memory_attention` record gives the shape, thread count, stage count and 32 synchronized `host_ns` timings
+for seven iterations after four warmups. Timings include dispatch and exclude compilation, reload and input transfer.
+These measurements cover individual products and do not measure an attention layer.
+
 On one GPU, the [two-block products](kernels/tensor_memory.rs) use `MXFP8` at K=64 and `NVFP4` at K=128. The first input
 set doubles the left scale at row 128. The second varies both operands and scales, including signed `NVFP4` scales. Each
 reloaded executable must preserve all inputs and match every `F32` result computed from the values before packing.
