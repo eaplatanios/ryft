@@ -31,13 +31,12 @@
 //! # Streams
 //!
 //! Each process of a distributed run only knows the positions of its own rows of a [`StreamLoader`]. Pair the loader,
-//! or a `PlacedDataLoader` that wraps it, with [`StreamLoaderHandler`]. It writes one file for each row, and restoring
-//! reads only the files of the rows that the process needs then. The number of processes can therefore change here too.
+//! or a `PlacedDataLoader` that wraps it, with [`StreamLoaderHandler`]. It writes one file per row. A process reads the
+//! rows it needs when it restores the loader, even if another process wrote them.
 //!
 //! ```rust
 //! # use ryft_checkpoints::{Context, SaveOptions};
-//! # use ryft_datasets::StreamLoader;
-//! # use ryft_datasets::checkpoints::StreamLoaderHandler;
+//! # use ryft_datasets::{StreamLoader, StreamLoaderHandler};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut loader = StreamLoader::new(vec![10, 20, 30], |_| Ok([1]), [1], 1, |_, examples| Ok(examples[0]))?;
 //! assert_eq!(loader.next().transpose()?.unwrap().into_value(), [10]);
@@ -60,29 +59,42 @@ use ryft_checkpoints::{
 };
 use ryft_core::FileSystemPath;
 
-use crate::loaders::DataLoader;
-use crate::streams::{StreamLoader, StreamLoaderState};
-
 #[cfg(feature = "xla")]
 use ryft_core::{Array as HostArray, Parameterized, ParameterizedFamily};
 #[cfg(feature = "xla")]
 use ryft_xla::Array;
 
-#[cfg(feature = "xla")]
-use crate::xla::PlacedDataLoader;
+use crate::{DataLoader, DataLoaderState, StreamLoader, StreamLoaderState};
 
-/// Name of the file that holds the state of a [`DataLoader`].
-const FILE_NAME: &str = "data_loader.json";
+#[cfg(feature = "xla")]
+use crate::PlacedDataLoader;
+
+/// Name of the file that holds the position of a [`DataLoader`].
+const DATA_LOADER_FILE: &str = "data_loader.json";
+
+/// Name of the file that holds the step of a [`StreamLoader`] with no rows.
+const STREAM_LOADER_FILE: &str = "stream_loader.json";
+
+impl DataLoaderState {
+    /// Reads the position shared by all processes from a checkpoint.
+    fn read(directory: &FileSystemPath) -> Result<Self, CheckpointError> {
+        serde_json::from_slice(&directory.join(DATA_LOADER_FILE).read()?).map_err(CheckpointError::custom)
+    }
+
+    /// Writes the position shared by all processes to a checkpoint.
+    fn write(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
+        let bytes = serde_json::to_vec(self).map_err(CheckpointError::custom)?;
+        Ok(directory.join(DATA_LOADER_FILE).write(&bytes)?)
+    }
+}
 
 impl<B: 'static + Send> StatefulCheckpointable for DataLoader<B> {
     fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
-        let bytes = serde_json::to_vec(self.state()).map_err(CheckpointError::custom)?;
-        Ok(directory.join(FILE_NAME).write(&bytes)?)
+        self.state().write(directory)
     }
 
     fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
-        let state = serde_json::from_slice(&directory.join(FILE_NAME).read()?).map_err(CheckpointError::custom)?;
-        self.restore(state).map_err(CheckpointError::custom)
+        self.restore(DataLoaderState::read(directory)?).map_err(CheckpointError::custom)
     }
 }
 
@@ -93,22 +105,81 @@ where
     B::To<Array>: Send,
 {
     fn save(&self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
-        let bytes = serde_json::to_vec(self.state()).map_err(CheckpointError::custom)?;
-        Ok(directory.join(FILE_NAME).write(&bytes)?)
+        self.state().write(directory)
     }
 
     fn load(&mut self, directory: &FileSystemPath) -> Result<(), CheckpointError> {
-        let state = serde_json::from_slice(&directory.join(FILE_NAME).read()?).map_err(CheckpointError::custom)?;
-        self.restore(state).map_err(CheckpointError::custom)
+        self.restore(DataLoaderState::read(directory)?).map_err(CheckpointError::custom)
+    }
+}
+
+impl StreamLoaderState {
+    /// Reads the saved positions of this process. Rejects a file that does not contain exactly its own row.
+    fn read_rows(&self, directory: &FileSystemPath) -> Result<Self, CheckpointError> {
+        let mut state = None::<Self>;
+        for row in self.rows() {
+            directory.context().validate_not_canceled()?;
+            let path = directory.join(format!("row-{row}.json"));
+            let bytes = match path.read() {
+                Ok(bytes) => bytes,
+                Err(_) if !path.exists()? => {
+                    return Err(CheckpointError::MissingCheckpoint {
+                        message: format!("no state for row {row} of the stream loader in `{directory}`"),
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            };
+
+            let saved: Self = serde_json::from_slice(&bytes).map_err(CheckpointError::custom)?;
+            if !saved.rows().eq([row]) {
+                return Err(CheckpointError::InvalidFile {
+                    path: path.to_string(),
+                    message: format!("expected only row {row} of the stream loader"),
+                });
+            }
+
+            match &mut state {
+                Some(state) => state.merge(saved).map_err(CheckpointError::custom)?,
+                None => state = Some(saved),
+            }
+        }
+
+        if let Some(state) = state {
+            return Ok(state);
+        }
+
+        // A process without rows still needs the step. Use any saved row, or the file for an empty selection.
+        let entries = directory.entries()?;
+        let row = entries.iter().find(|entry| entry.name().starts_with("row-") && entry.name().ends_with(".json"));
+        let path = directory.join(row.map_or(STREAM_LOADER_FILE, |entry| entry.name()));
+        serde_json::from_slice(&path.read()?).map_err(CheckpointError::custom)
+    }
+
+    /// Writes the positions of the `rows` assigned to this process.
+    fn write_rows(
+        &self,
+        directory: &FileSystemPath,
+        rows: impl IntoIterator<Item = usize>,
+    ) -> Result<(), CheckpointError> {
+        for row in rows {
+            directory.context().validate_not_canceled()?;
+            let state = self.select_rows([row]).map_err(CheckpointError::custom)?;
+            let bytes = serde_json::to_vec(&state).map_err(CheckpointError::custom)?;
+            directory.join(format!("row-{row}.json")).write(&bytes)?;
+        }
+
+        Ok(())
     }
 }
 
 /// Saves the position of a [`StreamLoader`] with one file for each row and restores it in place. With the `xla`
 /// feature, it does the same for a `PlacedDataLoader` that wraps a [`StreamLoader`].
 ///
-/// Every process saves the rows that it loads. If several processes with a `PlacedDataLoader` hold the same row, the
-/// one with the lowest index saves it. All of them must save the loader after the same step. Restoring returns
-/// [`CheckpointError::MissingCheckpoint`] if no process saved a row that the loader needs.
+/// Save on every participating process after the same step. For a shared checkpoint, give each process distinct
+/// [rows](StreamLoader::with_rows). A `PlacedDataLoader` handles replication automatically. The participant with the
+/// lowest index that holds a row saves it. When saving to separate directories, each process saves all its local rows.
+///
+/// Restoring returns [`CheckpointError::MissingCheckpoint`] if no process saved a row that the loader needs.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StreamLoaderHandler;
 
@@ -125,14 +196,15 @@ impl<B: 'static + Send> CheckpointableSaver<StreamLoader<B>> for StreamLoaderHan
         checkpointable: &StreamLoader<B>,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        let _ = multiprocessing;
-        for row in checkpointable.state().rows() {
-            let state = checkpointable.state().select_rows([row]).map_err(CheckpointError::custom)?;
-            let bytes = serde_json::to_vec(&state).map_err(CheckpointError::custom)?;
-            directory.join(format!("row-{row}.json")).write(&bytes)?;
+        let state = checkpointable.state();
+
+        // Save the step even when the selection contains no rows on any process.
+        if multiprocessing.is_primary() && state.rows().next().is_none() {
+            let bytes = serde_json::to_vec(state).map_err(CheckpointError::custom)?;
+            directory.join(STREAM_LOADER_FILE).write(&bytes)?;
         }
 
-        Ok(())
+        state.write_rows(directory, state.rows())
     }
 }
 
@@ -140,29 +212,7 @@ impl<B: 'static + Send> CheckpointableLoader<&mut StreamLoader<B>> for StreamLoa
     type Output = ();
 
     fn load(&self, directory: &FileSystemPath, input: &mut StreamLoader<B>) -> Result<(), CheckpointError> {
-        // A loader without any rows still needs the step, which every file contains.
-        let mut rows = input.state().rows().collect::<Vec<_>>();
-        if rows.is_empty() {
-            rows.push(0);
-        }
-
-        let mut state = None::<StreamLoaderState>;
-        for row in rows {
-            let path = directory.join(format!("row-{row}.json"));
-            if !path.exists()? {
-                return Err(CheckpointError::MissingCheckpoint {
-                    message: format!("no state for row {row} of the stream loader in `{directory}`"),
-                });
-            }
-
-            let row_state = serde_json::from_slice(&path.read()?).map_err(CheckpointError::custom)?;
-            match &mut state {
-                Some(state) => state.merge(row_state).map_err(CheckpointError::custom)?,
-                None => state = Some(row_state),
-            }
-        }
-
-        input.restore(state.unwrap()).map_err(CheckpointError::custom)
+        input.restore(input.state().read_rows(directory)?).map_err(CheckpointError::custom)
     }
 }
 
@@ -178,14 +228,8 @@ where
         checkpointable: &PlacedDataLoader<StreamLoader<B>>,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        let _ = multiprocessing;
-        for row in checkpointable.primary_rows().map_err(CheckpointError::custom)? {
-            let state = checkpointable.state().select_rows([row]).map_err(CheckpointError::custom)?;
-            let bytes = serde_json::to_vec(&state).map_err(CheckpointError::custom)?;
-            directory.join(format!("row-{row}.json")).write(&bytes)?;
-        }
-
-        Ok(())
+        let rows = checkpointable.primary_rows(multiprocessing).map_err(CheckpointError::custom)?;
+        checkpointable.state().write_rows(directory, rows)
     }
 }
 
@@ -202,66 +246,52 @@ where
         directory: &FileSystemPath,
         input: &mut PlacedDataLoader<StreamLoader<B>>,
     ) -> Result<(), CheckpointError> {
-        // A loader without any rows still needs the step, which every file contains.
-        let mut rows = input.state().rows().collect::<Vec<_>>();
-        if rows.is_empty() {
-            rows.push(0);
-        }
-
-        let mut state = None::<StreamLoaderState>;
-        for row in rows {
-            let path = directory.join(format!("row-{row}.json"));
-            if !path.exists()? {
-                return Err(CheckpointError::MissingCheckpoint {
-                    message: format!("no state for row {row} of the stream loader in `{directory}`"),
-                });
-            }
-
-            let row_state = serde_json::from_slice(&path.read()?).map_err(CheckpointError::custom)?;
-            match &mut state {
-                Some(state) => state.merge(row_state).map_err(CheckpointError::custom)?,
-                None => state = Some(row_state),
-            }
-        }
-
-        input.restore(state.unwrap()).map_err(CheckpointError::custom)
+        input.restore(input.state().read_rows(directory)?).map_err(CheckpointError::custom)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use pretty_assertions::assert_eq;
-
     #[cfg(feature = "xla")]
     use std::sync::Arc;
+
+    use pretty_assertions::assert_eq;
+    use tempfile::tempdir;
 
     use ryft_checkpoints::{Context, SaveOptions, StatefulHandler};
 
     #[cfg(feature = "xla")]
-    use ryft_checkpoints::{MultiprocessingOptions, XlaProcessBarrier};
+    use ryft_checkpoints::XlaProcessBarrier;
     #[cfg(feature = "xla")]
     use ryft_core::{MeshAxis, MeshAxisType};
     #[cfg(feature = "xla")]
     use ryft_xla::{DistributedRuntime, Session};
 
-    use crate::errors::DatasetError;
-    use crate::planners::{FixedPlanner, Remainder};
     use crate::streams::tests::Shards;
+    use crate::{DatasetError, FixedPlanner, Remainder};
 
     #[cfg(feature = "xla")]
-    use crate::datasets::Dataset;
-    #[cfg(feature = "xla")]
-    use crate::xla::tests::{cpu_session, with_two_processes};
+    use crate::xla::tests::{cpu_session, mesh, stream_loader as array_stream_loader, with_two_processes};
 
     use super::*;
 
+    /// Creates a stream with six shards in a reproducible shuffled order.
+    fn stream_loader(row_count: usize) -> StreamLoader<Vec<usize>> {
+        let shards = Shards::new((0..6).map(|shard| (10 * shard..10 * shard + 5).collect()).collect());
+        StreamLoader::new(shards, |_| Ok([1]), [2], row_count, |_, examples| Ok(examples))
+            .unwrap()
+            .with_shuffle(3, 42)
+            .unwrap()
+    }
+
     #[test]
-    fn test_data_loader_checkpoint() {
+    fn test_data_loader_save_and_load() {
         let loader = |examples: Vec<i32>| {
             let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
             DataLoader::new(examples, planner, |_, examples| Ok(examples)).unwrap()
         };
-        let directory = tempfile::tempdir().unwrap();
+
+        let directory = tempdir().unwrap();
         let path = directory.path().join("checkpoint");
         let context = Context::without_handler().with_handler(StatefulHandler::Replicated);
 
@@ -287,7 +317,7 @@ mod tests {
 
     #[cfg(feature = "xla")]
     #[test]
-    fn test_placed_data_loader_checkpoint() {
+    fn test_placed_data_loader_save_and_load() {
         let loader = |session: &Session| {
             let examples = (0..6).collect::<Vec<_>>();
             let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
@@ -296,7 +326,8 @@ mod tests {
             let mesh = session.mesh([MeshAxis::new("data", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
             PlacedDataLoader::new(loader.unwrap(), session, mesh, "data").unwrap()
         };
-        let directory = tempfile::tempdir().unwrap();
+
+        let directory = tempdir().unwrap();
         let path = directory.path().join("checkpoint");
         let context = Context::without_handler().with_handler(StatefulHandler::Replicated);
 
@@ -304,6 +335,7 @@ mod tests {
         with_two_processes(|runtime| {
             let mut loader = loader(&cpu_session(1, Some(runtime)));
             loader.next().unwrap().unwrap();
+
             let options = MultiprocessingOptions::new(runtime.process_index(), 2)
                 .unwrap()
                 .with_barrier(Arc::new(XlaProcessBarrier::new(runtime.clone())));
@@ -322,24 +354,50 @@ mod tests {
     }
 
     #[test]
-    fn test_stream_loader_handler() {
-        let loader = |row_count| {
-            let shards = Shards((0..6).map(|shard| (10 * shard..10 * shard + 5).collect()).collect());
-            StreamLoader::new(shards, |_| Ok([1]), [2], row_count, |_, examples| Ok(examples))
-                .unwrap()
-                .with_shuffle(3, 42)
-                .unwrap()
-        };
-        let directory = tempfile::tempdir().unwrap();
+    fn test_stream_loader_handler_save() {
+        let directory = tempdir().unwrap();
+        let directory = FileSystemPath::from(directory.path());
+        let options = MultiprocessingOptions::default();
+        let mut loader = stream_loader(3).with_rows([2, 1]).unwrap();
+        loader.next().unwrap().unwrap();
+
+        assert_eq!(StreamLoaderHandler.save(&directory, &loader, &options), Ok(()));
+        assert_eq!(directory.list().unwrap(), ["row-1.json", "row-2.json"]);
+        for row in [1, 2] {
+            let bytes = directory.join(format!("row-{row}.json")).read().unwrap();
+            let state = serde_json::from_slice::<StreamLoaderState>(&bytes).unwrap();
+            assert_eq!(state, loader.state().select_rows([row]).unwrap());
+        }
+
+        // A process without rows can recover the step even when no process saved row zero.
+        let mut empty = stream_loader(3).with_rows([]).unwrap();
+        assert_eq!(StreamLoaderHandler.load(&directory, &mut empty), Ok(()));
+        assert_eq!(empty.state().step(), 1);
+
+        // Even a checkpoint that contains no rows preserves the step.
+        let directory = tempdir().unwrap();
+        let directory = FileSystemPath::from(directory.path());
+        assert_eq!(StreamLoaderHandler.save(&directory, &empty, &options), Ok(()));
+        let mut restored = stream_loader(3).with_rows([]).unwrap();
+        assert_eq!(StreamLoaderHandler.load(&directory, &mut restored), Ok(()));
+        assert_eq!(restored.state(), empty.state());
+    }
+
+    #[test]
+    fn test_stream_loader_handler_load() {
+        let directory = tempdir().unwrap();
         let path = directory.path().join("checkpoint");
         let context = Context::without_handler().with_handler(StreamLoaderHandler);
 
-        let mut saved = loader(3);
-        saved.by_ref().take(4).for_each(|batch| drop(batch.unwrap()));
+        let mut saved = stream_loader(3);
+        for _ in 0..4 {
+            saved.next().unwrap().unwrap();
+        }
+
         context.save(&path, &saved, &SaveOptions::new()).unwrap();
         let expected = saved.take(5).map(|batch| batch.unwrap().into_value()).collect::<Vec<_>>();
 
-        let mut restored = loader(3).with_rows([2, 0]).unwrap();
+        let mut restored = stream_loader(3).with_rows([2, 0]).unwrap();
         context.load(&path, &mut restored).unwrap();
         assert_eq!(restored.state().step(), 4);
         let batches = restored.take(5).map(|batch| batch.unwrap().into_value()).collect::<Vec<_>>();
@@ -348,36 +406,53 @@ mod tests {
 
         // A loader with another number of rows needs other shards for each of them.
         assert_eq!(
-            context.load(&path, &mut loader(2)).unwrap_err().downcast_custom::<DatasetError>(),
+            context.load(&path, &mut stream_loader(2)).unwrap_err().downcast_custom::<DatasetError>(),
             Some(&DatasetError::InvalidArgument {
                 message: "the saved stream loader has other settings or another number of shards".to_string(),
             }),
         );
-        let error = context.load(&path, &mut loader(4)).unwrap_err();
-        assert!(matches!(
-            error,
-            CheckpointError::MissingCheckpoint { message }
-                if message.starts_with("no state for row 3 of the stream loader in `"),
-        ));
     }
 
     #[test]
-    fn test_stream_loader_handler_with_different_steps() {
-        let loader = |row| {
-            let shards = Shards(vec![vec![1, 2], vec![3, 4]]);
-            let loader = StreamLoader::new(shards, |_| Ok([1]), [1], 2, |_, examples| Ok(examples));
-            loader.unwrap().with_rows(row).unwrap()
-        };
-        let directory = tempfile::tempdir().unwrap();
+    fn test_stream_loader_handler_load_missing_or_misplaced_row() {
+        let directory = tempdir().unwrap();
+        let directory = FileSystemPath::from(directory.path());
+        let mut loader = stream_loader(2).with_rows([1]).unwrap();
+        assert_eq!(
+            StreamLoaderHandler.load(&directory, &mut loader),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!("no state for row 1 of the stream loader in `{directory}`"),
+            }),
+        );
+
+        let path = directory.join("row-1.json");
+        let state = stream_loader(2).state().select_rows([0]).unwrap();
+        path.write(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(
+            StreamLoaderHandler.load(&directory, &mut loader),
+            Err(CheckpointError::InvalidFile {
+                path: path.to_string(),
+                message: "expected only row 1 of the stream loader".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_stream_loader_handler_load_different_steps() {
+        let directory = tempdir().unwrap();
         let directory = FileSystemPath::from(directory.path());
         let options = MultiprocessingOptions::default();
-        let mut first = loader(vec![0]);
+
+        let mut first = stream_loader(2).with_rows([0]).unwrap();
         first.next().unwrap().unwrap();
+        let second = stream_loader(2).with_rows([1]).unwrap();
+
         StreamLoaderHandler.save(&directory, &first, &options).unwrap();
-        StreamLoaderHandler.save(&directory, &loader(vec![1]), &options).unwrap();
+        StreamLoaderHandler.save(&directory, &second, &options).unwrap();
+
         assert_eq!(
             StreamLoaderHandler
-                .load(&directory, &mut loader(vec![0, 1]))
+                .load(&directory, &mut stream_loader(2))
                 .unwrap_err()
                 .downcast_custom::<DatasetError>(),
             Some(&DatasetError::InvalidArgument {
@@ -385,30 +460,20 @@ mod tests {
                     .to_string(),
             }),
         );
-
-        // A loader without rows continues at the same step.
-        let mut empty = loader(vec![]);
-        StreamLoaderHandler.load(&directory, &mut empty).unwrap();
-        assert_eq!(empty.state().step(), 1);
     }
 
     #[cfg(feature = "xla")]
     #[test]
-    fn test_stream_loader_handler_with_different_process_counts() {
+    fn test_stream_loader_handler_load_different_process_counts() {
         let loader = |session: &Session, data, model| {
-            let shards = Shards((0..8).map(|shard| (10 * shard..10 * shard + 5).collect()).collect());
-            let examples = shards.map(|example| Ok(example as i32));
-            let collate = |_: &_, examples: Vec<i32>| Ok(HostArray::vector(examples).unwrap());
-            let loader = StreamLoader::new(examples, |_| Ok([1]), [2], 4, collate).unwrap();
-            let axes = [("data", data), ("model", model)]
-                .map(|(name, size)| MeshAxis::new(name, size, MeshAxisType::Explicit).unwrap());
-            let mesh = session.mesh(axes).unwrap();
-            PlacedDataLoader::new(loader.with_shuffle(3, 42).unwrap(), session, mesh, "data").unwrap()
+            PlacedDataLoader::new(array_stream_loader(42), session, mesh(session, data, model), "data").unwrap()
         };
+
         let steps = |loader: &mut PlacedDataLoader<StreamLoader<HostArray>>, count| {
             let batches = loader.take(count).map(|batch| batch.unwrap().into_value().copy_to_host().unwrap());
             batches.collect::<Vec<_>>()
         };
+
         let context = Context::without_handler().with_handler(StreamLoaderHandler);
         let process_context = |runtime: &DistributedRuntime| {
             let options = MultiprocessingOptions::new(runtime.process_index(), 2)
@@ -419,14 +484,18 @@ mod tests {
 
         let mut expected = loader(&cpu_session(4, None), 4, 1);
         let expected = steps(&mut expected, 12);
+
         for (data, model) in [(4, 1), (2, 2), (1, 4)] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = tempdir().unwrap();
             let path = directory.path().join("checkpoint");
 
             // The processes hold different rows, or the same ones if only the other axis divides the devices.
             with_two_processes(|runtime| {
                 let mut loader = loader(&cpu_session(2, Some(runtime)), data, model);
-                loader.by_ref().take(5).for_each(|batch| drop(batch.unwrap()));
+                for _ in 0..5 {
+                    loader.next().unwrap().unwrap();
+                }
+
                 let first = 2 * runtime.process_index();
                 let rows = if model < 4 {
                     vec![first, first + 1]
@@ -435,7 +504,14 @@ mod tests {
                 } else {
                     vec![]
                 };
-                assert_eq!(loader.primary_rows().unwrap(), rows);
+                let options = MultiprocessingOptions::new(runtime.process_index(), 2).unwrap();
+                assert_eq!(loader.primary_rows(&options).unwrap(), rows);
+
+                // An independent checkpoint needs every replica held by this process.
+                let independent = options.with_primary_process(None).unwrap();
+                let local = loader.state().rows().collect::<Vec<_>>();
+                assert_eq!(loader.primary_rows(&independent).unwrap(), local);
+
                 process_context(runtime).save(&path, &loader, &SaveOptions::new()).unwrap();
             });
 
@@ -443,6 +519,7 @@ mod tests {
             let mut single = loader(&cpu_session(2, None), 2, 1);
             context.load(&path, &mut single).unwrap();
             assert_eq!(steps(&mut single, 3), expected[5..8]);
+
             let path = directory.path().join("other");
             context.save(&path, &single, &SaveOptions::new()).unwrap();
 
@@ -451,6 +528,7 @@ mod tests {
                 let mut loader = loader(&cpu_session(2, Some(runtime)), data, model);
                 process_context(runtime).load(&path, &mut loader).unwrap();
                 assert_eq!(loader.state().step(), 8);
+
                 for expected in &expected[8..] {
                     let batch = loader.next().unwrap().unwrap().into_value();
                     for shard in batch.addressable_shards() {

@@ -57,8 +57,7 @@ not built Ryft with XLA before.
 
 ### Reference
 
-The dependencies are `ryft` and `ryft-optimizers`. Setting `default-features = false` on `ryft` runs the example without
-XLA.
+Enable the `optimizers` feature of `ryft`. Set `default-features = false` to run the example without XLA.
 
 ```toml
 {{#include ../../generated/xor-reference.toml}}
@@ -74,8 +73,8 @@ XLA.
 
 ### XLA
 
-Add `features = ["xla"]` to the `ryft` dependency and keep the same optimizer dependency. The first build downloads a
-native library of about 160 MB unless a copy is already cached.
+Enable both `optimizers` and `xla` on `ryft`. The first build downloads a native library of about 160 MB unless a copy
+is already cached.
 
 ```toml
 {{#include ../../generated/xor-xla.toml}}
@@ -86,7 +85,6 @@ with XLA](#what-changes-with-xla) explains the two places where `main` differs.
 
 ```rust
 {{#include ../../examples/xor/xla.rs:imports}}
-{{#include ../../examples/xor/model.rs:imports}}
 
 {{#include ../../examples/xor/model.rs:model}}
 

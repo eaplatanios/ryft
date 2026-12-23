@@ -1,9 +1,9 @@
 // ANCHOR: imports
+use ryft::optimizers::{Adam, Optimizable, Optimizer};
 use ryft::{
     Array, ArrayOperations, DotDimensionNumbers, Parameter, Parameterized,
     ProgramError, ReductionKind, differentiate_at,
 };
-use ryft_optimizers::{Adam, Optimizable, Optimizer};
 // ANCHOR_END: imports
 
 // ANCHOR: model

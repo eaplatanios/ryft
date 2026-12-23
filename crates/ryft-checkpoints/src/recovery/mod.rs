@@ -25,11 +25,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use ryft_core::filesystems::is_child_name;
+use ryft_core::filesystems::publications::PUBLICATION_SUFFIX;
 use ryft_core::{FileSystemError, FileSystemPath, TransferContext};
 
 use crate::contexts::CheckpointTransferContext;
 use crate::manifests::sha256_hex;
-use crate::paths::{TEMPORARY_DIRECTORY_SUFFIX, copy_tree, copy_tree_until, read_finalized_checkpoint_metadata};
+use crate::paths::{copy_tree, copy_tree_until, read_finalized_checkpoint_metadata};
 use crate::recovery::manifest::{Inspection, Inventory, reject_symlink, validate_deadline, visit_files};
 use crate::synchronization::Worker;
 use crate::{
@@ -183,7 +184,7 @@ impl SnapshotOptions {
             reject_symlink(&root)?;
             for name in root.list()? {
                 operation.validate_not_canceled()?;
-                let generation = name.strip_suffix(TEMPORARY_DIRECTORY_SUFFIX).unwrap_or(&name);
+                let generation = name.strip_suffix(PUBLICATION_SUFFIX).unwrap_or(&name);
                 if generation_step(generation).is_none() {
                     continue;
                 }

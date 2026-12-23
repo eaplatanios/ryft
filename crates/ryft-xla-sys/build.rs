@@ -601,17 +601,14 @@ impl BuildConfiguration {
     /// any existing extracted directory is replaced to keep the contents up to date. For extracted
     /// `ryft-xla-sys` archives, post-processing (e.g., renaming the static library) is applied.
     fn artifact_directory(&self, artifact: Artifact) -> Result<PathBuf> {
-        // We include the native source pins and the expected checksum in the extracted archive name to avoid reusing
-        // stale extracted files when either the native sources or the published artifact contents change.
+        // Use the build number until the published checksums are available. Two builds of the same sources can
+        // have different link dependencies.
         let artifact_name = self.precompiled_artifact_name(artifact);
         let artifact_name = artifact_name.trim_end_matches(".tar.gz").trim_end_matches(".whl");
-        let checksum_suffix = self
-            .precompiled_artifact_checksum(artifact)
-            .map(|checksum| format!("-{checksum}"))
-            .unwrap_or_default();
+        let revision = self.precompiled_artifact_checksum(artifact).unwrap_or(*XLA_BUILD);
         let archive_name = match artifact {
-            Artifact::RyftXlaSys => format!("{artifact_name}-{}-{}{}", *XLA_COMMIT, *JAX_COMMIT, checksum_suffix),
-            Artifact::PjrtPlugin => format!("{artifact_name}-{}{}", *XLA_COMMIT, checksum_suffix),
+            Artifact::RyftXlaSys => format!("{artifact_name}-{}-{}-{revision}", *XLA_COMMIT, *JAX_COMMIT),
+            Artifact::PjrtPlugin => format!("{artifact_name}-{}-{revision}", *XLA_COMMIT),
         };
 
         let extracted_path = dirs::cache_dir()
@@ -984,46 +981,46 @@ impl BuildConfiguration {
     fn precompiled_artifact_checksum(&self, artifact: Artifact) -> Option<&'static str> {
         match (artifact, self.operating_system, self.architecture, self.device) {
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cpu) => {
-                Some("14f093a8062b4be1d288c1ff610243de7b74782349e12b4af6118ad986907166")
+                Some("a1a79deea43fcf42f83341ef1246b484b6d486b5f921ca583b1579cade7df210")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cpu) => {
-                Some("39bb4faa8a1799c044a8c1bee70b9e166bd34d7905e7d4595388973d07fbce73")
+                Some("abab6075903c9ce87c3b050cc5d503208d362e056a104d61215072abe5f6e3a2")
             }
             (Artifact::RyftXlaSys, OperatingSystem::MacOS, Architecture::AArch64, Device::Cpu) => {
-                Some("9a7f7c5f3a826cecff62a63b766c8cc42efd00bddc3df07166e00b1fea95644f")
+                Some("37844ef566eb5634739068d0c35cd0c09feaa11acf84bd31774e60ca8944668c")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Windows, Architecture::X86_64, Device::Cpu) => {
-                Some("45fd7d6a5bb03b14211e79092783fed2754a4a0dac26773fb35f061bc5f94764")
+                Some("d8e178b77422e119ed2fd1afa77bc73cfd1bf9dd46b2d52f9b74a05843626599")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
-                Some("a6994a24aaec7a6fe66a495cbb560cd7952877a9fbf972adf74b6fff868cddf7")
+                Some("96c07a5c90e2565e61039311dcce8db6b71cf5cbd85bc35f0c77074d06936f73")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
-                Some("105a3a02d1af76b3a4173dd1477c5307dabcb78eb469a20fa5a14a7cbe4a9afd")
+                Some("2d92435a3767fa30d96ca2e215a7221efb7992f843c3fa70a69591222fd4f23b")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
-                Some("76c04680356f6674e8e87f3ad8a7671bde3adaf0e00fa0b74bf50eedbf602ff3")
+                Some("1938d0413f8b6dc097f4eebd040db166a5c0bc0eda9e25264357e7ba5ad2e047")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
-                Some("fdc2bff92e1c804a4cf355a637425431626a059df21f1e6cd279c14c933be1ef")
+                Some("d5ddaf16d3c5fceaf4c92ffd34010d2e31ad7c173b34ad18317f99154d7eb437")
             }
             (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
-                Some("fd4552c9fe261310707559523298520709a3bcec79156461918c5507bd483bfd")
+                Some("4c21aa17cfc956ad63b42129fdfadd72f1dcb3b5e67e81781b83a3e4dda2c819")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
-                Some("3ca02c026631af926c8314df83f0a524df7e982672b2ea51eb03d0044ed4a782")
+                Some("2e33cefaf0849d05d288ff61c27cecea1a5dce866c249dfc9bf91c08bf874403")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
-                Some("629e7f001f6e2323a2fb2bc2738626a5b43b4fb924ad2c6c2a9933e24dac7ba5")
+                Some("3614f23ac6799d98abf9ffff5a11dbaf31d3e7bed85d9da106a4b8afb59c5f09")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
-                Some("d6392f2f9d96a9987bd8e7f6f16e9f63acca6f6fecd07fd789506b166a5a5fb1")
+                Some("ca23f25c5ad0260895f5a1e46017b9b166f81b6dc37037d8226e664d9fe41b59")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
-                Some("a068e3ea1da0d051c17c84317f6bd4d7e6e743ba93b2c4721f6dfe234036f358")
+                Some("b00970e9789f96f4f2bfc612e1039ec5602c01a509de5432796151dc6766701f")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
-                Some("f57a0e9bbdd26e09736300269f6b7b25c8157ab30f6f273b12d0d08f1e45d44b")
+                Some("d44da536b6dcd1d415ee5fa556fba5843076beb07fa4fddda9cd76680c4bbdc8")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Tpu) => {
                 Some("e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3")

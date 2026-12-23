@@ -1,37 +1,26 @@
+//! Share requests for the same block or footer and evict the least recently used values when the cache is full.
+
 use std::collections::HashMap;
-use std::hash::Hash;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use lru::LruCache;
 
-use crate::errors::DatasetError;
+use crate::DatasetError;
 
 /// Values of type `V` that were used recently, up to a total size in bytes.
 ///
 /// Threads that request the same missing value at the same time share a single load. The value that was used last
 /// always stays in the cache, even if it exceeds the limit alone. Loading would otherwise start over for each of its
 /// examples.
-pub(super) struct Cache<K, V> {
+pub(super) struct Cache<V> {
     /// Loaded values and the loads in progress.
-    state: Mutex<CacheState<K, V>>,
+    state: Mutex<CacheState<V>>,
 
     /// Total size that the values may have.
     maximum_size: usize,
 }
 
-/// Contents of a [`Cache`].
-struct CacheState<K, V> {
-    /// Loaded values with their sizes.
-    values: LruCache<K, (Arc<V>, usize)>,
-
-    /// Total size of `values`.
-    size: usize,
-
-    /// Values that are being loaded. The loading thread holds the lock of the value until it is available.
-    loads: HashMap<K, Arc<Mutex<Option<Arc<V>>>>>,
-}
-
-impl<K: Copy + Eq + Hash, V> Cache<K, V> {
+impl<V> Cache<V> {
     /// Creates an empty cache whose values may have a total size of `maximum_size` bytes.
     pub(super) fn new(maximum_size: usize) -> Self {
         let state = CacheState { values: LruCache::unbounded(), size: 0, loads: HashMap::new() };
@@ -40,10 +29,10 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
 
     /// Returns the value for `key`. If it is not in the cache, calls `load`, which returns the value and its size.
     ///
-    /// After a failure, the next thread that waits for the value tries to load it again.
+    /// Concurrent callers share the result, including any error. A later request retries a failed load.
     pub(super) fn get_or_load<F: FnOnce() -> Result<(V, usize), DatasetError>>(
         &self,
-        key: K,
+        key: usize,
         load: F,
     ) -> Result<Arc<V>, DatasetError> {
         let pending = {
@@ -51,30 +40,42 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
             if let Some((value, _)) = state.values.get(&key) {
                 return Ok(Arc::clone(value));
             }
+
             Arc::clone(state.loads.entry(key).or_default())
         };
 
-        // A panic while loading leaves no value behind, so the next thread can simply try again.
-        let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(value) = &*pending {
-            return Ok(Arc::clone(value));
-        }
+        // Wait without holding the cache lock. A panic leaves the cell empty so another thread can retry.
+        pending
+            .get_or_init(|| {
+                let result = load();
+                let mut state = self.state.lock().unwrap();
+                state.loads.remove(&key);
+                let (value, size) = result?;
 
-        let (value, size) = load()?;
-        let value = Arc::new(value);
-        *pending = Some(Arc::clone(&value));
+                while state.size > self.maximum_size.saturating_sub(size) {
+                    let (_, (_, removed)) = state.values.pop_lru().unwrap();
+                    state.size -= removed;
+                }
 
-        let mut state = self.state.lock().unwrap();
-        state.loads.remove(&key);
-        state.values.put(key, (Arc::clone(&value), size));
-        state.size += size;
-        while state.size > self.maximum_size && state.values.len() > 1 {
-            let (_, (_, size)) = state.values.pop_lru().unwrap();
-            state.size -= size;
-        }
-
-        Ok(value)
+                let value = Arc::new(value);
+                state.values.put(key, (Arc::clone(&value), size));
+                state.size += size;
+                Ok(value)
+            })
+            .clone()
     }
+}
+
+/// Contents of a [`Cache`].
+struct CacheState<V> {
+    /// Loaded values with their sizes.
+    values: LruCache<usize, (Arc<V>, usize)>,
+
+    /// Total size of `values`.
+    size: usize,
+
+    /// Loads that other threads can join until their results are known.
+    loads: HashMap<usize, Arc<OnceLock<Result<Arc<V>, DatasetError>>>>,
 }
 
 #[cfg(test)]
@@ -92,11 +93,11 @@ mod tests {
         let cache = Cache::new(10);
         let load_count = AtomicUsize::new(0);
         let get = |key: usize, size| {
-            let load = || {
+            let result = cache.get_or_load(key, || {
                 load_count.fetch_add(1, Ordering::Relaxed);
                 Ok((key * 10, size))
-            };
-            assert_eq!(cache.get_or_load(key, load), Ok(Arc::new(key * 10)));
+            });
+            assert_eq!(result, Ok(Arc::new(key * 10)));
             load_count.load(Ordering::Relaxed)
         };
 
@@ -140,9 +141,10 @@ mod tests {
         let cache = Cache::new(1);
         let error = DatasetError::InvalidArgument { message: "no value".to_string() };
         assert_eq!(cache.get_or_load(0, || Err(error.clone())), Err(error));
+        assert!(cache.state.lock().unwrap().loads.is_empty());
+
         thread::scope(|scope| {
-            let load = || cache.get_or_load(0, || panic!("no value"));
-            assert!(scope.spawn(load).join().is_err());
+            assert!(scope.spawn(|| cache.get_or_load(0, || panic!("no value"))).join().is_err());
         });
         assert_eq!(cache.get_or_load(0, || Ok(("value", 1))), Ok(Arc::new("value")));
     }

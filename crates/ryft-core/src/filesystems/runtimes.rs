@@ -95,6 +95,8 @@ mod tests {
     fn test_blocking_runtime_drop() {
         let runtime = BlockingRuntime::new().unwrap();
         let clone = runtime.clone();
+
+        // The remaining clone must still be able to drive a future.
         drop(runtime);
         assert_eq!(clone.block_on(async { Ok(1) }), Ok(1));
 
@@ -105,7 +107,12 @@ mod tests {
             Ok(())
         };
         assert_eq!(clone.block_on(spawn), Ok(()));
-        Builder::new_current_thread().build().unwrap().block_on(async { drop(clone) });
+        Builder::new_current_thread().build().unwrap().block_on(async {
+            // Shutdown cannot wait for the blocking task, which still needs the sender to disconnect.
+            drop(clone);
+        });
+
+        // Let the blocking task finish after shutdown.
         drop(sender);
     }
 }

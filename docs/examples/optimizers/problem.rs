@@ -1,9 +1,9 @@
 // ANCHOR: imports
+use ryft::optimizers::{Adam, Optimizable, Optimizer};
 use ryft::{
     Array, ArrayOperations, Parameter, Parameterized, ProgramError,
     differentiate_at,
 };
-use ryft_optimizers::{Adam, Optimizable, Optimizer};
 // ANCHOR_END: imports
 
 // ANCHOR: point

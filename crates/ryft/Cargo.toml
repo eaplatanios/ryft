@@ -25,7 +25,9 @@ categories.workspace = true
 license.workspace = true
 
 [package.metadata.docs.rs]
-features = ["checkpoints", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = [
+    "checkpoints", "datasets", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps",
+]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -41,6 +43,7 @@ pre-release-replacements = [
 ryft-checkpoints = { workspace = true, optional = true, features = ["safetensors"] }
 ryft-core.workspace = true
 ryft-cuda = { workspace = true, optional = true, features = ["collectives"] }
+ryft-datasets = { workspace = true, optional = true, features = ["compression", "parquet"] }
 ryft-kernels.workspace = true
 ryft-macros.workspace = true
 ryft-mlir = { workspace = true, optional = true }
@@ -68,15 +71,17 @@ xla = [
     "ryft-xla",
     "ryft-checkpoints?/xla",
     "ryft-cuda?/xla",
+    "ryft-datasets?/xla",
     "ryft-rocm?/xla",
     "ryft-triton?/xla",
 ]
 
-checkpoints = ["dep:ryft-checkpoints"]
-hugging-face = ["ryft-core/hugging-face", "ryft-checkpoints?/hugging-face"]
-object-store = ["ryft-core/object-store", "ryft-checkpoints?/object-store"]
+checkpoints = ["dep:ryft-checkpoints", "ryft-datasets?/checkpoints"]
+hugging-face = ["ryft-core/hugging-face", "ryft-checkpoints?/hugging-face", "ryft-datasets?/hugging-face"]
+object-store = ["ryft-core/object-store", "ryft-checkpoints?/object-store", "ryft-datasets?/object-store"]
 zarr = ["checkpoints", "ryft-checkpoints/zarr"]
 zstd = ["zarr", "ryft-checkpoints/zstd"]
+datasets = ["dep:ryft-datasets"]
 optimizers = ["dep:ryft-optimizers"]
 tokenizers = ["dep:ryft-tokenizers"]
 renderers = ["tokenizers", "dep:ryft-renderers"]
@@ -130,6 +135,16 @@ required-features = ["zarr"]
 [[example]]
 name = "core_batched_tracing"
 path = "examples/core/batched_tracing.rs"
+
+[[example]]
+name = "datasets_hugging_face"
+path = "examples/datasets/hugging_face.rs"
+required-features = ["datasets", "hugging-face"]
+
+[[example]]
+name = "datasets_training"
+path = "examples/datasets/training.rs"
+required-features = ["checkpoints", "datasets"]
 
 [[example]]
 name = "kernels_cutile"

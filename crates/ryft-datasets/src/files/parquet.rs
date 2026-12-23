@@ -1,3 +1,5 @@
+//! Read selected columns of Parquet files, using the page index to limit the data needed for each block.
+
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
@@ -18,12 +20,11 @@ use serde::{Deserialize, Serialize};
 
 use ryft_core::FileSystemPath;
 
-use crate::datasets::{Dataset, IndexedDataset, IndexedIterator};
-use crate::errors::DatasetError;
 use crate::files::arrow::{Columns, Records};
 use crate::files::cache::Cache;
 use crate::files::{Block, BlockReader, DataFile, FileFormat, FileOptions};
 use crate::statistics::map_in_parallel;
+use crate::{Dataset, DatasetError, IndexedDataset, IndexedIterator};
 
 /// Number of bytes to read from the end of a file at first. This usually includes the whole footer and the page index.
 const FOOTER_READ_SIZE: u64 = 64 << 10;
@@ -109,7 +110,7 @@ struct Parquet {
     columns: Columns,
 
     /// Footers that were used last by the index of their file.
-    footers: Cache<usize, ArrowReaderMetadata>,
+    footers: Cache<ArrowReaderMetadata>,
 }
 
 impl Parquet {
@@ -152,6 +153,7 @@ impl FileFormat for Parquet {
         let blocks = map_in_parallel(files.len(), 1, options.worker_count, |index| {
             let footer = self.footer(index, &files[index])?;
             let projection = self.projection(&footer);
+
             let mut blocks = Vec::new();
             for (row_group, metadata) in footer.metadata().row_groups().iter().enumerate() {
                 // Cut the row group between pages of its largest column. The other columns can have pages that belong
@@ -163,45 +165,59 @@ impl FileFormat for Parquet {
 
                 let mut start = 0;
                 let mut size = 0;
-                let row_count = metadata.num_rows() as usize;
+                let row_count = usize::try_from(metadata.num_rows())
+                    .map_err(|_| files[index].error("the row group has an invalid row count"))?;
                 for (page, end) in pages.iter().zip(pages.iter().skip(1).map(|page| page.first_row_index as usize)) {
+                    if end > row_count || page.compressed_page_size < 0 {
+                        return Err(files[index].error("the row group has an invalid page index"));
+                    }
+
                     size += page.compressed_page_size as u64;
                     if size >= options.block_size && end > start {
-                        blocks.push(Block { file: index, len: end - start, location: RowRange { row_group, start } });
+                        let location = RowRange { row_group, start };
+                        blocks.push(Block { file: index, length: end - start, location });
                         (start, size) = (end, 0);
                     }
                 }
 
                 if row_count > start {
                     let location = RowRange { row_group, start };
-                    blocks.push(Block { file: index, len: row_count - start, location });
+                    blocks.push(Block { file: index, length: row_count - start, location });
                 }
             }
 
             Ok(blocks)
         })
         .map_err(|(_, error)| error)?;
+
         Ok(blocks.into_iter().flatten().collect())
     }
 
     fn load(&self, file: &DataFile, block: &Block<RowRange>) -> Result<(Records, usize), DatasetError> {
         let footer = self.footer(block.file, file)?;
         let projection = self.projection(&footer);
+
         let RowRange { row_group, start } = block.location;
         let changed = || file.error("the file has changed since it was indexed");
         let metadata = footer.metadata().row_groups().get(row_group).ok_or_else(changed)?;
-        let row_count = metadata.num_rows() as usize;
-        let rows = start..start + block.len;
-        if rows.end > row_count {
+        let row_count = usize::try_from(metadata.num_rows()).map_err(|_| changed())?;
+        if block.length > row_count.saturating_sub(start) {
             return Err(changed());
         }
 
         // Read all parts of the file at once, so that the file system can combine or parallelize the requests.
+        let rows = start..start + block.length;
         let mut ranges = Vec::new();
         for column in (0..metadata.num_columns()).filter(|column| projection.leaf_included(*column)) {
-            let (offset, size) = metadata.column(column).byte_range();
+            let chunk = metadata.column(column);
+            let offset = chunk.dictionary_page_offset().unwrap_or_else(|| chunk.data_page_offset());
+            if offset < 0 || chunk.compressed_size() < 0 {
+                return Err(file.error("the column has an invalid byte range"));
+            }
+
+            let offset = offset as u64;
             let Some(pages) = page_locations(&footer, row_group, column) else {
-                ranges.push(offset..offset + size);
+                ranges.push(offset..offset + chunk.compressed_size() as u64);
                 continue;
             };
 
@@ -211,6 +227,10 @@ impl FileFormat for Parquet {
                 let end = pages.get(index + 1).map_or(row_count, |page| page.first_row_index as usize);
                 if page.first_row_index as usize >= rows.end || end <= rows.start {
                     continue;
+                }
+
+                if page.offset < 0 || page.compressed_page_size < 0 {
+                    return Err(file.error("the page has an invalid byte range"));
                 }
 
                 let page = page.offset as u64..page.offset as u64 + page.compressed_page_size as u64;
@@ -226,21 +246,23 @@ impl FileFormat for Parquet {
 
         ranges.retain(|range| !range.is_empty());
 
-        let mut bytes = vec![0; ranges.iter().map(|range| range.end - range.start).sum::<u64>() as usize];
-        file.path.read_ranges_into(&mut ranges.iter().cloned(), &mut bytes)?;
+        let bytes = file.read_ranges(&ranges)?;
         let parts = FileParts { size: file.size, ranges, bytes: bytes.into() };
 
         let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(parts, (*footer).clone())
             .with_row_groups(vec![row_group])
             .with_projection(projection)
             .with_row_selection(RowSelection::from_consecutive_ranges(iter::once(rows), row_count))
-            .with_batch_size(block.len)
+            .with_batch_size(block.length)
             .build()
             .and_then(|reader| Ok(reader.collect::<Result<Vec<_>, _>>()?))
             .map_err(|error| file.error(error.to_string()))?;
         let records = Records::new(batches);
-        let size = records.size();
+        if records.len() != block.length {
+            return Err(changed());
+        }
 
+        let size = records.size();
         Ok((records, size))
     }
 
@@ -318,6 +340,7 @@ mod tests {
     use parquet::file::metadata::KeyValue;
     use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
     use pretty_assertions::assert_eq;
+    use tempfile::tempdir;
 
     use ryft_core::FileSystemError;
 
@@ -346,6 +369,7 @@ mod tests {
             ("text", Arc::new(texts)),
         ])
         .unwrap();
+
         let properties = properties
             .set_max_row_group_row_count(Some(300))
             .set_data_page_row_count_limit(50)
@@ -359,7 +383,7 @@ mod tests {
 
     #[test]
     fn test_parquet_dataset_open() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("examples.parquet");
         let expected = (0..1000).map(example).collect::<Vec<_>>();
 
@@ -377,6 +401,7 @@ mod tests {
                 &path,
                 WriterProperties::builder().set_compression(compression).set_dictionary_enabled(index % 2 == 0),
             );
+
             for block_size in [0, 1000, u64::MAX] {
                 let options = FileOptions::new().with_block_size(block_size);
                 let dataset = ParquetDataset::<Example>::open([&path], options).unwrap();
@@ -403,7 +428,7 @@ mod tests {
         }
 
         // The type of a column can differ as well as the set of columns.
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let labels = DictionaryArray::<Int32Type>::from_iter([Some("a"), None]);
         let columns = [
             vec![("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef)],
@@ -439,7 +464,7 @@ mod tests {
 
     #[test]
     fn test_parquet_dataset_open_invalid_files() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("examples.parquet");
         for contents in ["", "text", "a text that is longer than the footer"] {
             fs::write(&path, contents).unwrap();
@@ -453,7 +478,7 @@ mod tests {
 
     #[test]
     fn test_parquet_dataset_block_lengths() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("examples.parquet");
         write(&path, WriterProperties::builder().set_dictionary_enabled(false));
 
@@ -476,8 +501,8 @@ mod tests {
     }
 
     #[test]
-    fn test_parquet_dataset_get_requests() {
-        let directory = tempfile::tempdir().unwrap();
+    fn test_parquet_dataset_get() {
+        let directory = tempdir().unwrap();
         let path = directory.path().join("examples.parquet");
         let counter = RequestCounter::default();
         let open = || {
@@ -495,6 +520,7 @@ mod tests {
                 scope.spawn(|| assert_eq!(dataset.get(420), Ok(example(420))));
             }
         });
+
         let (requests, page_bytes) = counter.take();
         assert_eq!(requests, 2);
         assert_eq!(dataset.get(449), Ok(example(449)));

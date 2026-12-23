@@ -89,6 +89,10 @@ The `lib` directory contains `libryft-xla-sys.a`. The directive
 `cargo::rustc-link-lib=static:+whole-archive=ryft-xla-sys` tells the linker to retain even the objects whose only job is
 to register a compiler, including the CPU compiler.
 
+Cargo links Zstandard through `zstd-sys`, which also supplies it to crates such as Parquet. The static archive
+contains references to Zstandard but omits its implementation. This keeps the whole-archive link from pulling
+in a second copy. Bazel tools and standalone PJRT plugins still link Zstandard through Bazel.
+
 If Cargo reports `Fresh`, it has reused the build script's output. Run the following command and find the
 `build-script-executed` message for `ryft-xla-sys`. Its `linked_paths` and `linked_libs` fields give the same search
 paths and libraries.
@@ -317,7 +321,8 @@ assets, and Rust bindings in sync.
 3. Match the pinned OpenXLA toolchain, dependency initialization, [`.bazelversion`][bazel-version], and
    [`.bazelrc`][bazelrc]. Bazel applies overrides from the root module only. Fetch upstream patches at the selected
    revision and verify their integrity hashes. Keep local changes in [`patches/`][patches] and refresh
-   `MODULE.bazel.lock`.
+   `MODULE.bazel.lock`. Riegeli uses Zstandard's static-only API, so keep the Bazel `zstd` headers at the version
+   bundled by the workspace's `zstd-sys` dependency.
 4. Keep sandboxing enabled so undeclared copies of generated headers cannot shadow declared inputs. Keep the MLIR C API
    dependencies in one target family. Mixing ordinary targets with their `Objects` variants can introduce duplicate
    definitions when Cargo links the entire static library.

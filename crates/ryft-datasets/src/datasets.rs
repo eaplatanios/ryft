@@ -1,8 +1,7 @@
 //! Read examples in sequence or by index.
 //!
-//! [`Dataset`] promises only what every source of examples can provide. It returns an iterator over the examples of a
-//! shard and can continue from a saved position. The number of examples may be unknown or infinite. [`IndexedDataset`]
-//! adds a length and random access, which shuffling, batch planning and
+//! [`Dataset`] returns an iterator over the examples of a shard and can continue from a saved position. The number of
+//! examples may be unknown or infinite. [`IndexedDataset`] adds a length and random access, which batch planning and
 //! [`ExampleStatistics`](crate::ExampleStatistics) need.
 //!
 //! Vectors and slices of cloneable examples implement both traits. So do references and [`Arc`]s of other datasets,
@@ -56,10 +55,10 @@
 //! # }
 //! ```
 
+use std::ops::Range;
 use std::sync::Arc;
 
-use crate::adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, SelectedDataset, ShuffledDataset};
-use crate::errors::DatasetError;
+use crate::{ConcatenatedDataset, DatasetError, ExpandedDataset, MappedDataset, SelectedDataset, ShuffledDataset};
 
 /// Examples that can be read in sequence. The sequence may be infinite.
 ///
@@ -105,8 +104,8 @@ pub trait Dataset: Send + Sync {
         MappedDataset::new(self, function)
     }
 
-    /// Shuffles the examples of each shard within windows of `window_size` consecutive examples. The last window
-    /// of a shard can be shorter. The order depends only on `seed`, the shard, and the number of the window.
+    /// Shuffles the examples of each shard within windows of `window_size` consecutive examples. The last window of
+    /// a shard can be shorter. The order depends only on `seed`, the shard, and the number and length of the window.
     ///
     /// ```rust
     /// # use ryft_datasets::{Dataset, DatasetError};
@@ -117,10 +116,9 @@ pub trait Dataset: Send + Sync {
     /// # }
     /// ```
     ///
-    /// An iterator holds the examples of one window in memory. Larger windows mix the examples better, but continuing
-    /// from a position reads its window again. This works for every dataset, including an infinite one. For an
-    /// [`IndexedDataset`], prefer an [`Order`](crate::Order), which shuffles all examples and holds none of
-    /// them in memory.
+    /// An iterator holds the examples of one window in memory. Larger windows mix the examples better, but
+    /// continuing from inside a window reads it again. This works for every dataset, including an infinite one. For
+    /// an [`IndexedDataset`], prefer an [`Order`](crate::Order), which can shuffle all examples without loading them.
     ///
     /// Every iterator over the same shard returns the same order. A [`StreamLoader`](crate::StreamLoader) can shuffle
     /// a dataset in another order each time that it starts over.
@@ -169,7 +167,7 @@ pub trait DatasetIterator: Iterator<Item = Result<<Self as DatasetIterator>::Exa
 /// }
 /// ```
 pub trait IndexedDataset: Dataset {
-    /// Returns the number of examples in this dataset.
+    /// Returns the number of examples in this dataset. The length must stay the same for the lifetime of the dataset.
     fn len(&self) -> usize;
 
     /// Returns `true` if this dataset has no examples.
@@ -236,23 +234,27 @@ pub trait IndexedDataset: Dataset {
     ///
     /// Returns [`DatasetError::InvalidArgument`] if `counts` does not have one element per example or the total number
     /// of outputs overflows a [`usize`].
-    fn expand<
-        T: Send,
-        I: IntoIterator<Item = usize>,
-        F: Fn(Self::Example, usize) -> Result<T, DatasetError> + Send + Sync,
-    >(
+    fn expand<T: Send, I: IntoIterator<Item = usize>, F>(
         self,
         counts: I,
         function: F,
     ) -> Result<ExpandedDataset<Self, F>, DatasetError>
     where
         Self: Sized,
+        F: Fn(Self::Example, usize) -> Result<T, DatasetError> + Send + Sync,
     {
         ExpandedDataset::new(self, counts, function)
     }
 
     /// Appends the examples of `other` to this dataset. Both must have the same type of examples.
-    fn concatenate<D: IndexedDataset<Example = Self::Example>>(self, other: D) -> ConcatenatedDataset<Self, D>
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatasetError::InvalidArgument`] if the combined length overflows a [`usize`].
+    fn concatenate<D: IndexedDataset<Example = Self::Example>>(
+        self,
+        other: D,
+    ) -> Result<ConcatenatedDataset<Self, D>, DatasetError>
     where
         Self: Sized,
     {
@@ -267,8 +269,8 @@ pub struct IndexedIterator<'o, D: ?Sized> {
     /// Dataset that the examples belong to.
     dataset: &'o D,
 
-    /// Index of the next example. Equals the length of the dataset at the end.
-    index: usize,
+    /// Indices of the remaining examples.
+    indices: Range<usize>,
 }
 
 impl<'o, D: ?Sized + IndexedDataset> IndexedIterator<'o, D> {
@@ -286,14 +288,14 @@ impl<'o, D: ?Sized + IndexedDataset> IndexedIterator<'o, D> {
         }
 
         let index = position.unwrap_or(0);
-        let len = dataset.len();
-        if index > len {
+        let length = dataset.len();
+        if index > length {
             return Err(DatasetError::InvalidArgument {
-                message: format!("position {index} is out of bounds for a dataset of length {len}"),
+                message: format!("position {index} is out of bounds for a dataset of length {length}"),
             });
         }
 
-        Ok(Self { dataset, index })
+        Ok(Self { dataset, indices: index..length })
     }
 }
 
@@ -301,22 +303,22 @@ impl<D: ?Sized + IndexedDataset> Iterator for IndexedIterator<'_, D> {
     type Item = Result<D::Example, DatasetError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.dataset.len() {
-            return None;
-        }
+        Some(self.dataset.get(self.indices.next()?))
+    }
 
-        let example = self.dataset.get(self.index);
-        self.index += 1;
-        Some(example)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
     }
 }
+
+impl<D: ?Sized + IndexedDataset> ExactSizeIterator for IndexedIterator<'_, D> {}
 
 impl<D: ?Sized + IndexedDataset> DatasetIterator for IndexedIterator<'_, D> {
     type Example = D::Example;
     type Position = usize;
 
     fn position(&self) -> usize {
-        self.index
+        self.indices.start
     }
 }
 
@@ -420,12 +422,12 @@ impl<D: ?Sized + IndexedDataset> IndexedDataset for Arc<D> {
     }
 }
 
-/// Returns `index` if it is less than `len`, the length of the dataset that it refers to. Otherwise returns
+/// Returns `index` if it is in bounds for a dataset of the given `length`. Otherwise returns
 /// [`DatasetError::InvalidArgument`].
-pub(crate) fn validate_index(index: usize, len: usize) -> Result<usize, DatasetError> {
-    if index >= len {
+pub(crate) fn validate_index(index: usize, length: usize) -> Result<usize, DatasetError> {
+    if index >= length {
         return Err(DatasetError::InvalidArgument {
-            message: format!("example index {index} is out of bounds for a dataset of length {len}"),
+            message: format!("example index {index} is out of bounds for a dataset of length {length}"),
         });
     }
 
@@ -472,6 +474,16 @@ mod tests {
         let mut iterator = IndexedIterator::new([0; 0].as_slice(), 0, None).unwrap();
         assert_eq!(iterator.next(), None);
         assert_eq!(iterator.position(), 0);
+    }
+
+    #[test]
+    fn test_indexed_iterator_size_hint() {
+        let mut iterator = IndexedIterator::new([10, 20, 30].as_slice(), 0, Some(1)).unwrap();
+        assert_eq!(iterator.size_hint(), (2, Some(2)));
+        assert_eq!(iterator.next(), Some(Ok(20)));
+        assert_eq!(iterator.len(), 1);
+        assert_eq!(iterator.next(), Some(Ok(30)));
+        assert_eq!(iterator.size_hint(), (0, Some(0)));
     }
 
     #[test]

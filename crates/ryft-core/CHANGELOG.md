@@ -29,8 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   writes files through a `FileSystem`, which can be a `LocalFileSystem` or, with the new `object-store` feature, an
   `ObjectStoreFileSystem`. `TransferContext` applies `MemoryLimits` and cancellation to the transfers of one operation
   and reports them to a `TransferObserver`. `MemoryBudget` reserves space for temporary buffers.
+- Added `Publication` and `FileSystemPath::publication` for making several files visible together. Local disks rename
+  a directory, and the Hugging Face Hub creates one commit.
 - Added the `hugging-face` feature with `HuggingFaceFileSystem`, which reads the files of a model or dataset repository
-  on the Hugging Face Hub at one commit.
+  on the Hugging Face Hub at one commit. It can also write files, upload large ones with Xet, open a pull request and
+  create a repository with a given `RepositoryVisibility`.
 - Added `RandomState<P>`, a single-parameter generator state with `from_seed` for host arrays and `split` for a fixed
   number of independent streams.
 - Added `WhileOperation::with_pipeline_stages` to request a pipeline stage count for one loop, which is only relevant

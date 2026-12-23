@@ -13,15 +13,17 @@ bazel_dep(name = "rules_cc", version = "0.2.25")
 bazel_dep(name = "rules_ml_toolchain")
 bazel_dep(name = "rules_python", version = "2.4.5")
 bazel_dep(name = "xla")
+bazel_dep(name = "zstd", version = "1.6.0")
 
 XLA_COMMIT = "81e0dbf11b269cffad51cfc546dab6f078249227"
 
 XLA_SHA256 = "c4c7718897102ca5436bf823fa15746389144d0a5fe9ab5798248b5c27b04456"
 
-# Number of the native build for this `XLA_COMMIT`. The archives are released as
+# Number of the native build for this `XLA_COMMIT`, read by `build.rs` and the release workflow. The archives ship as
 # `ryft-xla-sys-<XLA_COMMIT>-<XLA_BUILD>`. Published crates verify the checksums of their archives,
 # so a build with different contents needs a new number.
-XLA_BUILD = "2"
+# buildifier: disable=unused-variable
+XLA_BUILD = "3"
 
 JAX_COMMIT = "9564ca1d3df0d312cad4346458b8d41ce5204ff7"
 
@@ -138,6 +140,12 @@ use_repo(llvm, "llvm-project")
 
 third_party = use_extension("@xla//third_party/extensions:third_party.bzl", "third_party_ext")
 use_repo(third_party, "shardy", "stablehlo", "triton")
+
+# LLVM and Riegeli use XLA's separate `net_zstd` repository. Compile both against the same headers as `zstd-sys`.
+override_repo(
+    third_party,
+    net_zstd = "zstd",
+)
 
 cuda = use_extension("@rules_ml_toolchain//extensions:cuda_configure.bzl", "cuda_configure_ext")
 use_repo(cuda, "local_config_cuda")

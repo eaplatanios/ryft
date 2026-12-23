@@ -85,16 +85,17 @@ On the macOS CPU, the [two-process example](../sharding/multiple-processes.md) *
 processes. Compiling the collective across those processes was **unsupported** (M4).
 
 No run on ROCm, TPU, Neuron, Metal, MPS, Windows or Linux `x86_64` is available for this page. The DGX Spark has one
-GPU, so sharding across GPUs, the two-GPU collectives of `ryft-cuda` and the GPU version of [Multiple
-Processes](../sharding/multiple-processes.md) remain untested. The first run of [Buffers and Data
-Transfers](../arrays/buffers-and-data-transfers.md) on the GB10 failed with `index out of bounds: the len is 1 but the
-index is 1`. On its second run, the program selected device 0 when no second device was available. This checked the
-single-device path only (S8).
+GPU, so sharding across GPUs, the two-GPU collectives of `ryft-cuda` and the GPU version of
+[Multiple Processes](../sharding/multiple-processes.md) remain untested. The first run of
+[Buffers and Data Transfers](../arrays/buffers-and-data-transfers.md) on the GB10 failed with `index out of bounds:
+the len is 1 but the index is 1`. On its second run, the program selected device 0 when no second device was available.
+This checked the single-device path only (S8).
 
-The guide shows the CPU outputs. On the GB10, two XLA examples gave different numbers (S8). [A Complete Training
-Loop](../training/complete-training-loop.md) passed its assertions with different losses and predictions, and
-[Rematerialization](../differentiation/rematerialization.md) failed an exact gradient comparison. The gradient example
-now allows an absolute difference of `1e-6`, and it passed on subsequent GB10 runs.
+The guide shows the CPU outputs. On the GB10, two XLA examples gave different numbers (S8). An earlier version of
+[A Complete Training Loop](../training/complete-training-loop.md) without a data loader passed its assertions with
+different losses and predictions, and [Rematerialization](../differentiation/rematerialization.md) failed an exact
+gradient comparison. The gradient example now allows an absolute difference of `1e-6`, and it passed on subsequent
+GB10 runs.
 
 ## Kernel Compilers
 

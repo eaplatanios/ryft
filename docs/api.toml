@@ -13,7 +13,7 @@
 # The most bytes that Pages may serve, which is the Pages artifact plus the built book, summed over file sizes. GitHub
 # Pages allows 1 GB, and this budget leaves room for assets, redirects and downloads. Exceeding it fails the check.
 # Never delete a crate or trim an index to fit.
-budget-bytes = 900_000_000
+budget-bytes = 950_000_000
 
 # The rustdoc lints that both builds deny, passed through `RUSTDOCFLAGS`. The tool requires the three below.
 denied-lints = [
@@ -53,7 +53,9 @@ denied-lints = [
 # `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
 [[packages]]
 name = "ryft"
-features = ["checkpoints", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = [
+  "checkpoints", "datasets", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps",
+]
 pages = true
 gated-texts = [{ page = "ryft/index.html", text = "../ryft_cuda/index.html" }]
 
@@ -80,16 +82,13 @@ features = ["xla", "cutile", "cuda-12", "cuda-13"]
 pages = true
 gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html"]
 
-# `ryft-datasets` is not ready for release. The guide does not cover it, so the Pages artifact leaves out its pages as
-# well. Give it pages when it is released.
 [[packages]]
 name = "ryft-datasets"
 features = [
   "checkpoints", "compression", "hugging-face", "object-store", "parquet", "xla", "cuda-12", "cuda-13", "rocm-10",
   "tpu", "neuron", "metal", "mps",
 ]
-pages = false
-reason = "It is not ready for release, and the guide does not cover it yet."
+pages = true
 gated-pages = [
   "ryft_datasets/checkpoints/index.html",
   "ryft_datasets/files/arrow/index.html",
@@ -218,7 +217,7 @@ message = "unclosed HTML tag `ValueRange`"
 # come from the documentation of `bytemuck`.
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft/arrays/elements/struct.bf16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -227,7 +226,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft/arrays/elements/struct.f16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -290,7 +289,7 @@ reason = """
   stops linking to it."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft/arrays/struct.bf16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -299,7 +298,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft/arrays/struct.f16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -326,7 +325,7 @@ reason = """
   stops linking to it."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft/struct.bf16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -335,7 +334,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft/struct.f16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -344,7 +343,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft_core/arrays/elements/struct.bf16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -353,7 +352,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft_core/arrays/elements/struct.f16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -362,7 +361,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft_core/arrays/struct.bf16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -371,7 +370,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft_core/arrays/struct.f16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -380,7 +379,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft_core/struct.bf16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """
@@ -389,7 +388,7 @@ reason = """
   record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
-artifact = "complete"
+artifact = "both"
 page = "ryft_core/struct.f16.html"
 href = "CheckedBitPattern::is_valid_bit_pattern"
 reason = """

@@ -40,13 +40,11 @@
 //!
 //! # Distributed Runs
 //!
-//! Every process creates the same planner and loader. The plans cover all rows, so each process knows the composition
-//! of the whole batch, and all of them take the same number of steps. Processes that plan with different data would
-//! train on inconsistent batches without noticing. Before the first batch, and after each restored state, the processes
-//! of the mesh therefore compare their states through the [`DistributedRuntime`](ryft_xla::DistributedRuntime) of the
-//! session. If the planner, the key or the position of one process differs, all of them return an error. All processes
-//! must request the first batches of their loaders in the same order. The processes do not compare the types of their
-//! rows, and nothing is compared for a session without a distributed runtime.
+//! Every process creates the same loader. Before the first batch and after each restore, the processes of the mesh
+//! compare their states through the session's [`DistributedRuntime`](ryft_xla::DistributedRuntime). If the planner,
+//! number of epochs, key or position of one process differs, all of them return an error. Each process must request the
+//! first batches of its loaders in the same order, even for a loader that has finished. The processes do not compare
+//! the types of their rows, and a session without a distributed runtime skips this check.
 //!
 //! The state of a [`DataLoader`] does not depend on the number of processes. A run can save it with two processes and
 //! continue with one, as long as the number of rows and the planner stay the same.
@@ -71,14 +69,16 @@ use ryft_core::{
     ShardingDimension, StaticShape, Typed,
 };
 use ryft_pjrt::{Error as PjrtError, KeyValueStore};
-use ryft_xla::{Array, Session, ShardLayout};
+use ryft_xla::{Array, Error as XlaError, Session, ShardLayout};
 
-use crate::errors::DatasetError;
-use crate::loaders::{Batch, DataLoader, DataLoaderState, RowContext, spawn};
-use crate::planners::BatchPlan;
-use crate::streams::{StreamLoader, StreamLoaderState, StreamStep};
+#[cfg(feature = "checkpoints")]
+use ryft_checkpoints::MultiprocessingOptions;
 
-use self::sealed::PlaceableLoader;
+use crate::loaders::spawn;
+use crate::{
+    Batch, BatchPlan, DataLoader, DataLoaderState, DatasetError, RowContext, StreamLoader, StreamLoaderState,
+    StreamStep,
+};
 
 /// Time that a process waits for the others to request their first batch.
 const AGREEMENT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -89,9 +89,10 @@ const AGREEMENT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// host arrays. Each [`Batch`] holds the same structure with global XLA arrays, whose leading dimension consists of the
 /// rows. Refer to the [module documentation](self) for an example and for more information on distributed runs.
 ///
-/// The arrays of all rows must have the same data types and shapes as those of the first row. This loader ignores
-/// their layouts and shardings. Failures work as described for the [`DataLoader`](crate::loaders#failures) and the
-/// [`StreamLoader`](crate::streams#failures).
+/// The arrays of all rows must have the same paths, data types and shapes as those of the first row. The loader ignores
+/// their layouts and shardings. It copies any fields outside the arrays from the first local row of each batch, so keep
+/// these fields the same across rows and processes. See how [`DataLoader`](crate::loaders#failures) and
+/// [`StreamLoader`](crate::streams#failures) report failures.
 pub struct PlacedDataLoader<L: BatchLoader> {
     /// Loader of the local rows. The placement thread locks it for as long as it runs.
     loader: Arc<Mutex<L>>,
@@ -108,8 +109,8 @@ pub struct PlacedDataLoader<L: BatchLoader> {
     /// Total time that callers spent waiting for batches.
     wait_time: Duration,
 
-    /// Whether loading or placing a batch failed since the last call of [`Self::restore`].
-    has_failed: bool,
+    /// Whether loading ended or failed since the last call of [`Self::restore`].
+    has_stopped: bool,
 
     /// Thread that places the batches, or [`None`] while nothing is being loaded.
     stage: Option<PlacementStage<L>>,
@@ -128,7 +129,8 @@ where
     /// # Errors
     ///
     /// Returns [`DatasetError::InvalidArgument`] if the rows cannot be divided evenly along the axis or if none of the
-    /// devices in `mesh` belongs to this process. Returns [`DatasetError::Custom`] if `mesh` has no such axis.
+    /// devices in `mesh` belongs to this process. A [`StreamLoader`] that has already loaded batches must know the
+    /// positions of all rows assigned to this process. Returns [`DatasetError::Custom`] if `mesh` has no such axis.
     pub fn new(loader: L, session: &Session, mesh: DeviceMesh, axis: &str) -> Result<Self, DatasetError> {
         let row_count = loader.row_count();
         let layout = row_layout(row_count, &mesh, axis)?;
@@ -142,7 +144,8 @@ where
             });
         }
 
-        let process_index = local_process_index(session)?;
+        let process_index =
+            session.client().process_index().map_err(|error| DatasetError::custom(XlaError::from(error)))?;
         let local_shards = layout
             .descriptors()
             .iter()
@@ -156,8 +159,13 @@ where
         }
 
         // Replicas start at the same row, so they share a block.
-        let blocks = local_shards.iter().map(|(_, start)| *start).collect::<BTreeSet<_>>();
-        let devices = local_shards.iter().map(|(device, start)| (*device, blocks.range(..start).count())).collect();
+        let mut blocks = local_shards.iter().map(|(_, start)| *start).collect::<Vec<_>>();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let devices = local_shards
+            .into_iter()
+            .map(|(device, start)| (device, blocks.binary_search(&start).unwrap()))
+            .collect();
         let rows = blocks.iter().flat_map(|start| *start..*start + rows_per_device).collect::<Vec<_>>();
         let loader = loader.with_rows(rows.iter().copied())?;
 
@@ -175,7 +183,7 @@ where
             }),
             device_prefetch_count: 1,
             wait_time: Duration::ZERO,
-            has_failed: false,
+            has_stopped: false,
             stage: None,
         })
     }
@@ -183,6 +191,9 @@ where
     /// Lets up to `device_prefetch_count` batches wait on the devices in addition to the one that the caller works on.
     /// The default is one. The value zero has the same effect as one. [`DataLoader::with_prefetch_count`] separately
     /// limits the batches in host memory.
+    ///
+    /// Changing this setting restarts placement. In a distributed run, call this function on every process at the same
+    /// step so that all processes compare their states again together.
     pub fn with_device_prefetch_count(mut self, device_prefetch_count: usize) -> Self {
         self.stop();
         self.device_prefetch_count = device_prefetch_count.max(1);
@@ -200,6 +211,37 @@ where
         self.wait_time
     }
 
+    /// Returns the rows that this process saves. In a shared checkpoint, the participant with the lowest index among
+    /// those holding a row saves it on behalf of its replicas.
+    #[cfg(feature = "checkpoints")]
+    pub(crate) fn primary_rows(&self, multiprocessing: &MultiprocessingOptions) -> Result<Vec<usize>, DatasetError> {
+        if multiprocessing.primary_process().is_none() || multiprocessing.participant_count() == 1 {
+            return Ok(self.placement.rows.clone());
+        }
+
+        let RowPlacement { session, mesh, axis, row_count, rows_per_device, .. } = &*self.placement;
+        if let Some(runtime) = session.distributed_runtime()
+            && (runtime.process_index() != multiprocessing.process_index()
+                || runtime.process_count() != multiprocessing.process_count())
+        {
+            return Err(DatasetError::InvalidArgument {
+                message: "the saving processes must match the distributed XLA runtime".to_string(),
+            });
+        }
+
+        let mut processes = BTreeMap::new();
+        for shard in row_layout(*row_count, mesh, axis)?.descriptors() {
+            let process = shard.device().process_index();
+            if multiprocessing.is_participant(process) {
+                let lowest = processes.entry(shard.slice()[0].start).or_insert(process);
+                *lowest = process.min(*lowest);
+            }
+        }
+
+        let blocks = processes.into_iter().filter(|(_, process)| *process == multiprocessing.process_index());
+        Ok(blocks.flat_map(|(start, _)| start..start + rows_per_device).collect())
+    }
+
     /// Continues from `state`, which can come from a loader without placement or from a run with another number of
     /// processes. Refer to [`DataLoader::restore`] and [`StreamLoader::restore`] for more information. Every process of
     /// the mesh must restore a state from the same step.
@@ -210,63 +252,54 @@ where
     pub fn restore(&mut self, state: L::State) -> Result<(), DatasetError> {
         self.stop();
 
-        // The loader only keeps the rows of this process.
-        let mut loader = self.lock_loader();
-        loader.restore(state)?;
-        let state = loader.state().clone();
-        drop(loader);
+        let state = {
+            // Keep the lock through the read of the restored state, which holds only the rows of this process.
+            let mut loader = self.lock_loader();
+            loader.restore(state)?;
+            loader.state().clone()
+        };
 
         self.state = state;
-        self.has_failed = false;
+        self.has_stopped = false;
         Ok(())
     }
 
     /// Returns the next batch, or [`None`] if there are no more.
     fn load(&mut self) -> Result<Option<Batch<PlacedRows<L>, L::Metadata>>, DatasetError> {
         if self.stage.is_none() {
-            if self.lock_loader().is_finished() {
-                return Ok(None);
-            }
-            self.stage = Some(self.start()?);
+            self.stage = self.start()?;
         }
 
-        let Some((batch, state)) = self.stage.as_mut().unwrap().receive()? else { return Ok(None) };
+        let Some(stage) = &mut self.stage else { return Ok(None) };
+        let Some((batch, state)) = stage.receive()? else { return Ok(None) };
         let batch = batch?;
         self.state = state;
         Ok(Some(batch))
     }
 
-    /// Returns the rows of this process that no process with a lower index holds. Every row of the batch is one of
-    /// these rows on exactly one process.
-    #[cfg(feature = "checkpoints")]
-    pub(crate) fn primary_rows(&self) -> Result<Vec<usize>, DatasetError> {
-        let RowPlacement { session, mesh, axis, row_count, rows_per_device, .. } = &*self.placement;
-        let mut processes = BTreeMap::new();
-        for shard in row_layout(*row_count, mesh, axis)?.descriptors() {
-            let process = shard.device().process_index();
-            let lowest = processes.entry(shard.slice()[0].start).or_insert(process);
-            *lowest = process.min(*lowest);
-        }
+    /// Compares the states of all processes and starts the placement thread if there are batches left.
+    fn start(&self) -> Result<Option<PlacementStage<L>>, DatasetError> {
+        // Even a finished loader must take part in the comparison or the other processes can wait for it until timeout.
+        let stop = {
+            // Release the loader after starting the workers so that the placement thread can take it.
+            let mut loader = self.lock_loader();
+            self.placement.compare_states(&*loader)?;
+            if loader.is_finished() {
+                return Ok(None);
+            }
 
-        let process_index = local_process_index(session)?;
-        let blocks = processes.into_iter().filter(|(_, process)| *process == process_index);
-        Ok(blocks.flat_map(|(start, _)| start..start + rows_per_device).collect())
-    }
-
-    /// Compares the states of all processes and starts the placement thread.
-    fn start(&self) -> Result<PlacementStage<L>, DatasetError> {
-        let state = self.lock_loader().describe_state()?;
-        self.placement.compare_states(state)?;
+            loader.start()?
+        };
 
         // The thread holds one more batch while it waits for space in the channel.
         let (sender, receiver) = sync_channel(self.device_prefetch_count - 1);
-        let stop = self.lock_loader().start()?;
         let (loader, placement) = (Arc::clone(&self.loader), Arc::clone(&self.placement));
         let thread = spawn("ryft-data-placement", move || {
+            // Hold the loader until the thread finishes. Stopping the workers uses a separate handle.
             let mut loader = loader.lock().unwrap_or_else(PoisonError::into_inner);
             placement.run::<L>(&mut loader, sender);
         })?;
-        Ok(PlacementStage { receiver: Some(receiver), stop, thread: Some(thread) })
+        Ok(Some(PlacementStage { receiver: Some(receiver), stop, thread: Some(thread) }))
     }
 
     /// Stops the placement thread and moves the loader back to the last batch that the caller received.
@@ -290,7 +323,7 @@ where
     type Item = Result<Batch<PlacedRows<L>, L::Metadata>, DatasetError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.has_failed {
+        if self.has_stopped {
             return None;
         }
 
@@ -298,9 +331,10 @@ where
         let batch = self.load();
 
         self.wait_time += start.elapsed();
-        self.has_failed = batch.is_err();
 
         if !matches!(batch, Ok(Some(_))) {
+            // Further calls must not start another comparison that the other processes may never enter.
+            self.has_stopped = true;
             self.stop();
         }
 
@@ -333,7 +367,7 @@ impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Ar
 }
 
 impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Array>>>
-    PlaceableLoader<Arc<BatchPlan>, DataLoaderState> for DataLoader<B>
+    sealed::PlaceableLoader<Arc<BatchPlan>, DataLoaderState> for DataLoader<B>
 {
     fn with_rows<I: IntoIterator<Item = usize>>(self, rows: I) -> Result<Self, DatasetError> {
         self.with_rows(rows)
@@ -348,7 +382,8 @@ impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Ar
     }
 
     fn describe_state(&self) -> Result<String, DatasetError> {
-        serde_json::to_string(self.state()).map_err(DatasetError::custom)
+        // A checkpoint can resume for more epochs, but every process in the same run must stop together.
+        serde_json::to_string(&(self.state(), self.epoch_count())).map_err(DatasetError::custom)
     }
 
     fn is_finished(&self) -> bool {
@@ -360,8 +395,7 @@ impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Ar
     }
 
     fn start(&mut self) -> Result<Box<dyn Fn() + Send>, DatasetError> {
-        let queue = Arc::clone(self.start()?.queue());
-        Ok(Box::new(move || queue.close()))
+        self.start_for_placement()
     }
 
     fn row_error(metadata: Arc<BatchPlan>, row: usize, source: DatasetError) -> DatasetError {
@@ -376,7 +410,7 @@ impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Ar
 }
 
 impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Array>>>
-    PlaceableLoader<StreamStep, StreamLoaderState> for StreamLoader<B>
+    sealed::PlaceableLoader<StreamStep, StreamLoaderState> for StreamLoader<B>
 {
     fn with_rows<I: IntoIterator<Item = usize>>(self, rows: I) -> Result<Self, DatasetError> {
         self.with_rows(rows)
@@ -404,12 +438,46 @@ impl<B: 'static + Send + Parameterized<HostArray, Family: ParameterizedFamily<Ar
     }
 
     fn start(&mut self) -> Result<Box<dyn Fn() + Send>, DatasetError> {
-        let limit = Arc::clone(self.start()?.limit());
-        Ok(Box::new(move || limit.close()))
+        self.start_for_placement()
     }
 
     fn row_error(metadata: StreamStep, row: usize, source: DatasetError) -> DatasetError {
         RowContext::new(metadata, row).error(source)
+    }
+}
+
+/// Operations that the placement thread needs from a loader.
+mod sealed {
+    use crate::DatasetError;
+
+    /// Functions of a [`BatchLoader`](super::BatchLoader) with metadata of type `M` and states of type `S` that a
+    /// [`PlacedDataLoader`](super::PlacedDataLoader) needs. This trait keeps them out of the public API and prevents
+    /// other crates from implementing [`BatchLoader`](super::BatchLoader).
+    pub trait PlaceableLoader<M, S>: Sized {
+        /// Loads only the rows with the given indices.
+        fn with_rows<I: IntoIterator<Item = usize>>(self, rows: I) -> Result<Self, DatasetError>;
+
+        /// Returns the number of rows in the whole batch.
+        fn row_count(&self) -> usize;
+
+        /// Returns the state after the last batch that the caller received.
+        fn state(&self) -> &S;
+
+        /// Describes the part of the state that must be the same on all processes.
+        fn describe_state(&self) -> Result<String, DatasetError>;
+
+        /// Returns whether there are no more batches.
+        fn is_finished(&self) -> bool;
+
+        /// Continues from `state`. Returns an error if it belongs to a loader with other batches.
+        fn restore(&mut self, state: S) -> Result<(), DatasetError>;
+
+        /// Starts the threads of this loader unless they are running. Calling the returned function stops them, so that
+        /// another thread that waits for a batch does not wait any longer.
+        fn start(&mut self) -> Result<Box<dyn Fn() + Send>, DatasetError>;
+
+        /// Returns the error for a failure in `row` of the batch with the given `metadata`.
+        fn row_error(metadata: M, row: usize, source: DatasetError) -> DatasetError;
     }
 }
 
@@ -485,18 +553,19 @@ struct RowPlacement {
 }
 
 impl RowPlacement {
-    /// Fails on every process of the mesh if they do not all start from the same `state`, which is a description of the
-    /// part that the processes share.
+    /// Fails on every process of the mesh if the shared part of the state of `loader` differs between processes.
     ///
     /// The process with the lowest index compares the states and publishes the result, so that the number of requests
     /// grows linearly with the number of processes.
-    fn compare_states(&self, state: String) -> Result<(), DatasetError> {
+    fn compare_states(&self, loader: &impl BatchLoader) -> Result<(), DatasetError> {
+        let Some(runtime) = self.session.distributed_runtime() else { return Ok(()) };
         let processes = self.mesh.devices().iter().map(|device| device.process_index()).collect::<BTreeSet<_>>();
-        let Some(runtime) = self.session.distributed_runtime().filter(|_| processes.len() > 1) else {
+        if processes.len() <= 1 {
             return Ok(());
-        };
+        }
 
-        let convert = |error: PjrtError| DatasetError::custom(ryft_xla::Error::from(error));
+        let state = loader.describe_state()?;
+        let convert = |error: PjrtError| DatasetError::custom(XlaError::from(error));
         let store = runtime.key_value_store();
         let prefix = runtime.reserve_key_prefix("ryft/data-loader-states/v1/");
         let key = |name: &str| [prefix.as_slice(), name.as_bytes()].concat();
@@ -547,26 +616,26 @@ impl RowPlacement {
     ) -> Result<Batch<PlacedRows<L>, L::Metadata>, DatasetError> {
         let (metadata, values) = batch.into_parts();
         let structure = values[0].parameter_structure();
-        let mut arrays = Vec::with_capacity(values.len());
-        for (row, value) in iter::zip(&self.rows, values) {
-            let (paths, row_arrays): (Vec<_>, Vec<_>) = value.into_named_parameters().unzip();
-            let row_types = iter::zip(paths, &row_arrays)
+
+        // Remember the paths and logical types once. Later rows can have different physical layouts.
+        let types = types.get_or_insert_with(|| {
+            values[0]
+                .named_parameters()
                 .map(|(path, array)| {
                     let r#type = array.r#type();
                     (path, ArrayType::new(r#type.data_type(), r#type.shape().clone()))
                 })
-                .collect::<Vec<_>>();
+                .collect()
+        });
 
-            let types = types.get_or_insert_with(|| row_types.clone());
-            if row_types != *types {
-                let error = DatasetError::InvalidArgument { message: describe_difference(types, &row_types) };
-                return Err(L::row_error(metadata, *row, error));
+        let mut arrays = Vec::with_capacity(values.len());
+        for (row, value) in iter::zip(&self.rows, values) {
+            match validate_row(value, types) {
+                Ok(row_arrays) => arrays.push(row_arrays),
+                Err(error) => return Err(L::row_error(metadata, *row, error)),
             }
-
-            arrays.push(row_arrays);
         }
 
-        let types = types.as_deref().unwrap_or_default();
         let arrays = types
             .iter()
             .enumerate()
@@ -616,11 +685,6 @@ impl RowPlacement {
     }
 }
 
-/// Returns the index of the process that `session` belongs to.
-fn local_process_index(session: &Session) -> Result<usize, DatasetError> {
-    session.client().process_index().map_err(|error| DatasetError::custom(ryft_xla::Error::from(error)))
-}
-
 /// Returns the rows of each device if `row_count` rows are divided along the axis of `mesh` with the name `axis`.
 fn row_layout(row_count: usize, mesh: &DeviceMesh, axis: &str) -> Result<ShardLayout, DatasetError> {
     let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded([axis])])
@@ -637,51 +701,38 @@ fn dense_bytes(array: &HostArray) -> Cow<'_, [u8]> {
     }
 }
 
-/// Describes the first difference between the types of the first row and those of another row.
-fn describe_difference(expected: &[(ParameterPath, ArrayType)], actual: &[(ParameterPath, ArrayType)]) -> String {
-    match iter::zip(expected, actual).find(|(expected, actual)| expected != actual) {
-        Some(((expected_path, expected_type), (path, r#type))) if expected_path == path => {
-            format!("parameter `{path}` has the type `{type}` but the first row has `{expected_type}`")
-        }
-        Some(((expected_path, _), (path, _))) => {
-            format!("found the parameter `{path}` but the first row has `{expected_path}`")
-        }
-        None => format!("found {} parameters but the first row has {}", actual.len(), expected.len()),
+/// Extracts the arrays of `row` and checks their paths, data types and shapes against those of the first row.
+fn validate_row<B: Parameterized<HostArray>>(
+    row: B,
+    types: &[(ParameterPath, ArrayType)],
+) -> Result<Vec<HostArray>, DatasetError> {
+    let count = row.parameter_count();
+    if count != types.len() {
+        return Err(DatasetError::InvalidArgument {
+            message: format!("found {count} parameters but the first row has {}", types.len()),
+        });
     }
-}
 
-mod sealed {
-    use crate::errors::DatasetError;
+    let mut arrays = Vec::with_capacity(count);
+    for ((path, array), (expected_path, expected_type)) in row.into_named_parameters().zip(types) {
+        if path != *expected_path {
+            return Err(DatasetError::InvalidArgument {
+                message: format!("found the parameter `{path}` but the first row has `{expected_path}`"),
+            });
+        }
 
-    /// Functions of a [`BatchLoader`](super::BatchLoader) with metadata of type `M` and states of type `S` that a
-    /// [`PlacedDataLoader`](super::PlacedDataLoader) needs. This trait keeps them out of the public API and prevents
-    /// other crates from implementing [`BatchLoader`](super::BatchLoader).
-    pub trait PlaceableLoader<M, S>: Sized {
-        /// Loads only the rows with the given indices.
-        fn with_rows<I: IntoIterator<Item = usize>>(self, rows: I) -> Result<Self, DatasetError>;
+        let r#type = array.r#type();
+        if r#type.data_type() != expected_type.data_type() || r#type.shape() != expected_type.shape() {
+            let r#type = ArrayType::new(r#type.data_type(), r#type.shape().clone());
+            return Err(DatasetError::InvalidArgument {
+                message: format!("parameter `{path}` has the type `{type}` but the first row has `{expected_type}`"),
+            });
+        }
 
-        /// Returns the number of rows in the whole batch.
-        fn row_count(&self) -> usize;
-
-        /// Returns the state after the last batch that the caller received.
-        fn state(&self) -> &S;
-
-        /// Describes the part of the state that must be the same on all processes.
-        fn describe_state(&self) -> Result<String, DatasetError>;
-
-        /// Returns whether there are no more batches.
-        fn is_finished(&self) -> bool;
-
-        /// Continues from `state`. Returns an error if it belongs to a loader with other batches.
-        fn restore(&mut self, state: S) -> Result<(), DatasetError>;
-
-        /// Starts the threads of this loader unless they are running. Calling the returned function stops them, so that
-        /// another thread that waits for a batch does not wait any longer.
-        fn start(&mut self) -> Result<Box<dyn Fn() + Send>, DatasetError>;
-
-        /// Returns the error for a failure in `row` of the batch with the given `metadata`.
-        fn row_error(metadata: M, row: usize, source: DatasetError) -> DatasetError;
+        arrays.push(array);
     }
+
+    Ok(arrays)
 }
 
 #[cfg(test)]
@@ -691,13 +742,12 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{DataType, Layout, LogicalMesh, MeshAxis, MeshAxisType, StridedLayout};
+    use ryft_core::{DataType, Layout, LogicalMesh, MeshAxis, MeshAxisType, ShardingError, StridedLayout};
     use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
     use ryft_xla::{DistributedRuntime, Platform};
 
-    use crate::orders::Order;
-    use crate::planners::{FixedPlanner, Remainder};
     use crate::streams::tests::Shards;
+    use crate::{FixedPlanner, Order, Remainder};
 
     use super::*;
 
@@ -712,7 +762,7 @@ pub(crate) mod tests {
     }
 
     /// Returns a mesh over all devices of `session` with a `data` axis and a `model` axis of the given sizes.
-    fn mesh(session: &Session, data: usize, model: usize) -> DeviceMesh {
+    pub(crate) fn mesh(session: &Session, data: usize, model: usize) -> DeviceMesh {
         session
             .mesh([
                 MeshAxis::new("data", data, MeshAxisType::Explicit).unwrap(),
@@ -734,16 +784,20 @@ pub(crate) mod tests {
     }
 
     /// Returns a stream loader for batches with four rows of two integers each.
-    fn stream_loader(seed: u64) -> StreamLoader<HostArray> {
-        let shards = Shards((0..8).map(|shard| (10 * shard..10 * shard + 5).collect()).collect());
-        let collate = |_: &_, examples: Vec<usize>| {
-            Ok(HostArray::vector(examples.into_iter().map(|example| example as i32).collect()).unwrap())
-        };
-        let loader = StreamLoader::new(shards, |_| Ok([1]), [2], 4, collate).unwrap();
+    pub(crate) fn stream_loader(seed: u64) -> StreamLoader<HostArray> {
+        let shards = Shards::new((0..8).map(|shard| (10 * shard..10 * shard + 5).collect()).collect());
+        let loader = StreamLoader::new(
+            shards,
+            |_| Ok([1]),
+            [2],
+            4,
+            |_, examples| Ok(HostArray::vector(examples.into_iter().map(|example| example as i32).collect()).unwrap()),
+        )
+        .unwrap();
         loader.with_shuffle(3, seed).unwrap()
     }
 
-    /// Checks that each local shard of `arrays` holds the rows of `plan` that belong to it.
+    /// Checks that each local shard holds the rows assigned to it by the plan of `batch`.
     fn check_batch(batch: &Batch<(Array, Array)>) {
         let (vectors, scalars) = batch.value();
         let examples = batch.plan().indices().map(|index| index as i32).collect::<Vec<_>>();
@@ -752,11 +806,25 @@ pub(crate) mod tests {
             let bytes = rows.iter().flat_map(|row| [*row, -row, 7]).flat_map(i32::to_ne_bytes).collect::<Vec<_>>();
             assert_eq!(shard.copy_to_host_bytes().unwrap(), bytes);
         }
+
         for shard in scalars.addressable_shards() {
             let rows = &examples[shard.slice()[0].clone()];
             let bytes = rows.iter().flat_map(|row| (*row as f32).to_ne_bytes()).collect::<Vec<_>>();
             assert_eq!(shard.copy_to_host_bytes().unwrap(), bytes);
         }
+    }
+
+    /// Checks that both processes see the same error for loaders with different settings or positions.
+    fn check_disagreement(error: DatasetError, states: &[String; 2]) {
+        assert_eq!(
+            error,
+            DatasetError::InvalidArgument {
+                message: format!(
+                    "processes 0 and 1 would load different batches from the states `{}` and `{}`",
+                    states[0], states[1],
+                ),
+            },
+        );
     }
 
     /// Runs `test` on two threads that each act as one process of a distributed run.
@@ -806,10 +874,15 @@ pub(crate) mod tests {
             }
         }
 
-        let error =
-            |mesh, axis| PlacedDataLoader::new(row_loader(10, 42), &session, mesh, axis).err().unwrap().to_string();
-        assert_eq!(error(mesh(&session, 4, 1), "batch"), "unknown mesh axis name: `batch`");
+        // A missing axis keeps the original sharding error.
+        let loader = PlacedDataLoader::new(row_loader(10, 42), &session, mesh(&session, 4, 1), "batch");
+        let error = loader.err().unwrap();
+        assert_eq!(
+            error.downcast_custom::<ShardingError>(),
+            Some(&ShardingError::UnknownMeshAxisName { name: "batch".to_string() }),
+        );
 
+        // The last device would receive fewer rows than the others.
         let axes = [MeshAxis::new("data", 3, MeshAxisType::Explicit).unwrap()];
         let session = cpu_session(3, None);
         assert_eq!(
@@ -829,14 +902,14 @@ pub(crate) mod tests {
             let loader =
                 DataLoader::new(examples, planner, move |_, examples: Vec<usize>| Ok(collate(examples[0]))).unwrap();
             let mut loader = PlacedDataLoader::new(loader, &session, mesh(&session, 2, 1), "data").unwrap();
-            assert!(loader.next().unwrap().is_ok());
+            loader.next().unwrap().unwrap();
 
             // The last row has another type than the first row of the previous batch.
             let Some(Err(DatasetError::Row { epoch: 0, step: 1, row: 1, source })) = loader.next() else {
                 panic!("expected an error for the last row");
             };
             assert!(loader.next().is_none());
-            source.to_string()
+            *source
         };
 
         assert_eq!(
@@ -844,27 +917,30 @@ pub(crate) mod tests {
                 let first = HostArray::scalar(0i32).unwrap();
                 vec![first, HostArray::vector(vec![0f32; if index == 3 { 2 } else { 1 }]).unwrap()]
             }),
-            "invalid dataset argument: parameter `$[1]` has the type `f32[2]` but the first row has `f32[1]`",
+            DatasetError::InvalidArgument {
+                message: "parameter `$[1]` has the type `f32[2]` but the first row has `f32[1]`".to_string(),
+            },
         );
         assert_eq!(
             load(|index| vec![HostArray::scalar(0i32).unwrap(); if index == 3 { 2 } else { 1 }]),
-            "invalid dataset argument: found 2 parameters but the first row has 1",
+            DatasetError::InvalidArgument { message: "found 2 parameters but the first row has 1".to_string() },
         );
     }
 
     #[test]
     fn test_placed_data_loader_new_with_strided_rows() {
-        // The rows store their columns next to each other.
         let session = cpu_session(2, None);
         let examples = vec![0, 1];
         let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
         let loader = DataLoader::new(examples, planner, |_, examples| {
+            // Store consecutive elements of each column next to one another.
             let layout = Layout::Strided(StridedLayout::new(vec![1, 2]));
             let r#type = ArrayType::new_static(DataType::U8, [2, 2]).with_layout(layout);
-            let row = HostArray::from_elements(r#type, &[examples[0] * 4, 1, 2, 3].map(|element| element as u8));
-            Ok(row.unwrap())
+            HostArray::from_elements(r#type, &[examples[0] * 4, 1, 2, 3].map(|element| element as u8))
+                .map_err(DatasetError::custom)
         })
         .unwrap();
+
         let mut loader = PlacedDataLoader::new(loader, &session, mesh(&session, 2, 1), "data").unwrap();
         let batch = loader.next().unwrap().unwrap().into_value();
         assert_eq!(batch.copy_to_host_bytes().unwrap(), [0, 1, 2, 3, 4, 1, 2, 3]);
@@ -875,6 +951,7 @@ pub(crate) mod tests {
         let session = cpu_session(2, None);
         let loader = PlacedDataLoader::new(row_loader(10, 42), &session, mesh(&session, 2, 1), "data").unwrap();
         assert_eq!(loader.device_prefetch_count, 1);
+
         let mut loader = loader.with_device_prefetch_count(0);
         assert_eq!(loader.device_prefetch_count, 1);
         check_batch(&loader.next().unwrap().unwrap());
@@ -887,10 +964,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_placed_data_loader_wait_time() {
+        let session = cpu_session(2, None);
+        let mut loader = PlacedDataLoader::new(row_loader(10, 42), &session, mesh(&session, 2, 1), "data").unwrap();
+        assert_eq!(loader.wait_time(), Duration::ZERO);
+
+        let start = Instant::now();
+        loader.next().unwrap().unwrap();
+        let limit = start.elapsed();
+        assert!(loader.wait_time() > Duration::ZERO && loader.wait_time() <= limit);
+    }
+
+    #[test]
     fn test_placed_data_loader_restore() {
         let session = cpu_session(2, None);
         let mut loader = PlacedDataLoader::new(row_loader(10, 42), &session, mesh(&session, 2, 1), "data").unwrap();
         let expected = row_loader(10, 42).map(|batch| batch.unwrap().plan().clone()).collect::<Vec<_>>();
+
         for count in 0..=expected.len() {
             loader.restore(row_loader(10, 42).state().clone()).unwrap();
             assert_eq!(loader.by_ref().take(count).filter(Result::is_ok).count(), count);
@@ -899,6 +989,7 @@ pub(crate) mod tests {
             let state = loader.state().clone();
             let position = expected.get(count).map_or((2, 0), |plan| (plan.epoch(), plan.step()));
             assert_eq!((state.epoch(), state.step()), position);
+
             loader.restore(state).unwrap();
             let plans = loader.by_ref().map(|batch| batch.unwrap().plan().clone()).collect::<Vec<_>>();
             assert_eq!(plans, expected[count..]);
@@ -907,15 +998,23 @@ pub(crate) mod tests {
         // A state that does not match leaves the loader at its position.
         loader.restore(row_loader(10, 42).state().clone()).unwrap();
         loader.next().unwrap().unwrap();
-        assert!(loader.restore(row_loader(10, 43).state().clone()).is_err());
+        assert_eq!(
+            loader.restore(row_loader(10, 43).state().clone()),
+            Err(DatasetError::InvalidArgument {
+                message: "the saved data loader has a planner with other settings or other examples".to_string(),
+            }),
+        );
         assert_eq!(loader.next().unwrap().unwrap().plan(), &expected[1]);
     }
 
     #[test]
     fn test_placed_data_loader_restore_stream() {
         let session = cpu_session(2, None);
-        let rows = |batch: Vec<HostArray>| batch.iter().flat_map(|row| row.logical_bytes()).collect::<Vec<_>>();
-        let expected = stream_loader(42).take(12).map(|batch| rows(batch.unwrap().into_value())).collect::<Vec<_>>();
+        let expected = stream_loader(42)
+            .take(12)
+            .map(|batch| batch.unwrap().value().iter().flat_map(HostArray::logical_bytes).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+
         let mut loader = PlacedDataLoader::new(stream_loader(42), &session, mesh(&session, 2, 1), "data").unwrap();
         for (step, expected) in expected[..8].iter().enumerate() {
             // The state ignores the batches that already wait on the devices.
@@ -939,19 +1038,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_placed_data_loader_wait_time() {
-        let session = cpu_session(2, None);
-        let mut loader = PlacedDataLoader::new(row_loader(10, 42), &session, mesh(&session, 2, 1), "data").unwrap();
-        assert_eq!(loader.wait_time(), Duration::ZERO);
-
-        let start = Instant::now();
-        loader.next().unwrap().unwrap();
-        let limit = start.elapsed();
-        assert!(loader.wait_time() > Duration::ZERO && loader.wait_time() <= limit);
-    }
-
-    #[test]
-    fn test_placed_data_loader_failures() {
+    fn test_placed_data_loader_next_errors() {
         let session = cpu_session(1, None);
         let examples = vec![0f32, 1.0, 2.0];
         let planner = FixedPlanner::new(&examples, 1, 1, Remainder::Pad).unwrap();
@@ -960,8 +1047,10 @@ pub(crate) mod tests {
             _ => Ok(HostArray::scalar(examples[0]).unwrap()),
         })
         .unwrap();
+
         let mut loader = PlacedDataLoader::new(loader, &session, mesh(&session, 1, 1), "data").unwrap();
-        assert!(loader.next().unwrap().is_ok());
+        loader.next().unwrap().unwrap();
+
         let source = Box::new(DatasetError::InvalidArgument { message: "step 1".to_string() });
         assert_eq!(loader.next().unwrap().err(), Some(DatasetError::Row { epoch: 0, step: 1, row: 0, source }));
         assert!(loader.next().is_none());
@@ -976,18 +1065,19 @@ pub(crate) mod tests {
             |context, _| Ok(HostArray::vector(vec![0f32; context.step() as usize + 1]).unwrap()),
         );
         let mut loader = PlacedDataLoader::new(loader.unwrap(), &session, mesh(&session, 1, 1), "data").unwrap();
-        assert!(loader.next().unwrap().is_ok());
-        assert_eq!(
-            loader.next().unwrap().unwrap_err().to_string(),
-            "failed to prepare row 0 at step 1: invalid dataset argument: parameter `$` has the type `f32[2]` but the \
-             first row has `f32[1]`",
-        );
+        loader.next().unwrap().unwrap();
+
+        let source = Box::new(DatasetError::InvalidArgument {
+            message: "parameter `$` has the type `f32[2]` but the first row has `f32[1]`".to_string(),
+        });
+        assert_eq!(loader.next().unwrap().err(), Some(DatasetError::StreamRow { step: 1, row: 0, source }));
         assert_eq!(loader.state().step(), 1);
     }
 
     #[test]
-    fn test_placed_data_loader_on_two_processes() {
+    fn test_placed_data_loader_next_on_two_processes() {
         let expected = row_loader(10, 42).map(|batch| batch.unwrap().plan().clone()).collect::<Vec<_>>();
+
         for (data, model) in [(4, 1), (2, 2), (1, 4)] {
             let states = Mutex::new(Vec::new());
             with_two_processes(|runtime| {
@@ -1008,12 +1098,14 @@ pub(crate) mod tests {
                     assert_eq!(batch.value().0.addressable_shards().count(), 2);
                     check_batch(&batch);
                 }
+
                 states.lock().unwrap().push(loader.state().clone());
             });
 
             // A single process continues with the state that both processes share.
             let states = states.into_inner().unwrap();
             assert_eq!(states[0], states[1]);
+
             let session = cpu_session(2, None);
             let mesh = mesh(&session, 2, 1);
             let mut loader = PlacedDataLoader::new(row_loader(10, 42), &session, mesh, "data").unwrap();
@@ -1025,7 +1117,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_placed_data_loader_on_two_processes_with_local_mesh() {
+    fn test_placed_data_loader_next_on_two_processes_with_local_mesh() {
         with_two_processes(|runtime| {
             // The mesh contains only the devices of the first process.
             let session = cpu_session(2, Some(runtime));
@@ -1047,34 +1139,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_placed_data_loader_on_two_processes_with_different_states() {
-        let states = [42, 43].map(|seed| serde_json::to_string(row_loader(10, seed).state()).unwrap());
+    fn test_placed_data_loader_next_on_two_processes_with_different_states() {
+        let states = [42, 43].map(|seed| serde_json::to_string(&(row_loader(10, seed).state(), 2)).unwrap());
         with_two_processes(|runtime| {
             let session = cpu_session(1, Some(runtime));
             let process = runtime.process_index();
             let seed = 42 + process as u64;
             let mesh = mesh(&session, 2, 1);
             let mut loader = PlacedDataLoader::new(row_loader(10, seed), &session, mesh.clone(), "data").unwrap();
-            assert_eq!(
-                loader.next().unwrap().err(),
-                Some(DatasetError::InvalidArgument {
-                    message: format!(
-                        "processes 0 and 1 would load different batches from the states `{}` and `{}`",
-                        states[0], states[1],
-                    ),
-                }),
-            );
-
-            // Neither process has started to load anything. A loader with the same planner works afterwards.
+            check_disagreement(loader.next().unwrap().unwrap_err(), &states);
             assert!(loader.next().is_none());
-            assert!(loader.lock_loader().start().is_ok());
+            assert_eq!(loader.state().step(), 0);
+
+            // Even a loader that has finished must compare its state. Both loaders start at the same step.
+            let states = [0, 1].map(|count| serde_json::to_string(&(row_loader(10, 42).state(), count)).unwrap());
+            let loader = row_loader(10, 42).with_epoch_count(process as u64);
+            let mut loader = PlacedDataLoader::new(loader, &session, mesh.clone(), "data").unwrap();
+            check_disagreement(loader.next().unwrap().unwrap_err(), &states);
+
+            // A subsequent loader with matching settings works.
             let mut loader = PlacedDataLoader::new(row_loader(10, 42), &session, mesh, "data").unwrap();
             check_batch(&loader.next().unwrap().unwrap());
         });
     }
 
     #[test]
-    fn test_placed_data_loader_on_two_processes_with_different_streams() {
+    fn test_placed_data_loader_next_on_two_processes_with_different_streams() {
         with_two_processes(|runtime| {
             // The processes load different rows, which is not a difference between their settings.
             let session = cpu_session(1, Some(runtime));
@@ -1091,14 +1181,27 @@ pub(crate) mod tests {
             loader.restore(other.state().clone()).unwrap();
             assert_eq!(*loader.state(), state);
 
+            // Different seeds affect every row, even if the processes load disjoint subsets.
+            let states = [42, 43].map(|seed| {
+                let state = stream_loader(seed).state().select_rows([]).unwrap();
+                serde_json::to_string(&state).unwrap()
+            });
             let mut loader = PlacedDataLoader::new(stream_loader(42 + process as u64), &session, mesh, "data").unwrap();
-            let Some(Err(DatasetError::InvalidArgument { message })) = loader.next() else {
-                panic!("expected an error for the different seeds");
-            };
-            assert!(
-                message.starts_with("processes 0 and 1 would load different batches from the states `{\"version\":1,")
-            );
-            assert!(message.contains("\"rows\":{}"));
+            check_disagreement(loader.next().unwrap().unwrap_err(), &states);
         });
+    }
+
+    #[test]
+    fn test_validate_row() {
+        let array = HostArray::scalar(1i32).unwrap();
+        let types = [(ParameterPath::root(), ArrayType::scalar(DataType::I32))];
+
+        // Wrapping the scalar in a vector changes its path, even though its shape and data type stay the same.
+        assert_eq!(
+            validate_row(vec![array], &types),
+            Err(DatasetError::InvalidArgument {
+                message: "found the parameter `$[0]` but the first row has `$`".to_string(),
+            }),
+        );
     }
 }

@@ -220,11 +220,11 @@ Padding](../compilation/dynamic-shapes-and-padding.md) shows padding and bucketi
 
 ### Restored Arrays Can Cause a Dispatch Miss
 
-The training loop reports `dispatch misses = 2, hits = 199`. The restored arrays carry their placement on the mesh in
-their types. The arrays that the program placed itself and the outputs of the compiled step do not. The first step after
-the restore therefore needs a different specialization. The result still agrees with the uninterrupted run. To count XLA
-compilations, compare `session.compilation_cache().statistics().compilations` before and after that step. [A Complete
-Training Loop](../training/complete-training-loop.md#a-second-dispatch-miss-after-restoring) shows the miss.
+The training loop reports `dispatch misses = 2, hits = 199`. All restored arrays carry their placement on the mesh in
+their types. The two step counts of Adam did not, because `initialize` creates them without a placement. The first step
+after the restore therefore needs a different specialization. The result still agrees with the uninterrupted run. To
+count XLA compilations, compare `session.compilation_cache().statistics().compilations` before and after that step.
+[A Complete Training Loop](../training/complete-training-loop.md#a-second-dispatch-miss-after-restoring) shows the miss.
 
 ## Training
 

@@ -5,9 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::datasets::{Dataset, DatasetIterator, IndexedDataset, IndexedIterator, validate_index};
-use crate::errors::DatasetError;
+use crate::datasets::validate_index;
 use crate::orders::{Permutation, derive_key};
+use crate::{Dataset, DatasetError, DatasetIterator, IndexedDataset, IndexedIterator};
 
 /// Applies a function to each example of another dataset. Refer to [`Dataset::map`] for more information.
 #[derive(Clone)]
@@ -26,7 +26,10 @@ impl<D, F> MappedDataset<D, F> {
     }
 }
 
-impl<T: Send, D: Dataset, F: Fn(D::Example) -> Result<T, DatasetError> + Send + Sync> Dataset for MappedDataset<D, F> {
+impl<T: Send, D: Dataset, F> Dataset for MappedDataset<D, F>
+where
+    F: Fn(D::Example) -> Result<T, DatasetError> + Send + Sync,
+{
     type Example = T;
     type Position = D::Position;
     type Iterator<'o>
@@ -43,8 +46,9 @@ impl<T: Send, D: Dataset, F: Fn(D::Example) -> Result<T, DatasetError> + Send + 
     }
 }
 
-impl<T: Send, D: IndexedDataset, F: Fn(D::Example) -> Result<T, DatasetError> + Send + Sync> IndexedDataset
-    for MappedDataset<D, F>
+impl<T: Send, D: IndexedDataset, F> IndexedDataset for MappedDataset<D, F>
+where
+    F: Fn(D::Example) -> Result<T, DatasetError> + Send + Sync,
 {
     fn len(&self) -> usize {
         self.dataset.len()
@@ -64,18 +68,24 @@ pub struct MappedIterator<'o, I, F> {
     function: &'o F,
 }
 
-impl<T, I: DatasetIterator, F: Fn(<I as DatasetIterator>::Example) -> Result<T, DatasetError>> Iterator
-    for MappedIterator<'_, I, F>
+impl<T, I: DatasetIterator, F> Iterator for MappedIterator<'_, I, F>
+where
+    F: Fn(I::Example) -> Result<T, DatasetError>,
 {
     type Item = Result<T, DatasetError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         Some(self.iterator.next()?.and_then(self.function))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iterator.size_hint()
+    }
 }
 
-impl<T, I: DatasetIterator, F: Fn(<I as DatasetIterator>::Example) -> Result<T, DatasetError>> DatasetIterator
-    for MappedIterator<'_, I, F>
+impl<T, I: DatasetIterator, F> DatasetIterator for MappedIterator<'_, I, F>
+where
+    F: Fn(I::Example) -> Result<T, DatasetError>,
 {
     type Example = T;
     type Position = I::Position;
@@ -129,14 +139,15 @@ impl<D: Dataset> ShuffledDataset<D> {
 
         if offset > 0 {
             iterator.load_window();
-            let len = iterator.examples.len();
-            if offset >= len {
+            let length = iterator.examples.len();
+            if offset >= length {
                 return Err(DatasetError::InvalidArgument {
-                    message: format!("offset {offset} is out of bounds for a window with {len} examples"),
+                    message: format!("offset {offset} is out of bounds for a window with {length} examples"),
                 });
             }
+
             iterator.offset = offset;
-            iterator.examples.truncate(len - offset);
+            iterator.examples.truncate(length - offset);
         }
 
         Ok(iterator)
@@ -183,7 +194,7 @@ pub struct ShuffledIterator<I: DatasetIterator> {
     offset: usize,
 
     /// Remaining examples of the current window in reverse order. Empty if the window has not been loaded yet.
-    examples: Vec<Result<<I as DatasetIterator>::Example, DatasetError>>,
+    examples: Vec<Result<I::Example, DatasetError>>,
 }
 
 impl<I: DatasetIterator> ShuffledIterator<I> {
@@ -191,29 +202,34 @@ impl<I: DatasetIterator> ShuffledIterator<I> {
     fn load_window(&mut self) {
         let mut examples = self.iterator.by_ref().take(self.window_size).map(Some).collect::<Vec<_>>();
 
-        // A `StreamLoader` uses the key for the index zero to shuffle the shards.
-        let permutation = Permutation::new(examples.len(), derive_key(self.key, self.window + 1));
+        // A `StreamLoader` starts the keys of the windows at one because it uses zero to shuffle the shards.
+        let permutation = Permutation::new(examples.len(), derive_key(self.key, self.window.wrapping_add(1)));
         let indices = (0..examples.len()).rev().map(|offset| permutation.get(offset));
-        self.examples = indices.map(|index| examples[index].take().unwrap()).collect();
+        self.examples.extend(indices.map(|index| examples[index].take().unwrap()));
     }
 }
 
 impl<I: DatasetIterator> Iterator for ShuffledIterator<I> {
-    type Item = Result<<I as DatasetIterator>::Example, DatasetError>;
+    type Item = Result<I::Example, DatasetError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.examples.is_empty() {
-            self.load_window();
-        }
-
-        let example = self.examples.pop()?;
-        self.offset += 1;
+        // A stream without shuffling uses windows of one. It needs neither a buffer nor a permutation.
+        let example = if self.window_size == 1 {
+            self.iterator.next()?
+        } else {
+            if self.examples.is_empty() {
+                self.load_window();
+            }
+            self.examples.pop()?
+        };
 
         if self.examples.is_empty() {
             // Continuing from the start of the next window does not read this one again.
             self.start = self.iterator.position();
-            self.window += 1;
+            self.window = self.window.wrapping_add(1);
             self.offset = 0;
+        } else {
+            self.offset += 1;
         }
 
         Some(example)
@@ -221,7 +237,7 @@ impl<I: DatasetIterator> Iterator for ShuffledIterator<I> {
 }
 
 impl<I: DatasetIterator> DatasetIterator for ShuffledIterator<I> {
-    type Example = <I as DatasetIterator>::Example;
+    type Example = I::Example;
     type Position = ShuffledPosition<I::Position>;
 
     fn position(&self) -> Self::Position {
@@ -255,8 +271,8 @@ pub struct SelectedDataset<D> {
 impl<D: IndexedDataset> SelectedDataset<D> {
     /// Creates a dataset with the examples of `dataset` at `indices`. Returns an error if an index is out of bounds.
     pub(crate) fn new<I: IntoIterator<Item = usize>>(dataset: D, indices: I) -> Result<Self, DatasetError> {
-        let len = dataset.len();
-        let indices = indices.into_iter().map(|index| validate_index(index, len)).collect::<Result<_, _>>()?;
+        let length = dataset.len();
+        let indices = indices.into_iter().map(|index| validate_index(index, length)).collect::<Result<_, _>>()?;
         Ok(Self { dataset, indices })
     }
 }
@@ -298,14 +314,26 @@ pub struct ExpandedDataset<D, F> {
 }
 
 impl<D: IndexedDataset, F> ExpandedDataset<D, F> {
-    /// Creates a dataset that computes `counts[i]` outputs from the example of `dataset` at each index `i`.
-    /// Returns an error if the number of counts differs from the number of examples or if their sum overflows.
+    /// Creates a dataset that computes `counts[i]` outputs from the example of `dataset` at each index `i`. Returns an
+    /// error if the number of counts differs from the number of examples or if their sum overflows.
     pub(crate) fn new<I: IntoIterator<Item = usize>>(dataset: D, counts: I, function: F) -> Result<Self, DatasetError> {
-        let len = dataset.len();
-        let mut offsets = Vec::with_capacity(len + 1);
+        let length = dataset.len();
+        let counts = counts.into_iter();
+        let capacity = counts.size_hint().0.min(length).saturating_add(1);
+        let mut offsets = Vec::new();
+        offsets.try_reserve_exact(capacity).map_err(DatasetError::custom)?;
+
         let mut output_count = 0usize;
         offsets.push(output_count);
+
         for count in counts {
+            // Stop at the first extra count, even if the iterator never ends.
+            if offsets.len() > length {
+                return Err(DatasetError::InvalidArgument {
+                    message: format!("got too many output counts for a dataset of length {length}"),
+                });
+            }
+
             output_count = output_count.checked_add(count).ok_or_else(|| DatasetError::InvalidArgument {
                 message: "the total number of outputs is too large".to_string(),
             })?;
@@ -313,9 +341,9 @@ impl<D: IndexedDataset, F> ExpandedDataset<D, F> {
         }
 
         let count = offsets.len() - 1;
-        if count != len {
+        if count != length {
             return Err(DatasetError::InvalidArgument {
-                message: format!("got {count} output counts for a dataset of length {len}"),
+                message: format!("got {count} output counts for a dataset of length {length}"),
             });
         }
 
@@ -323,8 +351,9 @@ impl<D: IndexedDataset, F> ExpandedDataset<D, F> {
     }
 }
 
-impl<T: Send, D: IndexedDataset, F: Fn(D::Example, usize) -> Result<T, DatasetError> + Send + Sync> Dataset
-    for ExpandedDataset<D, F>
+impl<T: Send, D: IndexedDataset, F> Dataset for ExpandedDataset<D, F>
+where
+    F: Fn(D::Example, usize) -> Result<T, DatasetError> + Send + Sync,
 {
     type Example = T;
     type Position = usize;
@@ -338,8 +367,9 @@ impl<T: Send, D: IndexedDataset, F: Fn(D::Example, usize) -> Result<T, DatasetEr
     }
 }
 
-impl<T: Send, D: IndexedDataset, F: Fn(D::Example, usize) -> Result<T, DatasetError> + Send + Sync> IndexedDataset
-    for ExpandedDataset<D, F>
+impl<T: Send, D: IndexedDataset, F> IndexedDataset for ExpandedDataset<D, F>
+where
+    F: Fn(D::Example, usize) -> Result<T, DatasetError> + Send + Sync,
 {
     fn len(&self) -> usize {
         // The offsets always start with zero.
@@ -364,12 +394,18 @@ pub struct ConcatenatedDataset<First, Second> {
 
     /// Dataset that the remaining examples come from.
     second: Second,
+
+    /// Total number of examples in both datasets.
+    length: usize,
 }
 
-impl<First, Second> ConcatenatedDataset<First, Second> {
-    /// Creates a dataset with the examples of `first` followed by those of `second`.
-    pub(crate) fn new(first: First, second: Second) -> Self {
-        Self { first, second }
+impl<First: IndexedDataset, Second: IndexedDataset<Example = First::Example>> ConcatenatedDataset<First, Second> {
+    /// Appends the examples of `second` to those of `first`. Returns an error if their combined length overflows.
+    pub(crate) fn new(first: First, second: Second) -> Result<Self, DatasetError> {
+        let length = first.len().checked_add(second.len()).ok_or_else(|| DatasetError::InvalidArgument {
+            message: "the combined length of the datasets is too large".to_string(),
+        })?;
+        Ok(Self { first, second, length })
     }
 }
 
@@ -392,13 +428,13 @@ impl<First: IndexedDataset, Second: IndexedDataset<Example = First::Example>> In
     for ConcatenatedDataset<First, Second>
 {
     fn len(&self) -> usize {
-        self.first.len() + self.second.len()
+        self.length
     }
 
     fn get(&self, index: usize) -> Result<Self::Example, DatasetError> {
         validate_index(index, self.len())?;
-        let first_len = self.first.len();
-        if index < first_len { self.first.get(index) } else { self.second.get(index - first_len) }
+        let first_length = self.first.len();
+        if index < first_length { self.first.get(index) } else { self.second.get(index - first_length) }
     }
 }
 
@@ -415,14 +451,20 @@ pub(crate) fn validate_window_size(window_size: usize) -> Result<(), DatasetErro
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::ops::RangeFrom;
-
     use pretty_assertions::assert_eq;
+    use serde_json::{from_str, to_string};
 
     use super::*;
 
     /// One infinite shard per residue modulo the number of shards.
-    pub(crate) struct Integers(pub(crate) usize);
+    pub(crate) struct Integers(usize);
+
+    impl Integers {
+        /// Splits the non-negative integers among `shard_count` shards.
+        pub(crate) fn new(shard_count: usize) -> Self {
+            Self(shard_count)
+        }
+    }
 
     impl Dataset for Integers {
         type Example = usize;
@@ -434,14 +476,14 @@ pub(crate) mod tests {
         }
 
         fn iterate(&self, shard: usize, position: Option<usize>) -> Result<IntegersIterator, DatasetError> {
-            Ok(IntegersIterator { integers: position.unwrap_or(shard).., step: self.0 })
+            Ok(IntegersIterator { next: position.unwrap_or(shard), step: self.0 })
         }
     }
 
     /// Iterator whose positions are the integers themselves.
     pub(crate) struct IntegersIterator {
-        /// Remaining integers, including those of other shards.
-        integers: RangeFrom<usize>,
+        /// Next integer of the shard.
+        next: usize,
 
         /// Distance between two integers of the shard.
         step: usize,
@@ -451,8 +493,8 @@ pub(crate) mod tests {
         type Item = Result<usize, DatasetError>;
 
         fn next(&mut self) -> Option<Self::Item> {
-            let integer = self.integers.start;
-            self.integers.start += self.step;
+            let integer = self.next;
+            self.next += self.step;
             Some(Ok(integer))
         }
     }
@@ -462,12 +504,12 @@ pub(crate) mod tests {
         type Position = usize;
 
         fn position(&self) -> usize {
-            self.integers.start
+            self.next
         }
     }
 
     #[test]
-    fn test_mapped_dataset() {
+    fn test_dataset_map() {
         let error = DatasetError::InvalidArgument { message: "negative example".to_string() };
         let dataset = vec![1, -2, 3].map(|example| if example < 0 { Err(error.clone()) } else { Ok(example * 10) });
         assert_eq!(dataset.len(), 3);
@@ -480,6 +522,7 @@ pub(crate) mod tests {
         ));
 
         let mut iterator = dataset.iterate(0, None).unwrap();
+        assert_eq!(iterator.size_hint(), (3, Some(3)));
         assert_eq!(iterator.next(), Some(Ok(10)));
         assert_eq!(iterator.next(), Some(Err(error.clone())));
         assert_eq!(iterator.position(), 2);
@@ -488,8 +531,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_mapped_dataset_infinite() {
-        let dataset = Integers(2).map(|integer| Ok(integer * integer));
+    fn test_dataset_map_infinite() {
+        let dataset = Integers::new(2).map(|integer| Ok(integer * integer));
         assert_eq!(dataset.shard_count(), 2);
 
         let mut iterator = dataset.iterate(1, None).unwrap();
@@ -501,7 +544,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_shuffled_dataset() {
+    fn test_dataset_shuffle() {
         let examples = (0..10).collect::<Vec<_>>();
         let shuffle = |window_size, seed| {
             let dataset = (&examples).shuffle(window_size, seed).unwrap();
@@ -534,8 +577,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_shuffled_dataset_infinite() {
-        let dataset = Integers(2).shuffle(8, 42).unwrap();
+    fn test_dataset_shuffle_infinite() {
+        let dataset = Integers::new(2).shuffle(8, 42).unwrap();
         assert_eq!(dataset.shard_count(), 2);
         let window = |shard, skip| {
             let iterator = dataset.iterate(shard, None).unwrap();
@@ -560,7 +603,7 @@ pub(crate) mod tests {
 
         let mut iterator = dataset.iterate(0, None).unwrap();
         for count in 0..=10 {
-            let position = serde_json::to_string(&iterator.position()).unwrap();
+            let position = to_string(&iterator.position()).unwrap();
             let start = count / 4 * 4;
             let (window, offset) = (count / 4, count % 4);
             let expected_position = match count {
@@ -569,7 +612,7 @@ pub(crate) mod tests {
             };
             assert_eq!(position, expected_position);
 
-            let resumed = dataset.iterate(0, Some(serde_json::from_str(&position).unwrap())).unwrap();
+            let resumed = dataset.iterate(0, Some(from_str(&position).unwrap())).unwrap();
             assert_eq!(resumed.collect::<Vec<_>>(), expected[count..]);
             assert_eq!(iterator.next().as_ref(), expected[count..].first());
         }
@@ -580,10 +623,27 @@ pub(crate) mod tests {
                 message: "offset 2 is out of bounds for a window with 2 examples".to_string(),
             }),
         );
+
+        // The window counter can wrap on an infinite stream. The underlying position still advances.
+        let position = ShuffledPosition { start: 9, window: u64::MAX, offset: 0 };
+        let mut iterator = dataset.iterate(0, Some(position)).unwrap();
+        assert_eq!(iterator.next(), Some(Ok(9)));
+        assert_eq!(iterator.position(), ShuffledPosition { start: 10, window: 0, offset: 0 });
     }
 
     #[test]
-    fn test_selected_dataset() {
+    fn test_shuffled_iterator_position_for_single_examples() {
+        let dataset = vec![1, 2].shuffle(1, 42).unwrap();
+        let mut iterator = dataset.iterate(0, None).unwrap();
+        assert_eq!(iterator.next(), Some(Ok(1)));
+        assert_eq!(iterator.position(), ShuffledPosition { start: 1, window: 1, offset: 0 });
+
+        let resumed = dataset.iterate(0, Some(iterator.position())).unwrap();
+        assert_eq!(resumed.collect::<Vec<_>>(), [Ok(2)]);
+    }
+
+    #[test]
+    fn test_indexed_dataset_select() {
         let examples = vec!["a", "b", "c"];
         let dataset = (&examples).select([2, 0, 2]).unwrap();
         assert_eq!(dataset.len(), 3);
@@ -603,7 +663,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_expanded_dataset() {
+    fn test_indexed_dataset_expand() {
         // Place examples without outputs at the start, in the middle and at the end.
         let examples = vec!["a", "b", "c", "d", "e", "f"];
         let dataset =
@@ -625,6 +685,16 @@ pub(crate) mod tests {
             Err(DatasetError::InvalidArgument { message })
                 if message == "got 2 output counts for a dataset of length 6",
         ));
+
+        // Reject the first extra count without requesting another.
+        let mut counts = [0; 8].into_iter();
+        assert!(matches!(
+            (&examples).expand(&mut counts, |example, _| Ok(example)),
+            Err(DatasetError::InvalidArgument { message })
+                if message == "got too many output counts for a dataset of length 6",
+        ));
+        assert_eq!(counts.len(), 1);
+
         assert!(matches!(
             examples.expand([usize::MAX, 1, 0, 0, 0, 0], |example, _| Ok(example)),
             Err(DatasetError::InvalidArgument { message }) if message == "the total number of outputs is too large",
@@ -632,8 +702,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_concatenated_dataset() {
-        let dataset = vec![1, 2].concatenate(Vec::new()).concatenate([3].as_slice());
+    fn test_indexed_dataset_concatenate() {
+        let dataset = vec![1, 2].concatenate(Vec::new()).unwrap().concatenate([3].as_slice()).unwrap();
         assert_eq!(dataset.len(), 3);
         assert_eq!(dataset.iterate(0, None).unwrap().collect::<Vec<_>>(), [Ok(1), Ok(2), Ok(3)]);
         assert!(matches!(
@@ -641,14 +711,22 @@ pub(crate) mod tests {
             Err(DatasetError::InvalidArgument { message })
                 if message == "example index 3 is out of bounds for a dataset of length 3",
         ));
+
+        // A single input can supply as many outputs as an index can address.
+        let dataset = vec![1].expand([usize::MAX], |example, _| Ok(example)).unwrap();
+        assert!(matches!(
+            dataset.concatenate(vec![2]),
+            Err(DatasetError::InvalidArgument { message })
+                if message == "the combined length of the datasets is too large",
+        ));
     }
 
     #[test]
-    fn test_nested_adapters() {
+    fn test_indexed_dataset_concatenate_nested_adapters() {
         // Split each pair of the first dataset, append mapped numbers and select from the result in reverse order.
         let pairs = vec![(1, 2), (3, 4)];
         let numbers = pairs.expand([2, 2], |(first, second), output| Ok(if output == 0 { first } else { second }));
-        let dataset = numbers.unwrap().concatenate([5, 6].as_slice().map(|number| Ok(number * 10)));
+        let dataset = numbers.unwrap().concatenate([5, 6].as_slice().map(|number| Ok(number * 10))).unwrap();
         let dataset = dataset.select((0..6).rev()).unwrap().map(|number| Ok(number + 1));
 
         let expected = [61, 51, 5, 4, 3, 2];

@@ -12,14 +12,14 @@
 //! [`PersistedCheckpointMetadata`] and publishes all the entries together. The file system determines the default
 //! [`PublicationMode`]. The [publication rules](crate::paths#publication-modes) let readers recognize both modes.
 //!
-//!   - [`PublicationMode::AtomicRename`] writes to `<path>.ryft-checkpoint-tmp`, records a commit timestamp and
-//!     renames the directory to `path`.
+//!   - [`PublicationMode::Atomic`] records a commit timestamp and makes all files visible in one step. On local disks
+//!     it writes to `<path>.ryft-publication` and renames the directory to `path`.
 //!   - [`PublicationMode::CommitFile`] writes directly to `path` and creates `commit_success.txt` last. The metadata
 //!     omits the commit timestamp so readers wait for the file.
 //!
 //! The primary then calls [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) for each entry.
-//! An error from a hook leaves the published checkpoint in place. Overwriting removes the previous checkpoint before
-//! writing begins, so a failure earlier in the save can leave no checkpoint at all.
+//! An error from a hook leaves the published checkpoint in place. [Overwriting](SaveOptions::with_overwrite) can
+//! remove the previous checkpoint before writing begins, so a failure earlier in the save can leave no checkpoint.
 //!
 //! # Saving in the Background
 //!
@@ -32,14 +32,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ryft_core::FileSystemPath;
 use ryft_core::filesystems::is_child_name;
 use ryft_core::filesystems::local::is_reserved_sibling;
+use ryft_core::filesystems::publications::PUBLICATION_SUFFIX;
+use ryft_core::{FileSystemPath, Publication};
 
 use crate::contexts::CheckpointTransferContext;
 use crate::generations::GENERATIONS;
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
-use crate::paths::{COMMIT_SUCCESS_FILE_NAME, TEMPORARY_DIRECTORY_SUFFIX, checkpoint_name};
+use crate::paths::{COMMIT_SUCCESS_FILE_NAME, checkpoint_name};
 use crate::{
     AsyncResponse, CheckpointDirectory, CheckpointError, CheckpointOperation, CheckpointableSaver, Context,
     MultiprocessingOptions, PersistedCheckpointMetadata, PublicationMode,
@@ -75,9 +76,10 @@ impl SaveOptions {
         Self::default()
     }
 
-    /// Sets whether to replace an existing checkpoint. With `true`, the writer removes the previous checkpoint before
-    /// writing its replacement. A failed save can therefore lose the previous checkpoint. With `false`, an existing
-    /// destination yields [`CheckpointError::ExistingCheckpoint`].
+    /// Sets whether to replace an existing checkpoint. With `true`, the writer can remove the previous checkpoint
+    /// before writing its replacement, so a failed save can lose both versions. On the Hugging Face Hub, the default
+    /// publication mode replaces the previous checkpoint in one commit. With `false`, an existing destination yields
+    /// [`CheckpointError::ExistingCheckpoint`].
     pub fn with_overwrite(mut self, overwrite: bool) -> Self {
         self.overwrite = overwrite;
         self
@@ -348,8 +350,7 @@ impl<H> Context<H> {
     /// Choose a named directory and wait for any independent loads or saves at that path to finish first. By default,
     /// the destination must be absent. [`SaveOptions::with_overwrite`] allows the primary to remove the previous
     /// checkpoint before writing the new one. If the destination is a symbolic link, removal affects only the link.
-    /// With [`PublicationMode::AtomicRename`], the primary also removes a stale temporary directory with the exact
-    /// expected name.
+    /// When publishing by rename, the primary also removes a stale temporary directory with the exact expected name.
     ///
     /// If writing fails, the primary tries to remove the working directory unless it has lost contact with a writer. In
     /// that case, stop all writers before [cleaning up](CheckpointDirectory::cleanup_temporary_paths). Overwriting can
@@ -390,10 +391,11 @@ impl<H> Context<H> {
     /// # Errors
     ///
     ///   - [`CheckpointError::InvalidArgument`] indicates an invalid [entry name](Checkpointables), a path without
-    ///     a directory name or one ending in [`TEMPORARY_DIRECTORY_SUFFIX`] ignoring case. It also covers requesting
-    ///     atomic renames on a file system that lacks them or sharing a primary without a barrier.
+    ///     a directory name or one ending in [`PUBLICATION_SUFFIX`] ignoring case. It also covers requesting atomic
+    ///     publication on a file system that lacks it, saving shards from several processes to a file system that
+    ///     publishes without renames, or sharing a primary without a barrier.
     ///   - [`CheckpointError::ExistingCheckpoint`] indicates an existing destination with [`SaveOptions::overwrite`]
-    ///     disabled or a collision at the temporary path.
+    ///     disabled.
     ///   - [`CheckpointError::FileSystem`] reports file system failures and [`CheckpointError::Barrier`] reports
     ///     synchronization failures, including an error reported by a peer. Errors from local handlers propagate.
     ///   - [`CheckpointError::Canceled`] indicates that a participant canceled its save before publication.
@@ -513,19 +515,31 @@ impl<H> Context<H> {
 
         let validated = checkpointables.validate().and_then(|()| {
             // Reserve every case variant for new saves. Older checkpoints can have a differently capitalized suffix.
-            if checkpoint_name(&directory)?.to_ascii_lowercase().ends_with(TEMPORARY_DIRECTORY_SUFFIX) {
+            if checkpoint_name(&directory)?.to_ascii_lowercase().ends_with(PUBLICATION_SUFFIX) {
                 return Err(CheckpointError::InvalidArgument {
                     message: format!(
-                        "checkpoint path `{directory}` ends in the reserved suffix `{TEMPORARY_DIRECTORY_SUFFIX}`"
+                        "checkpoint path `{directory}` ends in the reserved suffix `{PUBLICATION_SUFFIX}`"
                     ),
                 });
             }
 
-            if publication_mode == PublicationMode::AtomicRename && !directory.filesystem().supports_atomic_renames() {
+            let filesystem = directory.filesystem();
+            if publication_mode == PublicationMode::Atomic && !filesystem.supports_publications() {
                 return Err(CheckpointError::InvalidArgument {
-                    message: format!("the file system of `{directory}` does not support atomic renames"),
+                    message: format!("the file system of `{directory}` does not support atomic publication"),
                 });
             }
+
+            // A commit file cannot coordinate writers that each publish their own changes to the same branch.
+            if multiprocessing.is_shared()
+                && filesystem.supports_publications()
+                && !filesystem.supports_atomic_renames()
+            {
+                return Err(CheckpointError::InvalidArgument {
+                    message: format!("several processes cannot publish `{directory}` together on its file system"),
+                });
+            }
+
             Ok(operation_context.validate_not_canceled()?)
         });
 
@@ -536,8 +550,8 @@ impl<H> Context<H> {
         if multiprocessing.is_shared() {
             let entries =
                 checkpointables.entries.iter().map(|(name, entry)| (name, entry.handler_name())).collect::<Vec<_>>();
-            let rename = publication_mode == PublicationMode::AtomicRename;
-            let plan = serde_json::to_vec(&(rename, options.overwrite(), before_commit.is_some(), entries)).unwrap();
+            let atomic = publication_mode == PublicationMode::Atomic;
+            let plan = serde_json::to_vec(&(atomic, options.overwrite(), before_commit.is_some(), entries)).unwrap();
             let plans = multiprocessing.exchange(&format!("save_plan:{directory}"), &plan, recorder)?;
             if plans.iter().any(|other| other != &plan) {
                 return Err(CheckpointError::InvalidArgument {
@@ -546,21 +560,28 @@ impl<H> Context<H> {
             }
         }
 
-        let working = match publication_mode {
-            PublicationMode::AtomicRename => directory.temporary_path(),
-            PublicationMode::CommitFile => directory.clone(),
-        };
-
         let prepared = if primary {
             operation_context
                 .validate_not_canceled()
                 .map_err(CheckpointError::from)
-                .and_then(|()| prepare_directory(&directory, &working, checkpointables, options, publication_mode))
+                .and_then(|()| prepare_directory(&directory, checkpointables, options, publication_mode))
         } else {
-            Ok(())
+            Ok(None)
         };
 
         let created = primary && prepared.is_ok();
+        let (prepared, publication) = match prepared {
+            Ok(publication) => (Ok(()), publication),
+            Err(error) => (Err(error), None),
+        };
+
+        // The other processes derive the directory that the primary created from its name.
+        let working = match (&publication, publication_mode) {
+            (Some(publication), _) => publication.directory().clone(),
+            (None, PublicationMode::Atomic) => directory.temporary_path(),
+            (None, PublicationMode::CommitFile) => directory.clone(),
+        };
+
         let mut metadata = created.then(|| {
             PersistedCheckpointMetadata::new(checkpointables.handlers().collect(), timestamp_nanoseconds())
                 .with_metrics(options.metrics().cloned())
@@ -613,12 +634,19 @@ impl<H> Context<H> {
         });
 
         if let Err(error) = written {
-            // After a transport failure the primary cannot know whether a missing peer is still writing.
+            // After a transport failure a missing peer can still be writing to the temporary directory.
             if multiprocessing.interruption().is_some() {
+                if let Some(publication) = publication {
+                    publication.abandon();
+                }
                 return Err(error);
             }
 
-            let mut cleanup = if created { working.remove_checkpoint() } else { Ok(()) };
+            let mut cleanup = match publication {
+                Some(publication) => publication.discard().map_err(CheckpointError::from),
+                None if created => working.remove_checkpoint(),
+                None => Ok(()),
+            };
             if multiprocessing.is_shared() {
                 cleanup = multiprocessing.agree(&format!("cleanup:{directory}"), cleanup, recorder);
             }
@@ -628,21 +656,23 @@ impl<H> Context<H> {
 
         let mut result = Ok::<_, CheckpointError>(());
         if let Some(metadata) = metadata {
-            result = recorder.publication(|| match publication_mode {
-                PublicationMode::AtomicRename => {
-                    metadata.with_commit_timestamp_nanoseconds(timestamp_nanoseconds()).write(&working)?;
-                    Ok(working.rename(&directory)?)
+            result = recorder.publication(|| match publication {
+                Some(publication) => {
+                    match metadata.with_commit_timestamp_nanoseconds(timestamp_nanoseconds()).write(&working) {
+                        Ok(()) => Ok(publication.finish()?),
+                        Err(error) => Err(error.with_recovery(publication.discard().map_err(CheckpointError::from))),
+                    }
                 }
-                PublicationMode::CommitFile => {
-                    metadata.write(&working)?;
-                    Ok(working.join(COMMIT_SUCCESS_FILE_NAME).write(&[])?)
-                }
+                None => metadata
+                    .write(&working)
+                    .and_then(|()| Ok(working.join(COMMIT_SUCCESS_FILE_NAME).write(&[])?))
+                    .map_err(|error| {
+                        // A failed flush can leave a visible commit file. Remove markers before deleting any data.
+                        error.with_recovery(working.remove_checkpoint())
+                    }),
             });
 
-            if let Err(error) = result {
-                // A failed flush can leave a visible commit file. Remove markers before deleting any data.
-                result = Err(error.with_recovery(working.remove_checkpoint()));
-            } else {
+            if result.is_ok() {
                 // Run every hook even after a failure, preserving the first error and the published checkpoint.
                 for (name, checkpointable) in &checkpointables.entries {
                     result = result.and(checkpointable.finalize(&directory.join(name)));
@@ -720,40 +750,45 @@ impl<H: CheckpointableSaver<T>, T: ?Sized> BoundCheckpointable for HandledCheckp
     }
 }
 
-/// Prepares an unpublished directory on the primary. Only remove a stale sibling after checking its exact name.
+/// Prepares an unpublished directory with one subdirectory per entry on the primary. Returns the publication that owns
+/// it, or [`None`] if the writers fill `directory` itself until a commit file publishes it.
 fn prepare_directory(
     directory: &FileSystemPath,
-    working: &FileSystemPath,
     checkpointables: &Checkpointables<'_>,
     options: &SaveOptions,
     publication_mode: PublicationMode,
-) -> Result<(), CheckpointError> {
+) -> Result<Option<Box<dyn Publication>>, CheckpointError> {
     let exists = directory.exists()?;
     if exists && !options.overwrite() {
         return Err(CheckpointError::ExistingCheckpoint { path: directory.to_string() });
     }
 
-    // A case-insensitive lookup can find a real checkpoint with a differently capitalized suffix. Verify the exact
-    // spelling in the parent listing before deleting anything. Joining `.` also handles a bare relative path.
-    if publication_mode == PublicationMode::AtomicRename && working.exists()? {
-        let siblings = working.parent().unwrap().join(".").list()?;
-        let name = checkpoint_name(working)?;
-        if !working.is_directory()? || !siblings.iter().any(|sibling| sibling == name) {
-            return Err(CheckpointError::ExistingCheckpoint { path: working.to_string() });
-        }
-        working.remove()?;
-    }
+    let publication = match publication_mode {
+        PublicationMode::Atomic => Some(directory.publication()?),
+        PublicationMode::CommitFile => None,
+    };
 
+    // A publication that does not rename shows the previous checkpoint at the same path. Removing it there keeps it
+    // available to readers until the new one replaces it.
+    let working = publication.as_ref().map_or(directory, |publication| publication.directory());
     if exists {
-        directory.remove_checkpoint()?;
+        let previous = if working.path() == directory.path() { working } else { directory };
+        previous.remove_checkpoint()?;
     }
 
-    working.create_directory()?;
-    if let Err(error) = checkpointables.names().try_for_each(|name| working.join(name).create_directory()) {
-        return Err(CheckpointError::from(error).with_recovery(working.remove_checkpoint()));
+    // A publication already provides a writable directory. In commit file mode, only clean up after we create it.
+    if publication.is_none() {
+        working.create_directory()?;
     }
 
-    Ok(())
+    let created = checkpointables.names().try_for_each(|name| working.join(name).create_directory());
+    match (created, publication) {
+        (Ok(()), publication) => Ok(publication),
+        (Err(error), Some(publication)) => {
+            Err(CheckpointError::from(error).with_recovery(publication.discard().map_err(CheckpointError::from)))
+        }
+        (Err(error), None) => Err(CheckpointError::from(error).with_recovery(directory.remove_checkpoint())),
+    }
 }
 
 /// Checks that `name` identifies a single child directory and avoids the reserved files listed in [`Checkpointables`].
@@ -805,6 +840,8 @@ mod tests {
         Cancellation, CheckpointableHandler, JsonHandler, LocalProcessBarrier, ProcessBarrier, load_checkpointable,
     };
 
+    #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
+    use crate::tests::hugging_face::TestRepository;
     #[cfg(feature = "object-store")]
     use crate::tests::test_object_store_root;
 
@@ -986,6 +1023,63 @@ mod tests {
         assert_eq!(context.load(&directory, structure), Ok(state));
     }
 
+    #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
+    #[test]
+    fn test_context_save_hugging_face() {
+        let repository = TestRepository::new();
+        let root = repository.root();
+        let path = root.join("step");
+        let context = Context::default();
+        let initial = Array::vector(vec![0f32, 1.]).unwrap();
+        let updated = Array::vector(vec![1f32, 1.]).unwrap();
+
+        // Each save is one commit, including the one that overwrites the checkpoint.
+        assert_eq!(context.save(&path, &initial, &SaveOptions::new()), Ok(()));
+        assert_eq!(context.save(&path, &updated, &SaveOptions::new().with_overwrite(true)), Ok(()));
+        assert_eq!(context.load(&path, ArrayType::new_static(DataType::F32, [2])), Ok(updated));
+
+        let files = ["step/_CHECKPOINT_METADATA", "step/state/_METADATA", "step/state/parameters.safetensors"];
+        let commits = repository.commits();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[1].keys().collect::<Vec<_>>(), files);
+        assert_eq!(commits[2].keys().collect::<Vec<_>>(), files);
+    }
+
+    #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
+    #[test]
+    fn test_context_save_hugging_face_multiprocessing() {
+        let repository = TestRepository::new();
+        let root = repository.root();
+        let state = Array::scalar(0f32).unwrap();
+
+        // Several processes cannot add files to the same commit, even with a separate commit file.
+        for mode in [PublicationMode::Atomic, PublicationMode::CommitFile] {
+            let barrier = Arc::new(LocalProcessBarrier::new(2)) as Arc<dyn ProcessBarrier>;
+            thread::scope(|scope| {
+                let saves = [0, 1].map(|index| {
+                    let processes = MultiprocessingOptions::new(index, 2).unwrap().with_barrier(barrier.clone());
+                    let context =
+                        Context::default().with_publication_mode(mode).with_multiprocessing_options(processes);
+                    let path = root.join("shared");
+                    let state = &state;
+                    scope.spawn(move || context.save(&path, state, &SaveOptions::new()))
+                });
+
+                for save in saves {
+                    assert_eq!(
+                        save.join().unwrap(),
+                        Err(CheckpointError::InvalidArgument {
+                            message: "several processes cannot publish `shared` together on its file system"
+                                .to_string(),
+                        }),
+                    );
+                }
+            });
+        }
+
+        assert_eq!(repository.commits().len(), 1);
+    }
+
     #[test]
     fn test_context_save_async() {
         let root = tempfile::tempdir().unwrap();
@@ -1072,7 +1166,7 @@ mod tests {
             (primary.result(timeout), peer.result(timeout))
         };
 
-        for mode in [PublicationMode::AtomicRename, PublicationMode::CommitFile] {
+        for mode in [PublicationMode::Atomic, PublicationMode::CommitFile] {
             let path = FileSystemPath::local(root.path().join("checkpoint"));
             let (primary, peer) = cancel(&path, mode);
             assert_eq!(primary, Err(CheckpointError::Canceled));
@@ -1158,12 +1252,12 @@ mod tests {
             }),
         );
 
-        for reserved in [temporary(&destination), root.path().join("2.RYFT-CHECKPOINT-TMP")] {
+        for reserved in [temporary(&destination), root.path().join("2.RYFT-PUBLICATION")] {
             assert_eq!(
                 context.save_checkpointables(&reserved, &checkpointables, &options),
                 Err(CheckpointError::InvalidArgument {
                     message: format!(
-                        "checkpoint path `{}` ends in the reserved suffix `{TEMPORARY_DIRECTORY_SUFFIX}`",
+                        "checkpoint path `{}` ends in the reserved suffix `{PUBLICATION_SUFFIX}`",
                         reserved.display(),
                     ),
                 }),
@@ -1267,13 +1361,13 @@ mod tests {
 
     #[cfg(feature = "object-store")]
     #[test]
-    fn test_context_save_checkpointables_unsupported_rename() {
+    fn test_context_save_checkpointables_unsupported_publication() {
         let directory = test_object_store_root().join("1");
-        let context = Context::without_handler().with_publication_mode(PublicationMode::AtomicRename);
+        let context = Context::without_handler().with_publication_mode(PublicationMode::Atomic);
         assert_eq!(
             save_json(&directory, &json!(1), &SaveOptions::new(), &context),
             Err(CheckpointError::InvalidArgument {
-                message: "the file system of `run/1` does not support atomic renames".to_string(),
+                message: "the file system of `run/1` does not support atomic publication".to_string(),
             }),
         );
         assert_eq!(directory.exists(), Ok(false));
@@ -1283,7 +1377,7 @@ mod tests {
     fn test_context_save_checkpointables_multiprocessing() {
         // Each thread offers its own process index as the JSON value. Reading back zero proves that the primary
         // supplied the value in both publication modes.
-        for publication_mode in [PublicationMode::AtomicRename, PublicationMode::CommitFile] {
+        for publication_mode in [PublicationMode::Atomic, PublicationMode::CommitFile] {
             let root = tempfile::tempdir().unwrap();
             let barrier: Arc<dyn ProcessBarrier> = Arc::new(LocalProcessBarrier::new(3));
             let threads = (0..3)
@@ -1350,7 +1444,7 @@ mod tests {
     fn test_context_save_checkpointables_multiprocessing_failure() {
         // The non-zero primary fails at directory creation, data write or publication. A peer must receive the
         // primary's diagnostic before returning, and the previous step must remain usable in both publication modes.
-        for mode in [PublicationMode::AtomicRename, PublicationMode::CommitFile] {
+        for mode in [PublicationMode::Atomic, PublicationMode::CommitFile] {
             let root = tempfile::tempdir().unwrap();
             let previous = root.path().join("1");
             let context = Context::new(JsonHandler::default()).with_publication_mode(mode);
@@ -1378,7 +1472,7 @@ mod tests {
                         .save_async(&path, json!(2), SaveOptions::new())
                         .unwrap()
                 });
-                let working = if mode == PublicationMode::AtomicRename { path.temporary_path() } else { path.clone() };
+                let working = if mode == PublicationMode::Atomic { path.temporary_path() } else { path.clone() };
                 let error = CheckpointError::FileSystem(FileSystemError::Io {
                     path: working.join(failed).to_string(),
                     message: "full".to_string(),
@@ -1451,11 +1545,14 @@ mod tests {
         assert_eq!(load_json(&directory), Ok(json!(2)));
 
         // A case-insensitive lookup may find a checkpoint with a similar name. Only remove an exact suffix match.
-        let previous = root.path().join("1.RYFT-CHECKPOINT-TMP");
+        let previous = root.path().join("1.RYFT-PUBLICATION");
         fs::rename(&directory, &previous).unwrap();
         let working = temporary(&directory);
         let expected = if working.exists() {
-            Err(CheckpointError::ExistingCheckpoint { path: working.display().to_string() })
+            Err(CheckpointError::FileSystem(FileSystemError::Io {
+                path: working.display().to_string(),
+                message: "the path is reserved for publications but something else exists there".to_string(),
+            }))
         } else {
             Ok(())
         };
@@ -1463,7 +1560,7 @@ mod tests {
         assert_eq!(load_json(&previous), Ok(json!(2)));
 
         // An exact match identifies leftover work from an interrupted save.
-        let stale = root.path().join(format!("2{TEMPORARY_DIRECTORY_SUFFIX}"));
+        let stale = root.path().join(format!("2{PUBLICATION_SUFFIX}"));
         fs::create_dir(&stale).unwrap();
         fs::write(stale.join("stale"), "").unwrap();
         assert_eq!(save_json(root.path().join("2"), &json!(3), &SaveOptions::new(), &context), Ok(()));
@@ -1488,7 +1585,7 @@ mod tests {
     #[test]
     fn test_context_save_checkpointables_interrupted_overwrite() {
         let state = Array::scalar(7u8).unwrap();
-        for publication_mode in [PublicationMode::AtomicRename, PublicationMode::CommitFile] {
+        for publication_mode in [PublicationMode::Atomic, PublicationMode::CommitFile] {
             let root = tempfile::tempdir().unwrap();
             let filesystem = Arc::new(RecordingFileSystem::default().with_interrupted_removal("1"));
             let path = FileSystemPath::new(filesystem, root.path().join("1"));
@@ -1512,7 +1609,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let filesystem = RecordingFileSystem::default().with_failing_write("1");
         let path = FileSystemPath::new(Arc::new(filesystem), root.path().join("1"));
-        let context = test_context().with_publication_mode(PublicationMode::AtomicRename);
+        let context = test_context().with_publication_mode(PublicationMode::Atomic);
         let value = Array::scalar(7u8).unwrap();
 
         // An error synchronizing the parent after a successful rename must leave the published data intact.
@@ -1559,8 +1656,8 @@ mod tests {
         // Overwrite has already removed the old checkpoint. A failure creating the entry directory or writing its
         // contents must remove the partial replacement as well.
         for (publication_mode, failed) in [
-            (PublicationMode::AtomicRename, "config"),
-            (PublicationMode::AtomicRename, "config/metadata"),
+            (PublicationMode::Atomic, "config"),
+            (PublicationMode::Atomic, "config/metadata"),
             (PublicationMode::CommitFile, "config/metadata"),
         ] {
             let root = tempfile::tempdir().unwrap();
@@ -1571,7 +1668,7 @@ mod tests {
             let filesystem = RecordingFileSystem::default().with_failing_write(failed);
             let path = FileSystemPath::new(Arc::new(filesystem), &directory);
             let working =
-                if publication_mode == PublicationMode::AtomicRename { path.temporary_path() } else { path.clone() };
+                if publication_mode == PublicationMode::Atomic { path.temporary_path() } else { path.clone() };
             assert_eq!(
                 save_json(&path, &json!(2), &SaveOptions::new().with_overwrite(true), &context),
                 Err(CheckpointError::FileSystem(FileSystemError::Io {

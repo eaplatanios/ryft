@@ -6,9 +6,9 @@
 //! Functions that accept `impl Into<FileSystemPath>` use the shared [`struct@LocalFileSystem`] when you pass a
 //! borrowed [`Path`], a [`PathBuf`] or a string slice. For S3, Google Cloud Storage or Azure Blob Storage, enable
 //! the `object-store` feature and wrap a store from the [`object_store`](https://docs.rs/object_store) crate in an
-//! `ObjectStoreFileSystem`. The `hugging-face` feature adds `HuggingFaceFileSystem`, which reads the files of a model
-//! or dataset repository on the [Hugging Face Hub](https://huggingface.co). Pass either file system in an [`Arc`] to
-//! [`FileSystemPath::new`].
+//! `ObjectStoreFileSystem`. The `hugging-face` feature adds `HuggingFaceFileSystem`, which reads and writes the
+//! files of a model or dataset repository on the [Hugging Face Hub](https://huggingface.co). Pass either file
+//! system in an [`Arc`] to [`FileSystemPath::new`].
 //!
 //! ```rust
 //! # use ryft_core::{FileSystemError, FileSystemPath};
@@ -45,10 +45,11 @@
 //! [`FileSystem::shared_writer`]. Assign each process a separate byte range and have it finish its own writer. Object
 //! stores require a single writer per object.
 //!
-//! [`FileSystem::supports_atomic_renames`] tells you how to publish a whole directory. On local disks you can write a
-//! temporary directory and rename it in one step. On object stores, keys with a common prefix form a directory.
-//! Creating the directory writes nothing, and renaming it copies and deletes individual objects. Write a marker file
-//! last instead, so that readers can tell when the directory is complete.
+//! To publish a whole directory in one step, write its files through a [`Publication`]. On local disks it renames a
+//! temporary directory, and on the Hugging Face Hub it creates one commit. Object stores do not support publications.
+//! There, keys with a common prefix form a directory. Creating the directory writes nothing, and renaming it copies and
+//! deletes individual objects. Write a marker file last instead, so that readers can tell when the directory is
+//! complete.
 //!
 //! # Reading Part of a File
 //!
@@ -78,6 +79,7 @@ use thiserror::Error;
 
 pub mod local;
 pub mod memory;
+pub mod publications;
 pub mod transfers;
 
 #[cfg(feature = "hugging-face")]
@@ -90,10 +92,11 @@ mod runtimes;
 
 pub use local::{LocalFileSynchronization, LocalFileSystem};
 pub use memory::{MemoryBudget, MemoryLimits, MemoryReservation};
+pub use publications::Publication;
 pub use transfers::{TransferContext, TransferObserver};
 
 #[cfg(feature = "hugging-face")]
-pub use hugging_face::HuggingFaceFileSystem;
+pub use hugging_face::{HuggingFaceFileSystem, RepositoryVisibility};
 #[cfg(feature = "object-store")]
 pub use objects::ObjectStoreFileSystem;
 
@@ -266,6 +269,13 @@ pub trait FileSystem: Debug + Send + Sync {
     /// Returns `true` if [`Self::rename`] can publish a completed temporary directory in one atomic step.
     fn supports_atomic_renames(&self) -> bool;
 
+    /// Returns `true` if [`FileSystemPath::publication`] can make several files visible in one step. The default is
+    /// `true` for file systems with [atomic renames](Self::supports_atomic_renames), which need no code of their own.
+    #[inline]
+    fn supports_publications(&self) -> bool {
+        self.supports_atomic_renames()
+    }
+
     /// Returns `true` if [`Self::shared_writer`] lets independent writers fill disjoint ranges of one file.
     /// The default is `false`.
     #[inline]
@@ -431,6 +441,21 @@ pub trait FileSystem: Debug + Send + Sync {
         Err(FileSystemError::Unsupported {
             path: path.display().to_string(),
             message: "the file system does not support shared writes".to_string(),
+        })
+    }
+
+    /// Starts a [`Publication`] for the directory at `path` on a file system without
+    /// [atomic renames](Self::supports_atomic_renames). [`FileSystemPath::publication`] calls this function only for
+    /// such file systems. Override it together with [`Self::supports_publications`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSystemError::Unsupported`] if this file system cannot publish several files at once.
+    fn publication(&self, path: &Path, context: &TransferContext) -> Result<Box<dyn Publication>, FileSystemError> {
+        let _ = context;
+        Err(FileSystemError::Unsupported {
+            path: path.display().to_string(),
+            message: "the file system cannot publish several files at once".to_string(),
         })
     }
 }
@@ -601,6 +626,21 @@ impl FileSystemPath {
     #[inline]
     pub fn join<P: AsRef<Path>>(&self, name: P) -> Self {
         Self { filesystem: self.filesystem.clone(), path: self.path.join(name), context: self.context.clone() }
+    }
+
+    /// Appends `suffix` to the final name of this path. For example, the suffix `.backup` turns both `runs/7` and
+    /// `runs/7/` into `runs/7.backup`.
+    pub fn with_name_suffix(&self, suffix: &str) -> Self {
+        // Strip trailing separators and `.` so that the suffix is appended to the last name.
+        let mut path = self
+            .path
+            .components()
+            .filter(|component| !matches!(component, Component::CurDir))
+            .collect::<PathBuf>();
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        path.set_file_name(name);
+        Self { filesystem: self.filesystem.clone(), path, context: self.context.clone() }
     }
 
     /// Checks whether a [file or directory exists](FileSystem::exists) at this path.
@@ -814,6 +854,23 @@ impl FileSystemPath {
         observer.record_write_started(&self.path);
         let writer = self.filesystem.shared_writer(&self.path, &self.context)?;
         Ok(Box::new(ObservedWriter::new(writer, observer.clone(), &self.path)))
+    }
+
+    /// Starts a [`Publication`] for the directory at this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileSystemError::Unsupported`] if the file system [does not support
+    /// publications](FileSystem::supports_publications) and [`FileSystemError::InvalidArgument`]
+    /// if a publication has to rename a directory, but this path has no final name or ends in the
+    /// [reserved suffix](publications::PUBLICATION_SUFFIX). Returns [`FileSystemError::Io`] if the file system cannot
+    /// prepare the directory or if something other than an interrupted publication exists under its temporary name.
+    pub fn publication(&self) -> Result<Box<dyn Publication>, FileSystemError> {
+        if self.filesystem.supports_atomic_renames() {
+            Ok(Box::new(publications::RenamedDirectory::new(self.clone())?))
+        } else {
+            self.filesystem.publication(&self.path, &self.context)
+        }
     }
 
     /// Returns whether `destination` lies strictly below this path in the same storage, even if neither exists yet. The
@@ -1716,6 +1773,12 @@ pub(crate) mod tests {
         let root = FileSystemPath::new(Arc::new(LocalFileSystem), "root");
         let path = root.join("1").join("item");
         assert_eq!(path, FileSystemPath::new(root.filesystem().clone(), "root/1/item"));
+    }
+
+    #[test]
+    fn test_file_system_path_with_name_suffix() {
+        assert_eq!(FileSystemPath::local("root/7").with_name_suffix(".old"), FileSystemPath::local("root/7.old"));
+        assert_eq!(FileSystemPath::local("root/7/.").with_name_suffix(".old"), FileSystemPath::local("root/7.old"));
     }
 
     #[test]

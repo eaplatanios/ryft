@@ -73,10 +73,10 @@ The programs you have already run each changed one thing and left the rest in pl
 
 ### The Update Rule
 
-In the XOR program, the optimizer appears only in `main`. `Adam::new(0.05)` creates it, `optimizer.initialize` creates
-its state, and `optimizer.update` turns gradients into an update. Calling `model.apply_update(update)` returns the next
-model. `Linear`, `Mlp`, `loss` and the call to `differentiate_at` do not name the optimizer. Choosing another optimizer
-from `ryft-optimizers` changes only those lines.
+In the XOR program, `Adam::new(0.05)` creates the optimizer in `main`, `optimizer.initialize` creates its state, and
+`optimizer.update` turns gradients into an update. Calling `model.apply_update(update)` returns the next model. To use
+another optimizer from `ryft::optimizers`, change the import and the constructor. `Linear`, `Mlp`, `loss` and the call
+to `differentiate_at` stay the same.
 
 To write your own optimizer, implement [`Optimizer`](../api/ryft_optimizers/trait.Optimizer.html). Define the state,
 create it in `initialize` and implement [`transform`](../api/ryft_optimizers/trait.Optimizer.html#tymethod.transform) to

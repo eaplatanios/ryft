@@ -1,11 +1,11 @@
 // ANCHOR: imports
 use ryft::checkpoints::{Context, SaveOptions};
+use ryft::optimizers::{Adam, AdamState, Optimizable, Optimizer};
 use ryft::{
     Array, ArrayOperations, ArrayType, DataType, FillLike, Parameter,
     Parameterized, ProgramError, RandomAlgorithm, RandomState,
     differentiate_at,
 };
-use ryft_optimizers::{Adam, AdamState, Optimizable, Optimizer};
 // ANCHOR_END: imports
 
 // ANCHOR: main

@@ -1,9 +1,9 @@
 // ANCHOR: imports
+use ryft::optimizers::{Adam, Masked, Optimizer, Partition};
 use ryft::{
     Array, ArrayOperations, Parameter, ParameterPath, Parameterized,
     ProgramError, differentiate_at,
 };
-use ryft_optimizers::{Adam, Masked, Optimizer, Partition};
 // ANCHOR_END: imports
 
 // ANCHOR: main
