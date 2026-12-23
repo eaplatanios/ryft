@@ -53,7 +53,7 @@ use ryft_mlir::{
 };
 
 use crate::kernels::gpu::lowering::memory::{CopyToken, TmaCopyPlan};
-use crate::kernels::gpu::lowering::module::{element_type, memref_type};
+use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::Pipeline;
 use crate::kernels::gpu::lowering::placement::{Placement, Products};
 use crate::kernels::gpu::lowering::products::ProductPipeline;
@@ -62,7 +62,7 @@ use crate::kernels::gpu::lowering::tmem::{Tmem, TmemToken};
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationEvent};
 use crate::kernels::gpu::tmem::TmemOperation;
-use crate::kernels::gpu::{Error, Options, SPECIALIZED_THREADS, Target, tensor_issuer};
+use crate::kernels::gpu::{Error, Options, SPECIALIZED_THREADS, Target, WGMMA_MAXIMUM_STAGES, tensor_issuer};
 
 pub mod arrays;
 pub mod dimensions;
@@ -91,9 +91,6 @@ pub(super) struct Plan {
     /// All private array values and scratch roots in canonical region/atom order.
     storage: Vec<(ValueId, ArrayType)>,
 
-    /// Physical buffer index for each storage owner. Disjoint loop bodies can reuse the same buffers.
-    storage_slots: Vec<usize>,
-
     /// Counter ranges before applying any invariant runtime limits. Other loops retain their predicates.
     counted_loops: HashMap<InstructionId, (usize, Range<usize>)>,
 
@@ -109,8 +106,11 @@ pub(super) struct Plan {
     /// Shared buffer index for the transaction barriers. Paired products also keep their copy ring in this buffer.
     pipeline_barriers: Option<usize>,
 
-    /// Whether each tile load in a loop uses asynchronous lookahead when multiple stages are requested.
-    pipeline_loads: HashMap<InstructionId, bool>,
+    /// Decision for each tile load in a loop that requests lookahead.
+    pipeline_loads: HashMap<InstructionId, LoopLoad>,
+
+    /// Kernel-wide default for loops without a local hint, including inside an annotated parent.
+    default_stages: usize,
 
     /// The entering array that can hold an elementwise sum in its own loop body.
     accumulators: HashMap<ValueId, AtomId>,
@@ -147,6 +147,22 @@ pub(super) struct Plan {
 
     /// Number of threads assigned to each prefetched operand on an ordinary launch.
     producers: u32,
+}
+
+/// How a tile load participates in loop lookahead.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum LoopLoad {
+    /// The kernel default permits a synchronous load.
+    Ordinary,
+
+    /// The loop explicitly requires this load to run ahead.
+    Required,
+
+    /// The copy issuer reads the index of a future tile.
+    Index,
+
+    /// The load reads a prefetched slot of the ring.
+    Prefetched,
 }
 
 /// The shared memory layout admitted for a launch.
@@ -259,7 +275,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     .map(|(copy, descriptor)| (copy.token(), *descriptor))
                     .collect(),
                 instruction_scratch: {
-                    let mut offset = plan.storage_slots.iter().max().map_or(0, |index| *index + 1);
+                    let mut offset = plan.storage.len();
                     plan.instruction_scratch
                         .iter()
                         .map(|(instruction, types)| {
@@ -282,19 +298,11 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                 storage: plan
                     .storage
                     .iter()
-                    .zip(&plan.storage_slots)
-                    .map(|((id, r#type), &slot)| {
-                        // A shorter loop may use just one typed tile of another loop's byte ring.
-                        let mut value = shared[slot];
-                        if r#type.data_type() != plan.shared_memory.buffers[slot].0.data_type() {
-                            let zero = mlir_context.integer_attribute(mlir_context.index_type(), 0);
-                            let offset = append(block, arith::constant(zero, location)?)?;
-                            let (tile, _) = memref_type(mlir_context, r#type, true)?;
-                            value = append(block, memref::view(value, offset, &[], tile, location)?)?;
-                        }
-                        Ok((*id, Buffer { owner: *id, storage: Storage::Shared(value), r#type: r#type.clone() }))
+                    .zip(shared)
+                    .map(|((id, r#type), &value)| {
+                        (*id, Buffer { owner: *id, storage: Storage::Shared(value), r#type: r#type.clone() })
                     })
-                    .collect::<Result<_, Error>>()?,
+                    .collect(),
             };
 
             let block_id = block.argument(0)?.as_ref();
@@ -371,6 +379,9 @@ struct MatrixPlan {
 
     /// Physical width of each tensor memory allocation and its loop aliases, including packing and padding.
     columns: HashMap<ValueId, usize>,
+
+    /// Peak explicit allocation width across each region, including allocations carried into the region.
+    live_columns: HashMap<RegionId, usize>,
 
     /// Left scale allocations whose rows are split between both blocks of a collective product.
     partitioned: HashSet<ValueId>,
@@ -1662,7 +1673,8 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             KernelOperation::Scratch(_) => vec![Lowered::Reference(self.reference(block, output.unwrap().clone())?)],
             KernelOperation::TileLoad(_)
-                if plan.pipelines_load(InstructionId::new(region.id(), instruction_index)) == Some(true) =>
+                if plan.pipeline_loads.get(&InstructionId::new(region.id(), instruction_index))
+                    == Some(&LoopLoad::Prefetched) =>
             {
                 vec![Lowered::Array(output.unwrap().clone())]
             }
@@ -1931,9 +1943,23 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<Vec<Lowered<'c, 't>>, Error> {
         let instruction = &region.instructions()[instruction_index];
         let source_body = region.with_id(instruction.regions()[1])?;
+
+        // Nested loops share the hardware copy queue. Drain the outer groups even when the nested loop
+        // will run zero times, so later siblings start from the same queue state on every path.
+        if self.pipeline_groups != 0 {
+            self.wait_pipeline_groups(block, 0)?;
+        }
+
         let pipeline = plan.pipelines.get(&source_body.id());
         let counted = plan.counted_loop(InstructionId::new(region.id(), instruction_index));
         let induction = counted.as_ref().map(|&(position, _)| position);
+        let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+            unreachable!()
+        };
+        let enclosing = self.mma_stages;
+        self.mma_stages = operation
+            .pipeline_stages()
+            .map_or(plan.default_stages, |stages| stages.get().min(WGMMA_MAXIMUM_STAGES));
 
         for (position, (carry, destination)) in carries.iter_mut().zip(output_buffers).enumerate() {
             if Some(position) != induction
@@ -2014,9 +2040,6 @@ impl<'c, 't> Lowering<'c, 't> {
 
             carries[position] = final_index;
         } else {
-            let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
-                unreachable!()
-            };
             let initial = self.index(block, 0)?;
             let bound = self.index(block, operation.iteration_bound().unwrap())?;
             let index_type = self.mlir_context.index_type().as_ref();
@@ -2072,6 +2095,9 @@ impl<'c, 't> Lowering<'c, 't> {
         if let Some((sum, output)) = resident {
             self.tmem_load(block, &sum, &output)?;
         }
+
+        self.mma_stages = enclosing;
+
         Ok(carries)
     }
 
@@ -2983,16 +3009,90 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let plan = Plan::new(&kernel, &target, &Options::default(), &schedule).unwrap();
             assert_eq!(plan.pipelines.len(), windows);
-            assert_eq!(
-                plan.shared_memory.buffers.iter().filter(|(tile, _)| tile.data_type() == DataType::U8).count(),
-                2
-            );
+            let rings = plan
+                .shared_memory
+                .buffers
+                .iter()
+                .zip(&plan.shared_memory.offsets)
+                .filter_map(|((tile, _), offset)| (tile.data_type() == DataType::U8).then_some(offset))
+                .collect::<HashSet<_>>();
+            assert_eq!(rings.len(), 2);
             let (module, _, _, bytes) =
                 module(&mlir_context, &kernel, &target, &Options::default(), &schedule).unwrap();
             sizes.push(bytes);
             assert_serializes(&module);
         }
         assert_eq!(sizes[0], sizes[1]);
+    }
+
+    #[test]
+    fn test_module_nested_loop_copy_pipelines() {
+        /// The outer tile remains live while both inner loops share another ring.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = F32, rank = 1)] source: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F32, shape = [256])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([256]).pad(0.0);
+            let count = limit.load();
+            let mut total = zeros::<f32>([256]);
+            let mut row = 0u32;
+            #[bound(5)]
+            #[pipeline(stages = 2)]
+            while row < count {
+                let first = tiles.load([row]);
+                #[unroll]
+                for _window in 0..2 {
+                    let mut column = 0u32;
+                    #[bound(5)]
+                    while column < count {
+                        total += tiles.load([column]);
+                        column += 1u32;
+                    }
+                }
+                total += first;
+                row += 1u32;
+            }
+            output.store(total);
+        }
+
+        let definition =
+            sum::definition(&ArrayType::new_static(DataType::F32, [5 * 256]), &ArrayType::scalar(DataType::U32))
+                .unwrap();
+        let kernel = definition.verify().unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(32).unwrap();
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        let mut rings = plan
+            .pipelines
+            .values()
+            .map(|pipeline| {
+                let owner = pipeline.loads()[0].output();
+                let slot = plan.storage.binary_search_by_key(&owner, |(id, _)| *id).unwrap();
+                (pipeline.barrier_offset(), pipeline.stages(), plan.shared_memory.offsets[slot])
+            })
+            .collect::<Vec<_>>();
+        rings.sort_unstable();
+        let &[(0, 2, outer), (2, 3, inner), (2, 3, next)] = rings.as_slice() else {
+            panic!("expected one outer loop and two inner loops")
+        };
+        assert_eq!(inner, next);
+        assert!(outer + 2048 <= inner || inner + 3072 <= outer);
+        let barriers = plan.pipeline_barriers.unwrap();
+        assert_eq!(plan.shared_memory.buffers[barriers].0, ArrayType::new_static(DataType::U64, [5]));
+
+        let context = Context::new();
+        let (bulk, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let [_, _, _, _, _, _, _, _] = named_operations(&bulk, "nvvm.mbarrier.init");
+        assert_serializes(&bulk);
+
+        // Without room for transaction barriers the inner loop must first drain its parent's copy groups.
+        let schedule = schedule.with_maximum_scratch_bytes(plan.shared_memory.bytes - 1);
+        let (ordinary, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let [_, _, _, _, _, _, _] = named_operations(&ordinary, "nvvm.cp.async.wait.group");
+        assert_serializes(&ordinary);
     }
 
     #[test]
@@ -4196,6 +4296,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let outputs = references[0].context().while_loop(
                 3,
+                None,
                 vec![references[0].read()?],
                 |context, _| context.lift(ArrayIrValue::Array(Array::scalar(true)?)),
                 |context, inputs| {
@@ -4260,6 +4361,7 @@ mod tests {
                 let initial = context.lift(ArrayIrValue::Array(Array::scalar(start)?))?;
                 let result = context.while_loop(
                     3,
+                    None,
                     vec![initial],
                     |condition, inputs| {
                         let limit = condition.lift(ArrayIrValue::Array(Array::scalar(end)?))?;
@@ -4444,6 +4546,7 @@ mod tests {
             let enabled = context.lift(ArrayIrValue::Array(Array::scalar(true)?))?;
             let outputs = context.while_loop(
                 3,
+                None,
                 vec![first, second, enabled],
                 |_, inputs| Ok(inputs[2].clone()),
                 |_, mut inputs| {
@@ -4507,6 +4610,7 @@ mod tests {
             let inputs = references.iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
             let outputs = references[0].context().while_loop(
                 1,
+                None,
                 inputs,
                 |context, _| context.lift(ArrayIrValue::Array(Array::scalar(true)?)),
                 |context, inputs| {

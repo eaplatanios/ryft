@@ -229,8 +229,8 @@ correct, but the [compiler report](cuda.md#options-and-the-report) shows that th
 example requires all three views, including the output, and uses
 [`KernelRegion::unsupported`](../api/ryft_xla/kernels/selection/struct.KernelRegion.html#method.unsupported) to record
 the reason for skipping depth 128 before compilation. The reason is part of the cache key, so the example prints the
-source location separately. Moving a compiled kernel can still cause a cache miss because its XLA custom call records
-source locations.
+source location separately. Moving a loop to another source line preserves the measurements. On a cache hit, the
+tuner returns the current compiler reports so diagnostics point to the new location.
 
 [`KernelTuner::prepare_contract`](../api/ryft_xla/kernels/tuning/struct.KernelTuner.html#method.prepare_contract) checks
 the remaining kernels against an ordinary XLA product on the same inputs. The entries vary by row and column so that

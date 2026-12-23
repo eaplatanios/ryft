@@ -23,7 +23,7 @@ use ryft_core::{
 };
 use ryft_kernels::{
     KernelCallContext, KernelCatalog, KernelCompilerReport, KernelContract, KernelDefinition, KernelEnvironment,
-    KernelExecutionKey, KernelOperation, KernelTuningKey, KernelVariant, NoKernelExtension,
+    KernelExecutionKey, KernelOperation, KernelSchedule, KernelTuningKey, KernelVariant, NoKernelExtension,
 };
 
 use crate::arrays::host::dense_host_value_bytes;
@@ -33,7 +33,7 @@ use crate::kernels::tuning::{
     KernelTuner, KernelTuningBudget, KernelTuningError, MAXIMUM_IDENTITY_BYTES, MAXIMUM_RECORD_BYTES,
     MAXIMUM_TOTAL_SAMPLES, upper_median,
 };
-use crate::kernels::{CustomCallOperationKernelExtension, validate_kernel_effects};
+use crate::kernels::{CustomCallOperationKernelExtension, loop_configuration, validate_kernel_effects};
 use crate::{Array, CompilationOptions, Constant, Error, Operation, Session, Type, Value};
 
 impl Session {
@@ -177,7 +177,7 @@ impl KernelTuner {
             }
 
             search.check()?;
-            let (report, lowering) = search.stage(region, &candidates)?;
+            let (report, lowering) = search.stage(region, candidates.is_empty())?;
             if lowering.is_some() && candidates.iter().any(|candidate| candidate.identity == report.identity) {
                 return Err(KernelTuningError::Invalid {
                     message: "duplicate contract implementation identity".into(),
@@ -211,6 +211,10 @@ impl KernelTuner {
             // Moving a declaration leaves the measurements valid. Diagnostics should point to the current call site.
             for (report, current) in stored.candidates.iter_mut().zip(record.candidates) {
                 report.location = current.location;
+                report.compiler_reports = current.compiler_reports;
+                if current.rejection.is_some() {
+                    report.rejection = current.rejection;
+                }
             }
 
             record = stored;
@@ -461,8 +465,8 @@ pub struct KernelCandidateReport {
     /// Name of the proposed [`KernelRegion`], retained even if the search rejected it.
     name: String,
 
-    /// SHA-256 digest of the lowering and its kernel calls. Before lowering, this identifies the definitions
-    /// inspected so far or the reason the search could not inspect any.
+    /// SHA-256 digest of the lowering and its kernel calls. Before lowering, this identifies the requests
+    /// inspected so far.
     identity: String,
 
     /// Declaration site in the current process. Cache hits use the location from the current proposal.
@@ -520,7 +524,7 @@ impl KernelCandidateReport {
         &self.configuration
     }
 
-    /// Returns the compiler decisions for each participating kernel in program order.
+    /// Returns the current compiler decisions for each participating kernel in program order, even on a cache hit.
     #[inline]
     pub fn compiler_reports(&self) -> &[KernelCompilerReport] {
         &self.compiler_reports
@@ -576,6 +580,13 @@ impl KernelCandidateReport {
 
         // Ranks start at one. A rank of zero means the proposal has no samples.
         sorted.get((sorted.len() * 95).div_ceil(100).checked_sub(1)?).copied()
+    }
+
+    /// Instruction descriptions can include source locations. Compare schedules alongside the compiler keys instead.
+    fn schedules(&self) -> impl Iterator<Item = (KernelSchedule, KernelSchedule)> + '_ {
+        self.compiler_reports
+            .iter()
+            .map(|report| (report.requested_schedule(), report.effective_schedule()))
     }
 
     /// Deployment filters take precedence over median latency.
@@ -644,8 +655,8 @@ impl Record {
             if stored.name != proposal.name
                 || stored.identity != proposal.identity
                 || stored.configuration != proposal.configuration
-                || stored.compiler_reports != proposal.compiler_reports
-                || proposal.rejection.is_some() && stored.rejection != proposal.rejection
+                || !stored.schedules().eq(proposal.schedules())
+                || proposal.rejection.is_some() && !stored.samples.is_empty()
                 || stored.rejection.as_ref().is_some_and(|reason| reason.trim().is_empty())
                 || stored.samples.is_empty() && (stored.rejection.is_none() || index == 0)
                 || !stored.samples.is_empty()
@@ -837,9 +848,8 @@ struct Search<'o> {
     /// Total serialized executable bytes charged so far, including candidates rejected after compilation.
     bytes: u64,
 
-    /// Admitted regions and the indices of their reports in the candidate list. The original reports distinguish
-    /// duplicate requests from distinct requests that can share a trial.
-    admitted: Vec<(Admission, usize)>,
+    /// Admitted regions in proposal order. Distinct requests with equivalent tuning keys can share one trial.
+    admitted: Vec<Admission>,
 }
 
 impl Search<'_> {
@@ -864,10 +874,9 @@ impl Search<'_> {
     fn stage(
         &mut self,
         region: KernelRegion<'_>,
-        candidates: &[KernelCandidateReport],
+        reference: bool,
     ) -> Result<(KernelCandidateReport, Option<LoweredFunction<Session, Vec<Type>, Vec<Type>>>), KernelTuningError>
     {
-        let reference = candidates.is_empty();
         let direct = matches!(region.implementation, Implementation::Kernel(..));
         let start = Instant::now();
         let mut report = KernelCandidateReport {
@@ -886,12 +895,17 @@ impl Search<'_> {
 
         // Preserve the evidence gathered up to a failed check. A failed alternative gets a report, while a
         // failed reference leaves no basis for comparing the other proposals.
+        let mut requests = Sha256::new();
         let result = (|| {
             let contract = self.contract;
             let (options, trace) = match region.implementation {
                 Implementation::Function(options, trace) => (options, trace),
                 Implementation::Kernel(options, definition) => (options, kernel_trace(contract, definition)?),
-                Implementation::Unsupported(message) => return Err(KernelTuningError::Invalid { message }),
+                Implementation::Unsupported(message) => {
+                    // An explicit reason from the caller is part of the proposal.
+                    requests.update(serde_json::to_vec(&message)?);
+                    return Err(KernelTuningError::Invalid { message });
+                }
             };
 
             // A background replacement could change the executable between qualification and timing.
@@ -957,7 +971,7 @@ impl Search<'_> {
             let options = staged.options();
             let settings = self.session.compilation_options().merge(options.session_compilation_options());
             let binding = settings.kernel_compiler_binding();
-            let mut keys = Vec::new();
+            let mut direct_kernel = None;
             let mut code_generation_keys = Vec::new();
             for body in program.regions().iter() {
                 for instruction in body.instructions() {
@@ -997,13 +1011,17 @@ impl Search<'_> {
                     let definition = KernelDefinition::new(definition.operation().clone(), portable)
                         .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
-                    // Keep the semantic identity of the prefix even if the compiler rejects this call.
+                    // Direct calls can share a trial across equivalent requests. Keep the exact requests in the
+                    // measurement identity even if the compiler rejects this call.
                     let key = definition
                         .semantic_key()
                         .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
                     let binding = binding.map(|binding| binding.for_key(Some(&key)));
-                    keys.push(key);
-                    report.identity = hex::encode(Sha256::digest(serde_json::to_vec(&keys)?));
+                    if direct {
+                        direct_kernel = Some(hex::encode(Sha256::digest(&key)));
+                    }
+                    let configuration = binding.map(|binding| hex::encode(Sha256::digest(binding.configuration())));
+                    requests.update(serde_json::to_vec(&(key, loop_configuration(&definition), configuration))?);
 
                     let binding = binding.ok_or_else(|| KernelTuningError::Invalid {
                         message: "no kernel compiler binding for this target".into(),
@@ -1015,9 +1033,12 @@ impl Search<'_> {
                 }
             }
 
+            // Compiler keys can omit inactive settings. Keep distinct schedule requests even in that case.
+            requests.update(serde_json::to_vec(&(&report.configuration, report.schedules().collect::<Vec<_>>()))?);
             let admission = Admission {
                 region: program.entry_region_ref().key(),
-                direct_kernel: direct.then(|| report.identity.clone()),
+                direct_kernel,
+                request: requests.clone().finalize().into(),
                 environment: self.session.compute_kernel_tuning_environment(
                     options,
                     contract.input_types(),
@@ -1032,20 +1053,17 @@ impl Search<'_> {
                     .collect(),
             };
 
-            Ok::<_, KernelTuningError>((staged, admission, keys))
+            Ok::<_, KernelTuningError>((staged, admission))
         })();
 
         self.check()?;
 
-        let (staged, admission, keys) = match result {
+        let (staged, admission) = match result {
             Ok(valid) => valid,
             Err(error) if reference => return Err(error),
             Err(error) => {
-                let reason = error.to_string();
-                if report.identity.is_empty() {
-                    report.identity = hex::encode(Sha256::digest(reason.as_bytes()));
-                }
-                report.rejection = Some(reason);
+                report.identity = hex::encode(requests.finalize());
+                report.rejection = Some(error.to_string());
                 report.startup = start.elapsed();
                 return Ok((report, None));
             }
@@ -1053,19 +1071,19 @@ impl Search<'_> {
 
         // An identical request is a duplicate. Distinct requests may share a trial only when every call
         // supplied a tuning key. Two missing keys give no evidence of equivalent code generation.
-        for (other, index) in &self.admitted {
+        for other in &self.admitted {
             if !other.equivalent(&admission) {
                 continue;
             }
 
-            let previous = &candidates[*index];
-            if previous.configuration == report.configuration && previous.compiler_reports == report.compiler_reports {
+            if other.request == admission.request {
                 return Err(KernelTuningError::Invalid {
                     message: "duplicate contract implementation identity".into(),
                 });
             }
 
             if admission.tuning_keys.is_some() {
+                report.identity = hex::encode(admission.request);
                 report.rejection = Some("equivalent effective schedule already admitted".into());
                 report.startup = start.elapsed();
                 return Ok((report, None));
@@ -1074,13 +1092,11 @@ impl Search<'_> {
 
         // Lowering can invoke the native compiler once per call. Charge these separately from the enclosing
         // executable request, which is made only for regions that proceed to execution.
-        self.charge(keys.len())?;
+        self.charge(report.configuration.len())?;
 
         let lowered = staged.lower(&self.session);
         self.check()?;
         let lowered = lowered.map_err(KernelTuningError::from_compilation_error)?;
-
-        self.admitted.push((admission, candidates.len()));
 
         // A session constant could change the computation without changing any of the supplied seeds.
         if !lowered.lowered_program().session_constants().is_empty() {
@@ -1096,16 +1112,12 @@ impl Search<'_> {
 
         // Distinct scratch limits or unreported settings can produce identical lowerings. They still need independent
         // admission and measurements.
-        let identity = serde_json::to_vec(&(
-            hex::encode(Sha256::digest(key)),
-            keys,
-            &report.configuration,
-            &report.compiler_reports,
-            self.contract.aliases(),
-        ))?;
+        let identity =
+            serde_json::to_vec(&(hex::encode(Sha256::digest(key)), admission.request, self.contract.aliases()))?;
 
         report.identity = hex::encode(Sha256::digest(identity));
         report.compile_time = start.elapsed();
+        self.admitted.push(admission);
 
         Ok((report, Some(lowered)))
     }
@@ -1154,7 +1166,13 @@ impl Search<'_> {
         let proposals = reports
             .iter()
             .map(|report| {
-                (&report.name, &report.identity, &report.compiler_reports, &report.configuration, &report.rejection)
+                (
+                    &report.name,
+                    &report.identity,
+                    report.schedules().collect::<Vec<_>>(),
+                    &report.configuration,
+                    report.rejection.is_some(),
+                )
             })
             .collect::<Vec<_>>();
 
@@ -1419,6 +1437,9 @@ struct Admission {
     /// This omits diagnostic identities, including those of independently traced grid axes.
     direct_kernel: Option<String>,
 
+    /// Digest of the kernel calls, loop hints, compiler keys and schedules in program order.
+    request: [u8; 32],
+
     /// Encoding of the effective XLA options, mesh, input types and caller-supplied workload identity.
     environment: Vec<u8>,
 
@@ -1452,12 +1473,13 @@ mod tests {
     use tempfile::tempdir;
 
     use ryft_core::{
-        Add, Array, ArrayType, DataType, Device, DeviceMesh, DiskCache, FillLike, Layout, MeshAxis, MeshAxisType,
-        ParameterProjection, ProgramError, StagedFunction, TiledLayout, Typed,
+        Add, AddOperation, Array, ArrayIrOperation, ArrayIrValue, ArrayType, Context, DataType, Device, DeviceMesh,
+        DiskCache, FillLike, Layout, MeshAxis, MeshAxisType, ParameterProjection, ProgramError, ProvenanceScope,
+        ReferenceRead, ReferenceWrite, StagedFunction, TiledLayout, Typed,
     };
     use ryft_kernels::{
-        KernelCallContext, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelExecutionKey,
-        KernelNumerics, KernelRequest, KernelSchedule,
+        KernelCallContext, KernelCatalog, KernelContextExtension, KernelContract, KernelDefinition, KernelEnvironment,
+        KernelExecutionKey, KernelNumerics, KernelRequest, KernelSchedule,
     };
     use ryft_macros::kernel;
 
@@ -1675,6 +1697,7 @@ mod tests {
             assert_eq!(candidate.samples().len(), 3);
         }
         assert_eq!(ignored.rejection(), Some("equivalent effective schedule already admitted"));
+        assert!(!ignored.identity().is_empty());
         assert!(ignored.samples().is_empty());
         assert_eq!(
             limited.compiler_reports()[0].effective_schedule(),
@@ -1749,6 +1772,56 @@ mod tests {
         assert!(restored.cache_hit());
         assert_eq!(restored.identity(), first.identity());
         assert!(catalog.select(&fixture.contract, KernelRequest::new(3, 1)).is_ok());
+    }
+
+    #[test]
+    fn test_kernel_tuner_prepare_contract_cache_loop_provenance() {
+        let directory = tempdir().unwrap();
+        let tuner = KernelTuner::new(Some(Arc::new(DiskCache::open(directory.path()).unwrap())));
+        let fixture = Fixture::new();
+        ensure_add_one_handler_registered(fixture.session.client()).unwrap();
+        let binding = cpu_binding(b"native-add", ADD_ONE_CUSTOM_CALL_TARGET, 1024);
+        let options = fixture.compilation.clone().with_kernel_compiler_binding(binding.clone());
+        let mut catalog = KernelCatalog::new(0);
+
+        // Make the loop scope the only diagnostic difference between the two traces.
+        let operation = add_one_definition().operation().clone();
+        let definition = |scope: &str, stages| {
+            KernelDefinition::trace(operation.clone(), |(references, _)| {
+                let context = references[0].context();
+                let input = references[0].read()?;
+                let output = context.invoke_with_provenance_scope(ProvenanceScope::new(scope), || {
+                    context.while_loop(
+                        1,
+                        Some(stages),
+                        vec![input],
+                        |condition, _| condition.lift(ArrayIrValue::Array(Array::scalar(true)?)),
+                        |body, inputs| {
+                            let one = body.lift(ArrayIrValue::Array(Array::vector(vec![1f32, 1.0])?))?;
+                            body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &[inputs[0].clone(), one])
+                        },
+                    )
+                })?;
+                references[1].write(&output[0])
+            })
+            .unwrap()
+        };
+
+        let mut prepare = |kernel: &KernelDefinition, reason: &str| {
+            let split = split_region("two calls", options.clone(), kernel);
+            let skipped = KernelRegion::unsupported("skipped", reason);
+            fixture.prepare(&tuner, vec![split, skipped], &mut catalog).unwrap()
+        };
+        let first = prepare(&definition("before", 1), "layout");
+        let moved = definition("after", 1);
+        let restored = prepare(&moved, "layout");
+        assert!(restored.cache_hit());
+        assert_ne!(restored.candidates()[1].compiler_reports(), first.candidates()[1].compiler_reports());
+        assert_eq!(restored.candidates()[1].compiler_reports()[0], binding.report(&moved).unwrap());
+
+        // Changing the loop request or the explicit reason for a skipped proposal invalidates the measurements.
+        assert!(!prepare(&definition("after", 2), "layout").cache_hit());
+        assert!(!prepare(&moved, "alignment").cache_hit());
     }
 
     #[test]

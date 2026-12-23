@@ -11,9 +11,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Added
 
 - Kernel bodies can now pass dimensions to Rust and inline helpers and use the dimensions they return.
+- Added `VerifiedKernel::loop_bounds` to identify unit-step loops with a constant or invariant runtime limit.
 
 ### Changed
 
+- `KernelContextExtension::while_loop` now takes `pipeline_stages` after the bound. Pass `None` to inherit the
+  kernel schedule or `Some(stages)` to override it for this loop. Compiler reports identify ignored hints.
+- `KernelContextExtension::tile_pipeline` now takes `stages` after the tile bound. Pass `None` for the default of
+  two stages or `Some(n)` to choose a positive stage count.
+- Kernel sources now use version 2 to record loop pipeline hints. Version 1 JSON sources remain readable.
+  The semantic key stays at version 1.
+- Artifact caches must account for `KernelDefinition::loop_pipeline_stages` alongside the semantic key and
+  compiler configuration. Kernel assignments still match across different loop schedules.
 - `KernelContextExtension::tile_load` now takes optional padding. With `None`, every index must select a complete tile.
   Tracing rejects indices whose bounds exclude all complete tiles and stages a runtime check when the bounds admit both
   valid and invalid indices.

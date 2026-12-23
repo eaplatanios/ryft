@@ -26,10 +26,10 @@
 //!     [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
 //!     [initialization analysis](crate::initialization) recognizes when checking the first step of a sequential axis.
 //!     [`KernelContextExtension::for_loop`] and [`KernelContextExtension::while_loop`] stage bounded loops as
-//!     [`WhileOperation`]s with a range or an explicit predicate. [`KernelContextExtension::unrolled_for_loop`] groups
-//!     consecutive steps of a range in one staged iteration. [`KernelContextExtension::tile_pipeline`] unrolls a
-//!     bounded sequence of tile copies and consumers within the current region.
-//!     [`KernelContextExtension::tile_pipeline_with_stages`] selects the number of scratch buffers.
+//!     [`WhileOperation`]s with a range or an explicit predicate. A `while` loop can override the pipeline depth.
+//!     [`KernelContextExtension::unrolled_for_loop`] groups consecutive steps of a range in one staged iteration.
+//!     [`KernelContextExtension::tile_pipeline`] unrolls a bounded sequence of tile copies and consumers within the
+//!     current region with a configurable number of scratch buffers.
 //!     [`KernelContextExtension::tile_pipeline_loop`] repeats a fixed window of copies inside a bounded loop.
 //!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`] and
 //!     [`KernelContextExtension::tile_store`] access tiles at dynamic offsets. [`KernelContextExtension::async_copy`]
@@ -54,6 +54,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1383,6 +1384,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     /// # Parameters
     ///
     ///   - `bound`: Maximum number of body executions, from one through [`MAX_DIMENSION_EXTENT`].
+    ///   - `pipeline_stages`: Optional pipeline depth for this loop. `None` inherits the kernel schedule and `Some(1)`
+    ///     disables lookahead. The interpreter and compilers without pipelining support ignore this hint.
     ///   - `inputs`: Initial loop state, which can be empty.
     ///   - `predicate`: Receives the condition context and current state and returns a rank-0 Boolean array.
     ///   - `function`: Receives the body context and current state and returns the next state. Each slot keeps its
@@ -1390,11 +1393,12 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::Type`] for an invalid bound or predicate type. Propagates errors from tracing either
-    /// region, validating the loop state and binding the [`WhileOperation`].
+    /// Returns [`ProgramError::Type`] for an invalid bound, a zero pipeline stage count or an invalid predicate
+    /// type. Propagates errors from tracing either region, validating the loop state and binding the [`WhileOperation`].
     fn while_loop<P, F>(
         &self,
         bound: usize,
+        pipeline_stages: Option<usize>,
         inputs: Vec<Self::Value>,
         predicate: P,
         function: F,
@@ -1411,7 +1415,14 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             Vec<Tracer<NestedTracingContext<Self>>>,
         ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
     {
-        let operation = WhileOperation::new().with_iteration_bound(bound)?;
+        let mut operation = WhileOperation::new();
+        if let Some(stages) = pipeline_stages {
+            let stages = NonZeroUsize::new(stages)
+                .ok_or_else(|| TypeError::invalid("kernel `while` pipeline stage count must be at least 1"))?;
+            operation = operation.with_pipeline_stages(stages);
+        }
+
+        let operation = operation.with_iteration_bound(bound)?;
         let mut types = inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
 
         // Nested tracing supplies its context through the input tracers. For empty state, use a temporary parameter
@@ -1488,9 +1499,9 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         bind_scratch(self, ArrayType::new_static(T::data_type(), shape), alignment)
     }
 
-    /// Stages one tile per leading position of a reference in the current kernel region. The first copy starts before
-    /// the loop. Each step starts the next copy, waits for the current copy and calls `consume` with the current index
-    /// and an immutable snapshot. Up to two private scratch buffers alternate, each aligned to 16 bytes. The generated
+    /// Stages one tile per leading position of a reference in the current kernel region. Ryft issues one copy per
+    /// private scratch buffer before the first wait. Each step waits for the current copy and calls `consume` with
+    /// the tile index and an immutable snapshot. Ryft reuses the buffer only after `consume` returns. The generated
     /// operations permit overlap on supported targets. The interpreter runs them in order.
     ///
     /// # Parameters
@@ -1498,44 +1509,22 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     ///   - `source`: A statically shaped input reference or static view of shape `[count, ...]`. Every selected element
     ///     must be valid. Handle a partially valid final tile separately with a masked load.
     ///   - `maximum_tiles`: Upper bound on `count`. The definition's shared unrolling budget also applies.
+    ///   - `stages`: Maximum number of scratch buffers, capped at `count`. Each buffer is aligned to 16 bytes.
+    ///     `None` defaults to two stages. `Some(1)` serializes each copy with its consumer.
     ///   - `consume`: Called while tracing in ascending index order with the leading axis removed. It may update
     ///     captured accumulators. An empty leading axis allocates no scratch and never calls `consume`.
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] for an invalid source, a missing leading axis, a dynamic view or an exceeded bound.
-    /// Propagates errors staging the scratch, copies, waits, reads and consumer. As with [`Self::async_copy`],
-    /// [`KernelDefinition::verify`] checks initialization and interference between pending accesses.
+    /// Returns a [`ProgramError`] for an invalid source, a missing leading axis, a dynamic view, an exceeded bound
+    /// or zero stages. Propagates errors staging the scratch, copies, waits, reads and consumer. As with
+    /// [`Self::async_copy`], [`KernelDefinition::verify`] checks initialization and conflicts between pending accesses.
     #[inline]
     fn tile_pipeline(
         &self,
         source: &impl KernelReferenceTarget<Self::Value>,
         maximum_tiles: usize,
-        consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
-    ) -> Result<(), ProgramError>
-    where
-        Self: StagingContext,
-        Self::Operation: From<ScratchOperation>
-            + From<AsyncCopyOperation>
-            + From<WaitOperation>
-            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
-    {
-        self.tile_pipeline_with_stages(source, maximum_tiles, 2, consume)
-    }
-
-    /// Like [`Self::tile_pipeline`], with a chosen number of private scratch buffers. One stage serializes
-    /// each copy with its consumer. With more stages, Ryft issues up to `min(stages, count)` copies before the first
-    /// wait and reuses a slot only after its previous consumer has returned.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ProgramError`] for zero stages or any error of [`Self::tile_pipeline`].
-    #[inline]
-    fn tile_pipeline_with_stages(
-        &self,
-        source: &impl KernelReferenceTarget<Self::Value>,
-        maximum_tiles: usize,
-        stages: usize,
+        stages: Option<usize>,
         mut consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
     ) -> Result<(), ProgramError>
     where
@@ -1545,6 +1534,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             + From<WaitOperation>
             + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
     {
+        let stages = stages.unwrap_or(2);
         self.tile_pipeline_group([TileStream::rows(source)], maximum_tiles, stages, |i, [value]| consume(i, value))
     }
 
@@ -1554,7 +1544,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     ///
     /// # Errors
     ///
-    /// Rejects empty groups, unequal tile counts, partial chunks and errors from [`Self::tile_pipeline_with_stages`].
+    /// Rejects empty groups, unequal tile counts, partial chunks and errors from [`Self::tile_pipeline`].
     #[inline]
     fn tile_pipeline_group<const N: usize>(
         &self,
@@ -5761,6 +5751,7 @@ mod tests {
                 let context = inputs[0].context().clone();
                 context.while_loop(
                     3,
+                    None,
                     inputs,
                     |condition, values| {
                         predicates.set(predicates.get() + 1);
@@ -5819,6 +5810,7 @@ mod tests {
         let outputs = context
             .while_loop(
                 1,
+                None,
                 vec![],
                 |condition, values| {
                     assert!(values.is_empty());
@@ -5841,6 +5833,7 @@ mod tests {
         let error = TestContext::new()
             .while_loop(
                 1,
+                None,
                 vec![],
                 |condition, _| condition.lift(ArrayIrValue::Array(Array::scalar(false)?)),
                 |body, _| Ok(vec![body.zeros::<i32>([])?]),
@@ -5857,6 +5850,7 @@ mod tests {
         let error = context
             .while_loop(
                 1,
+                None,
                 vec![input],
                 |condition, _| condition.lift(ArrayIrValue::Array(Array::scalar(false)?)),
                 |body, _| Ok(vec![body.zeros::<f32>([])?]),
@@ -5877,6 +5871,7 @@ mod tests {
         let error = context
             .while_loop(
                 1,
+                None,
                 inputs,
                 |condition, _| condition.lift(ArrayIrValue::Array(Array::scalar(false)?)),
                 |_, mut values| {
@@ -5893,6 +5888,25 @@ mod tests {
                  state has no fixed point",
             ))),
         );
+    }
+
+    #[test]
+    fn test_kernel_context_extension_while_loop_pipeline_stages() {
+        // The hint stays on the loop even when all its carries are pruned.
+        let context = TestContext::new();
+        let input = context.input(ArrayIrType::Array(ArrayType::scalar(DataType::I32)));
+        context
+            .while_loop(5, Some(3), vec![input], |condition, _| condition.full([], false), |_, values| Ok(values))
+            .unwrap();
+
+        let builder = context.builder().borrow();
+        let instruction = &builder.instructions()[0];
+        assert!(instruction.inputs().is_empty());
+        let operation = WhileOperation::new()
+            .with_iteration_bound(5)
+            .unwrap()
+            .with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        assert_eq!(instruction.operation(), &KernelOperation::Portable(ArrayIrOperation::While(operation)));
     }
 
     #[test]

@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Triton now supports `#[pipeline(stages = N)]` on bounded loops with a known trip count or an invariant runtime
+  limit. The compiler report identifies forwarded and ignored hints. Tuning distinguishes the stage count of each
+  loop that receives a hint.
+
 ## [0.0.1] - 2026-12-21
 
 ### Added

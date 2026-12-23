@@ -1025,10 +1025,13 @@ needed, but the loop reaches its bound and returns three without testing the pre
 capacity before processing real data and ensure the token offsets fit in `U32`. Initialize any required outputs even
 when the body never runs. A copy started in a loop body must finish in that body.
 
-For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, initial state and two
-closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same
-order. Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type, and
-each reference must still identify the same allocation.
+For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, an optional pipeline depth,
+the initial state and two closures. Pass `None` to inherit the kernel schedule or `Some(stages)` to override it for
+this loop. One stage disables lookahead.
+
+Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same order.
+Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type, and each
+reference must still identify the same allocation.
 
 ### Accumulating Matrix Products
 
@@ -1100,9 +1103,10 @@ for i in 0..matrix.shape()[0] {
 
 Use `(i, row)` to access the static row index in a pipeline. Supply a read-only input or a static view of one. Every
 copy needs a fully valid tile. For a padded window, select the valid prefix and read the tail separately with `load_or`.
-The [explicit tracing API][authoring] offers the same operation as `KernelContextExtension::tile_pipeline`. Both forms
-issue and wait in the current program and region. A compiler may serialize these operations, so measure the effect of
-buffering on the intended device.
+With the [explicit tracing API][authoring], call `context.tile_pipeline(&matrix, 8, None, consume)` for the same
+two-stage pipeline. Pass `Some(n)` to choose a different positive stage count. Both forms issue copies and wait in the
+current program and region. A compiler may serialize these operations, so measure the effect of buffering on the
+intended device.
 
 ### Coordinating Multiple Inputs
 
@@ -1179,7 +1183,7 @@ Both `window` and `stages` take positive static integers. The `stages` argument 
 within each window, capped at its row count. It defaults to two and also works without `window`. The compiler's
 `buffering_depth` setting independently limits how many copy groups the device can leave outstanding. The corresponding
 tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled form,
-`KernelContextExtension::tile_pipeline_with_stages`.
+`KernelContextExtension::tile_pipeline`.
 
 ## Extending and Debugging Kernels
 
