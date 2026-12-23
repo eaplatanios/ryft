@@ -980,6 +980,48 @@ impl BuildConfiguration {
     /// and this [`BuildConfiguration`].
     fn precompiled_artifact_checksum(&self, artifact: Artifact) -> Option<&'static str> {
         match (artifact, self.operating_system, self.architecture, self.device) {
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cpu) => {
+                Some("a1a79deea43fcf42f83341ef1246b484b6d486b5f921ca583b1579cade7df210")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cpu) => {
+                Some("abab6075903c9ce87c3b050cc5d503208d362e056a104d61215072abe5f6e3a2")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::MacOS, Architecture::AArch64, Device::Cpu) => {
+                Some("37844ef566eb5634739068d0c35cd0c09feaa11acf84bd31774e60ca8944668c")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Windows, Architecture::X86_64, Device::Cpu) => {
+                Some("d8e178b77422e119ed2fd1afa77bc73cfd1bf9dd46b2d52f9b74a05843626599")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
+                Some("96c07a5c90e2565e61039311dcce8db6b71cf5cbd85bc35f0c77074d06936f73")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
+                Some("2d92435a3767fa30d96ca2e215a7221efb7992f843c3fa70a69591222fd4f23b")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
+                Some("1938d0413f8b6dc097f4eebd040db166a5c0bc0eda9e25264357e7ba5ad2e047")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
+                Some("d5ddaf16d3c5fceaf4c92ffd34010d2e31ad7c173b34ad18317f99154d7eb437")
+            }
+            (Artifact::RyftXlaSys, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
+                Some("4c21aa17cfc956ad63b42129fdfadd72f1dcb3b5e67e81781b83a3e4dda2c819")
+            }
+            (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
+                Some("2e33cefaf0849d05d288ff61c27cecea1a5dce866c249dfc9bf91c08bf874403")
+            }
+            (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
+                Some("3614f23ac6799d98abf9ffff5a11dbaf31d3e7bed85d9da106a4b8afb59c5f09")
+            }
+            (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
+                Some("ca23f25c5ad0260895f5a1e46017b9b166f81b6dc37037d8226e664d9fe41b59")
+            }
+            (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
+                Some("b00970e9789f96f4f2bfc612e1039ec5602c01a509de5432796151dc6766701f")
+            }
+            (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
+                Some("d44da536b6dcd1d415ee5fa556fba5843076beb07fa4fddda9cd76680c4bbdc8")
+            }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Tpu) => {
                 Some("e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3")
             }
