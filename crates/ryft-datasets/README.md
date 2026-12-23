@@ -23,26 +23,33 @@
     src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
 </p>
 
-`ryft-datasets` reads, transforms, shuffles, and batches training examples of any type and computes statistics of them.
-A `Dataset` can be read in sequence and continue from a saved position, even if it never ends. An `IndexedDataset` also
-has a known length and can load the example at any index. Vectors and slices are datasets. So are JSON Lines, Parquet,
-and Arrow files, and you can implement the traits for your own data.
+`ryft-datasets` reads, transforms, shuffles and batches training examples of any type. It can also compute and save
+statistics for each example. You can read a `Dataset` in sequence and continue from a saved position, even if it never
+ends. An `IndexedDataset` also has a known length and can load the example at any index. Vectors, slices, JSON Lines
+files, Parquet files and Arrow datasets support random access. You can implement the traits for your own data.
+
+The `datasets` feature of `ryft` exposes this crate as `ryft::datasets` and enables `parquet` and `compression`.
+The examples below depend directly on `ryft-datasets` so you can choose which file formats to include.
 
 ## Example
 
 This example splits four documents into words and keeps the documents with at most three words. It saves the word counts
-in a file, so that a later run can load them instead of computing them again.
+in a temporary file. Use a persistent path to reuse the counts across runs.
 
 Run `cargo add ryft-datasets tempfile` in a Cargo project, put the following code in `src/main.rs` and run `cargo run`.
 
 ```rust
+use std::error::Error;
+
+use tempfile::tempdir;
+
 use ryft_datasets::{Dataset, DatasetIterator, ExampleStatistics, IndexedDataset};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let documents = vec!["a short one", "a document with many words", "short", "two words"];
     let examples = documents.map(|document| Ok(document.split(' ').collect::<Vec<_>>()));
 
-    let directory = tempfile::tempdir()?;
+    let directory = tempdir()?;
     let path = directory.path().join("lengths.jsonl");
     let lengths = ExampleStatistics::load_or_compute(&path, "words", &examples, None, |words| Ok(words.len()))?;
     assert_eq!(*lengths, [3, 5, 1, 2]);
@@ -63,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `documents.map` returns a dataset that splits a document each time it is read. `ExampleStatistics::load_or_compute`
-reads all four documents on worker threads and writes `[3, 5, 1, 2]` to the file. The second document has five words, so
+reads all four documents and saves the counts `[3, 5, 1, 2]` in the file. The second document has five words, so
 `select` keeps the indices `0`, `2` and `3`. The first argument of `iterate` chooses a shard, and a dataset with random
 access usually has just one. After the first example, the position is `1`. A new iterator that starts there returns the
 other two documents.
@@ -86,16 +93,20 @@ These functions return a new dataset and compute its examples when they are read
 `map` and `shuffle` work for every `Dataset` and the other three require an `IndexedDataset`. Each function consumes the
 dataset. Call it on a reference or an `Arc` to keep using the original, as in `(&examples).select(indices)`.
 
-A function that fails returns a `DatasetError`. Wrap your own error type with `DatasetError::custom`. The error takes
-the place of the example, so no failure is skipped silently.
+A function that fails returns a `DatasetError`. Wrap your own errors with `DatasetError::custom`. An iterator returns
+the error in place of the failed example.
 
 ## Reading Files
 
 A `JsonLinesDataset` provides random access to files with one JSON value per line. It decodes each line into a type of
-your choice. The following example also needs `serde` with its `derive` feature:
+your choice. To run the example, add `serde` with its `derive` feature and `tempfile`.
 
 ```rust
+use std::error::Error;
+use std::fs;
+
 use serde::Deserialize;
+use tempfile::tempdir;
 
 use ryft_datasets::{Dataset, FileOptions, IndexedDataset, JsonLinesDataset};
 
@@ -105,10 +116,10 @@ struct Problem {
     answer: Option<i64>,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
+fn main() -> Result<(), Box<dyn Error>> {
+    let directory = tempdir()?;
     let path = directory.path().join("problems.jsonl");
-    std::fs::write(&path, "{\"question\": \"6 * 7?\", \"answer\": 42}\n{\"question\": \"1 / 0?\"}\n")?;
+    fs::write(&path, "{\"question\": \"6 * 7?\", \"answer\": 42}\n{\"question\": \"1 / 0?\"}\n")?;
 
     let problems = JsonLinesDataset::<Problem>::open([&path], FileOptions::new())?;
     assert_eq!(problems.len(), 2);
@@ -130,20 +141,24 @@ columns with the fields of your type, and `ParquetDataset` does not read the oth
 To read remote files, pass paths of an `ObjectStoreFileSystem` from `ryft-core`. This needs the `object-store` feature
 and, for a cloud backend, the `aws`, `gcp`, or `azure` feature of the `object_store` crate.
 
-Datasets read files in blocks of about 256 KiB or more, so shuffling all examples of a remote dataset is slow. Pass the
-`block_lengths` of the dataset to `Order::BlockShuffled` instead, which reads each block only once per epoch if the
-blocks of a window fit into the cache. With `FileOptions::with_index_path`, later runs do not have to search the files
-for these blocks again.
+By default, datasets read files in blocks of about 256 KiB or more. Shuffling all examples of a remote dataset can
+download the same block many times. Pass the `block_lengths` of the dataset to `Order::BlockShuffled` to keep reads
+within a window of blocks that fits in the cache. With `FileOptions::with_index_path`, later runs can reuse the index.
+Delete it if the contents of a file change without a change in size.
 
 Compressed JSON Lines files provide no random access. The `compression` feature adds a `CompressedJsonLinesDataset` for
 them, which you can use for [streaming](#streaming).
 
 ## Writing Files
 
-With the `parquet` feature, a `ParquetWriter` writes the splits of any dataset as Parquet files:
+With the `parquet` feature, a `ParquetWriter` writes each split of a dataset as one or more Parquet files. The example
+also needs `serde` with its `derive` feature and `tempfile`.
 
 ```rust
+use std::error::Error;
+
 use serde::{Deserialize, Serialize};
+use tempfile::tempdir;
 
 use ryft_datasets::{FileOptions, IndexedDataset, ParquetDataset, ParquetWriter};
 
@@ -153,14 +168,15 @@ struct Problem {
     answer: i64,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
+fn main() -> Result<(), Box<dyn Error>> {
+    let directory = tempdir()?;
     let path = directory.path().join("problems");
     let problems = [("6 * 7?", 42), ("1 + 1?", 2), ("2 - 5?", -3)];
     let problems = problems.map(|(question, answer)| Problem { question: question.to_string(), answer });
+
     ParquetWriter::new(path.as_path())?
-        .write("train", &problems[..2].to_vec())?
-        .write("test", &problems[2..].to_vec())?
+        .write("train", &problems[..2])?
+        .write("test", &problems[2..])?
         .finish()?;
 
     let test = ParquetDataset::<Problem>::open([path.join("test-00000.parquet")], FileOptions::new())?;
@@ -170,15 +186,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The files become visible together when you call `finish`. A split continues in another file after about 500 MiB, which
-you can change with `with_file_size`. To write a dataset to the Hugging Face Hub, refer to the next section.
+On a local disk, `finish` makes the files visible together. On an object store, each file becomes visible as soon as it
+is complete and stays there if a later write fails. A split continues in another file after about 500 MiB. Change that
+limit with `with_file_size`.
 
 ## Hugging Face Hub
 
-The `hugging-face` feature opens a dataset on the [Hugging Face Hub](https://huggingface.co/datasets) by its name.
-The following example also needs `ryft-core` with the same feature, `serde`, and a network connection:
+The `hugging-face` feature opens a dataset on the [Hugging Face Hub](https://huggingface.co/datasets) by its name. The
+example also needs `ryft-core` with the same feature, `serde` with its `derive` feature and a network connection.
 
 ```rust
+use std::error::Error;
+
 use serde::Deserialize;
 
 use ryft_core::HuggingFaceFileSystem;
@@ -190,7 +209,7 @@ struct Problem {
     answer: String,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let repository =
         HuggingFaceFileSystem::dataset("openai/gsm8k")?.with_revision("740312add88f781978c0658806c59bc2815b9866");
     let problems = HuggingFaceDataset::<Problem>::open(repository, HuggingFaceOptions::new("main", "train"))?;
@@ -202,6 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(problems.iter().map(|problem| problem.question.len() + problem.answer.len()).sum::<usize>())
     })?
     .with_key(key);
+
     let batch = loader.next().transpose()?.ok_or("there are no batches")?;
     assert_eq!(batch.value().len(), 8);
 
@@ -209,35 +229,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`HuggingFaceOptions::new` takes the names of a configuration and a split, which the page of the dataset shows. Opening
-the dataset lists its files, and reading an example only downloads the block that contains it. Without a revision, the
-file system reads the latest commit. The key contains the commit, so a loader with this key cannot resume with other
-data.
+`HuggingFaceOptions::new` takes the names of a configuration and a split, both listed on the dataset page. Opening this
+Parquet dataset reads file metadata. Reading an example downloads the block that contains it. Without a revision, the
+file system reads the latest commit on `main`. The key includes the commit, so a loader with this key rejects a saved
+position from another revision.
 
-The dataset reads Parquet and uncompressed JSON Lines files directly. For other formats, it reads the Parquet files that
-the Hub creates automatically. The Hub converts only the beginning of a large split, which you have to accept with
-`with_partial_conversion`. Datasets that need a Python script are not supported. To stream compressed JSON Lines files
-instead of their conversion, pass the result of `HuggingFaceOptions::find_files` to `CompressedJsonLinesDataset::open`.
+The dataset reads Parquet and uncompressed JSON Lines files directly. For other formats, it needs a Parquet conversion
+on the Hub that matches the requested commit. If the Hub converted only the beginning of a split, you must opt in with
+`with_partial_conversion(true)`. Datasets that need a Python script are unsupported. To stream compressed JSON Lines
+files directly, enable `compression` and pass the result of `HuggingFaceOptions::find_files` to
+`CompressedJsonLinesDataset::open`.
 
 Private and gated datasets need an access token. Call `with_token_from_environment` on the file system to read it from
 `HF_TOKEN`, or pass it to `with_token`. The Hub also allows more requests with a token, which helps with datasets that
 have thousands of files.
 
-To upload a dataset, use `ParquetWriter::for_repository(repository, "default")` in place of `ParquetWriter::new`.
-The second argument is the name of the configuration. `finish` creates one commit that replaces the files of this
-configuration and updates its entry in the metadata of the dataset card. The rest of the card and all other files
-stay the same. The repository must exist, which you can ensure with `HuggingFaceFileSystem::create_repository`.
+To upload a dataset, open a repository you can write to. Use a branch such as `main` for the revision. The pinned commit
+above is read-only. Use `HuggingFaceFileSystem::create_repository` to create the repository if needed.
+
+`ParquetWriter::for_repository(repository, "default")` writes the configuration named `default` to the `data` directory.
+Other configurations use their own names as directory names. **The commit replaces the entire directory**, including any
+unrelated files in it. Calling `finish` publishes the new files and updates the metadata of the dataset card in the same
+commit.
 
 ## Shuffling
 
-An `Order` decides the sequence in which each epoch (i.e., iteration over the whole dataset) visits its examples.
-The following example shuffles six examples for two epochs and then continues from the middle of the second one:
+An `Order` decides which examples to visit in each epoch and in what sequence. Here two epochs each shuffle all six
+examples. A reader can continue from the middle of the second epoch.
 
 ```rust
+use std::error::Error;
+
 use ryft_datasets::Order;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let examples = vec!["a", "b", "c", "d", "e", "f"];
+fn main() -> Result<(), Box<dyn Error>> {
+    let examples = ["a", "b", "c", "d", "e", "f"];
     let order = Order::Shuffled { seed: 42 };
 
     let first = order.epoch(0, examples.len())?;
@@ -259,19 +285,20 @@ large dataset needs no list of shuffled indices.
 
 `Order::Sequential` keeps the order of the dataset. `Order::BlockShuffled` shuffles blocks of consecutive examples and
 then mixes the examples of a few blocks at a time. Use it when loading one example means loading its whole block, as
-with compressed or remote files.
+with remote files or files compressed in blocks.
 
 ## Mixing
 
-`Order::Mixed` draws examples from several datasets in fixed proportions. The following example takes three math
-problems for every code problem, although there are more of the latter:
+`Order::Mixed` draws examples from several datasets in fixed proportions. Here each group of four examples contains
+three math problems and one code problem, even though the code dataset is larger.
 
 ```rust
+use std::error::Error;
 use std::sync::Arc;
 
 use ryft_datasets::{IndexedDataset, MixtureComponent, Order};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let math = vec!["m1", "m2"];
     let code = vec!["c1", "c2", "c3", "c4", "c5"];
     let components = Arc::new([
@@ -280,7 +307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]);
     let order = Order::Mixed { components, epoch_length: 8 };
 
-    let examples = math.concatenate(code);
+    let examples = math.concatenate(code)?;
     let epoch = order.epoch(0, examples.len())?;
     let visited = epoch.iter().map(|index| examples.get(index)).collect::<Result<Vec<_>, _>>()?;
     assert_eq!(visited, ["c4", "m2", "m1", "m1", "c2", "m2", "m1", "m2"]);
@@ -299,14 +326,15 @@ to train on the mixture. The components must be in the same order as the concate
 
 ## Planning Batches
 
-Batches of a fixed shape waste space when the examples differ in length. A `PackedPlanner` places several examples in
-each row of a batch and only needs their sizes to do so. The following example packs six examples with a total of 18
-tokens into three rows with space for eight tokens each:
+Batches of a fixed shape waste space when the examples differ in length. A `PackedPlanner` uses their sizes to fit
+several examples into each row. Here six examples with a total of 18 tokens fit into three rows of eight tokens each.
 
 ```rust
+use std::error::Error;
+
 use ryft_datasets::{BatchPlanner, EpochPlan, ExampleSize, ExampleStatistics, PackedPlanner, Remainder};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let token_counts = [5, 4, 3, 3, 2, 1];
     let sizes = ExampleStatistics::new(token_counts.map(|count| ExampleSize::new([count], count)));
 
@@ -322,24 +350,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The first row holds the examples `0` and `2` with five and three tokens, which fill it completely. So do the four, three
-and one tokens of the last row. The six empty places in the middle row are a quarter of the batch. Lower the capacity
-from `8` to `6` and the same examples fill all three rows without any padding.
+Examples `0` and `2` fill the first row with five and three tokens. The last row holds three examples with four, three
+and one token each. The six empty places in the middle row are a quarter of the batch. Lower the capacity from `8` to
+`6` and the same examples fill all three rows without any padding.
 
 The first argument of `ExampleSize::new` lists how much an example uses of each capacity. A second capacity can limit
 the number of targets, for example. The other argument is the cost of the example, which is its number of tokens here.
 The planner groups rows of similar cost into the same step, because devices wait for the one with the most work.
 
-`FixedPlanner` places the same number of examples in every row instead, and `RecordedPlanner` repeats the batches of an
-earlier run. Call `with_order` on the first two planners to shuffle the examples. Pass `Remainder::Drop` to leave out
-the examples that do not fill the last batch, or `Remainder::Pad` to keep them in a batch with empty rows.
+`FixedPlanner` places the same number of examples in every full row. Both `FixedPlanner` and `PackedPlanner` accept
+`with_order` to shuffle the examples. Pass `Remainder::Drop` to leave out examples that do not fill a batch, or
+`Remainder::Pad` to keep them and allow empty rows. To repeat the batches of an earlier run, use `RecordedPlanner`.
 
 ## Loading Batches
 
 A `DataLoader` loads the examples of the planned batches on worker threads. You pass it a function that combines the
-examples of one row. The following example pads each row to four tokens and continues a run after its first step:
+examples of one row. Here the function pads each row to four tokens, even when the row is empty.
 
 ```rust
+use std::error::Error;
+
 use ryft_datasets::{DataLoader, DatasetError, FixedPlanner, Remainder};
 
 fn loader() -> Result<DataLoader<Vec<u32>>, DatasetError> {
@@ -352,7 +382,7 @@ fn loader() -> Result<DataLoader<Vec<u32>>, DatasetError> {
     })
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let mut training = loader()?;
     let batch = training.next().transpose()?.ok_or("there are no batches")?;
     assert_eq!(batch.value(), &[[1, 2, 0, 0], [3, 0, 0, 0]]);
@@ -370,31 +400,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Five examples do not fill three batches of two rows. `Remainder::Pad` therefore adds a row without examples, for which
 the function returns only padding. Replace it with `Remainder::Drop` and the last batch disappears.
 
-The state describes the last batch that you received, even if the loader is already working on later ones. You can
-serialize it, and the `checkpoints` feature lets `ryft-checkpoints` save it with the rest of the training state.
-Restoring fails if the planner has changed. Call `with_key` with the version of your data to detect other changes.
+The state names the next batch after the last one you received, even if the loader has prepared later batches. The
+`checkpoints` feature lets `ryft-checkpoints` save this position with the weights, as the [training example][training]
+shows. Restoring fails if the planner has changed. Pass the version of your data to `with_key` to detect other changes.
 
 The loader stops after one epoch unless you call `with_epoch_count`. By default, it works on two batches ahead of the
 current one and uses a thread for each processor. `wait_time` returns the time that your loop has spent waiting for
-batches. If it keeps growing, try `with_worker_count` or `with_prefetch_count`.
+batches. If waiting accounts for a large fraction of the run, try `with_worker_count` or `with_prefetch_count`.
 
 ## Streaming
 
-A `StreamLoader` builds batches from any `Dataset`, such as compressed files or a generator that never ends. Each
-row reads its own shards of the dataset, and a compressed file is one shard. The following example also needs the
-`compression` feature and `flate2`. It reads two files into batches with two rows, which have space for four words each:
+A `StreamLoader` builds batches from any `Dataset`, such as compressed files or a generator that never ends. Each row
+reads its own shards of the dataset, and a compressed file is one shard. This example reads two files into batches of
+two rows with room for four words each. It needs the `compression` feature, `flate2` and `tempfile`.
 
 ```rust
+use std::error::Error;
 use std::fs::File;
 use std::io::Write;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use tempfile::tempdir;
 
-use ryft_datasets::{CompressedJsonLinesDataset, DatasetError, StreamLoader};
+use ryft_datasets::{CompressedJsonLinesDataset, StreamLoader};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
+fn main() -> Result<(), Box<dyn Error>> {
+    let directory = tempdir()?;
     let paths = ["0.jsonl.gz", "1.jsonl.gz"].map(|name| directory.path().join(name));
     let lines = ["\"a b c\"\n\"d e\"\n\"f\"\n", "\"g h\"\n\"i j\"\n\"k l m n\"\n"];
     for (path, lines) in paths.iter().zip(lines) {
@@ -405,8 +437,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let loader = || {
         let documents = CompressedJsonLinesDataset::<String>::open(&paths)?;
-        let measure = |document: &String| Ok([document.split(' ').count() as u64]);
-        StreamLoader::new(documents, measure, [4], 2, |_, documents| Ok::<_, DatasetError>(documents.join(" ")))
+        StreamLoader::new(
+            documents,
+            |document| Ok([document.split_whitespace().count() as u64]),
+            [4],
+            2,
+            |_, documents| Ok(documents.join(" ")),
+        )
     };
 
     let mut training = loader()?;
@@ -417,6 +454,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     resumed.restore(training.state().clone())?;
     let batch = resumed.next().transpose()?.ok_or("there are no batches")?;
     assert_eq!(batch.value(), &["d e f", "k l m n"]);
+
     let batch = resumed.next().transpose()?.ok_or("there are no batches")?;
     assert_eq!(batch.value(), &["a b c", "g h i j"]);
 
@@ -424,16 +462,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`measure` returns how much an example uses of each capacity of a row. A row takes examples in order until it is full or
-the next one does not fit. The document `d e` does not fit into the first row of the first batch, so the next batch
-starts with it. Raise the capacity from `4` to `5` and `a b c d e` becomes the first row.
+The first function counts the words of a document. A row takes documents in order until the next one does not fit. The
+document `d e` does not fit in the first row of the first batch, so the next batch starts with it. Raise the capacity
+from `4` to `5` and `a b c d e` becomes the first row.
+
+Every document must consume some capacity so that even an infinite stream fills a row. To allow empty documents, return
+`[word_count, 1]` and set the capacities to `[4, 8]` to limit each row to four words and eight documents.
 
 After the last document of its files, a row starts with the first one again. The loader never ends, so your training
 loop decides how many steps to run. Call `with_shuffle` to visit the shards of a row in a new order each time and to
 shuffle their examples within windows. The dataset needs at least one shard per row.
 
-If the examples have random access, prefer a `DataLoader`. It shuffles all of them, needs less padding, and can visit
-each one exactly once, which matters for evaluation.
+The rows start new passes independently. If the files differ in size, examples in shorter files can appear more often.
+For evaluation, use a `DataLoader` with random access to visit each example exactly once.
 
 The state contains the position of every row. Restoring decompresses the current file of each row up to that position.
 Each process of a distributed run only knows its own rows. To save all of them with `ryft-checkpoints`, use the
@@ -441,22 +482,24 @@ Each process of a distributed run only knows its own rows. To save all of them w
 
 ## Placing Batches on Devices
 
-Enable the `xla` feature to receive each batch as global arrays on the devices of a mesh. The following example also
-needs the `ryft` crate. It splits the four rows of a batch between two simulated CPU devices:
+Enable the `xla` feature to receive each batch as global arrays on the devices of a mesh. This example also needs the
+`ryft` crate. It splits the four rows of a batch between two simulated CPU devices.
 
 ```rust
+use std::error::Error;
+
 use ryft::pjrt::{ClientOptions, CpuClientOptions};
 use ryft::xla::{Platform, Session};
 use ryft::{Array, MeshAxis, MeshAxisType};
 use ryft_datasets::{DataLoader, DatasetError, FixedPlanner, PlacedDataLoader, Remainder};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
     let session = Session::builder().platform(Platform::Cpu).client_options(ClientOptions::CPU(options)).build()?;
     let mesh = session.mesh([MeshAxis::new("data", 2, MeshAxisType::Auto)?])?;
 
     let examples = vec![1f32, 2.0, 3.0, 4.0];
-    let planner = FixedPlanner::new(&examples, 1, 4, Remainder::Pad)?;
+    let planner = FixedPlanner::new(&examples, 1, 4, Remainder::Drop)?;
     let loader = DataLoader::new(examples, planner, |_, examples| {
         let inputs = Array::vector(vec![examples[0], -examples[0]]).map_err(DatasetError::custom)?;
         let target = Array::scalar(2.0 * examples[0]).map_err(DatasetError::custom)?;
@@ -473,14 +516,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The function returns the host arrays of one row. They can form any `Parameterized` structure, such as the pair above,
-and each batch has the same structure. The rows become the leading dimension of its arrays. A thread uploads the next
-batch while your training step runs. A `PlacedDataLoader` also accepts a `StreamLoader`.
+With one example per row and `Remainder::Drop`, the function can always read `examples[0]`. It returns a pair of host
+arrays. The loader accepts any parameterized structure of host arrays with matching paths, shapes and data types across
+rows. The rows become the leading dimension of each array. A thread uploads the next batch while your training step
+runs. A `PlacedDataLoader` also accepts a `StreamLoader`.
 
-In a distributed run, create the same loader on every process. Each of them loads only the rows of its own devices.
-Before the first batch, the processes compare their planners and positions through the distributed runtime of the
-session, and all of them return an error if there is a difference. The state does not depend on the number of processes,
-so a run can continue with more or fewer of them.
+In a distributed run, create the same loader on every process. Each process loads only the rows of its own devices.
+Before the first batch, the distributed runtime compares the settings and the next step across processes. For streams,
+the positions within each row are local to the processes that load it.
 
 ## Reusing Statistics
 
@@ -490,7 +533,13 @@ The function cannot tell when the contents of the examples change. Include every
 key, such as the version of the data and the name of a tokenizer.
 
 The statistics follow the order of the dataset that they were computed from, so they do not line up with the result of
-`select`. Pass the statistics of the selected examples to `ExampleStatistics::new` to get a value that does.
+`select`. Pass the statistics of the selected examples to `ExampleStatistics::new` in their new order.
+
+The [Hugging Face example][hugging-face] uses these statistics to pack math problems into batches and compares the
+amount of padding with one problem per row.
+
+[training]: https://docs.rs/crate/ryft/latest/source/examples/datasets/training.rs
+[hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/datasets/hugging_face.rs
 
 #### License
 

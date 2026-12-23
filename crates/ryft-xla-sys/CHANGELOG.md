@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Fixed duplicate Zstandard symbols when linking XLA and `zstd-sys` together on Linux.
 - Added an XLA patch that makes the threshold of the Jacobi rotations of the `Eigh` custom call depend on the data type
   of its input. The previous threshold limited the accuracy of `f64` eigendecompositions.
 

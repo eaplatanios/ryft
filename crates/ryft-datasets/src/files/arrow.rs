@@ -1,3 +1,6 @@
+//! Read a dataset saved by the Hugging Face `datasets` library. Each block includes the schema and dictionaries needed
+//! to decode its record batches independently of earlier blocks.
+
 use std::io::{BufReader, Error as IoError, ErrorKind, Read};
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -11,19 +14,20 @@ use arrow_schema::Schema;
 use serde::de::value::Error as ValueError;
 use serde::de::{DeserializeOwned, Deserializer, Error as _, Visitor};
 use serde::{Deserialize, forward_to_deserialize_any};
+use serde_arrow::{Deserializer as ArrowDeserializer, Error as ArrowError};
+use serde_json::from_slice;
 
+use ryft_core::filesystems::read_buffer;
 use ryft_core::{FileSystemError, FileSystemPath};
 
-use crate::datasets::{Dataset, IndexedDataset, IndexedIterator};
-use crate::errors::DatasetError;
 use crate::files::{Block, BlockReader, DataFile, FileFormat, FileOptions};
 use crate::statistics::map_in_parallel;
+use crate::{Dataset, DatasetError, IndexedDataset, IndexedIterator};
 
 /// Number of bytes to read at once while searching for record batches. This usually includes all metadata of a message.
 const MESSAGE_READ_SIZE: usize = 16 << 10;
 
-/// Rows of a dataset that the function `save_to_disk` of the Hugging Face `datasets` library wrote,
-/// as examples of type `T`.
+/// Rows of a dataset that the Hugging Face `datasets` library wrote with `save_to_disk`, as examples of type `T`.
 ///
 /// Each column provides the field of `T` with the same name, and `serde` attributes such as `rename` apply. Columns
 /// without a field are ignored.
@@ -47,8 +51,8 @@ impl<T: DeserializeOwned> ArrowDataset<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`DatasetError::FileSystem`] if `directory` does not hold such a dataset or a file cannot be read.
-    /// The files must use the streaming format of Arrow and not its file format, which has a footer.
+    /// Returns [`DatasetError::FileSystem`] if `directory` does not hold such a dataset, a file lies outside the
+    /// directory or a file cannot be read. Each file must contain an Arrow stream without a file footer.
     pub fn open<P: Into<FileSystemPath>>(directory: P, options: FileOptions) -> Result<Self, DatasetError> {
         /// Contents of `state.json` that matter for reading the dataset.
         #[derive(Deserialize)]
@@ -72,16 +76,26 @@ impl<T: DeserializeOwned> ArrowDataset<T> {
         }
 
         let path = directory.join("state.json");
-        let state = serde_json::from_slice::<State>(&path.read()?).map_err(|error| {
+        let state = from_slice::<State>(&path.read()?).map_err(|error| {
             DatasetError::FileSystem(FileSystemError::InvalidFile {
                 path: path.to_string(),
                 message: error.to_string(),
             })
         })?;
 
-        let paths = state.data_files.iter().map(|file| directory.join(&file.filename)).collect();
-        let format = Arrow { columns: Columns::of::<T>() };
+        let mut paths = Vec::with_capacity(state.data_files.len());
+        for file in state.data_files {
+            let data = directory.join(&file.filename);
+            if !directory.is_ancestor_of(&data)? {
+                return Err(DatasetError::FileSystem(FileSystemError::InvalidFile {
+                    path: path.to_string(),
+                    message: format!("the file `{}` is outside the dataset directory", file.filename),
+                }));
+            }
+            paths.push(data);
+        }
 
+        let format = Arrow { columns: Columns::of::<T>() };
         Ok(Self { reader: BlockReader::open(format, paths, options)?, marker: PhantomData })
     }
 
@@ -143,11 +157,8 @@ impl FileFormat for Arrow {
     }
 
     fn load(&self, file: &DataFile, block: &Block<Self::Location>) -> Result<(Records, usize), DatasetError> {
-        let mut bytes = vec![0; block.location.iter().map(|range| range.end - range.start).sum::<u64>() as usize];
-        file.path.read_ranges_into(&mut block.location.iter().cloned(), &mut bytes)?;
-
         // The arrays refer to this buffer unless they are compressed.
-        let mut buffer = Buffer::from_vec(bytes);
+        let mut buffer = Buffer::from_vec(file.read_ranges(&block.location)?);
         let size = buffer.len();
         let mut batches = Vec::new();
         let mut decoder = StreamDecoder::new();
@@ -158,9 +169,10 @@ impl FileFormat for Arrow {
                 batches.push(batch.project(&columns).map_err(|error| file.error(error.to_string()))?);
             }
         }
+        decoder.finish().map_err(|error| file.error(error.to_string()))?;
 
         let records = Records::new(batches);
-        if records.len() != block.len {
+        if records.len() != block.length {
             return Err(file.error("the file has changed since it was indexed"));
         }
 
@@ -171,106 +183,6 @@ impl FileFormat for Arrow {
     fn decode<T: DeserializeOwned>(contents: &Records, position: usize) -> Result<T, String> {
         contents.decode(position)
     }
-}
-
-/// Divides the record batches of `file` into blocks. Reads only the metadata of each message.
-fn find_record_batches(
-    file_index: usize,
-    file: &DataFile,
-    block_size: u64,
-) -> Result<Vec<Block<Vec<Range<u64>>>>, DatasetError> {
-    let io_error = |error: IoError| match error.kind() {
-        ErrorKind::UnexpectedEof => file.error("the file ends in the middle of a message"),
-        _ => FileSystemError::from_io_error(&file.path, error).into(),
-    };
-
-    let mut blocks = Vec::new();
-
-    // Schema and dictionaries from before the current block, and dictionaries from within it.
-    let mut prefix = Vec::new();
-    let mut dictionaries = Vec::new();
-
-    // Range and number of rows of the current block.
-    let mut block = 0..0;
-    let mut len = 0;
-
-    let mut offset = 0;
-    let mut reader = BufReader::with_capacity(MESSAGE_READ_SIZE, file.path.reader()?);
-    while offset < file.size {
-        let mut word = [0; 4];
-        let mut header_size = 4;
-        reader.read_exact(&mut word).map_err(io_error)?;
-        if offset == 0 && word == *b"ARRO" {
-            return Err(file.error("the file uses the file format of Arrow instead of the streaming format"));
-        }
-
-        // Versions of Arrow before 0.15 do not write this marker before the size of the metadata.
-        if word == [0xff; 4] {
-            header_size = 8;
-            reader.read_exact(&mut word).map_err(io_error)?;
-        }
-
-        // A message without metadata ends the stream.
-        let metadata_size = u32::from_le_bytes(word) as u64;
-        if metadata_size == 0 {
-            break;
-        }
-
-        let remaining = file.size - offset;
-        if metadata_size > remaining {
-            return Err(file.error("the file is not an Arrow stream"));
-        }
-
-        let mut metadata = vec![0; metadata_size as usize];
-        reader.read_exact(&mut metadata).map_err(io_error)?;
-        let message = root_as_message(&metadata).map_err(|error| file.error(error.to_string()))?;
-        let body_size = message.bodyLength();
-        let message_size = (header_size + metadata_size).saturating_add_signed(body_size);
-        if body_size < 0 || message_size > remaining {
-            return Err(file.error("the file ends in the middle of a message"));
-        }
-
-        reader.seek_relative(body_size).map_err(io_error)?;
-        let start = offset;
-        offset += message_size;
-        match (message.header_type(), message.header_as_record_batch()) {
-            (MessageHeader::RecordBatch, Some(batch)) => {
-                len += batch.length() as usize;
-                block.end = offset;
-                if len > 0 && block.end - block.start >= block_size {
-                    blocks.push(Block { file: file_index, len, location: append_range(&prefix, block) });
-                    prefix = dictionaries.drain(..).fold(prefix, |prefix, range| append_range(&prefix, range));
-                    (block, len) = (offset..offset, 0);
-                }
-            }
-            (MessageHeader::DictionaryBatch, _) if len > 0 => dictionaries.push(start..offset),
-            (MessageHeader::Schema | MessageHeader::DictionaryBatch, _) => {
-                prefix = append_range(&prefix, start..offset);
-                block = offset..offset;
-            }
-            (kind, _) => return Err(file.error(format!("the file has an unexpected message of type {kind:?}"))),
-        }
-    }
-
-    if prefix.is_empty() {
-        return Err(file.error("the file has no schema"));
-    }
-
-    if len > 0 {
-        blocks.push(Block { file: file_index, len, location: append_range(&prefix, block) });
-    }
-
-    Ok(blocks)
-}
-
-/// Returns `ranges` followed by `range`. Combines the last two if they are adjacent.
-fn append_range(ranges: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
-    let mut ranges = ranges.to_vec();
-    match ranges.last_mut() {
-        Some(last) if last.end == range.start => last.end = range.end,
-        _ => ranges.push(range),
-    }
-    ranges
 }
 
 /// Rows of a block.
@@ -290,10 +202,12 @@ impl Records {
         self.batches.iter().map(RecordBatch::num_rows).sum()
     }
 
-    /// Returns the size of the values in memory. Unused parts of shared buffers do not count.
+    /// Estimates the size of the rows in memory, excluding unused parts of shared buffers when possible.
     pub(super) fn size(&self) -> usize {
         let columns = self.batches.iter().flat_map(RecordBatch::columns);
-        columns.map(|column| column.to_data().get_slice_memory_size().unwrap_or(0)).sum()
+        columns
+            .map(|column| column.to_data().get_slice_memory_size().unwrap_or_else(|_| column.get_buffer_memory_size()))
+            .sum()
     }
 
     /// Decodes the row at `position`. Returns the reason if this fails.
@@ -307,18 +221,20 @@ impl Records {
             position -= batch.num_rows();
         };
 
-        let message = |error: serde_arrow::Error| {
+        let message = |error: ArrowError| {
             let message = error.to_string();
             message.strip_prefix("Error: ").unwrap_or(&message).to_string()
         };
 
-        let deserializer = serde_arrow::Deserializer::from_record_batch(batch).map_err(message)?;
-        T::deserialize(deserializer.get(position).unwrap()).map_err(message)
+        // Arrow can represent a row without columns, but the deserializer needs a column to count the rows.
+        let deserializer = ArrowDeserializer::from_record_batch(batch).map_err(message)?;
+        let row = deserializer.get(position).ok_or("the record batch has no columns")?;
+        T::deserialize(row).map_err(message)
     }
 }
 
 /// Columns that a dataset decodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct Columns {
     /// Names of the fields of the example type, or [`None`] if it can take any field.
     names: Option<&'static [&'static str]>,
@@ -329,19 +245,19 @@ impl Columns {
     pub(super) fn of<T: DeserializeOwned>() -> Self {
         let mut names = None;
 
-        // The deserializer always fails, but a struct first passes the names of its fields.
+        // Keep only the field names that the struct passes to the deserializer before it returns an error.
         drop(T::deserialize(FieldNameDeserializer { names: &mut names }));
         Self { names }
     }
 
     /// Returns the names, or [`None`] if every column is needed.
-    pub(super) fn names(&self) -> Option<&'static [&'static str]> {
+    pub(super) fn names(self) -> Option<&'static [&'static str]> {
         self.names
     }
 
     /// Returns the indices of these columns in `schema`. If there are none, returns all indices, because a batch
-    /// without columns has no rows to decode.
-    pub(super) fn indices(&self, schema: &Schema) -> Vec<usize> {
+    /// without columns does not tell the deserializer how many rows to decode.
+    pub(super) fn indices(self, schema: &Schema) -> Vec<usize> {
         let fields = schema.fields().iter().enumerate();
         let indices = fields
             .filter(|(_, field)| self.names.is_none_or(|names| names.contains(&field.name().as_str())))
@@ -388,22 +304,133 @@ impl<'de> Deserializer<'de> for FieldNameDeserializer<'_> {
     }
 }
 
+/// Divides the record batches of `file` into blocks. Reads only the metadata of each message.
+fn find_record_batches(
+    file_index: usize,
+    file: &DataFile,
+    block_size: u64,
+) -> Result<Vec<Block<Vec<Range<u64>>>>, DatasetError> {
+    let io_error = |error: IoError| match error.kind() {
+        ErrorKind::UnexpectedEof => file.error("the file ends in the middle of a message"),
+        _ => FileSystemError::from_io_error(&file.path, error).into(),
+    };
+
+    // Schema and dictionaries from before the current block, and dictionaries from within it.
+    let mut prefix = Vec::new();
+    let mut dictionaries = Vec::new();
+
+    // Range and number of rows of the current block.
+    let mut blocks = Vec::new();
+    let mut block = 0..0;
+    let mut length = 0usize;
+
+    let mut offset = 0;
+    let mut reader = BufReader::with_capacity(MESSAGE_READ_SIZE, file.path.reader()?);
+    while offset < file.size {
+        let mut word = [0; 4];
+        let mut header_size = 4;
+        reader.read_exact(&mut word).map_err(io_error)?;
+        if offset == 0 && word == *b"ARRO" {
+            return Err(file.error("the file uses the file format of Arrow instead of the streaming format"));
+        }
+
+        // Versions of Arrow before 0.15 do not write this marker before the size of the metadata.
+        if word == [0xff; 4] {
+            header_size = 8;
+            reader.read_exact(&mut word).map_err(io_error)?;
+        }
+
+        // A message without metadata ends the stream.
+        let metadata_size = u32::from_le_bytes(word) as u64;
+        if metadata_size == 0 {
+            break;
+        }
+
+        let remaining = file.size - offset;
+        if metadata_size > remaining.saturating_sub(header_size) {
+            return Err(file.error("the file is not an Arrow stream"));
+        }
+
+        let mut metadata = read_buffer(&file.path, metadata_size as usize)?;
+        reader.read_exact(&mut metadata).map_err(io_error)?;
+        let message = root_as_message(&metadata).map_err(|error| file.error(error.to_string()))?;
+        let body_size = message.bodyLength();
+        let message_size = (header_size + metadata_size).saturating_add_signed(body_size);
+        if body_size < 0 || message_size > remaining {
+            return Err(file.error("the file ends in the middle of a message"));
+        }
+
+        reader.seek_relative(body_size).map_err(io_error)?;
+        let start = offset;
+        offset += message_size;
+        if start == 0 && message.header_as_schema().is_none() {
+            return Err(file.error("the file has no schema"));
+        }
+
+        match (message.header_type(), message.header_as_record_batch()) {
+            (MessageHeader::RecordBatch, Some(batch)) => {
+                length = usize::try_from(batch.length())
+                    .ok()
+                    .and_then(|rows| length.checked_add(rows))
+                    .ok_or_else(|| file.error("the record batch has an invalid row count"))?;
+                block.end = offset;
+                if length > 0 && block.end - block.start >= block_size {
+                    blocks.push(Block { file: file_index, length, location: append_range(prefix.clone(), block) });
+                    prefix = dictionaries.drain(..).fold(prefix, append_range);
+                    (block, length) = (offset..offset, 0);
+                }
+            }
+            (MessageHeader::DictionaryBatch, _) if length > 0 => dictionaries.push(start..offset),
+            (MessageHeader::Schema, _) if start == 0 => {
+                prefix.push(start..offset);
+                block = offset..offset;
+            }
+            (MessageHeader::DictionaryBatch, _) => {
+                prefix = append_range(prefix, start..offset);
+                block = offset..offset;
+            }
+            (kind, _) => return Err(file.error(format!("the file has an unexpected message of type {kind:?}"))),
+        }
+    }
+
+    if prefix.is_empty() {
+        return Err(file.error("the file has no schema"));
+    }
+
+    if length > 0 {
+        blocks.push(Block { file: file_index, length, location: append_range(prefix, block) });
+    }
+
+    Ok(blocks)
+}
+
+/// Returns `ranges` followed by `range`. Combines the last two if they are adjacent.
+fn append_range(mut ranges: Vec<Range<u64>>, range: Range<u64>) -> Vec<Range<u64>> {
+    match ranges.last_mut() {
+        Some(last) if last.end == range.start => last.end = range.end,
+        _ => ranges.push(range),
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::fs;
     use std::path::Path;
+    use std::{fs, slice};
 
     use arrow_array::types::{Int32Type, Int64Type};
     use arrow_array::{
-        ArrayRef, BinaryArray, DictionaryArray, Float32Array, Int64Array, LargeStringArray, ListArray, StringArray,
-        StringViewArray, StructArray,
+        ArrayRef, BinaryArray, DictionaryArray, Float32Array, Int64Array, LargeStringArray, ListArray,
+        RecordBatchOptions, StringArray, StringViewArray, StructArray,
     };
     use arrow_buffer::OffsetBuffer;
     use arrow_ipc::writer::{DictionaryHandling, FileWriter, IpcWriteOptions, StreamWriter};
     use arrow_ipc::{CompressionType, MetadataVersion};
     use arrow_schema::{DataType, Field, Fields};
     use pretty_assertions::assert_eq;
+    use serde_json::json;
+    use tempfile::tempdir;
 
     use crate::files::tests::{RequestCounter, collect};
 
@@ -415,11 +442,11 @@ mod tests {
         label: String,
     }
 
-    /// Returns `len` examples starting at the index `start`, which use the values of one dictionary.
-    fn batch(start: usize, len: usize) -> RecordBatch {
-        let labels = (start..start + len).map(|index| example(index).label).collect::<Vec<_>>();
+    /// Returns `length` examples starting at the index `start`, which use the values of one dictionary.
+    fn batch(start: usize, length: usize) -> RecordBatch {
+        let labels = (start..start + length).map(|index| example(index).label).collect::<Vec<_>>();
         let labels = DictionaryArray::<Int32Type>::from_iter(labels.iter().map(String::as_str));
-        let ids = Int64Array::from_iter_values(start as i64..(start + len) as i64);
+        let ids = Int64Array::from_iter_values(start as i64..(start + length) as i64);
         RecordBatch::try_from_iter([
             ("id", Arc::new(ids.clone()) as ArrayRef),
             ("other", Arc::new(ids)),
@@ -445,14 +472,14 @@ mod tests {
 
     /// Writes a `state.json` for the given files to `directory`.
     fn write_state(directory: &Path, files: &[&str]) {
-        let files = files.iter().map(|file| serde_json::json!({ "filename": file })).collect::<Vec<_>>();
-        let state = serde_json::json!({ "_data_files": files, "_fingerprint": "0123", "_split": "train" });
+        let files = files.iter().map(|file| json!({ "filename": file })).collect::<Vec<_>>();
+        let state = json!({ "_data_files": files, "_fingerprint": "0123", "_split": "train" });
         fs::write(directory.join("state.json"), state.to_string()).unwrap();
     }
 
     #[test]
     fn test_arrow_dataset_open() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let (first, second) = (directory.path().join("a.arrow"), directory.path().join("b.arrow"));
         write_state(directory.path(), &["a.arrow", "b.arrow"]);
 
@@ -493,7 +520,7 @@ mod tests {
 
     #[test]
     fn test_arrow_dataset_open_invalid_files() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("a.arrow");
         let open = || ArrowDataset::<Example>::open(directory.path(), FileOptions::new());
         let invalid = |message: &str| {
@@ -515,7 +542,7 @@ mod tests {
         assert_eq!(open().err(), invalid("the file is not an Arrow stream"));
 
         // A file without an end marker is complete, but every other missing part is an error.
-        write_stream(&path, IpcWriteOptions::default(), std::slice::from_ref(&batch));
+        write_stream(&path, IpcWriteOptions::default(), slice::from_ref(&batch));
         let bytes = fs::read(&path).unwrap();
         fs::write(&path, &bytes[..bytes.len() - 8]).unwrap();
         assert_eq!(open().unwrap().len(), 10);
@@ -527,6 +554,16 @@ mod tests {
                     if invalid == path.display().to_string(),
             ));
         }
+
+        // A file named by the state must belong to this dataset.
+        write_state(directory.path(), &["../other.arrow"]);
+        assert_eq!(
+            open().err(),
+            Some(DatasetError::FileSystem(FileSystemError::InvalidFile {
+                path: directory.path().join("state.json").display().to_string(),
+                message: "the file `../other.arrow` is outside the dataset directory".to_string(),
+            })),
+        );
 
         fs::write(directory.path().join("dataset_dict.json"), "{\"splits\": [\"train\"]}").unwrap();
         assert_eq!(
@@ -540,10 +577,11 @@ mod tests {
 
     #[test]
     fn test_arrow_dataset_block_lengths() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         write_state(directory.path(), &["a.arrow"]);
         let batches = [batch(0, 10), batch(10, 10), batch(20, 10), batch(30, 5)];
         write_stream(&directory.path().join("a.arrow"), IpcWriteOptions::default(), &batches);
+
         let block_lengths = |block_size| {
             let options = FileOptions::new().with_block_size(block_size);
             ArrowDataset::<Example>::open(directory.path(), options).unwrap().block_lengths()
@@ -554,8 +592,8 @@ mod tests {
     }
 
     #[test]
-    fn test_arrow_dataset_get_requests() {
-        let directory = tempfile::tempdir().unwrap();
+    fn test_arrow_dataset_get() {
+        let directory = tempdir().unwrap();
         write_state(directory.path(), &["a.arrow"]);
         let batches = [batch(0, 10), batch(10, 10), batch(20, 10)];
         write_stream(&directory.path().join("a.arrow"), IpcWriteOptions::default(), &batches);
@@ -633,6 +671,7 @@ mod tests {
         // Rows count across batches, which can start in the middle of an array.
         let records = Records::new(vec![batch.slice(1, 1), batch.slice(0, 0), batch]);
         assert_eq!(records.len(), 3);
+
         let first = Example {
             id: 8,
             title: Some("A title longer than twelve bytes".to_string()),
@@ -644,6 +683,7 @@ mod tests {
             language: None,
         };
         assert_eq!(records.decode(0), Ok(first));
+
         let second = Example {
             id: 7,
             title: None,
@@ -681,12 +721,18 @@ mod tests {
             Err("deserializer does not implement deserialize_u32_at (data_type: \"Utf8\", field: \"$.title\")"
                 .to_string()),
         );
+
+        // Arrow can store rows with no columns by specifying the row count separately.
+        let options = RecordBatchOptions::new().with_row_count(Some(1));
+        let batch = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options).unwrap();
+        let records = Records::new(vec![batch]);
+        assert_eq!(records.decode::<Example>(0), Err("the record batch has no columns".to_string()));
     }
 
     #[test]
     fn test_columns_of() {
-        #[derive(Deserialize)]
         #[expect(dead_code, reason = "The test only inspects the names of the fields.")]
+        #[derive(Deserialize)]
         struct Example {
             id: u32,
             #[serde(rename = "body", alias = "text")]
@@ -695,12 +741,12 @@ mod tests {
             cached: String,
         }
 
-        #[derive(Deserialize)]
         #[expect(dead_code, reason = "The test only inspects the names of the fields.")]
+        #[derive(Deserialize)]
         struct Wrapper(Example);
 
-        #[derive(Deserialize)]
         #[expect(dead_code, reason = "The test only inspects the names of the fields.")]
+        #[derive(Deserialize)]
         struct Flattened {
             id: u32,
             #[serde(flatten)]

@@ -1,7 +1,7 @@
-//! Read examples from files and write them.
+//! Read examples from files and write datasets to Parquet.
 //!
-//! Each dataset in this module reads the files of one format as one [`IndexedDataset`](crate::IndexedDataset). It
-//! decodes every example into a type that implements `serde::Deserialize`, so the same type works for all formats.
+//! Each of the following datasets reads files of one format as one [`IndexedDataset`](crate::IndexedDataset). The same
+//! example type can work for all formats because each dataset decodes its examples with `serde::Deserialize`.
 //!
 //! | Dataset              | Files                                                   | Feature   |
 //! | -------------------- | ------------------------------------------------------- | --------- |
@@ -16,15 +16,15 @@
 //! Zstandard. Such files provide no random access. The dataset therefore only implements [`Dataset`](crate::Dataset),
 //! with one shard per file, and has none of the blocks that the next section describes.
 //!
-//! `ParquetWriter` writes the splits of any dataset as Parquet files, to a directory or to a dataset on the Hub.
+//! The `parquet` feature also adds `ParquetWriter`, which writes the splits of a dataset to a directory or to the Hub.
 //!
-//! The files can be on a local disk or on any other [`FileSystem`](ryft_core::FileSystem). They must not change while
-//! a dataset uses them.
+//! Files can be on a local disk or any other [`FileSystem`](ryft_core::FileSystem). Keep them unchanged while a dataset
+//! uses them.
 //!
 //! # Blocks
 //!
-//! Opening a dataset divides its files into blocks of consecutive examples. Reading an example loads the whole block
-//! that contains it, and a cache keeps the blocks that were used last. Threads that need the same block share one read.
+//! Opening an indexed dataset divides its files into blocks of consecutive examples. Reading an example loads its whole
+//! block. Threads share a cache of the most recently used blocks and a single read for each missing block.
 //!
 //! Shuffling all examples of a large dataset therefore loads a block for almost every example. This is fine for a local
 //! disk. For remote files, use [`Order::BlockShuffled`](crate::Order::BlockShuffled) with the block lengths of the
@@ -32,18 +32,21 @@
 //! four examples in blocks of about 32 bytes:
 //!
 //! ```rust
+//! # use std::fs;
 //! # use serde::Deserialize;
+//! # use tempfile::tempdir;
 //! # use ryft_datasets::{FileOptions, IndexedDataset, JsonLinesDataset, Order};
+//!
 //! #[derive(Debug, PartialEq, Deserialize)]
 //! struct Example {
 //!     text: String,
 //! }
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! # let directory = tempfile::tempdir()?;
+//! # let directory = tempdir()?;
 //! # let path = directory.path().join("examples.jsonl");
 //! let lines = ["one", "two", "three", "four"].map(|text| format!("{{\"text\": \"{text}\"}}\n"));
-//! std::fs::write(&path, lines.concat())?;
+//! fs::write(&path, lines.concat())?;
 //!
 //! let examples = JsonLinesDataset::<Example>::open([&path], FileOptions::new().with_block_size(32))?;
 //! assert_eq!(examples.len(), 4);
@@ -59,19 +62,23 @@
 //!
 //! # Reusing the Index
 //!
-//! Finding the blocks can take long. It reads all JSON Lines files from start to end and at least the footer of each
-//! Parquet file. [`FileOptions::with_index_path`] stores the result in a file, so that later runs and other processes
-//! can skip this work. They still query the size of each file and find the blocks again if one of them has changed.
+//! Finding the blocks reads all JSON Lines files from start to end and at least the footer of each Parquet file.
+//! [`FileOptions::with_index_path`] stores the result in a file so later runs can skip this work. They still query the
+//! size of each file and find the blocks again if any size has changed.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, to_string, to_writer};
 
+use ryft_core::filesystems::read_buffer;
 use ryft_core::{FileSystemError, FileSystemPath};
 
+use crate::DatasetError;
 use crate::datasets::validate_index;
-use crate::errors::DatasetError;
+use crate::files::cache::Cache;
 use crate::statistics::{load_or_compute_file, map_in_parallel};
 
 pub mod json;
@@ -101,8 +108,6 @@ pub use hugging_face::{HuggingFaceDataset, HuggingFaceOptions};
 pub use parquet::ParquetDataset;
 #[cfg(feature = "parquet")]
 pub use writer::ParquetWriter;
-
-use cache::Cache;
 
 /// Default of [`FileOptions::with_block_size`].
 const DEFAULT_BLOCK_SIZE: u64 = 256 << 10;
@@ -151,10 +156,11 @@ impl FileOptions {
 
     /// Loads the blocks of the dataset from the file at `path`. If the file does not exist or belongs to files with
     /// other names or sizes or to another block size, opening the dataset finds the blocks and creates the file.
-    /// Opening fails if `path` holds something else.
+    /// Opening fails if `path` holds something else. Keep it separate from the files of the dataset.
     ///
-    /// Several processes can use the same file. Delete it after changing a file of the dataset without changing its
-    /// size.
+    /// Use a separate index for each storage location. Delete the index after changing a file without changing its
+    /// size. Several processes can create or update the same index if its file system supports
+    /// [conditional writes](FileSystemPath::compare_and_swap).
     pub fn with_index_path<P: Into<FileSystemPath>>(mut self, path: P) -> Self {
         self.index_path = Some(path.into());
         self
@@ -204,6 +210,29 @@ struct DataFile {
 }
 
 impl DataFile {
+    /// Opens the files at `paths` in parallel, keeping them in the order in which they were given.
+    fn open(paths: Vec<FileSystemPath>, worker_count: usize) -> Result<Vec<Self>, DatasetError> {
+        let sizes = map_in_parallel(paths.len(), 1, worker_count, |index| Ok(paths[index].size()?))
+            .map_err(|(_, error)| error)?;
+        Ok(paths.into_iter().zip(sizes).map(|(path, size)| Self { path, size }).collect())
+    }
+
+    /// Reads the parts of one block. Check offsets from the index or the file itself before allocating the buffer.
+    fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<u8>, DatasetError> {
+        let mut size = 0u64;
+        for range in ranges {
+            if range.is_empty() || range.end > self.size || range.end - range.start > self.size - size {
+                return Err(self.error("the block has invalid byte ranges"));
+            }
+            size += range.end - range.start;
+        }
+
+        let size = usize::try_from(size).map_err(|_| self.error("the block is too large to read"))?;
+        let mut bytes = read_buffer(&self.path, size)?;
+        self.path.read_ranges_into(&mut ranges.iter().cloned(), &mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Returns an error that names this file.
     fn error<M: Into<String>>(&self, message: M) -> DatasetError {
         FileSystemError::InvalidFile { path: self.path.to_string(), message: message.into() }.into()
@@ -217,7 +246,8 @@ struct Block<L> {
     file: usize,
 
     /// Number of examples.
-    len: usize,
+    #[serde(rename = "len")]
+    length: usize,
 
     /// Location of the examples within the file.
     location: L,
@@ -271,44 +301,26 @@ struct BlockReader<F: FileFormat> {
     offsets: Vec<usize>,
 
     /// Contents of the blocks that were used last.
-    cache: Cache<usize, F::Contents>,
+    cache: Cache<F::Contents>,
 }
 
 impl<F: FileFormat> BlockReader<F> {
     /// Opens the files at `paths`.
     fn open(format: F, paths: Vec<FileSystemPath>, options: FileOptions) -> Result<Self, DatasetError> {
-        let sizes = map_in_parallel(paths.len(), 1, options.worker_count, |index| Ok(paths[index].size()?))
-            .map_err(|(_, error)| error)?;
-        let files = paths.into_iter().zip(sizes).map(|(path, size)| DataFile { path, size }).collect::<Vec<_>>();
+        let files = DataFile::open(paths, options.worker_count)?;
 
         let blocks = match &options.index_path {
             None => format.find_blocks(&files, &options)?,
-            Some(path) => {
-                let sizes = files.iter().map(|file| (file.path.to_string(), file.size)).collect::<Vec<_>>();
-                let settings = serde_json::to_string(&(format.description(), &options.key, options.block_size, sizes))
-                    .map_err(DatasetError::custom)?;
-                let header = format!("{INDEX_PREFIX}1,\"settings\":{settings}}}\n");
-                load_or_compute_file(
-                    path,
-                    INDEX_PREFIX,
-                    "the index of a dataset",
-                    |bytes| serde_json::from_slice(bytes.strip_prefix(header.as_bytes())?).ok(),
-                    || {
-                        let blocks = format.find_blocks(&files, &options)?;
-                        let mut bytes = header.clone().into_bytes();
-                        serde_json::to_writer(&mut bytes, &blocks).map_err(DatasetError::custom)?;
-                        bytes.push(b'\n');
-                        Ok((blocks, bytes))
-                    },
-                )?
-            }
+            Some(path) => Self::load_or_compute_index(path, &format, &files, &options)?,
         };
 
-        let mut offset = 0;
+        let mut offset = 0usize;
         let mut offsets = Vec::with_capacity(blocks.len() + 1);
         offsets.push(offset);
         for block in &blocks {
-            offset += block.len;
+            offset = offset
+                .checked_add(block.length)
+                .ok_or_else(|| files[block.file].error("the total number of examples exceeds `usize::MAX`"))?;
             offsets.push(offset);
         }
 
@@ -322,7 +334,7 @@ impl<F: FileFormat> BlockReader<F> {
 
     /// Returns the number of examples in each block.
     fn block_lengths(&self) -> Arc<[usize]> {
-        self.blocks.iter().map(|block| block.len).collect()
+        self.blocks.iter().map(|block| block.length).collect()
     }
 
     /// Reads the example at `index`.
@@ -331,6 +343,7 @@ impl<F: FileFormat> BlockReader<F> {
         let block_index = self.offsets.partition_point(|offset| *offset <= index) - 1;
         let block = &self.blocks[block_index];
         let file = &self.files[block.file];
+
         let contents = self.cache.get_or_load(block_index, || self.format.load(file, block))?;
         let position = index - self.offsets[block_index];
         F::decode(&contents, position).map_err(|message| {
@@ -339,19 +352,69 @@ impl<F: FileFormat> BlockReader<F> {
             file.error(format!("cannot decode {location}: {message}"))
         })
     }
+
+    /// Reuses an index for the same files and settings, or replaces it after finding the blocks.
+    fn load_or_compute_index(
+        path: &FileSystemPath,
+        format: &F,
+        files: &[DataFile],
+        options: &FileOptions,
+    ) -> Result<Vec<Block<F::Location>>, DatasetError> {
+        let sizes = files.iter().map(|file| (file.path.to_string(), file.size)).collect::<Vec<_>>();
+        let settings = to_string(&(format.description(), &options.key, options.block_size, sizes))
+            .map_err(DatasetError::custom)?;
+        let header = format!("{INDEX_PREFIX}1,\"settings\":{settings}}}\n");
+
+        load_or_compute_file(
+            path,
+            INDEX_PREFIX,
+            "the index of a dataset",
+            |bytes| {
+                let bytes = bytes.strip_prefix(header.as_bytes())?;
+                let blocks = from_slice::<Vec<Block<F::Location>>>(bytes).ok()?;
+                if blocks.iter().any(|block| block.file >= files.len() || block.length == 0)
+                    || !blocks.is_sorted_by_key(|block| block.file)
+                {
+                    return None;
+                }
+
+                Some(blocks)
+            },
+            || {
+                // An empty input can look like an interrupted index write, even under another name.
+                if path.exists()? {
+                    let size = path.size()?;
+                    let index = path.filesystem().storage_location(path.path())?;
+                    for file in files.iter().filter(|file| file.size == size) {
+                        let location = file.path.filesystem().storage_location(file.path.path())?;
+                        if index.contains(&location) {
+                            return Err(file.error("the index path is also a file of the dataset"));
+                        }
+                    }
+                }
+
+                let blocks = format.find_blocks(files, options)?;
+                let mut bytes = header.clone().into_bytes();
+                to_writer(&mut bytes, &blocks).map_err(DatasetError::custom)?;
+                bytes.push(b'\n');
+                Ok((blocks, bytes))
+            },
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::Path;
     use std::sync::Mutex;
+    use std::{fs, mem};
 
     use pretty_assertions::assert_eq;
+    use tempfile::tempdir;
 
     use ryft_core::{TransferContext, TransferObserver};
 
-    use crate::datasets::IndexedDataset;
+    use crate::IndexedDataset;
 
     use super::*;
 
@@ -368,7 +431,7 @@ mod tests {
 
         /// Returns the numbers of requests and bytes since the last call.
         pub(super) fn take(&self) -> (u64, u64) {
-            std::mem::take(&mut self.0.lock().unwrap())
+            mem::take(&mut self.0.lock().unwrap())
         }
     }
 
@@ -395,7 +458,7 @@ mod tests {
 
     #[test]
     fn test_file_options_with_index_path() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("examples.jsonl");
         let index_path = directory.path().join("indexes").join("examples.json");
         fs::write(&path, "1\n22\n333\n").unwrap();
@@ -406,21 +469,28 @@ mod tests {
             JsonLinesDataset::<u32>::open([counter.path(&path)], options)
         };
 
-        // Only the first call reads the file.
+        // The second open reads only the index.
         assert_eq!(collect(&open(4).unwrap()), [1, 22, 333]);
         assert_eq!(counter.take().0, 3);
         let index = fs::read(&index_path).unwrap();
+
         let dataset = open(4).unwrap();
         assert_eq!(counter.take(), (0, 0));
         assert_eq!(*dataset.block_lengths(), [2, 1]);
         assert_eq!(collect(&dataset), [1, 22, 333]);
 
-        // An index for another block size or another version of the file does not apply, and neither does an incomplete
-        // one.
+        // Rebuild the index if the block size differs, the index is incomplete or it refers to a missing file.
         assert_eq!(*open(1).unwrap().block_lengths(), [1, 1, 1]);
         fs::write(&index_path, &index[..index.len() / 2]).unwrap();
         assert_eq!(*open(4).unwrap().block_lengths(), [2, 1]);
         assert_eq!(fs::read(&index_path).unwrap(), index);
+
+        let damaged = String::from_utf8(index.clone()).unwrap().replace("\"file\":0", "\"file\":1");
+        fs::write(&index_path, damaged).unwrap();
+        assert_eq!(collect(&open(4).unwrap()), [1, 22, 333]);
+        assert_eq!(fs::read(&index_path).unwrap(), index);
+
+        // Appending examples invalidates the index.
         fs::write(&path, "1\n22\n333\n4\n").unwrap();
         assert_eq!(collect(&open(4).unwrap()), [1, 22, 333, 4]);
 
@@ -434,5 +504,58 @@ mod tests {
             })),
         );
         assert_eq!(fs::read(&index_path).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn test_file_options_with_index_path_input_file() {
+        // An empty input would otherwise look like an interrupted index write.
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("empty.jsonl");
+        fs::write(&path, "").unwrap();
+
+        let alias = directory.path().join("subdirectory");
+        fs::create_dir(&alias).unwrap();
+        let options = FileOptions::new().with_index_path(alias.join("../empty.jsonl"));
+        assert_eq!(
+            JsonLinesDataset::<u32>::open([&path], options).err(),
+            Some(DatasetError::FileSystem(FileSystemError::InvalidFile {
+                path: path.display().to_string(),
+                message: "the index path is also a file of the dataset".to_string(),
+            })),
+        );
+        assert_eq!(fs::read(path).unwrap(), b"");
+    }
+
+    #[test]
+    fn test_file_options_with_cache_size() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("examples.jsonl");
+        fs::write(&path, "1\n2\n").unwrap();
+
+        // Both lines fit in four bytes on disk. Their offsets put the two blocks over the cache limit in memory.
+        let counter = RequestCounter::default();
+        let options = FileOptions::default().with_block_size(1).with_cache_size(4);
+        let dataset = JsonLinesDataset::<u32>::open([counter.path(&path)], options).unwrap();
+        counter.take();
+
+        assert_eq!(collect(&dataset), [1, 2]);
+        assert_eq!(dataset.get(1), Ok(2));
+        assert_eq!(dataset.get(0), Ok(1));
+        assert_eq!(counter.take(), (3, 6));
+    }
+
+    #[test]
+    fn test_data_file_read_ranges() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("examples");
+        fs::write(&path, b"12345").unwrap();
+        let file = DataFile { path: path.into(), size: 5 };
+
+        assert_eq!(file.read_ranges(&[0..2, 3..5]), Ok(b"1245".to_vec()));
+
+        // Neither an individual range nor the whole block can be larger than the file.
+        let error = Err(file.error("the block has invalid byte ranges"));
+        assert_eq!(file.read_ranges(&[0..1, 3..u64::MAX]), error);
+        assert_eq!(file.read_ranges(&[0..4, 2..5]), error);
     }
 }

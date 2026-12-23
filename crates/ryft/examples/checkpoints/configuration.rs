@@ -30,11 +30,13 @@ fn example_layer() -> Result<(Array, Array), Box<dyn Error>> {
 fn indexed_safetensors(directory: &Path) -> Result<(), Box<dyn Error>> {
     let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1 << 30);
     let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
+
     let path = directory.join("indexed");
     let layer = example_layer()?;
     context.save(&path, &layer, &SaveOptions::new())?;
     assert!(path.join("state/model.safetensors").is_file());
     assert_eq!(context.load(&path, layer.parameter_types()?)?, layer);
+
     Ok(())
 }
 

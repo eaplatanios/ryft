@@ -1,7 +1,7 @@
 //! Compute a statistic of every example of a dataset once and keep the results in a file.
 //!
-//! Planning balanced batches requires the size of every example before the first step. Computing the sizes can take
-//! far longer than reading them back, for example when each one requires tokenizing a document. Refer to
+//! Planning balanced batches requires the size of every example before the first step. Computing the sizes can take far
+//! longer than reading them back, for example when each one requires tokenizing a document. Refer to
 //! [`ExampleStatistics::load_or_compute`] for more information.
 
 use std::num::NonZeroUsize;
@@ -12,11 +12,11 @@ use std::thread;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Value, from_slice, to_writer};
 
 use ryft_core::{FileSystemError, FileSystemPath};
 
-use crate::datasets::IndexedDataset;
-use crate::errors::DatasetError;
+use crate::{DatasetError, IndexedDataset};
 
 /// Start of every statistics file, up to the version of its format.
 const HEADER_PREFIX: &str = r#"{"format":"ryft-example-statistics","version":"#;
@@ -27,7 +27,7 @@ const CHUNK_SIZE: usize = 64;
 /// One statistic of type `S` for each example of an [`IndexedDataset`], such as its number of tokens or its cost.
 ///
 /// Use it like a slice, where `statistics[index]` belongs to the example at `index`. Clones share the same values.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ExampleStatistics<S> {
     /// Statistics in the order of the examples.
     values: Arc<[S]>,
@@ -40,20 +40,21 @@ impl<S> ExampleStatistics<S> {
         Self { values: values.into() }
     }
 
-    /// Loads the statistics of `dataset` from the file at `path`. If the file does not exist yet, calls `function`
-    /// on every example and creates the file along with any missing parent directories.
+    /// Loads the statistics of `dataset` from the file at `path`. If the file does not exist yet, calls `function` on
+    /// every example and creates the file along with any missing parent directories.
     ///
-    /// `key` identifies everything apart from the length of the dataset that the results depend on, such as the
-    /// version of the data and the name of a tokenizer. If the key or the length differs from the one in the file, all
+    /// `key` identifies everything apart from the length of the dataset that the results depend on, such as the version
+    /// of the data and the name of a tokenizer. If the key or the length differs from the one in the file, all
     /// statistics are computed again and replace the file. The same happens if the file is incomplete or if its values
     /// cannot be decoded as `S`. Changing the examples or `function` without changing the key returns the old results.
     ///
     /// Up to `worker_count` threads call `function`. If this is [`None`], there is one for each available processor.
     /// Values below one count as one.
     ///
-    /// Several processes can use the same file. If it does not exist, each of them computes the statistics and the
-    /// first one to finish creates it. A local file system keeps the lock file of these
-    /// [conditional writes](FileSystemPath::compare_and_swap) next to the file.
+    /// Several processes can share a file on a file system with [conditional writes](FileSystemPath::compare_and_swap).
+    /// If the file does not exist, each process computes the statistics and the first one to finish creates it. A local
+    /// file system keeps a lock file next to it. On file systems without conditional writes, only one process should
+    /// write the file.
     ///
     /// The file holds one JSON value per line. A statistic must therefore survive a round trip through JSON, which
     /// excludes non-finite floating-point numbers.
@@ -76,15 +77,11 @@ impl<S> ExampleStatistics<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`DatasetError::Example`] with the lowest index for which reading the example or calling
-    /// `function` fails. A panic counts as a failure with the source [`DatasetError::WorkerPanicked`]. Returns
-    /// [`DatasetError::FileSystem`] if the file cannot be read or written, or if `path` holds something other than
-    /// statistics. This function never replaces such a file.
-    pub fn load_or_compute<
-        P: Into<FileSystemPath>,
-        D: ?Sized + IndexedDataset,
-        F: Fn(D::Example) -> Result<S, DatasetError> + Sync,
-    >(
+    /// Returns [`DatasetError::Example`] with the lowest index for which reading the example or calling `function`
+    /// fails. A panic counts as a failure with the source [`DatasetError::WorkerPanicked`]. Returns
+    /// [`DatasetError::FileSystem`] if the file cannot be read or written, or if it starts with a different
+    /// format. An empty file or a truncated prefix of the statistics header counts as an incomplete file.
+    pub fn load_or_compute<P: Into<FileSystemPath>, D: ?Sized + IndexedDataset, F>(
         path: P,
         key: &str,
         dataset: &D,
@@ -93,22 +90,24 @@ impl<S> ExampleStatistics<S> {
     ) -> Result<Self, DatasetError>
     where
         S: Send + Serialize + DeserializeOwned,
+        F: Fn(D::Example) -> Result<S, DatasetError> + Sync,
     {
         let path = path.into();
-        let len = dataset.len();
-        let header = format!(r#"{}1,"key":{},"length":{}}}"#, HEADER_PREFIX, serde_json::Value::from(key), len);
+        let length = dataset.len();
+        let header = format!(r#"{HEADER_PREFIX}1,"key":{},"length":{length}}}"#, Value::from(key));
 
         load_or_compute_file(
             &path,
             HEADER_PREFIX,
             "example statistics",
-            |bytes| Self::decode(bytes, &header, len),
+            |bytes| Self::decode(bytes, &header, length),
             || {
                 let worker_count =
                     worker_count.unwrap_or_else(|| thread::available_parallelism().map_or(1, NonZeroUsize::get)).max(1);
                 let values =
-                    map_in_parallel(len, CHUNK_SIZE, worker_count, |index| dataset.get(index).and_then(&function))
+                    map_in_parallel(length, CHUNK_SIZE, worker_count, |index| dataset.get(index).and_then(&function))
                         .map_err(|(index, source)| DatasetError::Example { index, source: Box::new(source) })?;
+
                 let statistics = Self::new(values);
                 let bytes = statistics.encode(&header)?;
                 Ok((statistics, bytes))
@@ -124,16 +123,16 @@ impl<S> ExampleStatistics<S> {
         let mut bytes = header.as_bytes().to_vec();
         bytes.push(b'\n');
         for (index, value) in self.iter().enumerate() {
-            serde_json::to_writer(&mut bytes, value)
+            to_writer(&mut bytes, value)
                 .map_err(|error| DatasetError::Example { index, source: Box::new(DatasetError::custom(error)) })?;
             bytes.push(b'\n');
         }
         Ok(bytes)
     }
 
-    /// Reads `len` statistics from the contents of a file. Returns [`None`] if the file has another header,
-    /// is incomplete or has values of another type.
-    fn decode(bytes: &[u8], header: &str, len: usize) -> Option<Self>
+    /// Reads `length` statistics from a file. Returns [`None`] if the file has another header, is incomplete or has
+    /// values of another type.
+    fn decode(bytes: &[u8], header: &str, length: usize) -> Option<Self>
     where
         S: DeserializeOwned,
     {
@@ -143,8 +142,14 @@ impl<S> ExampleStatistics<S> {
             return None;
         }
 
-        let values = lines.map(serde_json::from_slice).collect::<Result<Vec<_>, _>>().ok()?;
-        (values.len() == len).then(|| Self::new(values))
+        let values = lines.map(from_slice).collect::<Result<Vec<_>, _>>().ok()?;
+        (values.len() == length).then(|| Self::new(values))
+    }
+}
+
+impl<S> Clone for ExampleStatistics<S> {
+    fn clone(&self) -> Self {
+        Self { values: Arc::clone(&self.values) }
     }
 }
 
@@ -199,20 +204,21 @@ pub(crate) fn load_or_compute_file<T>(
     Ok(result)
 }
 
-/// Calls `function` on the integers below `len` and returns the results in order. Up to `worker_count` threads process
-/// `chunk_size` consecutive integers at a time.
+/// Maps `function` over the integers below `length` and returns the results in order. Up to `worker_count` threads
+/// process `chunk_size` consecutive integers at a time.
 ///
 /// Returns the smallest integer for which `function` fails or panics along with the error.
 pub(crate) fn map_in_parallel<T: Send, F: Fn(usize) -> Result<T, DatasetError> + Sync>(
-    len: usize,
+    length: usize,
     chunk_size: usize,
     worker_count: usize,
     function: F,
 ) -> Result<Vec<T>, (usize, DatasetError)> {
-    let mut values = Vec::with_capacity(len);
-    values.resize_with(len, || None);
+    let mut values = Vec::new();
+    values.try_reserve_exact(length).map_err(|error| (0, DatasetError::custom(error)))?;
+    values.resize_with(length, || None);
 
-    let worker_count = worker_count.min(len.div_ceil(chunk_size));
+    let worker_count = worker_count.min(length.div_ceil(chunk_size));
     let chunks = Mutex::new(values.chunks_mut(chunk_size).enumerate());
     let failure = Mutex::new(None::<(usize, DatasetError)>);
     thread::scope(|scope| {
@@ -260,12 +266,13 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+    use tempfile::tempdir;
 
     use ryft_core::{
         DirectoryEntry, FileSystem, FileWriter, ListingMode, LocalFileSystem, StorageLocation, TransferContext,
     };
 
-    use crate::datasets::Dataset;
+    use crate::Dataset;
 
     use super::*;
 
@@ -275,12 +282,11 @@ mod tests {
         assert_eq!(statistics[1], 5);
         assert_eq!(statistics.len(), 2);
         assert_eq!(statistics.iter().sum::<i32>(), 8);
-        assert_eq!(statistics.clone(), statistics);
     }
 
     #[test]
     fn test_example_statistics_load_or_compute() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("statistics").join("lengths.jsonl");
         let call_count = AtomicUsize::new(0);
         let count_bytes = |document: &str| {
@@ -301,7 +307,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), contents);
         assert_eq!(
             ExampleStatistics::load_or_compute(&path, "bytes \"1\"", &documents, None, count_bytes),
-            Ok(lengths)
+            Ok(lengths),
         );
         assert_eq!(call_count.load(Ordering::Relaxed), 2);
 
@@ -329,7 +335,7 @@ mod tests {
 
     #[test]
     fn test_example_statistics_load_or_compute_incomplete_file() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("lengths.jsonl");
         let documents = vec!["a".repeat(12), "a".repeat(345)];
         let lengths =
@@ -354,7 +360,7 @@ mod tests {
 
     #[test]
     fn test_example_statistics_load_or_compute_unrelated_file() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("documents.jsonl");
         fs::write(&path, "\"one\"\n").unwrap();
         assert_eq!(
@@ -369,7 +375,7 @@ mod tests {
 
     #[test]
     fn test_example_statistics_load_or_compute_failures() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("statistics.jsonl");
         let error = DatasetError::InvalidArgument { message: "unexpected example".to_string() };
 
@@ -402,7 +408,7 @@ mod tests {
         // The same number of examples succeeds without failures and keeps their order.
         assert_eq!(
             ExampleStatistics::load_or_compute(&path, "key", &examples, None, Ok),
-            Ok(ExampleStatistics::new(examples.clone()))
+            Ok(ExampleStatistics::new(examples.clone())),
         );
     }
 
@@ -476,7 +482,7 @@ mod tests {
             }
         }
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let documents = vec!["one", "two words"];
 
         // Fall back to an ordinary write if the file system does not support conditional writes.
@@ -488,7 +494,7 @@ mod tests {
         assert_eq!(*lengths, [3, 9]);
         assert_eq!(
             ExampleStatistics::load_or_compute(&file, "bytes", &documents, None, |_| unreachable!()),
-            Ok(lengths.clone())
+            Ok(lengths.clone()),
         );
 
         // Leave the file alone if another process created it first.
@@ -497,7 +503,7 @@ mod tests {
         let path = FileSystemPath::new(Arc::new(TestFileSystem(error)), &file);
         assert_eq!(
             ExampleStatistics::load_or_compute(path, "bytes", &documents, None, |text| Ok(text.len())),
-            Ok(lengths)
+            Ok(lengths),
         );
         assert!(!file.exists());
 
@@ -507,5 +513,13 @@ mod tests {
             ExampleStatistics::load_or_compute(path, "bytes", &documents, None, |text| Ok(text.len())),
             Err(DatasetError::FileSystem(FileSystemError::Canceled)),
         );
+    }
+
+    #[test]
+    fn test_example_statistics_clone() {
+        // The statistics can share the values even when they do not implement `Clone`.
+        let statistics = ExampleStatistics::new([AtomicUsize::new(3)]);
+        let other = statistics.clone();
+        assert!(Arc::ptr_eq(&statistics.values, &other.values));
     }
 }

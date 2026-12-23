@@ -1,4 +1,8 @@
+//! Errors from datasets, adapters, and loaders. [`DatasetError`] preserves the cause and identifies the example, shard,
+//! or row that failed when the caller has that information.
+
 use std::any::Any;
+use std::error::Error as StandardError;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -9,8 +13,8 @@ use ryft_core::FileSystemError;
 ///
 /// [`Self::Example`] adds the index of an example to the failure that it caused. [`Self::Row`] adds the position
 /// of a row in a batch, and its source is a [`Self::Example`] if one of the examples in the row could not be loaded.
-/// [`Self::Shard`] and [`Self::StreamRow`] do the same for a [`StreamLoader`](crate::StreamLoader), whose examples have
-/// no index. A panic in a caller's function on a worker thread becomes [`Self::WorkerPanicked`].
+/// [`Self::Shard`] and [`Self::StreamRow`] do the same for a [`StreamLoader`](crate::StreamLoader), whose examples
+/// have no index. A panic in a caller's function on a worker thread becomes [`Self::WorkerPanicked`].
 ///
 /// Datasets and functions defined outside this crate can preserve a typed cause with [`Self::custom`]. Two
 /// [`Self::Custom`] errors compare equal only when they share the same payload, as they do after cloning.
@@ -70,13 +74,13 @@ pub enum DatasetError {
 impl DatasetError {
     /// Wraps an error from outside this crate in [`Self::Custom`], preserving its type and message. Use
     /// [`Self::downcast_custom`] to inspect the original error.
-    pub fn custom(error: impl 'static + std::error::Error + Send + Sync) -> Self {
+    pub fn custom(error: impl 'static + StandardError + Send + Sync) -> Self {
         Self::Custom(CustomDatasetError(Arc::new(error)))
     }
 
-    /// Returns the original error if this is a [`Self::Custom`] error with a payload of type `T`.
-    /// Returns [`None`] for other payload types and other variants.
-    pub fn downcast_custom<T: 'static + std::error::Error>(&self) -> Option<&T> {
+    /// Returns the original error if this is a [`Self::Custom`] error with a payload of type `T`. Returns [`None`] for
+    /// other payload types and other variants.
+    pub fn downcast_custom<T: 'static + StandardError>(&self) -> Option<&T> {
         let Self::Custom(CustomDatasetError(error)) = self else { return None };
         error.as_ref().downcast_ref::<T>()
     }
@@ -97,7 +101,7 @@ impl DatasetError {
 /// [`Clone`] nor [`PartialEq`].
 #[derive(Clone, Debug, Error)]
 #[error("{0}")]
-pub struct CustomDatasetError(#[source] Arc<dyn std::error::Error + Send + Sync>);
+pub struct CustomDatasetError(#[source] Arc<dyn StandardError + Send + Sync>);
 
 impl PartialEq for CustomDatasetError {
     fn eq(&self, other: &Self) -> bool {
@@ -107,7 +111,6 @@ impl PartialEq for CustomDatasetError {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
     use std::io;
 
     use pretty_assertions::assert_eq;
@@ -123,6 +126,7 @@ mod tests {
 
         let error = DatasetError::custom(UnknownRole("narrator"));
         assert_eq!(error.to_string(), "unknown role `narrator`");
+        assert_eq!(format!("{error:?}"), r#"Custom(CustomDatasetError(UnknownRole("narrator")))"#);
         assert_eq!(error.source().unwrap().to_string(), "unknown role `narrator`");
         assert_eq!(error.downcast_custom::<UnknownRole>().unwrap().0, "narrator");
         assert_eq!(error, error.clone());

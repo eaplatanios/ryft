@@ -89,6 +89,11 @@ The `lib` directory contains `libryft-xla-sys.a`. The directive
 `cargo::rustc-link-lib=static:+whole-archive=ryft-xla-sys` tells the linker to retain even the objects whose only job is
 to register a compiler, including the CPU compiler.
 
+On Linux, the build script uses `nm` and `objcopy` from GNU Binutils or LLVM to give XLA's bundled Zstandard symbols
+private names. This lets programs link another version through `zstd-sys`, for example when reading Parquet files.
+Set `NM` and `OBJCOPY` to select tools for the target architecture. This runs once per extraction. If you point
+`RYFT_XLA_SYS_ARCHIVE` at a prepared directory, the script works on a copy in Cargo's output directory.
+
 If Cargo reports `Fresh`, it has reused the build script's output. Run the following command and find the
 `build-script-executed` message for `ryft-xla-sys`. Its `linked_paths` and `linked_libs` fields give the same search
 paths and libraries.

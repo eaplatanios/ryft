@@ -1,9 +1,10 @@
 // ANCHOR: imports
 use std::error::Error;
 
+use serde::Deserialize;
+
 use ryft::HuggingFaceFileSystem;
 use ryft::datasets::{HuggingFaceDataset, HuggingFaceOptions, IndexedDataset};
-use serde::Deserialize;
 // ANCHOR_END: imports
 
 // ANCHOR: main
@@ -26,7 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let problems = HuggingFaceDataset::<Problem>::open(repository, options)?;
     println!("{} problems", problems.len());
 
-    // Reading an example downloads the block of the file that holds it.
+    // Download the block that contains the first problem.
     let problem = problems.get(0)?;
     println!("question: {}", problem.question);
     println!("answer: {}", problem.answer);

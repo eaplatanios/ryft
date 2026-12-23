@@ -1,17 +1,18 @@
+//! Stream JSON Lines examples from gzip and Zstandard files, with a position for each line.
+
 use std::io::{self, BufRead, BufReader, Error as IoError};
 use std::marker::PhantomData;
 
 use flate2::bufread::MultiGzDecoder;
 use serde::de::DeserializeOwned;
 use zstd::Decoder;
+use zstd::zstd_safe::{FrameHeaderStatus, get_frame_header};
 
 use ryft_core::{FileSystemError, FileSystemPath};
 
-use crate::datasets::{Dataset, DatasetIterator};
-use crate::errors::DatasetError;
 use crate::files::json::{decode_line, is_blank};
 use crate::files::{DEFAULT_WORKER_COUNT, DataFile};
-use crate::statistics::map_in_parallel;
+use crate::{Dataset, DatasetError, DatasetIterator};
 
 /// Number of compressed bytes to read at once.
 const READ_SIZE: usize = 1 << 20;
@@ -19,12 +20,9 @@ const READ_SIZE: usize = 1 << 20;
 /// First bytes of every gzip file.
 const GZIP_PREFIX: &[u8] = &[0x1f, 0x8b];
 
-/// First bytes of every Zstandard file.
-const ZSTANDARD_PREFIX: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
-
-/// Largest window that a Zstandard file can require, as the base-2 logarithm of its size. This is the limit of the
-/// format. The library rejects windows above 128 MiB by default, but some published datasets use larger ones.
-const ZSTANDARD_WINDOW_LOG: u32 = 31;
+/// Base-2 logarithm of the largest window supported by the Zstandard decoder. Some published datasets require windows
+/// larger than the default of 128 MiB.
+const ZSTANDARD_WINDOW_LOG: u32 = if usize::BITS == 32 { 30 } else { 31 };
 
 /// Examples of type `T` in JSON Lines files that are compressed with gzip or Zstandard. Each file is one shard.
 ///
@@ -39,10 +37,12 @@ const ZSTANDARD_WINDOW_LOG: u32 = 31;
 /// ```rust
 /// # use std::fs::File;
 /// # use std::io::Write;
-/// # use flate2::{Compression, write::GzEncoder};
+/// # use flate2::Compression;
+/// # use flate2::write::GzEncoder;
+/// # use tempfile::tempdir;
 /// # use ryft_datasets::{CompressedJsonLinesDataset, Dataset};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// # let directory = tempfile::tempdir()?;
+/// # let directory = tempdir()?;
 /// # let paths = ["0.jsonl.gz", "1.jsonl.gz"].map(|name| directory.path().join(name));
 /// # for (path, lines) in paths.iter().zip(["1\n2\n", "3\n4\n"]) {
 /// #     let mut encoder = GzEncoder::new(File::create(path)?, Compression::default());
@@ -69,13 +69,18 @@ impl<T: DeserializeOwned> CompressedJsonLinesDataset<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`DatasetError::FileSystem`] if a file does not exist or cannot be accessed.
+    /// Returns [`DatasetError::InvalidArgument`] if `paths` is empty and [`DatasetError::FileSystem`] if a file is
+    /// missing or inaccessible.
     pub fn open<P: Into<FileSystemPath>, I: IntoIterator<Item = P>>(paths: I) -> Result<Self, DatasetError> {
-        let paths = paths.into_iter().map(Into::into).collect::<Vec<FileSystemPath>>();
-        let files = map_in_parallel(paths.len(), 1, DEFAULT_WORKER_COUNT, |index| {
-            Ok(DataFile { path: paths[index].clone(), size: paths[index].size()? })
-        });
-        Ok(Self { files: files.map_err(|(_, error)| error)?, marker: PhantomData })
+        let paths = paths.into_iter().map(Into::into).collect::<Vec<_>>();
+        if paths.is_empty() {
+            return Err(DatasetError::InvalidArgument {
+                message: "a compressed JSON Lines dataset needs at least one file".to_string(),
+            });
+        }
+
+        let files = DataFile::open(paths, DEFAULT_WORKER_COUNT)?;
+        Ok(Self { files, marker: PhantomData })
     }
 }
 
@@ -93,7 +98,7 @@ impl<T: Send + DeserializeOwned> Dataset for CompressedJsonLinesDataset<T> {
 
     fn iterate(&self, shard: usize, position: Option<u64>) -> Result<Self::Iterator<'_>, DatasetError> {
         let file = self.files.get(shard).ok_or_else(|| DatasetError::InvalidArgument {
-            message: format!("shard {} is out of bounds for a dataset with {} shards", shard, self.files.len()),
+            message: format!("shard {shard} is out of bounds for a dataset with {} shards", self.files.len()),
         })?;
 
         let mut reader = decompress(file)?;
@@ -147,9 +152,11 @@ impl<T: DeserializeOwned> Iterator for CompressedJsonLinesIterator<'_, T> {
                 }
             }
 
-            if !is_blank(&self.line) {
-                let error = |message| self.file.error(format!("cannot decode line {}: {}", self.position, message));
-                return Some(decode_line(&self.line).map_err(error));
+            let line = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
+            if !is_blank(line) {
+                let example = decode_line(line)
+                    .map_err(|message| self.file.error(format!("cannot decode line {}: {message}", self.position)));
+                return Some(example);
             }
         }
     }
@@ -171,7 +178,7 @@ fn decompress(file: &DataFile) -> Result<Box<dyn BufRead + Send>, DatasetError> 
     if prefix.starts_with(GZIP_PREFIX) {
         // Some tools compress parts of a file separately and concatenate the results.
         Ok(Box::new(BufReader::new(MultiGzDecoder::new(reader))))
-    } else if prefix.starts_with(ZSTANDARD_PREFIX) {
+    } else if matches!(get_frame_header(prefix), Ok(FrameHeaderStatus::Complete(_))) {
         let mut decoder = Decoder::with_buffer(reader).map_err(|error| read_error(file, error))?;
         decoder.window_log_max(ZSTANDARD_WINDOW_LOG).map_err(|error| read_error(file, error))?;
         Ok(Box::new(BufReader::new(decoder)))
@@ -195,6 +202,8 @@ mod tests {
     use flate2::write::GzEncoder;
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
+    use zstd::zstd_safe::MAGIC_SKIPPABLE_START;
+    use zstd::{Encoder, encode_all};
 
     use super::*;
 
@@ -207,7 +216,7 @@ mod tests {
 
     /// Returns `contents` compressed with Zstandard.
     fn zstandard(contents: &str) -> Vec<u8> {
-        zstd::encode_all(contents.as_bytes(), 0).unwrap()
+        encode_all(contents.as_bytes(), 0).unwrap()
     }
 
     /// Writes a file with the given `bytes` and returns a dataset with this file as its only shard.
@@ -223,16 +232,29 @@ mod tests {
         let directory = tempdir().unwrap();
         let paths = ["0", "1.json", "2.gz"].map(|name| directory.path().join(name));
         fs::write(&paths[0], [gzip("1\n2"), gzip("3\n4\n")].concat()).unwrap();
-        fs::write(&paths[1], [zstandard("5\n6"), zstandard("7\n8")].concat()).unwrap();
+
+        // A Zstandard stream can start with a skippable frame.
+        let prefix = [MAGIC_SKIPPABLE_START.to_le_bytes(), [0; 4]].concat();
+        fs::write(&paths[1], [prefix, zstandard("5\n6"), zstandard("7\n8")].concat()).unwrap();
         fs::write(&paths[2], gzip("")).unwrap();
+
         let dataset = CompressedJsonLinesDataset::<u32>::open(&paths).unwrap();
         assert_eq!(dataset.shard_count(), 3);
-        let shard = |shard| dataset.iterate(shard, None).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-        assert_eq!([shard(0), shard(1), shard(2)], [vec![1, 23, 4], vec![5, 67, 8], vec![]]);
+        let shards =
+            [0, 1, 2].map(|shard| dataset.iterate(shard, None).unwrap().collect::<Result<Vec<_>, _>>().unwrap());
+        assert_eq!(shards, [vec![1, 23, 4], vec![5, 67, 8], vec![]]);
+
         assert_eq!(
             dataset.iterate(3, None).err(),
             Some(DatasetError::InvalidArgument {
                 message: "shard 3 is out of bounds for a dataset with 3 shards".to_string(),
+            }),
+        );
+
+        assert_eq!(
+            CompressedJsonLinesDataset::<u32>::open([""; 0]).err(),
+            Some(DatasetError::InvalidArgument {
+                message: "a compressed JSON Lines dataset needs at least one file".to_string(),
             }),
         );
 
@@ -247,19 +269,14 @@ mod tests {
     fn test_compressed_json_lines_dataset_iterate() {
         // Continue from every position, including those before blank lines and the one after the last line.
         let directory = tempdir().unwrap();
-        for bytes in [gzip("1\n\n \r\n2\r\nx\n3\n\n"), zstandard("1\n\n \r\n2\r\nx\n3\n\n")] {
+        let contents = "1\n\n \r\n2\r\nx\n3\n\n";
+        for bytes in [gzip(contents), zstandard(contents)] {
             let dataset = dataset(directory.path(), &bytes);
             let mut iterator = dataset.iterate(0, None).unwrap();
             let expected = iterator.by_ref().collect::<Vec<_>>();
             assert_eq!(iterator.position(), 7);
-            assert_eq!((&expected[0], &expected[1], &expected[3]), (&Ok(1), &Ok(2), &Ok(3)));
-            assert_eq!(
-                expected[2].as_ref().unwrap_err().to_string(),
-                format!(
-                    "invalid file or directory `{}`: cannot decode line 5: expected value at column 1",
-                    dataset.files[0].path,
-                ),
-            );
+            let error = dataset.files[0].error("cannot decode line 5: expected value at column 1");
+            assert_eq!(expected, [Ok(1), Ok(2), Err(error), Ok(3)]);
 
             for (position, index) in [(0, 0), (1, 1), (2, 1), (3, 1), (4, 2), (5, 3), (6, 4), (7, 4)] {
                 let iterator = dataset.iterate(0, Some(position)).unwrap();
@@ -303,9 +320,10 @@ mod tests {
 
     #[test]
     fn test_compressed_json_lines_dataset_iterate_large_window() {
-        let mut encoder = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        let mut encoder = Encoder::new(Vec::new(), 1).unwrap();
         encoder.window_log(28).unwrap();
         encoder.write_all(b"1\n2\n").unwrap();
+
         let directory = tempdir().unwrap();
         let dataset = dataset(directory.path(), &encoder.finish().unwrap());
         assert_eq!(dataset.iterate(0, None).unwrap().collect::<Result<Vec<_>, _>>(), Ok(vec![1, 2]));

@@ -11,8 +11,8 @@ use ryft::datasets::{
 fn loader() -> Result<DataLoader<Vec<u32>>, DatasetError> {
     let sentences = sentences();
 
-    // Plan the batches, which only needs the number of sentences. Each row
-    // gets one sentence, and an empty row fills up the last batch.
+    // Plan the batches from the number of sentences. Each row gets one
+    // sentence, and an empty row fills the last batch.
     let planner = FixedPlanner::new(&sentences, 1, 2, Remainder::Pad)?
         .with_order(Order::Shuffled { seed: 42 });
 
@@ -24,6 +24,7 @@ fn loader() -> Result<DataLoader<Vec<u32>>, DatasetError> {
         tokens.resize(ROW_LENGTH, 0);
         Ok(tokens)
     })?;
+
     Ok(loader.with_epoch_count(2))
 }
 // ANCHOR_END: loader

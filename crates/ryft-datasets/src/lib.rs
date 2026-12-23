@@ -4,7 +4,8 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-datasets.svg"
 )]
 
-//! Read, transform, shuffle, and batch the examples of a dataset and compute statistics of them.
+//! Read, transform, shuffle, and batch examples from a dataset. Compute a statistic for each example and keep the
+//! results for later runs.
 //!
 //! A [`Dataset`] is a source of examples of any type. [`Dataset::iterate`] reads the examples of one shard in sequence,
 //! starting at the beginning or at a saved position. An [`IndexedDataset`] also has a known length and can load the
@@ -14,7 +15,7 @@
 //!
 //! # Example
 //!
-//! Split four documents into words and keep the documents with at most three words:
+//! Split four documents into words and keep those with at most three words.
 //!
 //! ```rust
 //! use ryft_datasets::{Dataset, DatasetIterator, ExampleStatistics, IndexedDataset};
@@ -44,8 +45,8 @@
 //! ```
 //!
 //! [`Dataset::map`] splits a document each time it is read. The selection needs the word count of every document before
-//! it can tell how many remain. [`ExampleStatistics::load_or_compute`] counts the words on several threads and stores
-//! the counts in a file, so the next run can skip that work.
+//! it can tell how many remain. [`ExampleStatistics::load_or_compute`] counts the words and stores the counts in a
+//! file, so the next run can skip that work.
 //!
 //! # Adapters
 //!
@@ -104,9 +105,10 @@
 //!
 //! Two features connect both loaders to the rest of Ryft:
 //!
-//!   - `xla` adds `PlacedDataLoader`, which places the batches on the devices of a mesh. In a distributed run,
-//!     each process loads only the rows of its own devices.
-//!   - `checkpoints` saves and restores the position of a loader with `ryft-checkpoints`.
+//!   - `xla` adds `PlacedDataLoader`, which places the batches on the devices of a mesh. In a distributed run, each
+//!     process loads only the rows of its own devices.
+//!   - `checkpoints` saves and restores loader positions with `ryft-checkpoints`. Use `StreamLoaderHandler` to save the
+//!     positions of the rows of a stream across processes.
 //!
 //! # Failures
 //!
@@ -146,6 +148,8 @@ pub use planners::{
 pub use statistics::ExampleStatistics;
 pub use streams::{StreamLoader, StreamLoaderState, StreamStep};
 
+#[cfg(feature = "checkpoints")]
+pub use checkpoints::StreamLoaderHandler;
 #[cfg(feature = "parquet")]
 pub use files::{ArrowDataset, ParquetDataset, ParquetWriter};
 #[cfg(feature = "compression")]
