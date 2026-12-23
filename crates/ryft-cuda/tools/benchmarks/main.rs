@@ -87,7 +87,7 @@ fn complement() -> Result<(baseline::kernels::cutile::CompiledKernel, CompiledKe
     let parameters =
         vec![(matrix.clone(), ReadOnly, ParameterWindow::WholeArray), (matrix, WriteOnly, ParameterWindow::WholeArray)];
     let call = KernelCallOperation::from_windows(Grid::empty(), parameters, vec![])?;
-    let definition = KernelDefinition::trace(call, |(references, _)| {
+    let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
         let result = references[0]
             .context()
             .bind(ArrayOperation::Not(NotOperation::new()), vec![], &[references[0].read()?])?

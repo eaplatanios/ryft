@@ -168,8 +168,9 @@ expected cases, order, reference policy, environment and sample counts.
 ### Compare Tensor Memory with XLA
 
 Selecting the [tensor memory workload](kernels/tensor_memory.rs) enables `benchmark-tensor-memory` in both builds. Both
-revisions must support producer warps. Other workloads can still compare earlier revisions. The first command checks the
-build without a GPU. The second needs a GPU with tensor memory and Nsight Systems.
+revisions must support producer warps and accept optional padding in `KernelContextExtension::tile_load`. Other
+workloads can still compare earlier revisions. The first command checks the build without a GPU. The second needs a
+GPU with tensor memory and Nsight Systems.
 
 ```sh
 python3 "$tools/run.py" --workloads tensor_memory --check
