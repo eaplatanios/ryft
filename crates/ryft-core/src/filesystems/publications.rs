@@ -34,6 +34,8 @@
 //! Object stores cannot make several objects visible at once. They return [`FileSystemError::Unsupported`], so write
 //! a marker file last instead and let readers wait for it.
 
+use std::mem;
+
 use crate::filesystems::{FileSystemError, FileSystemPath};
 
 /// Suffix of the sibling that holds the files of an unfinished [`Publication`] on a file system with atomic renames.
@@ -61,6 +63,13 @@ pub trait Publication: Send {
     ///
     /// Returns an error if the file system cannot remove the files.
     fn discard(self: Box<Self>) -> Result<(), FileSystemError>;
+
+    /// Releases the publication without removing a shared working directory. Use this after losing contact with
+    /// another writer that may still be using the directory. Wait for all writers to stop before cleaning it up or
+    /// starting another publication at the same path.
+    ///
+    /// The default drops the publication, which is sufficient when only this process has access to its files.
+    fn abandon(self: Box<Self>) {}
 }
 
 /// [`Publication`] that writes to a sibling of the published directory and renames it.
@@ -78,9 +87,18 @@ pub(super) struct RenamedDirectory {
 impl RenamedDirectory {
     /// Creates the sibling after removing one that an interrupted publication left behind.
     pub(super) fn new(destination: FileSystemPath) -> Result<Self, FileSystemError> {
-        if destination.path().file_name().is_none() {
+        let Some(name) = destination.path().file_name() else {
             return Err(FileSystemError::InvalidArgument {
                 message: format!("cannot publish `{destination}`, which does not end in a directory name"),
+            });
+        };
+
+        // The next publication of the sibling without the suffix would remove the published directory.
+        if name.to_ascii_lowercase().as_encoded_bytes().ends_with(PUBLICATION_SUFFIX.as_bytes()) {
+            return Err(FileSystemError::InvalidArgument {
+                message: format!(
+                    "cannot publish `{destination}`, which ends in the reserved suffix `{PUBLICATION_SUFFIX}`"
+                ),
             });
         }
 
@@ -90,7 +108,10 @@ impl RenamedDirectory {
         if directory.exists()? {
             let siblings = directory.parent().unwrap().join(".").list()?;
             let name = directory.file_name();
-            if !directory.is_directory()? || !siblings.iter().any(|sibling| Some(sibling.as_str()) == name) {
+            if directory.filesystem().is_symlink(directory.path())?
+                || !directory.is_directory()?
+                || !siblings.iter().any(|sibling| Some(sibling.as_str()) == name)
+            {
                 return Err(FileSystemError::Io {
                     path: directory.to_string(),
                     message: "the path is reserved for publications but something else exists there".to_string(),
@@ -105,12 +126,11 @@ impl RenamedDirectory {
 
     /// Removes the sibling unless a rename or an earlier call already did.
     fn remove(&mut self) -> Result<(), FileSystemError> {
-        if std::mem::take(&mut self.pending) && self.directory.exists()? { self.directory.remove() } else { Ok(()) }
+        if mem::take(&mut self.pending) && self.directory.exists()? { self.directory.remove() } else { Ok(()) }
     }
 }
 
 impl Publication for RenamedDirectory {
-    #[inline]
     fn directory(&self) -> &FileSystemPath {
         &self.directory
     }
@@ -129,69 +149,46 @@ impl Publication for RenamedDirectory {
     fn discard(mut self: Box<Self>) -> Result<(), FileSystemError> {
         self.remove()
     }
+
+    fn abandon(mut self: Box<Self>) {
+        self.pending = false;
+    }
 }
 
 impl Drop for RenamedDirectory {
     fn drop(&mut self) {
-        let _ = self.remove();
+        // Only an explicit discard can report a cleanup failure.
+        drop(self.remove());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use pretty_assertions::assert_eq;
 
     use super::*;
 
     #[test]
-    fn test_file_system_path_publication() {
+    fn test_renamed_directory_new_errors() {
         let root = tempfile::tempdir().unwrap();
         let root = FileSystemPath::from(root.path());
-        let directory = root.join("model");
-        let publication = directory.publication().unwrap();
-        assert_eq!(publication.directory(), &root.join("model.ryft-publication"));
-        publication.directory().join("nested").create_directory().unwrap();
-        publication.directory().join("nested/weights").write(b"0123").unwrap();
-        assert_eq!(directory.exists(), Ok(false));
-
-        assert_eq!(publication.finish(), Ok(()));
-        assert_eq!(root.list(), Ok(vec!["model".to_string()]));
-        assert_eq!(directory.join("nested/weights").read(), Ok(b"0123".to_vec()));
-
-        // Discarded files leave nothing behind and do not affect a directory that is already there.
-        let publication = directory.publication().unwrap();
-        publication.directory().join("weights").write(b"4567").unwrap();
-        assert_eq!(publication.discard(), Ok(()));
-        assert_eq!(root.list(), Ok(vec!["model".to_string()]));
-
-        let publication = directory.publication().unwrap();
-        publication.directory().join("weights").write(b"4567").unwrap();
-        drop(publication);
-        assert_eq!(root.list(), Ok(vec!["model".to_string()]));
-        assert_eq!(directory.list(), Ok(vec!["nested".to_string()]));
-    }
-
-    #[test]
-    fn test_file_system_path_publication_errors() {
-        let root = tempfile::tempdir().unwrap();
-        let root = FileSystemPath::from(root.path());
-        assert!(matches!(root.join("..").publication(), Err(FileSystemError::InvalidArgument { .. })));
-
-        // The destination can appear while the files are written.
-        let directory = root.join("model");
-        let publication = directory.publication().unwrap();
-        directory.create_directory().unwrap();
+        let path = root.join("..");
         assert_eq!(
-            publication.finish(),
-            Err(FileSystemError::Io {
-                path: directory.to_string(),
-                message: "the destination already exists".to_string(),
+            path.publication().err(),
+            Some(FileSystemError::InvalidArgument {
+                message: format!("cannot publish `{path}`, which does not end in a directory name"),
             }),
         );
-        assert_eq!(root.list(), Ok(vec!["model".to_string()]));
 
+        let path = root.join("model.RYFT-PUBLICATION");
+        assert_eq!(
+            path.publication().err(),
+            Some(FileSystemError::InvalidArgument {
+                message: format!("cannot publish `{path}`, which ends in the reserved suffix `.ryft-publication`"),
+            }),
+        );
+
+        let directory = root.join("model");
         // A file cannot be the remainder of a publication, so it has to stay.
         let reserved = root.join("model.ryft-publication");
         reserved.write(b"notes").unwrap();
@@ -206,13 +203,74 @@ mod tests {
     }
 
     #[test]
-    fn test_file_system_path_publication_after_interruption() {
+    fn test_renamed_directory_finish() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("model.ryft-publication")).unwrap();
-        fs::write(root.path().join("model.ryft-publication/stale"), b"0").unwrap();
+        let root = FileSystemPath::from(root.path());
+        let directory = root.join("model");
+        let publication = directory.publication().unwrap();
+        assert_eq!(publication.directory(), &root.join("model.ryft-publication"));
+        publication.directory().join("nested").create_directory().unwrap();
+        publication.directory().join("nested/weights").write(b"0123").unwrap();
+        assert_eq!(directory.exists(), Ok(false));
+
+        assert_eq!(publication.finish(), Ok(()));
+        assert_eq!(root.list(), Ok(vec!["model".to_string()]));
+        assert_eq!(directory.join("nested/weights").read(), Ok(b"0123".to_vec()));
+    }
+
+    #[test]
+    fn test_renamed_directory_finish_existing_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let root = FileSystemPath::from(root.path());
+
+        // The destination can appear while the files are written.
+        let directory = root.join("model");
+        let publication = directory.publication().unwrap();
+        directory.create_directory().unwrap();
+        assert_eq!(
+            publication.finish(),
+            Err(FileSystemError::Io {
+                path: directory.to_string(),
+                message: "the destination already exists".to_string(),
+            }),
+        );
+        assert_eq!(root.list(), Ok(vec!["model".to_string()]));
+    }
+
+    #[test]
+    fn test_renamed_directory_discard() {
+        let root = tempfile::tempdir().unwrap();
+        let root = FileSystemPath::from(root.path());
+        let directory = root.join("model");
+        directory.join("nested").create_directory().unwrap();
+
+        // Discarding files leaves the published directory intact.
+        let publication = directory.publication().unwrap();
+        publication.directory().join("weights").write(b"4567").unwrap();
+        assert_eq!(publication.discard(), Ok(()));
+        assert_eq!(root.list(), Ok(vec!["model".to_string()]));
+
+        let publication = directory.publication().unwrap();
+        publication.directory().join("weights").write(b"4567").unwrap();
+
+        // Dropping an unfinished publication has the same effect as discarding it.
+        drop(publication);
+        assert_eq!(root.list(), Ok(vec!["model".to_string()]));
+        assert_eq!(directory.list(), Ok(vec!["nested".to_string()]));
+    }
+
+    #[test]
+    fn test_renamed_directory_abandon() {
+        let root = tempfile::tempdir().unwrap();
+        let root = FileSystemPath::from(root.path());
+        let publication = root.join("model").publication().unwrap();
+        let file = publication.directory().join("stale");
+        file.write(b"0").unwrap();
+        publication.abandon();
+        assert_eq!(file.read(), Ok(b"0".to_vec()));
 
         // The trailing separator must not turn the temporary directory into a child.
-        let directory = FileSystemPath::from(root.path()).join("model/");
+        let directory = root.join("model/");
         let publication = directory.publication().unwrap();
         publication.directory().join("weights").write(b"1").unwrap();
         assert_eq!(publication.finish(), Ok(()));

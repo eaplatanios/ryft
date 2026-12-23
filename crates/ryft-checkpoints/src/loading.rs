@@ -375,10 +375,12 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
     ) -> Result<BTreeMap<ParameterPath, H::Parameter>, CheckpointError> {
         let context = path.context();
         let (checkpoint, parameters) = self.open_parameters(&path, name)?;
+
+        let handler = self.handler().parameter_handler();
         let mut values = BTreeMap::new();
         for (path, descriptor) in parameters {
             context.validate_not_canceled()?;
-            let value = self.handler().parameter_handler().load_parameter(
+            let value = handler.load_parameter(
                 &path,
                 checkpoint.as_ref(),
                 descriptor.name(),
@@ -424,7 +426,7 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
             let descriptor = resolve_array(checkpoint.as_ref(), &name, path, &r#type, false, None)?;
 
             // Distinct paths can have the same display name, for example a sequence index and an integer map key.
-            if !names.insert(name.clone()) {
+            if !names.insert(descriptor.name()) {
                 return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
             }
 

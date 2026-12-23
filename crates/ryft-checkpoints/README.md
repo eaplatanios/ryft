@@ -649,14 +649,16 @@ which `ryft` enables by default, it includes the XLA array handler and the proce
 `object-store`, `zarr`, and `zstd` features have the same names in both crates. In `ryft`, `zarr` and `zstd`
 enable `checkpoints`, but `hugging-face` and `object-store` do not.
 
-On local disks, Ryft publishes a checkpoint by renaming a temporary directory in one step (i.e.,
-`PublicationMode::Atomic`). Object stores cannot rename directories atomically, so Ryft writes a commit file last
-(i.e., `PublicationMode::CommitFile`). On the Hugging Face Hub, each save by a single process is one commit. The Hub
-keeps the files of every commit, even after you delete a checkpoint, so object stores suit frequent saves better.
-Several processes cannot save to the Hub together. Use `Context::with_publication_mode` to override the file system's
-default. Readers recognize both modes. By default, the destination must be absent. Overwriting removes the previous
-checkpoint before writing its replacement, so a failed save can leave neither version available. Use a fresh path
-if you need the old checkpoint until the new one succeeds.
+On local disks, Ryft publishes a checkpoint by renaming a temporary directory in one step (`PublicationMode::Atomic`).
+On the Hugging Face Hub, the same mode publishes all files in a single commit. Only one process can save there. The
+Hub keeps the files of every commit, even after you delete a checkpoint, so object stores suit frequent saves better.
+Object stores cannot rename directories atomically, so Ryft writes a commit file last (`PublicationMode::CommitFile`).
+Use `Context::with_publication_mode` to override the file system's default. Readers recognize both modes.
+
+By default, the destination must be absent. When overwriting on a local disk or an object store, Ryft removes the
+previous checkpoint before writing its replacement. A failed save can leave neither version available. Use a fresh path
+if you need the old checkpoint until the new one succeeds. On the Hub, the default mode replaces the old checkpoint in
+the same commit.
 
 Local paths use `LocalFileSynchronization::Files` by default. This synchronizes completed files, but a crash can still
 lose the rename that publishes a checkpoint. To synchronize directory entries too, pass
@@ -718,8 +720,8 @@ writer packs its arrays in order and starts a new file when the next array would
 array can share its file with empty arrays. Writers pack empty arrays alongside payloads when possible. If all arrays
 are empty, one writer creates a single file. The target controls file size independently of transfer and memory limits.
 
-The files have the same layout as a model on the Hugging Face Hub. If all arrays fit into one file, the `state`
-directory contains `model.safetensors` alongside Ryft's `_METADATA`. For a save with two files, it contains
+The files have the same layout as a model on the Hugging Face Hub. For a save with one file, the `state` directory
+contains `model.safetensors` alongside Ryft's `_METADATA`. For a save with two files, it contains
 `model-00001-of-00002.safetensors`, `model-00002-of-00002.safetensors` and `model.safetensors.index.json` instead.
 The index maps each parameter name to its file in `weight_map` and records the combined payload size in
 `metadata.total_size`. The names are the same Ryft parameter paths that `SafetensorsFormat` uses, so other libraries
@@ -728,10 +730,14 @@ with `IndexedSafetensorsCheckpoint`. Readers can use a different size target.
 
 For [distributed XLA saves](#saving-sharded-arrays), replace `HostArrayHandler` with the XLA handler. A writer streams a
 complete array directly when its tiles already cover the array in row-major order. Several local row slices can qualify.
-Column slices that require interleaving and arrays split across writers use temporary tiles. Participants take turns
-assembling these arrays in bounded reads. Each participant writes its own final files, and the primary writes the index
-once every participant reports success. The usual checkpoint publication step still determines when readers can load the
-checkpoint.
+Column slices that require interleaving and arrays split across writers can need temporary tiles. Participants take
+turns assembling these arrays in bounded reads. Each participant writes its own final files, and the primary writes the
+index once every participant reports success. The usual checkpoint publication step still determines when readers can
+load the checkpoint.
+
+A single writer on an object store or the Hub can assemble these arrays directly from the devices. With memory limits,
+it can still need temporary tiles. The Hub cannot read large uploads before the commit, so if a save needs such tiles,
+save to local storage first and use `Context::export_checkpoint` to upload the weights.
 
 ## Choosing a Zarr Layout
 
@@ -1335,8 +1341,8 @@ pass `checkpointer.load` a map with the same keys and an `ArrayType` for each va
 
 ## Exporting Models
 
-Other libraries cannot read a Ryft checkpoint. To share a model, export its parameters as Safetensors files.
-This example also needs `tempfile`:
+To share a model with another library, export its parameters as Safetensors files with the names the library expects.
+This example uses the `checkpoints` feature of `ryft` and the `tempfile` crate.
 
 ```rust
 use ryft::checkpoints::{ArrayCheckpoint, Context, ExportOptions, SafetensorsCheckpoint};
@@ -1367,10 +1373,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ExportOptions::with_names` maps each parameter to the name that the other library expects. Return `None` to leave
-out a parameter, such as the state of an optimizer. The result consists of `model.safetensors` or, above the limit of
-`with_file_byte_size`, of several files and an index. Ryft does not write `config.json`, the files of the tokenizer
-or a model card. Add them with `with_file`.
+`ExportOptions::with_names` maps the first kernel to `model.layers.0.weight`. Return `None` to leave out a parameter,
+such as the state of an optimizer. The export writes `model.safetensors` when one file suffices. Add
+`.with_file_byte_size(8)` to the options above and the 8-byte kernel and 4-byte bias occupy separate files. An index
+then maps each name to its file. Use `with_file` to supply `config.json`, the files of the tokenizer or a model card.
+Each path must be relative to the export directory and avoid the names of the weights and their index.
 
 To export an existing checkpoint, call `Context::export_checkpoint` with its path. It copies the arrays in chunks and
 does not load the whole model.

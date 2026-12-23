@@ -106,8 +106,8 @@ element type on the same device can [reuse the compiled code][xla-example].
 
 Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
-transformations, and macros. It enables XLA by default, and other features add checkpointing, optimizers and kernel
-compilers. You can also depend directly on the published crates below.
+transformations and macros. It enables XLA by default. Other features add datasets, checkpointing, optimizers and kernel
+compilers. You can also depend directly on the crates below.
 
 ### Transform a Function
 
@@ -122,12 +122,15 @@ computation into a reusable program.
 
 ### Train and Run Models
 
-Import pretrained weights from a [safetensors file][hugging-face]. To train a model, use an optimizer such as
-[AdamW][optimizer-example] to turn gradients into parameter updates. Save the model and optimizer state together so you
-can [resume training from a checkpoint][checkpoint-recovery].
+Import pretrained weights from a [safetensors file][hugging-face]. To train a model,
+[load shuffled batches of examples][datasets-training] and use an optimizer such as [AdamW][optimizer-example] to turn
+gradients into parameter updates. Save the model, optimizer state and position of the data loader together so you can
+[resume training from a checkpoint][checkpoint-recovery].
 
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-optimizers`][ryft-optimizers] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-datasets.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-datasets`][ryft-datasets] ·
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-checkpoints.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-checkpoints`][ryft-checkpoints]
 
@@ -180,8 +183,8 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
 - **`checkpoints`** exposes [`ryft::checkpoints`][ryft-checkpoints] with safetensors support. With `xla`, you can save
   device arrays and restore them with a different sharding.
 - **`datasets`** exposes [`ryft::datasets`][ryft-datasets] for shuffling, packing and loading training examples from
-  JSON Lines, Parquet and Arrow files. With `xla`, it also places batches on devices. This crate is not ready for
-  release yet.
+  JSON Lines, Parquet and Arrow files. With `xla`, it also places batches on devices. Enable `checkpoints` as well to
+  save and restore the position of a loader.
 - **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
 - **`zarr`** enables `checkpoints` and adds Zarr support. **`zstd`** enables `zarr` and adds optional Zstandard
   compression for individual chunks.

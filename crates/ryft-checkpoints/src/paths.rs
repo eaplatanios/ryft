@@ -58,9 +58,10 @@ pub const COMMIT_SUCCESS_FILE_NAME: &str = "commit_success.txt";
 
 /// How a writer signals that a new checkpoint is ready for readers.
 ///
-/// [Publication](self#publication-modes) applies to the new checkpoint only. When overwriting,
-/// [`Context::save_checkpointables`] removes the previous checkpoint before writing the replacement.
-/// A failed save can leave neither version available.
+/// [Publication](self#publication-modes) determines when readers see the new checkpoint. When overwriting on a local
+/// disk or an object store, [`Context::save_checkpointables`] removes the previous checkpoint before writing the new
+/// one. A failed save can leave neither version available. On the Hugging Face Hub, [`Self::Atomic`] removes the
+/// previous files in the same commit that publishes their replacements.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PublicationMode {
     /// Collect the files in a [`Publication`](ryft_core::Publication) and make all of them visible in one step,
@@ -283,9 +284,8 @@ impl StepNameFormat {
 /// Import this trait to call the functions on any path, for example to check whether a step is ready for readers.
 /// See the [module documentation](self) for how the functions recognize published and unfinished checkpoints.
 pub trait CheckpointDirectory: Sized {
-    /// Returns the temporary sibling directory that [`PublicationMode::Atomic`] renames. Appending
-    /// [`PUBLICATION_SUFFIX`] to the last component gives both `root/7/` and `root/7` the same temporary path,
-    /// `root/7.ryft-publication`.
+    /// Returns the temporary sibling used on file systems that support atomic renames. Appending [`PUBLICATION_SUFFIX`]
+    /// to the last component gives both `root/7/` and `root/7` the same temporary path, `root/7.ryft-publication`.
     fn temporary_path(&self) -> Self;
 
     /// Returns `true` if the last path component ends in [`PUBLICATION_SUFFIX`]. Only an exact match authorizes
