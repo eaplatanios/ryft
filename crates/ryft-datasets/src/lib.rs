@@ -55,11 +55,14 @@
 //! | Function                          | Purpose                                  | Example                | Length |
 //! | --------------------------------- | ---------------------------------------- | ---------------------- | -----: |
 //! | [`Dataset::map`]                  | Transform each example                   | `f(a) f(b) f(c)`       |      3 |
+//! | [`Dataset::shuffle`]              | Shuffle the examples within windows      | `b a c`                |      3 |
 //! | [`IndexedDataset::select`]        | Filter, reorder or repeat examples       | `c a`                  |      2 |
 //! | [`IndexedDataset::expand`]        | Turn each example into zero or more      | `a₀ a₁ c₀`             |      3 |
 //! | [`IndexedDataset::concatenate`]   | Append another dataset                   | `a b c d`              |      4 |
 //!
-//! `map` works for every dataset, including an infinite one. The others need the length of their input.
+//! `map` and `shuffle` work for every dataset, including an infinite one. The other functions need the length of their
+//! input. A shuffled dataset can only be read in sequence, even if its input has random access. Use an [`Order`] to
+//! shuffle such an input.
 //!
 //! # Reading Files
 //!
@@ -67,7 +70,8 @@
 //! `ParquetDataset` for Parquet files and `ArrowDataset` for directories that the `datasets` library of Hugging Face
 //! saved. All of them decode each example into a type that implements `serde::Deserialize`. The files can be on a local
 //! disk or, with the `object-store` feature, on S3 and similar services. The `hugging-face` feature adds
-//! `HuggingFaceDataset`, which opens one split of a dataset on the Hugging Face Hub by its name. Refer to the
+//! `HuggingFaceDataset`, which opens one split of a dataset on the Hugging Face Hub by its name. The `compression`
+//! feature adds `CompressedJsonLinesDataset` for compressed files, which can only be read in sequence. Refer to the
 //! documentation of the [`files`] module for more information.
 //!
 //! # Shuffling
@@ -89,7 +93,15 @@
 //! yields the batches in order and loads the next ones ahead of time. Its [state](DataLoader::state) is small and
 //! continues a run after any step. Refer to the documentation of the [`loaders`] module for more information.
 //!
-//! Two features connect the loader to the rest of Ryft:
+//! # Streaming
+//!
+//! A [`StreamLoader`] builds batches from any [`Dataset`], including one without random access or without an end. Each
+//! row reads its own shards and takes examples until the next one does not fit. The loader never ends. Refer to the
+//! documentation of the [`streams`] module for more information.
+//!
+//! # Integration
+//!
+//! Two features connect both loaders to the rest of Ryft:
 //!
 //!   - `xla` adds `PlacedDataLoader`, which places the batches on the devices of a mesh. In a distributed run,
 //!     each process loads only the rows of its own devices.
@@ -109,6 +121,7 @@ pub mod loaders;
 pub mod orders;
 pub mod planners;
 pub mod statistics;
+pub mod streams;
 
 #[cfg(feature = "checkpoints")]
 pub mod checkpoints;
@@ -116,7 +129,10 @@ pub mod checkpoints;
 #[cfg(feature = "xla")]
 pub mod xla;
 
-pub use adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, MappedIterator, SelectedDataset};
+pub use adapters::{
+    ConcatenatedDataset, ExpandedDataset, MappedDataset, MappedIterator, SelectedDataset, ShuffledDataset,
+    ShuffledIterator, ShuffledPosition,
+};
 pub use datasets::{Dataset, DatasetIterator, IndexedDataset, IndexedIterator};
 pub use errors::{CustomDatasetError, DatasetError};
 pub use files::{FileOptions, JsonLinesDataset};
@@ -127,12 +143,13 @@ pub use planners::{
     RecordedEpochPlan, RecordedPlanner, Remainder,
 };
 pub use statistics::ExampleStatistics;
+pub use streams::{StreamLoader, StreamLoaderState, StreamStep};
 
 #[cfg(feature = "parquet")]
 pub use files::{ArrowDataset, ParquetDataset};
-
+#[cfg(feature = "compression")]
+pub use files::{CompressedJsonLinesDataset, CompressedJsonLinesIterator};
 #[cfg(feature = "hugging-face")]
 pub use files::{HuggingFaceDataset, HuggingFaceOptions};
-
 #[cfg(feature = "xla")]
-pub use xla::PlacedDataLoader;
+pub use xla::{BatchLoader, PlacedDataLoader};

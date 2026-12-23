@@ -76,6 +76,10 @@ jobs:
 
       - name: Check XLA CPU Examples
         shell: bash
+        # Cargo keeps a binary for each example until the job ends. Omit debug information so that the native
+        # libraries and the doctests that follow the examples also fit on the runner.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: cargo run --locked -p ryft-docs -- check xla-cpu --timeout 1800 --work-dir "$RUNNER_TEMP/ryft-docs"
 
   check-guide-and-api:
