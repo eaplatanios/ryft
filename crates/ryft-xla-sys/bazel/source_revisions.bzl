@@ -2,6 +2,7 @@
 
 def _source_revisions_repository_impl(ctx):
     """Writes the revision header after verifying the Triton pin in the resolved XLA tree."""
+
     # OpenXLA can substitute the Intel fork before fetching Triton.
     if ctx.getenv("ENABLE_INTEL_XPU_TRITON", "").strip() == "1":
         fail("ENABLE_INTEL_XPU_TRITON selects a different Triton source than the TRITON_COMMIT pin")

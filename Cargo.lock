@@ -2955,6 +2955,7 @@ dependencies = [
  "sha2",
  "tar",
  "zip",
+ "zstd-sys",
 ]
 
 [[package]]

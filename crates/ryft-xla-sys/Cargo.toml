@@ -121,6 +121,7 @@ generate-bindings = ["bindgen"]
 [dependencies]
 prost.workspace = true
 prost-types.workspace = true
+zstd-sys.workspace = true
 
 [build-dependencies]
 anyhow.workspace = true

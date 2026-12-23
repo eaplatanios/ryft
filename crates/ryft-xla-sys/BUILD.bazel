@@ -7,7 +7,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@xla//xla/tsl:tsl.bzl", "tsl_copts")
-load("//bazel:archive.bzl", "build_archive", "extract_headers")
+load("//bazel:archive.bzl", "archive_inputs", "build_archive", "extract_headers")
 
 # ----------------------------------------------------
 # Bazel
@@ -368,19 +368,30 @@ cc_library(
         "src/c++/triton_compiler.h",
     ],
     copts = tsl_copts(),
+    implementation_deps = ["@ryft_source_revisions//:source_revisions"],
     local_defines = select({
-        "@local_config_cuda//:is_cuda_enabled": ["RYFT_TRITON_COMPILER=1", "RYFT_TRITON_CUDA=1"],
+        "@local_config_cuda//:is_cuda_enabled": [
+            "RYFT_TRITON_COMPILER=1",
+            "RYFT_TRITON_CUDA=1",
+        ],
         "@local_config_rocm//rocm:using_hipcc": ["RYFT_TRITON_COMPILER=1"],
         "//conditions:default": [],
     }),
     deps = RYFT_PJRT_SYS_DEPENDENCIES,
     alwayslink = True,
-    implementation_deps = ["@ryft_source_revisions//:source_revisions"],
+)
+
+# Cargo links Zstandard through `zstd-sys`. Exclude it only from the Rust archive so that Bazel tools and
+# standalone PJRT plugins still link the complete library.
+archive_inputs(
+    name = "ryft-xla-sys-archive-inputs",
+    exclude = "@zstd//:zstd",
+    library = ":ryft-xla-sys-library",
 )
 
 cc_static_library(
     name = "ryft-xla-sys-static-library",
-    deps = [":ryft-xla-sys-library"],
+    deps = [":ryft-xla-sys-archive-inputs"],
 )
 
 extract_headers(

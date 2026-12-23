@@ -15,6 +15,9 @@
 ))]
 use std::path::PathBuf;
 
+// Resolve the native archive's Zstandard references even when no other Rust dependency uses Zstandard.
+use zstd_sys as _;
+
 /// Returns the path of the CUDA 12 PJRT plugin shared library that the build script resolved from
 /// `PJRT_PLUGIN_CUDA_12_LIB`, a download or a source build. In a documentation build, where `DOCS_RS` is set,
 /// this is a non-existent placeholder path and loading it fails.
