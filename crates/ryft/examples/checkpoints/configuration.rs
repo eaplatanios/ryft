@@ -26,16 +26,14 @@ fn example_layer() -> Result<(Array, Array), Box<dyn Error>> {
     Ok((Array::vector(vec![2.0f32, -1.0])?, Array::scalar(0.5f32)?))
 }
 
-/// Saves the example layer as indexed safetensors. A layer this small fits in one file next to the index.
+/// Saves the example layer as indexed safetensors. A layer this small fits in one file, which needs no index.
 fn indexed_safetensors(directory: &Path) -> Result<(), Box<dyn Error>> {
     let format = IndexedSafetensorsFormat::new().with_shard_byte_size(1 << 30);
     let context = Context::new(ParameterizedHandler::new(HostArrayHandler, Arc::new(format)));
-
     let path = directory.join("indexed");
     let layer = example_layer()?;
     context.save(&path, &layer, &SaveOptions::new())?;
-    assert!(path.join("state/model-00001-of-00001.safetensors").is_file());
-    assert!(path.join("state/model.safetensors.index.json").is_file());
+    assert!(path.join("state/model.safetensors").is_file());
     assert_eq!(context.load(&path, layer.parameter_types()?)?, layer);
     Ok(())
 }

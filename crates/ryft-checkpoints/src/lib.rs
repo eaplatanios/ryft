@@ -165,17 +165,18 @@
 //! A [`Path`](std::path::Path), [`PathBuf`](std::path::PathBuf) or string selects
 //! [`LocalFileSystem`](struct@ryft_core::LocalFileSystem). By default, it synchronizes each file before publication.
 //! Use [`LocalFileSystem::with_synchronization`](ryft_core::LocalFileSystem::with_synchronization) to choose a
-//! different policy. On file systems with atomic renames, Ryft writes to a temporary directory and renames it when the
-//! checkpoint is complete (i.e., [`PublicationMode::AtomicRename`]).
+//! different policy. On file systems with atomic renames, Ryft writes to a temporary directory and renames it
+//! when the checkpoint is complete (i.e., [`PublicationMode::Atomic`]).
 //!
 //! With the `object-store` feature, `ObjectStoreFileSystem` can write to S3, GCS, Azure Blob Storage and other stores
 //! supported by [`object_store`](https://docs.rs/object_store). Here Ryft writes directly to the destination and
 //! creates a commit file last ([`PublicationMode::CommitFile`]). Readers recognize both modes even if you override the
 //! writer's default with [`Context::with_publication_mode`].
 //!
-//! With the `hugging-face` feature, `HuggingFaceFileSystem` reads the files of a repository on the
-//! [Hugging Face Hub](https://huggingface.co). For example, open the weights of a published model without downloading
-//! the whole file:
+//! With the `hugging-face` feature, `HuggingFaceFileSystem` reads and writes the files of a repository on the
+//! [Hugging Face Hub](https://huggingface.co). Each save by a single process is one commit. Several processes cannot
+//! save there together. The Hub keeps the files of every commit, even after you delete a checkpoint, so object stores
+//! suit frequent saves better. You can also open the weights of a published model without downloading the whole file:
 //!
 //! ```rust,no_run
 //! # #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
@@ -273,8 +274,14 @@
 //! An [`Importer`] builds a parameterized structure from a checkpoint. You supply a function that turns each decoded
 //! value into a parameter. For released weights, an importer can use [`ArraySpecification`] to map each parameter to
 //! its checkpoint name and [`import_arrays`] to check the decoded arrays as it reads them. The [`codecs`] module
-//! handles packed `NVFP4`, `MXFP8`, and `MXFP4` weights. To write a standalone safetensors file,
-//! use `write_safetensors` or `stream_safetensors`.
+//! handles packed `NVFP4`, `MXFP8`, and `MXFP4` weights.
+//!
+//! # Exporting Models
+//!
+//! Other libraries cannot read a Ryft checkpoint. Use `Context::export` to write the parameters of a model as
+//! safetensors files with the names that they expect, or `Context::export_checkpoint` to convert an existing
+//! checkpoint. Both can upload the result to the Hugging Face Hub as one commit. To write a single safetensors
+//! file without any other files, use `write_safetensors` or `stream_safetensors`.
 //!
 //! [guide]: https://platanios.ai/ryft/
 //! [guide-checkpointing]: https://platanios.ai/ryft/training/checkpointing.html
@@ -298,6 +305,8 @@ pub mod sessions;
 pub mod statistics;
 pub mod synchronization;
 
+#[cfg(feature = "safetensors")]
+pub mod exports;
 #[cfg(feature = "safetensors")]
 pub mod safetensors;
 
@@ -343,6 +352,8 @@ pub use sessions::CheckpointSession;
 pub use statistics::{CheckpointOperation, CheckpointOutcome, CheckpointStatistics};
 pub use synchronization::{AsyncResponse, Cancellation};
 
+#[cfg(feature = "safetensors")]
+pub use exports::ExportOptions;
 #[cfg(feature = "safetensors")]
 pub use safetensors::{
     IndexedSafetensorsCheckpoint, IndexedSafetensorsFormat, SafetensorsCheckpoint, SafetensorsFormat,

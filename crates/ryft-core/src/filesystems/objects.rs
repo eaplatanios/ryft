@@ -1317,4 +1317,15 @@ pub(crate) mod tests {
                 if path == file.to_string() && message == "the file system does not support shared writes",
         ));
     }
+
+    #[test]
+    fn test_object_store_file_system_publication() {
+        let directory = test_object_store_root().join("model");
+        assert!(!directory.filesystem().supports_publications());
+        assert!(matches!(
+            directory.publication(),
+            Err(FileSystemError::Unsupported { path, message })
+                if path == directory.to_string() && message == "the file system cannot publish several files at once",
+        ));
+    }
 }

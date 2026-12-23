@@ -138,6 +138,41 @@ for these blocks again.
 Compressed JSON Lines files provide no random access. The `compression` feature adds a `CompressedJsonLinesDataset` for
 them, which you can use for [streaming](#streaming).
 
+## Writing Files
+
+With the `parquet` feature, a `ParquetWriter` writes the splits of any dataset as Parquet files:
+
+```rust
+use serde::{Deserialize, Serialize};
+
+use ryft_datasets::{FileOptions, IndexedDataset, ParquetDataset, ParquetWriter};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Problem {
+    question: String,
+    answer: i64,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("problems");
+    let problems = [("6 * 7?", 42), ("1 + 1?", 2), ("2 - 5?", -3)];
+    let problems = problems.map(|(question, answer)| Problem { question: question.to_string(), answer });
+    ParquetWriter::new(path.as_path())?
+        .write("train", &problems[..2].to_vec())?
+        .write("test", &problems[2..].to_vec())?
+        .finish()?;
+
+    let test = ParquetDataset::<Problem>::open([path.join("test-00000.parquet")], FileOptions::new())?;
+    assert_eq!(test.get(0)?, problems[2]);
+
+    Ok(())
+}
+```
+
+The files become visible together when you call `finish`. A split continues in another file after about 500 MiB, which
+you can change with `with_file_size`. To write a dataset to the Hugging Face Hub, refer to the next section.
+
 ## Hugging Face Hub
 
 The `hugging-face` feature opens a dataset on the [Hugging Face Hub](https://huggingface.co/datasets) by its name.
@@ -187,6 +222,11 @@ instead of their conversion, pass the result of `HuggingFaceOptions::find_files`
 Private and gated datasets need an access token. Call `with_token_from_environment` on the file system to read it from
 `HF_TOKEN`, or pass it to `with_token`. The Hub also allows more requests with a token, which helps with datasets that
 have thousands of files.
+
+To upload a dataset, use `ParquetWriter::for_repository(repository, "default")` in place of `ParquetWriter::new`.
+The second argument is the name of the configuration. `finish` creates one commit that replaces the files of this
+configuration and updates its entry in the metadata of the dataset card. The rest of the card and all other files
+stay the same. The repository must exist, which you can ensure with `HuggingFaceFileSystem::create_repository`.
 
 ## Shuffling
 

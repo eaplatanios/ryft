@@ -20,6 +20,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use ryft_core::filesystems::local::{LOCK_SUFFIX, PENDING_SUFFIX};
+use ryft_core::filesystems::publications::PUBLICATION_SUFFIX;
 use ryft_core::{FileSystemPath, ParameterPath, Parameterized};
 
 use crate::contexts::CheckpointTransferContext;
@@ -27,7 +28,7 @@ use crate::generations::{cleanup, publish};
 use crate::manifests::sha256_hex;
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::parts::ParameterParts;
-use crate::paths::{COMMIT_SUCCESS_FILE_NAME, TEMPORARY_DIRECTORY_SUFFIX, checkpoint_name, copy_tree, file_size};
+use crate::paths::{COMMIT_SUCCESS_FILE_NAME, checkpoint_name, copy_tree, file_size};
 use crate::saving::{timestamp_nanoseconds, validate_checkpointable_name};
 use crate::statistics::Scope;
 use crate::{
@@ -129,9 +130,7 @@ impl<H> Context<H> {
             let prepared = (|| {
                 let (id, staging) = session_path(&destination, attempt_id)?;
                 if options.overwrite()
-                    || (!in_place
-                        && mode == PublicationMode::AtomicRename
-                        && !destination.filesystem().supports_atomic_renames())
+                    || (mode == PublicationMode::Atomic && !destination.filesystem().supports_atomic_renames())
                 {
                     return Err(CheckpointError::InvalidArgument {
                         message: "a staged save requires a supported publication mode without overwrite".to_string(),
@@ -168,7 +167,7 @@ impl<H> Context<H> {
             // versions of an entry directory or a stale view on one writer.
             let plan = (
                 &id,
-                mode == PublicationMode::AtomicRename,
+                mode == PublicationMode::Atomic,
                 in_place,
                 source.as_ref().map(|source| (source.entries.to_string(), source.digest)),
             );
@@ -595,7 +594,7 @@ impl<'o> CheckpointSession<'o> {
             }
 
             match self.mode {
-                PublicationMode::AtomicRename => {
+                PublicationMode::Atomic => {
                     metadata.with_commit_timestamp_nanoseconds(timestamp_nanoseconds()).write(&data)?;
                     data.rename(destination)?;
                     Ok(destination.clone())
@@ -746,7 +745,7 @@ fn session_path(destination: &FileSystemPath, attempt_id: &str) -> Result<(Strin
         });
     }
     let id = sha256_hex(&Sha256::digest(format!("{name}\0{attempt_id}")).into());
-    let staging = destination.parent().unwrap().join(format!(".ryft-session-{id}{TEMPORARY_DIRECTORY_SUFFIX}"));
+    let staging = destination.parent().unwrap().join(format!(".ryft-session-{id}{PUBLICATION_SUFFIX}"));
     Ok((id, staging))
 }
 

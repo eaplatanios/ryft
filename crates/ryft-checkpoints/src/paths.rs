@@ -11,10 +11,11 @@
 //!
 //! [`PublicationMode`] determines how the writer publishes the checkpoint. The default depends on the file system.
 //!
-//! With [`PublicationMode::AtomicRename`], the writer saves the data in a [temporary sibling
-//! directory](CheckpointDirectory::temporary_path) whose name ends in [`TEMPORARY_DIRECTORY_SUFFIX`]. It writes
-//! [`PersistedCheckpointMetadata`] with a commit timestamp and renames the directory to `checkpoint_42` in one step.
-//! This is the default on local disks.
+//! With [`PublicationMode::Atomic`], the writer saves the data through a [`Publication`](ryft_core::Publication).
+//! It writes [`PersistedCheckpointMetadata`] with a commit timestamp last and makes all files visible in one step.
+//! This is the default on file systems that support it. On local disks the writer fills a
+//! [temporary sibling directory](CheckpointDirectory::temporary_path) whose name ends in [`PUBLICATION_SUFFIX`]
+//! and renames it to `checkpoint_42`. On the Hugging Face Hub it creates one commit.
 //!
 //! With [`PublicationMode::CommitFile`], the writer saves directly into `checkpoint_42`, writes the metadata without
 //! a commit timestamp and creates the empty [`COMMIT_SUCCESS_FILE_NAME`] last. This is the default on object stores,
@@ -37,19 +38,17 @@
 //! partway through the arrays, discovery will skip the incomplete checkpoint.
 
 use std::collections::HashMap;
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use ryft_core::filesystems::publications::PUBLICATION_SUFFIX;
 use ryft_core::filesystems::{is_child_name, read_buffer};
 use ryft_core::{FileSystem, FileSystemError, FileSystemPath, MemoryBudget};
 
 use crate::metadata::CHECKPOINT_METADATA_FILE_NAME;
 use crate::{CheckpointError, CheckpointOperation, Context, PersistedCheckpointMetadata, StepMetadata};
-
-/// Suffix that [`PublicationMode::AtomicRename`] appends to the final directory name while writing a checkpoint.
-pub const TEMPORARY_DIRECTORY_SUFFIX: &str = ".ryft-checkpoint-tmp";
 
 /// Directory for temporary array shards before a format assembles them into the final checkpoint.
 pub(crate) const SHARDS_DIRECTORY_NAME: &str = "_shards";
@@ -64,19 +63,20 @@ pub const COMMIT_SUCCESS_FILE_NAME: &str = "commit_success.txt";
 /// A failed save can leave neither version available.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PublicationMode {
-    /// Write to a temporary sibling directory and atomically rename it to its final name.
-    AtomicRename,
+    /// Collect the files in a [`Publication`](ryft_core::Publication) and make all of them visible in one step,
+    /// such as by renaming a temporary sibling directory.
+    Atomic,
 
     /// Write to the final directory and create the empty [`COMMIT_SUCCESS_FILE_NAME`] last.
     CommitFile,
 }
 
 impl PublicationMode {
-    /// Chooses [`PublicationMode::AtomicRename`] if [`FileSystem::supports_atomic_renames`] returns `true` and
+    /// Chooses [`PublicationMode::Atomic`] if [`FileSystem::supports_publications`] returns `true` and
     /// [`PublicationMode::CommitFile`] otherwise.
     #[inline]
     pub fn for_filesystem(filesystem: &dyn FileSystem) -> Self {
-        if filesystem.supports_atomic_renames() { Self::AtomicRename } else { Self::CommitFile }
+        if filesystem.supports_publications() { Self::Atomic } else { Self::CommitFile }
     }
 }
 
@@ -283,23 +283,22 @@ impl StepNameFormat {
 /// Import this trait to call the functions on any path, for example to check whether a step is ready for readers.
 /// See the [module documentation](self) for how the functions recognize published and unfinished checkpoints.
 pub trait CheckpointDirectory: Sized {
-    /// Returns the temporary sibling directory for [`PublicationMode::AtomicRename`]. Appending
-    /// [`TEMPORARY_DIRECTORY_SUFFIX`] to the last component gives both `root/7/` and `root/7` the same temporary path,
-    /// `root/7.ryft-checkpoint-tmp`.
+    /// Returns the temporary sibling directory that [`PublicationMode::Atomic`] renames. Appending
+    /// [`PUBLICATION_SUFFIX`] to the last component gives both `root/7/` and `root/7` the same temporary path,
+    /// `root/7.ryft-publication`.
     fn temporary_path(&self) -> Self;
 
-    /// Returns `true` if the last path component ends in [`TEMPORARY_DIRECTORY_SUFFIX`]. Only an exact match authorizes
+    /// Returns `true` if the last path component ends in [`PUBLICATION_SUFFIX`]. Only an exact match authorizes
     /// cleanup, even though new saves also reject case variants on case-insensitive storage. [`Self::temporary_paths`]
     /// also finds unfinished steps written directly to their final directories.
     fn has_temporary_suffix(&self) -> bool;
 
     /// Returns `true` if the writer published this checkpoint using either [publication mode](PublicationMode).
     ///
-    /// A missing directory, a name ending in [`TEMPORARY_DIRECTORY_SUFFIX`] or a missing
-    /// [`CHECKPOINT_METADATA_FILE_NAME`] yields `false`. Otherwise, the presence of [`COMMIT_SUCCESS_FILE_NAME`]
-    /// suffices, even if loading the metadata later fails. Without that file, the metadata must parse and contain
-    /// a commit timestamp. A partial metadata write therefore counts as an
-    /// [unfinished save](crate::paths#publication-modes).
+    /// A missing directory, a name ending in [`PUBLICATION_SUFFIX`] or a missing [`CHECKPOINT_METADATA_FILE_NAME`]
+    /// yields `false`. Otherwise, the presence of [`COMMIT_SUCCESS_FILE_NAME`] suffices, even if loading the metadata
+    /// later fails. Without that file, the metadata must parse and contain a commit timestamp. A partial metadata write
+    /// therefore counts as an [unfinished save](crate::paths#publication-modes).
     ///
     /// # Errors
     ///
@@ -309,9 +308,9 @@ pub trait CheckpointDirectory: Sized {
 
     /// Lists directories under this root that may remain after an interrupted save or deletion, sorted by name.
     ///
-    /// The list includes every directory with the [`PublicationMode::AtomicRename`] temporary suffix, regardless of the
-    /// configured prefix. It also includes unfinalized directories whose names match `step_name_format`, such as a step
-    /// awaiting its [`PublicationMode::CommitFile`] marker. An active save can appear in either group.
+    /// The list includes every directory with the suffix [`PUBLICATION_SUFFIX`], regardless of the configured prefix.
+    /// It also includes unfinalized directories whose names match `step_name_format`, such as a step awaiting its
+    /// [`PublicationMode::CommitFile`] marker. An active save can appear in either group.
     ///
     /// # Errors
     ///
@@ -344,21 +343,12 @@ pub trait CheckpointDirectory: Sized {
 
 impl CheckpointDirectory for FileSystemPath {
     fn temporary_path(&self) -> Self {
-        // Strip trailing separators and `.` so that the suffix is appended to the last name.
-        let mut path = self
-            .path()
-            .components()
-            .filter(|component| !matches!(component, Component::CurDir))
-            .collect::<PathBuf>();
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(TEMPORARY_DIRECTORY_SUFFIX);
-        path.set_file_name(name);
-        Self::new(self.filesystem().clone(), path).with_context(self.context())
+        self.with_name_suffix(PUBLICATION_SUFFIX)
     }
 
     #[inline]
     fn has_temporary_suffix(&self) -> bool {
-        self.file_name().is_some_and(|name| name.ends_with(TEMPORARY_DIRECTORY_SUFFIX))
+        self.file_name().is_some_and(|name| name.ends_with(PUBLICATION_SUFFIX))
     }
 
     #[inline]
@@ -626,7 +616,7 @@ mod tests {
 
     #[test]
     fn test_publication_mode_for_filesystem() {
-        assert_eq!(PublicationMode::for_filesystem(&LocalFileSystem), PublicationMode::AtomicRename);
+        assert_eq!(PublicationMode::for_filesystem(&LocalFileSystem), PublicationMode::Atomic);
         #[cfg(feature = "object-store")]
         assert_eq!(
             PublicationMode::for_filesystem(test_object_store_root().filesystem().as_ref()),
@@ -667,7 +657,7 @@ mod tests {
         assert_eq!(plain.parse_name("+42"), None);
         assert_eq!(plain.parse_name(""), None);
         assert_eq!(plain.parse_name("metadata"), None);
-        assert_eq!(plain.parse_name("42.ryft-checkpoint-tmp"), None);
+        assert_eq!(plain.parse_name("42.ryft-publication"), None);
         assert_eq!(plain.parse_name("99999999999999999999999"), None);
 
         let padded = StepNameFormat::new().with_fixed_length(3);
@@ -694,7 +684,7 @@ mod tests {
 
         // Only steps 2 and 10 qualify. Even valid markers cannot make a temporary name, a padded name or root metadata
         // match this format.
-        create_checkpoint(&root, "3.ryft-checkpoint-tmp", true, false);
+        create_checkpoint(&root, "3.ryft-publication", true, false);
         create_checkpoint(&root, "4", false, false);
         root.join("5").create_directory().unwrap();
         create_checkpoint(&root, "007", true, true);
@@ -798,22 +788,16 @@ mod tests {
 
     #[test]
     fn test_checkpoint_directory_temporary_path() {
-        assert_eq!(
-            FileSystemPath::local("root/7").temporary_path(),
-            FileSystemPath::local("root/7.ryft-checkpoint-tmp"),
-        );
-        assert_eq!(
-            FileSystemPath::local("root/7/").temporary_path(),
-            FileSystemPath::local("root/7.ryft-checkpoint-tmp"),
-        );
+        assert_eq!(FileSystemPath::local("root/7").temporary_path(), FileSystemPath::local("root/7.ryft-publication"));
+        assert_eq!(FileSystemPath::local("root/7/").temporary_path(), FileSystemPath::local("root/7.ryft-publication"));
     }
 
     #[test]
     fn test_checkpoint_directory_has_temporary_suffix() {
-        assert!(FileSystemPath::local("root/7.ryft-checkpoint-tmp").has_temporary_suffix());
-        assert!(!FileSystemPath::local("root/7.RYFT-CHECKPOINT-TMP").has_temporary_suffix());
+        assert!(FileSystemPath::local("root/7.ryft-publication").has_temporary_suffix());
+        assert!(!FileSystemPath::local("root/7.RYFT-PUBLICATION").has_temporary_suffix());
         assert!(!FileSystemPath::local("root/7").has_temporary_suffix());
-        assert!(!FileSystemPath::local("root/7.ryft-checkpoint-tmp/item").has_temporary_suffix());
+        assert!(!FileSystemPath::local("root/7.ryft-publication/item").has_temporary_suffix());
     }
 
     #[test]
@@ -828,7 +812,7 @@ mod tests {
 
         // A save interrupted before publication, a temporary directory, and a missing path are all unfinalized.
         assert_eq!(create_checkpoint(&root, "4", false, false).is_checkpoint_finalized(), Ok(false));
-        assert_eq!(create_checkpoint(&root, "5.ryft-checkpoint-tmp", true, true).is_checkpoint_finalized(), Ok(false));
+        assert_eq!(create_checkpoint(&root, "5.ryft-publication", true, true).is_checkpoint_finalized(), Ok(false));
         assert_eq!(root.join("6").is_checkpoint_finalized(), Ok(false));
 
         // Without a commit file, the reader must be able to parse the metadata to find a commit timestamp.
@@ -850,11 +834,11 @@ mod tests {
         let root = FileSystemPath::from(directory.path());
         let format = StepNameFormat::new().with_prefix("step");
         create_checkpoint(&root, "step_1", true, false);
-        let renaming = create_checkpoint(&root, "1.ryft-checkpoint-tmp", true, false);
+        let renaming = create_checkpoint(&root, "1.ryft-publication", true, false);
         let uncommitted = create_checkpoint(&root, "step_2", false, false);
         let empty = root.join("step_10");
         empty.create_directory().unwrap();
-        root.join("4.ryft-checkpoint-tmp").write(b"").unwrap();
+        root.join("4.ryft-publication").write(b"").unwrap();
         create_checkpoint(&root, "3", false, false);
 
         // Temporary suffixes apply to every prefix. Unpublished steps follow the format and sort by name.
@@ -909,7 +893,7 @@ mod tests {
         let root = FileSystemPath::from(directory.path());
         let format = StepNameFormat::new();
         let finalized = create_checkpoint(&root, "1", false, true);
-        create_checkpoint(&root, "2.ryft-checkpoint-tmp", true, false);
+        create_checkpoint(&root, "2.ryft-publication", true, false);
         create_checkpoint(&root, "3", false, false);
 
         assert_eq!(root.cleanup_temporary_paths(&format), Ok(()));

@@ -1694,8 +1694,8 @@ mod tests {
             empty_array
                 .logical_element_ranges(&[ArraySliceAxis::new(0, 0, 1), ArraySliceAxis::new(0, 3, 1)])
                 .unwrap()
-                .collect::<Vec<_>>(),
-            vec![],
+                .count(),
+            0,
         );
 
         let contiguous = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [3, 4])).unwrap();
@@ -1703,8 +1703,8 @@ mod tests {
             contiguous
                 .logical_element_ranges(&[ArraySliceAxis::new(3, 0, 1), ArraySliceAxis::new(1, 2, 1)])
                 .unwrap()
-                .collect::<Vec<_>>(),
-            vec![],
+                .count(),
+            0,
         );
         assert!(matches!(
             contiguous.logical_element_ranges(&[ArraySliceAxis::new(4, 0, 1), ArraySliceAxis::new(0, 4, 1)]),

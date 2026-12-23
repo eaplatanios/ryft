@@ -9,8 +9,8 @@
 //! A [`Dataset`] is a source of examples of any type. [`Dataset::iterate`] reads the examples of one shard in sequence,
 //! starting at the beginning or at a saved position. An [`IndexedDataset`] also has a known length and can load the
 //! example at any index. Vectors and slices of examples are datasets, and so are JSON Lines, Parquet, and Arrow
-//! [files](#reading-files). To read examples from elsewhere, [implement the traits](datasets#implementing-a-dataset)
-//! for your own type.
+//! [files](#reading-and-writing-files). To read examples from elsewhere,
+//! [implement the traits](datasets#implementing-a-dataset) for your own type.
 //!
 //! # Example
 //!
@@ -64,15 +64,16 @@
 //! input. A shuffled dataset can only be read in sequence, even if its input has random access. Use an [`Order`] to
 //! shuffle such an input.
 //!
-//! # Reading Files
+//! # Reading and Writing Files
 //!
 //! A [`JsonLinesDataset`] provides random access to the lines of JSON Lines files. The `parquet` feature adds
 //! `ParquetDataset` for Parquet files and `ArrowDataset` for directories that the `datasets` library of Hugging Face
 //! saved. All of them decode each example into a type that implements `serde::Deserialize`. The files can be on a local
 //! disk or, with the `object-store` feature, on S3 and similar services. The `hugging-face` feature adds
 //! `HuggingFaceDataset`, which opens one split of a dataset on the Hugging Face Hub by its name. The `compression`
-//! feature adds `CompressedJsonLinesDataset` for compressed files, which can only be read in sequence. Refer to the
-//! documentation of the [`files`] module for more information.
+//! feature adds `CompressedJsonLinesDataset` for compressed files, which can only be read in sequence. With `parquet`,
+//! a `ParquetWriter` writes the splits of a dataset to a directory or to the Hub. Refer to the documentation of the
+//! [`files`] module for more information.
 //!
 //! # Shuffling
 //!
@@ -146,7 +147,7 @@ pub use statistics::ExampleStatistics;
 pub use streams::{StreamLoader, StreamLoaderState, StreamStep};
 
 #[cfg(feature = "parquet")]
-pub use files::{ArrowDataset, ParquetDataset};
+pub use files::{ArrowDataset, ParquetDataset, ParquetWriter};
 #[cfg(feature = "compression")]
 pub use files::{CompressedJsonLinesDataset, CompressedJsonLinesIterator};
 #[cfg(feature = "hugging-face")]

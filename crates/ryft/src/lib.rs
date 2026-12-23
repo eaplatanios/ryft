@@ -18,8 +18,12 @@
 //! With `xla`, you can save and restore device arrays directly. The `zarr` feature enables `checkpoints` and adds
 //! Zarr support. Enable `zstd` to compress Zarr chunks with Zstandard. The `object-store` feature exposes
 //! `ryft::ObjectStoreFileSystem`, which stores files and checkpoints in object stores such as S3. The `hugging-face`
-//! feature exposes `ryft::HuggingFaceFileSystem`, which reads models and datasets on the Hugging Face Hub. Neither of
-//! them enables `checkpoints`.
+//! feature exposes `ryft::HuggingFaceFileSystem`, which reads and writes models and datasets on the Hugging Face Hub.
+//! Neither of them enables `checkpoints`.
+//!
+//! The `datasets` feature exposes `ryft::datasets`, which shuffles, packs and loads training examples. It reads JSON
+//! Lines, Parquet and Arrow files. With `hugging-face`, it also opens datasets on the Hugging Face Hub by their names.
+//! With `xla`, it places batches on devices, and with `checkpoints`, it saves the position of a loader.
 //!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
@@ -46,6 +50,9 @@ pub use ryft_macros::*;
 
 #[cfg(feature = "checkpoints")]
 pub use ryft_checkpoints::{self as checkpoints, Checkpointable};
+
+#[cfg(feature = "datasets")]
+pub use ryft_datasets as datasets;
 
 #[cfg(feature = "optimizers")]
 pub use ryft_optimizers as optimizers;

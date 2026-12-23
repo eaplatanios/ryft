@@ -5,6 +5,7 @@ use std::sync::Arc;
 use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
 
 use ryft_core::{FileSystemError, FileSystemPath, HuggingFaceFileSystem};
 
@@ -487,6 +488,126 @@ fn matching_files<'o>(pattern: &str, files: &[&'o str]) -> Result<Vec<&'o str>, 
         .collect())
 }
 
+/// Returns the text of a dataset card after changing its metadata, so that the `configuration` consists of the given
+/// splits. Each split has a name and a pattern that matches its files. `metadata` is the current metadata in `card`.
+pub(super) fn update_card(
+    card: &str,
+    mut metadata: Map<String, Value>,
+    configuration: &str,
+    splits: Vec<(&str, String)>,
+) -> Result<String, DatasetError> {
+    let error = |message: &str| FileSystemError::InvalidFile {
+        path: "README.md".to_string(),
+        message: format!("cannot change the metadata: {message}"),
+    };
+
+    // Other settings of the configuration remain, but its patterns are relative to the root of the repository.
+    let mut configurations = match metadata.remove("configs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(configurations)) => configurations,
+        Some(_) => return Err(error("`configs` is not a list").into()),
+    };
+
+    let index = configurations.iter().position(|other| other["config_name"] == configuration).unwrap_or_else(|| {
+        configurations.push(json!({ "config_name": configuration }));
+        configurations.len() - 1
+    });
+
+    let files = splits.iter().map(|(split, pattern)| json!({ "path": pattern, "split": split })).collect::<Vec<_>>();
+
+    if let Some(entry) = configurations[index].as_object_mut() {
+        entry.remove("data_dir");
+        entry.insert("data_files".to_string(), files.into());
+    }
+
+    // This entry has the sizes and columns of the old files. Loading the dataset in Python would check them.
+    let is_outdated = |info: &Value| info["config_name"].as_str().unwrap_or("default") == configuration;
+    let info = match metadata.remove("dataset_info") {
+        Some(Value::Array(mut infos)) => {
+            infos.retain(|info| !is_outdated(info));
+            (!infos.is_empty()).then_some(Value::Array(infos))
+        }
+        info => info.filter(|info| !is_outdated(info)),
+    };
+
+    // The metadata is between the first two lines that consist of three dashes.
+    let mut lines = card.split_inclusive('\n').collect::<Vec<_>>();
+    if lines.first().is_none_or(|line| line.trim_end() != "---") {
+        lines.splice(0..0, ["---\n", "---\n"]);
+    }
+    let end = lines
+        .iter()
+        .skip(1)
+        .position(|line| line.trim_end() == "---")
+        .ok_or_else(|| error("it has no end"))?;
+    let mut entries = lines[1..=end].iter().map(|line| line.to_string()).collect::<Vec<_>>();
+    let text = lines[end + 1..].concat();
+
+    let mut changed = vec![("configs", Some(Value::Array(configurations)))];
+    if entries.iter().any(|line| line.starts_with("dataset_info:")) {
+        changed.push(("dataset_info", info));
+    }
+    for (key, value) in changed {
+        // An entry ends before the next line that is not indented. The elements of a list do not need an indentation.
+        let is_part = |line: &&String| line.trim().is_empty() || line.starts_with([' ', '\t', '-', '#']);
+        let start = entries.iter().position(|line| line.strip_prefix(key).is_some_and(|rest| rest.starts_with(':')));
+        let start = start.unwrap_or(entries.len());
+        let length = entries[start..].iter().skip(1).take_while(is_part).count() + 1;
+        let mut rendered = Vec::new();
+        if let Some(value) = value {
+            render_yaml(key, &value, 0, &mut rendered);
+        }
+        entries.splice(start..(start + length).min(entries.len()), rendered);
+    }
+
+    Ok(format!("---\n{}{text}", entries.concat()))
+}
+
+/// Appends the YAML lines for the entry `key` of a mapping to `lines`, indented by `indentation` spaces.
+fn render_yaml(key: &str, value: &Value, indentation: usize, lines: &mut Vec<String>) {
+    let spaces = " ".repeat(indentation);
+    let key = render_yaml_scalar(&key.into());
+    match value {
+        Value::Object(entries) if !entries.is_empty() => {
+            lines.push(format!("{spaces}{key}:\n"));
+            entries.iter().for_each(|(key, value)| render_yaml(key, value, indentation + 2, lines));
+        }
+        Value::Array(elements) if !elements.is_empty() => {
+            lines.push(format!("{spaces}{key}:\n"));
+            for element in elements {
+                // The first entry of a mapping is on the same line as the dash.
+                let start = lines.len();
+                match element {
+                    Value::Object(entries) if !entries.is_empty() => {
+                        entries.iter().for_each(|(key, value)| render_yaml(key, value, indentation + 2, lines));
+                        lines[start].replace_range(indentation..indentation + 2, "- ");
+                    }
+                    element => lines.push(format!("{spaces}- {}\n", render_yaml_scalar(element))),
+                }
+            }
+        }
+        value => lines.push(format!("{spaces}{key}: {}\n", render_yaml_scalar(value))),
+    }
+}
+
+/// Returns `value` on one line of YAML. Everything that JSON allows is also valid in YAML, so this only leaves out the
+/// quotation marks of strings that do not need them.
+fn render_yaml_scalar(value: &Value) -> String {
+    // YAML 1.1 reads these words as other types.
+    const RESERVED_WORDS: [&str; 9] = ["true", "false", "yes", "no", "on", "off", "null", "y", "n"];
+
+    match value {
+        Value::String(text)
+            if text.starts_with(|character: char| character.is_ascii_alphabetic())
+                && text.chars().all(|character| character.is_ascii_alphanumeric() || "_-./*".contains(character))
+                && !RESERVED_WORDS.iter().any(|word| word.eq_ignore_ascii_case(text)) =>
+        {
+            text.clone()
+        }
+        value => value.to_string(),
+    }
+}
+
 /// Returns the error for a configuration or split that does not exist in `parent`.
 fn unknown_name_error<'n>(
     parent: &str,
@@ -503,21 +624,25 @@ fn unknown_name_error<'n>(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
     use std::thread;
 
     use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use indoc::indoc;
     use parquet::arrow::ArrowWriter;
     use pretty_assertions::assert_eq;
-    use serde_json::{Value, json};
+    use serde::Serialize;
 
+    use crate::files::ParquetWriter;
     use crate::files::tests::collect;
 
     use super::*;
 
-    #[derive(Debug, PartialEq, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct Example {
         text: String,
     }
@@ -546,6 +671,7 @@ mod tests {
     ) -> (HuggingFaceFileSystem, Arc<Mutex<Vec<String>>>) {
         let mut responses = HashMap::new();
         responses.insert("/parquet".to_string(), b"{}".to_vec());
+        responses.insert("/api/datasets/team/data/preupload/main".to_string(), br#"{"files":[]}"#.to_vec());
         for (revision, commit, card, files) in
             [("main", "original", card, files), ("refs%2Fconvert%2Fparquet", "converted", Value::Null, converted)]
         {
@@ -560,6 +686,26 @@ mod tests {
             }
         }
 
+        // Another commit replaces the files of the original one.
+        let commit = |responses: &mut HashMap<String, Vec<u8>>, body: &[u8]| {
+            let listing = "/api/datasets/team/data/tree/original";
+            let mut entries = serde_json::from_slice::<Vec<Value>>(&responses[listing]).unwrap();
+            for line in body.split(|byte| *byte == b'\n').skip(1).filter(|line| !line.is_empty()) {
+                let line = serde_json::from_slice::<Value>(line).unwrap();
+                let path = line["value"]["path"].as_str().unwrap();
+                entries.retain(|entry| entry["path"] != path);
+                if line["key"] == "file" {
+                    let contents = STANDARD.decode(line["value"]["content"].as_str().unwrap()).unwrap();
+                    entries.push(json!({ "type": "file", "path": path, "size": contents.len() }));
+                    responses.insert(format!("/datasets/team/data/resolve/published/{path}"), contents);
+                }
+            }
+            for (path, value) in [("revision", json!({ "sha": "published" })), ("tree", json!(entries))] {
+                responses.insert(format!("/api/datasets/team/data/{path}/published"), value.to_string().into_bytes());
+            }
+            br#"{"commitOid":"published"}"#.to_vec()
+        };
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -567,11 +713,19 @@ mod tests {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let mut reader = BufReader::new(&stream);
+                let lines = reader.by_ref().lines().map_while(Result::ok);
                 let lines = lines.take_while(|line| !line.is_empty()).collect::<Vec<_>>();
                 let Some(target) = lines.first().and_then(|line| line.split(' ').nth(1)) else { continue };
                 let path = target.split('?').next().unwrap();
                 log.lock().unwrap().push(path.to_string());
+                let length = lines.iter().find_map(|line| line.strip_prefix("content-length: "));
+                let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
+                reader.read_exact(&mut body).unwrap();
+                if path.ends_with("/commit/main") {
+                    let response = commit(&mut responses, &body);
+                    responses.insert(path.to_string(), response);
+                }
                 let mut body = responses[path].as_slice();
                 let mut status = "200 OK";
                 if let Some(range) = lines.iter().find_map(|line| line.strip_prefix("range: bytes=")) {
@@ -693,6 +847,49 @@ mod tests {
         let options = options.with_partial_conversion(true);
         let dataset = HuggingFaceDataset::<Example>::open(repository, options).unwrap();
         assert_eq!(collect(&dataset), [example("c")]);
+    }
+
+    #[test]
+    fn test_parquet_writer_for_repository() {
+        let card = b"---\nlicense: mit\n---\n# Numbers\n".to_vec();
+        let files = vec![("README.md", card), ("data/old.parquet", Vec::new()), ("other/file", Vec::new())];
+        let (repository, _) = test_repository(json!({ "license": "mit" }), files, Vec::new());
+        let (train, test) = (["a", "b"].map(example).to_vec(), vec![example("c")]);
+        let writer = ParquetWriter::for_repository(repository.clone(), "default").unwrap();
+        writer.write("train", &train).unwrap().write("test", &test).unwrap().finish().unwrap();
+        assert_eq!(repository.commit(), Ok("published".to_string()));
+        assert_eq!(
+            repository.files().unwrap(),
+            ["README.md", "data/test-00000.parquet", "data/train-00000.parquet", "other/file"],
+        );
+        let path = FileSystemPath::new(Arc::new(repository.clone()), "README.md");
+        assert_eq!(
+            String::from_utf8(path.read().unwrap()).unwrap(),
+            indoc! {"
+                ---
+                license: mit
+                configs:
+                - config_name: default
+                  data_files:
+                  - path: data/train-*.parquet
+                    split: train
+                  - path: data/test-*.parquet
+                    split: test
+                ---
+                # Numbers
+            "},
+        );
+        for (split, examples) in [("train", train), ("test", test)] {
+            let options = HuggingFaceOptions::new("default", split);
+            let dataset = HuggingFaceDataset::<Example>::open(repository.clone(), options).unwrap();
+            assert_eq!(collect(&dataset), examples);
+        }
+
+        for name in ["", "data", "..", "a/b"] {
+            let message = format!("`{name}` is not a valid name for a configuration");
+            let error = DatasetError::InvalidArgument { message };
+            assert_eq!(ParquetWriter::for_repository(repository.clone(), name).err(), Some(error));
+        }
     }
 
     #[test]
@@ -821,5 +1018,83 @@ mod tests {
         assert_eq!(matching_files("__*/*", &files).unwrap(), ["__a/b"]);
         assert_eq!(matching_files("a/.*", &files).unwrap(), ["a/.b"]);
         assert_eq!(matching_files("*/config.json", &files).unwrap(), ["a/config.json"]);
+    }
+
+    #[test]
+    fn test_update_card() {
+        let card = indoc! {"
+            ---
+            # Keep this comment.
+            configs:
+              - config_name: main
+                data_dir: old
+                default: true
+
+              - config_name: 'on'
+                data_files: ['*.csv', \"a b\"]
+            dataset_info:
+            - config_name: main
+              features: []
+            tags: [a, b]
+            ---
+            ---
+            # Title
+        "};
+        let metadata = json!({
+            "configs": [
+                { "config_name": "main", "data_dir": "old", "default": true },
+                { "config_name": "on", "data_files": ["*.csv", "a b"], "features": {} },
+            ],
+            "dataset_info": [{ "config_name": "main", "features": [] }],
+            "tags": ["a", "b"],
+        });
+        let Value::Object(metadata) = metadata else { unreachable!() };
+        let splits = || vec![("train", "main/train-*.parquet".to_string())];
+        assert_eq!(
+            update_card(card, metadata.clone(), "main", splits()).unwrap(),
+            indoc! {r#"
+                ---
+                # Keep this comment.
+                configs:
+                - config_name: main
+                  data_files:
+                  - path: main/train-*.parquet
+                    split: train
+                  default: true
+                - config_name: "on"
+                  data_files:
+                  - "*.csv"
+                  - "a b"
+                  features: {}
+                tags: [a, b]
+                ---
+                ---
+                # Title
+            "#},
+        );
+
+        // The first configuration of a repository without a card.
+        assert_eq!(
+            update_card("", Map::new(), "main", splits()).unwrap(),
+            indoc! {"
+                ---
+                configs:
+                - config_name: main
+                  data_files:
+                  - path: main/train-*.parquet
+                    split: train
+                ---
+            "},
+        );
+
+        let error = |message: &str| {
+            Err(DatasetError::FileSystem(FileSystemError::InvalidFile {
+                path: "README.md".to_string(),
+                message: format!("cannot change the metadata: {message}"),
+            }))
+        };
+        assert_eq!(update_card("---\n", metadata, "main", splits()), error("it has no end"));
+        let metadata = Map::from_iter([("configs".to_string(), json!("main"))]);
+        assert_eq!(update_card(card, metadata, "main", splits()), error("`configs` is not a list"));
     }
 }

@@ -44,6 +44,7 @@ include = [
 ryft-checkpoints = { path = "crates/ryft-checkpoints", version = "0.0.1", default-features = false }
 ryft-core = { path = "crates/ryft-core", version = "0.0.4", default-features = false }
 ryft-cuda = { path = "crates/ryft-cuda", version = "0.0.1", default-features = false }
+ryft-datasets = { path = "crates/ryft-datasets", version = "0.0.1", default-features = false }
 ryft-kernels = { path = "crates/ryft-kernels", version = "0.0.2", default-features = false }
 ryft-macros = { path = "crates/ryft-macros", version = "0.0.4", default-features = false }
 ryft-mlir = { path = "crates/ryft-mlir", version = "0.0.4", default-features = false }
@@ -60,6 +61,7 @@ arrow-array = { version = "60.2.0", default-features = false }
 arrow-buffer = { version = "60.2.0", default-features = false }
 arrow-ipc = { version = "60.2.0", default-features = false, features = ["lz4", "zstd"] }
 arrow-schema = { version = "60.2.0", default-features = false }
+base64 = "0.23.1"
 bindgen = "0.73.2"
 bytes = "1.12.2"
 convert_case = "0.12.0"
@@ -74,6 +76,7 @@ getrandom = "0.4.1"
 glob = "0.3.2"
 half = "2.7.1"
 hex = "0.4.3"
+hf-xet = { version = "1.8.2", default-features = false, features = ["rustls-tls"] }
 hmac = "0.13.0"
 indexmap = "2.13.0"
 indoc = "2.0.8"
@@ -103,6 +106,7 @@ reqwest = "0.13.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_arrow = { version = "0.15.1", features = ["arrow-60"] }
 serde_json = "1.0.157"
+sha1 = "0.11.0"
 sha2 = "0.11.3"
 # During development/debugging of our macros it may be useful to add the `extra-traits` feature to aid with debugging.
 # However, it should generally be disabled for releases in order to speed up compile times. Currently though, we have
