@@ -95,6 +95,19 @@ impl Order {
         };
         Ok(EpochOrder { len, state })
     }
+
+    /// Returns a number that identifies this order, including its seed. It is the same on every platform.
+    /// Use it in the [`BatchPlanner::fingerprint`](crate::BatchPlanner::fingerprint) of your own planner.
+    pub fn fingerprint(&self) -> u64 {
+        match self {
+            Self::Sequential => fingerprint([0]),
+            Self::Shuffled { seed } => fingerprint([1, *seed]),
+            Self::BlockShuffled { seed, block_lengths, window_block_count } => {
+                let settings = [2, *seed, *window_block_count as u64];
+                fingerprint(settings.into_iter().chain(block_lengths.iter().map(|length| *length as u64)))
+            }
+        }
+    }
 }
 
 /// Order of the examples in one epoch. Call [`Order::epoch`] to create it.
@@ -295,6 +308,12 @@ impl Permutation {
     }
 }
 
+/// Combines `values` into one number that depends on all of them and on their order. Saved training states rely on the
+/// results, so changing them breaks resuming.
+pub(crate) fn fingerprint<V: IntoIterator<Item = u64>>(values: V) -> u64 {
+    values.into_iter().fold(0, derive_key)
+}
+
 /// Derives a key from `key` for the purpose or step that `index` identifies. The results for different indices are
 /// unrelated to each other.
 fn derive_key(key: u64, index: u64) -> u64 {
@@ -362,6 +381,24 @@ mod tests {
             Err(DatasetError::InvalidArgument { message })
                 if message == "a shuffling window must have at least one block",
         ));
+    }
+
+    #[test]
+    fn test_order_fingerprint() {
+        let block_shuffled = |seed, block_lengths: &[usize], window_block_count| {
+            Order::BlockShuffled { seed, block_lengths: block_lengths.into(), window_block_count }.fingerprint()
+        };
+
+        // Compare the exact results, because a changed fingerprint breaks saved states.
+        assert_eq!(Order::Sequential.fingerprint(), 0xa706dd2f4d197e6f);
+        assert_eq!(Order::Shuffled { seed: 42 }.fingerprint(), 0x2718a7aabc33db07);
+        assert_eq!(block_shuffled(42, &[3, 1], 2), 0x090352ddaac117ff);
+
+        // Every setting changes the fingerprint.
+        assert_ne!(Order::Shuffled { seed: 43 }.fingerprint(), Order::Shuffled { seed: 42 }.fingerprint());
+        assert_ne!(block_shuffled(43, &[3, 1], 2), block_shuffled(42, &[3, 1], 2));
+        assert_ne!(block_shuffled(42, &[1, 3], 2), block_shuffled(42, &[3, 1], 2));
+        assert_ne!(block_shuffled(42, &[3, 1], 1), block_shuffled(42, &[3, 1], 2));
     }
 
     #[test]
