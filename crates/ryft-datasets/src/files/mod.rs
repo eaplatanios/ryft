@@ -109,8 +109,9 @@ pub struct FileOptions {
     /// File that stores the blocks of the dataset, if any.
     index_path: Option<FileSystemPath>,
 
-    /// Version of the files, if it is known. An index only applies to the version that it was created from.
-    version: Option<String>,
+    /// Key that identifies the contents of the files, if it is known. An index only applies to the key that it was
+    /// created with.
+    key: Option<String>,
 
     /// Smallest number of bytes in a block that does not end early.
     block_size: u64,
@@ -127,7 +128,7 @@ impl FileOptions {
     pub fn new() -> Self {
         Self {
             index_path: None,
-            version: None,
+            key: None,
             block_size: DEFAULT_BLOCK_SIZE,
             cache_size: DEFAULT_CACHE_SIZE,
             worker_count: DEFAULT_WORKER_COUNT,
@@ -270,9 +271,8 @@ impl<F: FileFormat> BlockReader<F> {
             None => format.find_blocks(&files, &options)?,
             Some(path) => {
                 let sizes = files.iter().map(|file| (file.path.to_string(), file.size)).collect::<Vec<_>>();
-                let settings =
-                    serde_json::to_string(&(format.description(), &options.version, options.block_size, sizes))
-                        .map_err(DatasetError::custom)?;
+                let settings = serde_json::to_string(&(format.description(), &options.key, options.block_size, sizes))
+                    .map_err(DatasetError::custom)?;
                 let header = format!("{INDEX_PREFIX}1,\"settings\":{settings}}}\n");
                 load_or_compute_file(
                     path,

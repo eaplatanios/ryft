@@ -37,9 +37,11 @@
 //!
 //! # Requests
 //!
-//! Each range of a file takes one request. The first read of a file takes another one to find the address of its
-//! contents, which later reads use until it expires. [`FileSystem::read_ranges_into`] combines adjacent ranges and
-//! issues up to eight requests at once. Use [`HuggingFaceFileSystem::with_concurrency`] to change this limit.
+//! Each range of up to 16 MiB takes one request, and larger ranges are split into parts of that size. The first
+//! read of a file takes another request to find the address of its contents, which later reads use until it expires.
+//! [`FileSystem::read_ranges_into`] combines adjacent ranges. Every read issues up to eight requests at once, which
+//! makes large files much faster to read than a single request does. Use [`HuggingFaceFileSystem::with_concurrency`]
+//! to change this limit.
 //!
 //! The Hub limits the number of requests in each window of five minutes. If it rejects one for this reason, the file
 //! system waits until the next window begins. It also retries after lost connections and temporary server errors, and
@@ -52,6 +54,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fmt::{Debug, Formatter};
+use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -82,6 +85,9 @@ const CONVERSION_REVISION: &str = "refs/convert/parquet";
 
 /// Number of file addresses to remember. Each one takes about 1 KiB.
 const ADDRESS_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(16 << 10).unwrap();
+
+/// Largest number of bytes to request at once.
+const PART_SIZE: usize = 16 << 20;
 
 /// Number of failures in a row after which an operation gives up.
 const MAXIMUM_ATTEMPT_COUNT: u32 = 5;
@@ -128,6 +134,9 @@ pub struct HuggingFaceFileSystem {
 
     /// Total size of the gaps a path can include in a single gather.
     maximum_extra_read_bytes: usize,
+
+    /// Largest number of bytes to request at once.
+    part_size: usize,
 
     /// Delay before the second attempt of a request.
     retry_delay: Duration,
@@ -180,6 +189,7 @@ impl HuggingFaceFileSystem {
             token: None,
             concurrency: 8,
             maximum_extra_read_bytes: 0,
+            part_size: PART_SIZE,
             retry_delay: RETRY_DELAY,
             snapshot: Arc::default(),
             runtime,
@@ -241,8 +251,7 @@ impl HuggingFaceFileSystem {
         Ok(self)
     }
 
-    /// Limits the number of concurrent requests in [`FileSystem::read_ranges_into`]. The limit applies separately to
-    /// each call and defaults to eight. Zero also selects one.
+    /// Limits the number of concurrent requests of each read. The default is eight. Zero has the same effect as one.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency.max(1);
         self
@@ -398,13 +407,6 @@ impl HuggingFaceFileSystem {
         buffer: &mut [u8],
         context: &TransferContext,
     ) -> Result<(), FileSystemError> {
-        context.validate_not_canceled()?;
-        let end = buffer_range(path, offset, buffer.len())?.end;
-        if end > file.size {
-            let message = format!("byte range {offset}..{end} exceeds the file size of {} bytes", file.size);
-            return Err(io_error(path, message));
-        }
-
         let mut attempt = 0;
         let mut written = 0;
         while written < buffer.len() {
@@ -677,8 +679,8 @@ impl FileSystem for HuggingFaceFileSystem {
         buffer: &mut [u8],
         context: &TransferContext,
     ) -> Result<(), FileSystemError> {
-        let file = self.file(path)?;
-        self.runtime.block_on(self.read_into(path, &file, offset, buffer, context))
+        let range = buffer_range(path, offset, buffer.len())?;
+        self.read_ranges_into(path, &mut iter::once(range), buffer, context)
     }
 
     fn read_ranges_into(
@@ -688,10 +690,21 @@ impl FileSystem for HuggingFaceFileSystem {
         buffer: &mut [u8],
         context: &TransferContext,
     ) -> Result<(), FileSystemError> {
+        context.validate_not_canceled()?;
         let file = self.file(path)?;
-        let requests = stream::iter(read_ranges(path, ranges, buffer))
-            .try_for_each_concurrent(self.concurrency, |(range, bytes)| {
-                self.read_into(path, &file, range.start, bytes, context)
+        let ranges = read_ranges(path, ranges, buffer).map(|range| {
+            let (range, bytes) = range?;
+            if range.end > file.size {
+                let message = format!("byte range {:?} exceeds the file size of {} bytes", range, file.size);
+                return Err(io_error(path, message));
+            }
+
+            let offsets = (range.start..).step_by(self.part_size);
+            Ok(stream::iter(offsets.zip(bytes.chunks_mut(self.part_size)).map(Ok)))
+        });
+        let requests =
+            stream::iter(ranges).try_flatten().try_for_each_concurrent(self.concurrency, |(offset, bytes)| {
+                self.read_into(path, &file, offset, bytes, context)
             });
         self.runtime.block_on(requests)
     }
@@ -1344,6 +1357,17 @@ mod tests {
         });
         let path = Path::new("data/a b%.jsonl");
         assert_eq!(filesystem.read_range_into(path, 0, &mut [0; 4], &context), Err(FileSystemError::Canceled));
+    }
+
+    #[test]
+    fn test_hugging_face_file_system_read_range_parts() {
+        let (mut filesystem, _, downloads) = test_hub(download);
+        filesystem.part_size = 4;
+        let path = FileSystemPath::new(Arc::new(filesystem), "data/a b%.jsonl");
+        assert_eq!(path.read_range(1..10), Ok(b"123456789".to_vec()));
+        let mut ranges = downloads.take_requests().iter().map(|request| request.range).collect::<Vec<_>>();
+        ranges.sort();
+        assert_eq!(ranges, [Some((1, 4)), Some((5, 8)), Some((9, 9))]);
     }
 
     #[test]

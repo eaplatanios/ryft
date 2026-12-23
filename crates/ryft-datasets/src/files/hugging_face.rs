@@ -169,7 +169,7 @@ impl<T: DeserializeOwned> HuggingFaceDataset<T> {
             (conversion, files)
         };
 
-        file_options.version = Some(key.clone());
+        file_options.key = Some(key.clone());
         let root = FileSystemPath::new(Arc::new(repository), "");
         let paths = files.iter().map(|file| root.join(file));
         let examples = if open_json_lines {

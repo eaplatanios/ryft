@@ -2542,9 +2542,9 @@ group = "host"
 check = "run"
 
 [[cases]]
-id = "datasets-mixing-datasets"
+id = "datasets-mixing"
 owner = "ryft-datasets"
-markdown = { path = "crates/ryft-datasets/README.md", heading = "Mixing Datasets", index = 1 }
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Mixing", index = 1 }
 dependencies = "datasets-tempfile"
 group = "host"
 check = "run"
