@@ -103,7 +103,7 @@ use crate::programs::references::transforms::{
 };
 use crate::programs::references::types::ReferenceType;
 use crate::programs::references::values::ReferenceId;
-use crate::programs::regions::{InputRegionProvenance, Region, RegionId, RegionRef, RegionRole};
+use crate::programs::regions::{InputRegionProvenance, Region, RegionDataFlow, RegionId, RegionRef, RegionRole};
 use crate::programs::transforms::{Transform, TransformArtifact};
 use crate::programs::types::{Type, TypeError, Typed};
 use crate::programs::values::{Value, ValueId};
@@ -1236,12 +1236,15 @@ where
 /// touches (i.e., its _state predecessors_) and that the replayed instructions have no other effects.
 ///
 /// An instruction is _recomputable_ when copying it into a recomputation cannot duplicate or reorder an observable
-/// effect: it is either pure, or it belongs to tracked lifecycles, touches no other root, and has no effects beyond
-/// ordered reference state. Recomputing an access of an untracked root (e.g., a reference-typed input) could observe
-/// changed state, and an ordered instruction that touches no tracked root (e.g., a print, an opaque stateful operation,
-/// or an operation whose attached regions allocate and consume references entirely inside them) is not a tracked
-/// lifecycle, so neither is ever recomputable. Deferred work is never recomputable either, because recomputing
-/// it would repeat its transformation obligation.
+/// effect. This holds for pure instructions and for instructions whose only effects are on tracked roots. Recomputing
+/// an access of an untracked root (e.g., a reference-typed input) could observe changed state. Recomputing deferred
+/// work would repeat its transformation obligation.
+///
+/// An operation with [atomic data flow](RegionDataFlow::Atomic) can also recreate the private state of its single
+/// computation region when only values cross the operation boundary and the region returns no outputs (e.g., a
+/// kernel call). Its only effects must be accesses to or allocations of references confined to that region. Both
+/// kinds of stateful replay exclude nested transformation rules and atomic accumulations in computation regions.
+/// Executing a rule can have additional effects, and the order of atomic updates can change the result.
 ///
 /// Transposition uses these facts to replay the primal lifecycles that a transposed linear program recomputes, and
 /// [`Program::without_unobserved_local_references`] uses them to remove lifecycles that nothing observes. They are
@@ -1383,6 +1386,55 @@ impl ReferenceAnalysis {
                 && is_selected(root)
         };
 
+        let mut replayable_bodies = BTreeMap::new();
+        let mut can_replay_regions = |index: usize, tracked: bool| -> Result<bool, ProgramError> {
+            let instruction = &region.instructions()[index];
+            let operation = instruction.operation();
+
+            // Outside a tracked lifecycle, only a call that owns its private state can recreate it on replay.
+            if !tracked {
+                let [body] = instruction.regions() else { return Ok(false) };
+                if operation.region_role(0) != Some(RegionRole::Computation)
+                    || !matches!(operation.region_data_flow(), RegionDataFlow::Atomic)
+                    || !operation.effects().summary().is_pure()
+                    || !region.with_id(*body)?.output_ids().is_empty()
+                    || instruction
+                        .inputs()
+                        .iter()
+                        .chain(instruction.outputs())
+                        .any(|atom| region.atoms()[atom.index()].r#type().is_reference())
+                {
+                    return Ok(false);
+                }
+            }
+
+            // A tracked access can share a region with a call that touches only its own state. Check each body
+            // once because the execution summary omits dormant rules and cannot distinguish atomic updates.
+            for (&body, slot) in instruction.regions().iter().zip(operation.region_slots()) {
+                if slot.role != RegionRole::Computation {
+                    continue;
+                }
+
+                let body = region.with_id(body)?;
+                let replayable = replayable_bodies.entry(body.id()).or_insert_with(|| {
+                    body.instructions_in_closure().all(|(_, instruction)| {
+                        let operation = instruction.operation();
+                        operation.region_slots().iter().all(|slot| slot.role == RegionRole::Computation)
+                            && operation
+                                .effects()
+                                .reference_accesses()
+                                .all(|(_, mode)| mode != ReferenceAccessMode::AtomicAccumulate)
+                    })
+                });
+
+                if !*replayable {
+                    return Ok(false);
+                }
+            }
+
+            Ok(true)
+        };
+
         let instruction_count = region.instructions().len();
         let mut roots = vec![Vec::new(); instruction_count];
         let mut mutations = BTreeMap::<ReferenceRoot, Vec<usize>>::new();
@@ -1428,21 +1480,14 @@ impl ReferenceAnalysis {
                 }
             }
 
-            // The instruction's effect summary includes the effects of its attached computation regions. An instruction
-            // outside every tracked lifecycle is recomputable only when it is pure. An instruction inside one is
-            // recomputable when its only effects are the ordered state of the tracked roots it touches: an explicitly
-            // declared ordered-state effect describes state that reference analysis cannot attribute to those roots,
-            // and any other effect class (e.g., I/O) would be duplicated by recomputing it. Deferred work is never
-            // recomputable, because recomputing it would repeat its transformation obligation.
+            // Only reference-derived state can be attributed to tracked roots or confined to the operation's body.
             let effects = region.instruction_effects(index)?;
             recomputable[index] = !touches_other_roots
-                && !effects.has_deferred_work()
-                && if touched.is_empty() {
-                    effects.classes().is_empty()
-                } else {
-                    !effects.has_explicit_ordered_state()
-                        && effects.classes().into_iter().all(|class| class == EffectClass::OrderedState)
-                };
+                && (effects.is_pure()
+                    || effects.classes() == EffectClasses::single(EffectClass::OrderedState)
+                        && !effects.has_explicit_ordered_state()
+                        && !effects.has_deferred_work()
+                        && can_replay_regions(index, !touched.is_empty())?);
             roots[index] = touched.into_iter().collect();
         }
 
@@ -2670,6 +2715,7 @@ mod tests {
         Write,
         Swap,
         Accumulate,
+        AtomicAccumulate,
         Consume,
         Identity,
         Call,
@@ -2699,6 +2745,7 @@ mod tests {
                 Self::Write => "test.write",
                 Self::Swap => "test.swap",
                 Self::Accumulate => "test.accumulate",
+                Self::AtomicAccumulate => "test.atomic_accumulate",
                 Self::Consume => "test.consume",
                 Self::Identity => "test.identity",
                 Self::Call => "test.call",
@@ -2738,7 +2785,7 @@ mod tests {
             match self {
                 Self::New => Ok(vec![TestType::Reference(Box::new(ReferenceType::new(input_types[0].clone())))]),
                 Self::Read | Self::Consume | Self::Swap => Ok(vec![referent(0)?]),
-                Self::Write | Self::Accumulate => referent(0).map(|_| Vec::new()),
+                Self::Write | Self::Accumulate | Self::AtomicAccumulate => referent(0).map(|_| Vec::new()),
                 Self::Identity => referent(0).map(|_| vec![input_types[0].clone()]),
                 Self::While => Ok(input_types.to_vec()),
                 Self::CallWithRule => Ok(region_interfaces[1].output_types().to_vec()),
@@ -2778,6 +2825,13 @@ mod tests {
             }
         }
 
+        fn region_data_flow(&self) -> RegionDataFlow<'_> {
+            match self {
+                Self::LocalCall { .. } => RegionDataFlow::Atomic,
+                _ => RegionDataFlow::Opaque,
+            }
+        }
+
         fn region_capture_input_count(&self, _region_index: usize) -> Option<usize> {
             match self {
                 Self::CallWithCaptures(count) => Some(*count),
@@ -2813,6 +2867,7 @@ mod tests {
                 Self::Write => access(ReferenceAccessMode::Write),
                 Self::Swap => access(ReferenceAccessMode::ReadWrite),
                 Self::Accumulate => access(ReferenceAccessMode::Accumulate),
+                Self::AtomicAccumulate => access(ReferenceAccessMode::AtomicAccumulate),
                 Self::Consume => access(ReferenceAccessMode::Consume),
                 Self::Malformed(effects) => return Cow::Borrowed(effects),
                 _ => return Cow::Borrowed(Effects::empty()),
@@ -5604,6 +5659,66 @@ mod tests {
             vec![true, false, true],
         );
         assert_eq!(lifecycles.replayable_instructions(), vec![true, false, false]);
+    }
+
+    #[test]
+    fn test_local_reference_lifecycles_is_recomputable_confined_state() {
+        let body = |update| {
+            let mut builder = TestBuilder::new();
+            let input = builder.add_input(TestType::Value(0));
+            let local = builder.add_instruction(TestOperation::New, vec![], vec![input], None).unwrap()[0];
+            builder.add_instruction(update, vec![], vec![local, input], None).unwrap();
+            build(builder, vec![])
+        };
+        let ordered = body(TestOperation::Accumulate);
+        let atomic = body(TestOperation::AtomicAccumulate);
+
+        // A dormant rule can access references even though it contributes nothing to the execution summary.
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(TestType::Value(0));
+        let callee = builder.import_region(ordered.entry_region_ref());
+        builder
+            .add_instruction(TestOperation::CallWithRule, vec![callee, callee], vec![input], None)
+            .unwrap();
+        let with_rule = build(builder, vec![]);
+
+        // Only the first operation both opts into whole-call replay and performs deterministic local updates.
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(TestType::Value(0));
+        let call = TestOperation::LocalCall { read_only: false };
+        for (operation, body) in
+            [(call.clone(), &ordered), (TestOperation::Call, &ordered), (call.clone(), &atomic), (call, &with_rule)]
+        {
+            let body = builder.import_region(body.entry_region_ref());
+            builder.add_instruction(operation, vec![body], vec![input], None).unwrap();
+        }
+        let program = build(builder, vec![]);
+        let region = program.entry_region_ref();
+        let analysis = region.reference_analysis(0).unwrap();
+        let lifecycles = analysis.local_lifecycles(region, |_| true).unwrap();
+        assert_eq!(lifecycles.replayable_instructions(), vec![true, false, false, false]);
+
+        // Reading a tracked root in an enclosing call cannot make an unsafe nested call replayable.
+        let mut builder = TestBuilder::new();
+        let input = builder.add_input(TestType::Value(0));
+        let local = builder.add_instruction(TestOperation::New, vec![], vec![input], None).unwrap()[0];
+        for body in [ordered, atomic, with_rule] {
+            let mut outer = TestBuilder::new();
+            let root = outer.add_input(reference_type(0));
+            let value = outer.add_instruction(TestOperation::Read, vec![], vec![root], None).unwrap()[0];
+            let body = outer.import_region(body.entry_region_ref());
+            outer
+                .add_instruction(TestOperation::LocalCall { read_only: false }, vec![body], vec![value], None)
+                .unwrap();
+            let outer = build(outer, vec![value]);
+            let outer = builder.import_region(outer.entry_region_ref());
+            builder.add_instruction(TestOperation::Call, vec![outer], vec![local], None).unwrap();
+        }
+        let program = build(builder, vec![]);
+        let region = program.entry_region_ref();
+        let analysis = region.reference_analysis(0).unwrap();
+        let lifecycles = analysis.local_lifecycles(region, |_| true).unwrap();
+        assert_eq!(lifecycles.replayable_instructions(), vec![true, true, false, false]);
     }
 
     #[test]

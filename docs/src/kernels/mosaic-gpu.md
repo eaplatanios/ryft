@@ -130,9 +130,10 @@ own workload. Two-block clusters require 128 threads per block.
 
 ### Block-Scaled Products
 
-Use `ryft::kernels::scaled_dot(left, right, left_scales, right_scales)` in a portable kernel. The scales of a `[M, K]`
-by `[K, N]` product have shapes `[M, L]` and `[R, N]`. Their block sizes are `K / L` and `K / R`. The interpreter
-multiplies each logical element by its block scale in `BF16` and accumulates in `F32`.
+Call `scaled_dot(left, right, left_scales, right_scales)` directly in a portable `#[kernel]` body. The macro uses
+`KernelContextExtension::scaled_dot` on the active context. The scales of a `[M, K]` by `[K, N]` product have shapes
+`[M, L]` and `[R, N]`. Their block sizes are `K / L` and `K / R`. The interpreter multiplies each logical element
+by its block scale in `BF16` and accumulates in `F32`.
 
 For native rounding, import `tmem_scaled_matmul` and `GpuOperation` from `ryft::mosaic::kernels::gpu`, declare
 `#[kernel(extension = GpuOperation)]` and select `Mma::Tmem`. Pass the same four inputs in the following layouts.
@@ -188,7 +189,14 @@ to each vector as it leaves tensor memory. Each multiplication rounds separately
 
 The compiler reserves both sets of scales and the accumulator within the 512 tensor memory columns. Splitting the output
 splits the right-hand side scales with it. In a loop, the compiler can copy invariant scales once and prefetch changing
-tiles alongside their elements. Check the report for the native instruction and channel split.
+tiles alongside their elements. When both the packed `NVFP4` elements and their scales are invariant, the compiler can
+fold the scale signs into the left input once before entering the loop.
+
+If the outer factors vary across iterations, compute `sum += product * rows * columns` with `F32` factors of shapes
+`[128, 1]` and `[1, N]` available before the product. Start with a zero `F32` sum of shape `[128, N]` and store the
+complete result after the loop. When the sum fits in tensor memory alongside one output interval and both sets of
+scales, the computation warps can update each interval directly. This lets a wide product reuse one encoding of its
+left input across all output columns. Check the report for the native instruction, channel split and resident sum.
 
 ### Reusing Tensor Memory in a Loop
 
@@ -211,6 +219,11 @@ alternates between two sets of tensor memory columns for the projections. This l
 computation warps finish the current rows. Each thread reduces its row in the original order. A reduction across rows or
 a second reader of the old sum prevents pairing. The compiler then considers the usual placements, including splitting
 the output channels across blocks.
+
+The same pipeline can stage rows for a single `F16` or `BF16` product. For example, load a tile and subtract a row
+mean before multiplying it, or reduce the rows of a product directly. Several tables can select the inputs for a
+single iteration. The compiler can also write complete, aligned tiles inside the loop when the destination has no
+other users and the writes preserve iteration order.
 
 You can reshape the final matrix before storing it. For example, a product with 128 rows and 32 columns can fill
 a contiguous output tile of shape `[64, 64]`. The compiler keeps the product in tensor memory if consecutive rows

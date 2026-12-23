@@ -2947,15 +2947,15 @@ mod tests {
         CompilationCacheDomain, CompilationDomain, CompilationTracer, CompositeKey, ConditionOperation,
         CotangentDestinationKind, CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DimensionBounds,
         DimensionFromScalarOperation, DimensionType, DimensionValue, EffectClasses, EmptyRegionDriver,
-        Error as CoreError, InstructionId, Layout, LiftedCustomRules, Memory, MeshAxis, MulOperation, NamedComposite,
-        NothingSavable, PARALLEL_PERMUTE_OPERATION_NAME, ParameterProjection, PartialEvaluation, PartitionedProgram,
-        PrintOperation, ProgramBatchingOutputAxesPolicy, ProvenanceScope, RecursiveBatchingDriver,
-        RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeTarget,
-        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType,
-        ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation, ReshapeOperation,
-        ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation, ShardMapOptions,
-        StagedFunction, StagedProgram, TiledLayout, TransferToMemoryOperation, ValueProjection, WhileOperation,
-        composite, shard_map,
+        Error as CoreError, InstructionId, Layout, LiftedCustomRules, MUL_OPERATION_NAME, Memory, MeshAxis, Mul,
+        MulOperation, NamedComposite, NothingSavable, PARALLEL_PERMUTE_OPERATION_NAME, ParameterProjection,
+        PartialEvaluation, PartitionedProgram, PrintOperation, ProgramBatchingOutputAxesPolicy, ProvenanceScope,
+        RecursiveBatchingDriver, RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate,
+        ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot,
+        ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation,
+        ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation,
+        ShardMapOptions, StagedFunction, StagedProgram, TiledLayout, TransferToMemoryOperation, ValueProjection,
+        WhileOperation, composite, shard_map,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
@@ -4150,8 +4150,8 @@ mod tests {
     #[test]
     fn test_kernel_operation_region_data_flow() {
         let definition = definition();
-        let opaque = KernelOperation::call(definition.operation().clone());
-        assert!(matches!(opaque.region_data_flow(), RegionDataFlow::Opaque));
+        let call = KernelOperation::call(definition.operation().clone());
+        assert!(matches!(call.region_data_flow(), RegionDataFlow::Atomic));
         let ordinary = KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::from(
             ArrayOperation::Condition(ConditionOperation::new()),
         ));
@@ -4360,6 +4360,63 @@ mod tests {
             "}
             .trim_end(),
         );
+    }
+
+    #[test]
+    fn test_kernel_operation_partially_evaluate_known_coefficient() {
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn update(
+            #[input(data_type = F32, rank = 1, block = [1], index = [i])] input: &Array,
+            #[inout(data_type = F32, rank = 1, block = [1], index = [i])] state: &mut Array,
+        ) {
+            state.accumulate(input.load());
+        }
+
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn scatter(
+            #[input(data_type = F32, rank = 1, block = [1], index = [i])] input: &Array,
+            #[inout(data_type = F32, rank = 1, block = [1], index = [0])] state: &mut Array,
+        ) {
+            state.atomic_accumulate(input.load());
+        }
+
+        // Two linear products share the result of a kernel whose inputs are both known.
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let update = update::definition(&vector, &vector).unwrap();
+        let scatter = scatter::definition(&vector, &vector).unwrap();
+        let [disjoint, overlapping] = [update, scatter].map(|definition| {
+            TestContext::trace(
+                |inputs: Vec<TestTracer>| {
+                    let coefficient = inputs[0].context().call_kernel(&definition, &inputs[..2])?.remove(0);
+                    Ok(vec![coefficient.mul(&inputs[2])?, coefficient.mul(&inputs[3])?])
+                },
+                vec![Type::Array(vector.clone()); 4],
+            )
+            .unwrap()
+            .1
+        });
+
+        // Disjoint updates can replay the entire grid once. Only the original inputs cross the residual boundary.
+        let policy = ResidualPolicyReference::new(NothingSavable);
+        let known = [true, true, false, false];
+        let replay = disjoint.partition_with_residual_policy(&known, &policy).unwrap();
+        assert_eq!(replay.known_program().output_ids(), replay.known_program().input_ids());
+        let pullback = disjoint.transpose_with_respect_to(&[2, 3], &[]).unwrap();
+        for program in [replay.residual_program(), &pullback] {
+            let names = program.instructions().iter().map(|instruction| instruction.operation().name());
+            assert_eq!(
+                names.collect::<Vec<_>>(),
+                vec![KERNEL_CALL_OPERATION_NAME, MUL_OPERATION_NAME, MUL_OPERATION_NAME],
+            );
+        }
+
+        // The order of the overlapping floating-point additions can change, so the coefficient itself must be saved.
+        let saved = overlapping.partition_with_residual_policy(&known, &policy).unwrap();
+        let producer = &saved.known_program().instructions()[0];
+        assert_eq!(producer.operation().name(), KERNEL_CALL_OPERATION_NAME);
+        assert_eq!(saved.known_program().output_ids(), producer.outputs());
+        let names = saved.residual_program().instructions().iter().map(|instruction| instruction.operation().name());
+        assert_eq!(names.collect::<Vec<_>>(), vec![MUL_OPERATION_NAME, MUL_OPERATION_NAME]);
     }
 
     #[test]

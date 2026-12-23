@@ -12,8 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Kernel bodies can now pass dimensions to Rust and inline helpers and use the dimensions they return.
 - Added `VerifiedKernel::loop_bounds` to identify unit-step loops with a constant or invariant runtime limit.
-- Added `scaled_dot` for portable block-scaled products in kernel bodies. Pass both element tiles and their scale tiles
-  to infer the two block sizes and accumulate in `F32`.
+- Added `KernelContextExtension::scaled_dot` for portable block-scaled products. Pass both element tiles and their
+  scale tiles to infer the two block sizes and accumulate in `F32`.
 
 ### Changed
 
@@ -31,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - `KernelContextExtension::tile_load` now takes optional padding. With `None`, every index must select a complete tile.
   Tracing rejects indices whose bounds exclude all complete tiles and stages a runtime check when the bounds admit both
   valid and invalid indices.
+- Residual policies now classify a kernel launch as one producer. A rematerialized computation can recreate its known
+  outputs from the inputs when the launch has only confined, deterministic reference effects.
 
 ## [0.0.2] - 2026-12-21
 

@@ -190,6 +190,9 @@
 //! [`DotPrecision`](ryft_core::DotPrecision) independently of the output type, as in
 //! [`Dot::dot_with_configuration`](ryft_core::Dot::dot_with_configuration).
 //!
+//! For a portable block-scaled matrix product, call [`scaled_dot`](KernelContextExtension::scaled_dot) with both
+//! element tiles followed by their scales. It infers each block size from the scale tile and returns an `F32` array.
+//!
 //! `zeros`, `ones`, `full`, `iota`, reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape
 //! operations (e.g., `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array
 //! operations. Axis lists can include `usize` const parameters. Bounded `for` loops and `if` statements and expressions
@@ -382,9 +385,6 @@
 //! while tracing, including in both branches of a staged condition. The operations it stages run when the corresponding
 //! branch executes.
 //!
-//! For a portable block-scaled matrix product, call [`scaled_dot`] with the two element tiles followed by their scale
-//! tiles. It infers each block size from the scale tile and returns an `F32` array.
-//!
 //! Use `#[kernel(inline)]` to express a helper in kernel syntax, as in `double` above. Declare its inputs as `&Array`
 //! or `&Dimension` and its outputs as `Array`, `Dimension` or a flat tuple of either kind. The helper shares the
 //! caller's staging context and operation family. Calling another kernel would stage a separate launch, which
@@ -553,7 +553,7 @@ pub mod validation;
 
 pub use authoring::{
     KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill, KernelRead,
-    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStream, scaled_dot,
+    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStream,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,

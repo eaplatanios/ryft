@@ -134,7 +134,7 @@ fn matrix<const SIZE: usize>(heads: usize, mut state: u32) -> Result<Array, Box<
 }
 
 /// Computes subtree ends from leaves to roots. The BF16 query and key gradients use narrower visits to fit
-/// both score tiles. The NVFP4 kernels narrow the output channels instead and share a table per direction.
+/// both score tiles. All NVFP4 kernels visit 64 tokens at a time, so they share one table per direction.
 fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dyn Error>> {
     let mut ends = (1..=TOKENS as u32).collect::<Vec<_>>();
     for token in (0..TOKENS).rev() {
@@ -432,7 +432,7 @@ mod cuda {
 
         // Four warps compute one row per lane. Two more issue the copies and tensor core operations.
         let target = Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?;
-        let stages = if precision == Precision::Nvfp4 { 1 } else { 3 };
+        let stages = if precision == Precision::Nvfp4 { 2 } else { 3 };
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
             Compiler,
             target,

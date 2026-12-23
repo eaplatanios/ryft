@@ -901,14 +901,14 @@ pub trait Operation: Clone {
     /// on top of the boundary correspondence that [`input_region_provenance`](Self::input_region_provenance) and
     /// [`output_region_provenance`](Self::output_region_provenance) declare. Operations whose regions execute
     /// once per application, and whose provenance is therefore exactly their data flow, opt in with
-    /// [`RegionDataFlow::Provenance`], or with [`RegionDataFlow::Atomic`] when analyses must treat each application as
-    /// one producer of its outputs (e.g., composite calls). Operations with recurrences (e.g., loops) or bypasses
-    /// borrow their own [`RegionDataFlowRule`](crate::programs::RegionDataFlowRule) through [`RegionDataFlow::Custom`].
-    /// Wrapper operations forward the declaration of the operation they wrap unchanged. The default is
-    /// [`RegionDataFlow::Opaque`]: analyses must not infer single-invocation semantics, the absence of producers, or
-    /// permission to replay the operation. Opaque operations (e.g., kernel calls, whose bodies execute once per grid
-    /// point) may still declare provenance for reference analyses. This contract carries no residual policy, storage,
-    /// reference identity, or execution-context decisions.
+    /// [`RegionDataFlow::Provenance`]. Operations whose application is itself the producer of its outputs (e.g.,
+    /// composite calls and kernel launches) can declare [`RegionDataFlow::Atomic`] under its boundary and replay
+    /// requirements. Operations with recurrences (e.g., loops) or bypasses borrow their own
+    /// [`RegionDataFlowRule`](crate::RegionDataFlowRule) through [`RegionDataFlow::Custom`]. Wrapper operations forward
+    /// the declaration of the operation they wrap unchanged. The default is [`RegionDataFlow::Opaque`]: analyses must
+    /// not infer single-invocation semantics, the absence of producers, or permission to replay the operation. Opaque
+    /// operations may still declare provenance for reference analyses. This contract carries no residual policy,
+    /// storage, reference identity, or execution-context decisions.
     #[inline]
     fn region_data_flow(&self) -> RegionDataFlow<'_> {
         RegionDataFlow::Opaque

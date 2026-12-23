@@ -54,10 +54,12 @@ fn product<const SHARING: usize>(
     right_scales: &Array,
     right_outer: &Array,
 ) -> Array {
-    let result = tmem_scaled_matmul(left, right, left_scales, right_scales);
     let columns = right_outer.transpose([1, 0]);
+    let result = tmem_scaled_matmul(left, right, left_scales, right_scales);
+
     #[specialize]
     let scaled = if SHARING == 1 { result * left_outer * columns } else { result * columns * left_outer };
+
     scaled
 }
 
@@ -114,7 +116,7 @@ fn statistics(
     let ends = subtree_ends.tiles([1, WIDTH]).pad(0);
     let count = counts.load().reshape([]);
     let query_tile = tile as u32;
-    let first = ((head / MEMBERS) as u32) * scalar::<u32>(TOKENS / WIDTH);
+    let first = ((head / MEMBERS) as u64) * scalar::<u64>(TOKENS / WIDTH);
 
     let mut maximum = full::<f32>([ROWS, 1], -3.4028235e38);
     let mut normalizer = zeros::<f32>([ROWS, 1]);
@@ -124,22 +126,22 @@ fn statistics(
     #[bound(TOKENS / WIDTH)]
     while slot < count {
         let key_tile = slots.load([query_tile, slot]).reshape([]);
-        let row = first + key_tile;
+        let row = first + (key_tile as u64);
         let scores = product::<1, _>(
             query,
             scales,
             outer,
-            key_tiles.load([row, 0u32]),
-            blocks.load([row, 0u32]),
-            factors.load([row, 0u32]),
+            key_tiles.load([row, 0u64]),
+            blocks.load([row, 0u64]),
+            factors.load([row, 0u64]),
         );
         let gradient = product::<1, _>(
             cotangent,
             cotangent_blocks,
             cotangent_factor,
-            value_tiles.load([row, 0u32]),
-            value_blocks.load([row, 0u32]),
-            value_factors.load([row, 0u32]),
+            value_tiles.load([row, 0u64]),
+            value_blocks.load([row, 0u64]),
+            value_factors.load([row, 0u64]),
         );
 
         let allowed = tree_mask::<ROWS, WIDTH>(query_tile, key_tile, ends.load([0u32, key_tile]).reshape([WIDTH]));
@@ -165,10 +167,10 @@ fn statistics(
 #[kernel(
     extension = GpuOperation,
     inline_helpers(tree_mask, reverse_mask),
-    grid(block = HEADS / SHARING * ROW_TILES, column = SHARING * SIZE / CHANNELS),
-    requires = MEMBERS > 1 && SIZE % CHANNELS == 0,
+    grid(block = HEADS / SHARING * ROW_TILES, member = SHARING),
+    requires = MEMBERS > 1,
 )]
-fn weighted_sum<const SHARING: usize, const DERIVATIVE: usize, const CHANNELS: usize>(
+fn weighted_sum<const SHARING: usize, const DERIVATIVE: usize>(
     #[input(data_type = U8, rank = 2, block = [ROWS, SIZE / 2], index = [block, 0])] left: &Array,
     #[input(data_type = F8E4M3FN, rank = 2, block = [ROWS, SIZE / 16], index = [block, 0])] left_scales: &Array,
     #[input(data_type = F32, rank = 2, block = [ROWS, 1], index = [block, 0])] left_outer: &Array,
@@ -191,8 +193,8 @@ fn weighted_sum<const SHARING: usize, const DERIVATIVE: usize, const CHANNELS: u
     #[input(data_type = U32, rank = 2)] tiles: &Array,
     #[input(data_type = U32, rank = 2)] counts: &Array,
     #[output(
-        data_type = BF16, shape = [HEADS / SHARING * TOKENS, SHARING * SIZE], block = [ROWS, CHANNELS],
-        index = [block, column],
+        data_type = BF16, shape = [HEADS / SHARING * TOKENS, SHARING * SIZE], block = [ROWS, SIZE],
+        index = [block, member],
     )]
     output: &mut Array,
 ) {
@@ -215,37 +217,35 @@ fn weighted_sum<const SHARING: usize, const DERIVATIVE: usize, const CHANNELS: u
     let partners = partner.tiles([WIDTH, SIZE / 2]).pad(0);
     let partner_blocks = partner_scales.tiles([WIDTH, SIZE / 16]).pad(0);
     let partner_factors = partner_outer.tiles([WIDTH, 1]).pad(0.0);
-    let sources = source.tiles([CHANNELS, WIDTH / 2]).pad(0);
-    let source_blocks = source_scales.tiles([CHANNELS, WIDTH / 16]).pad(0);
-    let source_factors = source_outer.tiles([CHANNELS, 1]).pad(0.0);
+    let sources = source.tiles([SIZE, WIDTH / 2]).pad(0);
+    let source_blocks = source_scales.tiles([SIZE, WIDTH / 16]).pad(0);
+    let source_factors = source_outer.tiles([SIZE, 1]).pad(0.0);
 
     // The two grid coordinates map directly to disjoint output tiles. Recover the head and subtree
     // positions inside the program so verification never has to enumerate a long prompt's entire grid.
     let group = block / ROW_TILES;
-    let member = column / (SIZE / CHANNELS);
-    let channel = (column % (SIZE / CHANNELS)) as u32;
     let output_tile = (block % ROW_TILES) as u32;
     let head = group * SHARING + member;
     let query_head = head as u32;
-    let first = ((head / (MEMBERS / SHARING)) as u32) * scalar::<u32>(TOKENS / WIDTH);
+    let first = ((head / (MEMBERS / SHARING)) as u64) * scalar::<u64>(TOKENS / WIDTH);
     let slots = tiles.tiles([1, 1]).pad(0);
     let limits = counts.tiles([1, 1]).pad(0);
     let count = limits.load([output_tile, 0u32]).reshape([]);
 
-    let mut sum = zeros::<f32>([ROWS, CHANNELS]);
+    let mut sum = zeros::<f32>([ROWS, SIZE]);
     let mut slot = 0u32;
 
     #[bound(TOKENS / WIDTH)]
     while slot < count {
         let visit = slots.load([output_tile, slot]).reshape([]);
-        let row = first + visit;
+        let row = first + (visit as u64);
         let scores = product::<SHARING, _>(
             matrix,
             scales,
             outer,
-            rows.load([row, 0u32]),
-            blocks.load([row, 0u32]),
-            factors.load([row, 0u32]),
+            rows.load([row, 0u64]),
+            blocks.load([row, 0u64]),
+            factors.load([row, 0u64]),
         );
 
         #[specialize]
@@ -285,9 +285,9 @@ fn weighted_sum<const SHARING: usize, const DERIVATIVE: usize, const CHANNELS: u
                 second,
                 second_scales,
                 second_outer,
-                partners.load([row, 0u32]),
-                partner_blocks.load([row, 0u32]),
-                partner_factors.load([row, 0u32]),
+                partners.load([row, 0u64]),
+                partner_blocks.load([row, 0u64]),
+                partner_factors.load([row, 0u64]),
             );
 
             #[specialize]
@@ -306,14 +306,13 @@ fn weighted_sum<const SHARING: usize, const DERIVATIVE: usize, const CHANNELS: u
 
         let (packed, block_scales, factor) =
             nvfp4_quantize(coefficients, Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
-        let source_tile = row * scalar::<u32>(SIZE / CHANNELS) + channel;
         sum += product::<1, _>(
             packed,
             block_scales,
             factor,
-            sources.load([source_tile, 0u32]),
-            source_blocks.load([source_tile, 0u32]),
-            source_factors.load([source_tile, 0u32]),
+            sources.load([row, 0u64]),
+            source_blocks.load([row, 0u64]),
+            source_factors.load([row, 0u64]),
         );
 
         slot += 1u32;
@@ -374,15 +373,12 @@ fn statistics_definition() -> Result<KernelDefinition<GpuOperation>, KernelError
     )
 }
 
-/// The softmax derivative needs two live score tiles. Use narrower output columns to leave room for both.
+/// Each program computes every channel of its output rows from the same quantized coefficients.
 fn weighted_sum_definition<const SHARING: usize>(
     derivative: bool,
 ) -> Result<KernelDefinition<GpuOperation>, KernelError> {
-    let definition = if derivative {
-        weighted_sum::definition::<SHARING, 1, 64>
-    } else {
-        weighted_sum::definition::<SHARING, 0, 128>
-    };
+    let definition =
+        if derivative { weighted_sum::definition::<SHARING, 1> } else { weighted_sum::definition::<SHARING, 0> };
 
     let left_rows = HEADS / SHARING * TOKENS;
     let right_rows = GROUPS * SHARING * TOKENS;
@@ -467,8 +463,9 @@ pub(super) fn attention(inputs: &[ArrayCompilationTracer]) -> Result<[ArrayCompi
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::num::NonZeroUsize;
 
-    use ryft::kernels::KernelSchedule;
+    use ryft::kernels::{KernelCompiler, KernelSchedule};
     use ryft::mosaic::kernels::gpu::{Compiler, Mma, Options, Target};
 
     use super::*;
@@ -477,7 +474,7 @@ mod tests {
     fn test_attention() -> Result<(), Box<dyn Error>> {
         let target = Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?;
         let options = Options::default().with_mma(Mma::Tmem);
-        let schedule = KernelSchedule::new();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // Long prompts exceed the enumeration limit. Require a static proof of tile coverage for each
         // traversal and check that its live tiles fit in one B200 block.
@@ -488,7 +485,10 @@ mod tests {
             weighted_sum_definition::<MEMBERS>(true)?,
             weighted_sum_definition::<MEMBERS>(false)?,
         ] {
-            let compiled = definition.verify_with_limit(0)?.compile(&Compiler, &target, &options, &schedule)?;
+            let kernel = definition.verify_with_limit(0)?;
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            let compiled = kernel.compile(&Compiler, &target, &options, &schedule)?;
+            assert_eq!(report.effective_schedule().pipeline_stages(), schedule.pipeline_stages());
             assert!(compiled.shared_memory_bytes() <= target.maximum_shared_memory_bytes());
         }
         Ok(())

@@ -23,6 +23,7 @@
 //!   - [`KernelContextExtension`] stages operations in a kernel body. [`KernelContextExtension::zeros`],
 //!     [`KernelContextExtension::ones`], [`KernelContextExtension::full`], and [`KernelContextExtension::iota`] build
 //!     tiles. [`KernelContextExtension::scalar`] lifts static shape metadata into a rank-0 array.
+//!     [`KernelContextExtension::scaled_dot`] multiplies two matrices with separate block scales.
 //!     [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
 //!     [initialization analysis](crate::initialization) recognizes when checking the first step of a sequential axis.
 //!     [`KernelContextExtension::for_loop`] and [`KernelContextExtension::while_loop`] stage bounded loops as
@@ -61,16 +62,16 @@ use std::sync::Arc;
 use ryft_core::macros::{check_builders, check_count};
 use ryft_core::{
     Add, AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, BlockQuantizedValue, BroadcastOperation, Broadcastable,
-    CompareOperation, ComparisonDirection, ConstantOperation, Context, DIMENSION_DATA_TYPE, DataType, Dimension,
-    DimensionAddOperation, DimensionBounds, DimensionDivOperation, DimensionError, DimensionFromScalarOperation,
-    DimensionMaxOperation, DimensionMemberType, DimensionMinOperation, DimensionMulOperation, DimensionRemOperation,
-    DimensionSubOperation, DimensionToScalarOperation, DimensionType, DimensionValue, EffectClass, IotaOperation,
-    MAX_DIMENSION_EXTENT, Mul, NestedTracingContext, OneOperation, Operation, ParallelVaryOperation, Placeholder,
+    ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, BroadcastOperation, Broadcastable, CompareOperation,
+    ComparisonDirection, ConstantOperation, Context, DIMENSION_DATA_TYPE, DataType, Dimension, DimensionAddOperation,
+    DimensionBounds, DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionMaxOperation,
+    DimensionMemberType, DimensionMinOperation, DimensionMulOperation, DimensionRemOperation, DimensionSubOperation,
+    DimensionToScalarOperation, DimensionType, DimensionValue, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT,
+    ManualVariationAlignment, Mul, NestedTracingContext, OneOperation, Operation, ParallelVaryOperation, Placeholder,
     Program, ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode, ReferenceAddUpdateOperation,
-    ReferenceReadOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation, ScaledDot, SelectOperation,
-    Sharding, ShardingDimension, StagingContext, Tracer, Type, TypeError, Typed, Value, ValueDomainDispatch,
-    ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
+    ReferenceReadOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation, ScaledDotOperation,
+    SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, Type, TypeError, Typed, Value,
+    ValueDomainDispatch, ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
 };
 
 use crate::authoring::control_flow::{
@@ -1237,6 +1238,42 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         Ok(outputs.remove(0))
     }
 
+    /// Computes a block-scaled matrix product through [`ScaledDotOperation`]. The elements and scales multiply in
+    /// `BF16` and the product accumulates in `F32`. Apply any outer scales to the result explicitly.
+    ///
+    /// For element shapes `[M, K]` and `[K, N]`, the scale shapes are `[M, L]` and `[R, N]`. Each scale applies to
+    /// `K / L` or `K / R` consecutive elements along the contraction. Both ratios must be integers of at least two.
+    /// Any leading dimensions are batch dimensions. Pass logical elements (e.g., one `F4E2M1FN` per value).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] for invalid input types or dimensions and propagates errors from binding the
+    /// [`ScaledDotOperation`].
+    fn scaled_dot(
+        &self,
+        left: &Self::Value,
+        right: &Self::Value,
+        left_scales: &Self::Value,
+        right_scales: &Self::Value,
+    ) -> Result<Self::Value, ProgramError>
+    where
+        Self::Value: ManualVariationAlignment<ArrayIrType>,
+        Self::Operation: From<ArrayIrOperation<Array>>,
+    {
+        let rank = <&ArrayType>::try_from(left.r#type().as_ref())?.rank();
+        let dimensions = ScaledDotOperation::default_dimensions(rank)?;
+        let operation = ArrayOperation::ScaledDot(ScaledDotOperation::new(dimensions, DataType::F32, true, true));
+        let inputs = Self::Value::align_manual_variation(&[
+            left.clone(),
+            right.clone(),
+            left_scales.clone(),
+            right_scales.clone(),
+        ])?;
+        let mut outputs = self.bind(ArrayIrOperation::<Array>::from(operation), vec![], &inputs)?;
+        check_count!("output", outputs, 1, ProgramError);
+        Ok(outputs.remove(0))
+    }
+
     /// Compares the dimension `dimension` with the constant `constant` according to `direction` through a
     /// [`CompareOperation`] and returns a rank-0 Boolean array. The constant is a lifted dimension constant and the
     /// comparison is always staged, so a comparison of a grid coordinate with zero (e.g., `k == 0` on a sequential
@@ -2329,32 +2366,6 @@ pub fn kernel_static_output<C: StagingContext<Type = ArrayIrType>>(
     }
 
     Ok(value)
-}
-
-/// Computes a block-scaled matrix product with [`ScaledDot`] rounding. A [`kernel`](ryft_macros::kernel) can call this
-/// helper with four loaded tiles. The elements and scales multiply in `BF16` and the product accumulates in `F32`.
-///
-/// For element shapes `[M, K]` and `[K, N]`, the scale shapes are `[M, L]` and `[R, N]`. Each scale applies to `K / L`
-/// or `K / R` consecutive elements along the contraction. Both ratios must be integers of at least two. Any leading
-/// dimensions are batch dimensions. Pass logical elements (e.g., one `F4E2M1FN` per value). Multiply the result by any
-/// outer scales explicitly.
-///
-/// # Errors
-///
-/// Returns a [`ProgramError`] if [`ScaledDot::scaled_dot`] rejects the inputs or the product cannot be staged.
-#[inline]
-pub fn scaled_dot<V: Value<Type = ArrayType>>(
-    left: &V,
-    right: &V,
-    left_scales: &V,
-    right_scales: &V,
-) -> Result<V, ProgramError>
-where
-    BlockQuantizedValue<V>: ScaledDot<ArrayType, V>,
-{
-    let left = BlockQuantizedValue::new(left.clone(), left_scales.clone());
-    let right = BlockQuantizedValue::new(right.clone(), right_scales.clone());
-    left.scaled_dot(&right, None, None)
 }
 
 /// Limits the work of tracing explicit loop unrolling across the whole definition, including inline functions.
@@ -5451,6 +5462,93 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_context_extension_scaled_dot() {
+        /// Applies a separate outer scale to each row of the completed product.
+        #[kernel(crate = "crate")]
+        fn product(
+            #[input(data_type = F4E2M1FN, rank = 2)] left: &Array,
+            #[input(data_type = F4E2M1FN, rank = 2)] right: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
+            #[input(data_type = F32, rank = 2)] outer: &Array,
+            #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+        ) {
+            let result = scaled_dot(left.load(), right.load(), left_scales.load(), right_scales.load());
+            output.store(result * outer.load());
+        }
+
+        let left = Array::matrix(2, 4, vec![1.0f32, -2.0, 0.5, 3.0, 4.0, -0.5, 1.5, -1.0]).unwrap();
+        let right = Array::matrix(4, 2, vec![2.0f32, -1.0, 1.0, 4.0, -3.0, 0.5, 1.5, 2.0]).unwrap();
+        let left_scales = Array::matrix(2, 2, vec![2.0f32, 4.0, 6.0, 8.0]).unwrap();
+        let right_scales = Array::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let outer = Array::matrix(2, 1, vec![0.5f32, 2.0]).unwrap();
+
+        // The decoded rows are [2, -4, 2, 12] and [24, -3, 12, -8]. The columns are [2, 1, -9, 4.5] and [-2, 8, 2, 8].
+        // Their products are exact before and after applying the outer row scales.
+        assert_eq!(
+            product(
+                &left.convert_element_type(DataType::F4E2M1FN).unwrap(),
+                &right.convert_element_type(DataType::F4E2M1FN).unwrap(),
+                &left_scales.convert_element_type(DataType::F8E4M3FN).unwrap(),
+                &right_scales.convert_element_type(DataType::F8E4M3FN).unwrap(),
+                &outer,
+            ),
+            Ok(Array::matrix(2, 2, vec![18.0f32, 32.0, -198.0, -224.0]).unwrap()),
+        );
+    }
+
+    #[test]
+    fn test_kernel_context_extension_scaled_dot_block_sizes() {
+        let context = TestEagerContext::new();
+
+        // The left scale spans four elements and the right scales each span two. The first element rounds to 256 in
+        // `BF16` before contraction. The `F32` accumulator retains the final unit.
+        let left = TestValue::Array(Array::matrix(1, 4, vec![257.0f32, 0.0, 0.5, 0.0]).unwrap());
+        let right = TestValue::Array(Array::matrix(4, 1, vec![1.0f32; 4]).unwrap());
+        let left_scales = TestValue::Array(Array::matrix(1, 1, vec![1.0f32]).unwrap());
+        let right_scales = TestValue::Array(Array::matrix(2, 1, vec![1.0f32, 2.0]).unwrap());
+        assert_eq!(
+            context.scaled_dot(&left, &right, &left_scales, &right_scales),
+            Ok(TestValue::Array(Array::matrix(1, 1, vec![257.0f32]).unwrap())),
+        );
+
+        let invalid = TestValue::Array(Array::matrix(3, 1, vec![1.0f32; 3]).unwrap());
+        assert_eq!(
+            context.scaled_dot(&left, &right, &left_scales, &invalid),
+            Err(ProgramError::Type(TypeError::invalid(
+                "`scaled_dot` right contracting dimension 0 has size 4, which is not divisible by its scale size 3",
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_context_extension_scaled_dot_manual_variation() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let varying = Sharding::replicated(mesh, 2).with_varying_manual_axes(["m"]).unwrap();
+        let matrix = ArrayType::new_static(DataType::F32, [2, 2]).with_sharding(varying).unwrap();
+        let context = TestContext::new();
+        let elements = context.input(matrix.into());
+        let left_scales = context.input(ArrayType::new_static(DataType::F32, [2, 1]).into());
+        let right_scales = context.input(ArrayType::new_static(DataType::F32, [1, 2]).into());
+
+        // Both scale tiles must vary over the same manual axis as the elements.
+        let product = context.scaled_dot(&elements, &elements, &left_scales, &right_scales).unwrap();
+        assert_eq!(product.r#type(), elements.r#type());
+    }
+
+    #[test]
+    fn test_kernel_context_extension_scaled_dot_rejects_foreign_tracers() {
+        let context = TestContext::new();
+        let elements = context.input(ArrayType::new_static(DataType::F32, [2, 2]).into());
+        let left_scales = context.input(ArrayType::new_static(DataType::F32, [2, 1]).into());
+        let right_scales = context.input(ArrayType::new_static(DataType::F32, [1, 2]).into());
+        assert_eq!(
+            TestContext::new().scaled_dot(&elements, &elements, &left_scales, &right_scales),
+            Err(ProgramError::MismatchedProgramBuilders),
+        );
+    }
+
+    #[test]
     fn test_kernel_context_extension_compare_dimension() {
         let context = TestEagerContext::new();
         let dimension = TestValue::Dimension(DimensionValue::constant(1).unwrap());
@@ -7863,64 +7961,6 @@ mod tests {
             kernel_static_output(&context, reference),
             Err(ProgramError::Type(TypeError::invalid(
                 "only staged arrays and dimensions can leave a specialized branch or unrolled iteration",
-            ))),
-        );
-    }
-
-    #[test]
-    fn test_scaled_dot() {
-        /// Applies a separate outer scale to each row of the completed product.
-        #[kernel(crate = "crate")]
-        fn product(
-            #[input(data_type = F4E2M1FN, rank = 2)] left: &Array,
-            #[input(data_type = F4E2M1FN, rank = 2)] right: &Array,
-            #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
-            #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
-            #[input(data_type = F32, rank = 2)] outer: &Array,
-            #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
-        ) {
-            let result = scaled_dot(left.load(), right.load(), left_scales.load(), right_scales.load());
-            output.store(result * outer.load());
-        }
-
-        let left = Array::matrix(2, 4, vec![1.0f32, -2.0, 0.5, 3.0, 4.0, -0.5, 1.5, -1.0]).unwrap();
-        let right = Array::matrix(4, 2, vec![2.0f32, -1.0, 1.0, 4.0, -3.0, 0.5, 1.5, 2.0]).unwrap();
-        let left_scales = Array::matrix(2, 2, vec![2.0f32, 4.0, 6.0, 8.0]).unwrap();
-        let right_scales = Array::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0]).unwrap();
-        let outer = Array::matrix(2, 1, vec![0.5f32, 2.0]).unwrap();
-
-        // The decoded rows are [2, -4, 2, 12] and [24, -3, 12, -8]. The columns are [2, 1, -9, 4.5] and [-2, 8, 2, 8].
-        // Their products are exact before and after applying the outer row scales.
-        assert_eq!(
-            product(
-                &left.convert_element_type(DataType::F4E2M1FN).unwrap(),
-                &right.convert_element_type(DataType::F4E2M1FN).unwrap(),
-                &left_scales.convert_element_type(DataType::F8E4M3FN).unwrap(),
-                &right_scales.convert_element_type(DataType::F8E4M3FN).unwrap(),
-                &outer,
-            ),
-            Ok(Array::matrix(2, 2, vec![18.0f32, 32.0, -198.0, -224.0]).unwrap()),
-        );
-    }
-
-    #[test]
-    fn test_scaled_dot_block_sizes() {
-        // The left scale spans four elements and the right scales each span two. The first element rounds to 256 in
-        // `BF16` before contraction. The `F32` accumulator retains the final unit.
-        let left = Array::matrix(1, 4, vec![257.0f32, 0.0, 0.5, 0.0]).unwrap();
-        let right = Array::matrix(4, 1, vec![1.0f32; 4]).unwrap();
-        let left_scales = Array::matrix(1, 1, vec![1.0f32]).unwrap();
-        let right_scales = Array::matrix(2, 1, vec![1.0f32, 2.0]).unwrap();
-        assert_eq!(
-            scaled_dot(&left, &right, &left_scales, &right_scales),
-            Ok(Array::matrix(1, 1, vec![257.0f32]).unwrap()),
-        );
-
-        let invalid = Array::matrix(3, 1, vec![1.0f32; 3]).unwrap();
-        assert_eq!(
-            scaled_dot(&left, &right, &left_scales, &invalid),
-            Err(ProgramError::Type(TypeError::invalid(
-                "`scaled_dot` right contracting dimension 0 has size 4, which is not divisible by its scale size 3",
             ))),
         );
     }

@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Added
 
 - Rust helpers in `#[kernel]` can take qualified constants by value alongside staged inputs.
+- Added `scaled_dot(left, right, left_scales, right_scales)` as a built-in function in `#[kernel]`.
 - Added support for `tiles.load([indices])` without `pad` in `#[kernel]` when every index selects a complete tile.
 - Kernel dimensions now support arithmetic with constants, const parameters, array extents and unrolled indices, as in
   `group * N + window`. Tracing reports negative or overflowing static expressions.
