@@ -37,8 +37,11 @@ pub(super) struct Pipeline {
     /// Number of slots per load.
     stages: usize,
 
+    /// Number of transaction barrier slots reserved by enclosing loops.
+    barrier_offset: usize,
+
     /// Read-only byte table supplying an indirect tile index. All dependent loads share one lookup per copy group.
-    table: Option<(usize, Vec<Start>, AtomId)>,
+    table: Option<IndexTable>,
 
     /// Eligible tiles in body instruction order.
     loads: Vec<PipelineLoad>,
@@ -68,9 +71,19 @@ impl Pipeline {
         self.stages
     }
 
+    /// Returns the number of transaction barrier slots reserved by enclosing loops.
+    pub(super) fn barrier_offset(&self) -> usize {
+        self.barrier_offset
+    }
+
+    /// Returns the instruction that reads this iteration's indirect tile index.
+    pub(super) fn table_instruction(&self) -> Option<InstructionId> {
+        self.table.as_ref().map(|table| table.instruction)
+    }
+
     /// Returns the single byte read by the current iteration to index its tiles.
     pub(super) fn table_entry(&self) -> Option<AtomId> {
-        self.table.as_ref().map(|(_, _, output)| *output)
+        self.table.as_ref().map(|table| table.output)
     }
 
     /// Returns the loads to issue together for each iteration, in source order.
@@ -109,6 +122,11 @@ impl Pipeline {
     /// Each simulated stage needs a distinct transaction identity within the body, outside its source atoms.
     pub(super) fn barrier(&self, stage: usize) -> ValueId {
         ValueId::new(self.loads[0].output.region(), AtomId::new(usize::MAX - stage))
+    }
+
+    /// Places this loop's transaction barriers after those of its enclosing loops.
+    pub(super) fn set_barrier_offset(&mut self, offset: usize) {
+        self.barrier_offset = offset;
     }
 
     /// Narrows an exclusive matrix operand to the columns owned by this block and returns the new ring size.
@@ -185,39 +203,47 @@ impl PipelineLoad {
     }
 }
 
-/// Bounds the scalar captures shared by entry loops. A grid coordinate keeps its bounds through exact conversions and
-/// arithmetic, while an arbitrary byte still indexes at most 256 tiles.
-pub(super) fn entry_starts<Extension: KernelExtension>(
-    entry: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+/// Bounds scalar captures in the region containing the loop. Grid coordinates and the enclosing loop's counter
+/// keep their bounds through exact conversions and arithmetic.
+pub(super) fn capture_starts<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    induction: Option<(usize, Range<usize>)>,
 ) -> Vec<Option<Start>> {
-    let mut starts = literals(entry);
-    for (position, &input) in entry.input_ids().iter().enumerate() {
-        if let ArrayIrType::Dimension(dimension) = entry.atoms()[input.index()].r#type().as_ref()
+    let mut starts = literals(region);
+    for (position, &input) in region.input_ids().iter().enumerate() {
+        if let ArrayIrType::Dimension(dimension) = region.atoms()[input.index()].r#type().as_ref()
             && let Some(maximum) = dimension.maximum_extent()
         {
             starts[input.index()] = Some(Start::new(Index::Input(position), maximum));
         }
     }
 
-    for instruction in entry.instructions() {
+    if let Some((position, range)) = induction
+        && !range.is_empty()
+    {
+        let input = region.input_ids()[position];
+        starts[input.index()] = Some(Start::new(Index::Input(position), range.end - 1));
+    }
+
+    for instruction in region.instructions() {
         if let [output] = instruction.outputs() {
-            starts[output.index()] = start(entry, instruction, &starts, &[]);
+            starts[output.index()] = start(region, instruction, &starts, &[]);
         }
     }
 
     starts
 }
 
-/// Returns a plan only when at least two iterations can overlap. The caller supplies a single-use body in the entry
-/// region of a single-block cluster. Nested control flow and explicit copy groups retain their original schedules.
+/// Returns a plan only when at least two iterations can overlap. The caller supplies a single-use body in a
+/// single-block cluster and the scalar bounds in the region containing the loop.
 pub(super) fn plan_loop<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
     counted: Option<(usize, Range<usize>)>,
     requested: usize,
-    entry: &[Option<Start>],
+    captures: &[Option<Start>],
 ) -> Option<Pipeline> {
-    plan_copies(kernel, id, counted, requested, entry, false)
+    plan_copies(kernel, id, counted, requested, captures, false)
 }
 
 /// A product pipeline must supply every tile in the body from a single contiguous ring. Its producer can fill wholly
@@ -238,26 +264,44 @@ fn plan_copies<Extension: KernelExtension>(
     id: InstructionId,
     counted: Option<(usize, Range<usize>)>,
     requested: usize,
-    entry: &[Option<Start>],
+    captures: &[Option<Start>],
     product: bool,
 ) -> Option<Pipeline> {
     let program = kernel.definition().body();
+    if product && id.region() != program.entry() {
+        return None;
+    }
     let instruction = program.instruction(id).ok()?;
     let body = program.region_ref(instruction.regions()[1]).ok()?;
     let mut tile_count = 0;
+    let mut nested = false;
     for instruction in body.instructions() {
-        if !instruction.regions().is_empty() || matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
+        if matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
             return None;
         }
+        nested |= !instruction.regions().is_empty();
         tile_count += usize::from(matches!(instruction.operation(), KernelOperation::TileLoad(_)));
     }
-    if tile_count == 0 {
+    if tile_count == 0 || (nested && product) {
+        return None;
+    }
+
+    // Nested loops can drain an enclosing copy queue at their boundaries. Explicit copy groups and branches
+    // anywhere in the region closure would prevent that handoff.
+    if nested
+        && body.instructions_in_closure().any(|(_, instruction)| {
+            if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() {
+                return operation.iteration_bound().is_none();
+            }
+            !instruction.regions().is_empty() || matches!(instruction.operation(), KernelOperation::AsyncCopy(_))
+        })
+    {
         return None;
     }
 
     let (counter, range, limit) = match counted {
         Some((counter, range)) => (counter, range, None),
-        None => runtime_bounds(kernel, id)?,
+        None => kernel.loop_bounds(id)?,
     };
     let stages = requested.min(MAXIMUM_COPY_GROUPS).min(range.len());
     if stages < 2 {
@@ -273,7 +317,7 @@ fn plan_copies<Extension: KernelExtension>(
             Some(Start::new(Index::Counter, range.end - 1))
         } else if body.output_ids()[position] != input {
             None
-        } else if let Some(start) = entry[instruction.inputs()[position].index()] {
+        } else if let Some(start) = captures[instruction.inputs()[position].index()] {
             Some(if start.scale == 0 { start } else { Start::new(capture, start.maximum) })
         } else {
             match body.atoms()[input.index()].r#type().as_ref() {
@@ -313,8 +357,8 @@ fn plan_copies<Extension: KernelExtension>(
         // Scratch can have the same type as a parameter window. Require a direct binding to a read-only parameter and a
         // complete window for every program.
         let Some(source) = body.input_ids().iter().position(|input| *input == inputs[0]) else { continue };
-        let root = instruction.inputs()[source];
-        let Some(parameter) = program.input_ids().iter().position(|input| *input == root) else { continue };
+        let root = ValueId::new(id.region(), instruction.inputs()[source]);
+        let Some(parameter) = source_parameter(kernel.definition(), root) else { continue };
         let parameter = &call.parameters()[parameter];
         let shape = parameter.r#type().static_shape().unwrap();
         let mapping = parameter.mapping();
@@ -354,7 +398,12 @@ fn plan_copies<Extension: KernelExtension>(
         // Read a single byte only after proving its address. Keep the original load for the loop's own consumers.
         let tile = body.atoms()[output.index()].r#type().as_array_type().unwrap().clone();
         if table.is_none() && tile.data_type() == DataType::U8 && block.iter().all(|&size| size == 1) {
-            table = Some((source, coordinates, *output));
+            table = Some(IndexTable {
+                instruction: InstructionId::new(body.id(), index),
+                output: *output,
+                source,
+                starts: coordinates,
+            });
             starts[output.index()] = Some(Start::new(Index::Table(None), u8::MAX as usize));
             continue;
         }
@@ -424,7 +473,16 @@ fn plan_copies<Extension: KernelExtension>(
         return None;
     }
 
-    (!loads.is_empty()).then_some(Pipeline { counter, range, limit, stages, table, loads, bulk_bytes })
+    (!loads.is_empty()).then_some(Pipeline {
+        counter,
+        range,
+        limit,
+        stages,
+        barrier_offset: 0,
+        table,
+        loads,
+        bulk_bytes,
+    })
 }
 
 impl<'c, 't> Lowering<'c, 't> {
@@ -569,10 +627,10 @@ impl<'c, 't> Lowering<'c, 't> {
         carry: impl Fn(usize) -> &'o Lowered<'c, 't> + Copy,
         index: KernelValue<'c, 't>,
     ) -> Result<Option<KernelValue<'c, 't>>, Error> {
-        let Some((source, starts, _)) = &pipeline.table else { return Ok(None) };
-        let source = carry(*source).reference();
+        let Some(table) = &pipeline.table else { return Ok(None) };
+        let source = carry(table.source).reference();
         let mut offset = source.offset;
-        for (start, &stride) in starts.iter().zip(&source.strides) {
+        for (start, &stride) in table.starts.iter().zip(&source.strides) {
             let coordinate = self.pipeline_start(block, start, carry, index, None)?;
             let stride = self.index(block, stride)?;
             let step = append(block, arith::muli(coordinate, stride, self.location)?)?;
@@ -650,6 +708,21 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
+/// A single byte read for each iteration's indirect tile coordinates.
+struct IndexTable {
+    /// Load instruction in the body.
+    instruction: InstructionId,
+
+    /// Byte produced by the load.
+    output: AtomId,
+
+    /// Position of the table reference in the loop state.
+    source: usize,
+
+    /// First element along each axis, relative to the source window.
+    starts: Vec<Start>,
+}
+
 /// One coordinate available to the producer before the loop body runs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Index {
@@ -723,59 +796,31 @@ fn literals<Extension: KernelExtension>(
         .collect()
 }
 
-/// Recognizes zero-based loops bounded by an unchanged scalar in the loop state.
-fn runtime_bounds<Extension: KernelExtension>(
-    kernel: &VerifiedKernel<'_, Extension>,
-    id: InstructionId,
-) -> Option<(usize, Range<usize>, Option<usize>)> {
-    let program = kernel.definition().body();
-    let instruction = program.instruction(id).ok()?;
-    let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else { return None };
-    let body = program.region_ref(instruction.regions()[1]).ok()?;
+/// Follows a reference through single-use bounded loop bodies. An atom number identifies an input only within
+/// its own region, and a shared body could receive a different parameter or scratch allocation at each call.
+fn source_parameter<Extension: KernelExtension>(
+    definition: &KernelDefinition<Extension>,
+    mut source: ValueId,
+) -> Option<usize> {
+    let program = definition.body();
+    loop {
+        let region = program.region(source.region()).ok()?;
+        let position = region.input_ids().iter().position(|&input| input == source.atom())?;
+        if source.region() == program.entry() {
+            return Some(position);
+        }
 
-    // Replacing the predicate is safe only when the strict comparison is its entire computation.
-    let condition = program.region_ref(instruction.regions()[0]).ok()?;
-    let [comparison] = condition.instructions() else { return None };
-    let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Compare(compare))) = comparison.operation()
-    else {
-        return None;
-    };
-    if compare.direction() != ComparisonDirection::LessThan || comparison.outputs() != condition.output_ids() {
-        return None;
+        let analysis = definition.references().analysis().analysis();
+        let mut bindings = analysis.region_input_bindings().iter().filter(|binding| binding.input() == source);
+        let binding = bindings.next()?;
+        if bindings.next().is_some() || binding.region_index() != 1 {
+            return None;
+        }
+        let parent = program.instruction(binding.instruction()).ok()?;
+        let KernelOperation::Portable(ArrayIrOperation::While(operation)) = parent.operation() else { return None };
+        operation.iteration_bound()?;
+        source = ValueId::new(binding.instruction().region(), parent.inputs()[position]);
     }
-
-    let [index, end] = comparison.inputs() else { return None };
-    let counter = condition.input_ids().iter().position(|input| input == index)?;
-    let limit = condition.input_ids().iter().position(|input| input == end)?;
-    let r#type = condition.atoms()[index.index()].r#type();
-    let array = r#type.as_array_type().ok()?;
-    let maximum = match array.data_type() {
-        DataType::I64 => i64::MAX as usize,
-        DataType::U32 => u32::MAX as usize,
-        _ => return None,
-    };
-    if array.rank() != 0
-        || condition.atoms()[end.index()].r#type() != r#type
-        || body.input_ids()[limit] != body.output_ids()[limit]
-    {
-        return None;
-    }
-
-    let next = program.producer(ValueId::new(body.id(), body.output_ids()[counter])).ok()??;
-    let increment = program.instruction(next).ok()?;
-    let [input, step] = increment.inputs() else { return None };
-    let initial = array_literal(kernel.definition(), ValueId::new(id.region(), instruction.inputs()[counter]))?;
-    let step = array_literal(kernel.definition(), ValueId::new(body.id(), *step))?;
-    if !matches!(increment.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))))
-        || *input != body.input_ids()[counter]
-        || integer_literal(initial)? != 0
-        || integer_literal(step)? != 1
-    {
-        return None;
-    }
-
-    // The counter stops at its same-type limit even if the iteration bound exceeds the largest such value.
-    Some((counter, 0..operation.iteration_bound()?.min(maximum), Some(limit)))
 }
 
 /// The authoring API can represent a literal as either a constant atom or a constant instruction.
@@ -909,19 +954,19 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation, Type, Value};
 
-    use crate::kernels::gpu::lowering::module;
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, loop_id, producer};
+    use crate::kernels::gpu::lowering::{Plan, module};
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Mma, Options, Target};
 
     use super::*;
 
-    /// Plans the only loop in a test kernel with up to four stages.
+    /// Plans the first loop in a test kernel with up to four stages.
     fn plan(definition: &KernelDefinition) -> Option<Pipeline> {
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
         let id = loop_id(definition);
-        plan_loop(&kernel, id, kernel.counted_loop(id), 4, &entry_starts(entry))
+        plan_loop(&kernel, id, kernel.counted_loop(id), 4, &capture_starts(entry, None))
     }
 
     #[test]
@@ -954,6 +999,104 @@ mod tests {
         assert_eq!(load.starts[1].scale, 2);
         assert_eq!(load.starts[1].offset, 1);
         assert_eq!(load.starts[1].maximum, 7);
+    }
+
+    #[test]
+    fn test_plan_loop_nested() {
+        let source = ArrayType::new_static(DataType::F32, [12]);
+        let parameters = [KernelParameterAccess::ReadWrite, KernelParameterAccess::ReadOnly]
+            .into_iter()
+            .map(|access| KernelParameter::whole_array(source.clone(), access).unwrap())
+            .collect();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = |explicit_copy| {
+            KernelDefinition::trace(call.clone(), |(references, _)| {
+                let context = references[0].context();
+                context.for_loop(0..3, references.clone(), |index, state| {
+                    let body = index.context();
+                    body.tile_load(&state[1], [4], std::slice::from_ref(&index), Some(0f32))?;
+                    body.for_loop(0..2, state, |index, state| {
+                        let body = index.context();
+                        if explicit_copy {
+                            let scratch = body.scratch::<f32>([12], 16)?;
+                            let token = body.async_copy(&state[1], &scratch)?;
+                            body.wait(&token)?;
+                        }
+                        for source in &state {
+                            body.tile_load(source, [4], std::slice::from_ref(&index), Some(0f32))?;
+                        }
+                        Ok(state)
+                    })
+                })?;
+                Ok(())
+            })
+            .unwrap()
+        };
+
+        // An explicit copy in the inner loop needs the outer loop's copy queue.
+        assert!(plan(&definition(true)).is_none());
+        let definition = definition(false);
+        assert_eq!(plan(&definition).unwrap().stages(), 3);
+
+        // The outer counter shifts the writable reference onto the read-only parameter's entry atom number.
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let (id, _) = entry
+            .instructions_in_closure()
+            .find(|(id, instruction)| {
+                id.region() != entry.id()
+                    && matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            })
+            .unwrap();
+        let starts = capture_starts(entry.with_id(id.region()).unwrap(), None);
+        let pipeline = plan_loop(&kernel, id, kernel.counted_loop(id), 4, &starts).unwrap();
+        assert_eq!(pipeline.loads().len(), 1);
+        assert_eq!(pipeline.loads()[0].source(), 2);
+    }
+
+    #[test]
+    fn test_plan_loop_nested_counter() {
+        /// The row stays fixed while the inner loop copies successive columns.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = F32, rank = 3)] source: &Array,
+            #[input(data_type = U32, rank = 0)] length: &Array,
+            #[output(data_type = F32, shape = [1, 1, 4])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([1, 1, 4]).pad(0.0);
+            let count = length.load();
+            let mut total = zeros::<f32>([1, 1, 4]);
+            let mut row = 0u32;
+            #[bound(3)]
+            while row < count {
+                let mut column = 0u32;
+                #[bound(2)]
+                while column < count {
+                    total += tiles.load([row, column, 0u32]);
+                    column += 1u32;
+                }
+                row += 1u32;
+            }
+            output.store(total);
+        }
+
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let plan = |rows| {
+            let source = ArrayType::new_static(DataType::F32, [rows, 2, 4]);
+            let definition = sum::definition(&source, &ArrayType::scalar(DataType::U32)).unwrap();
+            Plan::new(&definition.verify().unwrap(), &target, &Options::default(), &schedule).unwrap()
+        };
+
+        // The inner trip count cannot bound the row on the third outer iteration.
+        assert!(plan(2).pipelines.is_empty());
+        let plan = plan(3);
+        let pipeline = plan.pipelines.values().next().unwrap();
+        let starts = &pipeline.loads()[0].starts;
+        assert!(matches!(starts[0].index, Index::Input(_)));
+        assert_eq!(starts[0].maximum, 2);
+        assert_eq!(starts[1].index, Index::Counter);
+        assert_eq!(starts[1].maximum, 1);
     }
 
     #[test]
@@ -992,6 +1135,8 @@ mod tests {
         assert!(plan(&definition(259, 1023)).is_none());
         let definition = definition(259, 1024);
         let pipeline = plan(&definition).unwrap();
+        let table = definition.body().instruction(pipeline.table_instruction().unwrap()).unwrap();
+        assert_eq!(table.outputs(), &[pipeline.table_entry().unwrap()]);
         assert_eq!(pipeline.loads().len(), 2);
         assert_eq!(pipeline.loads()[0].starts[0].maximum, 1023);
 
@@ -1034,6 +1179,7 @@ mod tests {
                 let state = vec![references[0].clone(), context.scalar::<i64>(0)?, references[1].read()?];
                 context.while_loop(
                     7,
+                    None,
                     state,
                     |_, state| state[1].less_than(&state[2]),
                     |body, mut state| {
@@ -1101,7 +1247,7 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region_ref();
             let id = loop_id(&definition);
-            plan_product_loop(&kernel, id, kernel.counted_loop(id), 4, &entry_starts(entry))
+            plan_product_loop(&kernel, id, kernel.counted_loop(id), 4, &capture_starts(entry, None))
         };
 
         // The table must fit, and every input tile must be wholly valid and contiguous or wholly padded.

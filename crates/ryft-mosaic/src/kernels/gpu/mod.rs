@@ -79,19 +79,23 @@
 //! The compiler provides 16-byte alignment even when the buffer requests less. This requires one block per cluster,
 //! a body without nested regions or extensions, ordinary copies and scalar dot lowering.
 //!
-//! Request two or more [pipeline stages](KernelSchedule::with_pipeline_stages) to prefetch tiles across iterations. In
-//! a counted loop or a bounded loop with a runtime limit, the compiler can issue `cp.async` ahead of time for complete,
-//! aligned tiles of read-only inputs. The loop must run directly in the entry region with one block per cluster. Each
-//! such load reserves one shared tile per stage, up to eight stages or the loop's iteration bound, whichever is
-//! smaller. When the tiles are contiguous and the barriers fit, a single thread can issue large transfers with
-//! `cp.async.bulk`. Each stage has its own completion barrier. A load indexed by a running sum stays in its own
-//! iteration. The [compiler report](KernelCompiler::report) identifies the copy mechanism for each load.
+//! Request two or more [pipeline stages](KernelSchedule::with_pipeline_stages) to prefetch complete, aligned tiles
+//! of read-only inputs across iterations. With one block per cluster, each such load reserves one shared tile per
+//! stage, up to eight stages or the loop's iteration bound, whichever is smaller. When the tiles are contiguous and
+//! the barriers fit, a single thread can use `cp.async.bulk` with one completion barrier per stage. Sequential loops
+//! can reuse storage after draining their copies. Nested loops reserve separate slots for all live tiles and barriers.
+//!
+//! A [loop's own stage count](ryft_core::WhileOperation::pipeline_stages) overrides the schedule for that loop
+//! alone. One disables lookahead. Higher counts require every tile load to run ahead. For example, a load indexed
+//! by a running sum produces an error at that load. With only a kernel default, the same load stays in its original
+//! iteration. The [compiler report](KernelCompiler::report) lists the copy mechanism for each load and the effective
+//! depth, local shared bytes before alignment and live tensor memory columns for each loop.
 //!
 //! # Matrix Resources
 //!
 //! Shared operand packing, barrier slots and alignment gaps contribute to the conservative shared memory bound.
-//! WGMMA uses [`KernelSchedule::pipeline_stages`] to bound the number of outstanding groups between one and eight.
-//! Each group contracts 16 elements. The compiler reports the largest depth used by any product or loop copy.
+//! WGMMA uses the enclosing loop's stage count or [`KernelSchedule::pipeline_stages`] to bound the number of
+//! outstanding groups between one and eight. Each group contracts 16 elements.
 //!
 //! With [`Mma::Tmem`] the compiler reserves up to 512 columns across the result, the left-hand side input and any
 //! explicit allocations. It can pack the input in shared memory or split the output channels into smaller products.
@@ -470,9 +474,9 @@ pub struct CompiledKernel {
     /// SHA-256 of the exact module bytes.
     hash: [u8; 32],
 
-    /// SHA-256 of the source [semantic key](ryft_kernels::KernelDefinition::semantic_key).
+    /// SHA-256 of the source semantics and explicit loop hints.
     #[cfg(feature = "xla")]
-    semantic_hash: [u8; 32],
+    source_hash: [u8; 32],
 
     /// Architecture and thread membership used to compile the kernel.
     target: Target,
@@ -500,11 +504,13 @@ impl CompiledKernel {
         &self.hash
     }
 
-    /// Returns the source identity used to validate a separately supplied kernel at the XLA boundary.
+    /// Checks a separately supplied kernel at the XLA boundary, including hints that affect compilation only.
     #[cfg(feature = "xla")]
-    #[inline]
-    pub(crate) fn semantic_hash(&self) -> &[u8; 32] {
-        &self.semantic_hash
+    pub(crate) fn matches<Extension: KernelExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+    ) -> Result<bool, TypeError> {
+        Ok(self.source_hash == source_hash(kernel)?)
     }
 
     /// Returns the immutable target required by this payload.
@@ -641,6 +647,15 @@ impl KernelCompilerConfiguration for Compiler {
             key.extend_from_slice(b"; cp.async.bulk");
         }
 
+        // Compiler assignments ignore loop hints. The actual code depends on which loop owns each depth.
+        for (name, decision) in report.settings() {
+            if name.starts_with("pipeline_stages[")
+                && let KernelSetting::Applied(stages) | KernelSetting::Emulated { effective: stages, .. } = decision
+            {
+                key.extend_from_slice(format!("; {name}={stages}").as_bytes());
+            }
+        }
+
         Ok(key)
     }
 }
@@ -676,7 +691,8 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             .as_ref()
             .or_else(|| failure.filter(|_| rejected.is_some_and(|operation| options.uses_wgmma(operation))));
 
-        let mut effective = effective_schedule(kernel, target, options, schedule, plan.as_ref());
+        let mut loops = plan.as_ref().map(|plan| plan.loop_resources(kernel, target)).unwrap_or_default();
+        let mut effective = effective_schedule(kernel, target, options, schedule, plan.as_ref(), &mut loops);
 
         // Admission enforces the smaller of the device and schedule limits. Reject the schedule only
         // when the kernel exceeds the caller's own limit.
@@ -708,6 +724,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
 
         let mut has_portable_dot = false;
         let mut uses_tma = false;
+        let mut overrides = Vec::new();
         let mut report = KernelCompilerReport::new(*schedule, effective).with_dense_body(kernel, |id, operation| {
             if let Some(Error::Instruction { location, source }) = failure
                 && location.instruction() == id
@@ -725,6 +742,40 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             }
 
             match operation {
+                KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
+                    let instruction = body.instruction(id).unwrap();
+                    let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
+                    let hint = operation.pipeline_stages();
+                    if let Some(error) = failure {
+                        return hint.map(|requested| KernelSetting::Rejected {
+                            requested: format!("{requested} stages at {location}"),
+                            reason: error.to_string(),
+                        });
+                    }
+
+                    // The predicate and body share the caller's WGMMA limit. Other callers of either region
+                    // can still use its full capacity.
+                    let predicate = loops[instruction.regions()[0].index()];
+                    let usage = loops[instruction.regions()[1].index()];
+                    let requested = hint.or(schedule.pipeline_stages());
+                    let capacity = predicate.stages.max(usage.stages).max(1);
+                    let stages = requested.map_or(1, |stages| stages.get().min(capacity));
+                    let decision = |effective| match requested {
+                        Some(requested) if requested.get() != stages => {
+                            KernelSetting::Emulated { requested: requested.to_string(), effective }
+                        }
+                        _ => KernelSetting::Applied(effective),
+                    };
+                    if hint.is_some() {
+                        overrides.push((id, decision(stages.to_string())));
+                    }
+
+                    let unit = if stages == 1 { "stage" } else { "stages" };
+                    Some(decision(format!(
+                        "{stages} {unit}, {} shared bytes, {} tensor memory columns at {location}",
+                        usage.shared_bytes, usage.columns,
+                    )))
+                }
                 KernelOperation::Portable(ArrayIrOperation::Array(
                     ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
                 )) => {
@@ -771,6 +822,10 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 _ => None,
             }
         });
+
+        for (id, decision) in overrides {
+            report = report.with_setting(format!("pipeline_stages[{},{}]", id.region().index(), id.index()), decision);
+        }
 
         if plan.as_ref().is_ok_and(|plan| plan.pairs_products()) {
             report = report.with_setting("product_pipeline", KernelSetting::Applied("tcgen05".into()));
@@ -874,7 +929,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         Ok(CompiledKernel {
             hash: Sha256::digest(&bytes).into(),
             #[cfg(feature = "xla")]
-            semantic_hash: Sha256::digest(kernel.definition().semantic_key().map_err(Error::from)?).into(),
+            source_hash: source_hash(kernel).map_err(Error::from)?,
             module: bytes,
             target: target.clone(),
             buffer_types,
@@ -950,9 +1005,34 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("tmem.rs"),
 );
 
+/// Resources attributed to a loop body in a compiler report. Captures and nested loops own their own storage.
+#[derive(Copy, Clone, Default)]
+struct LoopResources {
+    /// Maximum number of copy slots or outstanding matrix groups in this region.
+    stages: usize,
+
+    /// Shared bytes for the local arrays, matrix transports and transaction barriers before alignment.
+    shared_bytes: usize,
+
+    /// Physical columns of tensor memory live in the body.
+    columns: usize,
+}
+
 /// Returns the thread issuing tensor memory products in the first block of a cluster.
 fn tensor_issuer(participants: u32) -> u32 {
     if participants == SPECIALIZED_THREADS { 128 } else { 0 }
+}
+
+/// A compiler assignment follows the semantic key, but its output must also match the loop settings.
+#[cfg(feature = "xla")]
+fn source_hash<Extension: KernelExtension>(kernel: &VerifiedKernel<'_, Extension>) -> Result<[u8; 32], TypeError> {
+    let mut hash = Sha256::new();
+    hash.update(kernel.definition().semantic_key()?);
+    for (index, stages) in kernel.definition().loop_pipeline_stages() {
+        hash.update((index as u64).to_le_bytes());
+        hash.update((stages.get() as u64).to_le_bytes());
+    }
+    Ok(hash.finalize().into())
 }
 
 /// Bounds pipeline and copy depth by the largest number of groups that can be outstanding in this kernel.
@@ -962,9 +1042,10 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
     options: &Options,
     schedule: &KernelSchedule,
     plan: Result<&Plan, &Error>,
+    loops: &mut [LoopResources],
 ) -> KernelSchedule {
     let body = kernel.definition().body();
-    let mut maximum_stages = plan.map_or(0, Plan::pipeline_stages);
+    let mut maximum_stages = 0;
 
     // Matrix prefetches issue in pairs between native operations, which drain all earlier groups.
     let prefetch = plan.is_ok_and(|plan| !plan.prefetches().is_empty());
@@ -983,7 +1064,12 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
                 if let ArrayIrType::Array(left) = left.as_ref()
                     && let [_, Dimension::Static(contraction)] = left.shape().dimensions()
                 {
-                    maximum_stages = maximum_stages.max(contraction / WGMMA_GROUP_WIDTH);
+                    let groups = (contraction / WGMMA_GROUP_WIDTH).min(WGMMA_MAXIMUM_STAGES);
+                    if let Some(usage) = loops.get_mut(id.region().index()) {
+                        usage.stages = usage.stages.max(groups);
+                    } else {
+                        maximum_stages = maximum_stages.max(groups);
+                    }
                 }
             }
             KernelOperation::AsyncCopy(_) if !options.tma() && maximum_groups < MAXIMUM_COPY_GROUPS => {
@@ -1001,6 +1087,29 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
             }
             _ => {}
         }
+    }
+
+    // A local override cannot make the kernel-wide default effective. Bound the latter only by groups
+    // actually scheduled from it, even if an annotated loop uses more stages.
+    if !loops.is_empty() {
+        for (index, region) in body.regions().iter().enumerate() {
+            for instruction in region.instructions() {
+                let nested = instruction.regions();
+                if nested.is_empty() {
+                    continue;
+                }
+
+                let stages = nested.iter().map(|id| loops[id.index()].stages).max().unwrap();
+                if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() {
+                    if operation.pipeline_stages().is_none() {
+                        maximum_stages = maximum_stages.max(stages);
+                    }
+                } else {
+                    loops[index].stages = loops[index].stages.max(stages);
+                }
+            }
+        }
+        maximum_stages = maximum_stages.max(loops[body.entry_region_ref().id().index()].stages);
     }
 
     let mut effective = schedule.without_pipeline_stages().without_buffering_depth().without_persistent_workers();
@@ -1049,8 +1158,8 @@ pub(crate) mod tests {
 
     use ryft_core::{
         ArrayIrOperation, ArrayOperation, Context as CoreContext, DataType, DimensionBounds,
-        DimensionFromScalarOperation, DimensionVariable, DotOperation, Memory, ReferenceRead, ReferenceWrite,
-        SqrtOperation, bf16,
+        DimensionFromScalarOperation, DimensionVariable, DotOperation, Instruction, Memory, Program, ReferenceRead,
+        ReferenceWrite, Region, RegionId, SqrtOperation, bf16,
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess,
@@ -1231,6 +1340,42 @@ pub(crate) mod tests {
                 references[2].write(&product[0])
             }
         })
+        .unwrap()
+    }
+
+    /// Stages two products with identical input shapes but independent pipeline settings.
+    pub(super) fn product_loops<const ROWS: usize>() -> KernelDefinition {
+        /// The first product drains each group immediately. The second follows the kernel schedule.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum<const ROWS: usize>(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [ROWS, 64])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let weights = right.load();
+            let mut total = zeros::<f32>([ROWS, 64]);
+            let mut first = 0u32;
+            #[bound(2)]
+            #[pipeline(stages = 1)]
+            while first < 2u32 {
+                total += matrix.dot::<f32>(weights);
+                first += 1u32;
+            }
+
+            let mut second = 0u32;
+            #[bound(2)]
+            while second < 2u32 {
+                total += matrix.dot::<f32>(weights);
+                second += 1u32;
+            }
+            output.store(total);
+        }
+
+        sum::definition::<ROWS>(
+            &ArrayType::new_static(DataType::BF16, [ROWS, 32]),
+            &ArrayType::new_static(DataType::BF16, [32, 64]),
+        )
         .unwrap()
     }
 
@@ -1610,6 +1755,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_compiler_code_generation_key_shared_loop_body() {
+        let definition = product_loops::<64>();
+
+        // Tracing creates distinct regions. Reuse the first pair at both call sites.
+        let body = definition.body();
+        let mut instructions = body.instructions().to_vec();
+        let mut loops = instructions.iter_mut().filter(|instruction| !instruction.regions().is_empty());
+        let first = loops.next().unwrap();
+        let second = loops.next().unwrap();
+        *second = Instruction::new(
+            second.operation().clone(),
+            second.inputs().to_vec(),
+            second.outputs().to_vec(),
+            first.regions().to_vec(),
+        );
+        let mut regions = first.regions().iter().map(|&id| body.region(id).unwrap().clone()).collect::<Vec<_>>();
+        let entry = RegionId::new(regions.len());
+        regions.push(Region::new(
+            body.atoms().to_vec(),
+            body.input_ids().to_vec(),
+            body.output_ids().to_vec(),
+            instructions,
+        ));
+        let shared =
+            Program::new(body.input_structure().clone(), body.output_structure().clone(), regions, entry).unwrap();
+        let definition = KernelDefinition::new(definition.operation().clone(), shared).unwrap();
+        let kernel = definition.verify().unwrap();
+
+        let target = Target::new(9, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(96 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Wgmma);
+        let serial = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN);
+        let pipelined = serial.with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+
+        let first = Compiler.report(&kernel, &target, &options, &serial);
+        let second = Compiler.report(&kernel, &target, &options, &pipelined);
+        assert_eq!(second.effective_schedule(), pipelined);
+        let first_key = Compiler.code_generation_key(&target, &options, &first).unwrap();
+        let second_key = Compiler.code_generation_key(&target, &options, &second).unwrap();
+        assert_ne!(first.tuning_key(first_key).unwrap(), second.tuning_key(second_key).unwrap());
+    }
+
+    #[test]
     fn test_compiler_code_generation_key_product_pipeline() {
         let rows = projection_definition::<1, 32, 1>(32, 32);
         let kernel = rows.verify().unwrap();
@@ -1855,6 +2047,135 @@ pub(crate) mod tests {
             KernelSetting::Rejected { requested: "3".into(), reason: error.to_string() },
         );
         assert_eq!(report.tuning_key(vec![1]), None);
+    }
+
+    #[test]
+    fn test_compiler_report_loop_pipeline_stages() {
+        /// The short loop inherits the default. The longer loop owns its schedule even when lookahead is disabled.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum<const STAGES: usize>(
+            #[input(data_type = F32, rank = 1)] source: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F32, shape = [4])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([4]).pad(0.0);
+            let count = limit.load();
+            let mut total = zeros::<f32>([4]);
+            let mut first = 0u32;
+            #[bound(2)]
+            while first < count {
+                total += tiles.load([first]);
+                first += 1u32;
+            }
+
+            let mut second = 0u32;
+            #[bound(4)]
+            #[pipeline(stages = STAGES)]
+            while second < count {
+                total += tiles.load([second]);
+                second += 1u32;
+            }
+            output.store(total);
+        }
+
+        let source = ArrayType::new_static(DataType::F32, [16]);
+        let limit = ArrayType::scalar(DataType::U32);
+        let definition = sum::definition::<3>(&source, &limit).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.effective_schedule(), schedule);
+
+        let loops = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .enumerate()
+            .filter(|(_, (_, instruction))| {
+                matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(loops.len(), 2);
+        let (_, (second, _)) = loops[1];
+        let setting = format!("pipeline_stages[{},{}]", second.region().index(), second.index());
+        assert_eq!(report.settings()[&setting], KernelSetting::Applied("3".into()));
+        for ((index, (id, instruction)), stages) in loops.into_iter().zip([2, 3]) {
+            let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
+            assert!(!location.provenance().is_unknown());
+            assert_eq!(
+                report.settings()[&format!("instruction[{index}]")],
+                KernelSetting::Applied(format!(
+                    "{stages} stages, {} shared bytes, 0 tensor memory columns at {location}",
+                    16 * stages,
+                )),
+            );
+        }
+
+        // The second ring cannot grow beyond the iteration bound.
+        let clamped = sum::definition::<5>(&source, &limit).unwrap();
+        let clamped = Compiler.report(&clamped.verify().unwrap(), &target, &options, &schedule);
+        assert_eq!(
+            clamped.settings()[&setting],
+            KernelSetting::Emulated { requested: "5".into(), effective: "4".into() },
+        );
+
+        let serial = sum::definition::<1>(&source, &limit).unwrap();
+        let serial = serial.verify().unwrap();
+        let other = Compiler.report(&serial, &target, &options, &schedule);
+        assert_eq!(other.effective_schedule(), schedule);
+        #[cfg(feature = "xla")]
+        assert!(!kernel.compile(&Compiler, &target, &options, &schedule).unwrap().matches(&serial).unwrap());
+        assert_ne!(
+            Compiler.code_generation_key(&target, &options, &other).unwrap(),
+            Compiler.code_generation_key(&target, &options, &report).unwrap(),
+        );
+
+        // Each loop owns a separate group queue. Disabling the second leaves just the first loop's two issues.
+        let context = Context::new();
+        let module = Compiler.module(&context, &serial, &target, &options, &schedule).unwrap();
+        let [_, _] = named_operations(&module, "nvvm.cp.async.commit.group");
+    }
+
+    #[test]
+    fn test_compiler_report_loop_pipeline_rejection() {
+        /// Only the second load needs a value produced during this iteration.
+        #[kernel(crate = "ryft_kernels")]
+        fn gather(
+            #[input(data_type = U32, rank = 1)] source: &Array,
+            #[output(data_type = U32, shape = [4])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([4]).pad(0u32);
+            let mut index = 0u32;
+            let mut total = zeros::<u32>([4]);
+            #[bound(3)]
+            #[pipeline(stages = 2)]
+            while index < 3u32 {
+                let offsets = tiles.load([index]);
+                total += tiles.load([offsets.sum([0])]);
+                index += 1u32;
+            }
+            output.store(total);
+        }
+
+        let definition = gather::definition(&ArrayType::new_static(DataType::U32, [12])).unwrap();
+        let kernel = definition.verify().unwrap();
+        let (id, load) = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .filter(|(_, instruction)| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+            .nth(1)
+            .unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let error = Compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::new()).unwrap_err();
+        let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
+            panic!("expected a load rejection")
+        };
+        assert_eq!(*location, KernelInstructionLocation::new(id, load.provenance().clone()));
+        assert!(!location.provenance().is_unknown());
+        assert!(requested.contains("cannot run ahead"));
     }
 
     #[test]
