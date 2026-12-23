@@ -6,7 +6,9 @@
 //! Functions that accept `impl Into<FileSystemPath>` use the shared [`struct@LocalFileSystem`] when you pass a
 //! borrowed [`Path`], a [`PathBuf`] or a string slice. For S3, Google Cloud Storage or Azure Blob Storage, enable
 //! the `object-store` feature and wrap a store from the [`object_store`](https://docs.rs/object_store) crate in an
-//! `ObjectStoreFileSystem`. Pass that file system in an [`Arc`] to [`FileSystemPath::new`].
+//! `ObjectStoreFileSystem`. The `hugging-face` feature adds `HuggingFaceFileSystem`, which reads the files of a model
+//! or dataset repository on the [Hugging Face Hub](https://huggingface.co). Pass either file system in an [`Arc`] to
+//! [`FileSystemPath::new`].
 //!
 //! ```rust
 //! # use ryft_core::{FileSystemError, FileSystemPath};
@@ -69,7 +71,7 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-#[cfg(feature = "object-store")]
+#[cfg(any(feature = "hugging-face", feature = "object-store"))]
 use std::any::Any;
 
 use thiserror::Error;
@@ -78,13 +80,20 @@ pub mod local;
 pub mod memory;
 pub mod transfers;
 
+#[cfg(feature = "hugging-face")]
+pub mod hugging_face;
 #[cfg(feature = "object-store")]
 pub mod objects;
+
+#[cfg(any(feature = "hugging-face", feature = "object-store"))]
+mod runtimes;
 
 pub use local::{LocalFileSynchronization, LocalFileSystem};
 pub use memory::{MemoryBudget, MemoryLimits, MemoryReservation};
 pub use transfers::{TransferContext, TransferObserver};
 
+#[cfg(feature = "hugging-face")]
+pub use hugging_face::HuggingFaceFileSystem;
 #[cfg(feature = "object-store")]
 pub use objects::ObjectStoreFileSystem;
 
@@ -139,7 +148,7 @@ impl FileSystemError {
 
     /// Converts a worker's panic payload to [`Self::WorkerPanicked`]. The message comes from the `String` or `&str`
     /// payload. For other payloads, the message is `"unknown panic payload"`.
-    #[cfg(feature = "object-store")]
+    #[cfg(any(feature = "hugging-face", feature = "object-store"))]
     fn from_worker_panic(payload: Box<dyn Any + Send>) -> Self {
         let message = match payload.downcast::<String>() {
             Ok(message) => *message,
@@ -988,6 +997,21 @@ pub fn is_child_name(name: &str) -> bool {
     !name.contains(['/', '\\', '\0']) && matches!(Path::new(name).components().next(), Some(Component::Normal(_)))
 }
 
+/// Returns the names of the directories and the file that lead to `path` from the root of a remote file system. Ignores
+/// the root and `.`, so that an absolute path has the same names as a relative one. Rejects `..`, platform prefixes and
+/// names that are not valid Unicode.
+#[cfg(any(feature = "hugging-face", feature = "object-store"))]
+fn child_names(path: &Path) -> Result<Vec<&str>, FileSystemError> {
+    let error = |message: &str| FileSystemError::Io { path: path.display().to_string(), message: message.to_string() };
+    path.components()
+        .filter(|component| !matches!(component, Component::RootDir | Component::CurDir))
+        .map(|component| match component {
+            Component::Normal(name) => name.to_str().ok_or_else(|| error("path is not valid Unicode")),
+            _ => Err(error("path has a component that the file system cannot represent")),
+        })
+        .collect()
+}
+
 /// Passes bounded batches of file ranges and their exact output slices to `read`. The iterator advances between calls
 /// to `read`, so `read` can hold a lock on the file without blocking the code that computes the ranges.
 ///
@@ -1498,7 +1522,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(feature = "object-store")]
+    #[cfg(any(feature = "hugging-face", feature = "object-store"))]
     #[test]
     fn test_file_system_error_from_worker_panic() {
         let error = FileSystemError::from_worker_panic(Box::new("borrowed"));

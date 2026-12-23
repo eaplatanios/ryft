@@ -9,6 +9,9 @@
 //! | `ParquetDataset`     | Parquet files, which the Hugging Face Hub recommends    | `parquet` |
 //! | `ArrowDataset`       | Directories that `save_to_disk` of `datasets` wrote     | `parquet` |
 //!
+//! With the `hugging-face` feature, `HuggingFaceDataset` finds the files of a dataset on the Hugging Face Hub and reads
+//! them in one of the first two formats.
+//!
 //! The files can be on a local disk or on any other [`FileSystem`](ryft_core::FileSystem). They must not change while
 //! a dataset uses them.
 //!
@@ -69,6 +72,8 @@ pub mod json;
 
 #[cfg(feature = "parquet")]
 pub mod arrow;
+#[cfg(feature = "hugging-face")]
+pub mod hugging_face;
 #[cfg(feature = "parquet")]
 pub mod parquet;
 
@@ -78,6 +83,8 @@ pub use json::JsonLinesDataset;
 
 #[cfg(feature = "parquet")]
 pub use arrow::ArrowDataset;
+#[cfg(feature = "hugging-face")]
+pub use hugging_face::{HuggingFaceDataset, HuggingFaceOptions};
 #[cfg(feature = "parquet")]
 pub use parquet::ParquetDataset;
 
@@ -102,6 +109,10 @@ pub struct FileOptions {
     /// File that stores the blocks of the dataset, if any.
     index_path: Option<FileSystemPath>,
 
+    /// Key that identifies the contents of the files, if it is known. An index only applies to the key that it was
+    /// created with.
+    key: Option<String>,
+
     /// Smallest number of bytes in a block that does not end early.
     block_size: u64,
 
@@ -117,6 +128,7 @@ impl FileOptions {
     pub fn new() -> Self {
         Self {
             index_path: None,
+            key: None,
             block_size: DEFAULT_BLOCK_SIZE,
             cache_size: DEFAULT_CACHE_SIZE,
             worker_count: DEFAULT_WORKER_COUNT,
@@ -259,7 +271,7 @@ impl<F: FileFormat> BlockReader<F> {
             None => format.find_blocks(&files, &options)?,
             Some(path) => {
                 let sizes = files.iter().map(|file| (file.path.to_string(), file.size)).collect::<Vec<_>>();
-                let settings = serde_json::to_string(&(format.description(), options.block_size, sizes))
+                let settings = serde_json::to_string(&(format.description(), &options.key, options.block_size, sizes))
                     .map_err(DatasetError::custom)?;
                 let header = format!("{INDEX_PREFIX}1,\"settings\":{settings}}}\n");
                 load_or_compute_file(

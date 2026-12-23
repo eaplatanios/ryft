@@ -58,6 +58,11 @@ ryft-datasets = {}
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = { version = "3.27.0" }
 
+[dependency-sets.datasets-hugging-face]
+ryft-core = { features = ["hugging-face"] }
+ryft-datasets = { features = ["hugging-face"] }
+serde = { version = "1.0.230", features = ["derive"] }
+
 [dependency-sets.xla-datasets]
 ryft = {}
 ryft-datasets = { features = ["xla"] }
@@ -2521,9 +2526,25 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "datasets-hugging-face-hub"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Hugging Face Hub", index = 1 }
+dependencies = "datasets-hugging-face"
+group = "host"
+check = "check-only"
+
+[[cases]]
 id = "datasets-shuffling"
 owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Shuffling", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-mixing"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Mixing", index = 1 }
 dependencies = "datasets-tempfile"
 group = "host"
 check = "run"

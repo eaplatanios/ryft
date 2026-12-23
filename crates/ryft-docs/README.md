@@ -188,7 +188,9 @@ runs Cargo with at least one job per documented crate.
 
 Rustdoc also copies the methods of the blanket `Itertools` implementation onto the facade's iterator pages. With
 `--no-deps`, the trait page is absent. The tool links method references in those descriptions to the matching method
-on the same page when it belongs to that implementation. Unresolved references still go through the broken link check.
+on the same page when it belongs to that implementation. The page of every type also contains the blanket
+implementations of `tracing`, which the HTTP client of `ryft-core` depends on. The tool links their
+references to docs.rs. Unresolved references still go through the broken link check.
 
 Each artifact must document exactly the expected crates, list them in its search index and contain the gated pages and
 texts that the profile names. Any warning fails the check unless `known-warnings` lists it by package, file, lint and

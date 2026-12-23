@@ -213,6 +213,9 @@ These were not run for this chapter.
   [`ObjectStoreFileSystem`](../api/ryft_core/filesystems/objects/struct.ObjectStoreFileSystem.html) writes to S3, GCS,
   Azure Blob Storage and other stores. A local save becomes visible by renaming a temporary directory, and an object
   store save becomes visible when Ryft writes a commit file last.
+- **Hugging Face Hub.** With the `hugging-face` feature,
+  [`HuggingFaceFileSystem`](../api/ryft_core/filesystems/hugging_face/struct.HuggingFaceFileSystem.html) reads the
+  safetensors files of a model repository on demand. It cannot write.
 - **Weight import.** Released weights often use names that differ from the paths of your model. An
   [`Importer`](../api/ryft_checkpoints/importers/trait.Importer.html) maps stored array names to parameters and can
   split, combine or initialize them, and a [`Manifest`](../api/ryft_checkpoints/manifests/struct.Manifest.html) checks

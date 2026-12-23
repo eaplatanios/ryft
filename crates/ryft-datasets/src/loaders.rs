@@ -155,7 +155,8 @@ impl RowContext {
     /// Derives a seed for the example at `index` in this epoch. Pass it to any random number generator.
     ///
     /// Use another `seed` for each kind of augmentation, so that their random numbers are unrelated. The result is the
-    /// same on every platform.
+    /// same on every platform. If a [mixture](crate::orders#mixtures) repeats an example within an epoch, each
+    /// repetition gets the same seed.
     pub fn random_seed(&self, seed: u64, index: usize) -> u64 {
         fingerprint([seed, self.epoch(), index as u64])
     }
@@ -818,7 +819,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::datasets::Dataset;
-    use crate::orders::Order;
+    use crate::orders::{MixtureComponent, Order};
     use crate::planners::{ExampleSize, FixedPlanner, PackedPlanner, RecordedPlanner, Remainder};
     use crate::statistics::ExampleStatistics;
 
@@ -1030,6 +1031,33 @@ mod tests {
             interrupted.next();
             interrupted.restore(state).unwrap();
             assert_eq!(collect_batches(&mut interrupted), expected[count..]);
+        }
+    }
+
+    #[test]
+    fn test_data_loader_state_mixed() {
+        // The passes over the two datasets end at different steps, some of which are in the middle of an epoch.
+        let loader = || {
+            let examples = (0..8).collect::<Vec<_>>();
+            let components = Arc::new([
+                MixtureComponent::new(&examples[..3], 2, Order::Shuffled { seed: 1 }),
+                MixtureComponent::new(&examples[3..], 1, Order::Shuffled { seed: 2 }),
+            ]);
+            let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Drop)
+                .unwrap()
+                .with_order(Order::Mixed { components, epoch_length: 10 });
+            DataLoader::new(examples, planner, |_, examples| Ok(examples[0])).unwrap().with_epoch_count(3)
+        };
+
+        let expected = collect_batches(&mut loader());
+        assert_eq!(expected.len(), 15);
+        assert_eq!(expected.iter().flat_map(|(_, _, rows)| rows).filter(|index| **index < 3).count(), 20);
+        for count in 0..expected.len() {
+            let mut interrupted = loader();
+            assert_eq!(interrupted.by_ref().take(count).filter(Result::is_ok).count(), count);
+            let mut resumed = loader();
+            resumed.restore(interrupted.state().clone()).unwrap();
+            assert_eq!(collect_batches(&mut resumed), expected[count..]);
         }
     }
 

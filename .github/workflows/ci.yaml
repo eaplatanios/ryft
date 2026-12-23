@@ -109,7 +109,7 @@ jobs:
             # The facade enables XLA by default. Adding `checkpoints` makes the checkpoint tests run with XLA as well.
             # The facade does not include datasets yet, so their features are listed separately.
             args+=(--features=ryft/checkpoints,ryft/optimizers)
-            args+=(--features=ryft-datasets/checkpoints,ryft-datasets/parquet,ryft-datasets/xla)
+            args+=(--features=ryft-datasets/checkpoints,ryft-datasets/hugging-face,ryft-datasets/xla)
 
             # Linking the entire native library into each example can exhaust the runner's disk.
             /usr/bin/time -v cargo test "${args[@]}" --tests
