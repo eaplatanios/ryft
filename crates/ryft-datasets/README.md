@@ -134,6 +134,55 @@ Datasets read files in blocks of about 256 KiB or more, so shuffling all example
 blocks of a window fit into the cache. With `FileOptions::with_index_path`, later runs do not have to search the files
 for these blocks again.
 
+## Hugging Face Hub
+
+The `hugging-face` feature opens a dataset on the [Hugging Face Hub](https://huggingface.co/datasets) by its name.
+The following example also needs `ryft-core` with the same feature, `serde`, and a network connection:
+
+```rust
+use serde::Deserialize;
+
+use ryft_core::HuggingFaceFileSystem;
+use ryft_datasets::{DataLoader, FixedPlanner, HuggingFaceDataset, HuggingFaceOptions, IndexedDataset, Remainder};
+
+#[derive(Deserialize)]
+struct Problem {
+    question: String,
+    answer: String,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let repository =
+        HuggingFaceFileSystem::dataset("openai/gsm8k")?.with_revision("740312add88f781978c0658806c59bc2815b9866");
+    let problems = HuggingFaceDataset::<Problem>::open(repository, HuggingFaceOptions::new("main", "train"))?;
+    assert_eq!(problems.len(), 7473);
+
+    let key = problems.key().to_string();
+    let planner = FixedPlanner::new(&problems, 1, 8, Remainder::Drop)?;
+    let mut loader = DataLoader::new(problems, planner, |_, problems| {
+        Ok(problems.iter().map(|problem| problem.question.len() + problem.answer.len()).sum::<usize>())
+    })?
+    .with_key(key);
+    let batch = loader.next().transpose()?.ok_or("there are no batches")?;
+    assert_eq!(batch.value().len(), 8);
+
+    Ok(())
+}
+```
+
+`HuggingFaceOptions::new` takes the names of a configuration and a split, which the page of the dataset shows. Opening
+the dataset lists its files, and reading an example only downloads the block that contains it. Without a revision, the
+file system reads the latest commit. The key contains the commit, so a loader with this key cannot resume with other
+data.
+
+The dataset reads Parquet and uncompressed JSON Lines files directly. For other formats, it reads the Parquet files that
+the Hub creates automatically. The Hub converts only the beginning of a large split, which you have to accept with
+`with_partial_conversion`. Datasets that need a Python script are not supported.
+
+Private and gated datasets need an access token. Call `with_token_from_environment` on the file system to read it from
+`HF_TOKEN`, or pass it to `with_token`. The Hub also allows more requests with a token, which helps with datasets that
+have thousands of files.
+
 ## Shuffling
 
 An `Order` decides the sequence in which each epoch (i.e., iteration over the whole dataset) visits its examples.
@@ -166,6 +215,42 @@ large dataset needs no list of shuffled indices.
 `Order::Sequential` keeps the order of the dataset. `Order::BlockShuffled` shuffles blocks of consecutive examples and
 then mixes the examples of a few blocks at a time. Use it when loading one example means loading its whole block, as
 with compressed or remote files.
+
+## Mixing
+
+`Order::Mixed` draws examples from several datasets in fixed proportions. The following example takes three math
+problems for every code problem, although there are more of the latter:
+
+```rust
+use std::sync::Arc;
+
+use ryft_datasets::{IndexedDataset, MixtureComponent, Order};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let math = vec!["m1", "m2"];
+    let code = vec!["c1", "c2", "c3", "c4", "c5"];
+    let components = Arc::new([
+        MixtureComponent::new(&math, 3, Order::Shuffled { seed: 1 }),
+        MixtureComponent::new(&code, 1, Order::Shuffled { seed: 2 }),
+    ]);
+    let order = Order::Mixed { components, epoch_length: 8 };
+
+    let examples = math.concatenate(code);
+    let epoch = order.epoch(0, examples.len())?;
+    let visited = epoch.iter().map(|index| examples.get(index)).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(visited, ["c4", "m2", "m1", "m1", "c2", "m2", "m1", "m2"]);
+
+    Ok(())
+}
+```
+
+Each block of four positions, which is the sum of the weights, contains exactly three math problems and one code
+problem. After the third position, both math problems have appeared. Their order then starts another pass with a new
+permutation, while the code problems are still in their first one. Such an epoch has no natural end, so you choose its
+length. The next epoch continues every pass where this one stopped.
+
+Change the weight of `math` from `3` to `1` and the two datasets alternate. Pass the order to `with_order` of a planner
+to train on the mixture. The components must be in the same order as the concatenated datasets.
 
 ## Planning Batches
 

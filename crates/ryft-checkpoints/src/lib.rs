@@ -173,6 +173,25 @@
 //! creates a commit file last ([`PublicationMode::CommitFile`]). Readers recognize both modes even if you override the
 //! writer's default with [`Context::with_publication_mode`].
 //!
+//! With the `hugging-face` feature, `HuggingFaceFileSystem` reads the files of a repository on the
+//! [Hugging Face Hub](https://huggingface.co). For example, open the weights of a published model without downloading
+//! the whole file:
+//!
+//! ```rust,no_run
+//! # #[cfg(all(feature = "hugging-face", feature = "safetensors"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use std::sync::Arc;
+//! # use ryft_checkpoints::safetensors::SafetensorsCheckpoint;
+//! # use ryft_core::{FileSystemPath, HuggingFaceFileSystem};
+//! let repository = HuggingFaceFileSystem::model("openai-community/gpt2")?;
+//! let path = FileSystemPath::new(Arc::new(repository), "model.safetensors");
+//! let checkpoint = SafetensorsCheckpoint::from_file_system_path(&path)?;
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "hugging-face", feature = "safetensors")))]
+//! # fn main() {}
+//! ```
+//!
 //! Use a fresh path if you need the previous checkpoint until the next save succeeds. Enabling
 //! [`SaveOptions::with_overwrite`] removes the old checkpoint before writing its replacement.
 //!

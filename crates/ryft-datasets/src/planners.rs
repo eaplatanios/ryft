@@ -240,8 +240,8 @@ impl BatchPlanner for FixedPlanner {
         let order = self.order.epoch(epoch, self.example_count)?;
         let examples_per_step = self.examples_per_row.saturating_mul(self.row_count);
         let step_count = match self.remainder {
-            Remainder::Drop => self.example_count / examples_per_step,
-            Remainder::Pad => self.example_count.div_ceil(examples_per_step),
+            Remainder::Drop => order.len() / examples_per_step,
+            Remainder::Pad => order.len().div_ceil(examples_per_step),
         };
         Ok(FixedEpochPlan {
             epoch,
@@ -533,7 +533,7 @@ impl<const N: usize> BatchPlanner for PackedPlanner<N> {
         let mut examples = order.iter().enumerate().peekable();
         let window_row_count = self.row_count.saturating_mul(self.window_step_count) as u128;
 
-        let mut indices = Vec::with_capacity(self.sizes.len());
+        let mut indices = Vec::with_capacity(order.len());
         let mut row_offsets = vec![0];
         let mut usage = [0u128; N];
         let mut cost = 0u128;
@@ -839,6 +839,8 @@ fn validate_row_count(row_count: usize) -> Result<(), DatasetError> {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use crate::orders::MixtureComponent;
+
     use super::*;
 
     /// Returns sizes with one capacity for tokens and one for targets. Most examples are short and some are long.
@@ -935,6 +937,27 @@ mod tests {
         // A step can have space for more examples than a `usize` can count.
         let plan = FixedPlanner::new(&examples, usize::MAX, 3, Remainder::Pad).unwrap().plan(0).unwrap();
         assert_eq!(plan.batches().map(|batch| batch.rows).collect::<Vec<_>>(), [[(0..10).collect(), vec![], vec![]]]);
+    }
+
+    #[test]
+    fn test_fixed_planner_plan_mixed() {
+        // The number of steps follows from the length of the epoch and not from that of the dataset.
+        let examples = vec![(); 10];
+        let components = Arc::new([
+            MixtureComponent::new(&examples[..2], 1, Order::Sequential),
+            MixtureComponent::new(&examples[2..], 1, Order::Sequential),
+        ]);
+        for (epoch_length, step_counts) in [(5, [1, 2]), (23, [5, 6])] {
+            let order = Order::Mixed { components: components.clone(), epoch_length };
+            let indices = order.epoch(1, 10).unwrap().iter().collect::<Vec<_>>();
+            for (remainder, step_count) in [Remainder::Drop, Remainder::Pad].into_iter().zip(step_counts) {
+                let planner = FixedPlanner::new(&examples, 2, 2, remainder).unwrap().with_order(order.clone());
+                let plan = planner.plan(1).unwrap();
+                assert_eq!(plan.step_count(), step_count);
+                let planned = plan.batches().flat_map(|batch| batch.rows.concat()).collect::<Vec<_>>();
+                assert_eq!(planned, indices[..epoch_length.min(step_count * 4)]);
+            }
+        }
     }
 
     #[test]

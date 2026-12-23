@@ -66,14 +66,15 @@
 //! A [`JsonLinesDataset`] provides random access to the lines of JSON Lines files. The `parquet` feature adds
 //! `ParquetDataset` for Parquet files and `ArrowDataset` for directories that the `datasets` library of Hugging Face
 //! saved. All of them decode each example into a type that implements `serde::Deserialize`. The files can be on a local
-//! disk or, with the `object-store` feature, on S3 and similar services. Refer to the documentation of the [`files`]
-//! module for more information.
+//! disk or, with the `object-store` feature, on S3 and similar services. The `hugging-face` feature adds
+//! `HuggingFaceDataset`, which opens one split of a dataset on the Hugging Face Hub by its name. Refer to the
+//! documentation of the [`files`] module for more information.
 //!
 //! # Shuffling
 //!
 //! An [`Order`] decides the sequence in which each epoch visits the examples of an [`IndexedDataset`]. It computes the
-//! example index for any position from a seed and the epoch, without storing a permutation. Refer to the documentation
-//! of the [`orders`] module for more information.
+//! example index for any position from a seed and the epoch, without storing a permutation. It can also mix several
+//! datasets with fixed proportions. Refer to the documentation of the [`orders`] module for more information.
 //!
 //! # Planning Batches
 //!
@@ -120,7 +121,7 @@ pub use datasets::{Dataset, DatasetIterator, IndexedDataset, IndexedIterator};
 pub use errors::{CustomDatasetError, DatasetError};
 pub use files::{FileOptions, JsonLinesDataset};
 pub use loaders::{Batch, DataLoader, DataLoaderState, RowContext};
-pub use orders::{EpochOrder, Order};
+pub use orders::{EpochOrder, MixtureComponent, Order};
 pub use planners::{
     BatchPlan, BatchPlanner, EpochPlan, ExampleSize, FixedEpochPlan, FixedPlanner, PackedEpochPlan, PackedPlanner,
     RecordedEpochPlan, RecordedPlanner, Remainder,
@@ -129,6 +130,9 @@ pub use statistics::ExampleStatistics;
 
 #[cfg(feature = "parquet")]
 pub use files::{ArrowDataset, ParquetDataset};
+
+#[cfg(feature = "hugging-face")]
+pub use files::{HuggingFaceDataset, HuggingFaceOptions};
 
 #[cfg(feature = "xla")]
 pub use xla::PlacedDataLoader;

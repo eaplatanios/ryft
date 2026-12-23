@@ -65,8 +65,7 @@
 use std::fmt::{Debug, Formatter};
 use std::io::Write;
 use std::ops::Range;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::{StreamExt, TryStreamExt, future, stream};
@@ -75,13 +74,13 @@ use object_store::{
     Error as ObjectStoreError, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutMode, PutPayload,
     PutPayloadMut, UpdateVersion,
 };
-use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::filesystems::memory::{MemoryBudget, MemoryReservation};
+use crate::filesystems::runtimes::BlockingRuntime;
 use crate::filesystems::transfers::TransferContext;
 use crate::filesystems::{
-    DirectoryEntry, FileSystem, FileSystemError, FileWriter, ListingMode, StorageLocation, buffer_range, read_ranges,
-    validate_range, validate_read_length,
+    DirectoryEntry, FileSystem, FileSystemError, FileWriter, ListingMode, StorageLocation, buffer_range, child_names,
+    read_ranges, validate_range, validate_read_length,
 };
 
 /// Adapts an [`ObjectStore`] to [`FileSystem`]. Clones share the store and runtime but can use different key prefixes
@@ -104,8 +103,8 @@ pub struct ObjectStoreFileSystem {
     /// Total size of the gaps a path can include in a single gather.
     maximum_extra_read_bytes: usize,
 
-    /// Clones and writers share this runtime. The last owner takes it during shutdown.
-    runtime: Option<Arc<Runtime>>,
+    /// Clones and writers share this runtime.
+    runtime: BlockingRuntime,
 }
 
 impl ObjectStoreFileSystem {
@@ -115,9 +114,7 @@ impl ObjectStoreFileSystem {
     ///
     /// Returns [`FileSystemError::Io`] if the runtime cannot be created.
     pub fn new(store: Arc<dyn ObjectStore>) -> Result<Self, FileSystemError> {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
+        let runtime = BlockingRuntime::new()
             .map_err(|error| FileSystemError::Io { path: store.to_string(), message: error.to_string() })?;
         Ok(Self {
             store,
@@ -125,7 +122,7 @@ impl ObjectStoreFileSystem {
             prefix: ObjectPath::ROOT,
             concurrency: 8,
             maximum_extra_read_bytes: 0,
-            runtime: Some(Arc::new(runtime)),
+            runtime,
         })
     }
 
@@ -196,20 +193,7 @@ impl ObjectStoreFileSystem {
     /// Appends one encoded segment to the prefix per normal path component. Ignore the root and `.` so that an absolute
     /// path still starts below the prefix. Reject `..`, platform prefixes and names that are not valid Unicode.
     fn key(&self, path: &Path) -> Result<ObjectPath, FileSystemError> {
-        let mut key = self.prefix.clone();
-        for component in path.components() {
-            match component {
-                Component::Normal(name) => {
-                    let name = name.to_str().ok_or_else(|| self.error(path, "path is not valid Unicode"))?;
-                    key = key.join(name);
-                }
-                Component::RootDir | Component::CurDir => {}
-                Component::Prefix(_) | Component::ParentDir => {
-                    return Err(self.error(path, "path has a component that object keys cannot represent"));
-                }
-            }
-        }
-        Ok(key)
+        Ok(child_names(path)?.into_iter().fold(self.prefix.clone(), ObjectPath::join))
     }
 
     /// Checks the exact key. The store root is a directory and cannot hold an object.
@@ -309,36 +293,9 @@ impl ObjectStoreFileSystem {
         validate_read_length(path, buffer.len(), written)
     }
 
-    /// Runs `future` to completion. If the caller already has a Tokio runtime, a scoped thread drives our runtime so
-    /// the two runtimes never nest on one thread.
-    fn block_on<T: Send>(
-        &self,
-        future: impl Future<Output = Result<T, FileSystemError>> + Send,
-    ) -> Result<T, FileSystemError> {
-        let runtime = self.runtime.as_ref().unwrap();
-        let result = if Handle::try_current().is_ok() {
-            std::thread::scope(|scope| scope.spawn(|| runtime.block_on(future)).join())
-        } else {
-            // As on a worker thread, drop the failed future and report the panic. A read may have filled part of
-            // the caller's buffer, just as it can on any other storage failure.
-            catch_unwind(AssertUnwindSafe(|| runtime.block_on(future)))
-        };
-        result.map_err(FileSystemError::from_worker_panic).flatten()
-    }
-
     /// Attaches `path` to a storage failure as [`FileSystemError::Io`].
     fn error<M: ToString>(&self, path: &Path, message: M) -> FileSystemError {
         FileSystemError::Io { path: path.display().to_string(), message: message.to_string() }
-    }
-}
-
-impl Drop for ObjectStoreFileSystem {
-    fn drop(&mut self) {
-        // `Arc::into_inner` gives exactly one owner the runtime even if writers finish concurrently.
-        // Blocking shutdown would panic if that owner dropped inside a Tokio future.
-        if let Some(runtime) = Arc::into_inner(self.runtime.take().unwrap()) {
-            runtime.shutdown_background();
-        }
     }
 }
 
@@ -377,17 +334,19 @@ impl FileSystem for ObjectStoreFileSystem {
 
     fn exists(&self, path: &Path) -> Result<bool, FileSystemError> {
         let key = self.key(path)?;
-        self.block_on(async { self.path_exists(&key).await.map_err(|error| self.error(path, error)) })
+        self.runtime
+            .block_on(async { self.path_exists(&key).await.map_err(|error| self.error(path, error)) })
     }
 
     fn is_directory(&self, path: &Path) -> Result<bool, FileSystemError> {
         let key = self.key(path)?;
-        self.block_on(async { self.directory_exists(&key).await.map_err(|error| self.error(path, error)) })
+        self.runtime
+            .block_on(async { self.directory_exists(&key).await.map_err(|error| self.error(path, error)) })
     }
 
     fn list(&self, path: &Path, mode: ListingMode) -> Result<Vec<DirectoryEntry>, FileSystemError> {
         let key = self.key(path)?;
-        let listing = self.block_on(async {
+        let listing = self.runtime.block_on(async {
             if mode == ListingMode::Strict && self.object_exists(&key).await.map_err(|error| self.error(path, error))? {
                 return Err(FileSystemError::InvalidFile {
                     path: path.display().to_string(),
@@ -448,7 +407,7 @@ impl FileSystem for ObjectStoreFileSystem {
 
     fn remove(&self, path: &Path) -> Result<(), FileSystemError> {
         let key = self.key(path)?;
-        self.block_on(async {
+        self.runtime.block_on(async {
             let keys = self.keys_for_path(path, &key).await?;
             self.delete_keys(path, keys).await
         })
@@ -457,7 +416,7 @@ impl FileSystem for ObjectStoreFileSystem {
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FileSystemError> {
         let from_key = self.key(from)?;
         let to_key = self.key(to)?;
-        self.block_on(async {
+        self.runtime.block_on(async {
             if self.path_exists(&to_key).await.map_err(|error| self.error(to, error))? {
                 return Err(self.error(to, "the destination already exists"));
             }
@@ -478,7 +437,7 @@ impl FileSystem for ObjectStoreFileSystem {
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileSystemError> {
         let key = self.key(path)?;
-        self.block_on(async {
+        self.runtime.block_on(async {
             let response = self.store.get(&key).await.map_err(|error| self.error(path, error))?;
             let bytes = response.bytes().await.map_err(|error| self.error(path, error))?;
             Ok(bytes.into())
@@ -490,12 +449,13 @@ impl FileSystem for ObjectStoreFileSystem {
         let key = self.key(path)?;
 
         if length == 0 {
-            self.block_on(self.validate_empty_range(path, &key, range.start))?;
+            self.runtime.block_on(self.validate_empty_range(path, &key, range.start))?;
             return Ok(Vec::new());
         }
 
-        let bytes =
-            self.block_on(async { self.store.get_range(&key, range).await.map_err(|error| self.error(path, error)) })?;
+        let bytes = self
+            .runtime
+            .block_on(async { self.store.get_range(&key, range).await.map_err(|error| self.error(path, error)) })?;
         validate_read_length(path, length, bytes.len())?;
         Ok(bytes.into())
     }
@@ -509,7 +469,7 @@ impl FileSystem for ObjectStoreFileSystem {
     ) -> Result<(), FileSystemError> {
         let range = buffer_range(path, offset, buffer.len())?;
         let key = self.key(path)?;
-        self.block_on(self.read_into(path, &key, range, buffer, context))
+        self.runtime.block_on(self.read_into(path, &key, range, buffer, context))
     }
 
     fn read_ranges_into(
@@ -524,12 +484,13 @@ impl FileSystem for ObjectStoreFileSystem {
             .try_for_each_concurrent(self.concurrency, |(range, bytes)| {
                 self.read_into(path, &key, range, bytes, context)
             });
-        self.block_on(requests)
+        self.runtime.block_on(requests)
     }
 
     fn size(&self, path: &Path) -> Result<u64, FileSystemError> {
         let key = self.key(path)?;
-        self.block_on(async { Ok(self.store.head(&key).await.map_err(|error| self.error(path, error))?.size) })
+        self.runtime
+            .block_on(async { Ok(self.store.head(&key).await.map_err(|error| self.error(path, error))?.size) })
     }
 
     fn write(&self, path: &Path, bytes: &[u8], context: &TransferContext) -> Result<(), FileSystemError> {
@@ -538,7 +499,7 @@ impl FileSystem for ObjectStoreFileSystem {
 
         // Each upload copies at most one part at a time. Hold that space until the last request finishes.
         let reservation = MemoryBudget::Write.reserve(context, bytes.len().min(part_size))?;
-        self.block_on(async {
+        self.runtime.block_on(async {
             if bytes.len() <= part_size {
                 return self
                     .store
@@ -565,7 +526,7 @@ impl FileSystem for ObjectStoreFileSystem {
         replacement: &[u8],
     ) -> Result<(), FileSystemError> {
         let key = self.key(path)?;
-        self.block_on(async {
+        self.runtime.block_on(async {
             let mode = if let Some(expected) = expected {
                 let mut response = self.store.get(&key).await.map_err(|error| match error {
                     ObjectStoreError::NotFound { .. } => FileSystemError::Conflict { path: path.display().to_string() },
@@ -743,7 +704,7 @@ impl Write for ObjectWriter {
         // then needs only one part in the writer's buffer.
         if !bytes.is_empty() && self.bytes.content_length() == self.part_size {
             let part = std::mem::replace(&mut self.bytes, Self::buffer(&self.context)).freeze();
-            if let Err(error) = self.filesystem.clone().block_on(self.upload_part(part, false)) {
+            if let Err(error) = self.filesystem.clone().runtime.block_on(self.upload_part(part, false)) {
                 self.failure = Some(error.clone());
                 return Err(std::io::Error::other(error));
             }
@@ -767,7 +728,7 @@ impl FileWriter for ObjectWriter {
         }
 
         let part = std::mem::take(&mut self.bytes).freeze();
-        self.filesystem.clone().block_on(self.upload_part(part, true))
+        self.filesystem.clone().runtime.block_on(self.upload_part(part, true))
     }
 }
 
@@ -775,7 +736,7 @@ impl Drop for ObjectWriter {
     fn drop(&mut self) {
         // A writer can be dropped while unwinding, so report a cleanup failure without panicking.
         if self.upload.is_some()
-            && let Err(error) = self.filesystem.clone().block_on(self.abort())
+            && let Err(error) = self.filesystem.clone().runtime.block_on(self.abort())
         {
             // A closed stderr leaves no way to report the failure from this destructor.
             drop(writeln!(std::io::stderr(), "failed to abort a multipart upload: {error}"));
@@ -806,6 +767,7 @@ pub(crate) mod tests {
 
     use object_store::memory::InMemory;
     use pretty_assertions::assert_eq;
+    use tokio::runtime::Builder;
 
     use crate::filesystems::FileSystemPath;
     use crate::filesystems::memory::MemoryLimits;
@@ -1117,7 +1079,7 @@ pub(crate) mod tests {
             parent.read(),
             Err(FileSystemError::Io {
                 path: parent.to_string(),
-                message: "path has a component that object keys cannot represent".to_string(),
+                message: "path has a component that the file system cannot represent".to_string(),
             }),
         );
     }

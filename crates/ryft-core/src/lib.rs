@@ -74,9 +74,9 @@
 //!     transposition fit together.
 //!   - [`errors`] defines the crate-wide [`Error`] enum, [`CustomError`] for the typed errors of new operations and
 //!     transforms, and [`MaybeFallible`], which lets entry points accept both plain and fallible closures.
-//!   - [`filesystems`] reads and writes files on local disks and object stores. A [`FileSystemPath`] pairs a path with
-//!     its [`FileSystem`], and [`TransferContext`] applies memory limits and cancellation to all transfers of one
-//!     operation.
+//!   - [`filesystems`] reads and writes files on local disks and object stores and reads repositories on the Hugging
+//!     Face Hub. A [`FileSystemPath`] pairs a path with its [`FileSystem`], and [`TransferContext`] applies memory
+//!     limits and cancellation to all transfers of one operation.
 //!   - [`interpretation`] replays a staged [`Program`] in a chosen context through [`Program::interpret`] and
 //!     [`Program::interpret_in_context`]. Eager execution, restaging and transforms share this walk.
 //!   - [`macros`] holds declarative macros for implementing operations, such as elementwise operations and their
@@ -386,6 +386,8 @@ pub use tracing::{
     TracingScope, infer_output_type, trace,
 };
 
+#[cfg(feature = "hugging-face")]
+pub use filesystems::HuggingFaceFileSystem;
 #[cfg(feature = "object-store")]
 pub use filesystems::ObjectStoreFileSystem;
 

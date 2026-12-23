@@ -17,8 +17,9 @@
 //! The `checkpoints` feature exposes `ryft::checkpoints`, which saves and restores training state with safetensors.
 //! With `xla`, you can save and restore device arrays directly. The `zarr` feature enables `checkpoints` and adds
 //! Zarr support. Enable `zstd` to compress Zarr chunks with Zstandard. The `object-store` feature exposes
-//! `ryft::ObjectStoreFileSystem`, which stores files and checkpoints in object stores such as S3. It does not enable
-//! `checkpoints`.
+//! `ryft::ObjectStoreFileSystem`, which stores files and checkpoints in object stores such as S3. The `hugging-face`
+//! feature exposes `ryft::HuggingFaceFileSystem`, which reads models and datasets on the Hugging Face Hub. Neither of
+//! them enables `checkpoints`.
 //!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
