@@ -1180,7 +1180,7 @@ mod tests {
     use crate::kernels::gpu::lowering::{Buffer, Plan, SharedMemory, module};
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, STATIC_SHARED_MEMORY_BYTES};
+    use crate::kernels::gpu::{Compiler, DEFAULT_SHARED_MEMORY_BYTES};
 
     use super::*;
 
@@ -1206,7 +1206,7 @@ mod tests {
             &Target::new(9, 0)?,
             "copy",
             &[(0, r#type.clone())],
-            &SharedMemory::new(buffers, STATIC_SHARED_MEMORY_BYTES)?,
+            &SharedMemory::new(buffers, DEFAULT_SHARED_MEMORY_BYTES)?,
             if tma { &[0] } else { &[] },
             [1, 1, 1],
             |block, globals, shared, descriptors| {
@@ -1605,9 +1605,9 @@ mod tests {
         let (module, _, _, bytes) =
             module(&mlir_context, &kernel, &Target::new(9, 0).unwrap(), &options, &KernelSchedule::default()).unwrap();
 
-        // Each tile rounds up to 128 bytes, plus up to 112 bytes of padding and a 16-byte barrier slot.
-        // The two snapshots and their sum use one 16-byte slot each.
-        assert_eq!(bytes, 2 * (128 + 112 + 16) + 3 * 16);
+        // Align the base once and space the tiles 128 bytes apart. The two barriers, two snapshots and sum
+        // each start on a 16-byte boundary after the second tile.
+        assert_eq!(bytes, 112 + 128 + 16 + 5 * 16);
 
         let maps = mlir_context.llvm_array_type(mlir_context.signless_integer_type(8), 256).unwrap();
         let mut captures = 0;

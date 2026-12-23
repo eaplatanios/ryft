@@ -1426,7 +1426,7 @@ mod tests {
         let minimum = schedule.with_maximum_scratch_bytes(32 * 1024);
         assert!(matches!(
             Plan::new(&kernel, &target, &options, &minimum),
-            Err(Error::SharedMemory { required: 33_056, maximum: 32_768 }),
+            Err(Error::SharedMemory { required: 33_048, maximum: 32_768 }),
         ));
     }
 

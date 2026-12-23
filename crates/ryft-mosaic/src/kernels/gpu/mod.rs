@@ -260,7 +260,7 @@ impl Target {
             compute_capability: (major, minor),
             threads_per_block: 32,
             blocks_per_cluster: 1,
-            maximum_shared_memory_bytes: STATIC_SHARED_MEMORY_BYTES,
+            maximum_shared_memory_bytes: DEFAULT_SHARED_MEMORY_BYTES,
         })
     }
 
@@ -296,9 +296,9 @@ impl Target {
 
     /// Sets the shared memory limit per block. A zero limit admits only kernels requiring no shared storage.
     ///
-    /// When the estimated static layout exceeds 48 KiB, the compiler packs the buffers into one dynamic allocation. The
-    /// packed size can fall below 48 KiB. XLA checks the declared limit against every selected device's opt-in capacity
-    /// before execution. Devices without a reported capacity retain the 48 KiB limit.
+    /// The compiler packs shared buffers into one dynamic allocation, including any padding needed for alignment.
+    /// XLA checks the declared limit against every selected device's opt-in capacity before execution. Devices without
+    /// a reported capacity retain the 48 KiB limit.
     ///
     /// # Errors
     ///
@@ -919,7 +919,7 @@ const MAXIMUM_COPY_GROUPS: usize = 8;
 const SPECIALIZED_THREADS: u32 = 192;
 
 /// Maximum shared memory per block in bytes for a launch without shared memory opt-in.
-pub(crate) const STATIC_SHARED_MEMORY_BYTES: usize = 48 * 1024;
+pub(crate) const DEFAULT_SHARED_MEMORY_BYTES: usize = 48 * 1024;
 
 /// Version of the Mosaic GPU compiler configuration key. It stays at 1 until the first release of this crate.
 /// The lowering and analysis digests distinguish development builds that use the same schema.
@@ -1655,21 +1655,21 @@ pub(crate) mod tests {
         assert_eq!(report.require_applied("maximum_scratch_bytes"), Ok(()));
 
         // A smaller device limit can prevent admission even when the requested budget fits the kernel.
-        let limited = target.clone().with_maximum_shared_memory_bytes(15).unwrap();
+        let limited = target.clone().with_maximum_shared_memory_bytes(3).unwrap();
         let report = Compiler.report(&kernel, &limited, &options, &schedule);
         assert_eq!(report.require_applied("maximum_scratch_bytes"), Ok(()));
         assert!(matches!(
             Compiler.admit(&kernel, &limited, &options, &schedule),
-            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 16, maximum: 15 })),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 4, maximum: 3 })),
         ));
 
-        let too_small = schedule.with_maximum_scratch_bytes(15);
+        let too_small = schedule.with_maximum_scratch_bytes(3);
         let report = Compiler.report(&kernel, &target, &options, &too_small);
         assert_eq!(
             report.settings()["maximum_scratch_bytes"],
             KernelSetting::Rejected {
-                requested: "15".into(),
-                reason: "Mosaic GPU requires 16 shared memory bytes, exceeding the limit 15".into(),
+                requested: "3".into(),
+                reason: "Mosaic GPU requires 4 shared memory bytes, exceeding the limit 3".into(),
             },
         );
         assert_eq!(report.tuning_key(vec![1]), None);
@@ -2169,7 +2169,7 @@ pub(crate) mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
-        // One `U32` tile uses a single shared allocation. Above 48 KiB the launch requests its exact byte count.
+        // One `U32` tile needs no padding on either side of the default limit.
         let below = copy_definition(ArrayType::new_static(DataType::U32, [12_284]));
         let kernel = below.verify().unwrap();
         assert_eq!(Compiler.compile(&kernel, &target, &options, &schedule).unwrap().shared_memory_bytes(), 49_136);
@@ -2225,7 +2225,7 @@ pub(crate) mod tests {
         let compiled = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert_eq!(compiled.buffer_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
         assert_eq!(compiled.parameter_slots(), &[1]);
-        assert_eq!(compiled.shared_memory_bytes(), 16);
+        assert_eq!(compiled.shared_memory_bytes(), 4);
         assert_eq!(compiled.target(), &target);
         assert_eq!(compiled.hash(), &<[u8; 32]>::from(Sha256::digest(compiled.module())));
 
@@ -2253,10 +2253,10 @@ pub(crate) mod tests {
         let target = Target::new(9, 0).unwrap();
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
-        let schedule = KernelSchedule::default().with_maximum_scratch_bytes(15);
+        let schedule = KernelSchedule::default().with_maximum_scratch_bytes(3);
         assert!(matches!(
             Compiler.compile(&verified, &target, &Options::default(), &schedule),
-            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 16, maximum: 15 })),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 4, maximum: 3 })),
         ));
 
         let (blackwell, wgmma) = (Target::new(12, 1).unwrap(), Options::default().with_mma(Mma::Wgmma));

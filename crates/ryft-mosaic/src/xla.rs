@@ -35,7 +35,7 @@ use ryft_xla_sys::mlir::dialects::mosaic::gpu::{
     MOSAIC_GPU_FFI_TARGET, MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION,
 };
 
-use crate::kernels::gpu::{CompiledKernel, GpuOperation, STATIC_SHARED_MEMORY_BYTES, Target};
+use crate::kernels::gpu::{CompiledKernel, DEFAULT_SHARED_MEMORY_BYTES, GpuOperation, Target};
 
 /// Adapts checked Mosaic GPU source using the pinned native schemas for binary sources and resources.
 #[derive(Copy, Clone, Debug, Default)]
@@ -166,7 +166,7 @@ impl KernelTarget for Target {
             // CUDA guarantees the static budget even when PJRT omits the device's opt-in limit.
             let available = match device.attributes().get("shared_memory_per_block_optin") {
                 Some(PjrtValue::I64(bytes)) if *bytes > 0 => *bytes as usize,
-                _ => STATIC_SHARED_MEMORY_BYTES,
+                _ => DEFAULT_SHARED_MEMORY_BYTES,
             };
             if requested > available {
                 return Err(KernelCallError::Invalid {

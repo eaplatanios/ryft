@@ -155,7 +155,7 @@ struct SharedMemory {
     /// Physical buffers and their byte alignments in declaration order.
     buffers: Vec<(ArrayType, usize)>,
 
-    /// Byte offsets relative to the aligned dynamic base, empty for static attributions.
+    /// Byte offsets relative to the aligned base of the shared allocation.
     offsets: Vec<usize>,
 
     /// Total required bytes, including alignment padding.
@@ -2293,7 +2293,8 @@ mod tests {
     use ryft_mlir::dialects::mosaic::gpu::{mosaic_gpu_serde_pass_manager, mosaic_gpu_serde_version};
     use ryft_mlir::dialects::nvgpu;
     use ryft_mlir::{
-        Attribute, BlockArgumentRef, DialectHandle, OperationRef, OperationResultRef, Region, WalkOrder, WalkResult,
+        Attribute, BlockArgumentRef, DialectHandle, MemRefTypeRef, OperationRef, OperationResultRef, Region, WalkOrder,
+        WalkResult,
     };
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
@@ -2385,15 +2386,18 @@ mod tests {
         producer(predicate.operand_value(0).unwrap())
     }
 
+    /// Shared buffers use address space 3. Global buffers use the default address space.
+    fn is_shared(value: KernelValue<'_, '_>) -> bool {
+        value.r#type().unwrap().cast::<MemRefTypeRef>().unwrap().memory_space().unwrap().is_some()
+    }
+
     /// Returns the global loads and stores in the order emitted, ignoring copies between shared buffers.
     fn global_accesses(module: &Module<'_, '_>) -> Vec<&'static str> {
         let mut accesses = Vec::new();
         for operation in operations(module) {
             match operation.name().as_str().unwrap() {
-                "memref.load" if !operation.operand_value(0).unwrap().is::<BlockArgumentRef>() => accesses.push("load"),
-                "memref.store" if !operation.operand_value(1).unwrap().is::<BlockArgumentRef>() => {
-                    accesses.push("store")
-                }
+                "memref.load" if !is_shared(operation.operand_value(0).unwrap()) => accesses.push("load"),
+                "memref.store" if !is_shared(operation.operand_value(1).unwrap()) => accesses.push("store"),
                 _ => {}
             }
         }
@@ -2613,31 +2617,35 @@ mod tests {
         .unwrap();
         assert_eq!(buffer_types, vec![ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
         assert_eq!(slots, vec![1]);
-        assert_eq!(shared, 16);
+        assert_eq!(shared, 4);
         assert_eq!(
             launch_body(&module),
             indoc! {"
+                %26 = gpu.dynamic_shared_memory : memref<?xi8, #gpu.address_space<workgroup>>
+                %27 = unrealized_conversion_cast %26 : memref<?xi8, #gpu.address_space<workgroup>> to memref<?xi8, 3>
                 %c0 = arith.constant 0 : index
+                %view = memref.view %27[%c0][] : memref<?xi8, 3> to memref<1xi32, 3>
                 %c0_4 = arith.constant 0 : index
-                %c1_5 = arith.constant 1 : index
-                scf.for %arg15 = %arg5 to %c1_5 step %arg11 {
+                %c0_5 = arith.constant 0 : index
+                %c1_6 = arith.constant 1 : index
+                scf.for %arg14 = %arg5 to %c1_6 step %arg11 {
                   %true = arith.constant true
-                  %26 = scf.if %true -> (i32) {
-                    %27 = memref.load %24[%c0_4] : memref<1xi32>
-                    scf.yield %27 : i32
+                  %28 = scf.if %true -> (i32) {
+                    %29 = memref.load %24[%c0_5] : memref<1xi32>
+                    scf.yield %29 : i32
                   } else {
-                    %c0_i32_7 = arith.constant 0 : i32
-                    scf.yield %c0_i32_7 : i32
+                    %c0_i32 = arith.constant 0 : i32
+                    scf.yield %c0_i32 : i32
                   }
-                  memref.store %26, %arg14[%arg15] : memref<1xi32, 3>
+                  memref.store %28, %view[%arg14] : memref<1xi32, 3>
                 }
                 gpu.barrier
-                %c1_6 = arith.constant 1 : index
-                scf.for %arg15 = %arg5 to %c1_6 step %arg11 {
+                %c1_7 = arith.constant 1 : index
+                scf.for %arg14 = %arg5 to %c1_7 step %arg11 {
                   %true = arith.constant true
                   scf.if %true {
-                    %26 = memref.load %arg14[%arg15] : memref<1xi32, 3>
-                    memref.store %26, %24[%c0_4] : memref<1xi32>
+                    %28 = memref.load %view[%arg14] : memref<1xi32, 3>
+                    memref.store %28, %24[%c0_5] : memref<1xi32>
                   }
                 }
                 gpu.barrier
@@ -3041,7 +3049,7 @@ mod tests {
                     let width = operation.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value();
                     copies.push((integer_constant(pairs.operand_value(1).unwrap()), width));
                 }
-                "memref.load" if !operation.operand_value(0).unwrap().is::<BlockArgumentRef>() => {
+                "memref.load" if !is_shared(operation.operand_value(0).unwrap()) => {
                     let guard = operation.parent_operation().unwrap().unwrap();
                     assert_eq!(guard.name().as_str(), Ok("scf.if"));
                     let mask = producer(guard.operand_value(0).unwrap());
@@ -3096,8 +3104,8 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let (module, _, _, bytes) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
 
-            // Scratch and its loaded value each need 272 bytes for 67 `F32` elements after alignment.
-            assert_eq!(bytes, 544);
+            // Only the first of the two 67-element `F32` buffers needs trailing padding.
+            assert_eq!(bytes, 272 + 268);
             let mut groups = Vec::new();
             for operation in operations(&module) {
                 let name = operation.name().as_str().unwrap().to_owned();
@@ -3560,8 +3568,7 @@ mod tests {
             let update = operations
                 .iter()
                 .find(|operation| {
-                    operation.name().as_str() == Ok("memref.load")
-                        && operation.operand_value(0).unwrap().is::<BlockArgumentRef>()
+                    operation.name().as_str() == Ok("memref.load") && is_shared(operation.operand_value(0).unwrap())
                 })
                 .unwrap();
             let mut offset = producer(update.operand_value(1).unwrap());
@@ -3722,8 +3729,7 @@ mod tests {
         let store = operations
             .iter()
             .find(|operation| {
-                operation.name().as_str() == Ok("memref.store")
-                    && !operation.operand_value(1).unwrap().is::<BlockArgumentRef>()
+                operation.name().as_str() == Ok("memref.store") && !is_shared(operation.operand_value(1).unwrap())
             })
             .unwrap();
         let cast = producer(store.operand_value(0).unwrap());
@@ -3963,12 +3969,10 @@ mod tests {
             // The constant tile indices need no assertion token. The cache parameter uses its aliased output buffer.
             assert_eq!(slots, vec![0, 1, 3]);
 
-            // Shared buffers are launch block arguments. Only global stores count toward the two clipped tiles.
+            // Only global stores count toward the two clipped tiles.
             let mut stores = 0;
             for operation in operations(&module) {
-                if operation.name().as_str() == Ok("memref.store")
-                    && !operation.operand_value(1).unwrap().is::<BlockArgumentRef>()
-                {
+                if operation.name().as_str() == Ok("memref.store") && !is_shared(operation.operand_value(1).unwrap()) {
                     assert_eq!(operation.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.if"));
                     stores += 1;
                 }
@@ -4021,7 +4025,7 @@ mod tests {
         for operation in operations(&module) {
             match operation.name().as_str().unwrap() {
                 "memref.load"
-                    if operation.operand_value(0).unwrap().is::<BlockArgumentRef>()
+                    if is_shared(operation.operand_value(0).unwrap())
                         && operation.operand_value(1).unwrap().is::<OperationResultRef>() =>
                 {
                     carry = Some(operation.operand_value(0).unwrap());
@@ -4213,7 +4217,7 @@ mod tests {
         .unwrap();
 
         // The sum updates the initial load in place and the predicate stays in a register.
-        assert_eq!(bytes, 16);
+        assert_eq!(bytes, 8);
 
         // The source predicate must not run again after the third iteration.
         let [condition] = named_operations(&module, "scf.condition");
@@ -4368,7 +4372,7 @@ mod tests {
 
         // Only the predicate and final read need storage. Both barriers must precede the decision to enter
         // the body or leave the loop, even when every carry passes through unchanged.
-        assert_eq!(bytes, 2 * 16);
+        assert_eq!(bytes, 16 + 4);
         let [condition] = named_operations(&module, "scf.condition");
         let predicate = producer(condition.operand_value(0).unwrap());
         let evaluate = predicate.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
@@ -4464,7 +4468,7 @@ mod tests {
 
         // Reuse the initial load and keep the predicate in a register. The second carry needs a writable slot for its
         // initial literal, and both swapped values still need snapshots.
-        assert_eq!(bytes, 4 * 16);
+        assert_eq!(bytes, 3 * 16 + 8);
         let mut copies = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             if operation.name().as_str() == Ok("scf.while") {
@@ -4472,9 +4476,7 @@ mod tests {
                     if nested.name().as_str() == Ok("memref.store") {
                         let source = producer(nested.operand_value(0).unwrap());
                         assert_eq!(source.name().as_str(), Ok("memref.load"));
-                        let source = source.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap();
-                        let destination = nested.operand_value(1).unwrap().cast::<BlockArgumentRef>().unwrap();
-                        copies.push((source.argument_index(), destination.argument_index()));
+                        copies.push((source.operand_value(0).unwrap(), nested.operand_value(1).unwrap()));
                     }
                     WalkResult::Advance
                 });
@@ -4527,7 +4529,7 @@ mod tests {
         .unwrap();
 
         // Each carry reuses its initial read. Two results share one snapshot of the overwritten input.
-        assert_eq!(bytes, 6 * 16);
+        assert_eq!(bytes, 5 * 16 + 8);
 
         let operations = operations(&module);
         let loop_operation = operations.iter().find(|operation| operation.name().as_str() == Ok("scf.while")).unwrap();

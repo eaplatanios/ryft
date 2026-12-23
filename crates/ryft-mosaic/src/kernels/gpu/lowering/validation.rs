@@ -7,8 +7,7 @@
 //!
 //! Matrix products can read complete parameter windows directly or prefetch them into shared slots. A completed
 //! operation can also lend its barrier and packed inputs to a later product. The shared memory layout lists only
-//! physical allocations, in launch argument order. Their alignments determine both the conservative byte budget and
-//! the shared memory declarations emitted in the module.
+//! physical allocations. Their alignments determine the buffer offsets and the padding required at the base.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -33,9 +32,7 @@ use crate::kernels::gpu::lowering::{
 };
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
-use crate::kernels::gpu::{
-    Error, MAXIMUM_COPY_GROUPS, Mma, Options, SPECIALIZED_THREADS, STATIC_SHARED_MEMORY_BYTES, Target,
-};
+use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS, Mma, Options, SPECIALIZED_THREADS, Target};
 
 impl Plan {
     /// Plans storage and scheduling before module construction or a cache lookup. Checks source support, compilation
@@ -662,46 +659,36 @@ impl Plan {
 }
 
 impl SharedMemory {
-    /// Computes the byte budget and, for a dynamic allocation, the byte offset of each shared buffer.
+    /// Places stricter alignments first so that leading padding is paid only once. Offsets stay in buffer order.
     pub(super) fn new(buffers: Vec<(ArrayType, usize)>, maximum: usize) -> Result<Self, Error> {
-        let mut required = 0usize;
-        for &(ref r#type, alignment) in &buffers {
-            if !matches!(alignment, 16 | 128 | 256) {
-                return Err(Error::Invalid {
-                    message: "shared memory alignment must be 16, 128, or 256 bytes".to_owned(),
-                });
-            }
-
-            // Outlining can reorder globals. After rounding each allocation up to its own alignment, the preceding end
-            // is always a multiple of 16, so the worst remaining gap is the new alignment minus 16 bytes.
-            let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
-            required = bytes
-                .checked_next_multiple_of(alignment)
-                .and_then(|rounded| rounded.checked_add(alignment - 16))
-                .and_then(|charge| required.checked_add(charge))
-                .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
+        const ALIGNMENTS: [usize; 3] = [256, 128, 16];
+        if buffers.iter().any(|(_, alignment)| !ALIGNMENTS.contains(alignment)) {
+            return Err(Error::Invalid { message: "shared memory alignment must be 16, 128, or 256 bytes".to_owned() });
         }
 
-        let mut offsets = Vec::new();
-        if required > STATIC_SHARED_MEMORY_BYTES {
-            // Dynamic views have fixed offsets. NVVM guarantees a 16-byte aligned base, so a stronger alignment needs
-            // padding only once, before the first view.
-            required = 0;
-            let mut base_alignment = 16;
-            for &(ref r#type, alignment) in &buffers {
+        let mut offsets = vec![0; buffers.len()];
+        let mut required = 0usize;
+        let mut base_alignment = 16;
+        for alignment in ALIGNMENTS {
+            for (index, (r#type, requested)) in buffers.iter().enumerate() {
+                if *requested != alignment {
+                    continue;
+                }
+
                 base_alignment = base_alignment.max(alignment);
                 let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
                 let offset = required
                     .checked_next_multiple_of(alignment)
                     .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
-                offsets.push(offset);
+                offsets[index] = offset;
                 required = offset.checked_add(bytes).ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
             }
-            required = required
-                .checked_add(base_alignment - 16)
-                .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
         }
 
+        // The dynamic shared memory base is already aligned to 16 bytes.
+        required = required
+            .checked_add(base_alignment - 16)
+            .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
         if required > maximum {
             return Err(Error::SharedMemory { required, maximum });
         }
@@ -2038,6 +2025,7 @@ mod tests {
     };
     use ryft_macros::kernel;
 
+    use crate::kernels::gpu::DEFAULT_SHARED_MEMORY_BYTES;
     use crate::kernels::gpu::lowering::tests::{
         dimension_loop, rejection, render_module, scalar_extent_definition, tile_load_definition, tma_definition,
     };
@@ -2274,11 +2262,11 @@ mod tests {
         assert_eq!(plan.buffer_indices, [1]);
         assert!(plan.grid_extents.is_empty());
         assert_eq!(plan.storage, [(snapshot, scalar)]);
-        assert_eq!(plan.shared_memory.bytes, 16);
+        assert_eq!(plan.shared_memory.bytes, 4);
 
         assert!(matches!(
-            Plan::new(&kernel, &target, &options, &schedule.with_maximum_scratch_bytes(15)),
-            Err(Error::SharedMemory { required: 16, maximum: 15 }),
+            Plan::new(&kernel, &target, &options, &schedule.with_maximum_scratch_bytes(3)),
+            Err(Error::SharedMemory { required: 4, maximum: 3 }),
         ));
         assert!(matches!(
             Plan::new(&kernel, &target, &options.with_maximum_instructions(1), &schedule),
@@ -2381,7 +2369,7 @@ mod tests {
         let options = Options::default().with_tma(true);
         let plan = Plan::new(&kernel, &Target::new(12, 1).unwrap(), &options, &KernelSchedule::default()).unwrap();
         assert_eq!(plan.tma_copies.len(), 1);
-        assert_eq!(plan.shared_memory.bytes, 384);
+        assert_eq!(plan.shared_memory.bytes, 376);
         assert_eq!(
             plan.storage,
             [
@@ -2396,9 +2384,9 @@ mod tests {
                 &kernel,
                 &Target::new(12, 1).unwrap(),
                 &options,
-                &KernelSchedule::default().with_maximum_scratch_bytes(383),
+                &KernelSchedule::default().with_maximum_scratch_bytes(375),
             ),
-            Err(Error::SharedMemory { required: 384, maximum: 383 }),
+            Err(Error::SharedMemory { required: 376, maximum: 375 }),
         ));
     }
 
@@ -2409,7 +2397,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert!(plan.uses_tmem);
-        assert_eq!(plan.shared_memory.bytes, 32);
+        assert_eq!(plan.shared_memory.bytes, 20);
         assert_eq!(
             plan.storage.iter().map(|(_, value)| value.clone()).collect::<Vec<_>>(),
             vec![ArrayType::scalar(DataType::U32), ArrayType::scalar(DataType::U32)],
@@ -2720,7 +2708,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
         assert!(plan.uses_tmem);
-        assert_eq!(plan.shared_memory.bytes, 912);
+        assert_eq!(plan.shared_memory.bytes, 904);
         assert_eq!(
             plan.instruction_scratch.iter().map(|(_, types)| types.clone()).collect::<Vec<_>>(),
             vec![vec![ArrayType::new_static(DataType::U8, [512])]],
@@ -2736,7 +2724,7 @@ mod tests {
 
         let signs = ArrayType::new_static(DataType::U8, [128, 1]);
         let transport = ArrayType::new_static(DataType::U8, [512]);
-        assert_eq!(plan.shared_memory.bytes, 1408);
+        assert_eq!(plan.shared_memory.bytes, 1160);
         assert_eq!(
             plan.shared_memory.buffers.iter().map(|&(_, alignment)| alignment).collect::<Vec<_>>(),
             [16, 16, 16, 256, 256],
@@ -2751,9 +2739,9 @@ mod tests {
                 &kernel,
                 &target,
                 &Options::default(),
-                &KernelSchedule::default().with_maximum_scratch_bytes(1407),
+                &KernelSchedule::default().with_maximum_scratch_bytes(1159),
             ),
-            Err(Error::SharedMemory { required: 1408, maximum: 1407 }),
+            Err(Error::SharedMemory { required: 1160, maximum: 1159 }),
         ));
     }
 
@@ -2940,14 +2928,14 @@ mod tests {
         // The reference read publishes its result and the checked conversion consumes that shared slot. The coordinate
         // and its scalar representation stay in registers.
         assert_eq!(drains, [true, true, false, false]);
-        assert_eq!(plan.shared_memory.bytes, 16);
+        assert_eq!(plan.shared_memory.bytes, 4);
     }
 
     #[test]
     fn test_shared_memory_new_rejects_invalid_alignment() {
         let buffers = vec![(ArrayType::scalar(DataType::F32), 32)];
         assert!(matches!(
-            SharedMemory::new(buffers, STATIC_SHARED_MEMORY_BYTES),
+            SharedMemory::new(buffers, DEFAULT_SHARED_MEMORY_BYTES),
             Err(Error::Invalid { message }) if message == "shared memory alignment must be 16, 128, or 256 bytes",
         ));
     }

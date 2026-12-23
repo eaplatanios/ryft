@@ -815,37 +815,6 @@ impl<'c, 't> Lowering<'c, 't> {
         )
     }
 
-    /// Subtracts integers, clamping overflows to the nearest representable endpoint.
-    fn saturating_sub(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        data_type: DataType,
-        left: KernelValue<'c, 't>,
-        right: KernelValue<'c, 't>,
-    ) -> Result<KernelValue<'c, 't>, Error> {
-        let location = self.location;
-        if !data_type.is_signed() {
-            let left = self.maximum(block, data_type, left, right)?;
-            return append(block, arith::subi(left, right, location)?);
-        }
-
-        // Signed subtraction overflows exactly when both the subtrahend and the wrapped difference have the opposite
-        // sign from the minuend. The minuend's sign then determines which endpoint to use.
-        let difference = append(block, arith::subi(left, right, location)?)?;
-        let input_xor = append(block, arith::xori(left, right, location)?)?;
-        let difference_xor = append(block, arith::xori(left, difference, location)?)?;
-        let changed = append(block, arith::andi(input_xor, difference_xor, location)?)?;
-        let zero = self.literal(block, data_type, 0)?;
-        let less = IntegerComparisonPredicate::SignedLessThan;
-        let overflow = append(block, arith::cmpi(changed, zero, less, location)?)?;
-        let negative = append(block, arith::cmpi(left, zero, less, location)?)?;
-        let sign = 1 << (data_type.bit_width() - 1);
-        let minimum = self.literal(block, data_type, sign)?;
-        let maximum = self.literal(block, data_type, sign - 1)?;
-        let limit = append(block, arith::select(negative, minimum, maximum, location)?)?;
-        append(block, arith::select(overflow, limit, difference, location)?)
-    }
-
     /// Multiplies two values with the same rounding or wrapping behavior in dots, products and pointwise arithmetic.
     fn multiply(
         &self,
@@ -948,7 +917,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 append(block, arith::subf(values[0], values[1], location)?)?
             }
             ArrayOperation::Sub(_) => append(block, arith::subi(values[0], values[1], location)?)?,
-            ArrayOperation::SaturatingSub(_) => self.saturating_sub(block, data_type, values[0], values[1])?,
+            ArrayOperation::SaturatingSub(_) if data_type.is_signed() => {
+                append(block, llvm::intr_ssub_sat(values[0], values[1], values[0].r#type()?, location)?)?
+            }
+            ArrayOperation::SaturatingSub(_) => {
+                append(block, llvm::intr_usub_sat(values[0], values[1], values[0].r#type()?, location)?)?
+            }
             ArrayOperation::Mul(_) => self.multiply(block, data_type, values[0], values[1])?,
             ArrayOperation::Div(_) => append(block, arith::divf(values[0], values[1], location)?)?,
             ArrayOperation::Rsqrt(_) => append(block, math::rsqrt(values[0], location)?)?,
@@ -1673,6 +1647,8 @@ mod tests {
         for (operation, data_type, name) in [
             (ArrayOperation::Sub(SubOperation::new()), DataType::I32, "arith.subi"),
             (ArrayOperation::Sub(SubOperation::new()), DataType::F32, "arith.subf"),
+            (ArrayOperation::SaturatingSub(SaturatingSubOperation::new()), DataType::I32, "llvm.intr.ssub.sat"),
+            (ArrayOperation::SaturatingSub(SaturatingSubOperation::new()), DataType::U64, "llvm.intr.usub.sat"),
             (ArrayOperation::Div(DivOperation::new()), DataType::F32, "arith.divf"),
             (ArrayOperation::And(AndOperation::new()), DataType::I32, "arith.andi"),
             (ArrayOperation::Or(OrOperation::new()), DataType::I32, "arith.ori"),
@@ -1687,6 +1663,7 @@ mod tests {
                 assert_eq!(load.operand_value(0).unwrap(), store.operand_value(1).unwrap());
             }
             assert_eq!(output.operand_value(0).unwrap(), result.result(0).unwrap().as_ref());
+            assert_serializes(&module);
         }
     }
 
@@ -1711,51 +1688,6 @@ mod tests {
         assert_eq!(truncation.result(0).unwrap().r#type().unwrap(), byte);
         assert_eq!(extension.operand_value(0).unwrap().r#type().unwrap(), byte);
         assert_serializes(&module);
-    }
-
-    #[test]
-    fn test_lowering_array_saturating_sub() {
-        let mlir_context = MlirContext::new();
-        let operation = ArrayOperation::SaturatingSub(SaturatingSubOperation::new());
-        let signed = ArrayType::scalar(DataType::I32);
-        let module = verified_module(&mlir_context, &definition(operation.clone(), vec![signed.clone(), signed], 2));
-        let [difference] = named_operations(&module, "arith.subi");
-        let [limit, result] = named_operations(&module, "arith.select");
-        let left = difference.operand_value(0).unwrap();
-        let right = difference.operand_value(1).unwrap();
-
-        // Both the subtrahend and the wrapped result must differ in sign from the minuend to overflow.
-        let overflow = producer(result.operand_value(0).unwrap());
-        let changed = producer(overflow.operand_value(0).unwrap());
-        assert_eq!(changed.name().as_str(), Ok("arith.andi"));
-        for (position, value) in [right, difference.result(0).unwrap().as_ref()].into_iter().enumerate() {
-            let signs = producer(changed.operand_value(position).unwrap());
-            assert_eq!(signs.name().as_str(), Ok("arith.xori"));
-            assert_eq!(signs.operand_value(0).unwrap(), left);
-            assert_eq!(signs.operand_value(1).unwrap(), value);
-        }
-
-        let negative = producer(limit.operand_value(0).unwrap());
-        assert_eq!(negative.operand_value(0).unwrap(), left);
-        for predicate in [negative, overflow] {
-            assert_eq!(
-                predicate.integer_attribute(arith::CMP_PREDICATE_ATTRIBUTE).unwrap().signless_value(),
-                IntegerComparisonPredicate::SignedLessThan as i64,
-            );
-            assert_eq!(integer_constant(predicate.operand_value(1).unwrap()), 0);
-        }
-        let endpoints = [1, 2].map(|position| integer_constant(limit.operand_value(position).unwrap()));
-        assert_eq!(endpoints, [i64::from(i32::MIN), i64::from(i32::MAX)]);
-        assert_eq!(result.operand_value(1).unwrap(), limit.result(0).unwrap().as_ref());
-        assert_eq!(result.operand_value(2).unwrap(), difference.result(0).unwrap().as_ref());
-
-        // Unsigned saturation clamps the minuend before subtracting.
-        let unsigned = ArrayType::scalar(DataType::U64);
-        let module = verified_module(&mlir_context, &definition(operation, vec![unsigned.clone(), unsigned], 2));
-        let [difference] = named_operations(&module, "arith.subi");
-        let maximum = producer(difference.operand_value(0).unwrap());
-        assert_eq!(maximum.name().as_str(), Ok("arith.maxui"));
-        assert_eq!(difference.operand_value(1).unwrap(), maximum.operand_value(1).unwrap());
     }
 
     #[test]

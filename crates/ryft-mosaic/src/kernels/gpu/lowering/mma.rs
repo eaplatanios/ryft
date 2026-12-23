@@ -584,10 +584,10 @@ mod tests {
         // the maximum of eight outstanding groups, even when the operation is selected explicitly.
         let nine_groups = [None, None, None, None, None, None, None, Some(7), Some(0)];
         for (operation, options, data_type, stages, waits, bytes) in [
-            (portable.clone(), &options, DataType::F16, 1, &[Some(0), Some(0)][..], 11_744),
-            (portable.clone(), &options, DataType::F16, 2, &[None, Some(0)], 11_744),
-            (portable, &options, DataType::BF16, 2, &[None, Some(1), Some(0)], 16_352),
-            (explicit, &Options::default(), DataType::BF16, 8, &nine_groups, 44_000),
+            (portable.clone(), &options, DataType::F16, 1, &[Some(0), Some(0)][..], 11_504),
+            (portable.clone(), &options, DataType::F16, 2, &[None, Some(0)], 11_504),
+            (portable, &options, DataType::BF16, 2, &[None, Some(1), Some(0)], 16_112),
+            (explicit, &Options::default(), DataType::BF16, 8, &nine_groups, 43_760),
         ] {
             let definition = definition(operation, data_type, waits.len() * 16, 8);
             let kernel = definition.verify().unwrap();

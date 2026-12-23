@@ -875,8 +875,8 @@ mod tests {
         let options = Options::default().with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
 
-        // Three pairs of input tiles, eleven barriers and two scalar slots, each allocation aligned to 16 bytes.
-        let bytes = 3 * 2 * 32 * 32 * 2 + 96 + 2 * 16;
+        // Three pairs of input tiles, two aligned scalar slots and eleven barriers.
+        let bytes = 3 * 2 * 32 * 32 * 2 + 2 * 16 + 11 * 8;
         let exact = schedule.with_maximum_scratch_bytes(bytes);
         let plan = Plan::new(&kernel, &target, &options, &exact).unwrap();
         assert!(plan.pairs_products());

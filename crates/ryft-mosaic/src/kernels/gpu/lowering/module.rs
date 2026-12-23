@@ -4,8 +4,8 @@
 //! Each buffer retains its native slot through conversion to a flat memref. The host initializes any TMA descriptors
 //! before launching the device body with its planned shared memory.
 //!
-//! Before serialization, the compiler outlines the launch, lowers NVGPU operations and prepares NVVM operations for
-//! the runtime. It then applies the pinned Mosaic serialization pass and writes MLIR bytecode version 0.
+//! The compiler lowers NVGPU operations before serialization and leaves the launch intact. Mosaic moves the flat
+//! memref descriptors into the launch before outlining, so the kernel can capture the underlying buffer pointers.
 
 use ryft_core::{ArrayType, DataType};
 use ryft_mlir::dialects::gpu::{Dim3, LaunchProperties};
@@ -33,14 +33,13 @@ pub(super) const TMA_DESCRIPTOR_BYTES: usize = 128;
 /// complete window by value through the pinned native Mosaic ABI. This function terminates the launch block.
 ///
 /// Block arguments 0–11 are `block_id.{x,y,z}`, `thread_id.{x,y,z}`, `grid_dim.{x,y,z}`, and `block_dim.{x,y,z}`.
-/// Clustered launches append cluster IDs and grid dimensions in clusters before shared attributions. Arguments 15–17
-/// lower to PTX `%nclusterid`, which counts clusters along each axis. Physical grid dimensions count CTAs and must be
-/// divisible by the target's cluster dimensions.
+/// Clustered launches append cluster IDs and grid dimensions in clusters. Arguments 15–17 lower to PTX `%nclusterid`,
+/// which counts clusters along each axis. Physical grid dimensions count CTAs and must be divisible by the target's
+/// cluster dimensions.
 ///
 /// Each entry in `buffer_layout` pairs a slot in the native pointer array with the buffer's static, dense row-major
 /// type. Untiled explicit row-major layouts are accepted. Global and shared memrefs are flat, with one element for
-/// scalar arrays. [`serialize`] transfers the planned alignments to the outlined kernel's shared memory globals. Above
-/// CUDA's static limit the launch requests a single dynamic allocation and addresses each buffer by its byte offset.
+/// scalar arrays. Shared buffers are typed views into one dynamic allocation at their planned byte offsets.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build<'c, 't, B>(
     mlir_context: &'c Context<'t>,
@@ -147,11 +146,9 @@ where
         dimensions.push(append(&mut function_block, arith::constant(size, location)?)?);
     }
 
-    let dynamic = !shared_memory.offsets.is_empty();
-    let dynamic_bytes = if dynamic { shared_memory.bytes } else { 0 };
     let dynamic_shared_memory_size = append(
         &mut function_block,
-        arith::constant(mlir_context.integer_attribute(i32_type, dynamic_bytes as i64), location)?,
+        arith::constant(mlir_context.integer_attribute(i32_type, shared_memory.bytes as i64), location)?,
     )?;
 
     let cluster_dimensions = if clustered {
@@ -168,23 +165,9 @@ where
         None
     };
 
-    let configuration_count = if clustered { 18 } else { 12 };
-    let mut launch_types = vec![(index_type.as_ref(), location); configuration_count];
-    let static_buffers = if dynamic { &[] } else { shared_memory.buffers.as_slice() };
-    for (r#type, _) in static_buffers {
-        let (memref, _) = memref_type(mlir_context, r#type, true)?;
-        launch_types.push((memref, location));
-    }
-
-    let mut launch_block = mlir_context.block(&launch_types);
-    let shared = if dynamic {
-        dynamic_shared_memory(mlir_context, &mut launch_block, shared_memory)?
-    } else {
-        (configuration_count..launch_types.len())
-            .map(|index| launch_block.argument(index).map(|argument| argument.as_ref()))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-
+    let launch_types = [(index_type.as_ref(), location); 18];
+    let mut launch_block = mlir_context.block(if clustered { &launch_types } else { &launch_types[..12] });
+    let shared = dynamic_shared_memory(mlir_context, &mut launch_block, shared_memory)?;
     let descriptors = tma_descriptors(
         mlir_context,
         &mut function_block,
@@ -198,7 +181,7 @@ where
     body(&mut launch_block, &globals, &shared, &descriptors)?;
     launch_block.append_operation(gpu::terminator(location)?)?;
 
-    let mut launch = function_block.append_operation(gpu::launch(
+    function_block.append_operation(gpu::launch(
         LaunchProperties {
             async_dependencies: vec![token],
             grid_size: Dim3 { x: dimensions[0], y: dimensions[1], z: dimensions[2] },
@@ -207,7 +190,7 @@ where
             dynamic_shared_memory_size: Some(dynamic_shared_memory_size),
             module: None,
             function: None,
-            workgroup_attributions: Some(static_buffers.len()),
+            workgroup_attributions: None,
             async_object: None,
             cooperative: false,
             is_async: true,
@@ -215,17 +198,6 @@ where
         launch_block.try_into()?,
         location,
     )?)?;
-
-    let alignments = static_buffers
-        .iter()
-        .map(|&(_, alignment)| {
-            mlir_context.dictionary_attribute(&[mlir_context.named_attribute(
-                mlir_context.identifier("llvm.align"),
-                mlir_context.integer_attribute(mlir_context.signless_integer_type(64), alignment as i64),
-            )])
-        })
-        .collect::<Vec<_>>();
-    launch.set_attribute(gpu::WORKGROUP_ATTRIBUTION_ATTRIBUTES_ATTRIBUTE, mlir_context.array_attribute(&alignments));
 
     function_block.append_operation(func::r#return(&[] as &[KernelValue<'c, 't>], location)?)?;
     module.body()?.append_operation(func::func(
@@ -276,45 +248,14 @@ pub(crate) fn serialize(module: &Module<'_, '_>) -> Result<Vec<u8>, Error> {
 
     let mlir_context = module.context();
 
-    // GPU outlining drops the launch's attribution dictionaries. Preserve each alignment so GPU-to-NVVM conversion
-    // applies it to the corresponding shared memory global. The runtime skips launches that are already outlined.
-    let mut launch_alignments = Vec::new();
     let mut has_wgmma = false;
     module.as_operation()?.walk(WalkOrder::PreOrder, |operation| {
-        match operation.name().as_str() {
-            Ok("gpu.launch") => {
-                launch_alignments.push(operation.attribute(gpu::WORKGROUP_ATTRIBUTION_ATTRIBUTES_ATTRIBUTE));
-            }
-            Ok(nvvm::WGMMA_MMA_ASYNC_OPERATION) => has_wgmma = true,
-            _ => {}
+        if operation.name().as_str() == Ok(nvvm::WGMMA_MMA_ASYNC_OPERATION) {
+            has_wgmma = true;
+            return WalkResult::Interrupt;
         }
         WalkResult::Advance
     });
-
-    let launch_alignments = launch_alignments.into_iter().collect::<Result<Vec<_>, _>>()?;
-    if launch_alignments.len() > 1 {
-        return Err(ryft_mlir::Error::internal("the Mosaic GPU source must contain at most one launch").into());
-    }
-
-    let mut outlining = mlir_context.pass_manager()?;
-    outlining.add_pass(gpu::create_gpu_kernel_outlining_pass()?);
-    if !outlining.run(&module.as_operation()?).is_success() {
-        return Err(ryft_mlir::Error::internal("failed to outline Mosaic GPU kernels").into());
-    }
-
-    let mut functions = Vec::new();
-    module.as_operation()?.walk(WalkOrder::PreOrder, |operation| {
-        if operation.name().as_str() == Ok("gpu.func") {
-            functions.push(operation);
-        }
-        WalkResult::Advance
-    });
-
-    for mut function in functions {
-        if let Some(Some(alignments)) = launch_alignments.first() {
-            function.set_attribute(gpu::WORKGROUP_ATTRIBUTION_ATTRIBUTES_ATTRIBUTE, *alignments);
-        }
-    }
 
     // The runtime loads NVGPU and NVVM after parsing. Lower NVGPU tokens before writing bytecode. The pinned
     // deserializer restores the NVVM attributes for proxy fences, barriers, TMA and tensor memory. It cannot
@@ -524,12 +465,16 @@ fn tma_descriptors<'c, 't>(
     (0..sources.len()).map(|index| address(launch, base, byte, TMA_DESCRIPTOR_BYTES * index)).collect()
 }
 
-/// Views one dynamic shared allocation as typed buffers in the same order as the static attributions.
+/// Returns typed views of the shared allocation in buffer order.
 fn dynamic_shared_memory<'c, 't>(
     mlir_context: &'c Context<'t>,
     block: &mut DetachedBlock<'c, 't>,
     shared_memory: &SharedMemory,
 ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+    let Some(alignment) = shared_memory.buffers.iter().map(|&(_, alignment)| alignment).max() else {
+        return Ok(Vec::new());
+    };
+
     let location = mlir_context.unknown_location();
     let byte = mlir_context.signless_integer_type(8);
     let workgroup = mlir_context.gpu_address_space_attribute(gpu::AddressSpace::Workgroup)?;
@@ -545,7 +490,6 @@ fn dynamic_shared_memory<'c, 't>(
     // The pinned GPU-to-NVVM conversion aligns the dynamic base to 16 bytes. Compute the correction once for stricter
     // TMA and matrix alignments. All view offsets are relative to this aligned origin.
     let index = mlir_context.index_type();
-    let alignment = shared_memory.buffers.iter().map(|&(_, alignment)| alignment).max().unwrap();
     let padding = if alignment > 16 {
         let address = append(block, memref::extract_aligned_pointer_as_index(base, location)?)?;
         let zero = append(block, arith::constant(mlir_context.integer_attribute(index, 0), location)?)?;
@@ -598,7 +542,7 @@ mod tests {
     use ryft_mlir::BlockArgumentRef;
     use ryft_mlir::dialects::nvgpu;
 
-    use crate::kernels::gpu::STATIC_SHARED_MEMORY_BYTES;
+    use crate::kernels::gpu::DEFAULT_SHARED_MEMORY_BYTES;
     use crate::kernels::gpu::lowering::tests::{deserialize, integer_constant, producer};
     use crate::kernels::gpu::tests::{named_operations, operations};
 
@@ -613,7 +557,7 @@ mod tests {
             &target,
             "mixed_buffers",
             &[(0, ArrayType::scalar(DataType::I32)), (2, ArrayType::new_static(DataType::F32, [2, 3]))],
-            &SharedMemory::new(vec![(ArrayType::new_static(DataType::F32, [2, 3]), 16)], STATIC_SHARED_MEMORY_BYTES)
+            &SharedMemory::new(vec![(ArrayType::new_static(DataType::F32, [2, 3]), 16)], DEFAULT_SHARED_MEMORY_BYTES)
                 .unwrap(),
             &[],
             [2, 1, 1],
@@ -623,8 +567,7 @@ mod tests {
                 assert_eq!(globals[1].r#type()?.to_string(), "memref<6xf32>");
                 assert_eq!(shared.len(), 1);
                 assert_eq!(shared[0].r#type()?.to_string(), "memref<6xf32, 3>");
-                assert_eq!(block.arguments().count(), 13);
-                assert_eq!(block.argument(12)?.as_ref(), shared[0]);
+                assert_eq!(block.arguments().count(), 12);
                 block.append_operation(gpu::barrier(None, mlir_context.unknown_location())?)?;
                 Ok(())
             },
@@ -654,12 +597,9 @@ mod tests {
     fn test_build_dynamic_shared_memory() {
         let mlir_context = Context::new();
         let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(225 * 1024).unwrap();
-        let tile = ArrayType::new_static(DataType::F32, [51, 120]);
-        let barrier = ArrayType::scalar(DataType::U64);
-        for (buffers, dynamic) in [
-            (vec![(ArrayType::new_static(DataType::F32, [12_288]), 16)], 0),
-            // Static globals need more than 48 KiB. Packing the same three buffers brings the request just below it.
-            (vec![(tile.clone(), 128), (barrier, 16), (tile, 16)], 49_088),
+        for (buffers, bytes) in [
+            (vec![], 0),
+            (vec![(ArrayType::scalar(DataType::F32), 16)], 4),
             (vec![(ArrayType::new_static(DataType::F32, [57_600]), 16)], 225 * 1024),
         ] {
             let module = build(
@@ -670,26 +610,28 @@ mod tests {
                 &SharedMemory::new(buffers, target.maximum_shared_memory_bytes()).unwrap(),
                 &[],
                 [1, 1, 1],
-                |block, _, shared, _| {
-                    assert_eq!(block.arguments().count(), if dynamic == 0 { 13 } else { 12 });
-                    assert_eq!(shared[0].is::<BlockArgumentRef>(), dynamic == 0);
-                    Ok(())
-                },
+                |_, _, _, _| Ok(()),
             )
             .unwrap();
+
             let restored_context = Context::new();
             let restored = deserialize(&restored_context, &serialize(&module).unwrap());
-            let [launch] = named_operations(&restored, "gpu.launch_func");
-            assert_eq!(integer_constant(launch.operand_value(7).unwrap()), dynamic);
+            let [launch] = named_operations(&restored, "gpu.launch");
+            assert_eq!(integer_constant(launch.operand_value(7).unwrap()), bytes);
+            let allocations = operations(&restored)
+                .iter()
+                .filter(|operation| operation.name().as_str() == Ok("gpu.dynamic_shared_memory"))
+                .count();
+            assert_eq!(allocations, usize::from(bytes != 0));
         }
     }
 
     #[test]
     fn test_build_dynamic_shared_memory_alignment() {
-        // The transaction barrier precedes a 128-byte aligned tile and a 256-byte aligned operand transport. The final
-        // 240 bytes cover the worst possible alignment correction of the 16-byte aligned dynamic base.
+        // The 256-byte aligned transport comes first in memory, followed by the tile and then the barrier.
+        // The launch reserves another 240 bytes to align the 16-byte aligned dynamic base.
         let mlir_context = Context::new();
-        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(49_904).unwrap();
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(49_672).unwrap();
         let storage = vec![
             (ArrayType::scalar(DataType::U64), 16),
             (ArrayType::new_static(DataType::F32, [12_289]), 128),
@@ -715,7 +657,7 @@ mod tests {
                     assert_eq!(integer_constant(padding.operand_value(1).unwrap()), 255);
                     shifts.push(integer_constant(shift.operand_value(0).unwrap()));
                 }
-                assert_eq!(shifts, [0, 128, 49_408]);
+                assert_eq!(shifts, [49_424, 256, 0]);
                 Ok(())
             },
         )
@@ -723,8 +665,8 @@ mod tests {
 
         let restored_context = Context::new();
         let restored = deserialize(&restored_context, &serialize(&module).unwrap());
-        let [launch] = named_operations(&restored, "gpu.launch_func");
-        assert_eq!(integer_constant(launch.operand_value(7).unwrap()), 49_904);
+        let [launch] = named_operations(&restored, "gpu.launch");
+        assert_eq!(integer_constant(launch.operand_value(7).unwrap()), 49_672);
         let [_] = named_operations(&restored, "gpu.dynamic_shared_memory");
         let [_, _, _] = named_operations(&restored, "memref.view");
     }
@@ -738,13 +680,13 @@ mod tests {
             &target,
             "clustered",
             &[],
-            &SharedMemory::new(vec![(ArrayType::scalar(DataType::F32), 16)], STATIC_SHARED_MEMORY_BYTES).unwrap(),
+            &SharedMemory::new(vec![(ArrayType::scalar(DataType::F32), 16)], DEFAULT_SHARED_MEMORY_BYTES).unwrap(),
             &[],
             [4, 1, 1],
             |block, globals, shared, _| {
                 assert_eq!(globals.len(), 0);
-                assert_eq!(block.arguments().count(), 19);
-                assert_eq!(block.argument(18)?.as_ref(), shared[0]);
+                assert_eq!(block.arguments().count(), 18);
+                assert_eq!(shared.len(), 1);
                 assert_eq!(block.argument(12)?.r#type()?.to_string(), "index");
                 assert_eq!(block.argument(15)?.r#type()?.to_string(), "index");
                 Ok(())
@@ -848,7 +790,7 @@ mod tests {
             &Target::new(9, 0).unwrap(),
             "serialization",
             &[],
-            &SharedMemory::new(vec![(ArrayType::new_static(DataType::F32, [4]), 16)], STATIC_SHARED_MEMORY_BYTES)
+            &SharedMemory::new(vec![(ArrayType::new_static(DataType::F32, [4]), 16)], DEFAULT_SHARED_MEMORY_BYTES)
                 .unwrap(),
             &[],
             [1, 1, 1],
@@ -865,39 +807,6 @@ mod tests {
     }
 
     #[test]
-    fn test_serialize_shared_alignments() {
-        let mlir_context = Context::new();
-        let module = build(
-            &mlir_context,
-            &Target::new(9, 0).unwrap(),
-            "aligned_buffers",
-            &[],
-            &SharedMemory::new(
-                vec![
-                    (ArrayType::scalar(DataType::U64), 16),
-                    (ArrayType::new_static(DataType::F32, [32]), 128),
-                    (ArrayType::new_static(DataType::F16, [128]), 256),
-                ],
-                STATIC_SHARED_MEMORY_BYTES,
-            )
-            .unwrap(),
-            &[],
-            [1, 1, 1],
-            |_, _, _, _| Ok(()),
-        )
-        .unwrap();
-
-        serialize(&module).unwrap();
-        let mut attributes = Vec::new();
-        for operation in operations(&module) {
-            if let Some(value) = operation.attribute(gpu::WORKGROUP_ATTRIBUTION_ATTRIBUTES_ATTRIBUTE).unwrap() {
-                attributes.push(value.to_string());
-            }
-        }
-        assert_eq!(attributes, vec!["[{llvm.align = 16 : i64}, {llvm.align = 128 : i64}, {llvm.align = 256 : i64}]"]);
-    }
-
-    #[test]
     fn test_serialize_async_tokens() {
         let mlir_context = Context::new();
         let location = mlir_context.unknown_location();
@@ -907,7 +816,7 @@ mod tests {
             &Target::new(9, 0).unwrap(),
             "async_serialization",
             &[(0, r#type.clone())],
-            &SharedMemory::new(vec![(r#type, 16)], STATIC_SHARED_MEMORY_BYTES).unwrap(),
+            &SharedMemory::new(vec![(r#type, 16)], DEFAULT_SHARED_MEMORY_BYTES).unwrap(),
             &[],
             [1, 1, 1],
             |block, globals, shared, _descriptors| {
