@@ -56,7 +56,8 @@ where
 ///
 /// Native execution requires [`Mma::Tmem`](crate::kernels::gpu::Mma::Tmem), one block per 128 rows in the cluster and
 /// the tile sizes of [`GpuOperation::BlockScaledMatmul`]. Apply any outer scales explicitly to the product or to the
-/// completed sum. For logical elements and portable rounding, use [`ryft_kernels::scaled_dot`].
+/// completed sum. For logical elements and portable rounding, use [`ScaledDot`](ryft_core::ScaledDot) through
+/// `left.scaled_dot(right, left_scales, right_scales)` in a kernel body.
 ///
 /// # Errors
 ///
@@ -350,7 +351,7 @@ mod tests {
     use ryft_core::{Array, ArrayIrValue, Context, DataType, ReferenceRead, ReferenceWrite, TracingContext};
     use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelParameterAccess, scaled_dot,
+        Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelParameterAccess,
     };
     use ryft_macros::kernel;
 
@@ -583,7 +584,7 @@ mod tests {
             #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
             #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
         ) {
-            output.store(scaled_dot(left.load(), right.load(), left_scales.load(), right_scales.load()));
+            output.store(left.load().scaled_dot(right.load(), left_scales.load(), right_scales.load()));
         }
 
         let left_scales = ArrayType::new_static(DataType::F8E4M3FN, [128, 8]);

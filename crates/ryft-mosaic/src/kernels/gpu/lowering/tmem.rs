@@ -24,6 +24,7 @@ use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef, Value};
 
+use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::tiles::TileLayout;
@@ -66,6 +67,11 @@ impl<'c, 't> Tmem<'c, 't> {
     pub(super) fn with_scale_signs(mut self, signs: Option<Buffer<'c, 't>>) -> Self {
         self.scale_signs = signs;
         self
+    }
+
+    /// Returns the sign bits to fold into the packed elements when the scales carry signs.
+    pub(super) fn scale_signs(&self) -> Option<&Buffer<'c, 't>> {
+        self.scale_signs.as_ref()
     }
 }
 
@@ -223,6 +229,7 @@ impl<'c, 't> Lowering<'c, 't> {
         owner: ValueId,
         barrier_slot: KernelValue<'c, 't>,
         transport: InstructionId,
+        packed_left: Option<usize>,
         tile: Option<TileLayout>,
         accumulate: bool,
         scales: Option<&[Tmem<'c, 't>; 2]>,
@@ -233,7 +240,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let collective = self.cluster_rank.is_some();
         let contraction = tile.map_or(right.shape[usize::from(packed)], TileLayout::contraction);
 
-        let signs = [0, 1].map(|index| scales.and_then(|scales| scales[index].scale_signs.as_ref()));
+        let signs = [0, 1].map(|index| scales.and_then(|scales| scales[index].scale_signs()));
         if packed && signs.iter().any(Option::is_none) {
             return Err(Error::Unsupported {
                 operation: "mosaic_gpu.tmem",
@@ -245,6 +252,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let right_axis = usize::from(!packed);
         let left_base = if let Lowered::Tmem(input) = left {
             input.address
+        } else if let Some(slot) = packed_left {
+            self.tmem_descriptor(block, self.instruction_scratch[&transport][slot], contraction * element_bytes)?
         } else {
             let buffer = self.instruction_scratch[&transport][0];
             self.tmem_pack(block, left.reference(), buffer, 0, element_bytes, signs[0])?;
@@ -689,6 +698,16 @@ impl<'c, 't> Lowering<'c, 't> {
         output: &Reference<'c, 't>,
         factors: &[&Reference<'c, 't>],
     ) -> Result<(), Error> {
+        self.record_tmem_load(source)?;
+        self.with_participants(block, Participants::Compute, |lowering, body| {
+            lowering.tmem_load_rows(body, source, output, factors)
+        })?;
+
+        self.barrier(block)
+    }
+
+    /// Records the exact row and column interval read by each computation thread.
+    fn record_tmem_load(&mut self, source: &Tmem<'c, 't>) -> Result<(), Error> {
         for rank in 0..self.synchronization.len() {
             for thread in 0..128 {
                 self.record_synchronization(
@@ -707,11 +726,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
-        self.with_participants(block, Participants::Compute, |lowering, body| {
-            lowering.tmem_load_rows(body, source, output, factors)
-        })?;
-
-        self.barrier(block)
+        Ok(())
     }
 
     /// Transfers one complete row per lane of the four computation warps.
@@ -859,6 +874,102 @@ impl<'c, 't> Lowering<'c, 't> {
             self.location,
         )?)?;
         Ok(())
+    }
+
+    /// Seeds the entire sum before the loop, including when its trip count is zero.
+    pub(super) fn tmem_initialize_sum(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        sum: &Tmem<'c, 't>,
+        initial: &Initializer,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        self.tmem_write_sum(block, sum, |lowering, body, lane| {
+            lowering.initialize_matrix(body, lane, 0, initial, values)
+        })
+    }
+
+    /// Applies the row and column factors in order before adding this product to its slice of the resident sum.
+    pub(super) fn tmem_update_sum(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Tmem<'c, 't>,
+        sum: &Tmem<'c, 't>,
+        start: usize,
+        row: &Buffer<'c, 't>,
+        column: &Buffer<'c, 't>,
+    ) -> Result<(), Error> {
+        debug_assert!(start + source.columns <= sum.columns);
+        self.record_tmem_load(source)?;
+        self.tmem_write_sum(block, sum, |lowering, body, lane| {
+            let location = lowering.location;
+            let product = lowering.tmem_row_base(body, source)?;
+            let row = lowering.load(body, row, lowering.thread)?;
+            let row = lowering.broadcast_vector(body, row, LOAD_WIDTH)?;
+            for offset in (0..source.columns).step_by(LOAD_WIDTH) {
+                let index = lowering.index(body, start + offset)?;
+                let factors = append(
+                    body,
+                    vector::load(
+                        vector::LoadArguments {
+                            base: column.memref(),
+                            indices: vec![index],
+                            result_type: row.r#type()?,
+                            non_temporal: None,
+                            alignment: None,
+                        },
+                        location,
+                    )?,
+                )?;
+
+                let values = lowering.tmem_load_vector(body, product, offset, LOAD_WIDTH)?;
+                let values = append(body, arith::mulf(values, row, location)?)?;
+                let values = append(body, arith::mulf(values, factors, location)?)?;
+                let previous = lowering.tmem_load_vector(body, lane, start + offset, LOAD_WIDTH)?;
+                let updated = append(body, arith::addf(previous, values, location)?)?;
+                let words = lowering.tmem_pack_vector(body, updated, DataType::F32, LOAD_WIDTH)?;
+                lowering.tmem_store_vector(body, lane, start + offset, words)?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Streams the complete sum to the output before releasing its columns.
+    pub(super) fn tmem_store_sum(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        sum: &Tmem<'c, 't>,
+        outputs: &Epilogue,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        self.record_tmem_load(sum)?;
+        self.with_participants(block, Participants::Compute, |lowering, body| {
+            let lane = lowering.tmem_row_base(body, sum)?;
+            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
+            lowering.store_outputs(body, lane, 0, outputs, &[], values)?;
+            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+        })?;
+        self.barrier(block)
+    }
+
+    /// Each warp owns its rows and completes each load with `wait::ld` before overwriting the same columns.
+    /// Record the update as one store and publish all rows together before another warp can reuse the allocation.
+    fn tmem_write_sum(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        sum: &Tmem<'c, 't>,
+        write: impl FnOnce(&Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.record_uniform_synchronization(SynchronizationEvent::StoreTensorMemory { value: sum.owner })?;
+        self.with_participants(block, Participants::Compute, |lowering, body| {
+            let lane = lowering.tmem_row_base(body, sum)?;
+            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
+            write(lowering, body, lane)?;
+            lowering.tmem_complete(body, nvvm::Tcgen05WaitKind::Store)?;
+            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+        })?;
+        self.barrier(block)
     }
 
     /// Completes this thread's outstanding tensor memory loads or stores before accessing their results.
@@ -1012,7 +1123,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Packs one CTA's portion of an input into shared memory, with the contraction dimension varying fastest.
-    fn tmem_pack(
+    pub(super) fn tmem_pack(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         window: &Reference<'c, 't>,
@@ -1032,9 +1143,14 @@ impl<'c, 't> Lowering<'c, 't> {
         let local_major = window.shape[major_axis] / if self.cluster_rank.is_some() { 2 } else { 1 };
         let local_columns = if contraction_minor { contraction } else { local_major };
 
-        // The swizzle preserves each 16-byte sector. Move a full sector of the left input and transpose four
-        // adjacent right elements per thread. Formats with block scaling use a single byte per thread.
-        let vector_width = if element_bytes == 1 {
+        // The swizzle preserves each 16-byte sector. A contiguous `NVFP4` block occupies half a sector and shares
+        // one sign. Whole input windows and row partitions preserve the block's alignment.
+        let packed_block = signs.is_some() && window.strides[1] == 1 && window.strides[0].is_multiple_of(8);
+        let alignment =
+            packed_block.then(|| self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(64), 8));
+        let vector_width = if packed_block {
+            8
+        } else if element_bytes == 1 {
             1
         } else if contraction_minor {
             8
@@ -1068,6 +1184,21 @@ impl<'c, 't> Lowering<'c, 't> {
                 if major_axis == 0 { (source_major, reduction) } else { (reduction, source_major) };
             let source_index = lowering.tmem_source_index(body, window, source_row, source_column)?;
 
+            // XOR the scale sign into both `E2M1` nibbles of each byte, including signed zeros.
+            let apply_sign = |body: &mut DetachedBlock<'c, 't>, value| {
+                let Some(signs) = signs else { return Ok(value) };
+                let block_bytes = lowering.index(body, 8)?;
+                let scale_column = append(body, arith::divui(source_column, block_bytes, lowering.location)?)?;
+                let scale_columns = lowering.index(body, contraction / 8)?;
+                let scale_index = lowering.row_major_index(body, source_row, scale_columns, scale_column)?;
+                let sign = lowering.load(body, signs, scale_index)?;
+                let shift = lowering.integer(body, 8, 4)?;
+                let low_sign = append(body, arith::shrui(sign, shift, lowering.location)?)?;
+                let mask = append(body, arith::ori(sign, low_sign, lowering.location)?)?;
+                let mask = if packed_block { lowering.broadcast_vector(body, mask, vector_width)? } else { mask };
+                append(body, arith::xori(value, mask, lowering.location)?)
+            };
+
             if vector_width > 1 {
                 let element = element_type(lowering.mlir_context, source.r#type.data_type())?;
                 let vector = lowering.mlir_context.vector_type(
@@ -1084,11 +1215,12 @@ impl<'c, 't> Lowering<'c, 't> {
                             indices: vec![source_index],
                             result_type: vector.as_ref(),
                             non_temporal: None,
-                            alignment: None,
+                            alignment,
                         },
                         lowering.location,
                     )?,
                 )?;
+                let values = apply_sign(body, values)?;
 
                 if !contraction_minor {
                     for element_index in 0..vector_width {
@@ -1120,7 +1252,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         base: transport,
                         indices: vec![swizzled],
                         non_temporal: None,
-                        alignment: None,
+                        alignment,
                     },
                     lowering.location,
                 )?)?;
@@ -1129,21 +1261,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             let value = lowering.load(body, source, source_index)?;
-            let value = if let Some(signs) = signs {
-                // One signed scale covers eight packed bytes. XOR its sign into each of the two `E2M1` nibbles.
-                let block_bytes = lowering.index(body, 8)?;
-                let scale_column = append(body, arith::divui(source_column, block_bytes, lowering.location)?)?;
-                let scale_columns = lowering.index(body, contraction / 8)?;
-                let scale_index = lowering.row_major_index(body, source_row, scale_columns, scale_column)?;
-                let sign = lowering.load(body, signs, scale_index)?;
-                let shift = lowering.integer(body, 8, 4)?;
-                let low_sign = append(body, arith::shrui(sign, shift, lowering.location)?)?;
-                let both_signs = append(body, arith::ori(sign, low_sign, lowering.location)?)?;
-                append(body, arith::xori(value, both_signs, lowering.location)?)?
-            } else {
-                value
-            };
-
+            let value = apply_sign(body, value)?;
             body.append_operation(memref::store(value, transport, &[swizzled], false, None, lowering.location)?)?;
 
             Ok(())
@@ -1325,9 +1443,18 @@ impl<'c, 't> Lowering<'c, 't> {
         let row_start = append(block, arith::muli(row, width, self.location)?)?;
         let row_start = append(block, arith::addi(array.offset, row_start, self.location)?)?;
 
+        Ok((row, row_start, self.tmem_row_base(block, tensor)?))
+    }
+
+    /// Returns the first column in the rows owned by this warp.
+    fn tmem_row_base(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        tensor: &Tmem<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
         let integer = self.mlir_context.signless_integer_type(32);
         let base = append(block, llvm::ptrtoint(tensor.address, integer, self.location)?)?;
-        Ok((row, row_start, self.tmem_lane(block, base)?))
+        self.tmem_lane(block, base)
     }
 
     /// The high 16 bits select a tensor memory lane. Each warp advances by 32 lanes at the same column.
@@ -2151,14 +2278,16 @@ mod tests {
                 }
 
                 // A grid step moves a full input tile. The second CTA starts halfway through that tile.
-                if mapped
-                    && name == "memref.load"
-                    && matches!(
-                        operation.operand_value(0).unwrap().r#type().unwrap().to_string().as_str(),
-                        "memref<32768xi8>" | "memref<4096xi8>",
-                    )
-                {
-                    let address = producer(operation.operand_value(1).unwrap());
+                if mapped && name == "vector.store" && is_shared(operation.operand_value(1).unwrap()) {
+                    let signed = producer(operation.operand_value(0).unwrap());
+                    assert_eq!(signed.name().as_str(), Ok("arith.xori"));
+                    let load = producer(signed.operand_value(0).unwrap());
+                    assert_eq!(load.name().as_str(), Ok("vector.load"));
+                    assert!(!is_shared(load.operand_value(0).unwrap()));
+                    assert_eq!(load.result_type(0).unwrap().to_string(), "vector<8xi8>");
+                    assert_eq!(load.integer_attribute("alignment").unwrap().signless_value(), 8);
+                    assert_eq!(operation.integer_attribute("alignment").unwrap().signless_value(), 8);
+                    let address = producer(load.operand_value(1).unwrap());
                     let origin = producer(address.operand_value(0).unwrap());
                     let row_origin = producer(origin.operand_value(0).unwrap());
                     let row_offset = producer(row_origin.operand_value(1).unwrap());
@@ -2171,6 +2300,25 @@ mod tests {
                         integer_constant(start.operand_value(1).unwrap()),
                         integer_constant(offset.operand_value(1).unwrap()),
                     ));
+
+                    // The same tile row supplies one sign for all sixteen elements, in both nibbles.
+                    let broadcast = producer(signed.operand_value(1).unwrap());
+                    assert_eq!(broadcast.name().as_str(), Ok("vector.broadcast"));
+                    let mask = producer(broadcast.operand_value(0).unwrap());
+                    assert_eq!(mask.name().as_str(), Ok("arith.ori"));
+                    let low = producer(mask.operand_value(1).unwrap());
+                    assert_eq!(low.name().as_str(), Ok("arith.shrui"));
+                    assert_eq!(integer_constant(low.operand_value(1).unwrap()), 4);
+                    assert_eq!(low.operand_value(0).unwrap(), mask.operand_value(0).unwrap());
+                    let sign = producer(mask.operand_value(0).unwrap());
+                    assert!(is_shared(sign.operand_value(0).unwrap()));
+                    let index = producer(sign.operand_value(1).unwrap());
+                    let scale_row = producer(index.operand_value(0).unwrap());
+                    assert_eq!(scale_row.operand_value(0).unwrap(), row_start.operand_value(0).unwrap());
+                    let column = producer(index.operand_value(1).unwrap());
+                    assert_eq!(column.name().as_str(), Ok("arith.divui"));
+                    assert_eq!(column.operand_value(0).unwrap(), physical.operand_value(1).unwrap());
+                    assert_eq!(integer_constant(column.operand_value(1).unwrap()), 8);
                 }
 
                 if matches!(name.as_str(), "arith.mulf" | "arith.addf") {
@@ -2456,6 +2604,73 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_tmem_update_sum() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn accumulate<const N: usize>(
+            #[input(data_type = U8, rank = 2)] left: &Array,
+            #[input(data_type = U8, rank = 2)] right: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
+            #[input(data_type = F32, rank = 2)] rows: &Array,
+            #[input(data_type = F32, rank = 2)] columns: &Array,
+            #[output(data_type = F32, shape = [128, N])] output: &mut Array,
+        ) {
+            let mut sum = zeros::<f32>([128, N]);
+            for index in 0..2 {
+                let row = rows.load();
+                let column = columns.load();
+                let product = tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load());
+                sum += product * row * column;
+            }
+            output.store(sum);
+        }
+
+        let context = Context::new();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(128 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+        for (channels, width) in [(256, 256), (32, 1)] {
+            let definition = if channels == 256 { accumulate::definition::<256> } else { accumulate::definition::<32> };
+            let definition = definition(
+                &ArrayType::new_static(DataType::U8, [128, 32]),
+                &ArrayType::new_static(DataType::U8, [channels, 32]),
+                &ArrayType::new_static(DataType::F8E4M3FN, [128, 4]),
+                &ArrayType::new_static(DataType::F8E4M3FN, [channels, 4]),
+                &ArrayType::new_static(DataType::F32, [128, 1]),
+                &ArrayType::new_static(DataType::F32, [1, width]),
+            )
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+
+            // A single broadcast scalar cannot supply a full vector of column factors.
+            if width == 1 {
+                let [add] = named_operations(&module, "arith.addf");
+                assert_eq!(add.result_type(0).unwrap().to_string(), "f32");
+            } else {
+                // Two 128-column issues share one set of factors. The second must continue at column 128.
+                let adds = named_operations::<8>(&module, "arith.addf");
+                for (index, add) in adds.into_iter().enumerate() {
+                    let columns = producer(add.operand_value(1).unwrap());
+                    let rows = producer(columns.operand_value(0).unwrap());
+                    let factors = producer(columns.operand_value(1).unwrap());
+                    assert_eq!(rows.name().as_str(), Ok("arith.mulf"));
+                    assert_eq!(columns.name().as_str(), Ok("arith.mulf"));
+                    assert_eq!(producer(rows.operand_value(1).unwrap()).name().as_str(), Ok("vector.broadcast"));
+                    assert_eq!(factors.name().as_str(), Ok("vector.load"));
+                    assert_eq!(integer_constant(factors.operand_value(1).unwrap()), (index * 32) as i64);
+                }
+            }
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
     fn test_lowering_tmem_load_multiple_uses() {
         #[kernel(crate = "ryft_kernels")]
         fn scaled(
@@ -2639,6 +2854,77 @@ mod tests {
                     context.vector_type(element, &dimensions, location).unwrap().as_ref(),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_lowering_tmem_pack_invariant_input() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn projections(
+            #[input(data_type = U8, rank = 2)] left: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] first_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] second_scales: &Array,
+            #[input(data_type = U8, rank = 2)] right: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] scales: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let first = first_scales.load();
+            let second = second_scales.load();
+            let mut total = zeros::<f32>([128, 32]);
+            for index in 0..3 {
+                let values = right.load();
+                let factors = scales.load();
+                let product = tmem_scaled_matmul(matrix, values, first, factors);
+                total += product + tmem_scaled_matmul(matrix, values, second, factors);
+            }
+            output.store(total);
+        }
+
+        let scales = ArrayType::new_static(DataType::F8E4M3FN, [128, 4]);
+        let definition = projections::definition(
+            &ArrayType::new_static(DataType::U8, [128, 32]),
+            &scales,
+            &scales,
+            &ArrayType::new_static(DataType::U8, [32, 32]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [32, 4]),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(128 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+
+        // The same bytes with different scale signs need distinct packed inputs. Without room for the second
+        // input, both products pack into the same buffer inside the loop.
+        let context = Context::new();
+        for (budget, expected) in [(plan.shared_memory.bytes, 2), (plan.shared_memory.bytes - 1, 0)] {
+            let schedule = schedule.with_maximum_scratch_bytes(budget);
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let mut packed = Vec::new();
+            for operation in operations(&module) {
+                if operation.name().as_str() == Ok("vector.store")
+                    && is_shared(operation.operand_value(1).unwrap())
+                    && producer(operation.operand_value(0).unwrap()).name().as_str() == Ok("arith.xori")
+                {
+                    let packing = operation.parent_operation().unwrap().unwrap();
+                    let parent = packing.parent_operation().unwrap().unwrap();
+                    if parent.name().as_str() == Ok("gpu.launch") {
+                        packed.push(operation.operand_value(1).unwrap());
+                    }
+                }
+            }
+            assert_eq!(packed.len(), expected);
+            if expected == 2 {
+                assert_ne!(packed[0], packed[1]);
+            }
+            assert_serializes(&module);
         }
     }
 

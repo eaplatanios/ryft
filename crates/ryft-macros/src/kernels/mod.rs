@@ -1691,11 +1691,10 @@ impl KernelCodeGenerator {
     /// Generates an ordinary Rust call or one of the built-in functions recognized by its unqualified name (i.e.,
     /// `zeros::<T>(shape)`, `ones::<T>(shape)`, `full(shape, literal)`, `scalar::<T>(size)`, `iota::<T>(extent)`,
     /// `iota_nd::<T>(shape, axis)`, `scratch::<T>(shape)`, `scratch_aligned::<T>(shape, alignment)`,
-    /// `concatenate([inputs], axis)`, `select(mask, on_true, on_false)`, and `scaled_dot(left, right, left_scales,
-    /// right_scales)`). Shapes, extents, axes, and alignments are shape metadata, `T` is the element type, and
-    /// `full` may also name its element type explicitly (e.g., `full::<f32>(shape, 0.5)`) instead of taking it from
-    /// its literal. `iota` counts along the only axis of a vector, `iota_nd` counts along the selected axis of a tile,
-    /// and `scratch` uses the natural alignment of `T`.
+    /// `concatenate([inputs], axis)`, and `select(mask, on_true, on_false)`). Shapes, extents, axes, and alignments
+    /// are shape metadata, `T` is the element type, and `full` may also name its element type explicitly (e.g.,
+    /// `full::<f32>(shape, 0.5)`) instead of taking it from its literal. `iota` counts along the only axis of a vector,
+    /// `iota_nd` counts along the selected axis of a tile, and `scratch` uses the natural alignment of `T`.
     fn generate_call(&self, call: &syn::ExprCall, scope: &Scope, results: CallResults) -> syn::Result<GeneratedValue> {
         /// Helpers supported in kernel expressions, in lowering order.
         enum Helper {
@@ -1709,7 +1708,6 @@ impl KernelCodeGenerator {
             ScratchAligned,
             Concatenate,
             Select,
-            ScaledDot,
         }
 
         let Self { kernels, core, .. } = self;
@@ -1735,7 +1733,6 @@ impl KernelCodeGenerator {
             "scratch_aligned" => (Helper::ScratchAligned, 2),
             "concatenate" => (Helper::Concatenate, 2),
             "select" => (Helper::Select, 3),
-            "scaled_dot" => (Helper::ScaledDot, 4),
             _ => return self.generate_function(path, call, scope, results),
         };
 
@@ -1750,7 +1747,7 @@ impl KernelCodeGenerator {
             ));
         }
 
-        let accepts_element_type = !matches!(helper, Helper::Concatenate | Helper::Select | Helper::ScaledDot);
+        let accepts_element_type = !matches!(helper, Helper::Concatenate | Helper::Select);
         let element = match &segment.arguments {
             syn::PathArguments::None => None,
             arguments if !accepts_element_type => {
@@ -1893,11 +1890,6 @@ impl KernelCodeGenerator {
                     let __kernel_predicate = #mask;
                     #selection
                 })
-            }
-            Helper::ScaledDot => {
-                let inputs =
-                    call.args.iter().map(|input| self.generate_value(input, scope)).collect::<syn::Result<Vec<_>>>()?;
-                quote!(#kernels::KernelContextExtension::scaled_dot(&__kernel_context, #(&(#inputs)),*)?)
             }
         };
         Ok(GeneratedValue { tokens, kind })
@@ -5243,10 +5235,6 @@ mod tests {
         assert!(call(parse_quote!(arange::<f32>(8))).is_ok());
         assert_eq!(error(parse_quote!(zeros::<f32>([8], [8]))), "kernel `zeros` takes 1 argument but received 2");
         assert_eq!(error(parse_quote!(select(left))), "kernel `select` takes 3 arguments but received 1");
-        assert_eq!(
-            error(parse_quote!(scaled_dot::<f32>(left, right, left_scales, right_scales))),
-            "kernel `scaled_dot` does not take an element type",
-        );
         assert_eq!(error(parse_quote!(zeros([8]))), "kernel `zeros` requires one explicit element type");
         assert_eq!(error(parse_quote!(scalar(1))), "kernel `scalar` requires one explicit element type");
         assert_eq!(error(parse_quote!(scalar::<_>(1))), "kernel `scalar` requires one explicit element type");

@@ -38,10 +38,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Loops with native block-scaled products can now defer pointwise arithmetic and reuse a product's storage for
-  its last pointwise consumer before quantization.
-- Synchronization checks now replay every loop tail through four rotations of the input buffers and check space
-  for both projections in each intermediate slot.
+- A loop can pack invariant `NVFP4` elements with their scale signs once, prefetch changing scales and keep a sum of
+  products with separate row and column factors in tensor memory.
+- The 192-thread pipeline can now stage rows for a single product, read several index tables and write complete tiles
+  in loop order when the writes cannot interfere with other accesses.
+- Loops with native block-scaled products can now defer pointwise arithmetic and reuse a product's storage for its last
+  pointwise consumer before quantization.
+- Synchronization checks now replay every loop tail through four rotations of the input buffers and check space for both
+  projections in each intermediate slot.
 - Portable loops can retain an invariant input and a running sum in tensor memory across products. Independent array
   calculations can overlap a product, and uniform scalars can stay in registers.
 - Reduced shared memory use for row reductions and final stores that scale or normalize rows or convert the element

@@ -162,7 +162,7 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
         let cell_type = region.atoms()[cells.index()].r#type();
         let Some(shape) = cell_type.as_array_type().unwrap().static_shape() else { continue };
         if !matches!(array.data_type(), DataType::BF16 | DataType::F16)
-            || !matches!(load.block_shape(), [1, _])
+            || load.block_shape().split_last().is_none_or(|(_, leading)| leading.iter().any(|&size| size != 1))
             || rows > MAX_DESCRIPTOR_STRIDE
             || !rows.is_multiple_of(8)
             || !columns.is_multiple_of(8)
@@ -181,9 +181,11 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
             column_offset: 0,
         };
 
-        // The product pipeline can read the same tile in both orientations. The ordinary path may partition the
-        // physical copy by output column, so it must retain the original layout when another reader needs the tile.
-        if [source, cells, ordered, restored, right].iter().any(|input| uses[input.index()] != 1) {
+        // The product pipeline can read the same tile in both orientations. The ordinary path can only partition
+        // a rank-2 physical copy by output column, and only when no other reader needs the original layout.
+        if load.block_shape().len() != 2
+            || [source, cells, ordered, restored, right].iter().any(|input| uses[input.index()] != 1)
+        {
             matrix.shared_tiles.insert(id, layout);
             continue;
         }

@@ -12,8 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Kernel bodies can now pass dimensions to Rust and inline helpers and use the dimensions they return.
 - Added `VerifiedKernel::loop_bounds` to identify unit-step loops with a constant or invariant runtime limit.
-- Added `KernelContextExtension::scaled_dot` for portable block-scaled products. Pass both element tiles and their
-  scale tiles to infer the two block sizes and accumulate in `F32`.
+- Kernel bodies support `left.scaled_dot(right, left_scales, right_scales)` through `ryft_core::ScaledDot`. Each
+  scale tile determines its own block size. The default accumulation type is `F32`.
 
 ### Changed
 

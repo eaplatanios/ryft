@@ -130,10 +130,10 @@ own workload. Two-block clusters require 128 threads per block.
 
 ### Block-Scaled Products
 
-Call `scaled_dot(left, right, left_scales, right_scales)` directly in a portable `#[kernel]` body. The macro uses
-`KernelContextExtension::scaled_dot` on the active context. The scales of a `[M, K]` by `[K, N]` product have shapes
-`[M, L]` and `[R, N]`. Their block sizes are `K / L` and `K / R`. The interpreter multiplies each logical element
-by its block scale in `BF16` and accumulates in `F32`.
+Use `left.scaled_dot(right, left_scales, right_scales)` in a portable `#[kernel]` body. The macro pairs each
+logical element tile with its scales and calls `ScaledDot::scaled_dot`. For a `[M, K]` by `[K, N]` product,
+the scales have shapes `[M, L]` and `[R, N]`. Their block sizes are `K / L` and `K / R`. The interpreter multiplies
+each element by its block scale in `BF16` and accumulates in `F32` by default.
 
 For native rounding, import `tmem_scaled_matmul` and `GpuOperation` from `ryft::mosaic::kernels::gpu`, declare
 `#[kernel(extension = GpuOperation)]` and select `Mma::Tmem`. Pass the same four inputs in the following layouts.

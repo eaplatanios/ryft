@@ -2644,6 +2644,9 @@ pub(super) enum ProductAction {
     /// The accumulating product adds to the sum and signals the release of its input slot on completion.
     Accumulate,
 
+    /// Without a second product, the matrix issuer releases the input slot once all computation warps have read it.
+    Release,
+
     /// The computation warps publish the starting contents of tensor memory.
     Initialize {
         /// Number of warps contributing one arrival each to the initial barrier.
@@ -2656,8 +2659,12 @@ pub(super) enum ProductAction {
     /// The computation warps acquire the same input slot as the matrix issuer for their own row calculations.
     WaitForData,
 
-    /// The computation warps wait for the previous accumulation before updating the sum.
-    WaitForPrevious,
+    /// The computation warps wait for an earlier accumulation before writing its input or rescaling the sum.
+    WaitForPrevious {
+        /// Number of iterations between the accumulation and the waiting rows. One completes every earlier update of
+        /// the sum. Two only frees the alternating input tile, so the previous accumulation can still be running.
+        distance: usize,
+    },
 
     /// The computation warps publish the converted input and any rescaled sum.
     Publish {
@@ -2673,7 +2680,9 @@ impl ProductAction {
     /// The same barrier identifies the publication and all of its consumers.
     pub(super) fn barrier(self) -> ProductBarrier {
         match self {
-            Self::WaitForReuse | Self::Accumulate | Self::WaitForPrevious | Self::Drain => ProductBarrier::Release,
+            Self::WaitForReuse | Self::Accumulate | Self::Release | Self::WaitForPrevious { .. } | Self::Drain => {
+                ProductBarrier::Release
+            }
             Self::Copy { .. } | Self::WaitForInput | Self::WaitForData => ProductBarrier::Input,
             Self::WaitForInitial | Self::Initialize { .. } => ProductBarrier::Initial,
             Self::Project | Self::WaitForProjection => ProductBarrier::Projection,
@@ -2686,7 +2695,8 @@ impl ProductAction {
     pub(super) fn distance(self, stages: usize) -> usize {
         match self {
             Self::WaitForReuse => stages,
-            Self::WaitForRows | Self::Accumulate | Self::WaitForPrevious | Self::Drain => 1,
+            Self::WaitForRows | Self::Accumulate | Self::Release | Self::Drain => 1,
+            Self::WaitForPrevious { distance } => distance,
             Self::Copy { .. }
             | Self::WaitForInitial
             | Self::WaitForInput
@@ -2708,7 +2718,7 @@ impl ProductAction {
                 | Self::WaitForRows
                 | Self::WaitForProjection
                 | Self::WaitForData
-                | Self::WaitForPrevious
+                | Self::WaitForPrevious { .. }
                 | Self::Drain,
         )
     }
@@ -2739,30 +2749,31 @@ impl ProductSynchronization {
         Self { instruction, stages, copies: Vec::new(), products: Vec::new(), rows: Vec::new() }
     }
 
-    /// The invariant, both intermediate slots and the sum are simultaneously live. Each slot must fit all projections
-    /// before the computation warps replace their rows with a narrower packed input.
+    /// The invariant, both intermediate slots and the sum are simultaneously live. A pipeline without a projection or
+    /// without an update has no invariant or no sum. Each slot must fit all projections or the packed input alone
+    /// when there are no projections.
     pub(super) fn validate_columns(
         &self,
         allocated: usize,
-        invariant: Range<usize>,
+        invariant: Option<Range<usize>>,
         intermediates: [Range<usize>; 2],
-        sum: Range<usize>,
-        projection_columns: usize,
+        sum: Option<Range<usize>>,
+        required: usize,
     ) -> Result<(), SynchronizationError> {
         let [first, second] = intermediates;
         if !(32..=512).contains(&allocated)
             || !allocated.is_power_of_two()
             || first.len() != second.len()
-            || projection_columns == 0
-            || projection_columns > first.len()
+            || required == 0
+            || required > first.len()
         {
             return Err(SynchronizationError::Barrier {
                 instruction: self.instruction,
-                reason: "requires two equal intermediate slots large enough for the projections",
+                reason: "requires two equal intermediate slots large enough for the product rows",
             });
         }
 
-        let ranges = [invariant, first, second, sum];
+        let ranges = invariant.into_iter().chain([first, second]).chain(sum).collect::<Vec<_>>();
         for (index, range) in ranges.iter().enumerate() {
             if range.is_empty()
                 || range.end > allocated
@@ -2786,11 +2797,12 @@ impl ProductSynchronization {
             | ProductAction::WaitForInput
             | ProductAction::Project
             | ProductAction::WaitForRows
+            | ProductAction::Release
             | ProductAction::Accumulate => self.products.push(action),
             ProductAction::Initialize { .. }
             | ProductAction::WaitForProjection
             | ProductAction::WaitForData
-            | ProductAction::WaitForPrevious
+            | ProductAction::WaitForPrevious { .. }
             | ProductAction::Publish { .. }
             | ProductAction::Drain => self.rows.push(action),
         }
@@ -2818,29 +2830,74 @@ impl ProductSynchronization {
             });
         }
 
-        let [
-            initial @ ProductAction::WaitForInitial,
-            input @ ProductAction::WaitForInput,
-            project @ ProductAction::Project,
-            rows @ ProductAction::WaitForRows,
-            accumulate @ ProductAction::Accumulate,
-        ] = self.products[..]
-        else {
-            return Err(SynchronizationError::Barrier {
-                instruction,
-                reason: "requires ordered product issues and waits",
-            });
+        // A pipeline can omit either product. The computation warps then read only staged inputs or only store tiles.
+        let input = ProductAction::WaitForInput;
+        let rows = ProductAction::WaitForRows;
+        let (initial, project, accumulate) = match self.products[..] {
+            [
+                initial @ ProductAction::WaitForInitial,
+                ProductAction::WaitForInput,
+                project @ ProductAction::Project,
+                ProductAction::WaitForRows,
+                accumulate @ ProductAction::Accumulate,
+            ] => (initial, Some(project), Some(accumulate)),
+            [
+                initial @ ProductAction::WaitForInitial,
+                ProductAction::WaitForInput,
+                ProductAction::WaitForRows,
+                accumulate @ ProductAction::Accumulate,
+            ] => (initial, None, Some(accumulate)),
+            [
+                initial @ ProductAction::WaitForInitial,
+                ProductAction::WaitForRows,
+                ProductAction::Release,
+                ProductAction::WaitForInput,
+                project @ ProductAction::Project,
+            ] => (initial, Some(project), None),
+            _ => {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "requires ordered product issues and waits",
+                });
+            }
         };
 
-        let [
-            initialize @ ProductAction::Initialize { warps: initial_warps },
-            projection @ ProductAction::WaitForProjection,
-            data @ ProductAction::WaitForData,
-            previous @ ProductAction::WaitForPrevious,
-            publish @ ProductAction::Publish { warps },
-            drain @ ProductAction::Drain,
-        ] = self.rows[..]
-        else {
+        let data = ProductAction::WaitForData;
+        let sites = match (project, &self.rows[..]) {
+            (
+                Some(_),
+                &[
+                    initialize @ ProductAction::Initialize { warps: initial_warps },
+                    ProductAction::WaitForProjection,
+                    ProductAction::WaitForData,
+                    ref rest @ ..,
+                ],
+            )
+            | (
+                None,
+                &[
+                    initialize @ ProductAction::Initialize { warps: initial_warps },
+                    ProductAction::WaitForData,
+                    ref rest @ ..,
+                ],
+            ) => match (accumulate, rest) {
+                (
+                    Some(_),
+                    &[
+                        ProductAction::WaitForPrevious { distance: distance @ (1 | 2) },
+                        publish @ ProductAction::Publish { warps },
+                        ProductAction::Drain,
+                    ],
+                ) => Some((initialize, initial_warps, publish, warps, distance)),
+                (None, &[publish @ ProductAction::Publish { warps }]) => {
+                    Some((initialize, initial_warps, publish, warps, 0))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+
+        let Some((initialize, initial_warps, publish, warps, distance)) = sites else {
             return Err(SynchronizationError::Barrier {
                 instruction,
                 reason: "requires ordered row accesses and drain",
@@ -2867,7 +2924,9 @@ impl ProductSynchronization {
                 let barrier = action.barrier();
                 let width = barrier.slots(self.stages);
                 let index = barrier.offset(self.stages) + iteration % width;
-                slots[index].apply(instruction, action, iteration / width, iteration + self.stages < count)
+                let last = iteration + 1 == count;
+                let observed = action != ProductAction::Accumulate || last || iteration + distance < count;
+                slots[index].apply(instruction, action, iteration / width, observed, iteration + self.stages < count)
             };
 
             apply(initialize, 0)?;
@@ -2876,10 +2935,41 @@ impl ProductSynchronization {
                 apply(copy, iteration)?;
             }
 
+            // Without a second product, the rows of an earlier iteration release both its intermediate tile and its
+            // input slot before the next product reuses them.
+            let Some(accumulate) = accumulate else {
+                for step in 0..count + 2 {
+                    if let Some(iteration) = step.checked_sub(2).filter(|&iteration| iteration < count) {
+                        apply(rows, iteration + 1)?;
+                        apply(ProductAction::Release, iteration + 1)?;
+                        if iteration + self.stages < count {
+                            apply(reuse, iteration + self.stages)?;
+                            apply(copy, iteration + self.stages)?;
+                        }
+                    }
+                    if step < count {
+                        apply(input, step)?;
+                        apply(project.unwrap(), step)?;
+                        apply(ProductAction::WaitForProjection, step)?;
+                        apply(data, step)?;
+                        apply(publish, step)?;
+                    }
+                }
+                if slots.iter().any(|slot| slot.readers != [false; 2]) {
+                    return Err(SynchronizationError::Barrier {
+                        instruction,
+                        reason: "exits with an unobserved product publication",
+                    });
+                }
+                continue;
+            };
+
             // The issuer reads the converted rows before its next projection reuses their columns. Issue the following
             // projection first, except at the tail where only the last accumulation remains.
             for step in 0..=count {
-                if step < count {
+                if let Some(project) = project
+                    && step < count
+                {
                     apply(input, step)?;
                     apply(project, step)?;
                 }
@@ -2890,11 +2980,15 @@ impl ProductSynchronization {
 
                 let iteration = step - 1;
 
-                apply(projection, iteration)?;
+                if project.is_some() {
+                    apply(ProductAction::WaitForProjection, iteration)?;
+                } else {
+                    apply(input, iteration)?;
+                }
                 apply(data, iteration)?;
 
-                if iteration > 0 {
-                    apply(previous, iteration)?;
+                if iteration >= distance {
+                    apply(ProductAction::WaitForPrevious { distance }, iteration)?;
                 }
 
                 apply(publish, iteration)?;
@@ -2909,7 +3003,7 @@ impl ProductSynchronization {
             }
 
             if count != 0 {
-                apply(drain, count)?;
+                apply(ProductAction::Drain, count)?;
             }
 
             if slots.iter().any(|slot| slot.readers != [false; 2]) {
@@ -2938,23 +3032,27 @@ struct ProductSlot {
 }
 
 impl ProductSlot {
-    /// Publishes a generation or consumes one of its outstanding waits. A completed accumulation needs a second reader
-    /// only if the copy issuer will reuse this slot before the loop ends.
+    /// Publishes a generation or consumes one of its outstanding waits. The computation warps observe a completed
+    /// accumulation unless a later one of the same issuer already orders it before the final drain. A released slot
+    /// needs another reader only if the copy issuer will reuse it before the loop ends.
     fn apply(
         &mut self,
         instruction: InstructionId,
         action: ProductAction,
         generation: usize,
+        observed: bool,
         reused: bool,
     ) -> Result<(), SynchronizationError> {
         if action.is_wait() {
             let reader = usize::from(matches!(action, ProductAction::WaitForReuse | ProductAction::WaitForData));
+
             if self.next_generation != generation + 1 || !self.readers[reader] {
                 return Err(SynchronizationError::Barrier {
                     instruction,
                     reason: "wait names a stale or unissued product generation",
                 });
             }
+
             self.readers[reader] = false;
         } else {
             if self.next_generation != generation || self.readers != [false; 2] {
@@ -2963,10 +3061,17 @@ impl ProductSlot {
                     reason: "reuses an unobserved product generation",
                 });
             }
+
             self.next_generation += 1;
-            self.readers =
-                [true, matches!(action, ProductAction::Copy { .. }) || action == ProductAction::Accumulate && reused];
+
+            let released = matches!(action, ProductAction::Accumulate | ProductAction::Release);
+
+            self.readers = [
+                observed && action != ProductAction::Release,
+                matches!(action, ProductAction::Copy { .. }) || released && reused,
+            ];
         }
+
         Ok(())
     }
 }
@@ -5896,20 +6001,21 @@ mod tests {
     #[test]
     fn test_product_synchronization_validate_columns() {
         let pipeline = ProductSynchronization::new(instruction(1), 2);
-        assert_eq!(pipeline.validate_columns(256, 0..64, [64..96, 96..128], 128..256, 32), Ok(()));
+        let sum = Some(128..256);
+        assert_eq!(pipeline.validate_columns(256, Some(0..64), [64..96, 96..128], sum.clone(), 32), Ok(()));
 
         // The packed input fits in either slot, but two simultaneous projections need all 64 columns.
         assert_eq!(
-            pipeline.validate_columns(256, 0..64, [64..96, 96..128], 128..256, 64),
+            pipeline.validate_columns(256, Some(0..64), [64..96, 96..128], sum.clone(), 64),
             Err(SynchronizationError::Barrier {
                 instruction: instruction(1),
-                reason: "requires two equal intermediate slots large enough for the projections",
+                reason: "requires two equal intermediate slots large enough for the product rows",
             }),
         );
 
         // The second intermediate tile is still live while the previous product reads the first.
         assert_eq!(
-            pipeline.validate_columns(256, 0..64, [64..96, 80..112], 128..256, 32),
+            pipeline.validate_columns(256, Some(0..64), [64..96, 80..112], sum, 32),
             Err(SynchronizationError::Barrier {
                 instruction: instruction(1),
                 reason: "requires disjoint product tiles within the tensor memory allocation",
@@ -5931,7 +6037,7 @@ mod tests {
             ProductAction::Initialize { warps: 4 },
             ProductAction::WaitForProjection,
             ProductAction::WaitForData,
-            ProductAction::WaitForPrevious,
+            ProductAction::WaitForPrevious { distance: 1 },
             ProductAction::Publish { warps: 4 },
             ProductAction::Drain,
         ] {
@@ -5968,31 +6074,87 @@ mod tests {
     }
 
     #[test]
+    fn test_product_synchronization_simulate_single_product() {
+        let copies = [ProductAction::WaitForReuse, ProductAction::Copy { expected: 128, transferred: 128 }];
+        let run = |stages, actions: &[ProductAction]| {
+            let mut pipeline = ProductSynchronization::new(instruction(1), stages);
+            for &action in copies.iter().chain(actions) {
+                pipeline.record(action);
+            }
+            pipeline.simulate()
+        };
+
+        // The computation warps read only staged inputs. The previous accumulation can overlap the next rows.
+        let accumulate = |distance| {
+            [
+                ProductAction::WaitForInitial,
+                ProductAction::WaitForInput,
+                ProductAction::WaitForRows,
+                ProductAction::Accumulate,
+                ProductAction::Initialize { warps: 4 },
+                ProductAction::WaitForData,
+                ProductAction::WaitForPrevious { distance },
+                ProductAction::Publish { warps: 4 },
+                ProductAction::Drain,
+            ]
+        };
+        for stages in 2..=8 {
+            assert_eq!(run(stages, &accumulate(1)), Ok(()));
+            assert_eq!(run(stages, &accumulate(2)), Ok(()));
+        }
+
+        // Waiting for the third most recent accumulation would let the rows overwrite an input that is still in use.
+        assert_eq!(
+            run(4, &accumulate(3)),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires ordered row accesses and drain",
+            }),
+        );
+
+        // The computation warps only store tiles, so the matrix issuer releases each input slot on their behalf.
+        let store = [
+            ProductAction::WaitForInitial,
+            ProductAction::WaitForRows,
+            ProductAction::Release,
+            ProductAction::WaitForInput,
+            ProductAction::Project,
+            ProductAction::Initialize { warps: 4 },
+            ProductAction::WaitForProjection,
+            ProductAction::WaitForData,
+            ProductAction::Publish { warps: 4 },
+        ];
+        for stages in 2..=8 {
+            assert_eq!(run(stages, &store), Ok(()));
+        }
+    }
+
+    #[test]
     fn test_product_slot_apply() {
         let mut release = ProductSlot::default();
         let id = instruction(1);
-        release.apply(id, ProductAction::Accumulate, 0, true).unwrap();
-        release.apply(id, ProductAction::WaitForReuse, 0, true).unwrap();
+        release.apply(id, ProductAction::Accumulate, 0, true, true).unwrap();
+        release.apply(id, ProductAction::WaitForReuse, 0, true, true).unwrap();
 
         // The copy issuer can reuse the input, but the computation warps still need the previous sum.
         assert_eq!(
-            release.apply(id, ProductAction::Accumulate, 1, false),
+            release.apply(id, ProductAction::Accumulate, 1, true, false),
             Err(SynchronizationError::Barrier { instruction: id, reason: "reuses an unobserved product generation" }),
         );
-        release.apply(id, ProductAction::WaitForPrevious, 0, true).unwrap();
-        release.apply(id, ProductAction::Accumulate, 1, false).unwrap();
-        release.apply(id, ProductAction::WaitForPrevious, 1, false).unwrap();
-        release.apply(id, ProductAction::Accumulate, 2, false).unwrap();
+        release.apply(id, ProductAction::WaitForPrevious { distance: 1 }, 0, true, true).unwrap();
+        release.apply(id, ProductAction::Accumulate, 1, true, false).unwrap();
+        release.apply(id, ProductAction::WaitForPrevious { distance: 1 }, 1, true, false).unwrap();
+        release.apply(id, ProductAction::Accumulate, 2, true, false).unwrap();
 
         // The native parity has wrapped, so generation zero would have the same low bit.
         assert_eq!(
-            release.apply(id, ProductAction::Drain, 0, false),
+            release.apply(id, ProductAction::Drain, 0, true, false),
             Err(SynchronizationError::Barrier {
                 instruction: id,
                 reason: "wait names a stale or unissued product generation",
             }),
         );
-        assert_eq!(release.apply(id, ProductAction::Drain, 2, false), Ok(()));
+        assert_eq!(release.apply(id, ProductAction::Drain, 2, true, false), Ok(()));
     }
 
     #[test]
@@ -6001,18 +6163,18 @@ mod tests {
         let id = instruction(1);
         let copy = ProductAction::Copy { expected: 128, transferred: 128 };
         let padding = ProductAction::Copy { expected: 0, transferred: 0 };
-        input.apply(id, copy, 0, true).unwrap();
-        input.apply(id, ProductAction::WaitForInput, 0, true).unwrap();
+        input.apply(id, copy, 0, true, true).unwrap();
+        input.apply(id, ProductAction::WaitForInput, 0, true, true).unwrap();
 
         // Padding still overwrites the tile while the computation warps may be reading it.
         assert_eq!(
-            input.apply(id, padding, 1, true),
+            input.apply(id, padding, 1, true, true),
             Err(SynchronizationError::Barrier { instruction: id, reason: "reuses an unobserved product generation" }),
         );
-        input.apply(id, ProductAction::WaitForData, 0, true).unwrap();
-        input.apply(id, padding, 1, true).unwrap();
-        input.apply(id, ProductAction::WaitForData, 1, true).unwrap();
-        input.apply(id, ProductAction::WaitForInput, 1, true).unwrap();
-        assert_eq!(input.apply(id, copy, 2, false), Ok(()));
+        input.apply(id, ProductAction::WaitForData, 0, true, true).unwrap();
+        input.apply(id, padding, 1, true, true).unwrap();
+        input.apply(id, ProductAction::WaitForData, 1, true, true).unwrap();
+        input.apply(id, ProductAction::WaitForInput, 1, true, true).unwrap();
+        assert_eq!(input.apply(id, copy, 2, true, false), Ok(()));
     }
 }

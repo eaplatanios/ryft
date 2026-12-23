@@ -1,30 +1,34 @@
 //! Initial values and mapped stores for a loop whose computation threads each own a complete row.
 //!
-//! Each [`Initializer`] supplies a matrix or a scalar per row before the first iteration. The invariant matrix and
-//! running sum stay in tensor memory until the [`Epilogue`] writes the outputs. Only complete parameter windows can
-//! bypass the ordinary masking code. Ordinary matrix stores retain the parameter's row stride. A final reshape can
-//! cross row boundaries only when the entire output tile occupies one aligned, contiguous interval.
+//! Each [`Initializer`] supplies a matrix or a scalar per row before the first iteration. A matrix can come from a
+//! tile selected at runtime, including one stored in cells that keep a few consecutive columns together. The invariant
+//! matrix and running sum stay in tensor memory until the [`Epilogue`] writes the outputs. Only complete parameter
+//! windows can bypass masking. Matrix stores retain the parameter's row stride. A reshape can cross row boundaries
+//! only when the entire output tile occupies one aligned, contiguous interval.
 
 use std::collections::HashSet;
 use std::ops::Range;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, DivOperation, Typed,
+    ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, DivOperation, Typed, ValueId,
 };
 use ryft_kernels::{KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess, VerifiedKernel};
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
-use ryft_mlir::dialects::{arith, vector};
+use ryft_mlir::dialects::{arith, llvm, vector};
 use ryft_mlir::{DetachedBlock, Type, Value};
 
 use crate::kernels::gpu::Error;
-use crate::kernels::gpu::lowering::arrays::{one_bits, splat};
+use crate::kernels::gpu::lowering::arrays::{element_bits, one_bits, splat};
 use crate::kernels::gpu::lowering::memory::contiguous_tile_bytes;
+use crate::kernels::gpu::lowering::pipeline::{array_literal, capture_starts};
+use crate::kernels::gpu::lowering::rows::tile_elements;
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Participants, append};
 
 /// The initial value of a matrix or a scalar per row. The entry region computes any broadcast scalar once.
 pub(super) struct Initializer {
-    /// Index of the entry instruction replaced by initialization. A constant atom has no instruction.
-    instruction: Option<usize>,
+    /// Entry instructions replaced by initialization. A constant atom has no instruction. A row scalar can come
+    /// from a reshaped parameter, whose flat element order is the same.
+    instructions: Vec<usize>,
 
     /// Value to read or repeat for each row.
     source: Source,
@@ -56,8 +60,8 @@ impl Initializer {
             return None;
         }
 
-        let (instruction, source) = if let Some(ArrayIrValue::Array(array)) = value.as_constant() {
-            (None, Source::Literal(splat(array)?))
+        let (instructions, source) = if let Some(ArrayIrValue::Array(array)) = value.as_constant() {
+            (Vec::new(), Source::Literal(splat(array)?))
         } else {
             // A scalar produced by an earlier loop is unavailable when the resident columns are initialized.
             let (index, instruction) = entry
@@ -69,7 +73,28 @@ impl Initializer {
                 .enumerate()
                 .find(|(_, instruction)| instruction.outputs() == [atom])?;
             let KernelOperation::Portable(operation) = instruction.operation() else { return None };
+            let mut instructions = vec![index];
             let source = match operation {
+                ArrayIrOperation::Array(ArrayOperation::Reshape(_)) if width == 1 => {
+                    let (index, read) = entry.instructions()[..index]
+                        .iter()
+                        .enumerate()
+                        .find(|(_, producer)| producer.outputs() == instruction.inputs())?;
+                    let KernelOperation::Portable(ArrayIrOperation::ReferenceRead(operation)) = read.operation() else {
+                        return None;
+                    };
+                    if !operation.transforms().is_empty() {
+                        return None;
+                    }
+                    instructions.push(index);
+                    complete_parameter(kernel, read.inputs()[0], KernelParameterAccess::ReadOnly)?;
+                    Source::Parameter(read.inputs()[0])
+                }
+                ArrayIrOperation::Array(ArrayOperation::Reshape(_)) => {
+                    let (tile, chain) = TileSource::new(kernel, atom, width)?;
+                    instructions = chain;
+                    Source::Tile(tile)
+                }
                 ArrayIrOperation::Array(ArrayOperation::Zero(_) | ArrayOperation::ZeroLike(_)) => Source::Literal(0),
                 ArrayIrOperation::Array(ArrayOperation::One(_) | ArrayOperation::OneLike(_)) => {
                     Source::Literal(one_bits(data_type))
@@ -90,28 +115,27 @@ impl Initializer {
                 }
                 _ => return None,
             };
-            (Some(index), source)
+            (instructions, source)
         };
 
-        Some(Self { instruction, source, data_type, width })
+        Some(Self { instructions, source, data_type, width })
     }
 
     /// Returns the read-only parameter that supplies this value, if it comes from a mapped window.
     pub(super) fn parameter(&self) -> Option<AtomId> {
         match self.source {
             Source::Parameter(input) => Some(input),
-            Source::Literal(_) | Source::Scalar(_) => None,
+            Source::Literal(_) | Source::Scalar(_) | Source::Tile(_) => None,
         }
     }
 
-    /// Returns the entry instruction replaced by the initial register or tensor memory value.
+    /// Returns the entry instructions replaced by the initial register or tensor memory value.
     pub(super) fn instructions(&self) -> impl Iterator<Item = usize> {
-        self.instruction.into_iter()
+        self.instructions.iter().copied()
     }
 }
 
 /// A row can either have a common initial value or read its own elements from a mapped window.
-#[derive(Copy, Clone)]
 enum Source {
     /// Bit pattern of one element repeated across the entire array.
     Literal(u64),
@@ -121,15 +145,117 @@ enum Source {
 
     /// Entry reference to a read-only parameter whose window contains every row.
     Parameter(AtomId),
+
+    /// Rows of a tile at a position computed before the first loop.
+    Tile(TileSource),
 }
 
-/// A single matrix result and independent stores of row values or the final counter.
+/// A `F16` or `BF16` matrix that rearranges one contiguous tile of a read-only parameter. Each lane reads its row in
+/// groups of eight consecutive elements, which keeps every access aligned to 16 bytes.
+struct TileSource {
+    /// Entry reference to the parameter.
+    reference: AtomId,
+
+    /// Entry atoms holding the first element of the tile along each axis.
+    starts: Vec<AtomId>,
+
+    /// Extents of the tile.
+    block: Vec<usize>,
+
+    /// Bit pattern of every element of a tile outside of the parameter.
+    padding: u64,
+
+    /// Distance between the rows of neighboring lanes in elements.
+    lane: usize,
+
+    /// Position of each group of eight columns of the first row.
+    groups: Vec<usize>,
+}
+
+impl TileSource {
+    /// Recognizes a chain of shape changes after a tile load and returns the entry instructions that it replaces.
+    fn new<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        atom: AtomId,
+        width: usize,
+    ) -> Option<(Self, Vec<usize>)> {
+        let entry = kernel.definition().body().entry_region_ref();
+        let mut chain = Vec::new();
+        let mut current = atom;
+        let load = loop {
+            let index = entry.instructions().iter().position(|instruction| instruction.outputs() == [current])?;
+            chain.push(index);
+            match entry.instructions()[index].operation() {
+                KernelOperation::TileLoad(load) => break load,
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::Reshape(_) | ArrayOperation::Transpose(_),
+                )) => current = entry.instructions()[index].inputs()[0],
+                _ => return None,
+            }
+        };
+
+        let inputs = entry.instructions()[*chain.last()?].inputs();
+        let block = load.block_shape();
+        let (reference, starts) = (inputs[0], &inputs[1..=block.len()]);
+
+        complete_parameter(kernel, reference, KernelParameterAccess::ReadOnly)?;
+
+        let position = entry.input_ids().iter().position(|&input| input == reference)?;
+        let parameter = &kernel.definition().operation().parameters()[position];
+        let window = parameter.mapping().block_shape();
+        let data_type = parameter.r#type().data_type();
+        let shape = parameter.r#type().static_shape()?;
+        let padding = array_literal(kernel.definition(), ValueId::new(entry.id(), inputs[block.len() + 1]))?;
+
+        // A tile is either inside or outside of the parameter as a whole. Its elements must be contiguous.
+        let bounds = capture_starts(entry, None);
+        if !load.transforms().is_empty()
+            || load.requires_runtime_assertion()
+            || !matches!(data_type, DataType::F16 | DataType::BF16)
+            || !shape.dimensions().last()?.is_multiple_of(8)
+            || block.iter().zip(window).zip(starts).any(|((&size, &extent), start)| {
+                size != 1 && (size != extent || !bounds[start.index()].is_some_and(|start| start.is_zero()))
+            })
+            || !block
+                .iter()
+                .zip(shape.dimensions())
+                .skip_while(|(size, _)| **size == 1)
+                .all(|(size, extent)| size == extent)
+        {
+            return None;
+        }
+
+        let elements = tile_elements(entry, &[current], width);
+        let (_, elements) = elements[atom.index()].as_ref()?;
+        let lane = elements[width].checked_sub(elements[0])?;
+        let groups = elements[..width].iter().copied().step_by(8).collect::<Vec<_>>();
+        let aligned = lane.is_multiple_of(8) && groups.iter().all(|group| group.is_multiple_of(8));
+        let matches = elements.iter().enumerate().all(|(index, &element)| {
+            let (thread, column) = (index / width, index % width);
+            element == thread * lane + groups[column / 8] + column % 8
+        });
+
+        (aligned && matches).then(|| {
+            let source = Self {
+                reference,
+                starts: starts.to_vec(),
+                block: block.to_vec(),
+                padding: element_bits(padding.storage_bytes()),
+                lane,
+                groups,
+            };
+            (source, chain)
+        })
+    }
+}
+
+/// An optional matrix result and independent stores of row values or the final counter.
 pub(super) struct Epilogue {
     /// Range of entry instructions replaced by the final stores, starting just after the last loop.
     instructions: Range<usize>,
 
-    /// Entry reference to the parameter that receives the matrix.
-    output: AtomId,
+    /// Entry reference to the parameter that receives the matrix, unless the loops only store tiles.
+    output: Option<AtomId>,
 
     /// Original row width when a reshape writes the matrix to one contiguous interval.
     reshaped_width: Option<usize>,
@@ -147,7 +273,7 @@ impl Epilogue {
     /// the flat index of a contiguous matrix or row state. Every store must name a distinct write-only parameter.
     pub(super) fn new<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
-        sum: AtomId,
+        sum: Option<AtomId>,
         rows: &[AtomId],
     ) -> Option<Self> {
         let entry = kernel.definition().body().entry_region_ref();
@@ -170,7 +296,7 @@ impl Epilogue {
         for instruction in &instructions[last + 1..] {
             let KernelOperation::Portable(operation) = instruction.operation() else { return None };
             let inputs = instruction.inputs();
-            let matrix = output.is_none() && inputs.first() == Some(&value);
+            let matrix = output.is_none() && value.is_some() && inputs.first().copied() == value;
             match operation {
                 ArrayIrOperation::Array(ArrayOperation::Div(_))
                     if matrix && !converted && divisor.is_none() && reshaped_width.is_none() =>
@@ -180,13 +306,13 @@ impl Epilogue {
                         return None;
                     }
                     divisor = Some(positions[inputs[1].index()]?);
-                    value = instruction.outputs()[0];
+                    value = Some(instruction.outputs()[0]);
                 }
                 ArrayIrOperation::Array(ArrayOperation::ConvertElementType(conversion))
                     if matrix && !converted && !conversion.bitcast() =>
                 {
-                    value = instruction.outputs()[0];
-                    let result = entry.atoms()[value.index()].r#type();
+                    value = Some(instruction.outputs()[0]);
+                    let result = entry.atoms()[instruction.outputs()[0].index()].r#type();
                     if !matches!(result.as_array_type().ok()?.data_type(), DataType::BF16 | DataType::F16) {
                         return None;
                     }
@@ -195,7 +321,7 @@ impl Epilogue {
                 ArrayIrOperation::Array(ArrayOperation::Reshape(reshape)) if matrix && reshaped_width.is_none() => {
                     let [_, width] = reshape.input_shape().dimensions() else { return None };
                     reshaped_width = Some(width.value()?);
-                    value = instruction.outputs()[0];
+                    value = Some(instruction.outputs()[0]);
                 }
                 ArrayIrOperation::Array(ArrayOperation::Reshape(_)) => {
                     positions[instruction.outputs()[0].index()] = Some(positions[inputs[0].index()]?);
@@ -206,7 +332,7 @@ impl Epilogue {
                         return None;
                     }
                     let parameter = complete_parameter(kernel, destination, KernelParameterAccess::WriteOnly)?;
-                    if inputs[1] == value && output.is_none() {
+                    if Some(inputs[1]) == value && output.is_none() {
                         if reshaped_width.is_some() {
                             contiguous_tile_bytes(parameter)?;
                         }
@@ -219,7 +345,10 @@ impl Epilogue {
             }
         }
 
-        Some(Self { instructions: last + 1..instructions.len(), output: output?, reshaped_width, divisor, statistics })
+        if output.is_some() != sum.is_some() {
+            return None;
+        }
+        Some(Self { instructions: last + 1..instructions.len(), output, reshaped_width, divisor, statistics })
     }
 
     /// Returns the entry instructions replaced by the final stores.
@@ -241,6 +370,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let elements = 32 / initial.data_type.bit_width();
         let columns = initial.width / elements;
         let width = 1 << columns.trailing_zeros().min(6);
+        if let Source::Tile(tile) = &initial.source {
+            return self.initialize_tile(block, lane, first_column, tile, initial.data_type, values);
+        }
         if let Source::Parameter(input) = initial.source {
             let window = values[input.index()].as_ref().unwrap().reference();
             let stride = self.index(block, window.strides[0])?;
@@ -265,6 +397,66 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
+    /// Copies this lane's row of a tile to tensor memory, or its padding if the tile lies outside of the parameter.
+    fn initialize_tile(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        lane: KernelValue<'c, 't>,
+        first_column: usize,
+        tile: &TileSource,
+        data_type: DataType,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        let location = self.location;
+        let window = values[tile.reference.index()].as_ref().unwrap().reference();
+        let mut offset = window.offset;
+        let mut valid = self.integer(block, 1, 1)?;
+        for (axis, start) in tile.starts.iter().enumerate() {
+            if tile.block[axis] != 1 {
+                continue;
+            }
+            let Some(Lowered::Dimension(start)) = values[start.index()] else { unreachable!() };
+            let extent = self.index(block, window.shape[axis])?;
+            let inside = append(
+                block,
+                arith::cmpi(start, extent, arith::IntegerComparisonPredicate::UnsignedLessThan, location)?,
+            )?;
+            valid = append(block, arith::andi(valid, inside, location)?)?;
+            let stride = self.index(block, window.strides[axis])?;
+            offset = self.row_major_index(block, start, stride, offset)?;
+        }
+
+        // Redirect a tile outside of the parameter to its first element, which is always readable.
+        let zero = self.index(block, 0)?;
+        let rows = self.index(block, tile.lane)?;
+        let first = self.row_major_index(block, self.thread, rows, offset)?;
+        let padding = self.integer(block, 32, tile.padding | tile.padding << 16)?;
+        let word = self.mlir_context.signless_integer_type(32);
+        let columns = 1 << tile.groups.len().trailing_zeros().min(4);
+        for (index, groups) in tile.groups.chunks(columns).enumerate() {
+            let result_type = self.tmem_words(4 * columns)?;
+            let mut row = append(block, llvm::undef(result_type, location)?)?;
+            for (position, &group) in groups.iter().enumerate() {
+                let group = self.index(block, group)?;
+                let element = append(block, arith::addi(first, group, location)?)?;
+                let element = append(block, arith::select(valid, element, zero, location)?)?;
+                let words = self.load_global_vector(block, window, element, 4)?;
+                for column in 0..4 {
+                    let source = self.integer(block, 32, column as u64)?;
+                    let value = append(block, llvm::extract_element(words, source, word.as_ref(), location)?)?;
+                    let value = append(block, arith::select(valid, value, padding, location)?)?;
+                    let destination = self.integer(block, 32, (4 * position + column) as u64)?;
+                    row = append(block, llvm::insert_element(row, value, destination, result_type, location)?)?;
+                }
+            }
+
+            debug_assert_eq!(data_type.bit_width(), 16);
+            self.tmem_store_vector(block, lane, first_column + 4 * columns * index, row)?;
+        }
+
+        Ok(())
+    }
+
     /// Reads one scalar for this lane, including when the first loop has no iterations.
     pub(super) fn initialize_row(
         &self,
@@ -283,6 +475,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let (index, _) = self.address(block, window, self.thread)?;
                 self.load(block, &window.buffer, index)
             }
+            Source::Tile(_) => unreachable!("a tile always supplies a complete matrix"),
         }
     }
 
@@ -297,29 +490,31 @@ impl<'c, 't> Lowering<'c, 't> {
         rows: &[KernelValue<'c, 't>],
         values: &[Option<Lowered<'c, 't>>],
     ) -> Result<(), Error> {
-        let window = values[outputs.output.index()].as_ref().unwrap().reference();
-        let (channels, stride) = match outputs.reshaped_width {
-            Some(width) => (width, width),
-            None => (window.shape[1], window.strides[0]),
-        };
-        let stride = self.index(block, stride)?;
-        let start = self.row_major_index(block, self.thread, stride, window.offset)?;
-        let data_type = window.buffer.r#type.data_type();
-        let width = channels.min(64);
-        let columns = width / (32 / data_type.bit_width());
-        let divisor =
-            outputs.divisor.map(|position| self.broadcast_vector(block, rows[position], width)).transpose()?;
+        if let Some(output) = outputs.output {
+            let window = values[output.index()].as_ref().unwrap().reference();
+            let (channels, stride) = match outputs.reshaped_width {
+                Some(width) => (width, width),
+                None => (window.shape[1], window.strides[0]),
+            };
+            let stride = self.index(block, stride)?;
+            let start = self.row_major_index(block, self.thread, stride, window.offset)?;
+            let data_type = window.buffer.r#type.data_type();
+            let width = channels.min(64);
+            let columns = width / (32 / data_type.bit_width());
+            let divisor =
+                outputs.divisor.map(|position| self.broadcast_vector(block, rows[position], width)).transpose()?;
 
-        for column in (0..channels).step_by(width) {
-            let mut row = self.tmem_load_vector(block, lane, first_column + column, width)?;
-            if let Some(divisor) = divisor {
-                let operation = ArrayOperation::Div(DivOperation::new());
-                row = self.scalar(block, &operation, DataType::F32, DataType::F32, &[row, divisor])?;
+            for column in (0..channels).step_by(width) {
+                let mut row = self.tmem_load_vector(block, lane, first_column + column, width)?;
+                if let Some(divisor) = divisor {
+                    let operation = ArrayOperation::Div(DivOperation::new());
+                    row = self.scalar(block, &operation, DataType::F32, DataType::F32, &[row, divisor])?;
+                }
+                let packed = self.tmem_pack_vector(block, row, data_type, columns)?;
+                let offset = self.index(block, column)?;
+                let index = append(block, arith::addi(start, offset, self.location)?)?;
+                self.store_global_vector(block, window, index, packed)?;
             }
-            let packed = self.tmem_pack_vector(block, row, data_type, columns)?;
-            let offset = self.index(block, column)?;
-            let index = append(block, arith::addi(start, offset, self.location)?)?;
-            self.store_global_vector(block, window, index, packed)?;
         }
 
         for &(destination, position) in &outputs.statistics {
@@ -454,13 +649,13 @@ mod tests {
         let [.., division, _, _, _, _, count] = entry.instructions() else { unreachable!() };
         let [sum, divisor] = *division.inputs() else { unreachable!() };
         let counter = count.inputs()[1];
-        let outputs = Epilogue::new(&kernel, sum, &[divisor, counter]).unwrap();
-        assert_eq!(outputs.output, entry.input_ids()[1]);
+        let outputs = Epilogue::new(&kernel, Some(sum), &[divisor, counter]).unwrap();
+        assert_eq!(outputs.output, Some(entry.input_ids()[1]));
         assert_eq!(outputs.divisor, Some(0));
         assert_eq!(outputs.statistics, [(entry.input_ids()[2], 0), (entry.input_ids()[3], 1)]);
 
         // A result needed outside the schedule cannot be silently dropped.
-        assert!(Epilogue::new(&kernel, sum, &[divisor]).is_none());
+        assert!(Epilogue::new(&kernel, Some(sum), &[divisor]).is_none());
     }
 
     #[test]
@@ -482,7 +677,7 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region();
             let [.., reshape, _] = entry.instructions() else { unreachable!() };
-            Epilogue::new(&kernel, reshape.inputs()[0], &[])
+            Epilogue::new(&kernel, Some(reshape.inputs()[0]), &[])
         };
         let output = check(reshape::definition::<1>().unwrap()).unwrap();
         assert_eq!(output.reshaped_width, Some(32));

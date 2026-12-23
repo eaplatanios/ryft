@@ -4,9 +4,10 @@ use pretty_assertions::assert_eq;
 
 use core_alias::operations::Complex as _;
 use core_alias::{
-    ARG_MAX_OPERATION_NAME, ArgMax, Array, ArrayType, COMPLEX_OPERATION_NAME, Complex, Conjugate, DOT_OPERATION_NAME,
-    DataType, Dot, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotPrecision, ProgramError,
-    REDUCE_OPERATION_NAME, ReferenceRead, ReferenceWrite, TypeError, Typed, bf16,
+    ARG_MAX_OPERATION_NAME, ArgMax, Array, ArrayType, BlockQuantizedValue, COMPLEX_OPERATION_NAME, Complex, Conjugate,
+    ConvertElementType, DOT_OPERATION_NAME, DataType, Dot, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision,
+    DotPrecision, ProgramError, REDUCE_OPERATION_NAME, ReferenceRead, ReferenceWrite, SCALED_DOT_OPERATION_NAME,
+    ScaledDot, TypeError, Typed, bf16,
 };
 use kernels_alias::KernelParameterAccess::{ReadOnly, WriteOnly};
 use kernels_alias::{Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
@@ -417,6 +418,95 @@ fn test_kernel_dot_invalid_configuration() {
     assert_eq!(
         invalid_algorithm::definition(&matrix).map(|_| ()),
         Err(KernelError::Program(ProgramError::Type(error))),
+    );
+}
+
+#[test]
+fn test_kernel_scaled_dot() {
+    /// Uses the leading batch axis and infers a different block size for each input.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn product(
+        #[input(data_type = F32, rank = 3)] left: &Array,
+        #[input(data_type = F32, rank = 3)] right: &Array,
+        #[input(data_type = F32, rank = 3)] left_scales: &Array,
+        #[input(data_type = F32, rank = 3)] right_scales: &Array,
+        #[output(data_type = F32, shape = [2, 1, 1])] output: &mut Array,
+    ) {
+        output.store(left.load().scaled_dot(right.load(), left_scales.load(), right_scales.load()));
+    }
+
+    // The first element rounds to 256 in `BF16` before contraction. The `F32` accumulator retains the final unit.
+    let array = |shape: [usize; 3], values: &[f32]| {
+        Array::from_elements(ArrayType::new_static(DataType::F32, shape), values).unwrap()
+    };
+    let left = array([2, 1, 4], &[257.0, 0.0, 0.5, 0.0, -1.0, 1.0, 2.0, 1.0]);
+    let right = array([2, 4, 1], &[1.0; 8]);
+    let left_scales = array([2, 1, 1], &[1.0, 2.0]);
+    let right_scales = array([2, 2, 1], &[1.0, 2.0, 3.0, 4.0]);
+    let expected = array([2, 1, 1], &[257.0, 24.0]);
+
+    let definition =
+        |scales: &ArrayType| product::definition(&left.r#type(), &right.r#type(), &left_scales.r#type(), scales);
+    let error = TypeError::invalid(format!(
+        "`{SCALED_DOT_OPERATION_NAME}` right contracting dimension 1 has size 4, which is not divisible by its \
+         scale size 3",
+    ));
+    assert_eq!(
+        definition(&ArrayType::new_static(DataType::F32, [2, 3, 1])).map(|_| ()),
+        Err(KernelError::Program(ProgramError::Type(error))),
+    );
+
+    let generated = definition(&right_scales.r#type()).unwrap();
+    let operation = operation(&[&left, &right, &left_scales, &right_scales], &expected);
+    let explicit = KernelDefinition::trace(operation, |(references, _)| {
+        let left = references[0].read()?;
+        let right = references[1].read()?;
+        let left = BlockQuantizedValue::new(left, references[2].read()?);
+        let right = BlockQuantizedValue::new(right, references[3].read()?);
+        references[4].write(&left.scaled_dot(&right, None, None)?)
+    })
+    .unwrap();
+    check_definition(generated, vec![left, right, left_scales, right_scales], explicit, expected);
+}
+
+#[test]
+fn test_kernel_scaled_dot_with_accumulation_type() {
+    /// Contracts the last axis on both sides and applies an outer scale to each row of the product.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn product(
+        #[input(data_type = F4E2M1FN, rank = 2)] left: &Array,
+        #[input(data_type = F4E2M1FN, rank = 2)] right: &Array,
+        #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+        #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
+        #[input(data_type = BF16, rank = 2)] outer: &Array,
+        #[output(data_type = BF16, shape = [2, 2])] output: &mut Array,
+    ) {
+        let result = left.load().scaled_dot::<bf16>(
+            right.load(),
+            left_scales.load(),
+            right_scales.load(),
+            contracting = ([1], [1]),
+        );
+        output.store(result * outer.load());
+    }
+
+    let left = Array::matrix(2, 4, vec![1.0f32, -2.0, 0.5, 3.0, 4.0, -0.5, 1.5, -1.0]).unwrap();
+    let right = Array::matrix(2, 4, vec![2.0f32, 1.0, -3.0, 1.5, -1.0, 4.0, 0.5, 2.0]).unwrap();
+    let left_scales = Array::matrix(2, 2, vec![2.0f32, 4.0, 6.0, 8.0]).unwrap();
+    let right_scales = Array::matrix(2, 2, vec![1.0f32, 3.0, 2.0, 4.0]).unwrap();
+    let outer = Array::matrix(2, 1, [0.5, 2.0].map(bf16::from_f32).to_vec()).unwrap();
+
+    // The decoded rows are [2, -4, 2, 12] and [24, -3, 12, -8]. The right rows are [2, 1, -9, 4.5] and [-2, 8, 2, 8].
+    // Their products are exact before and after applying the outer row scales.
+    assert_eq!(
+        product(
+            &left.convert_element_type(DataType::F4E2M1FN).unwrap(),
+            &right.convert_element_type(DataType::F4E2M1FN).unwrap(),
+            &left_scales.convert_element_type(DataType::F8E4M3FN).unwrap(),
+            &right_scales.convert_element_type(DataType::F8E4M3FN).unwrap(),
+            &outer,
+        ),
+        Ok(Array::matrix(2, 2, [18.0, 32.0, -198.0, -224.0].map(bf16::from_f32).to_vec()).unwrap()),
     );
 }
 

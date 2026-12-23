@@ -108,6 +108,11 @@
 //! invariant left-hand side input and an exclusive sum in tensor memory across products. The predicate must be
 //! independent of the sum. Other products can reuse the remaining columns after each wait.
 //!
+//! A loop of [block-scaled products](tmem_scaled_matmul) can keep a zero-initialized sum in tensor memory
+//! even when each product has different outer factors. For a result of shape `[128, N]`, multiply by a column of
+//! `128` row factors and then a row of `N` column factors before adding to the sum. The computation warps round
+//! both multiplications separately and write each interval of the sum back to its own tensor memory columns.
+//!
 //! With 192 threads and at least two pipeline stages, one or two independent projections can feed an accumulating
 //! matrix product in tensor memory. Each projection needs an invariant left-hand side input. The first stays in tensor
 //! memory and the optional second stays in shared memory. All products must read their right-hand side inputs directly
@@ -118,7 +123,8 @@
 //! also skip repeated selections when unsigned bounds prove the predicate true in every column of every row it owns.
 //! The matrix warp can start the next iteration's projections in a separate set of columns. The report marks
 //! `product_pipeline` as applied when it selects this schedule. The copy warp can fill wholly out-of-bounds tiles with
-//! padding. Partial tiles, ordered checks and dependencies between rows require ordinary lowering.
+//! padding. A single product can also consume staged rows or produce rows for a reduction or a complete tile store.
+//! Partial tiles, ordered checks and dependencies between rows require ordinary lowering.
 //!
 //! A zero-initialized sum can also span several blocks when its full width exceeds the shared memory budget. Each block
 //! computes independent channels of the same logical program, including the original loop limits and checks. The

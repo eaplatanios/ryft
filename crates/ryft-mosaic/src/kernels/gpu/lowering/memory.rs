@@ -403,48 +403,67 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
             let stages = self.index(&mut issue, pipeline.stages())?;
             let pointer = self.pipeline_barrier(&mut issue, pipeline, barriers, future, stages)?;
-            let bytes = self.integer(&mut issue, 32, bytes as u64)?;
-            self.expect_transfer(&mut issue, pointer, bytes)?;
             Some(pointer)
         } else {
             None
         };
 
-        let row = self.pipeline_row(&mut issue, pipeline, |position| &carries[position], future)?;
+        let rows = self.pipeline_rows(&mut issue, pipeline, |position| &carries[position], future)?;
+        let mut addresses = Vec::new();
         for load in pipeline.loads() {
             let parent = self.current_instruction.replace(load.instruction());
-            let starts = self.pipeline_starts(&mut issue, load, |position| &carries[position], future, row)?;
+            let source = carries[load.source()].reference();
             let dimensions = shape(load.tile())?;
-            let mut source = self.window(&mut issue, carries[load.source()].reference(), &starts, &dimensions)?;
             let tile = self.pipeline_slot(&mut issue, load, pipeline.stages(), future)?;
             let mut destination = self.reference(&mut issue, tile)?;
 
             // The source is immutable, so tile zero represents every verified address. Simulate one full ring with the
             // current tile at slot zero. Subsequent iterations rotate the same disjoint ranges.
-            source.static_transform = destination.static_transform.clone();
+            let transform = destination.static_transform.clone();
             let Some(ArrayReferenceTransform::Slice { axes }) = &mut destination.static_transform else {
                 unreachable!()
             };
             axes[0] = ArraySliceAxis::new(distance * dimensions[0], dimensions[0], 1);
 
-            if let Some(barrier) = barrier {
+            let address = append(
+                &mut issue,
+                memref::extract_aligned_pointer_as_index(destination.buffer.memref(), self.location)?,
+            )?;
+            let word = self.mlir_context.signless_integer_type(32);
+            let address = append(&mut issue, arith::index_castui(address, word, self.location)?)?;
+            if barrier.is_some() {
                 self.record_synchronization(
                     None,
                     self.copy_issuer(),
                     SynchronizationEvent::TmaCopy {
                         barrier: pipeline.barrier(distance),
-                        source: (source.buffer.owner, source.static_transform.take().unwrap()),
+                        source: (source.buffer.owner, transform.unwrap()),
                         destination: (destination.buffer.owner, destination.static_transform.unwrap()),
                     },
                 )?;
 
-                let destination = self.shared_pointer(&mut issue, destination.buffer.memref())?;
-                self.bulk_copy(&mut issue, &source, destination, barrier, load.bytes())?;
+                addresses.push(address);
             } else {
-                self.copy_vectors(&mut issue, &source, &destination, load.width(), None)?;
+                let starts = self.pipeline_starts(&mut issue, load, |position| &carries[position], future, &rows)?;
+                let valid = self.prepare_pipeline_load(&mut issue, load, source, &starts, address, false)?;
+                let mut guarded =
+                    valid.map(|_| self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]));
+                let body = guarded.as_mut().unwrap_or(&mut issue);
+                let mut source = self.window(body, source, &starts, &dimensions)?;
+                source.static_transform = transform;
+                self.copy_vectors(body, &source, &destination, load.width(), None)?;
+                if let (Some(valid), Some(mut body)) = (valid, guarded) {
+                    body.append_operation(scf::r#yield(&[], self.location)?)?;
+                    issue.append_operation(scf::r#if(valid, &[], body.try_into()?, None, self.location)?)?;
+                }
             }
 
             self.current_instruction = parent;
+        }
+
+        if let Some(barrier) = barrier {
+            let carry = |position: usize| &carries[position];
+            self.issue_bulk_copies(&mut issue, pipeline, carry, future, &rows, &addresses, barrier)?;
         }
 
         issue.append_operation(scf::r#yield(&[], self.location)?)?;

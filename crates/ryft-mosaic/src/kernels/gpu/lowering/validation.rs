@@ -28,6 +28,7 @@ use crate::kernels::gpu::lowering::memory::{
     plan_bulk_stores, plan_tma_copies, validate_async_copies, validate_copy, validate_copy_source,
     validate_source_window,
 };
+use crate::kernels::gpu::lowering::placement::ScaledSum;
 use crate::kernels::gpu::lowering::{
     LoopLoad, MatrixPlan, Plan, SharedMemory, arrays, copy_depth, mma, pipeline, shape, tiles, tmem,
 };
@@ -214,6 +215,7 @@ impl Plan {
                 (array.clone(), alignment)
             });
             match SharedMemory::with_reuse(buffers.chain(scratch).collect(), maximum, &regions) {
+                Err(Error::SharedMemory { .. }) if plan.release_packed_inputs() => {}
                 Err(Error::SharedMemory { .. }) if plan.split_product() => {}
                 Err(Error::SharedMemory { .. }) if plan.partition_sum(kernel).is_some() => {}
                 layout => {
@@ -493,6 +495,10 @@ impl Plan {
 
             let region = instruction.regions()[1];
             let exclusive = uses[region.index()] == 1;
+            if exclusive && bounds.as_ref().is_some_and(|(_, range, _)| range.len() > 1) {
+                self.matrix.placement.plan_packed_inputs(body.region_ref(region)?);
+            }
+
             if stages > 1
                 && exclusive
                 && target.blocks_per_cluster() == 1
@@ -565,6 +571,12 @@ impl Plan {
         let mut unreleased = None;
         if self.uses_tmem {
             unreleased = plan_tensor_allocations(kernel, target, &uses, &self.counted_loops, &mut self.matrix)?;
+            if let [(id, instruction, _, _)] = loops.as_slice()
+                && target.blocks_per_cluster() == 1
+                && uses[instruction.regions()[1].index()] == 1
+            {
+                self.matrix.placement.scaled_sum = ScaledSum::new(kernel, &self.matrix.placement, *id);
+            }
             self.matrix.placement.reserve(&mut self.storage).map_err(|error| {
                 let (id, instruction) = body
                     .entry_region_ref()
@@ -605,6 +617,10 @@ impl Plan {
                 if updates {
                     self.matrix.reuse_results(region, &mut counts, &depths, &self.accumulators);
                 }
+            }
+
+            if let Some(sum) = &self.matrix.placement.scaled_sum {
+                sum.plan_storage(region, &mut skip_storage, &mut depths);
             }
 
             if self.uses_tmem {
@@ -953,7 +969,7 @@ pub(super) fn validate_array(r#type: &ArrayType) -> Result<usize, Error> {
     }
 
     let addressing = ArrayAddressing::new(r#type.clone())?;
-    if addressing.element_count() > i32::MAX as usize || addressing.storage_byte_len() > i64::MAX as usize {
+    if addressing.storage_byte_len() > i64::MAX as usize {
         return Err(Error::Invalid { message: "array storage exceeds native index limits".to_owned() });
     }
 
@@ -3253,9 +3269,10 @@ mod tests {
             Err(Error::Invalid { message }) if message == "array extent exceeds the native signed index range",
         ));
         assert!(matches!(
-            validate_array(&ArrayType::new_static(DataType::F32, [i32::MAX as usize, 2])),
+            validate_array(&ArrayType::new_static(DataType::F32, [i32::MAX as usize, i32::MAX as usize])),
             Err(Error::Invalid { message }) if message == "array storage exceeds native index limits",
         ));
+        assert_eq!(validate_array(&ArrayType::new_static(DataType::F32, [i32::MAX as usize, 2])).unwrap(), 4294967294);
     }
 
     #[test]

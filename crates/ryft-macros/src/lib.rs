@@ -622,7 +622,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `left.dot(right)`                                   | contract axis 1 of `left` with axis 0 of `right`      |
 ///   | `left.dot::<T>(right)`                              | same contraction with result and accumulator type `T` |
 ///   | `left.dot(right, contracting = (a, b))`             | contract the specified pairs of axes                  |
-///   | `scaled_dot(lhs, rhs, lhs_scales, rhs_scales)`      | block-scaled matrix product with `F32` accumulation   |
+///   | `left.scaled_dot(right, left_scales, right_scales)` | block-scaled matrix product with `F32` accumulation   |
 ///   | `value.reshape(shape)`                              | reshape preserving the element count                  |
 ///   | `value.transpose(permutation)`                      | reorder axes according to a static permutation        |
 ///   | `value.broadcast(shape, axes)`                      | map input axes to the listed output axes              |
@@ -825,6 +825,12 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     It controls how the contraction is computed. The optional type argument independently specifies the
 ///     accumulation and result element type. Each backend determines which configurations it can compile.
 ///
+/// For a block-scaled product, use `left.scaled_dot(right, left_scales, right_scales)`. The macro pairs each
+/// element tile with its scale tile in a `BlockQuantizedValue` and calls `ScaledDot::scaled_dot`. By default,
+/// `scaled_dot` contracts `[..., M, K]` with `[..., K, N]`, batches all leading axes, and accumulates in `f32`.
+/// Use `scaled_dot::<T>` to select the accumulation and result type. Specifying `contracting` or `batch` uses
+/// the same axis rules and defaults as `dot`. The `precision` option applies only to `dot`.
+///
 /// # Reference Views
 ///
 /// The body receives references for `input`, `output`, and `inout` parameters and for scratch storage. Build a view
@@ -942,10 +948,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// never execute. The usual initialization, effect and backend checks apply to the staged operations.
 ///
 /// The unqualified names `zeros`, `ones`, `full`, `scalar`, `iota`, `iota_nd`, `scratch`, `scratch_aligned`,
-/// `concatenate`, `select`, and `scaled_dot` always select the built-ins. Use a qualified path such as
-/// `self::zeros(value)` for a helper with the same name or one hidden by a local binding. Rust resolves helper names,
-/// imports and module paths in the generated module. Calls on a receiver such as `value.exp()` use the corresponding
-/// built-in capability.
+/// `concatenate`, and `select` always select the built-ins. Use a qualified path such as `self::zeros(value)` for a
+/// helper with the same name or one hidden by a local binding. Rust resolves helper names, imports and module paths
+/// in the generated module. Calls on a receiver such as `value.exp()` use the corresponding built-in capability.
 ///
 /// # Inline Helpers
 ///

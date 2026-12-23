@@ -55,7 +55,7 @@ use ryft_mlir::{
 use crate::kernels::gpu::lowering::memory::{CopyToken, TmaCopyPlan};
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::Pipeline;
-use crate::kernels::gpu::lowering::placement::{Placement, Products};
+use crate::kernels::gpu::lowering::placement::{Placement, ProductOutput, Products};
 use crate::kernels::gpu::lowering::products::ProductPipeline;
 use crate::kernels::gpu::lowering::tiles::TileLayout;
 use crate::kernels::gpu::lowering::tmem::{Tmem, TmemToken};
@@ -1408,6 +1408,12 @@ impl<'c, 't> Lowering<'c, 't> {
         independent: &mut Option<IndependentArray<'o, 'c, 't>>,
     ) -> Result<(), Error> {
         let instruction = &region.instructions()[instruction_index];
+        if let Some(sum) = &plan.matrix.placement.scaled_sum
+            && self.scaled_sum_instruction(block, sum, instruction, values)?
+        {
+            return Ok(());
+        }
+
         let mut inputs = instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
         let operation = instruction.operation();
         let id = self.current_instruction.unwrap();
@@ -1516,27 +1522,23 @@ impl<'c, 't> Lowering<'c, 't> {
                 let left = matrix_input(0)?;
                 let right = matrix_input(1)?;
                 let scales = if inputs.len() == 4 { Some([matrix_input(2)?, matrix_input(3)?]) } else { None };
-                let destination = match plan.matrix.direct.get(&output_ids[0]) {
-                    Some(input) => values[input.index()].as_ref().unwrap().reference().clone(),
-                    None => {
-                        let buffer = match plan.matrix.placement.accumulator(id) {
-                            Some(input) => values[input.index()].as_ref().unwrap().array(),
-                            None => output.unwrap(),
+                let destination =
+                    if let Some(factors) = plan.matrix.placement.scaled_sum.as_ref().and_then(|sum| sum.factors(id)) {
+                        ProductOutput::Sum(factors.map(|atom| values[atom.index()].as_ref().unwrap().array()))
+                    } else {
+                        let array = match plan.matrix.direct.get(&output_ids[0]) {
+                            Some(input) => values[input.index()].as_ref().unwrap().reference().clone(),
+                            None => {
+                                let buffer = match plan.matrix.placement.accumulator(id) {
+                                    Some(input) => values[input.index()].as_ref().unwrap().array(),
+                                    None => output.unwrap(),
+                                };
+                                self.reference(block, buffer.clone())?
+                            }
                         };
-                        self.reference(block, buffer.clone())?
-                    }
-                };
-                let result = destination.buffer.clone();
-                self.product(
-                    block,
-                    &plan.matrix,
-                    [left, right],
-                    scales,
-                    destination,
-                    &store_factors(),
-                    independent.take(),
-                )?;
-                vec![Lowered::Array(result)]
+                        ProductOutput::Array(array, store_factors())
+                    };
+                vec![self.product(block, &plan.matrix, [left, right], scales, destination, independent.take())?]
             }
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_)))
                 if plan.matrix.direct.contains_key(&output_ids[0]) =>
@@ -1860,6 +1862,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             output_ids[0],
                             output.unwrap().memref(),
                             transport,
+                            None,
                             plan.matrix.tiles.get(&id).copied(),
                             accumulate,
                             scales.as_ref(),
@@ -2171,7 +2174,10 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let updates = body.input_ids().iter().zip(body.output_ids());
         for (position, (((input, output), carry), result)) in updates.zip(carries).zip(&results).enumerate() {
-            if Some(position) != induction && input != output {
+            if Some(position) != induction
+                && input != output
+                && !plan.matrix.placement.scaled_sum.as_ref().is_some_and(|sum| sum.updates(body.id(), position))
+            {
                 let source = if body.input_ids().contains(output) {
                     self.storage[&ValueId::new(body.id(), *output)].clone()
                 } else {

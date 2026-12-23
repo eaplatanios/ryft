@@ -190,8 +190,12 @@
 //! [`DotPrecision`](ryft_core::DotPrecision) independently of the output type, as in
 //! [`Dot::dot_with_configuration`](ryft_core::Dot::dot_with_configuration).
 //!
-//! For a portable block-scaled matrix product, call [`scaled_dot`](KernelContextExtension::scaled_dot) with both
-//! element tiles followed by their scales. It infers each block size from the scale tile and returns an `F32` array.
+//! For a portable block-scaled product, use `left.scaled_dot(right, left_scales, right_scales)`. The macro pairs
+//! each element tile with its scales in a [`BlockQuantizedValue`](ryft_core::BlockQuantizedValue) and calls
+//! [`ScaledDot::scaled_dot`](ryft_core::ScaledDot::scaled_dot). For `[M, K] × [K, N]`, scale tiles of shape
+//! `[M, L]` and `[R, N]` specify block sizes `K / L` and `K / R`. Both must be integers of at least two. By default,
+//! the product batches all leading axes and accumulates in `F32`. As with `dot`, use `scaled_dot::<T>` to specify
+//! the accumulation and output element type and `contracting` and `batch` to specify the axis pairs.
 //!
 //! `zeros`, `ones`, `full`, `iota`, reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape
 //! operations (e.g., `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array
