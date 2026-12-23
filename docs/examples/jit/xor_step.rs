@@ -1,7 +1,11 @@
 // ANCHOR: imports
-use ryft::ArrayType;
+use ryft::optimizers::{Adam, AdamState, Optimizable, Optimizer};
 use ryft::xla::{
     ArrayCompilationTracer, CompilationOptions, PlacementOptions, Session, jit,
+};
+use ryft::{
+    Array, ArrayOperations, ArrayType, DotDimensionNumbers, Parameter,
+    Parameterized, ProgramError, ReductionKind, differentiate_at,
 };
 // ANCHOR_END: imports
 
@@ -68,7 +72,7 @@ fn xor_problem() -> Result<(Mlp<Array>, Array, Array), ProgramError> {
 
 // ANCHOR: main
 /// The Adam state of a model whose leaves have type `P`.
-type State<P> = ryft_optimizers::AdamState<P, Mlp<P>>;
+type State<P> = AdamState<P, Mlp<P>>;
 
 /// The model, the Adam state, the inputs and the targets of one step.
 type StepInputs<P> = (Mlp<P>, State<P>, P, P);

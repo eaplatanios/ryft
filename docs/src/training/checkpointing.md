@@ -20,8 +20,8 @@ backend you want to run. Each choice has its own dependency entries and a comple
 
 ### Reference
 
-The dependencies are `ryft` with the `checkpoints` feature, `ryft-optimizers` and `tempfile`, which provides the
-temporary directory that holds the run.
+Enable the `checkpoints` and `optimizers` features of `ryft`. Set `default-features = false` to run without XLA. The
+program uses `tempfile` for the directory that holds the checkpoints.
 
 ```toml
 {{#include ../../generated/checkpointing-resume-reference.toml}}
@@ -43,7 +43,7 @@ temporary directory that holds the run.
 
 ### XLA
 
-Add the `xla` feature to the `ryft` dependency and keep the other dependencies.
+Enable `xla` on `ryft` alongside `checkpoints` and `optimizers`.
 
 ```toml
 {{#include ../../generated/checkpointing-resume-xla.toml}}
@@ -206,8 +206,8 @@ These were not run for this chapter.
 - **Formats.** An [`ArrayFormat`](../api/ryft_checkpoints/formats/trait.ArrayFormat.html) decides how arrays are stored.
   Safetensors is the default. [`ZarrFormat`](../api/ryft_checkpoints/zarr/struct.ZarrFormat.html), with the `zarr`
   feature, stores one array per parameter in chunks that you choose, and
-  [`IndexedSafetensorsFormat`](../api/ryft_checkpoints/safetensors/struct.IndexedSafetensorsFormat.html) splits a
-  structure across several safetensors files with an index.
+  [`IndexedSafetensorsFormat`](../api/ryft_checkpoints/safetensors/struct.IndexedSafetensorsFormat.html) writes
+  `model.safetensors` when the arrays fit in one file. When it splits them across files, it adds an index.
 - **Object storage.** The run directory can be any
   [`FileSystem`](../api/ryft_core/filesystems/trait.FileSystem.html). With the `object-store` feature,
   [`ObjectStoreFileSystem`](../api/ryft_core/filesystems/objects/struct.ObjectStoreFileSystem.html) writes to S3, GCS,
@@ -215,7 +215,11 @@ These were not run for this chapter.
   store save becomes visible when Ryft writes a commit file last.
 - **Hugging Face Hub.** With the `hugging-face` feature,
   [`HuggingFaceFileSystem`](../api/ryft_core/filesystems/hugging_face/struct.HuggingFaceFileSystem.html) reads the
-  safetensors files of a model repository on demand. It cannot write.
+  safetensors files of a model repository on demand. It can also write files, with one commit per save. Object stores
+  suit frequent saves better, because the Hub keeps every commit.
+- **Model export.** To load the model in another library, use `Context::export` in the
+  [`exports` module](../api/ryft_checkpoints/exports/index.html) to write safetensors files with the parameter names
+  that the library expects.
 - **Weight import.** Released weights often use names that differ from the paths of your model. An
   [`Importer`](../api/ryft_checkpoints/importers/trait.Importer.html) maps stored array names to parameters and can
   split, combine or initialize them, and a [`Manifest`](../api/ryft_checkpoints/manifests/struct.Manifest.html) checks

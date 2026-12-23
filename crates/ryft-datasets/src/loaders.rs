@@ -11,7 +11,7 @@
 //!
 //! # Example
 //!
-//! Each row of this batch holds the words of two documents:
+//! Join pairs of documents in two rows per batch. Five documents leave the last row empty.
 //!
 //! ```rust
 //! use ryft_datasets::{DataLoader, DatasetError, FixedPlanner, Remainder};
@@ -68,10 +68,9 @@ use std::{iter, mem};
 
 use serde::{Deserialize, Serialize};
 
-use crate::datasets::IndexedDataset;
-use crate::errors::DatasetError;
 use crate::orders::fingerprint;
-use crate::planners::{BatchPlan, BatchPlanner, EpochPlan};
+use crate::planners::validate_row_count;
+use crate::{BatchPlan, BatchPlanner, DatasetError, EpochPlan, IndexedDataset};
 
 /// Default number of batches that a loader loads ahead of time.
 pub(crate) const DEFAULT_PREFETCH_COUNT: usize = 2;
@@ -274,7 +273,7 @@ impl<B: 'static + Send> DataLoader<B> {
     ///
     /// # Errors
     ///
-    /// Returns [`DatasetError::InvalidArgument`] if `planner` was created for another number of examples.
+    /// Returns [`DatasetError::InvalidArgument`] if `planner` has no rows or expects a different number of examples.
     pub fn new<
         D: 'static + IndexedDataset,
         P: 'static + BatchPlanner,
@@ -295,7 +294,9 @@ impl<B: 'static + Send> DataLoader<B> {
         }
 
         let row_count = planner.row_count();
+        validate_row_count(row_count)?;
         let fingerprint = planner.fingerprint();
+
         Ok(Self {
             source: Arc::new(IndexedRowSource { dataset, planner, collate }),
             row_count,
@@ -318,14 +319,7 @@ impl<B: 'static + Send> DataLoader<B> {
     ///
     /// Returns [`DatasetError::InvalidArgument`] if an index is not smaller than the number of rows in a batch.
     pub fn with_rows<I: IntoIterator<Item = usize>>(mut self, rows: I) -> Result<Self, DatasetError> {
-        let rows = rows.into_iter().collect::<Vec<_>>();
-        if let Some(row) = rows.iter().find(|row| **row >= self.row_count) {
-            return Err(DatasetError::InvalidArgument {
-                message: format!("row {row} is out of bounds for batches with {} rows", self.row_count),
-            });
-        }
-
-        self.rows = rows;
+        self.rows = validate_rows(rows, self.row_count)?;
         self.pipeline = None;
         Ok(self)
     }
@@ -354,8 +348,8 @@ impl<B: 'static + Send> DataLoader<B> {
         self
     }
 
-    /// Adds a `key` to the state that identifies the contents of the dataset, such as its version. Restoring a state
-    /// with another key fails.
+    /// Identifies the data and the behavior of `collate`. Change `key` when either changes. Restoring a state with
+    /// another key fails.
     pub fn with_key<K: Into<String>>(mut self, key: K) -> Self {
         self.state.key = Some(key.into());
         self
@@ -371,7 +365,13 @@ impl<B: 'static + Send> DataLoader<B> {
         &self.rows
     }
 
-    /// Returns the state from which a loader continues with the batch after the last one that the caller received.
+    /// Returns the number of epochs that all processes of a distributed run must agree on.
+    #[cfg(feature = "xla")]
+    pub(crate) fn epoch_count(&self) -> u64 {
+        self.epoch_count
+    }
+
+    /// Returns the position of the next batch. Prefetched batches do not advance this position.
     pub fn state(&self) -> &DataLoaderState {
         &self.state
     }
@@ -379,6 +379,11 @@ impl<B: 'static + Send> DataLoader<B> {
     /// Returns the total time that calls of [`next`](Iterator::next) took, which includes planning the first epoch.
     pub fn wait_time(&self) -> Duration {
         self.wait_time
+    }
+
+    /// Returns whether the caller received the last batch of the last epoch.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.state.epoch >= self.epoch_count
     }
 
     /// Continues from `state` and drops the batches that were loaded ahead of time. This also works after a failure.
@@ -416,16 +421,19 @@ impl<B: 'static + Send> DataLoader<B> {
         Ok(())
     }
 
-    /// Returns whether the caller received the last batch of the last epoch.
-    pub(crate) fn is_finished(&self) -> bool {
-        self.state.epoch >= self.epoch_count
+    /// Starts the workers and returns a function that stops them when the placement thread no longer needs batches.
+    #[cfg(feature = "xla")]
+    pub(crate) fn start_for_placement(&mut self) -> Result<Box<dyn Fn() + Send>, DatasetError> {
+        let queue = Arc::clone(&self.start()?.queue);
+        Ok(Box::new(move || queue.close()))
     }
 
     /// Starts the threads unless they are running, and returns the pipeline that they belong to.
-    pub(crate) fn start(&mut self) -> Result<&mut Pipeline<B>, DatasetError> {
+    fn start(&mut self) -> Result<&mut Pipeline<B>, DatasetError> {
         if self.pipeline.is_none() {
             self.pipeline = Some(Pipeline::new(self)?);
         }
+
         Ok(self.pipeline.as_mut().unwrap())
     }
 
@@ -586,14 +594,16 @@ impl<B> PendingBatch<B> {
         }
 
         // A row can only be missing if the queue was closed, in which case nobody receives this error.
-        let canceled = || Err(DatasetError::InvalidArgument { message: "the data loader was stopped".to_string() });
-        let rows = rows.into_iter().map(|row| row.unwrap_or_else(canceled)).collect::<Result<_, _>>()?;
-        Ok(Batch::new(self.plan, rows))
+        let Some(rows) = rows.into_iter().collect::<Option<Result<Vec<_>, _>>>() else {
+            return Err(DatasetError::InvalidArgument { message: "the data loader was stopped".to_string() });
+        };
+
+        Ok(Batch::new(self.plan, rows?))
     }
 }
 
 /// Threads of a running [`DataLoader`] and the batches that they work on. Dropping it stops the threads.
-pub(crate) struct Pipeline<B> {
+struct Pipeline<B> {
     /// Source of the plans and rows.
     source: Arc<dyn RowSource<B>>,
 
@@ -653,12 +663,6 @@ impl<B: 'static + Send> Pipeline<B> {
         Ok(pipeline)
     }
 
-    /// Returns the queue of the jobs. Closing it makes a thread that waits for a batch return early.
-    #[cfg(feature = "xla")]
-    pub(crate) fn queue(&self) -> &Arc<JobQueue> {
-        &self.queue
-    }
-
     /// Hands the next batch to the workers and returns whether there may be more. Unless `wait` is set, this function
     /// returns `false` instead of waiting for the plan of an epoch.
     fn schedule(&mut self, wait: bool) -> bool {
@@ -702,14 +706,28 @@ impl<B: 'static + Send> Pipeline<B> {
 
         let plan = self.plan.as_ref().unwrap();
         let step_count = plan.step_count();
+        let Some(batch) = plan.batch(self.step).filter(|_| self.step < step_count) else {
+            return Err(DatasetError::InvalidArgument {
+                message: format!("step {} is out of bounds for an epoch with {step_count} steps", self.step),
+            });
+        };
 
-        let batch = plan.batch(self.step).ok_or_else(|| DatasetError::InvalidArgument {
-            message: format!("step {} is out of bounds for an epoch with {} steps", self.step, step_count),
-        })?;
+        // The saved position and the seeds for augmentation both rely on the planner honoring the requested step.
+        if batch.epoch() != self.epoch || batch.step() != self.step {
+            return Err(DatasetError::InvalidArgument {
+                message: format!(
+                    "the planner returned step {} of epoch {} instead of step {} of epoch {}",
+                    batch.step(),
+                    batch.epoch(),
+                    self.step,
+                    self.epoch,
+                ),
+            });
+        }
 
         if batch.rows().len() != self.row_count {
             return Err(DatasetError::InvalidArgument {
-                message: format!("the plan has {} rows instead of {}", batch.rows().len(), self.row_count),
+                message: format!("the plan has a row count of {} instead of {}", batch.rows().len(), self.row_count),
             });
         }
 
@@ -758,7 +776,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// Queue from which the worker threads of a [`Pipeline`] take their jobs.
 #[derive(Default)]
-pub(crate) struct JobQueue {
+struct JobQueue {
     /// Waiting jobs.
     state: Mutex<JobQueueState>,
 
@@ -780,8 +798,15 @@ impl JobQueue {
     /// Adds `jobs` to the end of this queue. Drops them if the queue is closed.
     fn push(&self, jobs: Vec<Job>) {
         let mut state = self.state.lock().expect("a data loader worker panicked");
-        if !state.is_closed {
-            state.jobs.extend(jobs);
+        if state.is_closed {
+            return;
+        }
+
+        let count = jobs.len();
+        state.jobs.extend(jobs);
+        if count == 1 {
+            self.changed.notify_one();
+        } else {
             self.changed.notify_all();
         }
     }
@@ -803,7 +828,7 @@ impl JobQueue {
     }
 
     /// Drops all jobs that have not started and makes the workers stop once they finish their current one.
-    pub(crate) fn close(&self) {
+    fn close(&self) {
         let mut state = self.state.lock().expect("a data loader worker panicked");
         state.is_closed = true;
         let jobs = mem::take(&mut state.jobs);
@@ -811,12 +836,31 @@ impl JobQueue {
         // Release the lock before dropping the jobs, which can run destructors of the caller.
         drop(state);
         self.changed.notify_all();
+
+        // Disconnect the channels of the canceled rows so that nobody waits for their results.
         drop(jobs);
     }
 }
 
-/// Calls `function` and converts a panic to an error. A failure ends the loader, so nothing observes a value that the
-/// panic left in an inconsistent state.
+/// Collects the requested `rows` in order and checks that each belongs to a batch with `row_count` rows.
+pub(crate) fn validate_rows(
+    rows: impl IntoIterator<Item = usize>,
+    row_count: usize,
+) -> Result<Vec<usize>, DatasetError> {
+    rows.into_iter()
+        .map(|row| {
+            if row < row_count {
+                Ok(row)
+            } else {
+                Err(DatasetError::InvalidArgument {
+                    message: format!("row {row} is out of bounds for batches with {row_count} rows"),
+                })
+            }
+        })
+        .collect()
+}
+
+/// Converts a panic in the caller's `function` to an error in the batch that the worker is preparing.
 pub(crate) fn catch_panic<T>(function: impl FnOnce() -> Result<T, DatasetError>) -> Result<T, DatasetError> {
     catch_unwind(AssertUnwindSafe(function)).unwrap_or_else(|payload| Err(DatasetError::from_worker_panic(payload)))
 }
@@ -831,17 +875,49 @@ pub(crate) fn spawn<T: 'static + Send>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pretty_assertions::assert_eq;
+    use serde_json::{from_str, to_string};
 
-    use crate::datasets::Dataset;
-    use crate::orders::{MixtureComponent, Order};
-    use crate::planners::{ExampleSize, FixedPlanner, PackedPlanner, RecordedPlanner, Remainder};
-    use crate::statistics::ExampleStatistics;
+    use crate::{
+        Dataset, ExampleSize, ExampleStatistics, FixedPlanner, MixtureComponent, Order, PackedPlanner, RecordedPlanner,
+        Remainder,
+    };
 
     use super::*;
+
+    /// Maximum time for the workers in a test to reach a synchronization point.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Custom planner that can report a wrong row count, choose the wrong epoch or panic.
+    struct TestPlanner {
+        /// Number of rows the planner claims to return. The batches always have one.
+        row_count: usize,
+
+        /// Selects the epoch to plan for a requested epoch.
+        epoch: fn(u64) -> u64,
+    }
+
+    impl BatchPlanner for TestPlanner {
+        type Plan = <FixedPlanner as BatchPlanner>::Plan;
+
+        fn example_count(&self) -> usize {
+            2
+        }
+
+        fn row_count(&self) -> usize {
+            self.row_count
+        }
+
+        fn fingerprint(&self) -> u64 {
+            0
+        }
+
+        fn plan(&self, epoch: u64) -> Result<Self::Plan, DatasetError> {
+            FixedPlanner::new(&[0, 1][..], 1, 1, Remainder::Pad)?.plan((self.epoch)(epoch))
+        }
+    }
 
     /// Returns a loader with one example per row whose rows consist of the indices of their examples.
     fn index_loader(example_count: usize, row_count: usize) -> DataLoader<Vec<usize>> {
@@ -861,7 +937,16 @@ mod tests {
     }
 
     #[test]
-    fn test_row_context() {
+    fn test_batch_into_parts() {
+        let plan = Arc::new(BatchPlan::new(2, 3, vec![vec![4]]));
+        let batch = Batch::new(Arc::clone(&plan), [7]);
+        assert_eq!(batch.metadata(), &plan);
+        assert_eq!(batch.value(), &[7]);
+        assert_eq!(batch.into_parts(), (plan, [7]));
+    }
+
+    #[test]
+    fn test_row_context_indices() {
         let plan = Arc::new(BatchPlan::new(2, 3, vec![vec![4], vec![5, 6]]));
         let context = RowContext::new(plan, 1);
         assert_eq!((context.epoch(), context.step(), context.row()), (2, 3, 1));
@@ -874,36 +959,32 @@ mod tests {
 
     #[test]
     fn test_row_context_random_seed() {
-        let context = |epoch, step| RowContext::new(Arc::new(BatchPlan::new(epoch, step, vec![vec![5]])), 0);
+        let context = RowContext::new(Arc::new(BatchPlan::new(2, 3, vec![vec![5]])), 0);
+        let next_step = RowContext::new(Arc::new(BatchPlan::new(2, 4, vec![vec![5]])), 0);
+        let next_epoch = RowContext::new(Arc::new(BatchPlan::new(3, 3, vec![vec![5]])), 0);
 
-        // Compare the exact result, because another one would change the augmentation of a resumed run.
-        let random_seed = context(2, 3).random_seed(42, 5);
+        // Changing the result would change the augmentation of a resumed run.
+        let random_seed = context.random_seed(42, 5);
         assert_eq!(random_seed, 0x2b768a56a60ccab3);
 
         // The seed depends on the epoch and the example but not on the position within the epoch.
-        assert_eq!(context(2, 4).random_seed(42, 5), random_seed);
-        assert_ne!(context(3, 3).random_seed(42, 5), random_seed);
-        assert_ne!(context(2, 3).random_seed(43, 5), random_seed);
-        assert_ne!(context(2, 3).random_seed(42, 6), random_seed);
+        assert_eq!(next_step.random_seed(42, 5), random_seed);
+        assert_ne!(next_epoch.random_seed(42, 5), random_seed);
+        assert_ne!(context.random_seed(43, 5), random_seed);
+        assert_ne!(context.random_seed(42, 6), random_seed);
     }
 
     #[test]
     fn test_data_loader_new() {
-        // One worker for each row would suffice if the examples of a row were loaded one after another. Each example
-        // waits for the other one, so this only succeeds if two workers share a row.
-        let barrier = Barrier::new(2);
-        let examples = vec![1, 2, 3, 4];
-        let planner = FixedPlanner::new(&examples, 2, 1, Remainder::Pad).unwrap();
-        let examples = examples.map(move |example| {
-            barrier.wait();
-            Ok(example)
-        });
-        let mut loader = DataLoader::new(examples, planner, |context, examples| Ok((context.row(), examples)))
-            .unwrap()
-            .with_worker_count(2)
-            .with_prefetch_count(0);
-        assert_eq!((loader.row_count(), loader.rows()), (1, [0].as_slice()));
-        assert_eq!(collect_batches(&mut loader), [(0, 0, vec![(0, vec![1, 2])]), (0, 1, vec![(0, vec![3, 4])])]);
+        let mut loader = index_loader(4, 2);
+        assert_eq!((loader.row_count(), loader.rows()), (2, [0, 1].as_slice()));
+        assert_eq!(collect_batches(&mut loader), [(0, 0, vec![vec![0], vec![1]]), (0, 1, vec![vec![2], vec![3]])]);
+
+        let planner = TestPlanner { row_count: 0, epoch: |epoch| epoch };
+        assert!(matches!(
+            DataLoader::new(vec![1, 2], planner, |_, examples| Ok(examples)),
+            Err(DatasetError::InvalidArgument { message }) if message == "a batch must have at least one row",
+        ));
 
         let planner = FixedPlanner::new(&vec![1, 2], 1, 1, Remainder::Pad).unwrap();
         assert_eq!(
@@ -918,6 +999,7 @@ mod tests {
     fn test_data_loader_with_rows() {
         let mut loader = index_loader(5, 3).with_rows([2, 0]).unwrap();
         assert_eq!(loader.rows(), [2, 0]);
+
         let batch = loader.next().unwrap().unwrap();
         assert_eq!(batch.plan().rows(), [[0], [1], [2]]);
         assert_eq!(batch.value(), &[[2], [0]]);
@@ -957,11 +1039,35 @@ mod tests {
     }
 
     #[test]
+    fn test_data_loader_with_worker_count() {
+        // The first example waits for the second, so the two workers have to share a row.
+        let (sender, receiver) = channel();
+        let receiver = Mutex::new(receiver);
+        let examples = vec![1, 2];
+        let planner = FixedPlanner::new(&examples, 2, 1, Remainder::Pad).unwrap();
+        let examples = examples.map(move |example| {
+            if example == 1 {
+                receiver.lock().unwrap().recv_timeout(TEST_TIMEOUT).unwrap();
+            } else {
+                sender.send(()).unwrap();
+            }
+
+            Ok(example)
+        });
+
+        let mut loader = DataLoader::new(examples, planner, |context, examples| Ok((context.row(), examples)))
+            .unwrap()
+            .with_worker_count(2);
+        assert_eq!(collect_batches(&mut loader), [(0, 0, vec![(0, vec![1, 2])])]);
+    }
+
+    #[test]
     fn test_data_loader_with_prefetch_count() {
         for prefetch_count in 0..3 {
             let started = Arc::new(Mutex::new(Vec::new()));
             let examples = (0..5).collect::<Vec<_>>();
             let planner = FixedPlanner::new(&examples, 1, 1, Remainder::Pad).unwrap();
+
             let mut loader = DataLoader::new(examples, planner, {
                 let started = Arc::clone(&started);
                 move |context, _| {
@@ -976,6 +1082,7 @@ mod tests {
             // The caller works on step one while the next batches are loaded.
             loader.next().unwrap().unwrap();
             loader.next().unwrap().unwrap();
+
             let pipeline = loader.pipeline.as_mut().unwrap();
             for batch in mem::take(&mut pipeline.batches) {
                 batch.unwrap().wait().unwrap();
@@ -985,32 +1092,13 @@ mod tests {
     }
 
     #[test]
-    fn test_data_loader_order() {
-        // Every row waits for the next one, so the rows of both batches finish in reverse order.
-        let (senders, receivers) = (0..4).map(|_| channel::<()>()).unzip::<_, _, Vec<_>, Vec<_>>();
-        let (senders, receivers) = (Mutex::new(senders), receivers.into_iter().map(Mutex::new).collect::<Vec<_>>());
-        let finished = Arc::new(Mutex::new(Vec::new()));
-        let examples = (0..4).collect::<Vec<_>>();
-        let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
-        let mut loader = DataLoader::new(examples, planner, {
-            let finished = Arc::clone(&finished);
-            move |_, examples| {
-                let index = examples[0];
-                if index < 3 {
-                    receivers[index].lock().unwrap().recv().unwrap();
-                }
-                finished.lock().unwrap().push(index);
-                if index > 0 {
-                    senders.lock().unwrap()[index - 1].send(()).unwrap();
-                }
-                Ok(index)
-            }
-        })
-        .unwrap()
-        .with_worker_count(4)
-        .with_prefetch_count(1);
-        assert_eq!(collect_batches(&mut loader), [(0, 0, vec![0, 1]), (0, 1, vec![2, 3])]);
-        assert_eq!(*finished.lock().unwrap(), [3, 2, 1, 0]);
+    fn test_data_loader_with_key() {
+        let state = index_loader(4, 2).with_key("version 1").state().clone();
+        assert!(matches!(
+            index_loader(4, 2).restore(state),
+            Err(DatasetError::InvalidArgument { message })
+                if message == "the saved data loader has the key Some(\"version 1\") but this one has None",
+        ));
     }
 
     #[test]
@@ -1044,9 +1132,10 @@ mod tests {
 
             // Restore another loader from a serialized state and restore the same one in place after it moved on.
             let mut resumed = loader(1);
-            resumed.restore(serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap()).unwrap();
+            resumed.restore(from_str(&to_string(&state).unwrap()).unwrap()).unwrap();
             assert_eq!(collect_batches(&mut resumed), expected[count..]);
-            interrupted.next();
+
+            assert_eq!(interrupted.next().transpose().unwrap().is_some(), count < expected.len());
             interrupted.restore(state).unwrap();
             assert_eq!(collect_batches(&mut interrupted), expected[count..]);
         }
@@ -1080,43 +1169,6 @@ mod tests {
     }
 
     #[test]
-    fn test_data_loader_restore() {
-        let mut loader = index_loader(4, 2).with_key("version 1");
-        loader.next().unwrap().unwrap();
-        let state = loader.state().clone();
-        let serialized = serde_json::to_string(&state).unwrap();
-        assert_eq!(
-            serialized,
-            format!(r#"{{"version":1,"epoch":0,"step":1,"fingerprint":{},"key":"version 1"}}"#, state.fingerprint),
-        );
-
-        let error = |state, mut loader: DataLoader<Vec<usize>>| loader.restore(state).unwrap_err().to_string();
-        assert_eq!(
-            error(state.clone(), index_loader(4, 2)),
-            "invalid dataset argument: the saved data loader has the key Some(\"version 1\") but this one has None",
-        );
-        assert_eq!(
-            error(state.clone(), index_loader(6, 2).with_key("version 1")),
-            "invalid dataset argument: the saved data loader has a planner with other settings or other examples",
-        );
-        assert_eq!(
-            error(DataLoaderState { version: 2, ..state.clone() }, index_loader(4, 2).with_key("version 1")),
-            "invalid dataset argument: version 2 of the data loader state is not supported",
-        );
-
-        // A failed attempt does not move the loader.
-        assert!(loader.restore(DataLoaderState { key: None, step: 0, ..state.clone() }).is_err());
-        assert_eq!(collect_batches(&mut loader), [(0, 1, vec![vec![2], vec![3]])]);
-
-        // A state with a matching fingerprint can only point past the end of an epoch if it was modified.
-        loader.restore(DataLoaderState { step: 2, ..state }).unwrap();
-        assert_eq!(
-            loader.next().unwrap().unwrap_err().to_string(),
-            "invalid dataset argument: step 2 is out of bounds for an epoch with 2 steps",
-        );
-    }
-
-    #[test]
     fn test_data_loader_wait_time() {
         let mut loader = index_loader(4, 2);
         assert_eq!(loader.wait_time(), Duration::ZERO);
@@ -1132,23 +1184,110 @@ mod tests {
     }
 
     #[test]
-    fn test_data_loader_failures() {
+    fn test_data_loader_restore() {
+        let mut loader = index_loader(4, 2).with_key("version 1");
+        loader.next().unwrap().unwrap();
+        let state = loader.state().clone();
+        let serialized = to_string(&state).unwrap();
+        assert_eq!(
+            serialized,
+            format!(r#"{{"version":1,"epoch":0,"step":1,"fingerprint":{},"key":"version 1"}}"#, state.fingerprint),
+        );
+
+        assert!(matches!(
+            index_loader(6, 2).with_key("version 1").restore(state.clone()),
+            Err(DatasetError::InvalidArgument { message })
+                if message == "the saved data loader has a planner with other settings or other examples",
+        ));
+        assert!(matches!(
+            loader.restore(DataLoaderState { version: 2, step: 0, ..state.clone() }),
+            Err(DatasetError::InvalidArgument { message })
+                if message == "version 2 of the data loader state is not supported",
+        ));
+
+        // A failed attempt does not move the loader.
+        assert_eq!(collect_batches(&mut loader), [(0, 1, vec![vec![2], vec![3]])]);
+
+        // A state with a matching fingerprint can only point past the end of an epoch if it was modified.
+        loader.restore(DataLoaderState { step: 2, ..state }).unwrap();
+        assert!(matches!(
+            loader.next(),
+            Some(Err(DatasetError::InvalidArgument { message }))
+                if message == "step 2 is out of bounds for an epoch with 2 steps",
+        ));
+    }
+
+    #[test]
+    fn test_data_loader_next() {
+        // Every row waits for the next one, so the rows of both batches finish in reverse order.
+        let (senders, receivers) = (0..4).map(|_| channel::<()>()).unzip::<_, _, Vec<_>, Vec<_>>();
+        let receivers = receivers.into_iter().map(Mutex::new).collect::<Vec<_>>();
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        let examples = (0..4).collect::<Vec<_>>();
+        let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
+
+        let mut loader = DataLoader::new(examples, planner, {
+            let finished = Arc::clone(&finished);
+            move |_, examples| {
+                let index = examples[0];
+                if index < 3 {
+                    receivers[index].lock().unwrap().recv_timeout(TEST_TIMEOUT).unwrap();
+                }
+                finished.lock().unwrap().push(index);
+                if index > 0 {
+                    senders[index - 1].send(()).unwrap();
+                }
+                Ok(index)
+            }
+        })
+        .unwrap()
+        .with_worker_count(4)
+        .with_prefetch_count(1);
+
+        assert_eq!(collect_batches(&mut loader), [(0, 0, vec![0, 1]), (0, 1, vec![2, 3])]);
+        assert_eq!(*finished.lock().unwrap(), [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn test_data_loader_next_invalid_plan() {
+        let planner = TestPlanner { row_count: 1, epoch: |epoch| epoch + 1 };
+        let mut loader = DataLoader::new(vec![1, 2], planner, |_, examples| Ok(examples)).unwrap();
+        let state = loader.state().clone();
+        assert!(matches!(
+            loader.next(),
+            Some(Err(DatasetError::InvalidArgument { message }))
+                if message == "the planner returned step 0 of epoch 1 instead of step 0 of epoch 0",
+        ));
+        assert_eq!(loader.state(), &state);
+
+        let planner = TestPlanner { row_count: 2, epoch: |epoch| epoch };
+        let mut loader = DataLoader::new(vec![1, 2], planner, |_, examples| Ok(examples)).unwrap();
+        assert!(matches!(
+            loader.next(),
+            Some(Err(DatasetError::InvalidArgument { message }))
+                if message == "the plan has a row count of 1 instead of 2",
+        ));
+    }
+
+    #[test]
+    fn test_data_loader_next_errors() {
         // Two rows of the second batch fail. The later one fails first and the loader still reports the earlier one.
         let (sender, receiver) = channel();
-        let (sender, receiver) = (Mutex::new(sender), Mutex::new(receiver));
+        let receiver = Mutex::new(receiver);
         let examples = (0..6).collect::<Vec<_>>();
         let planner = FixedPlanner::new(&examples, 1, 2, Remainder::Pad).unwrap();
         let examples = examples.map(move |index| match index {
             2 => {
-                receiver.lock().unwrap().recv().unwrap();
+                receiver.lock().unwrap().recv_timeout(TEST_TIMEOUT).unwrap();
                 Err(DatasetError::WorkerPanicked { message: "first".to_string() })
             }
             3 => {
-                sender.lock().unwrap().send(()).unwrap();
+                sender.send(()).unwrap();
                 Err(DatasetError::WorkerPanicked { message: "second".to_string() })
             }
             _ => Ok(index),
         });
+
         let mut loader =
             DataLoader::new(examples, planner, |_, examples| Ok(examples[0])).unwrap().with_worker_count(2);
         assert_eq!(loader.next().unwrap().unwrap().into_value(), [0, 1]);
@@ -1163,7 +1302,7 @@ mod tests {
         loader.restore(state).unwrap();
         assert_eq!(collect_batches(&mut loader), [(0, 2, vec![4, 5])]);
 
-        // The error of `collate` names the row. There is no plan for the epoch after the recorded one.
+        // A failure in `collate` names the row even though all its examples were loaded successfully.
         let batches = [BatchPlan::new(0, 0, vec![vec![0], vec![1]])];
         let planner = RecordedPlanner::new(&vec![1, 2], batches).unwrap();
         let mut loader = DataLoader::new(vec![1, 2], planner.clone(), |context, _| match context.row() {
@@ -1173,51 +1312,31 @@ mod tests {
         .unwrap();
         let source = Box::new(DatasetError::WorkerPanicked { message: "collate".to_string() });
         assert_eq!(loader.next(), Some(Err(DatasetError::Row { epoch: 0, step: 0, row: 1, source })));
-        let error = planner.plan(1).err();
-        assert!(error.is_some());
+
+        // The missing plan for the next epoch only matters after the loader returns the recorded batch.
+        let error = planner.plan(1).unwrap_err();
         let mut loader =
             DataLoader::new(vec![1, 2], planner, |_, examples| Ok(examples)).unwrap().with_epoch_count(u64::MAX);
         assert!(loader.next().unwrap().is_ok());
-        assert_eq!(loader.next().unwrap().err(), error);
+        assert_eq!(loader.next(), Some(Err(error)));
     }
 
     #[test]
-    fn test_data_loader_panics() {
-        /// Planner that panics after the first epoch.
-        struct PanickingPlanner(FixedPlanner);
-
-        impl BatchPlanner for PanickingPlanner {
-            type Plan = <FixedPlanner as BatchPlanner>::Plan;
-
-            fn example_count(&self) -> usize {
-                self.0.example_count()
-            }
-
-            fn row_count(&self) -> usize {
-                self.0.row_count()
-            }
-
-            fn fingerprint(&self) -> u64 {
-                self.0.fingerprint()
-            }
-
-            fn plan(&self, epoch: u64) -> Result<Self::Plan, DatasetError> {
-                assert_eq!(epoch, 0, "no plan");
-                self.0.plan(epoch)
-            }
-        }
-
-        let panicked = |message: &str| Box::new(DatasetError::WorkerPanicked { message: message.to_string() });
+    fn test_data_loader_next_panics() {
         let examples = vec![0, 1];
         let planner = FixedPlanner::new(&examples, 1, 1, Remainder::Pad).unwrap();
         let dataset = examples.clone().map(|index| if index == 1 { panic!("example") } else { Ok(index) });
         let mut loader = DataLoader::new(dataset, planner.clone(), |_, examples| Ok(examples)).unwrap();
         assert_eq!(loader.next().unwrap().unwrap().into_value(), [[0]]);
-        let source = Box::new(DatasetError::Example { index: 1, source: panicked("example") });
+        let source = Box::new(DatasetError::WorkerPanicked { message: "example".to_string() });
+        let source = Box::new(DatasetError::Example { index: 1, source });
         assert_eq!(loader.next(), Some(Err(DatasetError::Row { epoch: 0, step: 1, row: 0, source })));
 
-        let mut loader = DataLoader::new(examples.clone(), planner.clone(), |context, examples| {
-            assert_eq!(context.step(), 0, "collate");
+        let mut loader = DataLoader::new(examples.clone(), planner, |context, examples| {
+            if context.step() == 1 {
+                panic!("collate");
+            }
+
             Ok(examples)
         })
         .unwrap();
@@ -1225,14 +1344,20 @@ mod tests {
         let Some(Err(DatasetError::Row { epoch: 0, step: 1, row: 0, source })) = loader.next() else {
             panic!("expected an error for the second batch");
         };
-        assert!(matches!(*source, DatasetError::WorkerPanicked { message } if message.contains("collate")));
+        assert_eq!(*source, DatasetError::WorkerPanicked { message: "collate".to_string() });
 
-        let mut loader = DataLoader::new(examples, PanickingPlanner(planner), |_, examples| Ok(examples))
-            .unwrap()
-            .with_epoch_count(2);
+        let planner = TestPlanner {
+            row_count: 1,
+            epoch: |epoch| {
+                if epoch == 1 {
+                    panic!("no plan");
+                }
+                epoch
+            },
+        };
+        let mut loader = DataLoader::new(examples, planner, |_, examples| Ok(examples)).unwrap().with_epoch_count(2);
         assert_eq!(loader.by_ref().take(2).filter(Result::is_ok).count(), 2);
-        let error = loader.next().unwrap().unwrap_err();
-        assert!(matches!(error, DatasetError::WorkerPanicked { message } if message.contains("no plan")));
+        assert_eq!(loader.next(), Some(Err(DatasetError::WorkerPanicked { message: "no plan".to_string() })));
     }
 
     #[test]
@@ -1244,17 +1369,20 @@ mod tests {
         let release_receiver = Mutex::new(release_receiver);
         let examples = (0..8).collect::<Vec<_>>();
         let planner = FixedPlanner::new(&examples, 2, 1, Remainder::Pad).unwrap();
+
         let examples = examples.map({
             let load_count = Arc::clone(&load_count);
             move |index| {
                 if index == 2 {
                     started_sender.send(()).unwrap();
-                    release_receiver.lock().unwrap().recv().unwrap();
+                    release_receiver.lock().unwrap().recv_timeout(TEST_TIMEOUT).unwrap();
                 }
+
                 load_count.fetch_add(1, Ordering::Relaxed);
                 Ok(index)
             }
         });
+
         let mut loader = DataLoader::new(examples, planner, {
             let collate_count = Arc::clone(&collate_count);
             move |_, _| {
@@ -1265,15 +1393,18 @@ mod tests {
         .unwrap()
         .with_worker_count(1)
         .with_prefetch_count(3);
+
         loader.next().unwrap().unwrap();
-        started.recv().unwrap();
+        started.recv_timeout(TEST_TIMEOUT).unwrap();
 
         // The only worker is busy with the first example of the second row while the loader is dropped.
         let queue = Arc::clone(&loader.pipeline.as_ref().unwrap().queue);
         thread::scope(|scope| {
+            // Drop the loader on another thread so this thread can release the blocked worker.
             let dropped = scope.spawn(move || drop(loader));
             let state = queue.state.lock().unwrap();
-            let state = queue.changed.wait_while(state, |state| !state.is_closed).unwrap();
+            let (state, _) = queue.changed.wait_timeout_while(state, TEST_TIMEOUT, |state| !state.is_closed).unwrap();
+            assert!(state.is_closed);
             assert!(state.jobs.is_empty());
             assert!(!dropped.is_finished());
 

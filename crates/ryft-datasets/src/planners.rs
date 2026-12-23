@@ -26,25 +26,23 @@
 //!
 //! ```text
 //! Row 0    5 5 5 5 5 3 3 3
-//! Row 1    4 4 4 4 3 3 3 1
-//! Row 2    2 2 · · · · · ·
+//! Row 1    2 2 · · · · · ·
+//! Row 2    4 4 4 4 3 3 3 1
 //! ```
 //!
 //! Devices that work on different rows of a step wait for the slowest one. The planner therefore also groups rows of
 //! similar cost into the same step.
 
-use std::array;
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use std::mem;
 use std::sync::Arc;
+use std::{array, mem};
 
 use serde::{Deserialize, Serialize};
 
-use crate::datasets::{IndexedDataset, validate_index};
-use crate::errors::DatasetError;
-use crate::orders::{EpochOrder, Order, fingerprint};
-use crate::statistics::ExampleStatistics;
+use crate::datasets::validate_index;
+use crate::orders::fingerprint;
+use crate::{DatasetError, EpochOrder, ExampleStatistics, IndexedDataset, Order};
 
 /// Default number of steps that a [`PackedPlanner`] plans together.
 const DEFAULT_WINDOW_STEP_COUNT: usize = 16;
@@ -62,13 +60,13 @@ pub trait BatchPlanner: Send + Sync {
     /// Returns the number of examples in the dataset that this planner is for.
     fn example_count(&self) -> usize;
 
-    /// Returns the number of rows in every batch.
+    /// Returns the number of rows in every batch. Every batch must have at least one row.
     fn row_count(&self) -> usize;
 
     /// Returns a number that identifies the settings of this planner, including the sizes of the examples.
     ///
-    /// Saved training states contain this number, so that resuming with a planner that returns other batches fails.
-    /// It must therefore be the same on every platform and in every run, which [`Hash`] does not promise.
+    /// Saved training states use this number to detect a change of planner. It must be the same on every platform and
+    /// in every run, which [`Hash`](std::hash::Hash) does not promise.
     fn fingerprint(&self) -> u64;
 
     /// Returns the plan for `epoch`. Repeated calls with the same epoch must return the same plan on every platform.
@@ -84,7 +82,8 @@ pub trait EpochPlan: Send + Sync {
     /// Returns the number of steps in this epoch.
     fn step_count(&self) -> usize;
 
-    /// Returns the plan of the batch at `step`, or [`None`] if `step` is out of bounds.
+    /// Returns the plan of the batch at `step`, or [`None`] if `step` is out of bounds. The batch must report the epoch
+    /// passed to [`BatchPlanner::plan`] and the requested `step`, both counted from zero.
     fn batch(&self, step: usize) -> Option<BatchPlan>;
 
     /// Returns an iterator over the plans of all batches in the order of their steps.
@@ -140,7 +139,7 @@ impl BatchPlan {
 /// Treatment of the examples at the end of an epoch that do not fill a whole batch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Remainder {
-    /// Leaves the examples out of the epoch. With a shuffled [`Order`], each epoch leaves out different examples.
+    /// Leaves the examples out of the epoch. With a shuffled [`Order`], the examples left out can vary between epochs.
     Drop,
 
     /// Adds a batch in which some rows have fewer examples than usual or none. Use this to evaluate a model, so that
@@ -150,7 +149,7 @@ pub enum Remainder {
 
 /// [`BatchPlanner`] that places the same number of examples in every row.
 ///
-/// It computes each batch when it is requested, so its memory use does not depend on the size of the dataset.
+/// It computes each batch when it is requested, so only the [`EpochOrder`] needs storage between batches.
 ///
 /// ```rust
 /// # use ryft_datasets::{BatchPlanner, DatasetError, EpochPlan, FixedPlanner, Remainder};
@@ -238,11 +237,13 @@ impl BatchPlanner for FixedPlanner {
 
     fn plan(&self, epoch: u64) -> Result<Self::Plan, DatasetError> {
         let order = self.order.epoch(epoch, self.example_count)?;
-        let examples_per_step = self.examples_per_row.saturating_mul(self.row_count);
+
+        // Count rows first because the number of examples in a full batch can overflow a `usize`.
         let step_count = match self.remainder {
-            Remainder::Drop => order.len() / examples_per_step,
-            Remainder::Pad => order.len().div_ceil(examples_per_step),
+            Remainder::Drop => order.len() / self.examples_per_row / self.row_count,
+            Remainder::Pad => order.len().div_ceil(self.examples_per_row).div_ceil(self.row_count),
         };
+
         Ok(FixedEpochPlan {
             epoch,
             step_count,
@@ -288,7 +289,7 @@ impl EpochPlan for FixedEpochPlan {
             row.saturating_mul(self.examples_per_row).min(self.order.len())
         };
         let rows = (0..self.row_count)
-            .map(|row| (boundary(row)..boundary(row + 1)).filter_map(|position| self.order.get(position)).collect())
+            .map(|row| (boundary(row)..boundary(row + 1)).map(|position| self.order.get(position).unwrap()).collect())
             .collect();
 
         Some(BatchPlan::new(self.epoch, step, rows))
@@ -448,7 +449,7 @@ impl<const N: usize> PackedPlanner<N> {
         self
     }
 
-    /// Packs `examples` into as few rows as possible. No row exceeds a capacity.
+    /// Packs `examples` using best fit in decreasing order of size. No row exceeds a capacity.
     fn pack(&self, mut examples: Vec<PackedExample>) -> Vec<PackedRow<N>> {
         // Place large examples first, because small ones fit into the remaining space of the rows.
         examples.sort_unstable_by_key(|example| (Reverse(example.share), example.position));
@@ -478,7 +479,7 @@ impl<const N: usize> PackedPlanner<N> {
 
             let row = &mut rows[row_index];
             row.usage = array::from_fn(|index| row.usage[index] + size.usage[index]);
-            row.cost = row.cost.saturating_add(size.cost);
+            row.cost += size.cost as u128;
             row.share = self.shares(&row.usage).into_iter().max().unwrap();
             row.examples.push(example);
             rows_by_share.insert((row.share, Reverse(row_index)));
@@ -549,11 +550,11 @@ impl<const N: usize> BatchPlanner for PackedPlanner<N> {
 
             let mut rows = self.pack(mem::take(&mut window));
             let excess_row_count = rows.len() % self.row_count;
-            if examples.peek().is_some() {
+            if excess_row_count > 0 && examples.peek().is_some() {
                 // Pack the examples of the emptiest rows again, together with those of the next window.
                 rows.sort_unstable_by_key(|row| (row.share, row.position()));
                 window.extend(rows.drain(..excess_row_count).flat_map(|row| row.examples));
-            } else if self.remainder == Remainder::Drop {
+            } else if excess_row_count > 0 && self.remainder == Remainder::Drop {
                 // Choose the rows by their position, because dropping the cheapest ones would favor long examples.
                 rows.sort_unstable_by_key(PackedRow::position);
                 rows.truncate(rows.len() - excess_row_count);
@@ -565,7 +566,7 @@ impl<const N: usize> BatchPlanner for PackedPlanner<N> {
             let mut steps = rows.chunks(self.row_count).collect::<Vec<_>>();
             steps.sort_unstable_by_key(|step| step[0].position());
             for step in steps {
-                largest_costs += step[0].cost as u128;
+                largest_costs += step[0].cost;
 
                 // Alternate between expensive and cheap rows. Each device holds a contiguous range of rows, so the
                 // ranges have similar total costs if they consist of several rows.
@@ -574,9 +575,10 @@ impl<const N: usize> BatchPlanner for PackedPlanner<N> {
                     let row = if row_index % 2 == 0 { remaining_rows.next() } else { remaining_rows.next_back() };
                     if let Some(row) = row {
                         usage = array::from_fn(|index| usage[index] + row.usage[index] as u128);
-                        cost += row.cost as u128;
+                        cost += row.cost;
                         indices.extend(row.examples.iter().map(|example| example.index));
                     }
+
                     row_offsets.push(indices.len());
                 }
             }
@@ -697,7 +699,7 @@ impl RecordedPlanner {
             let row_count = *row_count.get_or_insert(batch.rows.len());
             if batch.rows.len() != row_count {
                 return Err(DatasetError::InvalidArgument {
-                    message: format!("expected a batch with {} rows but got one with {}", row_count, batch.rows.len()),
+                    message: format!("expected a row count of {row_count} but got {}", batch.rows.len()),
                 });
             }
 
@@ -800,8 +802,8 @@ struct PackedRow<const N: usize> {
     /// Total amount that the examples use of each capacity.
     usage: [u64; N],
 
-    /// Total cost of the examples.
-    cost: u64,
+    /// Total cost of the examples. A row can contain several examples with costs near `u64::MAX`.
+    cost: u128,
 
     /// Largest share of any capacity that the examples use.
     share: u64,
@@ -822,6 +824,7 @@ pub(crate) fn validate_row_count(row_count: usize) -> Result<(), DatasetError> {
     if row_count == 0 {
         return Err(DatasetError::InvalidArgument { message: "a batch must have at least one row".to_string() });
     }
+
     Ok(())
 }
 
@@ -832,6 +835,7 @@ pub(crate) fn validate_capacities(capacities: &[u64]) -> Result<(), DatasetError
             message: "a row must have at least one capacity and none of them can be zero".to_string(),
         });
     }
+
     Ok(())
 }
 
@@ -849,7 +853,7 @@ pub(crate) fn validate_usage(usage: &[u64], capacities: &[u64]) -> Result<(), Da
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use crate::orders::MixtureComponent;
+    use crate::MixtureComponent;
 
     use super::*;
 
@@ -864,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_plan() {
+    fn test_batch_plan_new() {
         let batch = BatchPlan::new(3, 7, vec![vec![4, 2], vec![], vec![9]]);
         assert_eq!(batch.epoch(), 3);
         assert_eq!(batch.step(), 7);
@@ -888,6 +892,27 @@ mod tests {
             FixedPlanner::new(&examples, 2, 0, Remainder::Pad),
             Err(DatasetError::InvalidArgument { message }) if message == "a batch must have at least one row",
         ));
+    }
+
+    #[test]
+    fn test_fixed_planner_with_order() {
+        // A mixture determines the number of steps by the length of its epoch.
+        let examples = vec![(); 10];
+        let components = Arc::new([
+            MixtureComponent::new(&examples[..2], 1, Order::Sequential),
+            MixtureComponent::new(&examples[2..], 1, Order::Sequential),
+        ]);
+        for (epoch_length, step_counts) in [(5, [1, 2]), (23, [5, 6])] {
+            let order = Order::Mixed { components: components.clone(), epoch_length };
+            let indices = order.epoch(1, 10).unwrap().iter().collect::<Vec<_>>();
+            for (remainder, step_count) in [Remainder::Drop, Remainder::Pad].into_iter().zip(step_counts) {
+                let planner = FixedPlanner::new(&examples, 2, 2, remainder).unwrap().with_order(order.clone());
+                let plan = planner.plan(1).unwrap();
+                assert_eq!(plan.step_count(), step_count);
+                let planned = plan.batches().flat_map(|batch| batch.rows.concat()).collect::<Vec<_>>();
+                assert_eq!(planned, indices[..epoch_length.min(step_count * 4)]);
+            }
+        }
     }
 
     #[test]
@@ -939,39 +964,22 @@ mod tests {
             let plan = FixedPlanner::new(&examples, 5, 2, remainder).unwrap().plan(0).unwrap();
             assert_eq!(
                 plan.batches().map(|batch| batch.rows).collect::<Vec<_>>(),
-                [[[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]]
+                [[[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]],
             );
             assert_eq!(FixedPlanner::new(&examples[..0], 5, 2, remainder).unwrap().plan(0).unwrap().step_count(), 0);
         }
 
-        // A step can have space for more examples than a `usize` can count.
+        // A step can have space for more examples than a `usize` can count, so even the largest dataset falls short.
         let plan = FixedPlanner::new(&examples, usize::MAX, 3, Remainder::Pad).unwrap().plan(0).unwrap();
         assert_eq!(plan.batches().map(|batch| batch.rows).collect::<Vec<_>>(), [[(0..10).collect(), vec![], vec![]]]);
+
+        let examples = vec![(); usize::MAX];
+        let plan = FixedPlanner::new(&examples, usize::MAX, 3, Remainder::Drop).unwrap().plan(0).unwrap();
+        assert_eq!(plan.step_count(), 0);
     }
 
     #[test]
-    fn test_fixed_planner_plan_mixed() {
-        // The number of steps follows from the length of the epoch and not from that of the dataset.
-        let examples = vec![(); 10];
-        let components = Arc::new([
-            MixtureComponent::new(&examples[..2], 1, Order::Sequential),
-            MixtureComponent::new(&examples[2..], 1, Order::Sequential),
-        ]);
-        for (epoch_length, step_counts) in [(5, [1, 2]), (23, [5, 6])] {
-            let order = Order::Mixed { components: components.clone(), epoch_length };
-            let indices = order.epoch(1, 10).unwrap().iter().collect::<Vec<_>>();
-            for (remainder, step_count) in [Remainder::Drop, Remainder::Pad].into_iter().zip(step_counts) {
-                let planner = FixedPlanner::new(&examples, 2, 2, remainder).unwrap().with_order(order.clone());
-                let plan = planner.plan(1).unwrap();
-                assert_eq!(plan.step_count(), step_count);
-                let planned = plan.batches().flat_map(|batch| batch.rows.concat()).collect::<Vec<_>>();
-                assert_eq!(planned, indices[..epoch_length.min(step_count * 4)]);
-            }
-        }
-    }
-
-    #[test]
-    fn test_example_size() {
+    fn test_example_size_new() {
         let size = ExampleSize::new([5, 2], 7);
         assert_eq!(size.usage(), &[5, 2]);
         assert_eq!(size.cost(), 7);
@@ -1012,6 +1020,36 @@ mod tests {
                 }),
             },
         );
+    }
+
+    #[test]
+    fn test_packed_planner_with_order() {
+        // Compare a digest of the whole plan, because all platforms must agree and a changed plan breaks saved states.
+        let planner = PackedPlanner::new(sizes(5_000), [2_048, 1_100], 8, Remainder::Pad)
+            .unwrap()
+            .with_order(Order::Shuffled { seed: 42 })
+            .with_window_step_count(4);
+        let plan = planner.plan(0).unwrap();
+        let values = plan.indices.iter().chain(&plan.row_offsets).map(|value| *value as u64);
+        assert_eq!(fingerprint(values), 0xa84332a4e3e44c17);
+    }
+
+    #[test]
+    fn test_packed_planner_with_window_step_count() {
+        let planner = PackedPlanner::new(sizes(5_000), [2_048, 2_048], 8, Remainder::Pad).unwrap();
+        assert_eq!(
+            planner.clone().with_window_step_count(0).fingerprint(),
+            planner.clone().with_window_step_count(1).fingerprint(),
+        );
+
+        // A larger window balances the steps better.
+        let cost_ratios = [1, 4, 16].map(|window_step_count| {
+            let plan = planner.clone().with_window_step_count(window_step_count).plan(0).unwrap();
+            assert!(plan.padding_fractions()[0] < 0.03);
+            plan.cost_ratio()
+        });
+        assert!(cost_ratios.is_sorted_by(|left, right| left > right));
+        assert!(cost_ratios[2] < 1.05);
     }
 
     #[test]
@@ -1066,8 +1104,9 @@ mod tests {
             match remainder {
                 Remainder::Drop => {
                     assert!((4_900..5_000).contains(&indices.len()));
+                    let count = indices.len();
                     indices.dedup();
-                    assert!(indices.len() >= 4_900);
+                    assert_eq!(indices.len(), count);
                     assert!(batches.iter().flat_map(BatchPlan::rows).all(|row| !row.is_empty()));
                 }
                 Remainder::Pad => assert_eq!(indices, (0..5_000).collect::<Vec<_>>()),
@@ -1076,15 +1115,6 @@ mod tests {
             // Another epoch has other batches.
             assert_ne!(planner.plan(1).unwrap().batch(0).unwrap().rows(), batches[0].rows());
         }
-
-        // Compare a digest of the whole plan, because all platforms must agree and a changed plan breaks saved states.
-        let planner = PackedPlanner::new(sizes, capacities, 8, Remainder::Pad)
-            .unwrap()
-            .with_order(Order::Shuffled { seed: 42 })
-            .with_window_step_count(4);
-        let plan = planner.plan(0).unwrap();
-        let values = plan.indices.iter().chain(&plan.row_offsets).map(|value| *value as u64);
-        assert_eq!(fingerprint(values), 0xa84332a4e3e44c17);
     }
 
     #[test]
@@ -1116,8 +1146,8 @@ mod tests {
     }
 
     #[test]
-    fn test_packed_epoch_plan_quality() {
-        // One example is as long as a row and the others fill half a row. The costs of the rows are 6, 4 and 4.
+    fn test_packed_epoch_plan_padding_fractions() {
+        // Three rows fill the first capacity. Two use half of the second capacity each. The fourth row is empty.
         let sizes = [([8, 0], 6), ([4, 2], 2), ([4, 2], 2), ([4, 2], 2), ([4, 2], 2)];
         let sizes = ExampleStatistics::new(sizes.map(|(usage, cost)| ExampleSize::new(usage, cost)));
         let planner = PackedPlanner::new(sizes, [8, 8], 2, Remainder::Pad).unwrap();
@@ -1125,16 +1155,16 @@ mod tests {
         assert_eq!(plan.step_count(), 2);
         assert_eq!(plan.padding_fractions(), [0.25, 0.75]);
         assert_eq!(plan.cost_ratio(), (6.0 + 4.0) * 2.0 / 14.0);
+    }
 
-        // A larger window balances the steps better.
-        let planner = PackedPlanner::new(self::sizes(5_000), [2_048, 2_048], 8, Remainder::Pad).unwrap();
-        let cost_ratios = [1, 4, 16].map(|window_step_count| {
-            let plan = planner.clone().with_window_step_count(window_step_count).plan(0).unwrap();
-            assert!(plan.padding_fractions()[0] < 0.03);
-            plan.cost_ratio()
-        });
-        assert!(cost_ratios.is_sorted_by(|left, right| left > right));
-        assert!(cost_ratios[2] < 1.05);
+    #[test]
+    fn test_packed_epoch_plan_cost_ratio() {
+        // The row with two examples costs twice as much even at the largest possible cost per example.
+        let examples = ExampleStatistics::new([2, 1, 1].map(|usage| ExampleSize::new([usage], u64::MAX)));
+        let planner = PackedPlanner::new(examples, [2], 2, Remainder::Pad).unwrap();
+        let plan = planner.plan(0).unwrap();
+        assert_eq!(plan.batch(0).unwrap().rows(), [vec![1, 2], vec![0]]);
+        assert_eq!(plan.cost_ratio(), 4.0 / 3.0);
     }
 
     #[test]
@@ -1145,7 +1175,7 @@ mod tests {
             (vec![BatchPlan::new(0, 0, vec![])], "a batch must have at least one row"),
             (
                 vec![BatchPlan::new(0, 0, vec![vec![0]]), BatchPlan::new(0, 1, vec![vec![1], vec![2]])],
-                "expected a batch with 1 rows but got one with 2",
+                "expected a row count of 1 but got 2",
             ),
             (
                 vec![BatchPlan::new(0, 0, vec![vec![0, 5]])],

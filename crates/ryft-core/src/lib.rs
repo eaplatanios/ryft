@@ -203,8 +203,8 @@ pub use differentiation::{
 pub use errors::{CustomError, Error, MaybeFallible};
 pub use filesystems::{
     DirectoryEntry, FileReader, FileSystem, FileSystemError, FileSystemPath, FileWriter, ListingMode,
-    LocalFileSynchronization, LocalFileSystem, MemoryBudget, MemoryLimits, MemoryReservation, SeekableFileWriter,
-    StorageLocation, TransferContext, TransferObserver,
+    LocalFileSynchronization, LocalFileSystem, MemoryBudget, MemoryLimits, MemoryReservation, Publication,
+    SeekableFileWriter, StorageLocation, TransferContext, TransferObserver,
 };
 pub use interpretation::{
     EagerInterpretationDriver, InterpretableOperation, InterpretationDriver, MemberInterpretableOperation,
@@ -386,10 +386,10 @@ pub use tracing::{
     TracingScope, infer_output_type, trace,
 };
 
-#[cfg(feature = "hugging-face")]
-pub use filesystems::HuggingFaceFileSystem;
 #[cfg(feature = "object-store")]
 pub use filesystems::ObjectStoreFileSystem;
+#[cfg(feature = "hugging-face")]
+pub use filesystems::{HuggingFaceFileSystem, RepositoryVisibility};
 
 #[cfg(test)]
 pub(crate) mod tests {

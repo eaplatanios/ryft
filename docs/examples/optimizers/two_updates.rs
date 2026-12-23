@@ -1,9 +1,9 @@
 // ANCHOR: imports
+use ryft::optimizers::{Adam, Optimizable, Optimizer, PolynomialSchedule};
 use ryft::{
     Array, ArrayOperations, Parameter, Parameterized, ProgramError,
     differentiate_at,
 };
-use ryft_optimizers::{Adam, Optimizable, Optimizer, PolynomialSchedule};
 // ANCHOR_END: imports
 
 // ANCHOR: main

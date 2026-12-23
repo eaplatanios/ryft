@@ -1,20 +1,21 @@
 # A Complete Training Loop
 
 If a training run stops after update 101 and the last checkpoint holds update 100, can you recover the lost update? This
-chapter builds a training loop for the two-layer XOR model with XLA. You will reuse a compiled step, prepare the next
-mini-batch while the device works and save a checkpoint every 50 updates. Then you will repeat update 101 from the
-checkpoint and compare the weights and Adam state with the uninterrupted run.
+chapter builds a training loop for the two-layer XOR model with XLA. You will reuse a compiled step, let a data loader
+prepare the next mini-batch while the device works and save a checkpoint every 50 updates. Then you will repeat update
+101 from the checkpoint and compare the weights and Adam state with the uninterrupted run.
 
-Start with the [XOR tutorial](xor.md) for the model, loss and Adam update and [Checkpointing](checkpointing.md) for an
-eager run that saves and restores the optimizer state. [Compiling a Training
-Step](../compilation/just-in-time-compilation.md#compiling-a-training-step) shows how to compile the XOR update. Here
-you will see how restoring arrays can change their types even if the values match, and what that means for reusing a
-compiled step.
+Start with the [XOR tutorial](xor.md) for the model, loss and Adam update, [Datasets](datasets.md)
+for the loader and [Checkpointing](checkpointing.md) for an eager run that saves and restores the optimizer state.
+[Compiling a Training Step](../compilation/just-in-time-compilation.md#compiling-a-training-step) shows how to compile
+the XOR update. Here you will see how restoring arrays can change their types even if the values match, and what that
+means for reusing a compiled step.
 
 ## Example
 
-The program needs XLA and the checkpoint support of `ryft`, the optimizer crate, and `tempfile` for the directory that
-holds the checkpoints. The first build downloads a native library of about 160 MB unless a copy is already cached.
+Enable the `xla`, `checkpoints`, `datasets` and `optimizers` features of `ryft`. The program uses `tempfile` for the
+directory that holds the checkpoints. The first build downloads a native library of about 160 MB unless a copy is
+already cached.
 
 ```toml
 {{#include ../../generated/training-loop-xla.toml}}
@@ -27,7 +28,6 @@ these derives.
 
 ```rust
 {{#include ../../examples/training_loop/xla.rs:imports}}
-{{#include ../../examples/xor/model.rs:imports}}
 
 {{#include ../../examples/jit/xor_step.rs:model}}
 
@@ -52,8 +52,9 @@ The program also prints one line to standard error, `updates 102..=200 took` fol
 differs from run to run, so it is kept apart from the checked output.
 
 Compare the resumed update with the uninterrupted update on the same device. Losses and predictions can vary across
-devices. An earlier run on a DGX Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries measured a loss of
-`0.4860` at update 50 and a maximum difference of `0` in the model parameters after the resumed update.
+devices. An earlier version of this program, which placed the same mini-batches without a data loader, also ran on a DGX
+Spark with one NVIDIA GB10 and the CUDA 13.4 runtime libraries. It measured a loss of `0.4860` at update 50 and a
+maximum difference of `0` in the model parameters after the resumed update.
 
 The dataset holds 32 examples near the four corners of the XOR square, moved closer to the origin by up to 35%. The loop
 trains on mini-batches of eight and then checks the four exact corners, so the predictions are close to the targets
@@ -74,21 +75,38 @@ buffers for the next state. The program leaves both arrays of the mini-batch out
 
 ### Feeding Mini-Batches
 
-Each step reads one mini-batch, and the loop visits the four mini-batches in turn, so update $n$ (counting from 1) uses
-mini-batch $(n - 1) \bmod 4$. The mini-batch of an update depends only on the update number, which is what lets a
-resumed run continue the data stream exactly where the saved state left it.
+The dataset holds 32 examples, and each update reads eight of them. One epoch is therefore four updates, and the loader
+stops after 50 epochs.
 
 ```rust
-{{#include ../../examples/training_loop/xla.rs:prefetch}}
+{{#include ../../examples/training_loop/xla.rs:loader}}
 ```
 
-[`Session::place`](../api/ryft_xla/sessions/struct.Session.html#method.place) copies a host structure to the device and
-returns arrays that may still be waiting for their copy. The loop places the mini-batch of the next update before it
-runs the current one, so the copy and the step can overlap. With `PREFETCH = 2`, the queue holds at most two pairs of
-array handles. Removing the first pair from the queue lets the loop submit its step. Earlier transfers and steps can
-still be using their buffers, so more than two mini-batches can occupy device memory.
+[`FixedPlanner`](../api/ryft_datasets/planners/struct.FixedPlanner.html) and
+[`DataLoader`](../api/ryft_datasets/loaders/struct.DataLoader.html) work as in [Datasets][loading]. The function
+returns two host arrays for each row, one with shape `[2]` for the inputs and one with shape `[1]` for the target.
+A [`PlacedDataLoader`](../api/ryft_datasets/xla/struct.PlacedDataLoader.html) stacks the eight rows and copies the
+result to the device, so the step receives arrays with the shapes `[8, 2]` and `[8, 1]`.
 
-To limit the loop to two outstanding steps, insert `if update % 2 == 0 { session.synchronize()?; }` just after
+```rust
+{{#include ../../examples/training_loop/xla.rs:batch}}
+```
+
+A thread of the loader starts the copy of the next mini-batch before the loop asks for it, so the copy and the current
+step can overlap. By default, one more mini-batch waits on the device, and `with_device_prefetch_count` changes that
+number. Taking a mini-batch from the loader lets the loop submit its step. Earlier transfers and steps can still be
+using their buffers, so more than two mini-batches can occupy device memory.
+
+The mesh has one device, and the loader splits the rows along the mesh axis `data`. With two devices along this axis,
+each of them would receive four rows. [Meshes and Sharded Arrays](../sharding/meshes-and-sharded-arrays.md) explains how
+a compiled step uses such arrays.
+
+The planner keeps the order of the dataset, so every epoch has the same four mini-batches. A real run should shuffle its
+examples. Add `Order` to the imports from `ryft::datasets` and `.with_order(Order::Shuffled { seed: 42 })` to the
+planner. The losses change, but the resumed update still matches the uninterrupted one, because the checkpoint contains
+the position of the loader.
+
+To limit the loop to two outstanding steps, insert `if update % 2 == 0 { loss.block_until_ready()?; }` just after
 `let update = index + 1;` in `train`. The host now waits for both steps before submitting the next pair, which can
 reduce overlap. Remove the wait before timing the original loop. [Buffers and Data
 Transfers](../arrays/buffers-and-data-transfers.md) explains when a buffer is ready.
@@ -96,14 +114,15 @@ Transfers](../arrays/buffers-and-data-transfers.md) explains when a buffer is re
 ### Handling a Short Mini-Batch
 
 Every mini-batch here has shape `[8, 2]` for the inputs and `[8, 1]` for the targets. A final mini-batch with fewer
-examples would give the dispatcher new input types. You can pad it to eight rows, but the ordinary mean in `loss` would
-then divide by eight. Even a row of zero inputs can produce a non-zero prediction because the model has biases.
+examples would give the dispatcher new input types. With `Remainder::Pad`, the planner adds rows without examples
+instead, and the function of the loader has to return arrays for them. The ordinary mean in `loss` would still divide by
+eight. Even a row of zero inputs can produce a non-zero prediction because the model has biases.
 
 Pass an `F32` mask of shape `[8, 1]` with a 1 for each valid row and a 0 for each padding row. Multiply the errors by
 this mask before squaring them. Sum the squares over axes `[0, 1]` and divide by the sum of the mask over the same axes.
 For three valid errors `[1, 2, 0]` and five padding rows, the result is $(1^2 + 2^2 + 0^2) / 3 = 5/3$. Skip a mini-batch
-with no valid rows before calling the step. When accumulating gradients, [weight each part by its valid
-count](optimizers.md#accumulate-gradients-across-batches).
+with no valid rows before calling the step. When accumulating gradients,
+[weight each part by its valid count](optimizers.md#accumulate-gradients-across-batches).
 
 What happens if the fourth error is 3 and you change just its mask entry to 1? The sum grows to 14 and the count to
 four. The dispatcher can reuse its executable because the two columns still have shape `[8, 1]`.
@@ -163,27 +182,30 @@ The loop offers the state after every update and prints a message for each accep
 {{#include ../../examples/training_loop/xla.rs:save}}
 ```
 
-[`Checkpointer::save`](../api/ryft_checkpoints/management/struct.Checkpointer.html#method.save) borrows the state and
-returns after the checkpoint is written, with `true` when the policy accepted the update number. The output shows saves
-after updates 50, 100, 150 and 200. Because the save has finished reading the arrays when it returns, donating them to
-the next step is safe. A background save that keeps a clone of the state works differently. The clone shares the device
-buffers, so Ryft skips donation while those buffers remain shared. [`Checkpointer::save_staged_async`][staged-save]
-copies selected data to the host before it returns. The worker keeps shared device buffers only for data it still needs
-to copy. This program uses synchronous saves throughout.
+A checkpoint has two entries. `state` holds the model and the Adam state. `loader` holds the epoch and step of the next
+mini-batch. [`Checkpointer::save_checkpointables`][save] borrows both. If the policy accepts the update, the function
+writes the checkpoint and returns `true`. The output shows saves after updates 50, 100, 150 and 200.
+
+The save finishes reading the arrays before it returns, so the next step can safely donate them. A background save that
+keeps a clone of the state works differently. The clone shares the device buffers, so Ryft skips donation while those
+buffers remain shared. [`Checkpointer::save_staged_async`][staged-save] copies selected data to the host before it
+returns. The worker keeps shared device buffers only for data it still needs to copy. This program uses synchronous
+saves throughout.
 
 ### Resuming and Checking the Next Update
 
 The first run stops after update 101, one update past the latest checkpoint. The program keeps a snapshot on the host
-for comparison and drops the device state. It keeps the session and the dispatcher alive.
+for comparison and drops the loader and the device state. It keeps the session and the dispatcher alive.
 
 ```rust
 {{#include ../../examples/training_loop/xla.rs:resume}}
 ```
 
-As in [Checkpointing](checkpointing.md#one-structure-in-one-directory), `parameter_types` gives
-[`Checkpointer::load`](../api/ryft_checkpoints/management/struct.Checkpointer.html#method.load) the structure and the
-array types to restore. The restored state is the state after update 100, so the next update is 101, and it uses
-mini-batch 0 as it did in the first run.
+As in [Checkpointing](checkpointing.md#one-structure-in-one-directory), `parameter_types` provides the structure and the
+array types to restore. The program also creates a new loader. [`Checkpointer::load_checkpointables`][load] restores its
+position along with the arrays. The first run had already taken the mini-batch of update 101, but the checkpoint holds
+the position after update 100. The next update is therefore 101, and it uses the first mini-batch of epoch 25 as it did
+in the first run.
 
 Follow the first hidden weight from [the XOR tutorial](xor.md#the-first-adam-update). At update 100, the checkpoint
 holds it in element `[0, 0]` of `$.0.hidden.weights` and its two running averages at the same position in
@@ -215,8 +237,9 @@ all 99 timed updates. Here the save after update 200 has already waited for the 
 To wait for a particular array, use
 [`Array::block_until_ready`](../api/ryft_xla/arrays/struct.Array.html#method.block_until_ready).
 
-This timing includes preparing and placing the mini-batches, reading the losses and writing two checkpoints. To time
-repeated calls to `step` alone, place the batches and warm up the dispatcher with the same input types before the first
+This timing includes any time spent waiting for the loader, reading the losses and writing two checkpoints. To see how
+much of it the loader caused, compare `batches.wait_time()` before and after the updates. To time repeated calls to
+`step` alone, take the batches from the loader and warm up the dispatcher with the same input types before the first
 wait. Between the waits, call `step` in a loop and carry each returned training state into the next call. Leave out
 logging and checkpointing. The measured time still includes dispatch and the final wait.
 
@@ -227,12 +250,13 @@ statistics](../api/ryft_xla/compilation/functions/struct.CompiledFunctionDispatc
 call that found a matching specialization as a hit. A miss sends a request to the session's [compilation
 cache](../compilation/compilation-cache.md), which can reuse an executable. To see why the second miss happened, install
 a miss reporter on the dispatcher with [`with_miss_reporter`][reporter] and print each explanation. The first report
-says that no specialization is retained. The second appears right after the restore and names all 14 arrays of the
-training state. For the hidden weights it says that the type is `f32[2, 4][sharding={mesh<[]>, [{}, {}]}]` now and
-`f32[2, 4]` before.
+says that no specialization is retained. The second appears right after the restore and names the two step counts of
+Adam. It says that the type of each is `i32[][sharding={mesh<['data'=1:auto]>, []}]` now and `i32[]` before.
 
-The arrays that the checkpointer restores carry their placement on the mesh in their types, while the arrays that the
-program placed itself lack that annotation. This difference is enough to change the dispatch key. To measure how many
+The program places the model on the mesh, so the types of the weights, the biases and their moments include the mesh
+from the start. `optimizer.initialize` creates the two counts itself, without a placement. The checkpointer places every
+restored array on the mesh, and the counts then have different types. This difference is enough to change the dispatch
+key. To avoid the second miss, place the new state on the mesh as well before the first update. To measure how many
 compilations the resumed step caused, read `session.compilation_cache().statistics().compilations` immediately before
 and after the call to `train` that repeats update 101. Taking the difference excludes earlier work such as initializing
 the optimizer.
@@ -243,6 +267,9 @@ the optimizer.
 - The API reference for [`Checkpointer`](../api/ryft_checkpoints/management/struct.Checkpointer.html) and
   [`jit`](../api/ryft_xla/compilation/functions/fn.jit.html) defines the contracts this loop relies on.
 
+[loading]: datasets.md#how-loading-works
 [bucketing]: ../api/ryft_xla/compilation/options/struct.CompilationOptions.html#method.with_input_extent_bucketing
+[save]: ../api/ryft_checkpoints/management/struct.Checkpointer.html#method.save_checkpointables
 [staged-save]: ../api/ryft_checkpoints/management/struct.Checkpointer.html#method.save_staged_async
+[load]: ../api/ryft_checkpoints/management/struct.Checkpointer.html#method.load_checkpointables
 [reporter]: ../api/ryft_xla/compilation/functions/struct.CompiledFunctionDispatcher.html#method.with_miss_reporter

@@ -5,13 +5,13 @@ use ryft::checkpoints::{
     Checkpointer, CheckpointerOptions, Context, LatestN, ParameterizedHandler,
     SafetensorsFormat, SaveOptions, StepMetadata, XlaArrayHandler,
 };
+use ryft::optimizers::{Adam, AdamState, Optimizable, Optimizer};
 use ryft::xla::{self, PlacementOptions, Session};
 use ryft::{
     Array, ArrayOperations, ArrayType, DataType, FillLike, Parameter,
     Parameterized, ProgramError, RandomAlgorithm, RandomState,
     differentiate_at,
 };
-use ryft_optimizers::{Adam, AdamState, Optimizable, Optimizer};
 // ANCHOR_END: imports
 
 // ANCHOR: step

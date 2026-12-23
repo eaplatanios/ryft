@@ -1,5 +1,10 @@
 // ANCHOR: imports
+use ryft::optimizers::{Adam, Optimizable, Optimizer};
 use ryft::xla::{PlacementOptions, Session};
+use ryft::{
+    Array, ArrayOperations, DotDimensionNumbers, Parameter, Parameterized,
+    ProgramError, ReductionKind, differentiate_at,
+};
 // ANCHOR_END: imports
 
 // ANCHOR: main

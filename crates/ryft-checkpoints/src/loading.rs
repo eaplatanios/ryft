@@ -32,9 +32,9 @@ use crate::metadata::PARAMETERIZED_METADATA_FILE_NAME;
 use crate::paths::read_finalized_checkpoint_metadata;
 use crate::saving::validate_checkpointable_name;
 use crate::{
-    AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointOperation, CheckpointableInspector,
-    CheckpointableLoader, Context, ParameterHandler, ParameterizedHandler, ParameterizedMetadata,
-    PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
+    ArrayCheckpoint, ArrayDescriptor, AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointOperation,
+    CheckpointableInspector, CheckpointableLoader, Context, ParameterHandler, ParameterizedHandler,
+    ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
 };
 
 #[cfg(feature = "xla")]
@@ -373,7 +373,35 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
         path: FileSystemPath,
         name: &str,
     ) -> Result<BTreeMap<ParameterPath, H::Parameter>, CheckpointError> {
-        let (_, directory) = require_checkpointables(&path, &[name])?;
+        let context = path.context();
+        let (checkpoint, parameters) = self.open_parameters(&path, name)?;
+
+        let handler = self.handler().parameter_handler();
+        let mut values = BTreeMap::new();
+        for (path, descriptor) in parameters {
+            context.validate_not_canceled()?;
+            let value = handler.load_parameter(
+                &path,
+                checkpoint.as_ref(),
+                descriptor.name(),
+                descriptor.array_type(),
+                None,
+                context,
+            )?;
+            values.insert(path, value);
+        }
+
+        Ok(values)
+    }
+
+    /// Opens the arrays of the entry `name` and returns the parameter path and the descriptor of each one.
+    /// The metadata must describe every stored array.
+    pub(crate) fn open_parameters(
+        &self,
+        path: &FileSystemPath,
+        name: &str,
+    ) -> Result<(Box<dyn ArrayCheckpoint>, Vec<(ParameterPath, ArrayDescriptor)>), CheckpointError> {
+        let (_, directory) = require_checkpointables(path, &[name])?;
         let directory = directory.join(name);
         let handler = self.handler();
         let metadata = handler.metadata(&directory)?;
@@ -402,7 +430,7 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
                 return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
             }
 
-            parameters.push((path, descriptor));
+            parameters.push((path.clone(), descriptor.clone()));
         }
 
         if parameters.len() != checkpoint.arrays().len() {
@@ -412,21 +440,7 @@ impl<H: ParameterHandler> Context<ParameterizedHandler<H>> {
             });
         }
 
-        let mut values = BTreeMap::new();
-        for (path, descriptor) in parameters {
-            directory.context().validate_not_canceled()?;
-            let value = handler.parameter_handler().load_parameter(
-                path,
-                checkpoint.as_ref(),
-                descriptor.name(),
-                descriptor.array_type(),
-                None,
-                directory.context(),
-            )?;
-            values.insert(path.clone(), value);
-        }
-
-        Ok(values)
+        Ok((checkpoint, parameters))
     }
 }
 

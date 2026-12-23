@@ -292,20 +292,24 @@ impl DistributedRuntime {
         })
     }
 
-    /// Reserves a key prefix in the key-value store of this runtime for one instance of the coordination protocol
-    /// `protocol` (e.g., one coordinator of a protocol that keeps a round counter per coordinator). The prefix consists
-    /// of `protocol`, the launch identity, and the number of prefixes that any handle of this runtime reserved for
-    /// `protocol` before in this process, and so it differs from every prefix reserved before. The processes of a job
-    /// agree on the prefix of an instance without communicating when each of them reserves the prefixes of `protocol`
-    /// in the same order. Prefixes of other protocols do not affect that order.
+    /// Reserves a prefix in the [key-value store](Self::key_value_store) for one instance of `protocol`. Processes that
+    /// reserve prefixes for the same protocol in the same order get the same prefix for each instance without
+    /// communicating.
+    ///
+    /// The prefix consists of `protocol`, the launch identity and a counter shared by all handles of this runtime in
+    /// this process. Each reservation advances the counter for `protocol` under a lock. Use a distinct name for each
+    /// protocol so that unrelated callers can reserve prefixes independently.
     pub fn reserve_key_prefix(&self, protocol: &'static str) -> Vec<u8> {
-        let mut counts = self.state.key_prefix_counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = counts.entry(protocol).or_insert(0u64);
-        let mut prefix = protocol.as_bytes().to_vec();
-        prefix.extend_from_slice(&self.state.launch_id);
-        prefix.extend_from_slice(&count.to_le_bytes());
-        *count += 1;
-        prefix
+        let count = {
+            // Hold the lock only while reserving the next number for this protocol.
+            let mut counts = self.state.key_prefix_counts.lock().unwrap_or_else(PoisonError::into_inner);
+            let next = counts.entry(protocol).or_default();
+            let count = *next;
+            *next += 1;
+            count
+        };
+
+        [protocol.as_bytes(), &self.state.launch_id, &count.to_le_bytes()].concat()
     }
 
     /// Disconnects this process from the coordination service and, on the coordinator, stops the service. Disconnecting
@@ -1262,6 +1266,7 @@ pub(crate) mod tests {
         assert_eq!(client.addressable_devices().unwrap().len(), 1);
         assert!(client.key_value_store().is_some());
     }
+
     #[test]
     fn test_distributed_runtime_new_compilation_artifact_exchange() {
         let exchange = single_process_runtime().new_compilation_artifact_exchange();
@@ -1270,20 +1275,7 @@ pub(crate) mod tests {
         assert_eq!(exchange.publish(b"key", b"artifact"), Ok(()));
         assert_eq!(exchange.receive(b"key", Duration::from_secs(1)), Ok(Some(b"artifact".to_vec())));
     }
-    #[test]
-    fn test_distributed_runtime_shutdown() {
-        // Every process of the job has disconnected once its only process has, and later calls do nothing.
-        let runtime = single_process_runtime();
-        assert_eq!(runtime.shutdown(), Ok(()));
-        assert_eq!(runtime.clone().shutdown(), Ok(()));
-    }
 
-    #[test]
-    fn test_distributed_runtime_is_same_runtime() {
-        let runtime = single_process_runtime();
-        assert!(runtime.is_same_runtime(&runtime.clone()));
-        assert!(!runtime.is_same_runtime(&single_process_runtime()));
-    }
     #[test]
     fn test_distributed_runtime_reserve_key_prefix() {
         let runtime = single_process_runtime();
@@ -1298,6 +1290,21 @@ pub(crate) mod tests {
 
         // Another launch has another identity, and so its prefixes differ.
         assert_ne!(single_process_runtime().reserve_key_prefix("first/"), prefix("first/", 0));
+    }
+
+    #[test]
+    fn test_distributed_runtime_shutdown() {
+        // Every process of the job has disconnected once its only process has, and later calls do nothing.
+        let runtime = single_process_runtime();
+        assert_eq!(runtime.shutdown(), Ok(()));
+        assert_eq!(runtime.clone().shutdown(), Ok(()));
+    }
+
+    #[test]
+    fn test_distributed_runtime_is_same_runtime() {
+        let runtime = single_process_runtime();
+        assert!(runtime.is_same_runtime(&runtime.clone()));
+        assert!(!runtime.is_same_runtime(&single_process_runtime()));
     }
 
     #[test]

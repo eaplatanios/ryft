@@ -1,17 +1,19 @@
+//! Index uncompressed JSON Lines files by byte range and decode individual examples on demand.
+
 use std::marker::PhantomData;
-use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
+use std::{mem, slice};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::from_slice;
 
 use ryft_core::FileSystemPath;
 
-use crate::datasets::{Dataset, IndexedDataset, IndexedIterator};
-use crate::errors::DatasetError;
 use crate::files::{Block, BlockReader, DataFile, FileFormat, FileOptions};
 use crate::statistics::map_in_parallel;
+use crate::{Dataset, DatasetError, IndexedDataset, IndexedIterator};
 
 /// Size of the parts of a file that different threads search for lines.
 const SEGMENT_SIZE: u64 = 64 << 20;
@@ -24,8 +26,8 @@ const TAIL_READ_SIZE: u64 = 64 << 10;
 
 /// Examples of type `T` in JSON Lines files, with one JSON value per line.
 ///
-/// Blank lines are not examples, and the last line does not need a line break. The files must be uncompressed. Refer
-/// to the [module documentation](crate::files) for an example and for more information on blocks and index files.
+/// Blank lines are not examples, and the last line does not need a line break. The files must be uncompressed. See the
+/// [module documentation](crate::files) for an example and for more information on blocks and index files.
 pub struct JsonLinesDataset<T> {
     /// Reader of the files.
     reader: BlockReader<JsonLines>,
@@ -99,9 +101,10 @@ impl FileFormat for JsonLines {
             .enumerate()
             .flat_map(|(index, file)| {
                 let starts = (0..file.size).step_by(SEGMENT_SIZE as usize);
-                starts.map(move |start| (index, start..file.size.min(start + SEGMENT_SIZE)))
+                starts.map(move |start| (index, start..file.size.min(start.saturating_add(SEGMENT_SIZE))))
             })
             .collect::<Vec<_>>();
+
         let results = map_in_parallel(segments.len(), 1, options.worker_count, |index| {
             let (file, segment) = &segments[index];
             find_lines(*file, &files[*file], segment.clone(), options.block_size)
@@ -126,9 +129,14 @@ impl FileFormat for JsonLines {
     }
 
     fn load(&self, file: &DataFile, block: &Block<LineRange>) -> Result<(Lines, usize), DatasetError> {
-        let bytes = file.path.read_range(block.location.start..block.location.end)?;
+        let range = block.location.start..block.location.end;
+        let bytes = file.read_ranges(slice::from_ref(&range))?;
+        if block.length > bytes.len() || block.location.first_line as u64 > range.start {
+            return Err(file.error("the file has changed since it was indexed"));
+        }
+
         let mut start = 0;
-        let mut ranges = Vec::with_capacity(block.len);
+        let mut ranges = Vec::with_capacity(block.length);
         for line in bytes.split(|byte| *byte == b'\n') {
             if !is_blank(line) {
                 ranges.push(start..start + line.len());
@@ -136,7 +144,7 @@ impl FileFormat for JsonLines {
             start += line.len() + 1;
         }
 
-        if ranges.len() != block.len {
+        if ranges.len() != block.length {
             return Err(file.error("the file has changed since it was indexed"));
         }
 
@@ -186,8 +194,11 @@ fn find_lines(
     segment: Range<u64>,
     block_size: u64,
 ) -> Result<(Vec<Block<LineRange>>, usize), DatasetError> {
-    let empty_block =
-        |start, first_line| Block { file: file_index, len: 0, location: LineRange { start, end: start, first_line } };
+    let empty_block = |start, first_line| Block {
+        file: file_index,
+        length: 0,
+        location: LineRange { start, end: start, first_line },
+    };
 
     let mut blocks = Vec::new();
     let mut block = empty_block(segment.start, 0);
@@ -218,7 +229,7 @@ fn find_lines(
             } else {
                 line_count += 1;
                 if !is_line_blank {
-                    block.len += 1;
+                    block.length += 1;
                     block.location.end = offset;
                     if offset - block.location.start >= block_size {
                         blocks.push(mem::replace(&mut block, empty_block(offset, line_count)));
@@ -233,7 +244,7 @@ fn find_lines(
         }
     }
 
-    if block.len > 0 {
+    if block.length > 0 {
         blocks.push(block);
     }
 
@@ -243,7 +254,7 @@ fn find_lines(
 /// Decodes the example in `line`. Returns the reason if this fails.
 pub(super) fn decode_line<T: DeserializeOwned>(line: &[u8]) -> Result<T, String> {
     // The parser counts lines within the value, which has only one.
-    serde_json::from_slice(line).map_err(|error| error.to_string().replace(" at line 1 column ", " at column "))
+    from_slice(line).map_err(|error| error.to_string().replace(" at line 1 column ", " at column "))
 }
 
 /// Returns `true` if `line` contains only whitespace, as defined by JSON.
@@ -256,6 +267,7 @@ mod tests {
     use std::{fs, thread};
 
     use pretty_assertions::assert_eq;
+    use tempfile::tempdir;
 
     use ryft_core::FileSystemError;
 
@@ -274,7 +286,7 @@ mod tests {
 
         // The first file has blank lines, Windows line breaks and an unknown field. The last one ends without a line
         // break.
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let paths = ["a", "b", "c", "d"].map(|name| directory.path().join(name));
         fs::write(&paths[0], "\n{\"role\": \"user\", \"tokens\": [1, 2]}\r\n \t\n{\"role\": \"tool\", \"id\": 3}\n\n")
             .unwrap();
@@ -308,10 +320,11 @@ mod tests {
     #[test]
     fn test_json_lines_dataset_block_lengths() {
         // Every line has 10 bytes including its line break.
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let paths = ["a", "b"].map(|name| directory.path().join(name));
         fs::write(&paths[0], "123456789\n".repeat(5)).unwrap();
         fs::write(&paths[1], "123456789\n".repeat(2)).unwrap();
+
         for (block_size, lengths) in [(0, vec![1; 7]), (10, vec![1; 7]), (11, vec![2, 2, 1, 2]), (100, vec![5, 2])] {
             let options = FileOptions::new().with_block_size(block_size);
             assert_eq!(*JsonLinesDataset::<u32>::open(&paths, options).unwrap().block_lengths(), lengths);
@@ -319,10 +332,11 @@ mod tests {
     }
 
     #[test]
-    fn test_json_lines_dataset_get_failures() {
-        let directory = tempfile::tempdir().unwrap();
+    fn test_json_lines_dataset_get() {
+        let directory = tempdir().unwrap();
         let path = directory.path().join("examples.jsonl");
         fs::write(&path, "1\n\n2\n\"three\"\n\n[4\n5\n").unwrap();
+
         let invalid = |message: &str| {
             let (path, message) = (path.display().to_string(), message.to_string());
             Err(DatasetError::FileSystem(FileSystemError::InvalidFile { path, message }))
@@ -334,11 +348,12 @@ mod tests {
             let dataset = JsonLinesDataset::<u32>::open([&path], options).unwrap();
             assert_eq!(dataset.len(), 5);
             assert_eq!(dataset.get(1), Ok(2));
+
             let message = "cannot decode line 4: invalid type: string \"three\", expected u32 at column 7";
             assert_eq!(dataset.get(2), invalid(message));
             assert_eq!(
                 dataset.get(3),
-                invalid("cannot decode line 6: invalid type: sequence, expected u32 at column 0")
+                invalid("cannot decode line 6: invalid type: sequence, expected u32 at column 0"),
             );
             assert_eq!(dataset.get(4), Ok(5));
             assert!(matches!(
@@ -356,7 +371,7 @@ mod tests {
 
     #[test]
     fn test_json_lines_dataset_get_requests() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("examples.jsonl");
         fs::write(&path, "123456789\n".repeat(100)).unwrap();
 
@@ -380,7 +395,7 @@ mod tests {
     fn test_find_lines() {
         // Compare every pair of a segment and a block size with a search of the whole text.
         let text = "ab\n\nc\n  \n\ndefghi\n\nj";
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempdir().unwrap();
         let path = directory.path().join("examples.jsonl");
         fs::write(&path, text).unwrap();
         let file = DataFile { path: path.into(), size: text.len() as u64 };
@@ -409,6 +424,7 @@ mod tests {
                             actual.push((line, String::from_utf8(contents.bytes[range.clone()].to_vec()).unwrap()));
                         }
                     }
+
                     let expected = expected
                         .filter(|(_, line)| !line.trim().is_empty())
                         .map(|line| (lines.iter().position(|other| other == line).unwrap(), line.1.trim().to_string()))

@@ -41,6 +41,7 @@ thiserror.workspace = true
 zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64.workspace = true
 indoc.workspace = true
 object_store.workspace = true
 pretty_assertions.workspace = true

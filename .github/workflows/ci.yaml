@@ -107,10 +107,7 @@ jobs:
           fi
           if [[ "$GROUP" == Facade ]]; then
             # The facade enables XLA by default. Adding `checkpoints` makes the checkpoint tests run with XLA as well.
-            # The facade does not include datasets yet, so their features are listed separately.
-            args+=(--features=ryft/checkpoints,ryft/optimizers)
-            args+=(--features=ryft-datasets/checkpoints,ryft-datasets/compression,ryft-datasets/hugging-face)
-            args+=(--features=ryft-datasets/xla)
+            args+=(--features=ryft/checkpoints,ryft/datasets,ryft/hugging-face,ryft/optimizers)
 
             # Linking the entire native library into each example can exhaust the runner's disk.
             /usr/bin/time -v cargo test "${args[@]}" --tests

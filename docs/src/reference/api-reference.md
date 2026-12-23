@@ -19,9 +19,10 @@ you arrive from a bookmark or a search engine.
 
 Start with the crate your program imports. If you use `ryft::xla::Session`, the page of `ryft` lists
 `pub use ryft_xla as xla` among its re-exports. Follow that link to find
-[`ryft_xla::sessions::Session`](../api/ryft_xla/sessions/struct.Session.html). If you import a crate directly, as
-[Training a Network on XOR](../training/xor.md) does with `ryft_optimizers`, go straight to that crate. The rustdoc
-search field covers all the crates documented on the site.
+[`ryft_xla::sessions::Session`](../api/ryft_xla/sessions/struct.Session.html). Similarly, [Training a Network on
+XOR](../training/xor.md) imports `ryft::optimizers::Adam`. Follow the `optimizers` re-export to find
+[`Adam`](../api/ryft_optimizers/optimizers/adam/struct.Adam.html). The rustdoc search field covers all the crates
+documented on the site.
 
 ## Coverage and Features
 
@@ -37,7 +38,6 @@ were built. Read that list before you conclude that an item does not exist.
   the size that GitHub Pages serves. The pages of the other crates still show the items that use it, and a link from
   one of them to a `ryft_mlir` item leads nowhere. The entry page links to the source of `ryft-mlir` at the documented
   commit.
-- `ryft-datasets` has no pages on this site either. It is not ready for release, and this guide does not cover it yet.
 
 ## The Complete Reference
 
