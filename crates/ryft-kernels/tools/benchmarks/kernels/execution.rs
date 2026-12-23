@@ -13,7 +13,7 @@ use ryft::cuda::xla::{CuTileCustomCallAdapter, runtime_provider};
 use ryft::kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
 use ryft::mosaic::kernels::gpu;
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
-use ryft::pjrt::{Client, Value as PjrtValue};
+use ryft::pjrt::{Client, ExecutableMemoryStatistics, Value as PjrtValue};
 use ryft::triton::kernels as triton;
 use ryft::triton::xla::TritonCustomCallAdapter;
 use ryft::xla::{
@@ -112,6 +112,18 @@ impl DeviceRunner {
         binding: KernelCompilerBinding,
         function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
     ) -> Result<Program, Error> {
+        let (_, restored) = self.compile_and_reload(name, input_types, binding, function)?;
+        Ok(restored)
+    }
+
+    /// Keep both programs when checking that serialization preserves every result bit.
+    pub(super) fn compile_and_reload(
+        &self,
+        name: &str,
+        input_types: Vec<ArrayIrType>,
+        binding: KernelCompilerBinding,
+        function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
+    ) -> Result<(Program, Program), Error> {
         let producer = self.session_builder()?.build()?;
         let options = CompilationOptions::new(self.mesh.clone()).with_kernel_compiler_binding(binding);
 
@@ -138,8 +150,11 @@ impl DeviceRunner {
         let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().expect("PJRT reload");
         let reload = start.elapsed();
 
-        let statistics = restored.executable().executable().and_then(|executable| executable.memory_statistics());
+        // PJRT can drop the compiler's peak memory estimate during serialization. Both programs use the same plan.
+        let statistics =
+            compiled.program().executable().executable().and_then(|executable| executable.memory_statistics());
         eprintln!("{name} compiled memory {statistics:?}");
+        let memory = statistics.ok();
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));
         eprintln!(
             "{:?} {} staged {tracing:?}, lowered {lowering:?}, compiled {compilation:?}, serialized and reloaded \
@@ -149,14 +164,16 @@ impl DeviceRunner {
             bytes.len(),
         );
 
-        Ok(Program {
+        let program = |session, executable, reload_duration| Program {
             session,
             mesh: self.mesh.clone(),
             executable,
+            memory,
             artifact_bytes: bytes.len() as u64,
             compilation_duration: tracing + lowering + compilation,
-            reload_duration: reload,
-        })
+            reload_duration,
+        };
+        Ok((program(producer, compiled.into_executable(), Duration::ZERO), program(session, executable, reload)))
     }
 
     /// Triton and cuTile execute through the Ryft CUDA launcher. Mosaic uses the native XLA provider.
@@ -173,11 +190,12 @@ impl DeviceRunner {
     }
 }
 
-/// An executable reloaded from the producer's bytes, with its own submission context.
+/// An executable with its own submission context.
 pub(super) struct Program {
     session: Session,
     mesh: DeviceMesh,
     executable: ExecutableFunction<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>,
+    memory: Option<ExecutableMemoryStatistics>,
     artifact_bytes: u64,
     compilation_duration: Duration,
     reload_duration: Duration,
@@ -199,10 +217,23 @@ impl Program {
         self.reload_duration
     }
 
-    /// Temporary device storage reported for the whole reloaded executable.
+    /// Temporary device storage reported for the whole executable.
     pub(super) fn scratch_bytes(&self) -> u64 {
-        let executable = self.executable.compiled_program().executable().executable().unwrap();
-        executable.memory_statistics().unwrap().device_temporary_size_in_bytes as u64
+        self.memory.unwrap().device_temporary_size_in_bytes as u64
+    }
+
+    /// Peak live device memory reported by the compiler, excluding unused capacity in the allocator's pool.
+    #[cfg(feature = "benchmark-tensor-memory")]
+    pub(super) fn peak_bytes(&self) -> usize {
+        self.memory.unwrap().device_peak_memory_in_bytes
+    }
+
+    /// Check the optimized program because XLA can expand a scaled dot instead of dispatching to cuDNN.
+    #[cfg(feature = "benchmark-tensor-memory")]
+    pub(super) fn uses_cudnn_block_scaled_dot(&self) -> bool {
+        let name = b"__cudnn$blockScaledDot";
+        let optimized = self.executable.compiled_program().optimized().unwrap();
+        optimized.bytes().windows(name.len()).any(|window| window == name)
     }
 
     /// Uploads just the host inputs when a previous invocation already produced the device state. This is also the
@@ -230,25 +261,37 @@ impl Program {
     }
 
     /// Keep the inputs alive through asynchronous completion.
-    pub(super) fn submit(&self, inputs: Vec<XlaArray>) -> Execution<Vec<Value>, Error> {
+    pub(super) fn submit(&self, inputs: impl IntoIterator<Item = XlaArray>) -> Execution<Vec<Value>, Error> {
         self.executable.execute_async(&self.session, inputs.into_iter().map(Value::Array).collect())
     }
 
     /// Times dispatch through completion on resident buffers, excluding upload and result readback.
     pub(super) fn invoke(&self, inputs: &[XlaArray]) -> (Vec<XlaArray>, Duration) {
         let submitted = Instant::now();
-        let inputs = inputs.iter().cloned().map(Value::Array).collect();
+        let outputs = Self::complete(self.submit(inputs.iter().cloned()));
+        (outputs, submitted.elapsed())
+    }
 
-        let outputs = self.executable.execute(&self.session, inputs).unwrap();
-        let outputs = outputs
+    /// Submit independent calls on the same resident inputs before waiting. The elapsed time includes the final
+    /// drain and the caller can verify every output after timing.
+    #[cfg(feature = "benchmark-tensor-memory")]
+    pub(super) fn invoke_batch(&self, inputs: &[XlaArray], count: usize) -> (Vec<Vec<XlaArray>>, Duration) {
+        let submitted = Instant::now();
+        let pending = (0..count).map(|_| self.submit(inputs.iter().cloned())).collect::<Vec<_>>();
+        let outputs = pending.into_iter().map(Self::complete).collect();
+        (outputs, submitted.elapsed())
+    }
+
+    /// One execution fence covers all outputs of the invocation, including failures on any participating device.
+    fn complete(call: Execution<Vec<Value>, Error>) -> Vec<XlaArray> {
+        call.r#await()
+            .unwrap()
             .into_iter()
             .map(|output| {
                 let Value::Array(array) = output else { panic!("expected an array output") };
-                array.block_until_ready().unwrap();
                 array
             })
-            .collect();
-        (outputs, submitted.elapsed())
+            .collect()
     }
 }
 
@@ -279,8 +322,22 @@ pub(super) fn run(backend: Backend, test: impl FnOnce(&DeviceRunner)) {
     }
 }
 
+/// Only the standalone grouped projection measures submission with XLA's default command buffer policy.
+#[cfg(feature = "benchmark-tensor-memory")]
+pub(super) fn run_grouped(test: impl FnOnce(&DeviceRunner, &str)) {
+    let defaults = env::var("XLA_FLAGS").as_deref() == Ok("") && env::var_os("RYFT_BENCHMARK_HLO").is_none();
+    let axis = MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap();
+    let runner = create_runner(Backend::Mosaic, axis, defaults)
+        .expect("enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for the grouped projection");
+    test(&runner, if defaults { "default" } else { "disabled" });
+}
+
 /// Check the visible device group before staging a program for its common target.
 pub(super) fn runner(backend: Backend, axis: MeshAxis) -> Option<DeviceRunner> {
+    create_runner(backend, axis, false)
+}
+
+fn create_runner(backend: Backend, axis: MeshAxis, default_command_buffers: bool) -> Option<DeviceRunner> {
     let switch = match backend {
         Backend::Triton => "RYFT_PJRT_RUN_TRITON_KERNELS",
         Backend::CuTile => "RYFT_PJRT_RUN_CUTILE_KERNELS",
@@ -292,7 +349,8 @@ pub(super) fn runner(backend: Backend, axis: MeshAxis) -> Option<DeviceRunner> {
     }
 
     // Profiling runs can also request an optimized HLO dump. Keep all other settings identical to timed runs.
-    let mut flags = String::from("--xla_gpu_enable_command_buffer=");
+    let mut flags =
+        if default_command_buffers { String::new() } else { String::from("--xla_gpu_enable_command_buffer=") };
     if let Ok(directory) = env::var("RYFT_BENCHMARK_HLO") {
         assert!(!directory.is_empty() && !directory.contains(char::is_whitespace));
         flags.push_str(" --xla_dump_to=");

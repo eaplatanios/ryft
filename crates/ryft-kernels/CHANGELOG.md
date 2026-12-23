@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Kernel bodies can now pass dimensions to Rust and inline helpers and use the dimensions they return.
 - Added `VerifiedKernel::loop_bounds` to identify unit-step loops with a constant or invariant runtime limit.
+- Added `scaled_dot` for portable block-scaled products in kernel bodies. Pass both element tiles and their scale tiles
+  to infer the two block sizes and accumulate in `F32`.
 
 ### Changed
 

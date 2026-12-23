@@ -19,4 +19,6 @@ mod workers;
 #[cfg(feature = "benchmark-tensor-memory")]
 mod gather;
 #[cfg(feature = "benchmark-tensor-memory")]
+mod grouped;
+#[cfg(feature = "benchmark-tensor-memory")]
 mod tensor_memory;

@@ -382,6 +382,9 @@
 //! while tracing, including in both branches of a staged condition. The operations it stages run when the corresponding
 //! branch executes.
 //!
+//! For a portable block-scaled matrix product, call [`scaled_dot`] with the two element tiles followed by their scale
+//! tiles. It infers each block size from the scale tile and returns an `F32` array.
+//!
 //! Use `#[kernel(inline)]` to express a helper in kernel syntax, as in `double` above. Declare its inputs as `&Array`
 //! or `&Dimension` and its outputs as `Array`, `Dimension` or a flat tuple of either kind. The helper shares the
 //! caller's staging context and operation family. Calling another kernel would stage a separate launch, which
@@ -550,7 +553,7 @@ pub mod validation;
 
 pub use authoring::{
     KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill, KernelRead,
-    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStream,
+    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStream, scaled_dot,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,

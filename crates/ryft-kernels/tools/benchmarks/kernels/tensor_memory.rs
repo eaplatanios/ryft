@@ -1,7 +1,7 @@
 //! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
 //! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. Separate device
 //! tests check opt-in shared memory, pipelined products across loop iterations, packed attention tiles, centered
-//! projections, split output channels and two-block `MXFP8` and `NVFP4` products.
+//! projections, split output channels and `MXFP8` and `NVFP4` products with per-block scales.
 
 use std::env;
 use std::num::NonZeroUsize;
@@ -15,14 +15,15 @@ use ryft::kernels::{
 };
 use ryft::mosaic::kernels::gpu::GpuOperation::Tmem;
 use ryft::mosaic::kernels::gpu::{
-    Compiler, GpuOperation, Mma, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator,
+    Compiler, GpuOperation, Mma, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul,
+    with_tmem_accumulator,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{KernelCompilerBinding, KernelExtension as XlaKernelExtension};
 use ryft::{
-    Add, Array, ArrayElement, ArrayIrType, ArrayType, Compare, Context, DataType, Dot, DotDimensionNumbers,
-    ParameterProjection, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer,
-    Transpose, Typed, ValueProjection, bf16, f4e2m1fn, f8e4m3fn, f16, kernel,
+    Add, Array, ArrayElement, ArrayIrType, ArrayType, BlockQuantizedValue, Compare, Context, DataType, Dot,
+    DotDimensionNumbers, ParameterProjection, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, ScaledDot,
+    Slice, StagingContext, Tracer, Transpose, Typed, ValueProjection, bf16, f4e2m1fn, f8e4m3fn, f8e8m0fnu, f16, kernel,
 };
 
 use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
@@ -35,6 +36,14 @@ const COLUMNS: usize = 32;
 const LOOP_ITERATIONS: usize = 7;
 const TOKENS: usize = 64;
 const CELL: usize = 8;
+
+/// Mixed inputs use signed scales when the format permits them. The cuDNN comparison requires positive scales.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ScaledInputs {
+    Unit,
+    PositiveScales,
+    Mixed,
+}
 
 /// A projected matrix in the enclosing kernel trace.
 type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
@@ -176,6 +185,49 @@ fn split_product(
     output.store(left.load().dot::<f32>(right.load()));
 }
 
+/// Read the output width from the scales. The right-hand side input stores channels along different axes in `MXFP8` and
+/// `NVFP4`.
+#[kernel(extension = GpuOperation)]
+fn scaled_product<T: ArrayElement, S: ArrayElement>(
+    #[input(data_type = T, rank = 2)] left: &Array,
+    #[input(data_type = T, rank = 2)] right: &Array,
+    #[input(data_type = S, rank = 2)] left_scales: &Array,
+    #[input(data_type = S, rank = 2)] right_scales: &Array,
+    #[output(data_type = F32, shape = [ROWS, right_scales.shape()[0]])] output: &mut Array,
+) {
+    output.store(tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load()));
+}
+
+/// Each iteration reads four consecutive tiles. An out-of-bounds scale would need a non-zero fill in `F8E8M0FNU`.
+#[kernel(extension = GpuOperation)]
+fn scaled_loop<T: ArrayElement, S: ArrayElement>(
+    #[input(data_type = T, rank = 2)] left: &Array,
+    #[input(data_type = T, rank = 2)] right: &Array,
+    #[input(data_type = S, rank = 2)] left_scales: &Array,
+    #[input(data_type = S, rank = 2)] right_scales: &Array,
+    #[input(data_type = U32, rank = 0)] limit: &Array,
+    #[output(data_type = F32, shape = [ROWS, COLUMNS])] output: &mut Array,
+) {
+    let a = left.tiles([ROWS, left.shape()[1]]).pad(0);
+    let b = right.tiles([right.shape()[0] / LOOP_ITERATIONS, right.shape()[1]]).pad(0);
+    let scales_a = left_scales.tiles([ROWS, left_scales.shape()[1]]).pad(1);
+    let scales_b = right_scales.tiles([COLUMNS, right_scales.shape()[1]]).pad(1);
+    let count = limit.load();
+    let mut total = zeros::<f32>([ROWS, COLUMNS]);
+    let mut index = 0u32;
+    #[bound(LOOP_ITERATIONS)]
+    while index < count {
+        total += tmem_scaled_matmul(
+            a.load([index, 0u32]),
+            b.load([index, 0u32]),
+            scales_a.load([index, 0u32]),
+            scales_b.load([index, 0u32]),
+        );
+        index += 1u32;
+    }
+    output.store(total);
+}
+
 /// A prime period of 251 gives adjacent tiles distinct inputs. Every partial sum has magnitude at most 7 × 16 × 125²,
 /// well inside the exact `F32` integer range.
 fn sample<T: ArrayElement>(shape: [usize; 2], counts: &[i32], seed: usize, convert: fn(f32) -> T) -> Sample {
@@ -274,17 +326,16 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
                 })
                 .unwrap();
 
-            let inputs = program.upload_inputs(samples[0].inputs());
             let record = json!({
                 "variant": variant, "products": products, "reverse": reverse, "samples_sha256": digest,
                 "rows": ROWS, "contraction": CONTRACTION, "columns": COLUMNS,
                 "artifact_bytes": program.artifact_bytes(), "compile_ns": program.compilation_duration().as_nanos(),
                 "reload_ns": program.reload_duration().as_nanos(), "temporary_bytes": program.scratch_bytes(),
             });
-            programs.push((program, inputs, record));
+            programs.push((program, &samples, record));
         }
 
-        measure_products("tensor_memory", programs, &samples);
+        measure_products("tensor_memory", programs);
     }
 }
 
@@ -296,7 +347,7 @@ fn compile_product(
     target: Target,
     options: Options,
     schedule: KernelSchedule,
-) -> Program {
+) -> (Program, Program) {
     let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
         Compiler,
         target,
@@ -308,7 +359,7 @@ fn compile_product(
     .unwrap();
 
     runner
-        .compile_inputs(name, definition.operation().input_types(), binding, |inputs| {
+        .compile_and_reload(name, definition.operation().input_types(), binding, |inputs| {
             inputs[0].context().call_kernel(definition, &inputs)
         })
         .unwrap()
@@ -328,7 +379,7 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
             .with_producer_warps(NonZeroUsize::new(warps).unwrap())
             .with_buffering_depth(NonZeroUsize::new(2).unwrap())
             .with_maximum_scratch_bytes(16 * 1024);
-        let program = compile_product(runner, "series", &definition, target.clone(), Options::default(), schedule);
+        let (_, program) = compile_product(runner, "series", &definition, target.clone(), Options::default(), schedule);
 
         for seed in [0, 1, 0] {
             let sample = sample([rows, columns], &[4, 3], seed, convert);
@@ -539,25 +590,81 @@ fn projection_sample(definition: &KernelDefinition, width: usize, limit: u32) ->
     Sample::new(inputs, expected)
 }
 
+/// XLA accepts logical elements with the contraction axis last in both operands. Prepare this layout on the host before
+/// uploading either sample. All three implementations use the same scales and independent reference.
+fn xla_scaled_sample(sample: &Sample) -> Sample {
+    let mut inputs = sample.inputs().to_vec();
+    if inputs[0].r#type().data_type() == DataType::U8 {
+        for operand in &mut inputs[..2] {
+            let shape = operand.r#type().static_shape().unwrap();
+            let [rows, bytes] = shape.dimensions() else { unreachable!() };
+            let r#type = ArrayType::new_static(DataType::F4E2M1FN, [*rows, bytes * 2]);
+            let codes = operand.storage_bytes().iter().flat_map(|byte| [byte & 15, byte >> 4]).collect();
+            *operand = Array::new(r#type, codes).unwrap();
+        }
+    } else {
+        inputs[1] = inputs[1].matrix_transpose().unwrap();
+    }
+    Sample::new(inputs, sample.expected().to_vec())
+}
+
+/// Submit the portable four-input scaled dot to XLA for cuDNN selection.
+fn xla_scaled_product(runner: &DeviceRunner, sample: &Sample) -> (Program, Program) {
+    let binding = runner.binding_for(&[], KernelSchedule::default()).unwrap();
+    let types = sample.inputs().iter().map(|input| ArrayIrType::from(input.r#type().into_owned())).collect();
+    runner
+        .compile_and_reload("xla", types, binding, |inputs| {
+            let [left, right, left_scales, right_scales]: [_; 4] = inputs.try_into().unwrap();
+            let left = BlockQuantizedValue::new(left, left_scales);
+            let right = BlockQuantizedValue::new(right, right_scales);
+            let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
+            Ok(vec![left.scaled_dot(&right, Some(&dimensions), Some(DataType::F32))?])
+        })
+        .unwrap()
+}
+
+/// Give both implementations the same block size and shared memory budget.
+fn scaled_target(runner: &DeviceRunner) -> Target {
+    runner
+        .mosaic_target()
+        .with_threads_per_block(128)
+        .unwrap()
+        .with_maximum_shared_memory_bytes(227 * 1024)
+        .unwrap()
+}
+
+/// Let Mosaic place the scales, input tiles and accumulator.
+fn native_scaled_product<T: ArrayElement, S: ArrayElement>(sample: &Sample) -> KernelDefinition<GpuOperation> {
+    let [left, right, left_scales, right_scales] = sample.inputs() else { unreachable!() };
+    scaled_product::definition::<T, S>(&left.r#type(), &right.r#type(), &left_scales.r#type(), &right_scales.r#type())
+        .unwrap()
+}
+
 /// Trace the two scale copies and the product with a separate completion wait for each operation.
-fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
+fn explicit_scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
     KernelDefinition::trace(product_call(sample), |(references, _)| {
         let context = references[0].context();
 
         let mut operands = vec![references[0].read()?, references[1].read()?];
         let scale_type = sample.inputs()[2].r#type();
         let data_type = scale_type.data_type();
-        let blocks = scale_type.static_shape().unwrap().dimensions()[1] as u16;
-        for (index, rows) in [(2, 2 * ROWS), (3, COLUMNS)] {
+        let shape = scale_type.static_shape().unwrap();
+        let rows = shape.dimensions()[0] as u16;
+        let blocks = shape.dimensions()[1] as u16;
+        let columns = sample.inputs()[3].r#type().static_shape().unwrap().dimensions()[0] as u16;
+
+        // Tensor memory allocations must be issued in nonincreasing column order.
+        let allocation = TmemOperation::Allocate { rows, columns };
+        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+        for (index, rows) in [(2, rows), (3, columns)] {
             let source = references[index].read()?;
-            let allocation = TmemOperation::AllocateScales { rows: rows as u16, blocks, data_type };
+            let allocation = TmemOperation::AllocateScales { rows, blocks, data_type };
             let scales = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
             issue_and_wait(TmemOperation::CopyScales, &[source, scales.clone()])?;
             operands.push(scales);
         }
 
-        let allocation = TmemOperation::Allocate { rows: (2 * ROWS) as u16, columns: COLUMNS as u16 };
-        operands.push(context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0));
+        operands.push(accumulator);
         let product = if data_type == DataType::F8E4M3FN {
             TmemOperation::MmaNvfp4 { accumulate: false }
         } else {
@@ -575,35 +682,47 @@ fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
     .unwrap()
 }
 
-/// Unit operands isolate the change in left scale at row 128. The second sample varies both operands and scales across
-/// rows, columns and contraction blocks. Each term is an exact multiple of 1/16, with magnitude at most 64.
-fn scaled_sample(scale_type: DataType, mixed: bool) -> Sample {
+/// Unit inputs isolate the change in left scale at row 128. The mixed sample varies both inputs and scales across rows,
+/// columns, contraction blocks and iterations. Each term is an exact multiple of 1/16 with magnitude at most 64, so
+/// even seven products with 128 terms per element add exactly in `F32`.
+fn scaled_sample(
+    scale_type: DataType,
+    [rows, contraction, columns]: [usize; 3],
+    limit: Option<u32>,
+    inputs: ScaledInputs,
+) -> Sample {
+    let mixed = inputs != ScaledInputs::Unit;
     let packed = scale_type == DataType::F8E4M3FN;
-    let (contraction, width) = if packed { (128, 16) } else { (64, 32) };
+    let width = if packed { 16 } else { 32 };
     let blocks = contraction / width;
+    let iterations = if limit.is_some() { LOOP_ITERATIONS } else { 1 };
     let operand = |rows: usize, right: bool| {
-        let mut values = Vec::with_capacity(rows * contraction);
-        let mut scales = Vec::with_capacity(rows * blocks);
-        let mut bytes = vec![0; rows * if packed { contraction / 2 } else { contraction }];
+        let lines = iterations * rows;
+        let mut values = Vec::with_capacity(lines * contraction);
+        let mut scales = Vec::with_capacity(lines * blocks);
+        let mut bytes = vec![0; lines * if packed { contraction / 2 } else { contraction }];
         let side = usize::from(right);
 
-        for row in 0..rows {
+        for line in 0..lines {
+            let row = line % rows;
+            let iteration = line / rows;
             for block in 0..blocks {
+                // Change the scale when a three-stage ring reuses a slot.
                 let mut scale = if mixed {
-                    [0.5, 1.0, 2.0][(row + block + side) % 3]
+                    [0.5, 1.0, 2.0][(row + block + side + iteration + iteration / 3) % 3]
                 } else if row >= ROWS {
                     2.0
                 } else {
                     1.0
                 };
-                if packed && mixed && (row / 5 + block + side) % 5 < 2 {
+                if packed && inputs == ScaledInputs::Mixed && (row / 5 + block + side + iteration) % 5 < 2 {
                     scale = -scale;
                 }
                 scales.push(scale);
 
                 for k in block * width..(block + 1) * width {
                     let value = if mixed {
-                        let index = (row * 3 + k * (5 + side) + row * k / 37) % 7;
+                        let index = (row * 3 + k * (5 + side) + row * k / 37 + iteration) % 7;
                         [-3.0f32, 0.5, -1.0, 2.0, 1.5, -0.5, 4.0][index]
                     } else {
                         1.0
@@ -614,9 +733,10 @@ fn scaled_sample(scale_type: DataType, mixed: bool) -> Sample {
                     // nibble.
                     if packed {
                         let nibble = f4e2m1fn::from_f64(value.into()).unwrap().to_bits();
-                        bytes[(row * contraction + k) / 2] |= nibble << (4 * (k % 2));
+                        bytes[(line * contraction + k) / 2] |= nibble << (4 * (k % 2));
                     } else {
-                        let index = if right { k * rows + row } else { row * contraction + k };
+                        let index =
+                            if right { (iteration * contraction + k) * rows + row } else { line * contraction + k };
                         bytes[index] = f8e4m3fn::from_f64(value.into()).unwrap().to_bits();
                     }
                 }
@@ -624,25 +744,172 @@ fn scaled_sample(scale_type: DataType, mixed: bool) -> Sample {
         }
 
         let matrix = if packed {
-            Array::matrix(rows, contraction / 2, bytes).unwrap()
+            Array::matrix(lines, contraction / 2, bytes).unwrap()
         } else {
-            let shape = if right { [contraction, rows] } else { [rows, contraction] };
+            let shape = if right { [iterations * contraction, rows] } else { [lines, contraction] };
             Array::new(ArrayType::new_static(DataType::F8E4M3FN, shape), bytes).unwrap()
         };
-        let scales = Array::matrix(rows, blocks, scales).unwrap().converted_to(scale_type).unwrap();
+        let scales = Array::matrix(lines, blocks, scales).unwrap().converted_to(scale_type).unwrap();
         (matrix, scales, values)
     };
 
-    let (left, left_scales, a) = operand(2 * ROWS, false);
-    let (right, right_scales, b) = operand(COLUMNS, true);
-    let mut expected = Vec::with_capacity(2 * ROWS * COLUMNS);
-    for row in a.chunks_exact(contraction) {
-        for column in b.chunks_exact(contraction) {
-            expected.push(row.iter().zip(column).map(|(x, y)| x * y).sum::<f32>());
+    let (left, left_scales, a) = operand(rows, false);
+    let (right, right_scales, b) = operand(columns, true);
+    let mut inputs = vec![left, right, left_scales, right_scales];
+    if let Some(limit) = limit {
+        inputs.push(Array::scalar(limit).unwrap());
+    }
+
+    let mut expected = vec![0.0f32; rows * columns];
+    let products = a.chunks_exact(rows * contraction).zip(b.chunks_exact(columns * contraction));
+    for (left, right) in products.take(limit.unwrap_or(1) as usize) {
+        for (row, result) in left.chunks_exact(contraction).zip(expected.chunks_exact_mut(columns)) {
+            for (column, sum) in right.chunks_exact(contraction).zip(result) {
+                *sum += row.iter().zip(column).map(|(x, y)| x * y).sum::<f32>();
+            }
         }
     }
-    let output = Array::matrix(2 * ROWS, COLUMNS, expected).unwrap();
-    Sample::new(vec![left, right, left_scales, right_scales], vec![output])
+
+    Sample::new(inputs, vec![Array::matrix(rows, columns, expected).unwrap()])
+}
+
+/// Compare explicit tensor memory operations, automatic placement and XLA on the same prepacked products.
+fn measure_scaled_product<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner, format: &str) {
+    let target = scaled_target(runner);
+    let schedule = KernelSchedule::default();
+    let options = Options::default().with_mma(Mma::Tmem);
+    let shape = [ROWS, 128, 128];
+    let samples = [ScaledInputs::PositiveScales, ScaledInputs::Unit]
+        .map(|inputs| scaled_sample(S::data_type(), shape, None, inputs));
+    let explicit = explicit_scaled_product(&samples[0]);
+    let (explicit, reloaded_explicit) =
+        compile_product(runner, "explicit", &explicit, target.clone(), Options::default(), schedule);
+
+    let native = native_scaled_product::<T, S>(&samples[0]);
+    let report = Compiler.report(&native.verify().unwrap(), &target, &options, &schedule);
+    report.require_applied("mma").unwrap();
+    let (native, reloaded_native) = compile_product(runner, "native", &native, target, options, schedule);
+
+    // Native cuDNN can ignore scale signs. Check signed scales separately on both Mosaic paths.
+    if T::data_type() == DataType::U8 {
+        let signed = scaled_sample(S::data_type(), shape, None, ScaledInputs::Mixed);
+        for program in [&explicit, &reloaded_explicit, &native, &reloaded_native] {
+            check_product(program, &program.upload_inputs(signed.inputs()), &signed);
+        }
+    }
+
+    let xla_samples = samples.each_ref().map(xla_scaled_sample);
+    let (xla, reloaded_xla) = xla_scaled_product(runner, &xla_samples[0]);
+    let mut programs = Vec::new();
+    for (variant, samples, original, restored) in [
+        ("explicit", &samples, explicit, reloaded_explicit),
+        ("native", &samples, native, reloaded_native),
+        ("xla", &xla_samples, xla, reloaded_xla),
+    ] {
+        for (reloaded, program) in [(false, original), (true, restored)] {
+            let cudnn = variant == "xla" && program.uses_cudnn_block_scaled_dot();
+            let record = json!({
+                "format": format, "variant": variant, "cudnn": cudnn, "reloaded": reloaded,
+                "rows": ROWS, "contraction": 128, "columns": 128, "stages": (variant != "xla").then_some(1),
+                "samples_sha256": sample_digest(samples),
+                "artifact_bytes": program.artifact_bytes(), "compile_ns": program.compilation_duration().as_nanos(),
+                "reload_ns": program.reload_duration().as_nanos(), "temporary_bytes": program.scratch_bytes(),
+                "peak_bytes": program.peak_bytes(),
+            });
+            programs.push((program, samples, record));
+        }
+    }
+    measure_products("tensor_memory_scaled_product", programs);
+}
+
+/// The complete output occupies 512 tensor memory columns before reserving any scales. Check each half against the same
+/// columns of the reference using an independently allocated explicit product.
+fn check_scaled_split<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner) {
+    let target = scaled_target(runner);
+    let schedule = KernelSchedule::default();
+    let sample = scaled_sample(S::data_type(), [ROWS, 64, 512], None, ScaledInputs::Mixed);
+    let [left, right, left_scales, right_scales] = sample.inputs() else { unreachable!() };
+    let definition = native_scaled_product::<T, S>(&sample);
+    let options = Options::default().with_mma(Mma::Tmem);
+    let report = Compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
+    let packed = T::data_type() == DataType::U8;
+    let kind = if packed { "mxf4nvf4" } else { "mxf8f6f4" };
+    let split =
+        KernelSetting::Applied(format!("tcgen05.mma.kind::{kind}, left in shared memory, 2 × 256 output channels"));
+    assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
+
+    let (original, restored) = compile_product(runner, "split", &definition, target.clone(), options, schedule);
+    for program in [original, restored] {
+        check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+    }
+
+    let axis = usize::from(!packed);
+    let halves = [0, 256].map(|start| {
+        let right = right.slice_axis(axis, start, start + 256, 1).unwrap();
+        let scales = right_scales.slice_axis(0, start, start + 256, 1).unwrap();
+        let output = sample.expected()[0].slice_axis(1, start, start + 256, 1).unwrap();
+        Sample::new(vec![left.clone(), right, left_scales.clone(), scales], vec![output])
+    });
+    let definition = explicit_scaled_product(&halves[0]);
+    let (original, restored) = compile_product(runner, "half", &definition, target, Options::default(), schedule);
+    for program in [original, restored] {
+        for half in &halves {
+            check_product(&program, &program.upload_inputs(half.inputs()), half);
+        }
+    }
+}
+
+/// Reuse the same programs at zero, one, the full bound and a limit above it.
+fn measure_scaled_loop<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner, format: &str) {
+    let target = scaled_target(runner);
+    let options = Options::default().with_mma(Mma::Tmem);
+    let shape = [ROWS, 128, COLUMNS];
+    let samples = [7, 1].map(|limit| scaled_sample(S::data_type(), shape, Some(limit), ScaledInputs::Mixed));
+    let checks = [0, 8].map(|limit| scaled_sample(S::data_type(), shape, Some(limit), ScaledInputs::Mixed));
+    let [left, right, left_scales, right_scales, limit] = samples[0].inputs() else { unreachable!() };
+    let definition = scaled_loop::definition::<T, S>(
+        &left.r#type(),
+        &right.r#type(),
+        &left_scales.r#type(),
+        &right_scales.r#type(),
+        &limit.r#type(),
+    )
+    .unwrap();
+    let kernel = definition.verify().unwrap();
+
+    let mut programs = Vec::new();
+    for stages in [1, 3] {
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        report.require_applied("mma").unwrap();
+        if stages > 1 {
+            report.require_applied("pipeline_stages").unwrap();
+            let copies = report
+                .settings()
+                .values()
+                .filter(|setting| matches!(setting, KernelSetting::Applied(name) if name == "cp.async.bulk"))
+                .count();
+            assert_eq!(copies, 4, "{report:?}");
+        }
+
+        let (original, restored) =
+            compile_product(runner, "scaled_loop", &definition, target.clone(), options.clone(), schedule);
+        for (reloaded, program) in [(false, original), (true, restored)] {
+            for sample in &checks {
+                check_product(&program, &program.upload_inputs(sample.inputs()), sample);
+            }
+
+            let record = json!({
+                "format": format, "reloaded": reloaded, "stages": stages, "iterations": LOOP_ITERATIONS,
+                "rows": ROWS, "contraction": 128, "columns": COLUMNS, "samples_sha256": sample_digest(&samples),
+                "peak_bytes": program.peak_bytes(),
+                "artifact_bytes": program.artifact_bytes(), "compile_ns": program.compilation_duration().as_nanos(),
+                "reload_ns": program.reload_duration().as_nanos(), "temporary_bytes": program.scratch_bytes(),
+            });
+            programs.push((program, &samples, record));
+        }
+    }
+    measure_products("tensor_memory_scaled_loop", programs);
 }
 
 #[test]
@@ -668,7 +935,7 @@ fn test_dynamic_shared_memory_on_cuda() {
             Compiler.compile(&definition.verify().unwrap(), &target, &Options::default(), &schedule).unwrap();
         assert_eq!(compiled.shared_memory_bytes(), bytes);
 
-        let program = compile_product(runner, "transpose", &definition, target, Options::default(), schedule);
+        let (_, program) = compile_product(runner, "transpose", &definition, target, Options::default(), schedule);
         check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
         launched = true;
     });
@@ -702,7 +969,8 @@ fn test_tensor_memory_loop_on_cuda() {
                 assert_eq!(copies, 2);
             }
 
-            let program = compile_product(runner, "loop", &definition, target.clone(), Options::default(), schedule);
+            let (_, program) =
+                compile_product(runner, "loop", &definition, target.clone(), Options::default(), schedule);
             for sample in &samples {
                 check_product(&program, &program.upload_inputs(sample.inputs()), sample);
             }
@@ -750,20 +1018,19 @@ fn test_tensor_memory_attention_on_cuda() {
                     assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
                 }
 
-                let program = compile_product(runner, name, &definition, target, options.clone(), schedule);
+                let (_, program) = compile_product(runner, name, &definition, target, options.clone(), schedule);
                 for limit in [0, 3, 8, 0] {
                     let sample = attention_sample(shape, Some(limit));
                     check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
                 }
 
-                let inputs = program.upload_inputs(samples[0].inputs());
                 let record = json!({
                     "product": name, "threads": threads, "stages": stages, "iterations": 7,
                     "rows": ROWS, "contraction": shape[0], "columns": shape[1],
                 });
-                programs.push((program, inputs, record));
+                programs.push((program, &samples, record));
             }
-            measure_products("tensor_memory_attention", programs, &samples);
+            measure_products("tensor_memory_attention", programs);
         }
 
         // Check every channel on both sides of the split.
@@ -776,7 +1043,7 @@ fn test_tensor_memory_attention_on_cuda() {
         let split = KernelSetting::Applied("tcgen05, left in tensor memory, 2 × 256 output channels".into());
         assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
 
-        let program = compile_product(runner, "split", &definition, target, options, schedule);
+        let (_, program) = compile_product(runner, "split", &definition, target, options, schedule);
         check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
         launched = true;
     });
@@ -811,17 +1078,16 @@ fn test_tensor_memory_projection_on_cuda() {
                 report.require_applied("mma").unwrap();
                 assert_eq!(report.require_applied("product_pipeline").is_ok(), stages > 1, "{report:?}");
 
-                let program =
+                let (_, program) =
                     compile_product(runner, "projection", &definition, target.clone(), options.clone(), schedule);
                 for sample in &checks {
                     check_product(&program, &program.upload_inputs(sample.inputs()), sample);
                 }
 
-                let inputs = program.upload_inputs(samples[0].inputs());
                 let record = json!({ "width": width, "stages": stages, "iterations": LOOP_ITERATIONS });
-                programs.push((program, inputs, record));
+                programs.push((program, &samples, record));
             }
-            measure_products("tensor_memory_projection", programs, &samples);
+            measure_products("tensor_memory_projection", programs);
         }
         launched = true;
     });
@@ -835,15 +1101,44 @@ fn test_tensor_memory_block_scaled_on_cuda() {
     run(Backend::Mosaic, |runner| {
         let target = runner.mosaic_target().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
         let schedule = KernelSchedule::default();
-        for (name, scale_type) in [("MXFP8", DataType::F8E8M0FNU), ("NVFP4", DataType::F8E4M3FN)] {
-            let samples = [false, true].map(|mixed| scaled_sample(scale_type, mixed));
-            let definition = scaled_product(&samples[0]);
-            let program = compile_product(runner, name, &definition, target.clone(), Options::default(), schedule);
+        for (name, scale_type, contraction) in [("MXFP8", DataType::F8E8M0FNU, 64), ("NVFP4", DataType::F8E4M3FN, 128)]
+        {
+            let samples = [ScaledInputs::Unit, ScaledInputs::Mixed]
+                .map(|inputs| scaled_sample(scale_type, [2 * ROWS, contraction, COLUMNS], None, inputs));
+            let definition = explicit_scaled_product(&samples[0]);
+            let (_, program) = compile_product(runner, name, &definition, target.clone(), Options::default(), schedule);
 
             for sample in samples {
                 check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
             }
         }
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with block-scaled tensor memory products"]
+fn test_tensor_memory_scaled_product_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        measure_scaled_product::<f8e4m3fn, f8e8m0fnu>(runner, "MXFP8");
+        measure_scaled_product::<u8, f8e4m3fn>(runner, "NVFP4");
+
+        check_scaled_split::<f8e4m3fn, f8e8m0fnu>(runner);
+        check_scaled_split::<u8, f8e4m3fn>(runner);
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with block-scaled tensor memory products"]
+fn test_tensor_memory_scaled_loop_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        measure_scaled_loop::<f8e4m3fn, f8e8m0fnu>(runner, "MXFP8");
+        measure_scaled_loop::<u8, f8e4m3fn>(runner, "NVFP4");
         launched = true;
     });
     assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");

@@ -1,38 +1,40 @@
-//! Compare grouped `NVFP4` inference on resident packed inputs with two training calls. Both pack the masters on the
-//! device. One decodes the saved values in each gradient kernel. The other decodes rows in parallel before two batched
-//! `BF16` products.
+//! Compare grouped `NVFP4` inference on resident packed inputs with training calls that pack the masters on the device.
+//! Vary how many blocks pack each expert and whether the `BF16` gradient products decode their inputs directly.
 
 use serde_json::json;
 
 use ryft::kernels::{KernelCallContext, KernelSchedule};
 use ryft::mosaic::kernels::gpu::{
     Compiler, GpuOperation, Mma, Options, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize, nvfp4_quantize,
-    nvfp4_quantize_weights, tmem_scaled_matmul,
+    nvfp4_quantize_with_maximum, tmem_scaled_matmul,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{ArrayCompilationTracer, KernelCompilerBinding};
 use ryft::{
-    Array, ArrayType, BlockQuantize, ConvertElementType, DataType, Dot, DotDimensionNumbers, ParameterProjection,
-    ProgramError, Reshape, Transpose, Typed, bf16, kernel,
+    Abs, Array, ArrayType, BlockQuantize, ConvertElementType, DataType, Dot, DotDimensionNumbers, Nvfp4GlobalScaling,
+    Nvfp4ScaleSelection, ParameterProjection, ProgramError, Reduce, Reshape, Slice, Transpose, Typed, bf16, kernel,
 };
+use ryft_checkpoints::Nvfp4OuterScale;
 use ryft_checkpoints::codecs::{decode_mxfp8, decode_nvfp4, encode_nvfp4};
-use ryft_checkpoints::{Nvfp4OuterScale, Nvfp4ScaleSelection};
 
-use super::execution::{Backend, DeviceRunner, Program, run};
+use super::execution::{DeviceRunner, Program, run_grouped};
 
 const EXPERTS: usize = 16;
 const SIZE: usize = 128;
 const ROWS: usize = EXPERTS * SIZE;
 const ROWS_PER_BLOCK: usize = 4;
+const ROW_TILES: usize = SIZE / ROWS_PER_BLOCK;
+const COLUMNS_PER_BLOCK: usize = 32;
+const COLUMN_TILES: usize = SIZE / COLUMNS_PER_BLOCK;
 const THREADS: u32 = 192;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Pass {
     Mxfp8,
-    Packing,
+    Packing { parallel: bool },
     Inference,
     Training,
-    Batched,
+    Batched { parallel: bool },
 }
 
 impl Pass {
@@ -50,12 +52,25 @@ impl Pass {
             let left = inputs[0].transpose([1, 0, 2])?.reshape([ROWS, SIZE])?;
             let right = inputs[1].reshape([ROWS, SIZE])?;
             let activations = pack_activations::definition(&left.r#type()).unwrap();
-            let weights = pack_weights::definition(&right.r#type()).unwrap();
             let mut packed = context.call_projected_kernel(&activations, &[left])?;
-            packed.extend(context.call_projected_kernel(&weights, &[right])?);
+
+            if matches!(self, Self::Packing { parallel: true } | Self::Batched { parallel: true }) {
+                let maxima = inputs[1].abs()?.reduce_max(&[1, 2])?.reshape([EXPERTS, 1])?;
+                let weights = pack_weight_tiles::definition(&right.r#type(), &maxima.r#type()).unwrap();
+                let mut encoded = context.call_projected_kernel(&weights, &[right, maxima])?;
+
+                // Each tile rounds the same outer scale. Keep the first copy for each expert.
+                let outer = encoded.last_mut().unwrap();
+                *outer = outer.slice_axis(0, 0, ROWS / ROWS_PER_BLOCK, ROW_TILES)?;
+                packed.extend(encoded);
+            } else {
+                let weights = pack_weights::definition(&right.r#type()).unwrap();
+                packed.extend(context.call_projected_kernel(&weights, &[right])?);
+            }
+
             packed
         };
-        if self == Self::Packing {
+        if let Self::Packing { .. } = self {
             return Ok(packed);
         }
 
@@ -76,7 +91,7 @@ impl Pass {
         }
 
         let cotangent = inputs[2].convert_element_type(DataType::BF16)?.transpose([1, 0, 2])?;
-        if self == Self::Batched {
+        if let Self::Batched { .. } = self {
             let decoder = decode::definition(
                 &input.r#type(),
                 &input_scales.r#type(),
@@ -211,9 +226,9 @@ impl Projection {
     fn inputs(&self, pass: Pass) -> &[Array] {
         match pass {
             Pass::Mxfp8 => unreachable!(),
-            Pass::Packing => &self.inputs[..2],
+            Pass::Packing { .. } => &self.inputs[..2],
             Pass::Inference => &self.packed,
-            Pass::Training | Pass::Batched => &self.inputs,
+            Pass::Training | Pass::Batched { .. } => &self.inputs,
         }
     }
 }
@@ -228,7 +243,8 @@ fn pack_activations(
     scales: &mut Array,
     #[output(data_type = F32, shape = [ROWS, 1], block = [ROWS_PER_BLOCK, 1], index = [tile, 0])] outer: &mut Array,
 ) {
-    let (packed, blocks, tokens) = nvfp4_quantize(input.load());
+    let (packed, blocks, tokens) =
+        nvfp4_quantize(input.load(), Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
     elements.store(packed);
     scales.store(blocks);
     outer.store(tokens);
@@ -244,22 +260,50 @@ fn pack_weights(
     scales: &mut Array,
     #[output(data_type = F32, shape = [EXPERTS, 1], block = [1, 1], index = [expert, 0])] outer: &mut Array,
 ) {
-    let (packed, blocks, global) = nvfp4_quantize_weights(weights.load());
+    let (packed, blocks, global) =
+        nvfp4_quantize(weights.load(), Nvfp4GlobalScaling::PerGroup, Nvfp4ScaleSelection::FourOverSix);
+    elements.store(packed);
+    scales.store(blocks);
+    outer.store(global);
+}
+
+/// All tiles of an expert use its maximum absolute weight, including tiles that do not contain it.
+#[kernel(extension = GpuOperation, grid(tile = ROWS / ROWS_PER_BLOCK))]
+fn pack_weight_tiles(
+    #[input(data_type = F32, rank = 2, block = [ROWS_PER_BLOCK, SIZE], index = [tile, 0])] weights: &Array,
+    #[input(data_type = F32, rank = 2, block = [1, 1], index = [tile / ROW_TILES, 0])] maxima: &Array,
+    #[output(data_type = U8, shape = [ROWS, SIZE / 2], block = [ROWS_PER_BLOCK, SIZE / 2], index = [tile, 0])]
+    elements: &mut Array,
+    #[output(data_type = F8E4M3FN, shape = [ROWS, SIZE / 16], block = [ROWS_PER_BLOCK, SIZE / 16], index = [tile, 0])]
+    scales: &mut Array,
+    #[output(data_type = F32, shape = [ROWS / ROWS_PER_BLOCK, 1], block = [1, 1], index = [tile, 0])] outer: &mut Array,
+) {
+    let (packed, blocks, global) =
+        nvfp4_quantize_with_maximum(weights.load(), maxima.load(), Nvfp4ScaleSelection::FourOverSix);
     elements.store(packed);
     scales.store(blocks);
     outer.store(global);
 }
 
 /// Apply the outer factors in the same order as the model, after the complete contraction.
-#[kernel(extension = GpuOperation, grid(expert = EXPERTS))]
+#[kernel(extension = GpuOperation, grid(expert = EXPERTS, column = COLUMN_TILES))]
 fn project(
     #[input(data_type = U8, rank = 2, block = [SIZE, SIZE / 2], index = [expert, 0])] left: &Array,
     #[input(data_type = F8E4M3FN, rank = 2, block = [SIZE, SIZE / 16], index = [expert, 0])] left_scales: &Array,
     #[input(data_type = F32, rank = 2, block = [SIZE, 1], index = [expert, 0])] left_outer: &Array,
-    #[input(data_type = U8, rank = 2, block = [SIZE, SIZE / 2], index = [expert, 0])] right: &Array,
-    #[input(data_type = F8E4M3FN, rank = 2, block = [SIZE, SIZE / 16], index = [expert, 0])] right_scales: &Array,
+    #[input(
+        data_type = U8, rank = 2, block = [COLUMNS_PER_BLOCK, SIZE / 2],
+        index = [expert * COLUMN_TILES + column, 0],
+    )]
+    right: &Array,
+    #[input(
+        data_type = F8E4M3FN, rank = 2, block = [COLUMNS_PER_BLOCK, SIZE / 16],
+        index = [expert * COLUMN_TILES + column, 0],
+    )]
+    right_scales: &Array,
     #[input(data_type = F32, rank = 2, block = [1, 1], index = [expert, 0])] right_outer: &Array,
-    #[output(data_type = F32, shape = [ROWS, SIZE], block = [SIZE, SIZE], index = [expert, 0])] output: &mut Array,
+    #[output(data_type = F32, shape = [ROWS, SIZE], block = [SIZE, COLUMNS_PER_BLOCK], index = [expert, column])]
+    output: &mut Array,
 ) {
     let product = tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load());
     output.store(product * left_outer.load() * right_outer.load());
@@ -316,7 +360,7 @@ fn encode(input: &[f32], weights: bool) -> ([Array; 3], Vec<f32>) {
     let mut decoded = Vec::new();
     for group in input.chunks_exact(if weights { SIZE * SIZE } else { SIZE }) {
         let factor = if weights {
-            let maximum = group.iter().fold(0.0f32, |maximum, value| maximum.max(value.abs()));
+            let maximum = group.iter().fold(0.0f32, |maximum, &value| maximum.max(value.abs()));
             Nvfp4OuterScale::for_weights(maximum, 2688.0).unwrap()
         } else {
             Nvfp4OuterScale::for_activations(group)
@@ -380,21 +424,22 @@ fn test_grouped_projection_on_cuda() {
     const WARMUPS: usize = 3;
     const SAMPLES: usize = 11;
 
-    let mut launched = false;
-    run(Backend::Mosaic, |runner| {
+    run_grouped(|runner, command_buffers| {
         let exact = Projection::new(true);
         let realistic = Projection::new(false);
         check_mxfp8(runner, &realistic);
 
         let mut inference = Vec::new();
         for (name, pass) in [
-            ("packing", Pass::Packing),
+            ("packing", Pass::Packing { parallel: false }),
+            ("parallel_packing", Pass::Packing { parallel: true }),
             ("inference", Pass::Inference),
             ("training", Pass::Training),
-            ("batched", Pass::Batched),
+            ("batched", Pass::Batched { parallel: false }),
+            ("parallel_batched", Pass::Batched { parallel: true }),
         ] {
             let programs = pass.compile(runner, name, realistic.inputs(pass));
-            if pass == Pass::Packing {
+            if let Pass::Packing { .. } = pass {
                 // The adjacent-pair reduction ties and keeps six. A left fold would choose four.
                 let mut input = vec![0.0; ROWS * SIZE];
                 input[..8].copy_from_slice(&[8.0, 5.0, 6.0, 7.0, 1.0, 2.0, 5.0, 3.0]);
@@ -422,7 +467,7 @@ fn test_grouped_projection_on_cuda() {
             let reference = check(&programs, realistic.inputs(pass));
             let mut errors = Vec::new();
             for (sample, outputs, integral) in [(&exact, &integers, true), (&realistic, &reference, false)] {
-                if pass == Pass::Packing {
+                if let Pass::Packing { .. } = pass {
                     assert_eq!(outputs.len(), sample.packed.len());
                     for (i, (actual, expected)) in outputs.iter().zip(&sample.packed).enumerate() {
                         check_bytes(actual, expected.storage_bytes(), i);
@@ -495,7 +540,8 @@ fn test_grouped_projection_on_cuda() {
 
                 let record = json!({
                     "pass": name, "experts": EXPERTS, "tokens": SIZE, "inputs": SIZE, "outputs": SIZE,
-                    "threads": THREADS, "stages": 1,
+                    "projection_columns_per_block": COLUMNS_PER_BLOCK, "threads": THREADS, "stages": 1,
+                    "command_buffers": command_buffers,
                     "peak_bytes": program.peak_bytes(), "temporary_bytes": program.scratch_bytes(),
                     "relative_l2": errors, "host_ns": times[index], "reloaded": index == 1,
                     "batch_size": BATCH_SIZE, "batch_ns": batch_times[index],
@@ -503,7 +549,5 @@ fn test_grouped_projection_on_cuda() {
                 eprintln!("\ngrouped {record}");
             }
         }
-        launched = true;
     });
-    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for the grouped projection");
 }

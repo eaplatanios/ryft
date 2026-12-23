@@ -283,11 +283,14 @@ between backends. The timed products use positive scales because cuDNN can ignor
 check signed `NVFP4` scales and a 512-channel split. The loop test changes both scale tiles every iteration and compares
 one stage with three at runtime limits of zero, one, seven and eight. The semantic bound is seven.
 
-The projection test uses 16 experts, each with 128 tokens, 128 input channels and 128 output channels. Mosaic launches
-192 threads per block. Each forward block computes 32 output channels for all tokens of one expert. The `inference`
-pass uses prepacked inputs. The `packing` pass packs four activation rows per block and one expert's weights per block.
-The `parallel_packing` pass first finds the maximum absolute weight of each expert, then packs four weight rows per
-block with that maximum. Its timings include the reduction and the selection of one outer scale per expert.
+The projection test uses 16 experts, each with 128 tokens, 128 input channels and 128 output channels. Both inputs
+use four-over-six `NVFP4` block scales, with one global scale per activation row and one per expert for weights.
+Mosaic launches 192 threads per block. Each forward block computes 32 output channels for all tokens of one expert.
+
+The `inference` pass uses prepacked inputs. The `packing` pass packs four activation rows per block and assigns one
+block to each expert's weights. The `parallel_packing` pass first finds the maximum absolute weight of each expert,
+then packs four weight rows per block with that maximum. Its timings include the reduction and the selection of one
+outer scale per expert.
 
 All training calls pack the inputs, compute the forward product and accumulate both `BF16` gradient products in `F32`.
 The `training` pass decodes each tile in the gradient kernel that consumes it. The `batched` pass decodes rows in
