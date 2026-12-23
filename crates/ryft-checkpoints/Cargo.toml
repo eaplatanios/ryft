@@ -16,7 +16,9 @@ license.workspace = true
 include.workspace = true
 
 [package.metadata.docs.rs]
-features = ["xla", "object-store", "zarr", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = [
+    "xla", "hugging-face", "object-store", "zarr", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps",
+]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -47,6 +49,7 @@ tempfile.workspace = true
 [features]
 default = ["safetensors"]
 safetensors = []
+hugging-face = ["ryft-core/hugging-face"]
 object-store = ["ryft-core/object-store"]
 zarr = []
 zstd = ["zarr", "dep:zstd"]

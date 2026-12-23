@@ -1,0 +1,79 @@
+[package]
+name = "ryft-datasets"
+version = "0.0.1"
+readme = "README.md"
+documentation = "https://docs.rs/ryft-datasets"
+description = "Datasets for training models in Ryft."
+keywords = ["ryft", "datasets", "data-loading", "training", "machine-learning"]
+categories = ["data-structures", "science"]
+
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+include.workspace = true
+
+[package.metadata.docs.rs]
+features = [
+    "checkpoints", "compression", "hugging-face", "object-store", "parquet", "xla", "cuda-12", "cuda-13", "rocm-10",
+    "tpu", "neuron", "metal", "mps",
+]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[package.metadata.release]
+pre-release-replacements = [
+    { file = "CHANGELOG.md", search = "Unreleased", replace = "{{version}}", min = 1 },
+    { file = "CHANGELOG.md", search = "Release Date", replace = "{{date}}", min = 1 },
+    { file = "CHANGELOG.md", search = "<!-- next-header -->", replace = "<!-- next-header -->\n## [Unreleased] - Release Date\n", exactly = 1 },
+]
+
+[dependencies]
+ryft-checkpoints = { workspace = true, optional = true }
+ryft-core.workspace = true
+ryft-pjrt = { workspace = true, optional = true }
+ryft-xla = { workspace = true, optional = true }
+arrow-array = { workspace = true, optional = true }
+arrow-buffer = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+glob = { workspace = true, optional = true }
+lru.workspace = true
+parquet = { workspace = true, optional = true }
+serde.workspace = true
+serde_arrow = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+zstd = { workspace = true, optional = true }
+
+[dev-dependencies]
+indoc.workspace = true
+pretty_assertions.workspace = true
+tempfile.workspace = true
+
+[features]
+default = []
+checkpoints = ["dep:ryft-checkpoints"]
+compression = ["dep:flate2", "dep:zstd"]
+hugging-face = ["parquet", "dep:glob", "ryft-core/hugging-face"]
+object-store = ["ryft-core/object-store"]
+parquet = [
+    "dep:arrow-array",
+    "dep:arrow-buffer",
+    "dep:arrow-ipc",
+    "dep:arrow-schema",
+    "dep:bytes",
+    "dep:parquet",
+    "dep:serde_arrow",
+]
+xla = ["dep:ryft-pjrt", "dep:ryft-xla", "ryft-checkpoints?/xla"]
+cuda-12 = ["xla", "ryft-xla/cuda-12"]
+cuda-13 = ["xla", "ryft-xla/cuda-13"]
+rocm-10 = ["xla", "ryft-xla/rocm-10"]
+tpu = ["xla", "ryft-xla/tpu"]
+neuron = ["xla", "ryft-xla/neuron"]
+metal = ["xla", "ryft-xla/metal"]
+mps = ["xla", "ryft-xla/mps"]

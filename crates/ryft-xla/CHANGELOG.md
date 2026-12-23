@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   runtime identifier share one private runtime.
 - Added the lowering of `SingularValueDecompositionOperation` to a loop of one-sided Jacobi rotations, with outputs of
   `NaN` for matrices whose decomposition does not converge.
+- Added `DistributedRuntime::reserve_key_prefix` for libraries that coordinate processes through the key-value store.
 
 ### Changed
 

@@ -21,11 +21,11 @@ entries.
 | None | `ryft-core`, `ryft-macros` and `ryft-kernels` | The crate root, `ryft::core`, `ryft::macros` and `ryft::kernels` |
 | `xla` (default) | `ryft-xla`, `ryft-mlir` and `ryft-pjrt`, which bring in `ryft-xla-sys` | `ryft::xla`, `ryft::mlir` and `ryft::pjrt` |
 | `ryft-mlir` and `ryft-pjrt` | The individual low-level bindings, each of which brings in `ryft-xla-sys` | `ryft::mlir` and `ryft::pjrt` |
-| `optimizers` (default) | `ryft-optimizers` | `ryft::optimizers` |
-| `tokenizers` (default) | `ryft-tokenizers` | `ryft::tokenizers` |
-| `renderers` (default) | `tokenizers` and `ryft-renderers` | `ryft::renderers` |
-| `checkpoints` (default) | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
-| `object-store`, `zarr` and `zstd` | Object storage, Zarr and Zstandard compression for `ryft-checkpoints` | `ryft::ObjectStoreFileSystem` and `ryft::checkpoints` |
+| `optimizers` | `ryft-optimizers` | `ryft::optimizers` |
+| `checkpoints` | `ryft-checkpoints` with Safetensors support | `ryft::checkpoints` |
+| `zarr` and `zstd` | `checkpoints` with Zarr support and Zstandard compression | `ryft::checkpoints` |
+| `object-store` | The object store file system of `ryft-core`, which `checkpoints` can also use | `ryft::ObjectStoreFileSystem` |
+| `hugging-face` | The file system of `ryft-core` for repositories on the Hugging Face Hub, which `checkpoints` can also use | `ryft::HuggingFaceFileSystem` |
 | `cuda` and `rocm` | `ryft-cuda` and `ryft-rocm` | `ryft::cuda` and `ryft::rocm` |
 | `cuda-12`, `cuda-13` and `rocm-10` | `cuda` or `rocm`, `xla` and the matching PJRT plugin | `ryft::xla` with `Platform::Cuda` or `Platform::Rocm` |
 | `tpu`, `neuron`, `metal` and `mps` | `xla` and the matching PJRT plugin | `ryft::xla` with the matching `Platform` |
@@ -55,7 +55,7 @@ commit.
 
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
-| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.4` | Arrays, tracing, composable program transformations, and file systems | `object-store` | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
+| [`ryft-core`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md) | `0.0.4` | Arrays, tracing, composable program transformations, and file systems | `hugging-face`, `object-store` | [Backends and Contexts](../concepts/backends-and-contexts.md), [Transforms and Programs](../concepts/transforms-and-programs.md), [Differentiation](../differentiation/differentiation.md), [Batching](../batching/batching.md), [Built-In Operations](../operations/built-in-operations.md) | [`ryft_core`](../api/ryft_core/index.html) |
 | [`ryft-macros`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md) | `0.0.4` | Procedural macros for parameters, operations, and kernels | | [Parameter Structures](../concepts/parameter-structures.md), [Adding a New Operation](../operations/adding-a-new-operation.md), [The Kernel Language](../kernels/kernel-language.md) | [`ryft_macros`](../api/ryft_macros/index.html) |
 
 ### Train and Run Models
@@ -63,7 +63,7 @@ commit.
 | Crate | Version | Purpose | Features | Guide | API |
 |---|---|---|---|---|---|
 | [`ryft-optimizers`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md) | `0.0.1` | Composable gradient-based optimizers | | [Optimizers](../training/optimizers.md), [Training a Network on XOR](../training/xor.md) | [`ryft_optimizers`](../api/ryft_optimizers/index.html) |
-| [`ryft-checkpoints`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md) | `0.0.1` | Saving and restoring model parameters and training state | `safetensors` (default), `object-store`, `zarr`, `zstd`, `xla` and the accelerator features | [Checkpointing](../training/checkpointing.md), [A Complete Training Loop](../training/complete-training-loop.md) | [`ryft_checkpoints`](../api/ryft_checkpoints/index.html) |
+| [`ryft-checkpoints`](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md) | `0.0.1` | Saving and restoring model parameters and training state | `safetensors` (default), `hugging-face`, `object-store`, `zarr`, `zstd`, `xla` and the accelerator features | [Checkpointing](../training/checkpointing.md), [A Complete Training Loop](../training/complete-training-loop.md) | [`ryft_checkpoints`](../api/ryft_checkpoints/index.html) |
 
 ### Compile for CPUs, GPUs and Other Accelerators
 

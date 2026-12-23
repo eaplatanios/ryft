@@ -102,12 +102,12 @@ as a separate signal. The second stacks the scalar results into a vector. Becaus
 call to `execute` traces the whole batch and XLA compiles it as one program. Another batch with the same shape and
 element type on the same device can [reuse the compiled code][xla-example].
 
-## What You Can Do with Ryft?
+## What You Can Do with Ryft
 
 Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
-transformations, and macros. It enables XLA, checkpointing, optimizers, tokenizers, and renderers by default. You can
-also depend directly on the published crates below.
+transformations, and macros. It enables XLA by default, and other features add checkpointing, optimizers and kernel
+compilers. You can also depend directly on the published crates below.
 
 ### Transform a Function
 
@@ -182,20 +182,21 @@ or test compiled GPU kernels against the host interpreter.
 ## Feature Flags
 
 The [`ryft` crate][lib] always exposes `ryft::core`, `ryft::macros`, and `ryft::kernels`. It also re-exports the core
-APIs and macros at the crate root. By default, Ryft enables `xla`, `checkpoints`, `optimizers`, `tokenizers`, and
-`renderers`. Set `default-features = false` if you only need the built-in arrays and transformations. The
-[core example][core-example] runs `energy` this way.
+APIs and macros at the crate root. By default, Ryft enables only `xla`. Set `default-features = false` if you only need
+the built-in arrays and transformations. The [core example][core-example] runs `energy` this way. To train a model and
+save its state, run `cargo add ryft --features checkpoints,optimizers`.
 
 - **`xla`** adds [`ryft::xla`][ryft-xla] for placement and compilation, [`ryft::mlir`][ryft-mlir] for building and
   transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt] for device access and execution.
 - **`checkpoints`** exposes [`ryft::checkpoints`][ryft-checkpoints] with safetensors support. With `xla`, you can save
   device arrays and restore them with a different sharding.
 - **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
-- **`tokenizers`** exposes text encoding and decoding through [`ryft::tokenizers`][ryft-tokenizers].
-- **`renderers`** enables `tokenizers` and exposes the conversation formats of language models through
-  [`ryft::renderers`][ryft-renderers].
-- **`object-store` and `zarr`** enable `checkpoints` and add object storage and Zarr support, respectively.
-  **`zstd`** enables `zarr` and adds optional Zstandard compression for individual chunks.
+- **`zarr`** enables `checkpoints` and adds Zarr support. **`zstd`** enables `zarr` and adds optional Zstandard
+  compression for individual chunks.
+- **`object-store`** exposes `ryft::ObjectStoreFileSystem` for S3, GCS, Azure Blob Storage and other object stores.
+  Enable `checkpoints` as well to save checkpoints there.
+- **`hugging-face`** exposes `ryft::HuggingFaceFileSystem` for reading models and datasets on the Hugging Face Hub.
+  Enable `checkpoints` as well to load Safetensors files from a model repository.
 - **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
   Disable default features to use either launcher on its own. With `xla`, each launcher also provides an XLA adapter.
 - **`cuda-12` and `cuda-13`** enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.

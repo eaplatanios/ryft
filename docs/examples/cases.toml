@@ -49,6 +49,29 @@ tempfile = { version = "3.27.0" }
 ryft = { default-features = false, features = ["checkpoints", "object-store"] }
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 
+[dependency-sets.datasets-tempfile]
+ryft-datasets = {}
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.datasets-files]
+ryft-datasets = {}
+serde = { version = "1.0.230", features = ["derive"] }
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.datasets-compression]
+ryft-datasets = { features = ["compression"] }
+flate2 = { version = "1.1.11" }
+tempfile = { version = "3.27.0" }
+
+[dependency-sets.datasets-hugging-face]
+ryft-core = { features = ["hugging-face"] }
+ryft-datasets = { features = ["hugging-face"] }
+serde = { version = "1.0.230", features = ["derive"] }
+
+[dependency-sets.xla-datasets]
+ryft = {}
+ryft-datasets = { features = ["xla"] }
+
 [dependency-sets.reference-cuda]
 ryft = { default-features = false, features = ["cuda"] }
 
@@ -2506,6 +2529,78 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "datasets-example"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Example", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-reading-files"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Reading Files", index = 1 }
+dependencies = "datasets-files"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-hugging-face-hub"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Hugging Face Hub", index = 1 }
+dependencies = "datasets-hugging-face"
+group = "host"
+check = "check-only"
+
+[[cases]]
+id = "datasets-shuffling"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Shuffling", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-mixing"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Mixing", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-planning-batches"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Planning Batches", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-loading-batches"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Loading Batches", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-streaming"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Streaming", index = 1 }
+dependencies = "datasets-compression"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-placing-batches-on-devices"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Placing Batches on Devices", index = 1 }
+dependencies = "xla-datasets"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
 id = "checkpoints-example"
 owner = "ryft-checkpoints"
 markdown = { path = "crates/ryft-checkpoints/README.md", heading = "Example", index = 1 }
@@ -2994,6 +3089,9 @@ path = "crates/ryft-core/README.md"
 path = "crates/ryft-cuda/README.md"
 
 [[readmes]]
+path = "crates/ryft-datasets/README.md"
+
+[[readmes]]
 path = "crates/ryft-kernels/README.md"
 
 [[readmes]]
@@ -3041,6 +3139,10 @@ group = "host"
 
 [[doctests]]
 package = "ryft-checkpoints"
+group = "host"
+
+[[doctests]]
+package = "ryft-datasets"
 group = "host"
 
 [[doctests]]

@@ -11,13 +11,15 @@
 //! The [Ryft guide][guide] teaches the framework step by step. Start with [Installation][guide-installation] and the
 //! [Quickstart][guide-quickstart].
 //!
-//! Ryft enables `xla`, `checkpoints`, `optimizers`, `tokenizers` and `renderers` by default. Use `ryft::tokenizers` to
-//! encode text and decode token sequences, and `ryft::renderers` to turn conversations into tokens for a language
-//! model. The `ryft::optimizers` module provides gradient transformations and optimizers.
+//! Ryft enables only `xla` by default. The `optimizers` feature exposes gradient transformations and optimizers
+//! through `ryft::optimizers`.
 //!
-//! Use `ryft::checkpoints` to save and restore training state with safetensors. With `xla`, you can save and restore
-//! device arrays directly. The `object-store` and `zarr` features enable `checkpoints` and add object storage and Zarr
-//! support, respectively. Enable `zstd` to compress Zarr chunks with Zstandard.
+//! The `checkpoints` feature exposes `ryft::checkpoints`, which saves and restores training state with safetensors.
+//! With `xla`, you can save and restore device arrays directly. The `zarr` feature enables `checkpoints` and adds
+//! Zarr support. Enable `zstd` to compress Zarr chunks with Zstandard. The `object-store` feature exposes
+//! `ryft::ObjectStoreFileSystem`, which stores files and checkpoints in object stores such as S3. The `hugging-face`
+//! feature exposes `ryft::HuggingFaceFileSystem`, which reads models and datasets on the Hugging Face Hub. Neither of
+//! them enables `checkpoints`.
 //!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
@@ -47,12 +49,6 @@ pub use ryft_checkpoints::{self as checkpoints, Checkpointable};
 
 #[cfg(feature = "optimizers")]
 pub use ryft_optimizers as optimizers;
-
-#[cfg(feature = "tokenizers")]
-pub use ryft_tokenizers as tokenizers;
-
-#[cfg(feature = "renderers")]
-pub use ryft_renderers as renderers;
 
 #[cfg(feature = "ryft-mlir")]
 pub use ryft_mlir as mlir;

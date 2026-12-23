@@ -292,6 +292,22 @@ impl DistributedRuntime {
         })
     }
 
+    /// Reserves a key prefix in the key-value store of this runtime for one instance of the coordination protocol
+    /// `protocol` (e.g., one coordinator of a protocol that keeps a round counter per coordinator). The prefix consists
+    /// of `protocol`, the launch identity, and the number of prefixes that any handle of this runtime reserved for
+    /// `protocol` before in this process, and so it differs from every prefix reserved before. The processes of a job
+    /// agree on the prefix of an instance without communicating when each of them reserves the prefixes of `protocol`
+    /// in the same order. Prefixes of other protocols do not affect that order.
+    pub fn reserve_key_prefix(&self, protocol: &'static str) -> Vec<u8> {
+        let mut counts = self.state.key_prefix_counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(protocol).or_insert(0u64);
+        let mut prefix = protocol.as_bytes().to_vec();
+        prefix.extend_from_slice(&self.state.launch_id);
+        prefix.extend_from_slice(&count.to_le_bytes());
+        *count += 1;
+        prefix
+    }
+
     /// Disconnects this process from the coordination service and, on the coordinator, stops the service. Disconnecting
     /// waits until every process of the job disconnects, for the shutdown timeout of the client options. Later calls on
     /// any handle of this runtime do nothing. Dropping the last handle shuts the runtime down as well, so this function
@@ -326,22 +342,6 @@ impl DistributedRuntime {
     #[inline]
     pub(crate) fn profile_guided_optimization_agreements(&self) -> &ProfileGuidedOptimizationAgreementRegistry {
         &self.state.profile_guided_optimization_agreements
-    }
-
-    /// Reserves a key prefix in the key-value store of this runtime for one instance of the coordination protocol
-    /// `protocol` (e.g., one coordinator of a protocol that keeps a round counter per coordinator). The prefix consists
-    /// of `protocol`, the launch identity, and the number of prefixes that any handle of this runtime reserved for
-    /// `protocol` before in this process, and so it differs from every prefix reserved before. The processes of a job
-    /// agree on the prefix of an instance without communicating when each of them reserves the prefixes of `protocol`
-    /// in the same order. Prefixes of other protocols do not affect that order.
-    pub(crate) fn reserve_key_prefix(&self, protocol: &'static str) -> Vec<u8> {
-        let mut counts = self.state.key_prefix_counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = counts.entry(protocol).or_insert(0u64);
-        let mut prefix = protocol.as_bytes().to_vec();
-        prefix.extend_from_slice(&self.state.launch_id);
-        prefix.extend_from_slice(&count.to_le_bytes());
-        *count += 1;
-        prefix
     }
 
     /// Returns `options` with the process coordinates of this runtime, which are the `process_id` of

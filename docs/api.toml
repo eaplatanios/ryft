@@ -53,13 +53,15 @@ denied-lints = [
 # `cutile` enables `cuda`, so the index must link to `ryft_cuda`.
 [[packages]]
 name = "ryft"
-features = ["cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = ["checkpoints", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 pages = true
 gated-texts = [{ page = "ryft/index.html", text = "../ryft_cuda/index.html" }]
 
 [[packages]]
 name = "ryft-checkpoints"
-features = ["xla", "object-store", "zarr", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = [
+  "xla", "hugging-face", "object-store", "zarr", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps",
+]
 pages = true
 gated-pages = [
   "ryft_checkpoints/xla/index.html",
@@ -68,15 +70,34 @@ gated-pages = [
 
 [[packages]]
 name = "ryft-core"
-features = ["object-store"]
+features = ["hugging-face", "object-store"]
 pages = true
-gated-pages = ["ryft_core/filesystems/objects/index.html"]
+gated-pages = ["ryft_core/filesystems/hugging_face/index.html", "ryft_core/filesystems/objects/index.html"]
 
 [[packages]]
 name = "ryft-cuda"
 features = ["xla", "cutile", "cuda-12", "cuda-13"]
 pages = true
 gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html"]
+
+# `ryft-datasets` is not ready for release. The guide does not cover it, so the Pages artifact leaves out its pages as
+# well. Give it pages when it is released.
+[[packages]]
+name = "ryft-datasets"
+features = [
+  "checkpoints", "compression", "hugging-face", "object-store", "parquet", "xla", "cuda-12", "cuda-13", "rocm-10",
+  "tpu", "neuron", "metal", "mps",
+]
+pages = false
+reason = "It is not ready for release, and the guide does not cover it yet."
+gated-pages = [
+  "ryft_datasets/checkpoints/index.html",
+  "ryft_datasets/files/arrow/index.html",
+  "ryft_datasets/files/compressed/index.html",
+  "ryft_datasets/files/hugging_face/index.html",
+  "ryft_datasets/files/parquet/index.html",
+  "ryft_datasets/xla/index.html",
+]
 
 [[packages]]
 name = "ryft-kernels"
@@ -193,7 +214,26 @@ message = "unclosed HTML tag `ValueRange`"
 # fails on any other such link and on a listed link that no longer appears in each artifact that its record names.
 #
 # The links below to `ryft_mlir::Context` appear only in the Pages artifact, which leaves out the standalone `ryft-mlir`
-# target. The links on `SelectedParameters` come from the documentation of `indexmap`.
+# target. The links on `SelectedParameters` come from the documentation of `indexmap`, and those on `bf16` and `f16`
+# come from the documentation of `bytemuck`.
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft/arrays/elements/struct.bf16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft/arrays/elements/struct.f16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
 artifact = "pages"
@@ -250,6 +290,24 @@ reason = """
   stops linking to it."""
 
 [[known-broken-links]]
+artifact = "complete"
+page = "ryft/arrays/struct.bf16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft/arrays/struct.f16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
 artifact = "pages"
 page = "ryft/struct.LogicalMesh.html"
 href = "ryft_mlir::Context"
@@ -266,6 +324,78 @@ reason = """
   The Pages artifact leaves out the standalone `ryft-mlir` target, so rustdoc cannot place this link to \
   `ryft_mlir::Context`. Remove this record when `ryft-mlir` joins the Pages artifact or the documentation of this item \
   stops linking to it."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft/struct.bf16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft/struct.f16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft_core/arrays/elements/struct.bf16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft_core/arrays/elements/struct.f16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft_core/arrays/struct.bf16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft_core/arrays/struct.f16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft_core/struct.bf16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
+
+[[known-broken-links]]
+artifact = "complete"
+page = "ryft_core/struct.f16.html"
+href = "CheckedBitPattern::is_valid_bit_pattern"
+reason = """
+  The `parquet` feature of `ryft-datasets` enables the `bytemuck` feature of `half`, whose types then list a trait of \
+  `bytemuck` with this link. With `--no-deps`, rustdoc omits `bytemuck` and cannot resolve the link. Remove this \
+  record when `serde_arrow` stops enabling that feature or `bytemuck` stops linking to this item."""
 
 [[known-broken-links]]
 artifact = "both"

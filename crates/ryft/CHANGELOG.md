@@ -10,8 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Added the `kernels_tile_sizes` example, which filters tile sizes using the cuTile compiler report and measures the
-  remaining kernels against an XLA matrix product on one GPU.
+- Added the `hugging-face` feature, which exposes `ryft::HuggingFaceFileSystem` for reading models and datasets on the
+  Hugging Face Hub. Enable `checkpoints` as well to load Safetensors files from a model repository.
+
+### Changed
+
+- Only `xla` is enabled by default. Add `checkpoints` to the features of `ryft` to keep using `ryft::checkpoints`
+  and `#[derive(Checkpointable)]`, and add `optimizers` to keep using `ryft::optimizers`.
+- The `object-store` feature now exposes `ryft::ObjectStoreFileSystem` without enabling `checkpoints`.
+  Enable both features to save checkpoints to object stores.
 
 ## [0.0.4] - 2026-12-21
 

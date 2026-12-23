@@ -25,7 +25,7 @@ categories.workspace = true
 license.workspace = true
 
 [package.metadata.docs.rs]
-features = ["cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = ["checkpoints", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -59,9 +59,9 @@ serde_json.workspace = true
 tempfile.workspace = true
 
 [features]
-default = ["xla", "checkpoints", "optimizers", "tokenizers", "renderers"]
+default = ["xla"]
 
-# The `?` enables XLA support in optional crates only when their features are selected.
+# The `?` extends optional crates only when their own features are selected.
 xla = [
     "ryft-mlir",
     "ryft-pjrt",
@@ -73,7 +73,8 @@ xla = [
 ]
 
 checkpoints = ["dep:ryft-checkpoints"]
-object-store = ["checkpoints", "ryft-checkpoints/object-store"]
+hugging-face = ["ryft-core/hugging-face", "ryft-checkpoints?/hugging-face"]
+object-store = ["ryft-core/object-store", "ryft-checkpoints?/object-store"]
 zarr = ["checkpoints", "ryft-checkpoints/zarr"]
 zstd = ["zarr", "ryft-checkpoints/zstd"]
 optimizers = ["dep:ryft-optimizers"]
