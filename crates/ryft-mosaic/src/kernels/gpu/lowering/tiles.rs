@@ -265,7 +265,7 @@ mod tests {
             let mut copies = 0;
             for operation in operations(&module) {
                 match operation.name().as_str().unwrap() {
-                    "nvgpu.device_async_copy" => copies += 1,
+                    "nvvm.cp.async.bulk.shared.cluster.global" => copies += 1,
                     "llvm.call_intrinsic" => {
                         let descriptor = integer_constant(operation.operand_value(3).unwrap());
                         assert_eq!((descriptor >> 16) & 1, i64::from(contraction == 32));

@@ -50,6 +50,9 @@
 //! and the CTA publishes the copy. Reuse also requires a barrier after the last reader, including a product that reads
 //! the tile directly.
 //!
+//! The compiler's private pipeline for two dependent products uses per-slot publication between warps. Its replay
+//! checks physical column ranges and the generations of each handoff between the block barriers around the loop.
+//!
 //! Cluster replay keeps each CTA's storage and pending resources separate. Each cluster barrier follows a local
 //! completion barrier. Distributed row copies involve both CTAs between these barriers. The simulator compares byte
 //! ranges to detect conflicting accesses to the same physical storage. A tensor instruction recorded in the elected
@@ -2548,6 +2551,394 @@ impl<'o> CtaState<'o> {
         }
 
         Ok(trace)
+    }
+}
+
+/// Barrier arrays for a pair of dependent products. The copy ring can be deeper than the two intermediate tiles.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProductBarrier {
+    /// All computation warps have published the invariant input and the current sum.
+    Initial,
+
+    /// The copy issuer has published the metadata and the transfers for one input slot have finished.
+    Input,
+
+    /// The first product has written an intermediate tile for the computation warps to read.
+    Projection,
+
+    /// All computation warps have published the converted rows and any changes to the sum.
+    Rows,
+
+    /// The second product has updated the sum and released its input slot.
+    Release,
+}
+
+impl ProductBarrier {
+    /// Returns the total number of barriers required by the loop.
+    pub(super) const fn count(stages: usize) -> usize {
+        Self::Release.offset(stages) + stages
+    }
+
+    /// Number of physical barriers in the array.
+    pub(super) const fn slots(self, stages: usize) -> usize {
+        match self {
+            Self::Initial => 1,
+            Self::Input | Self::Release => stages,
+            Self::Projection | Self::Rows => 2,
+        }
+    }
+
+    /// First slot in the shared array of eight-byte barriers.
+    pub(super) const fn offset(self, stages: usize) -> usize {
+        match self {
+            Self::Initial => 0,
+            Self::Input => 1,
+            Self::Projection => 1 + stages,
+            Self::Rows => 3 + stages,
+            Self::Release => 5 + stages,
+        }
+    }
+
+    /// Each computation warp publishes its rows once. Only one thread issues copies and one issues products.
+    pub(super) const fn arrivals(self) -> usize {
+        match self {
+            Self::Initial | Self::Rows => 4,
+            Self::Input | Self::Projection | Self::Release => 1,
+        }
+    }
+}
+
+/// One synchronization site in the copy issuer, matrix issuer or computation warps, in their respective program orders.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProductAction {
+    /// The copy issuer waits for the second product to finish reading a slot before refilling it.
+    WaitForReuse,
+
+    /// The copy issuer publishes one slot. A padded tile contributes no bytes to either count at runtime.
+    Copy {
+        /// Maximum byte count assigned to the transaction barrier before accounting for padding.
+        expected: usize,
+
+        /// Sum of the planned transfer sizes before subtracting skipped tiles.
+        transferred: usize,
+    },
+
+    /// The matrix issuer waits for the invariant input and the initial sum.
+    WaitForInitial,
+
+    /// The matrix issuer acquires the input slot for the first product.
+    WaitForInput,
+
+    /// The matrix issuer starts the first product in the next intermediate tile.
+    Project,
+
+    /// The matrix issuer waits for all converted rows before starting the second product.
+    WaitForRows,
+
+    /// The second product adds to the sum and signals the release of its input slot on completion.
+    Accumulate,
+
+    /// The computation warps publish the starting contents of tensor memory.
+    Initialize {
+        /// Number of warps contributing one arrival each to the initial barrier.
+        warps: usize,
+    },
+
+    /// The computation warps acquire the intermediate tile written by the first product.
+    WaitForProjection,
+
+    /// The computation warps acquire the same input slot as the matrix issuer for their own row calculations.
+    WaitForData,
+
+    /// The computation warps wait for the previous accumulation before updating the sum.
+    WaitForPrevious,
+
+    /// The computation warps publish the converted input and any rescaled sum.
+    Publish {
+        /// Number of warps contributing one arrival each to the row barrier.
+        warps: usize,
+    },
+
+    /// The computation warps acquire the last accumulation before the loop releases its storage.
+    Drain,
+}
+
+impl ProductAction {
+    /// The same barrier identifies the publication and all of its consumers.
+    pub(super) fn barrier(self) -> ProductBarrier {
+        match self {
+            Self::WaitForReuse | Self::Accumulate | Self::WaitForPrevious | Self::Drain => ProductBarrier::Release,
+            Self::Copy { .. } | Self::WaitForInput | Self::WaitForData => ProductBarrier::Input,
+            Self::WaitForInitial | Self::Initialize { .. } => ProductBarrier::Initial,
+            Self::Project | Self::WaitForProjection => ProductBarrier::Projection,
+            Self::WaitForRows | Self::Publish { .. } => ProductBarrier::Rows,
+        }
+    }
+
+    /// Whether this site acquires a publication.
+    pub(super) fn is_wait(self) -> bool {
+        matches!(
+            self,
+            Self::WaitForReuse
+                | Self::WaitForInitial
+                | Self::WaitForInput
+                | Self::WaitForRows
+                | Self::WaitForProjection
+                | Self::WaitForData
+                | Self::WaitForPrevious
+                | Self::Drain,
+        )
+    }
+}
+
+/// A private product pipeline has a fixed set of participants. Record each role once, then replay enough iterations to
+/// cover all slot and parity combinations. Explicit tensor memory operations retain the ordinary CTA publication rules.
+pub(super) struct ProductSynchronization {
+    /// Source loop instruction used to attribute synchronization failures.
+    instruction: InstructionId,
+
+    /// Number of slots in the input ring. The intermediate tiles always alternate between two slots.
+    stages: usize,
+
+    /// Waits and transfers in the order emitted for the copy issuer.
+    copies: Vec<ProductAction>,
+
+    /// Waits and matrix instructions in the order emitted for the matrix issuer.
+    products: Vec<ProductAction>,
+
+    /// Initialization, row updates and final drain in the order shared by all computation warps.
+    rows: Vec<ProductAction>,
+}
+
+impl ProductSynchronization {
+    /// Starts an empty record for one loop with `stages` input slots.
+    pub(super) fn new(instruction: InstructionId, stages: usize) -> Self {
+        Self { instruction, stages, copies: Vec::new(), products: Vec::new(), rows: Vec::new() }
+    }
+
+    /// The invariant, both intermediate tiles and the sum are simultaneously live. Only the packed rows may reuse
+    /// intermediate columns, and only after the computation warps have read their own rows.
+    pub(super) fn validate_columns(
+        &self,
+        allocated: usize,
+        invariant: Range<usize>,
+        intermediates: [Range<usize>; 2],
+        sum: Range<usize>,
+        packed_width: usize,
+    ) -> Result<(), SynchronizationError> {
+        let [first, second] = intermediates;
+        if !(32..=512).contains(&allocated)
+            || !allocated.is_power_of_two()
+            || first.len() != second.len()
+            || packed_width == 0
+            || packed_width > first.len()
+        {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires two equal intermediate tiles large enough for the packed rows",
+            });
+        }
+
+        let ranges = [invariant, first, second, sum];
+        for (index, range) in ranges.iter().enumerate() {
+            if range.is_empty()
+                || range.end > allocated
+                || ranges[..index].iter().any(|other| range.start < other.end && other.start < range.end)
+            {
+                return Err(SynchronizationError::Barrier {
+                    instruction: self.instruction,
+                    reason: "requires disjoint product tiles within the tensor memory allocation",
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The three role bodies may be emitted in any order. Preserve the order of each role's actual sites.
+    pub(super) fn record(&mut self, action: ProductAction) {
+        match action {
+            ProductAction::WaitForReuse | ProductAction::Copy { .. } => self.copies.push(action),
+            ProductAction::WaitForInitial
+            | ProductAction::WaitForInput
+            | ProductAction::Project
+            | ProductAction::WaitForRows
+            | ProductAction::Accumulate => self.products.push(action),
+            ProductAction::Initialize { .. }
+            | ProductAction::WaitForProjection
+            | ProductAction::WaitForData
+            | ProductAction::WaitForPrevious
+            | ProductAction::Publish { .. }
+            | ProductAction::Drain => self.rows.push(action),
+        }
+    }
+
+    /// Check the order of the emitted sites within each role, then replay their handoffs with a full copy ring.
+    pub(super) fn simulate(&self) -> Result<(), SynchronizationError> {
+        if !(2..=MAXIMUM_COPY_GROUPS).contains(&self.stages) {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires between two and eight input slots",
+            });
+        }
+
+        let instruction = self.instruction;
+        let [reuse @ ProductAction::WaitForReuse, copy @ ProductAction::Copy { expected, transferred }] =
+            self.copies[..]
+        else {
+            return Err(SynchronizationError::Barrier { instruction, reason: "requires input release before reuse" });
+        };
+        if expected != transferred || !expected.is_multiple_of(16) || expected >= 1 << 20 {
+            return Err(SynchronizationError::Copy {
+                instruction,
+                reason: "requires matching aligned transaction bytes",
+            });
+        }
+
+        let [
+            initial @ ProductAction::WaitForInitial,
+            input @ ProductAction::WaitForInput,
+            project @ ProductAction::Project,
+            rows @ ProductAction::WaitForRows,
+            accumulate @ ProductAction::Accumulate,
+        ] = self.products[..]
+        else {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires ordered product issues and waits",
+            });
+        };
+
+        let [
+            initialize @ ProductAction::Initialize { warps: initial_warps },
+            projection @ ProductAction::WaitForProjection,
+            data @ ProductAction::WaitForData,
+            previous @ ProductAction::WaitForPrevious,
+            publish @ ProductAction::Publish { warps },
+            drain @ ProductAction::Drain,
+        ] = self.rows[..]
+        else {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires ordered row accesses and drain",
+            });
+        };
+
+        if initial_warps != initialize.barrier().arrivals() || warps != publish.barrier().arrivals() {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires publication by all four warps",
+            });
+        }
+
+        // Check the prologue and drain separately. Four rotations restore parity of both the input and intermediate
+        // slots even for an odd stage count.
+        for count in [0, 1, 4 * self.stages + 1] {
+            let mut slots = [ProductSlot::default(); ProductBarrier::count(MAXIMUM_COPY_GROUPS)];
+            let mut apply = |action: ProductAction, iteration: usize| {
+                let barrier = action.barrier();
+                let width = barrier.slots(self.stages);
+                let index = barrier.offset(self.stages) + iteration % width;
+                slots[index].apply(instruction, action, iteration / width, iteration + self.stages < count)
+            };
+
+            apply(initialize, 0)?;
+            apply(initial, 0)?;
+            for iteration in 0..count.min(self.stages) {
+                apply(copy, iteration)?;
+            }
+
+            // The issuer reads the converted rows before its next projection reuses their columns. Issue the following
+            // projection first, except at the tail where only the last accumulation remains.
+            for step in 0..=count {
+                if step < count {
+                    apply(input, step)?;
+                    apply(project, step)?;
+                }
+
+                if step == 0 {
+                    continue;
+                }
+
+                let iteration = step - 1;
+
+                apply(projection, iteration)?;
+                apply(data, iteration)?;
+
+                if iteration > 0 {
+                    apply(previous, iteration - 1)?;
+                }
+
+                apply(publish, iteration)?;
+                apply(rows, iteration)?;
+                apply(accumulate, iteration)?;
+
+                if iteration + self.stages < count {
+                    apply(reuse, iteration)?;
+                    apply(copy, iteration + self.stages)?;
+                }
+            }
+
+            if count != 0 {
+                apply(drain, count - 1)?;
+            }
+
+            if slots.iter().any(|slot| slot.readers != [false; 2]) {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "exits with an unobserved product publication",
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Pending readers of a single physical slot. The matrix issuer and computation warps both wait for the input. The
+/// computation warps and copy issuer both wait for a completed sum before reusing its slot. Full generations catch
+/// stale waits even when their native parity agrees.
+#[derive(Copy, Clone, Default)]
+struct ProductSlot {
+    /// Next generation that may be published, counting all rotations even when the barrier parity repeats.
+    next_generation: usize,
+
+    /// Readers still waiting for the current generation. The second flag tracks an additional wait by the computation
+    /// warps for input data or by the copy issuer for a slot it will reuse.
+    readers: [bool; 2],
+}
+
+impl ProductSlot {
+    /// Publishes a generation or consumes one of its outstanding waits. A completed accumulation needs a second reader
+    /// only if the copy issuer will reuse this slot before the loop ends.
+    fn apply(
+        &mut self,
+        instruction: InstructionId,
+        action: ProductAction,
+        generation: usize,
+        reused: bool,
+    ) -> Result<(), SynchronizationError> {
+        if action.is_wait() {
+            let reader = usize::from(matches!(action, ProductAction::WaitForReuse | ProductAction::WaitForData));
+            if self.next_generation != generation + 1 || !self.readers[reader] {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "wait names a stale or unissued product generation",
+                });
+            }
+            self.readers[reader] = false;
+        } else {
+            if self.next_generation != generation || self.readers != [false; 2] {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "reuses an unobserved product generation",
+                });
+            }
+            self.next_generation += 1;
+            self.readers =
+                [true, matches!(action, ProductAction::Copy { .. }) || action == ProductAction::Accumulate && reused];
+        }
+        Ok(())
     }
 }
 
@@ -5396,5 +5787,96 @@ mod tests {
                 reason: "collective wait has no committed issue",
             }),
         );
+    }
+
+    #[test]
+    fn test_product_synchronization_validate_columns() {
+        let pipeline = ProductSynchronization::new(instruction(1), 2);
+        assert_eq!(pipeline.validate_columns(256, 0..64, [64..96, 96..128], 128..256, 16), Ok(()));
+
+        // The second intermediate tile is still live while the previous product reads the first.
+        assert_eq!(
+            pipeline.validate_columns(256, 0..64, [64..96, 80..112], 128..256, 16),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires disjoint product tiles within the tensor memory allocation",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_product_synchronization_simulate() {
+        let mut pipeline = ProductSynchronization::new(instruction(1), 3);
+        for action in [
+            ProductAction::WaitForReuse,
+            ProductAction::Copy { expected: 128, transferred: 128 },
+            ProductAction::WaitForInitial,
+            ProductAction::WaitForInput,
+            ProductAction::Project,
+            ProductAction::WaitForRows,
+            ProductAction::Accumulate,
+            ProductAction::Initialize { warps: 4 },
+            ProductAction::WaitForProjection,
+            ProductAction::WaitForData,
+            ProductAction::WaitForPrevious,
+            ProductAction::Publish { warps: 4 },
+            ProductAction::Drain,
+        ] {
+            pipeline.record(action);
+        }
+        assert_eq!(pipeline.simulate(), Ok(()));
+
+        // The smallest ring must have room for the next projection before issuing the current accumulation.
+        pipeline.stages = 2;
+        assert_eq!(pipeline.simulate(), Ok(()));
+
+        pipeline.copies[1] = ProductAction::Copy { expected: 128, transferred: 112 };
+        assert_eq!(
+            pipeline.simulate(),
+            Err(SynchronizationError::Copy {
+                instruction: instruction(1),
+                reason: "requires matching aligned transaction bytes",
+            }),
+        );
+
+        pipeline.copies[1] = ProductAction::Copy { expected: 0, transferred: 0 };
+        assert_eq!(pipeline.simulate(), Ok(()));
+
+        pipeline.rows[4] = ProductAction::Publish { warps: 3 };
+        assert_eq!(
+            pipeline.simulate(),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires publication by all four warps",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_product_slot_apply() {
+        let mut release = ProductSlot::default();
+        let id = instruction(1);
+        release.apply(id, ProductAction::Accumulate, 0, true).unwrap();
+        release.apply(id, ProductAction::WaitForReuse, 0, true).unwrap();
+
+        // The copy issuer can reuse the input, but the computation warps still need the previous sum.
+        assert_eq!(
+            release.apply(id, ProductAction::Accumulate, 1, false),
+            Err(SynchronizationError::Barrier { instruction: id, reason: "reuses an unobserved product generation" }),
+        );
+        release.apply(id, ProductAction::WaitForPrevious, 0, true).unwrap();
+        release.apply(id, ProductAction::Accumulate, 1, false).unwrap();
+        release.apply(id, ProductAction::WaitForPrevious, 1, false).unwrap();
+        release.apply(id, ProductAction::Accumulate, 2, false).unwrap();
+
+        // The native parity has wrapped, so generation zero would have the same low bit.
+        assert_eq!(
+            release.apply(id, ProductAction::Drain, 0, false),
+            Err(SynchronizationError::Barrier {
+                instruction: id,
+                reason: "wait names a stale or unissued product generation",
+            }),
+        );
+        assert_eq!(release.apply(id, ProductAction::Drain, 2, false), Ok(()));
     }
 }

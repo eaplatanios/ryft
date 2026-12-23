@@ -1,0 +1,910 @@
+//! Register values between two matrix products. Each computation thread owns one row of the first product.
+//!
+//! Walk back from the second product's input and the loop updates to find the elements the thread needs. A single
+//! register holds a uniform scalar or the thread's own row statistic. A full row holds consecutive columns of the
+//! product or a read-only tile. Keep the original instructions and their evaluation order.
+
+use std::iter::once;
+
+use ryft_core::{
+    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, ComparisonDirection,
+    DataType, ReductionKind, RegionRef, Typed,
+};
+use ryft_kernels::{KernelExtension, KernelOperation};
+use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
+use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::{arith, llvm, scf};
+use ryft_mlir::{Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
+
+use crate::kernels::gpu::Error;
+use crate::kernels::gpu::lowering::arrays::{element_bits, is_pointwise, one_bits, reduction_identity, splat};
+use crate::kernels::gpu::lowering::module::element_type;
+use crate::kernels::gpu::lowering::{KernelValue, Lowering, append, shape};
+
+/// Per-thread storage for the live part of the source region.
+pub(super) struct Rows {
+    /// Number of elements each thread needs per body atom. Zero skips the atom and one selects a scalar.
+    widths: Vec<usize>,
+
+    /// Output atom of the first product, supplied by a tensor memory load.
+    product: AtomId,
+
+    /// Atom holding the converted left-hand side input to the second product.
+    left: AtomId,
+
+    /// Scalar applied to this row of the running sum before the second product, if the loop rescales the sum.
+    factor: Option<AtomId>,
+
+    /// Body outputs that replace the row scalars together at the end of each iteration, in carry order.
+    updates: Vec<AtomId>,
+
+    /// Shared comparison whose bounds can let a warp skip the same predicate at several selections.
+    predicate: Option<AtomId>,
+
+    /// Estimated scalar work after unrolling reductions and repeating the predicate at each selection.
+    work: usize,
+}
+
+impl Rows {
+    /// Declines layouts that need a different row, an unstaged input or incompatible indexing of the same value.
+    pub(super) fn new<Extension: KernelExtension>(
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        columns: usize,
+        product: AtomId,
+        left: AtomId,
+        factor: Option<AtomId>,
+        carries: &[usize],
+        staged: &[AtomId],
+    ) -> Option<Self> {
+        let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().ok().cloned();
+        let dimensions = |id| array(id)?.static_dimensions();
+        if dimensions(product)? != [128, columns]
+            || dimensions(left)? != [128, columns]
+            || !matches!(array(left)?.data_type(), DataType::F16 | DataType::BF16)
+        {
+            return None;
+        }
+
+        let mut widths = vec![0; body.atoms().len()];
+        widths[left.index()] = columns;
+
+        let mut updates = Vec::with_capacity(carries.len());
+        for &position in carries {
+            let update = body.output_ids()[position];
+            if !matches!(dimensions(update)?.as_slice(), [128] | [128, 1]) {
+                return None;
+            }
+            updates.push(update);
+        }
+
+        for &output in updates.iter().chain(&factor) {
+            require_width(&mut widths, output, 1)?;
+        }
+
+        let mut work = 0usize;
+        let mut selections = vec![0usize; widths.len()];
+        let mut predicate = None;
+        for instruction in body.instructions().iter().rev() {
+            let [output] = instruction.outputs() else { continue };
+            let width = widths[output.index()];
+            if width == 0 || *output == product {
+                continue;
+            }
+
+            work = work.checked_add(width)?;
+
+            let inputs = instruction.inputs();
+            match instruction.operation() {
+                KernelOperation::TileLoad(_) if staged.contains(output) => {
+                    // The table entry is a scalar. Other staged inputs supply one contiguous row to every lane.
+                    if array(*output)?.element_count().ok()?? != width
+                        || width == 1 && array(*output)?.data_type() != DataType::U8
+                    {
+                        return None;
+                    }
+                }
+                KernelOperation::Portable(ArrayIrOperation::Dimension(_)) => {
+                    for &input in inputs {
+                        require_width(&mut widths, input, 1)?;
+                    }
+                }
+                KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => {
+                    require_width(&mut widths, inputs[0], 1)?;
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
+                    let shape = dimensions(*output)?;
+                    let local = match shape.as_slice() {
+                        [] => width == 1,
+                        [size] => *size == width || *size == 128 && width == 1,
+                        [1 | 128, size] => *size == width,
+                        _ => false,
+                    };
+
+                    if !local {
+                        return None;
+                    }
+
+                    match operation {
+                        ArrayOperation::Zero(_)
+                        | ArrayOperation::ZeroLike(_)
+                        | ArrayOperation::One(_)
+                        | ArrayOperation::OneLike(_)
+                        | ArrayOperation::FillLike(_)
+                        | ArrayOperation::Iota(_)
+                        | ArrayOperation::IotaLike(_) => {}
+                        ArrayOperation::Constant(constant) => {
+                            splat(constant.value())?;
+                        }
+                        ArrayOperation::Reshape(_) => require_width(&mut widths, inputs[0], width)?,
+                        ArrayOperation::Transpose(transpose) => {
+                            if shape.iter().filter(|&&size| size > 1).count() > 1
+                                && transpose.permutation().normalize(shape.len()).ok()? != [0, 1]
+                            {
+                                return None;
+                            }
+                            require_width(&mut widths, inputs[0], width)?;
+                        }
+                        ArrayOperation::Reduce(reduction)
+                            if reduction.axes() == [1] && width == 1 && dimensions(inputs[0])? == [128, columns] =>
+                        {
+                            require_width(&mut widths, inputs[0], columns)?;
+                            let passes = if reduction.kind() == ReductionKind::LogSumExp { 2 } else { 1 };
+                            work = work.checked_add(columns * passes)?;
+                        }
+                        ArrayOperation::Broadcast(_) | ArrayOperation::BroadcastLike(_) => {
+                            let axes = match operation {
+                                ArrayOperation::Broadcast(broadcast) => broadcast.output_axes(),
+                                ArrayOperation::BroadcastLike(broadcast) => broadcast.output_axes(),
+                                _ => unreachable!(),
+                            };
+                            let input = dimensions(inputs[0])?;
+
+                            if !axes.is_sorted() {
+                                return None;
+                            }
+
+                            let varies =
+                                input.last() == Some(&width) && axes.last().is_some_and(|axis| axis + 1 == shape.len());
+                            require_width(&mut widths, inputs[0], if varies { width } else { 1 })?;
+                        }
+                        _ if is_pointwise(operation) => {
+                            if width == columns && matches!(operation, ArrayOperation::Select(_)) {
+                                selections[inputs[0].index()] += 1;
+                            }
+
+                            if width == columns
+                                && selections[output.index()] > 1
+                                && let ArrayOperation::Compare(compare) = operation
+                                && !matches!(
+                                    compare.direction(),
+                                    ComparisonDirection::Equal | ComparisonDirection::NotEqual,
+                                )
+                                && array(inputs[0])?.data_type() == DataType::U32
+                            {
+                                predicate = Some(*output);
+                            }
+
+                            for &input in inputs {
+                                let varies = dimensions(input)?.last() == Some(&width);
+                                require_width(&mut widths, input, if varies { width } else { 1 })?;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+
+        for (position, input) in body.input_ids().iter().enumerate() {
+            if widths[input.index()] == 0 {
+                continue;
+            }
+
+            let valid = match body.atoms()[input.index()].r#type().as_ref() {
+                ArrayIrType::Array(array) => array.rank() == 0 || carries.contains(&position),
+                ArrayIrType::Dimension(_) => true,
+                ArrayIrType::Reference(_) => false,
+            };
+
+            if !valid || widths[input.index()] != 1 {
+                return None;
+            }
+        }
+
+        for (atom, &width) in body.atoms().iter().zip(&widths) {
+            if width != 0
+                && let Some(ArrayIrValue::Array(value)) = atom.as_constant()
+            {
+                splat(value)?;
+            }
+        }
+
+        // Bound the cost of materializing the predicate separately at each selection.
+        if let Some(predicate) = predicate {
+            work = work.checked_mul(selections[predicate.index()])?;
+        }
+
+        (widths[product.index()] == columns).then_some(Self { widths, product, left, factor, updates, predicate, work })
+    }
+
+    /// Charges each scalar evaluation, including the unrolled steps of a row reduction.
+    pub(super) fn work(&self) -> usize {
+        self.work
+    }
+
+    /// Both selection inputs come from the enclosing block. Omit the predicate and its producers unless another output
+    /// still reads them. All remaining readers keep their original column indices.
+    fn direct_widths<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        predicate: AtomId,
+    ) -> Vec<usize> {
+        let mut widths = vec![0; self.widths.len()];
+        for &root in once(&self.left).chain(&self.factor).chain(&self.updates) {
+            widths[root.index()] = self.widths[root.index()];
+        }
+
+        for instruction in body.instructions().iter().rev() {
+            let [output] = instruction.outputs() else { continue };
+            if widths[output.index()] == 0 || *output == self.product {
+                continue;
+            }
+
+            let inputs = instruction.inputs();
+            let selected = matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Select(_))),
+            ) && inputs[0] == predicate;
+
+            for id in if selected { &inputs[1..] } else { inputs } {
+                widths[id.index()] = self.widths[id.index()];
+            }
+        }
+
+        widths
+    }
+}
+
+impl<'c, 't> Lowering<'c, 't> {
+    /// Shares the row arithmetic between both paths of a selection. Only the predicate needs a separate block.
+    /// The caller publishes the converted input and replaces the loop state only after all readers have finished.
+    pub(super) fn compute_rows<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        inputs: &[(AtomId, KernelValue<'c, 't>)],
+    ) -> Result<(KernelValue<'c, 't>, Option<KernelValue<'c, 't>>, Vec<KernelValue<'c, 't>>), Error> {
+        let all = self.all_columns(block, body, rows, inputs)?;
+        let mut values = vec![Vec::new(); rows.widths.len()];
+        let direct = rows.predicate.zip(all).map(|(predicate, _)| rows.direct_widths(body, predicate));
+        let widths = direct.as_deref().unwrap_or(&rows.widths);
+
+        self.evaluate_rows(block, body, rows, inputs, widths, &mut values, all)?;
+
+        let location = self.location;
+        let array = body.atoms()[rows.left.index()].r#type().as_array_type().unwrap().clone();
+        let left = &values[rows.left.index()];
+        let element = element_type(self.mlir_context, array.data_type())?;
+        let dimensions = [VectorTypeDimension::Fixed(left.len())];
+        let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
+
+        let mut result = append(block, llvm::undef(vector, location)?)?;
+        for (column, &value) in left.iter().enumerate() {
+            let index = self.integer(block, 32, column as u64)?;
+            result = append(block, llvm::insert_element(result, value, index, vector.as_ref(), location)?)?;
+        }
+
+        let factor = rows.factor.map(|id| values[id.index()][0]);
+        let updates = rows.updates.iter().map(|id| values[id.index()][0]).collect();
+
+        Ok((result, factor, updates))
+    }
+
+    /// Proves a repeated comparison true for a whole warp. For example, `max(x) < min(y)` implies `x < y` in every
+    /// column. If the intervals overlap, evaluate the original predicate at every column.
+    fn all_columns<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        inputs: &[(AtomId, KernelValue<'c, 't>)],
+    ) -> Result<Option<KernelValue<'c, 't>>, Error> {
+        let Some(predicate) = rows.predicate else { return Ok(None) };
+        let location = self.location;
+        let word = self.mlir_context.signless_integer_type(32);
+
+        let data_type =
+            |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().ok().map(|array| array.data_type());
+
+        let zero = self.integer(block, 32, 0)?;
+        let maximum = self.integer(block, 32, u64::from(u32::MAX))?;
+
+        let mut bounds = vec![None; rows.widths.len()];
+        let mut sufficient = vec![None; rows.widths.len()];
+        for &(id, input) in inputs {
+            let width = rows.widths[id.index()];
+            if width == 1 {
+                bounds[id.index()] = Some((input, input));
+            } else if width > 1 && width.is_multiple_of(32) && data_type(id) == Some(DataType::U32) {
+                bounds[id.index()] = Some(self.shared_row_bounds(block, input, width, zero, maximum)?);
+            }
+        }
+
+        for (index, atom) in body.atoms().iter().enumerate() {
+            if rows.widths[index] != 0
+                && let Some(ArrayIrValue::Array(value)) = atom.as_constant()
+            {
+                let value = self.literal(block, value.r#type().data_type(), splat(value).unwrap())?;
+                bounds[index] = Some((value, value));
+            }
+        }
+
+        for instruction in body.instructions() {
+            let [output] = instruction.outputs() else { continue };
+            let width = rows.widths[output.index()];
+            if width == 0 {
+                continue;
+            }
+
+            let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else {
+                continue;
+            };
+
+            let inputs = instruction.inputs();
+            let input = |index: usize| bounds[inputs[index].index()];
+
+            if let ArrayOperation::Compare(compare) = operation
+                && data_type(inputs[0]) == Some(DataType::U32)
+                && let (Some((low, high)), Some((other_low, other_high))) = (input(0), input(1))
+            {
+                let pair = match compare.direction() {
+                    ComparisonDirection::LessThan | ComparisonDirection::LessThanOrEqual => [high, other_low],
+                    ComparisonDirection::GreaterThan | ComparisonDirection::GreaterThanOrEqual => [low, other_high],
+                    ComparisonDirection::Equal | ComparisonDirection::NotEqual => continue,
+                };
+
+                let condition = self.scalar(block, operation, DataType::U32, DataType::Boolean, &pair)?;
+
+                if *output == predicate {
+                    let vote = self.integer_intrinsic(block, "llvm.nvvm.vote.all.sync", &[maximum, condition], 1)?;
+                    return Ok(Some(vote));
+                }
+
+                sufficient[output.index()] = Some(condition);
+
+                continue;
+            }
+
+            if matches!(
+                operation,
+                ArrayOperation::Reshape(_) | ArrayOperation::Broadcast(_) | ArrayOperation::BroadcastLike(_),
+            ) {
+                bounds[output.index()] = input(0);
+                continue;
+            }
+
+            if data_type(*output) != Some(DataType::U32) {
+                continue;
+            }
+
+            let result = match operation {
+                ArrayOperation::Iota(_) | ArrayOperation::IotaLike(_) => {
+                    let axis = match operation {
+                        ArrayOperation::Iota(iota) => iota.dimension(),
+                        ArrayOperation::IotaLike(iota) => iota.dimension(),
+                        _ => unreachable!(),
+                    };
+
+                    let dimensions = shape(body.atoms()[output.index()].r#type().as_array_type().unwrap())?;
+                    if dimensions[axis] == 1 {
+                        Some((zero, zero))
+                    } else if width > 1 && axis == dimensions.len() - 1 {
+                        Some((zero, self.integer(block, 32, (width - 1) as u64)?))
+                    } else {
+                        let row = append(block, arith::index_castui(self.thread, word, location)?)?;
+                        Some((row, row))
+                    }
+                }
+                ArrayOperation::Select(_)
+                    if width > 1
+                        && let (Some(condition), Some((low, high))) = (sufficient[inputs[0].index()], input(1)) =>
+                {
+                    let lower = append(block, arith::select(condition, low, zero, location)?)?;
+                    let upper = append(block, arith::select(condition, high, maximum, location)?)?;
+                    Some((lower, upper))
+                }
+                ArrayOperation::Add(_)
+                    if width > 1
+                        && let (Some((low, high)), Some((other_low, other_high))) = (input(0), input(1)) =>
+                {
+                    // Unsigned addition is monotone only when the upper endpoints add without wrapping.
+                    let lower = append(block, arith::addi(low, other_low, location)?)?;
+                    let upper = append(block, arith::addi(high, other_high, location)?)?;
+                    let overflow = append(
+                        block,
+                        arith::cmpi(upper, high, IntegerComparisonPredicate::UnsignedLessThan, location)?,
+                    )?;
+                    let lower = append(block, arith::select(overflow, zero, lower, location)?)?;
+                    let upper = append(block, arith::select(overflow, maximum, upper, location)?)?;
+                    Some((lower, upper))
+                }
+                _ if width == 1 && is_pointwise(operation) => {
+                    let Some(arguments) = inputs
+                        .iter()
+                        .map(|id| {
+                            let (low, high) = bounds[id.index()]?;
+                            (low == high).then_some(low)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    let value =
+                        self.scalar(block, operation, data_type(inputs[0]).unwrap(), DataType::U32, &arguments)?;
+                    Some((value, value))
+                }
+                _ => None,
+            };
+
+            bounds[output.index()] = result;
+        }
+
+        Ok(None)
+    }
+
+    /// Splits a staged row across the warp. Every lane would otherwise read this same row in its entirety.
+    fn shared_row_bounds(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        input: KernelValue<'c, 't>,
+        width: usize,
+        zero: KernelValue<'c, 't>,
+        maximum: KernelValue<'c, 't>,
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+        let location = self.location;
+        let word = self.mlir_context.signless_integer_type(32);
+        let thread = append(block, arith::index_castui(self.thread, word, location)?)?;
+        let mask = self.integer(block, 32, 31)?;
+        let lane = append(block, arith::andi(thread, mask, location)?)?;
+        let stride = self.integer(block, 32, 4)?;
+        let offset = append(block, arith::muli(lane, stride, location)?)?;
+        let base = append(block, arith::addi(input, offset, location)?)?;
+
+        let mut lower = maximum;
+        let mut upper = zero;
+        for start in (0..width).step_by(32) {
+            let address = self.add_offset(block, base, start * 4)?;
+            let pointer = self.shared_pointer_at(block, address)?;
+            let value = append(block, llvm::load(pointer, word, Some(4), false, location)?)?;
+            lower = append(block, arith::minui(lower, value, location)?)?;
+            upper = append(block, arith::maxui(upper, value, location)?)?;
+        }
+
+        let lower = self.integer_intrinsic(block, "llvm.nvvm.redux.sync.umin", &[lower, maximum], 32)?;
+        let upper = self.integer_intrinsic(block, "llvm.nvvm.redux.sync.umax", &[upper, maximum], 32)?;
+
+        Ok((lower, upper))
+    }
+
+    /// Emits the instructions with non-zero widths in source order. A selection can reuse the enclosing values and
+    /// evaluate just its predicate and selected elements in a fallback block. That block receives no further guard.
+    fn evaluate_rows<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        captures: &[(AtomId, KernelValue<'c, 't>)],
+        widths: &[usize],
+        values: &mut [Vec<KernelValue<'c, 't>>],
+        all: Option<KernelValue<'c, 't>>,
+    ) -> Result<(), Error> {
+        let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().clone();
+
+        let location = self.location;
+        for &(id, input) in captures {
+            let width = widths[id.index()];
+            if width == 0 {
+                continue;
+            }
+
+            if width == 1 {
+                values[id.index()].push(input);
+                continue;
+            }
+
+            let data_type = array(id).data_type();
+            let element = element_type(self.mlir_context, data_type)?;
+            let row = if id == rows.product {
+                input
+            } else {
+                let pointer = self.shared_pointer_at(block, input)?;
+                let dimensions = [VectorTypeDimension::Fixed(width)];
+                let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
+                append(block, llvm::load(pointer, vector, Some(16), false, location)?)?
+            };
+
+            values[id.index()].reserve(width);
+
+            for position in 0..width {
+                let index = self.integer(block, 32, position as u64)?;
+                values[id.index()].push(append(block, llvm::extract_element(row, index, element, location)?)?);
+            }
+        }
+
+        for (index, atom) in body.atoms().iter().enumerate() {
+            let width = widths[index];
+            if width == 0 {
+                continue;
+            }
+
+            if let Some(constant) = atom.as_constant() {
+                let value = match constant {
+                    ArrayIrValue::Array(value) => {
+                        self.literal(block, value.r#type().data_type(), splat(value).unwrap())?
+                    }
+                    ArrayIrValue::Dimension(value) => self.index(block, value.extent())?,
+                    ArrayIrValue::Reference(_) => unreachable!(),
+                };
+
+                values[index] = vec![value; width];
+            }
+        }
+
+        for instruction in body.instructions() {
+            let [output] = instruction.outputs() else { continue };
+            let width = widths[output.index()];
+            if width == 0 || *output == rows.product {
+                continue;
+            }
+
+            let inputs = instruction.inputs();
+            let input = |index: usize| &values[inputs[index].index()];
+
+            values[output.index()] = match instruction.operation() {
+                KernelOperation::TileLoad(_) => continue,
+                KernelOperation::Portable(ArrayIrOperation::Dimension(operation)) => {
+                    let arguments = inputs.iter().map(|id| values[id.index()][0]).collect::<Vec<_>>();
+                    vec![self.dimension(block, operation, &arguments)?]
+                }
+                KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => {
+                    let integer = self.mlir_context.signless_integer_type(64);
+                    vec![append(block, arith::index_cast(input(0)[0], integer, location)?)?]
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
+                    let data_type = array(*output).data_type();
+                    match operation {
+                        ArrayOperation::Zero(_) | ArrayOperation::ZeroLike(_) => {
+                            vec![self.literal(block, data_type, 0)?; width]
+                        }
+                        ArrayOperation::One(_) | ArrayOperation::OneLike(_) => {
+                            vec![self.literal(block, data_type, one_bits(data_type))?; width]
+                        }
+                        ArrayOperation::Constant(constant) => {
+                            vec![self.literal(block, data_type, splat(constant.value()).unwrap())?; width]
+                        }
+                        ArrayOperation::FillLike(fill) => {
+                            let bits = element_bits(&fill.value().logical_bytes());
+                            vec![self.literal(block, data_type, bits)?; width]
+                        }
+                        ArrayOperation::Iota(_) | ArrayOperation::IotaLike(_) => {
+                            let axis = match operation {
+                                ArrayOperation::Iota(iota) => iota.dimension(),
+                                ArrayOperation::IotaLike(iota) => iota.dimension(),
+                                _ => unreachable!(),
+                            };
+
+                            let dimensions = shape(&array(*output))?;
+                            if width > 1 && axis == dimensions.len() - 1 {
+                                let mut row = Vec::with_capacity(width);
+                                for column in 0..width {
+                                    let coordinate = self.index(block, column)?;
+                                    row.push(self.iota(block, coordinate, data_type)?);
+                                }
+                                row
+                            } else {
+                                let coordinate =
+                                    if dimensions[axis] == 1 { self.index(block, 0)? } else { self.thread };
+                                vec![self.iota(block, coordinate, data_type)?; width]
+                            }
+                        }
+                        ArrayOperation::Select(_)
+                            if Some(inputs[0]) == rows.predicate
+                                && let Some(all) = all =>
+                        {
+                            // Keep the predicate local to the fallback. Retaining a wide row of booleans across other
+                            // operations would keep those registers live even on the direct path.
+                            let mut direct =
+                                self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                            let selected = broadcast(input(1), width);
+
+                            direct.append_operation(scf::r#yield(&selected, location)?)?;
+
+                            let mut fallback =
+                                self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                            let mut needed =
+                                rows.widths.iter().zip(widths).map(|(&all, &direct)| all - direct).collect::<Vec<_>>();
+                            needed[output.index()] = width;
+                            let mut local = values.to_vec();
+
+                            self.evaluate_rows(&mut fallback, body, rows, captures, &needed, &mut local, None)?;
+
+                            fallback.append_operation(scf::r#yield(&local[output.index()], location)?)?;
+
+                            let types = vec![selected[0].r#type()?; width];
+                            let branch = block.append_operation(scf::r#if(
+                                all,
+                                &types,
+                                direct.try_into()?,
+                                Some(fallback.try_into()?),
+                                location,
+                            )?)?;
+
+                            (0..width)
+                                .map(|index| Ok(branch.result(index)?.as_ref()))
+                                .collect::<Result<Vec<_>, Error>>()?
+                        }
+                        ArrayOperation::Reshape(_)
+                        | ArrayOperation::Transpose(_)
+                        | ArrayOperation::Broadcast(_)
+                        | ArrayOperation::BroadcastLike(_) => broadcast(input(0), width),
+                        ArrayOperation::Reduce(reduction) => {
+                            vec![self.reduce_row(block, reduction.kind(), data_type, input(0))?]
+                        }
+                        _ => {
+                            let source = array(inputs[0]).data_type();
+                            let guard = if Some(*output) == rows.predicate
+                                && let ArrayOperation::Compare(compare) = operation
+                            {
+                                comparison_guard(body, inputs[0], compare.direction())
+                            } else {
+                                None
+                            };
+
+                            let first = guard.map_or(inputs[0], |(_, value)| value);
+
+                            let mut row = Vec::with_capacity(width);
+                            let mut elements = Vec::with_capacity(inputs.len());
+                            for column in 0..width {
+                                let element = |id: AtomId| {
+                                    let row = &values[id.index()];
+                                    row[if row.len() == 1 { 0 } else { column }]
+                                };
+
+                                elements.clear();
+                                elements.push(element(first));
+                                elements.extend(inputs[1..].iter().copied().map(element));
+
+                                let mut result = self.scalar(block, operation, source, data_type, &elements)?;
+                                if let Some((condition, _)) = guard {
+                                    result = append(block, arith::andi(element(condition), result, location)?)?;
+                                }
+
+                                row.push(result);
+                            }
+
+                            row
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+
+        Ok(())
+    }
+
+    /// Use exactly the scalar carry order of the ordinary lowering, including its initial identity.
+    fn reduce_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        kind: ReductionKind,
+        data_type: DataType,
+        row: &[KernelValue<'c, 't>],
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let shift = if kind == ReductionKind::LogSumExp {
+            let maximum = self.reduce_row(block, ReductionKind::Max, data_type, row)?;
+            Some(self.reduction_shift(block, data_type, maximum)?)
+        } else {
+            None
+        };
+
+        let mut result = self.literal(block, data_type, reduction_identity(kind, data_type))?;
+        for &element in row {
+            result = self.combine(block, kind, data_type, shift, result, element)?;
+        }
+
+        self.reduction_result(block, kind, data_type, row.len(), shift, result)
+    }
+}
+
+/// Splits `select(p, x, MAX) < y` into `p && x < y` for unsigned values. The dual uses zero and `>`.
+/// A non-strict comparison can still succeed at the endpoint.
+fn comparison_guard<Extension: KernelExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    input: AtomId,
+    direction: ComparisonDirection,
+) -> Option<(AtomId, AtomId)> {
+    let endpoint = match direction {
+        ComparisonDirection::LessThan => u64::from(u32::MAX),
+        ComparisonDirection::GreaterThan => 0,
+        _ => return None,
+    };
+    let instruction = body.instructions().iter().find(|instruction| instruction.outputs() == [input])?;
+    let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Select(_))) = instruction.operation() else {
+        return None;
+    };
+    let [predicate, value, other] = instruction.inputs() else { unreachable!() };
+    let ArrayIrValue::Array(constant) = body.atoms()[other.index()].as_constant()? else { return None };
+    (constant.r#type().data_type() == DataType::U32 && splat(constant)? == endpoint).then_some((*predicate, *value))
+}
+
+/// A view or selection can expand a row scalar without changing the column indices of an existing row.
+fn broadcast<'c, 't>(input: &[KernelValue<'c, 't>], width: usize) -> Vec<KernelValue<'c, 't>> {
+    if input.len() == 1 { vec![input[0]; width] } else { input.to_vec() }
+}
+
+/// Every reader must agree on whether an index selects a row or a column, even for square matrices.
+fn require_width(widths: &mut [usize], input: AtomId, width: usize) -> Option<()> {
+    let current = &mut widths[input.index()];
+    if *current != 0 && *current != width {
+        return None;
+    }
+    *current = width;
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::ArrayType;
+    use ryft_kernels::KernelDefinition;
+    use ryft_macros::kernel;
+    use ryft_mlir::{Block, Context, Operation, Value};
+
+    use crate::kernels::gpu::lowering::tests::{integer_constant, lowering, producer};
+
+    use super::*;
+
+    /// A square product lets the same shapes express both local row operations and operations that exchange rows.
+    #[kernel(crate = "ryft_kernels")]
+    fn subtract_sum<const TRANSPOSE: usize>(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] right: &Array,
+        #[output(data_type = BF16, shape = [128, 128])] output: &mut Array,
+    ) {
+        let product = left.load().dot::<f32>(right.load());
+        #[specialize]
+        let matrix = if TRANSPOSE == 1 { product.transpose([1, 0]) } else { product };
+        let total = matrix.sum_keep_dims([1]);
+        output.store((matrix - total) as bf16);
+    }
+
+    /// Keep the subtracted sum as a second output to check reuse of the reduction.
+    fn plan(definition: &KernelDefinition) -> Option<Rows> {
+        let body = definition.body().entry_region_ref();
+        let [_, _, product, .., difference, conversion, _] = body.instructions() else { unreachable!() };
+        let factor = difference.inputs()[1];
+        Rows::new(body, 128, product.outputs()[0], conversion.outputs()[0], Some(factor), &[], &[])
+    }
+
+    #[test]
+    fn test_rows_new() {
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 128]);
+        let rows = plan(&subtract_sum::definition::<0>(&left, &right).unwrap()).unwrap();
+        assert_eq!(rows.widths[rows.product.index()], 128);
+        assert_eq!(rows.widths[rows.factor.unwrap().index()], 1);
+        assert!(plan(&subtract_sum::definition::<1>(&left, &right).unwrap()).is_none());
+    }
+
+    #[test]
+    fn test_lowering_compute_rows() {
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 128]);
+        let definition = subtract_sum::definition::<0>(&left, &right).unwrap();
+        let rows = plan(&definition).unwrap();
+
+        let context = Context::new();
+        let location = context.unknown_location();
+        let index = context.index_type().as_ref();
+        let dimensions = [VectorTypeDimension::Fixed(128)];
+        let vector = context.vector_type(context.float32_type(), &dimensions, location).unwrap();
+        let mut block = context.block(&[(index, location), (index, location), (vector.as_ref(), location)]);
+        let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+        let input = block.argument(2).unwrap().as_ref();
+        let body = definition.body().entry_region_ref();
+        let (result, factor, _) = lowering.compute_rows(&mut block, body, &rows, &[(rows.product, input)]).unwrap();
+
+        let converted = producer(producer(result).operand_value(1).unwrap());
+        assert_eq!(converted.name().as_str(), Ok("arith.truncf"));
+        let difference = producer(converted.operand_value(0).unwrap());
+        assert_eq!(difference.name().as_str(), Ok("arith.subf"));
+        assert_eq!(difference.operand_value(1).unwrap(), factor.unwrap());
+
+        // Follow the carried value back to the identity. A tree reduction would round different partial sums.
+        let mut total = factor.unwrap();
+        for column in (0..128).rev() {
+            let addition = producer(total);
+            assert_eq!(addition.name().as_str(), Ok("arith.addf"));
+            let value = producer(addition.operand_value(1).unwrap());
+            assert_eq!(value.operand_value(0).unwrap(), input);
+            assert_eq!(integer_constant(value.operand_value(1).unwrap()), column);
+            total = addition.operand_value(0).unwrap();
+        }
+        assert_eq!(integer_constant(producer(total).operand_value(0).unwrap()), 0);
+    }
+
+    #[test]
+    fn test_lowering_all_columns_wrapping_addition() {
+        /// Uses the same column mask before and after a row reduction. The column indices wrap halfway through the row.
+        #[kernel(crate = "ryft_kernels")]
+        fn select_columns(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = BF16, shape = [128, 32])] output: &mut Array,
+        ) {
+            let product = left.load().dot::<f32>(right.load());
+            let columns = (iota::<u32>(32) + 4_294_967_280u32).broadcast([128, 32], [1]);
+            let keep = columns < 20u32;
+            let sum = select(keep, product, 0.0).sum_keep_dims([1]);
+            output.store(select(keep, product - sum, 0.0) as bf16);
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 32]);
+        let definition = select_columns::definition(&left, &right).unwrap();
+        let body = definition.body().entry_region_ref();
+        let [_, _, product, .., conversion, _] = body.instructions() else { unreachable!() };
+        let rows = Rows::new(body, 32, product.outputs()[0], conversion.outputs()[0], None, &[], &[]).unwrap();
+        let predicate = rows.predicate.unwrap();
+        assert_eq!(rows.direct_widths(body, predicate)[predicate.index()], 0);
+
+        let context = Context::new();
+        let location = context.unknown_location();
+        let index = context.index_type().as_ref();
+        let mut block = context.block(&[(index, location), (index, location)]);
+        let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+        let vote = lowering.all_columns(&mut block, body, &rows, &[]).unwrap().unwrap();
+        let compare = producer(producer(vote).operand_value(1).unwrap());
+        let upper = producer(compare.operand_value(0).unwrap());
+
+        // The last column wraps to 15. Using it as the maximum would incorrectly select every column.
+        assert_eq!(upper.name().as_str(), Ok("arith.select"));
+        assert_eq!(integer_constant(upper.operand_value(1).unwrap()), -1);
+        let overflow = producer(upper.operand_value(0).unwrap());
+        assert_eq!(
+            overflow.integer_attribute("predicate").unwrap().signless_value(),
+            IntegerComparisonPredicate::UnsignedLessThan as i64,
+        );
+        assert_eq!(overflow.operand_value(0).unwrap(), upper.operand_value(2).unwrap());
+        assert_eq!(integer_constant(overflow.operand_value(1).unwrap()), 31);
+    }
+
+    #[test]
+    fn test_comparison_guard() {
+        /// Replaces rejected columns with each endpoint of the unsigned range.
+        #[kernel(crate = "ryft_kernels")]
+        fn endpoints(#[output(data_type = U32, shape = [32])] output: &mut Array) {
+            let columns = iota::<u32>(32);
+            let keep = columns < 16u32;
+            let high = select(keep, columns, 4_294_967_295u32);
+            let low = select(keep, columns, 0u32);
+            output.store(high + low);
+        }
+
+        let definition = endpoints::definition().unwrap();
+        let body = definition.body().entry_region_ref();
+        let [columns, keep, high, low, ..] = body.instructions() else { unreachable!() };
+        let guard = Some((keep.outputs()[0], columns.outputs()[0]));
+        let high = high.outputs()[0];
+        let low = low.outputs()[0];
+        assert_eq!(comparison_guard(body, high, ComparisonDirection::LessThan), guard);
+        assert_eq!(comparison_guard(body, low, ComparisonDirection::GreaterThan), guard);
+        assert_eq!(comparison_guard(body, high, ComparisonDirection::LessThanOrEqual), None);
+        assert_eq!(comparison_guard(body, low, ComparisonDirection::GreaterThanOrEqual), None);
+        assert_eq!(comparison_guard(body, low, ComparisonDirection::LessThan), None);
+    }
+}

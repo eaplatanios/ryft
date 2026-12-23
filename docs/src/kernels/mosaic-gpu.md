@@ -130,7 +130,22 @@ own workload. Two-block clusters require 128 threads per block.
 
 ### Reusing Tensor Memory in a Loop
 
-A call to `tmem_matmul` in a bounded loop starts a fresh product each iteration. To accumulate across iterations,
+With `Mma::Tmem`, the compiler can keep a portable loop's unscaled sum and an invariant left-hand side input in tensor
+memory. This also works when another product computes the weights for the sum, provided both products have room for
+their live inputs and results. A predicate that reads the sum requires the compiler to publish it each iteration.
+
+To overlap two dependent products, use 192 threads per block and request at least two pipeline stages. For example,
+multiply a fixed matrix by a tile, subtract the mean of each row, convert to `BF16` and multiply by another tile. Add
+the second product to a running sum. Each row can also multiply its previous sum by a scalar before the addition. Both
+tiles must have a layout that the matrix instructions can read directly from shared memory.
+
+Call `report.require_applied("product_pipeline")?` on the result of `Compiler::report` to check that the compiler paired
+the products. The block alternates between two sets of tensor memory columns for the first product. This lets the next
+product start while the computation warps finish the current rows. Each thread reduces its row in the original order.
+A reduction across rows or a second reader of the old sum prevents pairing. The compiler then considers the usual
+placements, including splitting the output channels across blocks.
+
+A call to `tmem_matmul` in a bounded loop starts a fresh product each iteration. To control the allocations yourself,
 use [`KernelDefinition::trace`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.trace) and stage the
 [tensor memory operations](../api/ryft_mosaic/kernels/gpu/tmem/enum.TmemOperation.html) explicitly.
 
@@ -157,9 +172,10 @@ two iterations ahead, waits for the current tile and computes the product. All r
 reuse that slot. Each copy checks the actual trip count before computing its source address. A limit of one reads just
 the first tile, and a limit of zero reads none.
 
-Inspect `Compiler::report` to see which loads use `cp.async`. If a tile depends on the accumulator, the compiler reports
-the source location and loads it in its original iteration. Set the stage count to one to disable prefetching across
-iterations.
+Inspect `Compiler::report` to see which loads use `cp.async` or `cp.async.bulk`. For large contiguous tiles the compiler
+can reserve a completion barrier per stage and issue each copy from one thread. If a tile depends on the accumulator,
+the compiler reports the source location and loads it in its original iteration. Set the stage count to one to disable
+prefetching across iterations.
 
 ## Running on a GPU
 

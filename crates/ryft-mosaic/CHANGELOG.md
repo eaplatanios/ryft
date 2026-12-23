@@ -22,6 +22,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added direct matrix reads of tiles packed in 8 × 8 cells, including transposed tiles.
 - Added `Mma::Tmem` for portable matrix products with `F32` accumulation. The compiler reports where it places the
   left-hand side input and how it splits the output channels to fit the memory budget.
+- Added `cp.async.bulk` for large contiguous tiles in pipelined loops. The compiler report identifies these loads.
+- Added pipelining for pairs of dependent `Mma::Tmem` products. A 192-thread block can keep a rescaled sum in tensor
+  memory while overlapping copies, matrix products and independent row operations.
+
+### Changed
+
+- Portable loops can retain an invariant input and a running sum in tensor memory across products. Independent array
+  calculations can overlap a product, and uniform scalars can stay in registers.
+- Reduced shared memory use for row reductions and final stores that normalize rows or convert the element type.
 
 ## [0.0.1] - 2026-12-21
 

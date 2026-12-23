@@ -2,7 +2,7 @@
 //!
 //! The compiler checks the operations, launch dimensions, native buffer layout and source compilation limits of a
 //! [`VerifiedKernel`]. Each materialized array has one [`ValueId`] that owns its storage. A region borrows its inputs,
-//! except when a loop needs to preserve a forwarded value across simultaneous updates. Uniform indices, deferred
+//! except when a loop needs to preserve a forwarded value across simultaneous updates. Uniform scalars, deferred
 //! expressions and exclusive updates of an accumulator avoid extra allocations.
 //!
 //! Matrix products can read complete parameter windows directly or prefetch them into shared slots. A completed
@@ -120,6 +120,9 @@ impl Plan {
             storage_slots: Vec::new(),
             counted_loops: HashMap::new(),
             pipelines: HashMap::new(),
+            paired: None,
+            product_fallback: None,
+            pipeline_barriers: None,
             pipeline_loads: HashMap::new(),
             accumulators: HashMap::new(),
             buffer_types,
@@ -151,6 +154,19 @@ impl Plan {
         plan.instruction_scratch.retain(|(id, _)| !plan.matrix.transports.contains_key(id));
 
         let maximum = schedule.maximum_scratch_bytes().unwrap_or(usize::MAX).min(target.maximum_shared_memory_bytes());
+        if plan.specialized(target)
+            && target.blocks_per_cluster() == 1
+            && options.mma() == Some(Mma::Tmem)
+            && let Some(stages) = schedule.pipeline_stages()
+            && stages.get() > 1
+            && plan.plan_product_pipeline(kernel, stages.get(), maximum)?
+        {
+            if !options.tma() && copy_depth(schedule) > MAXIMUM_COPY_GROUPS {
+                return Err(Error::CopyDepth);
+            }
+            return Ok(plan);
+        }
+
         let mut storage = plan.shared_storage(&reusable);
         loop {
             let scratch =
@@ -181,12 +197,43 @@ impl Plan {
             };
         }
 
+        // Choose bulk transfers after splitting so extra barriers cannot force a smaller tile or prevent a launch.
+        // Each loop can reuse the barriers once the preceding loop drains.
+        let stages = plan
+            .pipelines
+            .values()
+            .filter(|pipeline| pipeline.bulk_bytes(target.threads_per_block()).is_some())
+            .map(|pipeline| pipeline.stages())
+            .max();
+        if let Some(stages) = stages {
+            let mut buffers = plan.shared_memory.buffers.clone();
+            buffers.push((ArrayType::new_static(DataType::U64, [stages]), 16));
+            match SharedMemory::new(buffers, maximum) {
+                Ok(layout) => {
+                    plan.pipeline_barriers = Some(plan.shared_memory.buffers.len());
+                    plan.shared_memory = layout;
+                }
+                Err(Error::SharedMemory { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        plan.matrix.placement.plan_residency(kernel, plan.channel_groups)?;
+
         Ok(plan)
     }
 
     /// Returns the deepest copy pipeline used by this kernel, or zero for ordinary loops.
     pub(crate) fn pipeline_stages(&self) -> usize {
+        if let Some(pipeline) = &self.paired {
+            return pipeline.stages();
+        }
         self.pipelines.values().map(|pipeline| pipeline.stages()).max().unwrap_or(0)
+    }
+
+    /// Returns whether the launch overlaps two dependent products with independent row operations.
+    pub(crate) fn pairs_products(&self) -> bool {
+        self.paired.is_some()
     }
 
     /// Returns whether this launch uses separate computation, matrix and copy warps.
@@ -197,6 +244,18 @@ impl Plan {
     /// Returns the decision for a loop tile load when the caller requested lookahead.
     pub(crate) fn pipelines_load(&self, id: InstructionId) -> Option<bool> {
         self.pipeline_loads.get(&id).copied()
+    }
+
+    /// Returns the native instruction family for a prefetched tile.
+    pub(crate) fn pipeline_copy(&self, id: InstructionId, target: &Target) -> &'static str {
+        if self.paired.is_some()
+            || self.pipeline_barriers.is_some()
+                && self.pipelines[&id.region()].bulk_bytes(target.threads_per_block()).is_some()
+        {
+            "cp.async.bulk"
+        } else {
+            "cp.async"
+        }
     }
 
     /// Returns the snapshots that use copy groups even when TMA handles explicit copies.
@@ -426,8 +485,8 @@ impl Plan {
             let predicate = exclusive.is_some() && !loop_bodies[region_index];
             let updates = loop_bodies[region_index] && uses[region_index] == 1;
             let mut depths = deferred_depths(region, options);
-            let indices = uniform_indices(region, induction, &self.counted_loops);
-            let mut skip_storage = omitted_storage(kernel, region, loop_bodies[region_index], &indices);
+            let scalars = uniform_scalars(region, induction, self.pipelines.get(&region.id()), &self.counted_loops);
+            let mut skip_storage = omitted_storage(kernel, region, loop_bodies[region_index], &scalars);
             let plan_tiles = self.uses_tmem && target.blocks_per_cluster() == 1;
             if updates || plan_tiles {
                 let mut counts = atom_use_counts(region);
@@ -437,6 +496,7 @@ impl Plan {
                 }
                 if plan_tiles {
                     tiles::plan_tiles(region, &counts, &mut self.matrix, &mut depths);
+                    defer_reductions(region, &counts, &self.accumulators, &mut depths);
                 }
                 if updates {
                     self.matrix.reuse_results(region, &mut counts, &depths, &self.accumulators);
@@ -448,7 +508,7 @@ impl Plan {
                     region,
                     target,
                     &self.matrix,
-                    &indices,
+                    &scalars,
                     &depths,
                     &mut self.storage,
                     &mut self.instruction_scratch,
@@ -479,7 +539,7 @@ impl Plan {
                     if !predicate
                         && !skip_storage[atom_index]
                         && depths[atom_index] == 0
-                        && !indices[atom_index]
+                        && !scalars[atom_index]
                         && !self.accumulators.contains_key(&id)
                     {
                         self.storage.push((id, r#type.clone()));
@@ -664,11 +724,6 @@ pub(super) fn overlaps_tensor_memory<Extension: KernelExtension + Into<GpuOperat
         && tmem_operation(commit) == Some(TmemOperation::Commit)
         && tmem_operation(wait) == Some(TmemOperation::Wait)
         && commit.inputs() == wait.inputs()
-}
-
-/// Returns whether a literal has one of the scalar types used for uniform indices.
-pub(super) fn index_literal(value: &Array) -> bool {
-    matches!(value.r#type().data_type(), DataType::I64 | DataType::U32) && value.r#type().rank() == 0
 }
 
 /// Returns the flat element count after checking the native layout and index limits without constructing MLIR.
@@ -995,12 +1050,12 @@ pub(super) fn atom_use_counts<Extension: KernelExtension>(
     counts
 }
 
-/// Marks the arrays that borrow storage from the caller and the unused swap results that lower to stores.
+/// Marks arrays that borrow storage from the caller or can be computed directly at a store.
 fn omitted_storage<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     loop_body: bool,
-    indices: &[bool],
+    scalars: &[bool],
 ) -> Vec<bool> {
     // Region inputs borrow the caller's storage. A loop body needs a snapshot only when it forwards an old input
     // into another position. Multiple consumers of that input share the same snapshot.
@@ -1028,11 +1083,11 @@ fn omitted_storage<Extension: KernelExtension>(
     {
         let uses = atom_use_counts(region);
         let mut owned = vec![false; region.atoms().len()];
-        for instruction in region.instructions() {
+        for (index, instruction) in region.instructions().iter().enumerate() {
             match instruction.operation() {
                 KernelOperation::Portable(ArrayIrOperation::Array(_) | ArrayIrOperation::ReferenceRead(_)) => {
                     for output in instruction.outputs() {
-                        owned[output.index()] = !indices[output.index()] && uses[output.index()] == 1;
+                        owned[output.index()] = !scalars[output.index()] && uses[output.index()] == 1;
                     }
                 }
                 KernelOperation::Portable(ArrayIrOperation::While(_)) => {
@@ -1046,8 +1101,23 @@ fn omitted_storage<Extension: KernelExtension>(
                         // must still see the old input even if another carry has already overwritten it.
                         skip_storage[output.index()] = (unchanged && !loop_body) || owned[input.index()];
                         owned[output.index()] = uses[output.index()] == 1
-                            && !indices[output.index()]
+                            && !scalars[output.index()]
                             && (!unchanged || owned[input.index()]);
+                    }
+                }
+                KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
+                    if region.id() == kernel.definition().body().entry() =>
+                {
+                    // Compute the final normalization and conversion as scalar views in the store. Adjacency keeps
+                    // every input live and single use ensures each element is evaluated at most once.
+                    let mut value = instruction.inputs()[1];
+                    for source in region.instructions()[..index].iter().rev().take(2) {
+                        if source.outputs() != [value] || uses[value.index()] != 1 || !store_view(region, source) {
+                            break;
+                        }
+
+                        skip_storage[value.index()] = true;
+                        value = source.inputs()[0];
                     }
                 }
                 _ => {}
@@ -1068,6 +1138,20 @@ fn omitted_storage<Extension: KernelExtension>(
     }
 
     skip_storage
+}
+
+/// A conversion or normalization can retain its input's physical shape at the store, including when each block owns
+/// a different group of columns. Broadcasting the numerator would repeat its computation.
+pub(super) fn store_view<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    instruction: &Instruction<KernelOperation<Extension>>,
+) -> bool {
+    matches!(
+        instruction.operation(),
+        KernelOperation::Portable(ArrayIrOperation::Array(
+            ArrayOperation::Div(_) | ArrayOperation::ConvertElementType(_),
+        )),
+    ) && array_type(region, instruction.inputs()[0]).shape() == array_type(region, instruction.outputs()[0]).shape()
 }
 
 /// Returns the type of a verified array input or output.
@@ -1301,7 +1385,7 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     target: &Target,
     matrix: &MatrixPlan,
-    indices: &[bool],
+    scalars: &[bool],
     depths: &[u8],
     storage: &mut Vec<(ValueId, ArrayType)>,
     scratch: &mut Vec<(InstructionId, Vec<ArrayType>)>,
@@ -1320,7 +1404,7 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                 || !overlaps_tensor_memory(region.instructions(), index)
                     && requires_barrier(instruction, |atom| {
                         let value = ValueId::new(region.id(), atom);
-                        indices[atom.index()]
+                        scalars[atom.index()]
                             || depths[atom.index()] != 0
                             || matrix.prefetches.contains(&value)
                             || matrix.direct.contains_key(&value)
@@ -1663,34 +1747,57 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
     }
 }
 
-/// Identifies scalar index expressions that can remain in SSA. Literals, induction variables and dimension values agree
-/// across the block, so indexing with them needs no shared stores or barriers.
-fn uniform_indices<Extension: KernelExtension>(
+/// Identifies values that can stay in SSA. A pipeline reads its invariant scalars and table entry in every thread.
+/// The induction variable and all operations on these uniform values agree across the block.
+fn uniform_scalars<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     induction: Option<usize>,
+    pipeline: Option<&pipeline::Pipeline>,
     counted_loops: &HashMap<InstructionId, (usize, Range<usize>)>,
 ) -> Vec<bool> {
-    let mut indices = region
+    let mut scalars = region
         .atoms()
         .iter()
-        .map(|atom| matches!(atom.as_constant(), Some(ArrayIrValue::Array(value)) if index_literal(value)))
+        .map(|atom| matches!(atom.as_constant(), Some(ArrayIrValue::Array(value)) if value.r#type().rank() == 0))
         .collect::<Vec<_>>();
     if let Some(position) = induction {
-        indices[region.input_ids()[position].index()] = true;
+        scalars[region.input_ids()[position].index()] = true;
+    }
+
+    if let Some(pipeline) = pipeline {
+        for (&input, &output) in region.input_ids().iter().zip(region.output_ids()) {
+            if input == output
+                && matches!(
+                    region.atoms()[input.index()].r#type().as_ref(),
+                    ArrayIrType::Array(array) if array.rank() == 0,
+                )
+            {
+                scalars[input.index()] = true;
+            }
+        }
+        if let Some(entry) = pipeline.table_entry() {
+            scalars[entry.index()] = true;
+        }
     }
 
     for (index, instruction) in region.instructions().iter().enumerate() {
         let uniform = match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => true,
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(constant))) => {
-                index_literal(constant.value())
+                constant.value().r#type().rank() == 0
             }
-            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_) | ArrayOperation::Mul(_))) => {
-                instruction.inputs().iter().all(|input| indices[input.index()])
+            KernelOperation::Portable(ArrayIrOperation::Array(
+                ArrayOperation::Add(_)
+                | ArrayOperation::Mul(_)
+                | ArrayOperation::Reshape(_)
+                | ArrayOperation::ConvertElementType(_),
+            )) => {
+                instruction.inputs().iter().all(|input| scalars[input.index()])
+                    && array_type(region, instruction.outputs()[0]).rank() == 0
             }
             KernelOperation::Portable(ArrayIrOperation::While(_)) => {
                 if let Some(&(position, _)) = counted_loops.get(&InstructionId::new(region.id(), index)) {
-                    indices[instruction.outputs()[position].index()] = true;
+                    scalars[instruction.outputs()[position].index()] = true;
                 }
                 continue;
             }
@@ -1698,16 +1805,16 @@ fn uniform_indices<Extension: KernelExtension>(
         };
 
         if uniform {
-            indices[instruction.outputs()[0].index()] = true;
+            scalars[instruction.outputs()[0].index()] = true;
         }
     }
 
-    // The input itself can still require a physical snapshot when forwarded into a different carry.
-    if let Some(position) = induction {
-        indices[region.input_ids()[position].index()] = false;
+    // An input can still require a physical snapshot when forwarded into a different carry.
+    for input in region.input_ids() {
+        scalars[input.index()] = false;
     }
 
-    indices
+    scalars
 }
 
 /// Records loop carries that can hold their updated sums. Each thread can write back the element it just read when that
@@ -1738,6 +1845,48 @@ fn plan_accumulators<Extension: KernelExtension>(
                 .all(|id| region.atoms()[id.index()].r#type() == region.atoms()[output.index()].r#type())
         {
             accumulators.insert(ValueId::new(region.id(), output), input);
+        }
+    }
+}
+
+/// A reduction that keeps its dimensions ends in a reshape. Fuse both into the next pointwise operation when each row
+/// has one consumer. The consumer must finish reading the row before a later operation can reuse the input tile.
+fn defer_reductions<Extension: KernelExtension>(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    uses: &[usize],
+    accumulators: &HashMap<ValueId, AtomId>,
+    depths: &mut [u8],
+) {
+    for window in region.instructions().windows(3) {
+        let [reduction, reshape, consumer] = window else { unreachable!() };
+        if !matches!(
+            reduction.operation(),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reduce(_))),
+        ) || !matches!(
+            reshape.operation(),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reshape(_))),
+        ) || !matches!(
+            consumer.operation(),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_) | ArrayOperation::Max(_))),
+        ) {
+            continue;
+        }
+
+        let reduced = reduction.outputs()[0];
+        let row = reshape.outputs()[0];
+        let output = consumer.outputs()[0];
+        if reshape.inputs() == [reduced]
+            && consumer.inputs().contains(&row)
+            && uses[reduced.index()] == 1
+            && uses[row.index()] == 1
+            && depths[reduction.inputs()[0].index()] == 0
+            && depths[row.index()] == 1
+            && depths[output.index()] == 0
+            && !accumulators.contains_key(&ValueId::new(region.id(), output))
+            && array_type(region, row).shape() == array_type(region, output).shape()
+        {
+            depths[reduced.index()] = 1;
+            depths[row.index()] = 2;
         }
     }
 }
@@ -1829,25 +1978,8 @@ fn deferred_depths<Extension: KernelExtension>(
                 | ArrayOperation::BroadcastLike(_)
                 | ArrayOperation::Select(_),
             )) if defer_views => {}
-            KernelOperation::Portable(ArrayIrOperation::Array(
-                ArrayOperation::Min(_)
-                | ArrayOperation::Max(_)
-                | ArrayOperation::Neg(_)
-                | ArrayOperation::Add(_)
-                | ArrayOperation::Sub(_)
-                | ArrayOperation::SaturatingSub(_)
-                | ArrayOperation::Mul(_)
-                | ArrayOperation::Div(_)
-                | ArrayOperation::Rsqrt(_)
-                | ArrayOperation::Exp(_)
-                | ArrayOperation::Not(_)
-                | ArrayOperation::And(_)
-                | ArrayOperation::Or(_)
-                | ArrayOperation::Xor(_)
-                | ArrayOperation::Compare(_)
-                | ArrayOperation::ConvertElementType(_)
-                | ArrayOperation::StopGradient(_),
-            )) if defer_views && tmem => {}
+            KernelOperation::Portable(ArrayIrOperation::Array(operation))
+                if defer_views && tmem && arrays::is_pointwise(operation) => {}
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) if !tmem => {
                 // Each thread must evaluate exactly one contraction per result element. Broadcasting the dot to a
                 // larger shape could repeat the reduction many times.
@@ -1894,8 +2026,9 @@ mod tests {
         ConstantOperation, Context, Dimension, DimensionBounds, DimensionFromScalarOperation,
         DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, EffectClasses, ExpOperation,
         FillLikeOperation, GuardOperation, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType,
-        NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ProvenanceScope, ReferenceAtomicAddUpdate,
-        ReferenceRead, ReferenceWrite, ReferenceWriteOperation, Shape, Sharding, TiledLayout,
+        NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ProvenanceScope, ReduceOperation,
+        ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, ReferenceWriteOperation, Reshape,
+        ReshapeOperation, Shape, Sharding, TiledLayout,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
@@ -1957,6 +2090,8 @@ mod tests {
         KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let source = references[0].read()?;
+            let scalar =
+                pending_input.map(|input| context.lift(ArrayIrValue::Array(input))?.reshape([])).transpose()?;
             let allocate = TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type };
             let destination = context
                 .invoke_with_provenance_scope(ProvenanceScope::new("scales"), || {
@@ -1968,10 +2103,9 @@ mod tests {
                 context.bind(Extension(Tmem(TmemOperation::CopyScales)), vec![], &[source, destination.clone()])?;
             context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
 
-            if let Some(input) = pending_input {
+            if let Some(scalar) = scalar {
                 let bounds = DimensionBounds::non_negative(Some(2)).unwrap();
                 let operation = DimensionFromScalarOperation::new(DimensionType::new("extent", bounds));
-                let scalar = context.lift(ArrayIrValue::Array(input))?;
                 context.bind(ArrayIrOperation::DimensionFromScalar(operation), vec![], &[scalar])?;
             }
 
@@ -2629,17 +2763,17 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
-        // An `I64` literal stays in a register. The same `I32` literal uses shared storage, so its conversion would
-        // need a block barrier between the commit and wait.
-        let uniform = scale_definition(DataType::F8E8M0FNU, true, Some(Array::scalar(1i64).unwrap()));
+        // A scalar literal stays in a register. Reading a reshaped vector would require a block barrier between the
+        // commit and wait.
+        let uniform = scale_definition(DataType::F8E8M0FNU, true, Some(Array::scalar(1i32).unwrap()));
         Plan::new(&uniform.verify().unwrap(), &target, &options, &schedule).unwrap();
 
-        let shared = scale_definition(DataType::F8E8M0FNU, true, Some(Array::scalar(1i32).unwrap()));
+        let shared = scale_definition(DataType::F8E8M0FNU, true, Some(Array::vector(vec![1i32]).unwrap()));
         let result = Plan::new(&shared.verify().unwrap(), &target, &options, &schedule);
         let Err(Error::Instruction { location, source }) = result else {
             panic!("expected a rejection at the shared scalar conversion");
         };
-        assert_eq!(location.instruction(), InstructionId::new(shared.body().entry_region_ref().id(), 4));
+        assert_eq!(location.instruction(), InstructionId::new(shared.body().entry_region_ref().id(), 5));
         assert!(matches!(
             *source,
             Error::Unsupported { operation: "dimension_from_scalar", reason }
@@ -3275,6 +3409,39 @@ mod tests {
     }
 
     #[test]
+    fn test_omitted_storage() {
+        /// Both stores read the normalized value. Only the first store needs the conversion.
+        #[kernel(crate = "ryft_kernels")]
+        fn normalize(
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F16, shape = [4])] rounded: &mut Array,
+            #[output(data_type = F32, shape = [4])] exact: &mut Array,
+        ) {
+            let end = limit.load();
+            let mut total = zeros::<f32>([4]);
+            let mut index = 0u32;
+            #[bound(2)]
+            while index < end {
+                total += 1.0;
+                index += 1u32;
+            }
+
+            let normalized = total / 2.0;
+            rounded.store(normalized as f16);
+            exact.store(normalized);
+        }
+
+        let definition = normalize::definition(&ArrayType::scalar(DataType::U32)).unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let scalars = uniform_scalars(entry, None, None, &HashMap::new());
+        let omitted = omitted_storage(&kernel, entry, false, &scalars);
+        let [.., rounded, exact] = entry.instructions() else { unreachable!() };
+        assert!(omitted[rounded.inputs()[1].index()]);
+        assert!(!omitted[exact.inputs()[1].index()]);
+    }
+
+    #[test]
     fn test_validate_nvfp4() {
         let target = Target::new(12, 1).unwrap();
         for (operation, expected) in [
@@ -3302,6 +3469,28 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn test_uniform_scalars() {
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let index = builder.add_input(ArrayType::scalar(DataType::I64).into());
+        let carry = builder.add_input(ArrayType::scalar(DataType::I64).into());
+        let one = builder.add_constant(ArrayIrValue::Array(Array::scalar(1i64).unwrap()));
+        let add = ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()));
+        let next = builder.add_instruction(add.clone(), vec![], vec![index, one], None).unwrap()[0];
+        let sum = builder.add_instruction(add, vec![], vec![carry, index], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                vec![next, sum],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+
+        // The next counter value is uniform. The sum depends on the carry, and both inputs still need storage.
+        let scalars = uniform_scalars(program.entry_region_ref(), Some(0), None, &HashMap::new());
+        assert_eq!(scalars, [false, false, true, true, false]);
     }
 
     #[test]
@@ -3356,6 +3545,41 @@ mod tests {
         assert!(planned(Update::RepeatedOutput).is_empty());
         assert!(planned(Update::Forwarded).is_empty());
         assert!(planned(Update::Swapped).is_empty());
+    }
+
+    #[test]
+    fn test_defer_reductions() {
+        let depths = |columns, return_rows| {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let left = builder.add_input(ArrayType::new_static(DataType::F32, [2, 4]).into());
+            let right = builder.add_input(ArrayType::new_static(DataType::F32, [4, 8]).into());
+            let previous = builder.add_input(ArrayType::new_static(DataType::F32, [2, columns]).into());
+            let dot = ArrayIrOperation::Array(ArrayOperation::Dot(DotOperation::matmul()));
+            let product = builder.add_instruction(dot, vec![], vec![left, right], None).unwrap()[0];
+            let reduce =
+                ArrayIrOperation::Array(ArrayOperation::Reduce(ReduceOperation::new(vec![1], ReductionKind::Sum)));
+            let sums = builder.add_instruction(reduce, vec![], vec![product], None).unwrap()[0];
+            let reshape = ArrayIrOperation::Array(ArrayOperation::Reshape(ReshapeOperation::new([2], [2, 1])));
+            let rows = builder.add_instruction(reshape, vec![], vec![sums], None).unwrap()[0];
+            let add = ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()));
+            let total = builder.add_instruction(add, vec![], vec![previous, rows], None).unwrap()[0];
+            let outputs = if return_rows { vec![total, rows] } else { vec![total] };
+            let structure = vec![Placeholder; outputs.len()];
+            let program = builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(outputs, vec![Placeholder; 3], structure)
+                .unwrap();
+
+            let region = program.entry_region_ref();
+            let uses = atom_use_counts(region);
+            let mut depths = deferred_depths(region, &Options::default().with_mma(Mma::Tmem));
+            defer_reductions(region, &uses, &HashMap::new(), &mut depths);
+            depths
+        };
+
+        // Keep a separate result if the addition broadcasts each row or another consumer needs the row sums.
+        assert_eq!(depths(1, false), [0, 0, 0, 0, 1, 2, 0]);
+        assert_eq!(depths(3, false), [0; 7]);
+        assert_eq!(depths(1, true), [0; 7]);
     }
 
     #[test]

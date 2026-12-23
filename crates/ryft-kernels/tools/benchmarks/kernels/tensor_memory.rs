@@ -1,7 +1,7 @@
 //! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
 //! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. Separate device
-//! tests check opt-in shared memory, pipelined products across loop iterations, packed attention tiles, split output
-//! channels and two-block `MXFP8` and `NVFP4` products.
+//! tests check opt-in shared memory, pipelined products across loop iterations, packed attention tiles, centered
+//! projections, split output channels and two-block `MXFP8` and `NVFP4` products.
 
 use std::env;
 use std::num::NonZeroUsize;
@@ -11,14 +11,14 @@ use serde_json::json;
 use ryft::kernels::KernelOperation::Extension;
 use ryft::kernels::{
     Grid, KernelCallContext, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
-    KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
+    KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
 };
 use ryft::mosaic::kernels::gpu::GpuOperation::Tmem;
 use ryft::mosaic::kernels::gpu::{
     Compiler, GpuOperation, Mma, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
-use ryft::xla::KernelCompilerBinding;
+use ryft::xla::{KernelCompilerBinding, KernelExtension as XlaKernelExtension};
 use ryft::{
     Add, Array, ArrayElement, ArrayIrType, ArrayType, Compare, Context, DataType, Dot, DotDimensionNumbers,
     ParameterProjection, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer,
@@ -124,6 +124,43 @@ fn attention_product(
         #[specialize]
         let right = if left.shape()[1] == TOKENS { tile } else { tile.transpose([1, 0]) };
         total += matrix.dot::<f32>(right);
+        index += 1u32;
+    }
+    output.store(total);
+}
+
+/// Center each row of a projection and mask its originally non-positive entries. Load the two tiles in reverse product
+/// order so that their uses determine which tile supplies each product.
+#[kernel]
+fn centered_projection(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] projections: &Array,
+    #[input(data_type = BF16, rank = 2)] weights: &Array,
+    #[input(data_type = U32, rank = 0)] limit: &Array,
+    #[output(data_type = F32, shape = [ROWS, COLUMNS])] output: &mut Array,
+) {
+    let matrix = left.load();
+    let first = projections.tiles([1, projections.shape()[1]]).pad(0.0);
+    let second = weights.tiles([1, weights.shape()[1]]).pad(0.0);
+    let count = limit.load();
+    let mut total = full::<f32>([ROWS, COLUMNS], 3.0);
+    let mut index = 0u32;
+    #[bound(LOOP_ITERATIONS)]
+    while index < count {
+        let weight = second
+            .load([index, 0u32])
+            .reshape([COLUMNS / CELL, weights.shape()[1] / COLUMNS / CELL, CELL, CELL])
+            .transpose([1, 2, 0, 3])
+            .reshape([weights.shape()[1] / COLUMNS, COLUMNS]);
+        let projection = first
+            .load([index, 0u32])
+            .reshape([projections.shape()[1] / COLUMNS / CELL, COLUMNS / CELL, CELL, CELL])
+            .transpose([1, 2, 0, 3])
+            .reshape([COLUMNS, projections.shape()[1] / COLUMNS]);
+        let projected = matrix.dot::<f32>(projection);
+        let mean = projected.sum_keep_dims([1]) / scalar::<f32>(projections.shape()[1] / COLUMNS);
+        let centered = select(projected > 0.0, projected - mean, 0.0);
+        total = total * (mean + 1.0) + (centered as bf16).dot::<f32>(weight);
         index += 1u32;
     }
     output.store(total);
@@ -255,7 +292,7 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
 fn compile_product(
     runner: &DeviceRunner,
     name: &str,
-    definition: &KernelDefinition<GpuOperation>,
+    definition: &KernelDefinition<impl KernelExtension + Into<XlaKernelExtension>>,
     target: Target,
     options: Options,
     schedule: KernelSchedule,
@@ -461,6 +498,44 @@ fn attention_sample([contraction, columns]: [usize; 2], limit: Option<u32>) -> S
 
     let expected = Array::matrix(ROWS, columns, expected.into_iter().map(|value| value as f32).collect()).unwrap();
     Sample::new(inputs, vec![expected])
+}
+
+/// Both right-hand side inputs use packed eight-by-eight cells. For repeated products each group of eight projection
+/// columns has four ones, so the row scales are 0.5, 1 or 1.5 and every accumulation is exact in `F32`.
+fn projection_sample(definition: &KernelDefinition, width: usize, limit: u32) -> Sample {
+    let size = COLUMNS * width;
+    let mut left = (0..ROWS * COLUMNS).map(|index| bf16::from_f32((index % 3) as f32 - 1.0)).collect::<Vec<_>>();
+    left[COLUMNS..2 * COLUMNS].fill(bf16::ZERO);
+    let mut projections = (0..LOOP_ITERATIONS * size)
+        .map(|index| {
+            let shift = index / CELL + index / (CELL * COLUMNS) + index / size;
+            if (index + shift) % CELL < CELL / 2 { bf16::ONE } else { bf16::ZERO }
+        })
+        .collect::<Vec<_>>();
+    let mut weights = (0..LOOP_ITERATIONS * size)
+        .map(|index| bf16::from_f32((index % 5) as f32 - 2.0))
+        .collect::<Vec<_>>();
+
+    // The first projected row sums to one in source order. Read only its fifth entry so that a reassociated sum changes
+    // both the scale of the non-zero seed and the centered value.
+    if limit == 1 {
+        left[0] = bf16::ONE;
+        projections[..size].fill(bf16::ZERO);
+        projections[0] = bf16::from_f32(16_777_216.0);
+        projections[2] = -projections[0];
+        projections[4] = bf16::ONE;
+        weights[..size].fill(bf16::ZERO);
+        weights[4 * CELL] = bf16::ONE;
+    }
+
+    let inputs = vec![
+        Array::matrix(ROWS, COLUMNS, left).unwrap(),
+        Array::matrix(LOOP_ITERATIONS, size, projections).unwrap(),
+        Array::matrix(LOOP_ITERATIONS, size, weights).unwrap(),
+        Array::scalar(limit).unwrap(),
+    ];
+    let expected = definition.interpret(inputs.clone(), 1).unwrap();
+    Sample::new(inputs, expected)
 }
 
 /// Trace the two scale copies and the product with a separate completion wait for each operation.
@@ -702,6 +777,51 @@ fn test_tensor_memory_attention_on_cuda() {
 
         let program = compile_product(runner, "split", &definition, target, options, schedule);
         check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with tensor memory"]
+fn test_tensor_memory_projection_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        let target = runner
+            .mosaic_target()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let left = ArrayType::new_static(DataType::BF16, [ROWS, COLUMNS]);
+        let limit = ArrayType::scalar(DataType::U32);
+
+        for width in [32, 64] {
+            let packed = ArrayType::new_static(DataType::BF16, [LOOP_ITERATIONS, COLUMNS * width]);
+            let definition = centered_projection::definition(&left, &packed, &packed, &limit).unwrap();
+            let kernel = definition.verify().unwrap();
+            let samples = [7, 1].map(|limit| projection_sample(&definition, width, limit));
+            let checks = [0, 2, 8].map(|limit| projection_sample(&definition, width, limit));
+            let mut programs = Vec::new();
+            for stages in [1, 2, 3] {
+                let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+                let report = Compiler.report(&kernel, &target, &options, &schedule);
+                report.require_applied("mma").unwrap();
+                assert_eq!(report.require_applied("product_pipeline").is_ok(), stages > 1, "{report:?}");
+
+                let program =
+                    compile_product(runner, "projection", &definition, target.clone(), options.clone(), schedule);
+                for sample in &checks {
+                    check_product(&program, &program.upload_inputs(sample.inputs()), sample);
+                }
+
+                let inputs = program.upload_inputs(samples[0].inputs());
+                let record = json!({ "width": width, "stages": stages, "iterations": LOOP_ITERATIONS });
+                programs.push((program, inputs, record));
+            }
+            measure_products("tensor_memory_projection", programs, &samples);
+        }
         launched = true;
     });
     assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");

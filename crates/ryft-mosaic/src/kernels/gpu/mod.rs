@@ -83,8 +83,9 @@
 //! a counted loop or a bounded loop with a runtime limit, the compiler can issue `cp.async` ahead of time for complete,
 //! aligned tiles of read-only inputs. The loop must run directly in the entry region with one block per cluster. Each
 //! such load reserves one shared tile per stage, up to eight stages or the loop's iteration bound, whichever is
-//! smaller. A load indexed by a running sum stays in its own iteration. The [compiler report](KernelCompiler::report)
-//! identifies these ordinary loads by source location.
+//! smaller. When the tiles are contiguous and the barriers fit, a single thread can issue large transfers with
+//! `cp.async.bulk`. Each stage has its own completion barrier. A load indexed by a running sum stays in its own
+//! iteration. The [compiler report](KernelCompiler::report) identifies the copy mechanism for each load.
 //!
 //! # Matrix Resources
 //!
@@ -94,13 +95,25 @@
 //!
 //! With [`Mma::Tmem`] the compiler reserves up to 512 columns across the result, the left-hand side input and any
 //! explicit allocations. It can pack the input in shared memory or split the output channels into smaller products.
-//! [`KernelCompiler::report`] lists the selected input placement and channel count per product. An exclusive loop sum
-//! can stay in tensor memory when no other product or predicate needs the allocation.
+//! [`KernelCompiler::report`] lists the selected input placement and channel count per product. A loop can retain an
+//! invariant left-hand side input and an exclusive sum in tensor memory across products. The predicate must be
+//! independent of the sum. Other products can reuse the remaining columns after each wait.
+//!
+//! With 192 threads and at least two pipeline stages, the compiler can pair two dependent products and keep the sum
+//! resident even when each row rescales it before the addition. The first product needs an invariant left-hand side
+//! input. Both products must read their right-hand side inputs directly from contiguous, aligned tiles. The four
+//! computation warps convert the first result to the second input, one row per thread, preserving reduction order.
+//! A warp skips rescaling only if every factor equals one. It can also skip repeated selections when unsigned bounds
+//! prove the predicate true in every column of every row it owns. The matrix warp can start the next iteration's first
+//! product in a separate set of columns. The report marks `product_pipeline` as applied when it selects this schedule.
+//! The copy warp can fill wholly out-of-bounds tiles with padding. Partial tiles, ordered checks and dependencies
+//! between rows require ordinary lowering.
 //!
 //! A zero-initialized sum can also span several blocks when its full width exceeds the shared memory budget. Each block
 //! computes independent channels of the same logical program, including the original loop limits and checks. The
-//! compiler requires one final store, possibly after converting the element type. It keeps the full sum when another
-//! operation needs it or the output mapping could assign a column to different blocks across iterations.
+//! compiler requires one final store, possibly after normalizing rows and converting the element type. It keeps the
+//! full sum when another operation needs it or the output mapping could assign a column to different blocks across
+//! iterations.
 //!
 //! For explicit accumulation, use [`KernelDefinition::trace`](ryft_kernels::KernelDefinition::trace). Initialize
 //! the accumulator before [`while_loop`](ryft_kernels::KernelContextExtension::while_loop) so that a loop with zero
@@ -614,7 +627,14 @@ impl KernelCompilerConfiguration for Compiler {
             schedule = schedule.without_maximum_scratch_bytes();
         }
 
-        self.configuration_key(target, &options, &schedule)
+        // A deeper request can exceed the budget for a complete ring and leave an ordinary pipeline with the same
+        // effective depth as a shallower request that pairs the products.
+        let mut key = self.configuration_key(target, &options, &schedule)?;
+        if report.settings().contains_key("product_pipeline") {
+            key.extend_from_slice(b"; paired products");
+        }
+
+        Ok(key)
     }
 }
 
@@ -717,8 +737,9 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                     Some(KernelSetting::Applied("cp.async".into()))
                 }
                 KernelOperation::TileLoad(_) => {
-                    if plan.as_ref().ok()?.pipelines_load(id)? {
-                        return Some(KernelSetting::Applied("cp.async".into()));
+                    let plan = plan.as_ref().ok()?;
+                    if plan.pipelines_load(id)? {
+                        return Some(KernelSetting::Applied(plan.pipeline_copy(id, target).into()));
                     }
 
                     let location =
@@ -743,6 +764,10 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 _ => None,
             }
         });
+
+        if plan.as_ref().is_ok_and(|plan| plan.pairs_products()) {
+            report = report.with_setting("product_pipeline", KernelSetting::Applied("tcgen05".into()));
+        }
 
         if let Some(error @ Error::ProducerWarps { requested }) = failure {
             report = report.with_setting(
@@ -901,12 +926,15 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/mod.rs"),
     include_str!("lowering/arrays.rs"),
     include_str!("lowering/dimensions.rs"),
+    include_str!("lowering/epilogue.rs"),
     include_str!("lowering/memory.rs"),
     include_str!("lowering/mma.rs"),
     include_str!("lowering/module.rs"),
     include_str!("lowering/nvfp4.rs"),
     include_str!("lowering/pipeline.rs"),
     include_str!("lowering/placement.rs"),
+    include_str!("lowering/products.rs"),
+    include_str!("lowering/rows.rs"),
     include_str!("lowering/tiles.rs"),
     include_str!("lowering/tmem.rs"),
     include_str!("lowering/validation.rs"),
@@ -1056,6 +1084,71 @@ pub(crate) mod tests {
             &ArrayType::new_static(DataType::F8E4M3FN, [8, 4]),
             &ArrayType::new_static(DataType::F32, [16, 8]),
             &ArrayType::scalar(DataType::F32),
+        )
+        .unwrap()
+    }
+
+    /// Loads packed tiles in reverse product order. Multiple windows also carry a scale for each row.
+    #[kernel(crate = "ryft_kernels")]
+    fn projection<const AXIS: usize, const WIDTH: usize, const WINDOWS: usize>(
+        #[input(data_type = BF16, rank = 2)] left: &Array,
+        #[input(data_type = BF16, rank = 2)] projections: &Array,
+        #[input(data_type = BF16, rank = 2)] weights: &Array,
+        #[input(data_type = U32, rank = 0)] limit: &Array,
+        #[output(data_type = F32, shape = [128, weights.shape()[1] / WIDTH])] output: &mut Array,
+    ) {
+        let matrix = left.load();
+        let first = projections.tiles([1, projections.shape()[1]]).pad(0.0);
+        let second = weights.tiles([1, weights.shape()[1]]).pad(0.0);
+        let end = limit.load();
+        let mut total = full::<f32>([128, weights.shape()[1] / WIDTH], 3.0);
+        #[specialize]
+        let mut scale = if WINDOWS > 1 { ones::<f32>([128, 1]) } else { ones::<f32>([]) };
+
+        #[unroll]
+        for _window in 0..WINDOWS {
+            let mut index = 0u32;
+            #[bound(3)]
+            while index < end {
+                let weight = second
+                    .load([index, 0u32])
+                    .reshape([weights.shape()[1] / WIDTH / 8, WIDTH / 8, 8, 8])
+                    .transpose([1, 2, 0, 3])
+                    .reshape([WIDTH, weights.shape()[1] / WIDTH]);
+                let projection = first
+                    .load([index, 0u32])
+                    .reshape([WIDTH / 8, left.shape()[1] / 8, 8, 8])
+                    .transpose([1, 2, 0, 3])
+                    .reshape([left.shape()[1], WIDTH]);
+                let values = matrix.dot::<f32>(projection);
+                let peak = values.reduce_max_keep_dims([AXIS]);
+                let shifted = (values - peak) as bf16;
+                #[specialize]
+                if WINDOWS > 1 {
+                    total = total * scale + shifted.dot::<f32>(weight);
+                    scale += peak;
+                } else {
+                    total += shifted.dot::<f32>(weight);
+                }
+                index += 1u32;
+            }
+        }
+
+        #[specialize]
+        let result = if WINDOWS > 1 { total / scale } else { total };
+        output.store(result);
+    }
+
+    /// Varies the two contraction dimensions and the output width independently.
+    pub(super) fn projection_definition<const AXIS: usize, const WIDTH: usize, const WINDOWS: usize>(
+        contraction: usize,
+        channels: usize,
+    ) -> KernelDefinition {
+        projection::definition::<AXIS, WIDTH, WINDOWS>(
+            &ArrayType::new_static(DataType::BF16, [128, contraction]),
+            &ArrayType::new_static(DataType::BF16, [3, contraction * WIDTH]),
+            &ArrayType::new_static(DataType::BF16, [3, WIDTH * channels]),
+            &ArrayType::scalar(DataType::U32),
         )
         .unwrap()
     }
@@ -1510,6 +1603,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_compiler_code_generation_key_product_pipeline() {
+        let rows = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = rows.verify().unwrap();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+
+        // A request deeper than the loop uses the same code as the effective schedule.
+        let effective = report.effective_schedule();
+        let clipped = Compiler.report(&kernel, &target, &options, &effective);
+        assert_eq!(Compiler.code_generation_key(&target, &options, &clipped).unwrap(), key);
+
+        // A reduction across rows prevents pairing even when the two schedules have identical settings.
+        let columns = projection_definition::<0, 32, 1>(32, 32);
+        let unpaired = Compiler.report(&columns.verify().unwrap(), &target, &options, &schedule);
+        assert_eq!(unpaired.effective_schedule(), effective);
+        assert_ne!(Compiler.code_generation_key(&target, &options, &unpaired).unwrap(), key);
+    }
+
+    #[test]
     fn test_compiler_report() {
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let kernel = definition.verify().unwrap();
@@ -1895,6 +2015,64 @@ pub(crate) mod tests {
         let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(3).unwrap());
         let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
         assert_eq!(report.effective_schedule().buffering_depth(), NonZeroUsize::new(2));
+    }
+
+    #[test]
+    fn test_compiler_report_product_pipeline() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(5).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.effective_schedule().pipeline_stages(), NonZeroUsize::new(3));
+        assert_eq!(report.effective_schedule().producer_warps(), Some(NonZeroUsize::MIN));
+        assert_eq!(report.settings()["product_pipeline"], KernelSetting::Applied("tcgen05".into()));
+
+        let settings = report.settings();
+        let names = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .enumerate()
+            .map(|(index, _)| format!("instruction[{index}]"))
+            .filter(|name| settings.contains_key(name))
+            .collect::<Vec<_>>();
+        let [weights, projection, first, second] = names.as_slice() else {
+            panic!("expected two loads and two products")
+        };
+        let bulk = KernelSetting::Applied("cp.async.bulk".into());
+        assert_eq!(settings[weights], bulk);
+        assert_eq!(settings[projection], bulk);
+        assert_eq!(
+            settings[first],
+            KernelSetting::Applied(
+                "tcgen05, paired products, 32 channels alternating between tensor memory columns 32..64 and 64..96"
+                    .into(),
+            ),
+        );
+        assert_eq!(
+            settings[second],
+            KernelSetting::Applied("tcgen05, paired products, resident sum in tensor memory columns 0..32".into()),
+        );
+
+        // Changing only the parameter access leaves the instruction positions unchanged.
+        let writable = definition.with_parameter_access(0, KernelParameterAccess::ReadWrite).unwrap();
+        let report = Compiler.report(&writable.verify().unwrap(), &target, &options, &schedule);
+        assert!(!report.settings().contains_key("product_pipeline"));
+        assert_eq!(
+            report.settings()[first],
+            KernelSetting::Applied(
+                "tcgen05, left in tensor memory, 1 × 32 output channels, \
+                 unpaired (a read-write parameter can change a staged input)"
+                    .into(),
+            ),
+        );
     }
 
     #[test]

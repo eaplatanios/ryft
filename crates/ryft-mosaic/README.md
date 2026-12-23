@@ -309,15 +309,28 @@ and direct input and output windows can use four products of 128 channels with a
 `Compiler::report` shows the input placement, number of products and channels per product. Splitting reduces operand
 storage. A full result used by later operations can still require its own shared array.
 
-An exclusive `total += left.dot::<f32>(right)` can accumulate directly in tensor memory. When the product fits in one
-issue and the loop has no other product, the sum can stay there across iterations. A loop that never runs returns the
-initial sum.
+An exclusive `total += left.dot::<f32>(right)` can accumulate directly in tensor memory. When the loop predicate does
+not read the sum, the compiler can keep it there across iterations, even if each update takes several products. It can
+also keep an unchanged left-hand side input there. Both need enough columns for the other products in the loop to use
+separate storage. A loop that never runs returns the initial sum.
+
+With 192 threads per block and at least two pipeline stages, the compiler can also keep a rescaled sum in tensor memory.
+For example, a loop can multiply an invariant matrix by a tile, subtract each row's mean, convert the result to `BF16`
+and multiply by another tile. If each thread can compute one row independently, the block can start the next projection
+while computing those means. The report identifies both products and their tensor memory columns. Use
+`report.require_applied("product_pipeline")?` to check that the compiler paired the products.
+Consecutive loops can share the sum if each passes it and its row state directly to the next.
+
+If several selections use the same unsigned comparison, each warp can first check bounds for all its columns.
+For example, if the largest column index is below every row's limit, the warp can use the selected values directly.
+When the bounds are inconclusive, the warp evaluates the original comparison and selections for each element.
 
 If the shared sum still exceeds the budget, the compiler can give separate blocks independent groups of channels.
 This requires a zero initializer, a loop predicate independent of the sum and a single use of the result. The loop can
 multiply each row by a factor before adding the product. The final store can divide each row by a normalizer and convert
-the element type. Each block repeats the read-only work for its own channels and copies only the corresponding columns
-of an exclusive right-hand side tile. The first block also writes any independent statistics stored after the result.
+the element type. When these results feed only the store, the compiler can compute them without allocating separate
+shared tiles. Each block repeats the read-only work for its own channels and copies only the corresponding columns of
+an exclusive right-hand side tile. The first block also writes any independent statistics stored after the result.
 The report includes the number of blocks per logical program.
 
 ### Array Operations and Control Flow
@@ -375,6 +388,13 @@ every possible byte selects an in-bounds tile. A load indexed by the running sum
 `Compiler::report` for the source location of each such load. Each prefetched load reserves one shared tile per stage,
 up to eight stages or the maximum trip count, whichever is smaller. With one stage the compiler leaves all loads in
 place. Successive loops can reuse shared buffers after the last readers finish and all copies complete.
+
+When all prefetched tiles are contiguous, the compiler can issue `cp.async.bulk` copies from one thread and wait on a
+separate barrier for each stage. The compiler keeps the ordinary copies if one 16-byte transfer per thread suffices or
+the barriers would exceed the scratch budget. Paired products use bulk copies for every tile. When a table entry can
+select a tile wholly outside the input, the copy warp fills that slot with the declared padding. A tile that can
+straddle the boundary prevents pairing. An independent calculation such as a mask can run after a matrix product starts
+and finish before the block waits for its result.
 
 A right-hand side input packed in 8 × 8 cells can use the original shared copy directly. For `rows` and `columns`
 divisible by eight, reshape a loaded row to `[columns / 8, rows / 8, 8, 8]`, transpose with `[1, 2, 0, 3]` and reshape
