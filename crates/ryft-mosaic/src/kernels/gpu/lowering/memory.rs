@@ -1605,9 +1605,9 @@ mod tests {
         let (module, _, _, bytes) =
             module(&mlir_context, &kernel, &Target::new(9, 0).unwrap(), &options, &KernelSchedule::default()).unwrap();
 
-        // Align the base once and space the tiles 128 bytes apart. The two barriers, two snapshots and sum
+        // The tiles start 128 bytes apart. The two barriers, two snapshots and sum
         // each start on a 16-byte boundary after the second tile.
-        assert_eq!(bytes, 112 + 128 + 16 + 5 * 16);
+        assert_eq!(bytes, 128 + 16 + 5 * 16);
 
         let maps = mlir_context.llvm_array_type(mlir_context.signless_integer_type(8), 256).unwrap();
         let mut captures = 0;

@@ -1945,7 +1945,7 @@ mod tests {
         // One pair of swizzled operands, two alternating input pairs and a single reinitialized barrier.
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         assert_eq!(plan.instruction_scratch.len(), 1);
-        assert_eq!(plan.shared_memory.bytes, 15_632);
+        assert_eq!(plan.shared_memory.bytes, 15_392);
 
         for warps in 0..=3 {
             let schedule = match NonZeroUsize::new(warps) {
@@ -2025,13 +2025,13 @@ mod tests {
         let taller_right = ArrayType::new_static(DataType::BF16, [32, 32]);
         let mixed = series::definition(&left, &right, &wider_left, &taller_right).unwrap();
         let mixed = mixed.verify().unwrap();
-        let larger = target.clone().with_maximum_shared_memory_bytes(51_504).unwrap();
+        let larger = target.clone().with_maximum_shared_memory_bytes(51_264).unwrap();
         let plan = Plan::new(&mixed, &larger, &options, &schedule).unwrap();
         assert_eq!(plan.instruction_scratch.len(), 3);
-        assert_eq!(plan.shared_memory.bytes, 51_504);
+        assert_eq!(plan.shared_memory.bytes, 51_264);
         assert!(matches!(
             Plan::new(&mixed, &target, &options, &schedule),
-            Err(Error::SharedMemory { required: 51_504, maximum: 49_152 }),
+            Err(Error::SharedMemory { required: 51_264, maximum: 49_152 }),
         ));
     }
 

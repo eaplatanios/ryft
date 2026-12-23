@@ -412,9 +412,9 @@ to a capacity that every selected device supports. XLA checks this limit against
 execution. If PJRT omits that capacity, the limit remains 48 KiB. A smaller scratch budget in the schedule still
 applies.
 
-The compiler packs temporary arrays, copy slots and barriers into one dynamic shared memory allocation. The budget
-includes gaps between buffers and padding to align the base. The [compiler documentation][gpu] describes how source
-revisions and lowering changes affect cache keys.
+The compiler packs temporary arrays, copy slots and barriers into one dynamic shared memory allocation. It requests
+the strictest alignment at the base, so only gaps between buffers count toward the budget alongside their contents.
+The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache keys.
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Pipeline stages also control warpgroup
 matrix products. A product with a contraction of 32 elements issues two groups of 16. Requesting more than two stages
