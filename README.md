@@ -184,6 +184,8 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
   compression for individual chunks.
 - **`object-store`** exposes `ryft::ObjectStoreFileSystem` for S3, GCS, Azure Blob Storage and other object stores.
   Enable `checkpoints` as well to save checkpoints there.
+- **`hugging-face`** exposes `ryft::HuggingFaceFileSystem` for reading models and datasets on the Hugging Face Hub.
+  Enable `checkpoints` as well to load Safetensors files from a model repository.
 - **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
   Disable default features to use either launcher on its own. With `xla`, each launcher also provides an XLA adapter.
 - **`cuda-12` and `cuda-13`** enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.

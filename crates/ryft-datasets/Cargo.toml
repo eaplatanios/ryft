@@ -16,7 +16,10 @@ license.workspace = true
 include.workspace = true
 
 [package.metadata.docs.rs]
-features = ["checkpoints", "object-store", "parquet", "xla", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
+features = [
+    "checkpoints", "hugging-face", "object-store", "parquet", "xla", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
+    "metal", "mps",
+]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -36,6 +39,7 @@ arrow-buffer = { workspace = true, optional = true }
 arrow-ipc = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+glob = { workspace = true, optional = true }
 lru.workspace = true
 parquet = { workspace = true, optional = true }
 serde.workspace = true
@@ -51,6 +55,7 @@ tempfile.workspace = true
 [features]
 default = []
 checkpoints = ["dep:ryft-checkpoints"]
+hugging-face = ["parquet", "dep:glob", "ryft-core/hugging-face"]
 object-store = ["ryft-core/object-store"]
 parquet = [
     "dep:arrow-array",

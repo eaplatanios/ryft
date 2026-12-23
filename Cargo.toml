@@ -71,6 +71,7 @@ flate2 = "1.1.11"
 futures = "0.3.34"
 futures-util = "0.3.34"
 getrandom = "0.4.1"
+glob = "0.3.2"
 half = "2.7.1"
 hex = "0.4.3"
 hmac = "0.13.0"
@@ -98,7 +99,7 @@ prost = "0.14.6"
 prost-types = "0.14.6"
 quote = "1.0.47"
 ra-ap-rustc_lexer = "0.189.0"
-reqwest = { version = "0.13.5", features = ["blocking"] }
+reqwest = "0.13.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_arrow = { version = "0.15.1", features = ["arrow-60"] }
 serde_json = "1.0.157"

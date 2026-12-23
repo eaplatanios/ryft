@@ -16,7 +16,7 @@ license.workspace = true
 include.workspace = true
 
 [package.metadata.docs.rs]
-features = ["object-store"]
+features = ["hugging-face", "object-store"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
@@ -40,7 +40,9 @@ num-complex.workspace = true
 lru.workspace = true
 object_store = { workspace = true, optional = true }
 paste.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
@@ -57,4 +59,5 @@ tempfile.workspace = true
 
 [features]
 default = []
+hugging-face = ["dep:futures-util", "dep:reqwest", "dep:serde_json", "dep:tokio", "tokio/time"]
 object-store = ["dep:futures-util", "dep:object_store", "dep:tokio"]

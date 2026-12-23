@@ -636,15 +636,17 @@ With a local path, `Context::default()` uses `HostArrayHandler`, `SafetensorsFor
 - `object-store` adds a dependency on [`object_store`](https://docs.rs/object_store) and a file system for S3, GCS,
   Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time.
   To use a cloud backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
+- `hugging-face` adds a read-only file system for repositories on the [Hugging Face Hub](https://huggingface.co). Pass
+  its paths to the functions that read Safetensors files to load the weights of a model without downloading them first.
 - `zarr` stores each structure in a [Zarr](https://zarr.dev/) version 3 group with one array per parameter. You can
   choose a chunk shape for each array and group several chunks into one indexed storage shard.
 - `zstd` enables `zarr` and adds Zstandard compression. The writer leaves chunks uncompressed unless you call
   `ZarrFormat::with_zstd`. Reading compressed chunks also requires this feature.
 
-The `checkpoints` feature of the `ryft` crate exposes `ryft::checkpoints` with safetensors support. With `xla`, which
-`ryft` enables by default, it includes the XLA array handler and the process barrier. The `object-store`, `zarr` and
-`zstd` features have the same names in both crates. In `ryft`, `zarr` and `zstd` enable `checkpoints`, but
-`object-store` does not.
+The `checkpoints` feature of the `ryft` crate exposes `ryft::checkpoints` with safetensors support. With `xla`,
+which `ryft` enables by default, it includes the XLA array handler and the process barrier. The `hugging-face`,
+`object-store`, `zarr`, and `zstd` features have the same names in both crates. In `ryft`, `zarr` and `zstd`
+enable `checkpoints`, but `hugging-face` and `object-store` do not.
 
 On local disks, Ryft publishes a checkpoint by renaming a temporary directory in one step (i.e.,
 `PublicationMode::AtomicRename`). Object stores cannot rename directories atomically, so Ryft writes a commit file last

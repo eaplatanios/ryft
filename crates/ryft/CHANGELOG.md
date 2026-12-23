@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added the `hugging-face` feature, which exposes `ryft::HuggingFaceFileSystem` for reading models and datasets on the
+  Hugging Face Hub. Enable `checkpoints` as well to load Safetensors files from a model repository.
+
 ### Changed
 
 - Only `xla` is enabled by default. Add `checkpoints` to the features of `ryft` to keep using `ryft::checkpoints`

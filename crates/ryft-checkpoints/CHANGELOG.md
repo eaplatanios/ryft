@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Added the `CheckpointDirectory` trait with the methods of `CheckpointPath` that are specific to checkpoints (e.g.,
   `is_checkpoint_finalized` and `remove_checkpoint`).
+- Added the `hugging-face` feature, which enables the `ryft-core` feature with the same name. Use it to load Safetensors
+  files directly from a model repository on the Hugging Face Hub.
 
 ### Changed
 

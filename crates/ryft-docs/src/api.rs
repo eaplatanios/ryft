@@ -23,6 +23,7 @@ use std::fmt::{Display, Formatter, Write as _};
 use std::hash::{DefaultHasher, Hasher as _};
 use std::io::{self, Read as _};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -1561,8 +1562,8 @@ fn decode_crate_names(text: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Resolves links between methods of the same `Itertools` implementation and returns every remaining link whose
-/// target is an item path, as `(page, href)` pairs with the page relative to `documentation`.
+/// Resolves the links in the blanket implementations of `itertools` and `tracing`, and returns every remaining link
+/// whose target is an item path, as `(page, href)` pairs with the page relative to `documentation`.
 ///
 /// When rustdoc resolves an item but cannot locate the documentation of its crate, it writes the item's path as the
 /// link target, which no browser can follow. No valid link of rustdoc's output contains `::` before its fragment.
@@ -1572,7 +1573,7 @@ fn resolve_links(documentation: &Path) -> Result<BTreeSet<(String, String)>, Err
     let mut links = BTreeSet::new();
     for page in files_under(documentation, "html")? {
         let mut text = std::fs::read_to_string(&page).map_err(Error::io(&page))?;
-        if resolve_itertools_links(&mut text) {
+        if resolve_itertools_links(&mut text) | resolve_tracing_links(&mut text) {
             std::fs::write(&page, &text).map_err(Error::io(&page))?;
         }
         let relative = page.strip_prefix(documentation).unwrap().display().to_string();
@@ -1590,9 +1591,8 @@ fn resolve_links(documentation: &Path) -> Result<BTreeSet<(String, String)>, Err
 /// the trait page and leaves item paths in the method descriptions. Use a local fragment only when the method
 /// appears in that implementation. A missing method or a change to rustdoc's markup leaves the link for the check.
 fn resolve_itertools_links(text: &mut String) -> bool {
-    let Some((_, rest)) = text.split_once(r#"<section id="impl-Itertools-for-T""#) else { return false };
-    let start = text.len() - rest.len();
-    let implementation = rest.split(r#"<section id="impl-"#).next().unwrap();
+    let Some(range) = blanket_implementation(text, "Itertools") else { return false };
+    let implementation = &text[range.clone()];
 
     let mut resolved = String::new();
     let mut copied = 0;
@@ -1612,8 +1612,42 @@ fn resolve_itertools_links(text: &mut String) -> bool {
         return false;
     }
     resolved.push_str(&implementation[copied..]);
-    text.replace_range(start..start + implementation.len(), &resolved);
+    text.replace_range(range, &resolved);
     true
+}
+
+/// Rustdoc includes the blanket implementations of `tracing`, which the HTTP client of `ryft-core` depends on, on the
+/// page of every type. With `--no-deps` it leaves item paths in their descriptions. Link to docs.rs instead. Any other
+/// item path remains for the check.
+fn resolve_tracing_links(text: &mut String) -> bool {
+    let mut is_resolved = false;
+    for (name, target, page) in [
+        ("Instrument", "crate::Span", "struct.Span.html"),
+        ("Instrument", "super::Span::current()", "struct.Span.html#method.current"),
+        ("WithSubscriber", "super::Subscriber", "trait.Subscriber.html"),
+        (
+            "WithSubscriber",
+            "crate::dispatcher#setting-the-default-subscriber",
+            "dispatcher/index.html#setting-the-default-subscriber",
+        ),
+    ] {
+        let Some(range) = blanket_implementation(text, name) else { continue };
+        let link = format!("href=\"{target}\"");
+        if text[range.clone()].contains(&link) {
+            let resolved = format!("href=\"https://docs.rs/tracing/latest/tracing/{page}\"");
+            text.replace_range(range.clone(), &text[range].replace(&link, &resolved));
+            is_resolved = true;
+        }
+    }
+    is_resolved
+}
+
+/// Returns the part of the page `text` that describes the blanket implementation of the trait `name`, if there is one.
+fn blanket_implementation(text: &str, name: &str) -> Option<Range<usize>> {
+    let (_, rest) = text.split_once(&format!(r#"<section id="impl-{name}-for-T""#))?;
+    let start = text.len() - rest.len();
+    let implementation = rest.split(r#"<section id="impl-"#).next().unwrap();
+    Some(start..start + implementation.len())
 }
 
 /// Compares the broken links of `artifact`, as `(page, href)` pairs, with the known broken links that the profile lists
@@ -3225,6 +3259,39 @@ mod tests {
             ),
         );
         assert!(!resolve_itertools_links(&mut page));
+    }
+
+    #[test]
+    fn test_resolve_tracing_links() {
+        let mut page = concat!(
+            r#"<a href="crate::Span">Span</a>"#,
+            r#"<section id="impl-Instrument-for-T" class="impl">"#,
+            r#"<a href="crate::Span">Span</a><a href="super::Span::current()">current</a>"#,
+            r#"<a href="crate::Other">Other</a>"#,
+            r#"</section><section id="impl-WithSubscriber-for-T" class="impl">"#,
+            r#"<a href="super::Subscriber">Subscriber</a><a href="super::Subscriber">Subscriber</a>"#,
+            r#"<a href="crate::dispatcher#setting-the-default-subscriber">default</a></section>"#,
+        )
+        .to_string();
+        assert!(resolve_tracing_links(&mut page));
+
+        // Links outside of the implementations and to other items stay the same.
+        assert_eq!(
+            page,
+            concat!(
+                r#"<a href="crate::Span">Span</a>"#,
+                r#"<section id="impl-Instrument-for-T" class="impl">"#,
+                r#"<a href="https://docs.rs/tracing/latest/tracing/struct.Span.html">Span</a>"#,
+                r#"<a href="https://docs.rs/tracing/latest/tracing/struct.Span.html#method.current">current</a>"#,
+                r#"<a href="crate::Other">Other</a>"#,
+                r#"</section><section id="impl-WithSubscriber-for-T" class="impl">"#,
+                r#"<a href="https://docs.rs/tracing/latest/tracing/trait.Subscriber.html">Subscriber</a>"#,
+                r#"<a href="https://docs.rs/tracing/latest/tracing/trait.Subscriber.html">Subscriber</a>"#,
+                r#"<a href="https://docs.rs/tracing/latest/tracing/dispatcher/index.html#setting-the-default-subscriber">"#,
+                "default</a></section>",
+            ),
+        );
+        assert!(!resolve_tracing_links(&mut page));
     }
 
     #[test]

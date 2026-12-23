@@ -4,14 +4,15 @@
 //! [`EpochOrder`] maps positions within the epoch to example indices. It computes each index when it is requested, so
 //! shuffling a large dataset stores no list of indices and resuming in the middle of an epoch replays no positions.
 //!
-//! The order depends only on the settings, the epoch and the length of the dataset. Every process therefore computes
+//! The order depends only on the settings, the epoch, and the length of the dataset. Every process therefore computes
 //! the same order without communicating, on every platform. Changing the seed or the length changes the whole order.
 //!
 //! # Choosing an Order
 //!
 //! Use [`Order::Shuffled`] to train on data that supports fast random access, such as examples in memory or on a local
 //! disk. Use [`Order::Sequential`] to evaluate a model. [`Order::BlockShuffled`] suits files that are stored remotely
-//! or compressed in blocks, where reading one example means loading the whole block that contains it.
+//! or compressed in blocks, where reading one example means loading the whole block that contains it. To train on
+//! several datasets with fixed proportions, use [`Order::Mixed`] as [described below](self#mixtures).
 //!
 //! For example, suppose that a dataset has four blocks with the examples `0 1 2`, `3 4 5`, `6 7 8` and `9`. The last
 //! block is shorter than the others. [`Order::BlockShuffled`] first shuffles the blocks. It then shuffles the examples
@@ -26,9 +27,45 @@
 //!
 //! A reader that keeps two blocks in memory loads each block once. A larger window mixes the examples better and needs
 //! more memory.
+//!
+//! # Mixtures
+//!
+//! [`Order::Mixed`] draws examples from several datasets in proportion to their weights. Join the datasets with
+//! [`IndexedDataset::concatenate`] and create one [`MixtureComponent`] for each of them, in the same order:
+//!
+//! ```rust
+//! # use std::sync::Arc;
+//! # use ryft_datasets::{IndexedDataset, MixtureComponent, Order};
+//! # fn main() -> Result<(), ryft_datasets::DatasetError> {
+//! let letters = vec!["a", "b", "c", "d"];
+//! let numbers = vec!["1", "2"];
+//! let components = Arc::new([
+//!     MixtureComponent::new(&letters, 1, Order::Sequential),
+//!     MixtureComponent::new(&numbers, 2, Order::Shuffled { seed: 42 }),
+//! ]);
+//! let order = Order::Mixed { components, epoch_length: 6 };
+//!
+//! // Two of three examples are numbers, although there are more letters.
+//! let examples = letters.concatenate(numbers);
+//! let first = order.epoch(0, examples.len())?;
+//! assert_eq!(first.iter().map(|index| examples.get(index)).collect::<Result<String, _>>()?, "21a12b");
+//! let second = order.epoch(1, examples.len())?;
+//! assert_eq!(second.iter().map(|index| examples.get(index)).collect::<Result<String, _>>()?, "12c12d");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Every block of consecutive positions that is as long as the sum of the weights contains exactly as many examples of
+//! each dataset as its weight. The proportions therefore hold throughout an epoch. They count examples, so a dataset
+//! with longer examples contributes a larger share of the tokens.
+//!
+//! The datasets run out at different times. Each of them then starts its next pass, for which its own order provides
+//! a new permutation. An epoch of a mixture thus has no natural end and needs an explicit length. The passes continue
+//! across epochs, so the examples that one epoch does not reach come first in the next one.
 
 use std::sync::Arc;
 
+use crate::datasets::IndexedDataset;
 use crate::errors::DatasetError;
 
 /// Number of rounds of a [`Permutation`]. Six rounds were enough to pass the statistical checks behind
@@ -42,7 +79,7 @@ const PERMUTATION_MINIMUM_BIT_COUNT: u32 = 6;
 
 /// Order in which each epoch visits the examples of a dataset.
 ///
-/// The variants that shuffle use a different order in every epoch. Refer to the
+/// The variants with a seed use a different order in every epoch. Refer to the
 /// [module documentation](self#choosing-an-order) for help with choosing between them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Order {
@@ -66,6 +103,16 @@ pub enum Order {
         /// Number of blocks in each window. The last window of an epoch can have fewer.
         window_block_count: usize,
     },
+
+    /// Mixes concatenated datasets in proportion to their weights. Refer to the [module documentation](self#mixtures)
+    /// for more information.
+    Mixed {
+        /// Datasets of the mixture in the order in which they were concatenated.
+        components: Arc<[MixtureComponent]>,
+
+        /// Number of positions in each epoch, which does not depend on the lengths of the datasets.
+        epoch_length: usize,
+    },
 }
 
 impl Order {
@@ -84,7 +131,8 @@ impl Order {
     /// # Errors
     ///
     /// Returns [`DatasetError::InvalidArgument`] if the block lengths of an [`Self::BlockShuffled`] order do not add up
-    /// to `len` or if its windows have no blocks.
+    /// to `len` or if its windows have no blocks. The same applies to a [`Self::Mixed`] order if the lengths of its
+    /// components do not add up to `len`, if all weights are zero, or if a component with a positive weight is empty.
     pub fn epoch(&self, epoch: u64, len: usize) -> Result<EpochOrder, DatasetError> {
         let state = match self {
             Self::Sequential => EpochOrderState::Sequential,
@@ -92,8 +140,11 @@ impl Order {
             Self::BlockShuffled { seed, block_lengths, window_block_count } => EpochOrderState::BlockShuffled(
                 BlockPermutation::new(len, derive_key(*seed, epoch), block_lengths, *window_block_count)?,
             ),
+            Self::Mixed { components, epoch_length } => {
+                EpochOrderState::Mixed(Mixture::new(len, epoch, components, *epoch_length)?)
+            }
         };
-        Ok(EpochOrder { len, state })
+        Ok(EpochOrder { len: self.epoch_length(len), state })
     }
 
     /// Returns a number that identifies this order, including its seed. It is the same on every platform.
@@ -106,16 +157,55 @@ impl Order {
                 let settings = [2, *seed, *window_block_count as u64];
                 fingerprint(settings.into_iter().chain(block_lengths.iter().map(|length| *length as u64)))
             }
+            Self::Mixed { components, epoch_length } => {
+                let settings = [3, *epoch_length as u64, components.len() as u64];
+                let components = components.iter().flat_map(|component| {
+                    [component.len as u64, component.weight as u64, component.order.fingerprint()]
+                });
+                fingerprint(settings.into_iter().chain(components))
+            }
         }
+    }
+
+    /// Returns the number of positions in each epoch for a dataset with `len` examples.
+    fn epoch_length(&self, len: usize) -> usize {
+        match self {
+            Self::Mixed { epoch_length, .. } => *epoch_length,
+            _ => len,
+        }
+    }
+}
+
+/// Dataset in an [`Order::Mixed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixtureComponent {
+    /// Number of examples in the dataset.
+    len: usize,
+
+    /// Number of examples that the dataset contributes to each block of positions.
+    weight: u32,
+
+    /// Order of the examples in each pass over the dataset.
+    order: Order,
+}
+
+impl MixtureComponent {
+    /// Creates a component that contributes the examples of `dataset` in proportion to `weight`. A weight of zero
+    /// leaves the dataset out of the mixture.
+    ///
+    /// Each pass over the dataset visits its examples in the given `order`, where the number of the pass takes the
+    /// place of the epoch. Use another seed for each component, so that their orders are unrelated.
+    pub fn new<D: ?Sized + IndexedDataset>(dataset: &D, weight: u32, order: Order) -> Self {
+        Self { len: dataset.len(), weight, order }
     }
 }
 
 /// Order of the examples in one epoch. Call [`Order::epoch`] to create it.
 ///
-/// Each example index appears at exactly one position.
+/// Each example index appears at exactly one position. Only an [`Order::Mixed`] can repeat or leave out examples.
 #[derive(Clone, Debug)]
 pub struct EpochOrder {
-    /// Number of examples in the dataset, which is also the number of positions.
+    /// Number of positions.
     len: usize,
 
     /// Mapping from positions to example indices.
@@ -143,6 +233,7 @@ impl EpochOrder {
             EpochOrderState::Sequential => position,
             EpochOrderState::Shuffled(permutation) => permutation.get(position),
             EpochOrderState::BlockShuffled(permutation) => permutation.get(position),
+            EpochOrderState::Mixed(mixture) => mixture.get(position)?,
         })
     }
 
@@ -163,6 +254,9 @@ enum EpochOrderState {
 
     /// Maps the positions through a permutation of the blocks and one permutation per window.
     BlockShuffled(BlockPermutation),
+
+    /// Maps each position to a dataset and the position within one of its passes.
+    Mixed(Mixture),
 }
 
 /// Permutation that shuffles blocks of examples and then the examples within each window of consecutive blocks.
@@ -241,6 +335,128 @@ impl BlockPermutation {
         // An empty block shares its offset with the block after it, so the last match is the block with the position.
         self.offsets.partition_point(|offset| *offset <= position) - 1
     }
+}
+
+/// Order of the examples in one epoch of a mixture.
+///
+/// The positions of all epochs form one sequence. The first dataset takes an evenly spaced share of it. The next one
+/// takes its share of the positions that remain, and so on. Counting the examples that a dataset contributed before a
+/// position therefore only needs a division for each dataset.
+#[derive(Clone, Debug)]
+struct Mixture {
+    /// Number of positions in all earlier epochs.
+    start: u128,
+
+    /// Sum of the weights of all datasets.
+    total_weight: u64,
+
+    /// Passes over each dataset.
+    components: Vec<MixturePasses>,
+}
+
+impl Mixture {
+    /// Prepares the given `epoch`. Returns an error if the `components` do not describe a dataset with `len` examples
+    /// or if they cannot provide any.
+    fn new(len: usize, epoch: u64, components: &[MixtureComponent], epoch_length: usize) -> Result<Self, DatasetError> {
+        let total = components.iter().map(|component| component.len as u128).sum::<u128>();
+        if total != len as u128 {
+            return Err(DatasetError::InvalidArgument {
+                message: format!("the lengths in the mixture add up to {total} for a dataset of length {len}"),
+            });
+        }
+
+        let total_weight = components.iter().map(|component| component.weight as u64).sum();
+        if total_weight == 0 {
+            return Err(DatasetError::InvalidArgument {
+                message: "a mixture must have at least one positive weight".to_string(),
+            });
+        }
+
+        let start = epoch as u128 * epoch_length as u128;
+        let mut positions = start..start + epoch_length as u128;
+        let mut remaining_weight = total_weight;
+        let mut offset = 0;
+        let mut passes = Vec::with_capacity(components.len());
+        for (index, MixtureComponent { len, weight, order }) in components.iter().enumerate() {
+            let pass_length = order.epoch_length(*len);
+            if *weight > 0 && pass_length == 0 {
+                return Err(DatasetError::InvalidArgument {
+                    message: format!("the dataset {index} in the mixture has a positive weight but no examples"),
+                });
+            }
+
+            let first = component_count(positions.start, *weight, remaining_weight);
+            let end = component_count(positions.end, *weight, remaining_weight);
+            let pass_numbers = match first < end {
+                true => first / pass_length as u128..(end - 1) / pass_length as u128 + 1,
+                false => 0..0,
+            };
+
+            passes.push(MixturePasses {
+                offset,
+                weight: *weight,
+                pass_length,
+                first_pass: pass_numbers.start,
+                passes: pass_numbers.map(|pass| order.epoch(pass as u64, *len)).collect::<Result<_, _>>()?,
+            });
+
+            positions = positions.start - first..positions.end - end;
+            remaining_weight -= *weight as u64;
+            offset += len;
+        }
+
+        Ok(Self { start, total_weight, components: passes })
+    }
+
+    /// Returns the index of the example at `position`, or [`None`] if `position` is not in the prepared epoch.
+    fn get(&self, position: usize) -> Option<usize> {
+        let mut position = self.start + position as u128;
+        let mut remaining_weight = self.total_weight;
+        for component in &self.components {
+            let count = component_count(position, component.weight, remaining_weight);
+            if component_count(position + 1, component.weight, remaining_weight) > count {
+                let pass_length = component.pass_length as u128;
+                let pass = &component.passes[(count / pass_length - component.first_pass) as usize];
+                return Some(component.offset + pass.get((count % pass_length) as usize)?);
+            }
+
+            position -= count;
+            remaining_weight -= component.weight as u64;
+        }
+
+        None
+    }
+}
+
+/// Passes over one dataset of a [`Mixture`] in one epoch.
+#[derive(Clone, Debug)]
+struct MixturePasses {
+    /// Index of the first example of the dataset in the concatenated one.
+    offset: usize,
+
+    /// Weight of the dataset.
+    weight: u32,
+
+    /// Number of positions in each pass.
+    pass_length: usize,
+
+    /// Number of the first pass that the epoch reaches.
+    first_pass: u128,
+
+    /// Orders of all passes that the epoch reaches.
+    passes: Vec<EpochOrder>,
+}
+
+/// Returns how many of the first `position_count` positions belong to a dataset with the given `weight`.
+/// The datasets that share these positions have the given `total_weight`.
+fn component_count(position_count: u128, weight: u32, total_weight: u64) -> u128 {
+    if weight == 0 {
+        return 0;
+    }
+
+    // Count the complete blocks of positions separately, because the product could overflow otherwise.
+    let (weight, total_weight) = (weight as u128, total_weight as u128);
+    position_count / total_weight * weight + position_count % total_weight * weight / total_weight
 }
 
 /// Pseudorandom permutation of the integers below `len` that a key determines.
@@ -384,21 +600,56 @@ mod tests {
     }
 
     #[test]
+    fn test_order_epoch_invalid_mixture() {
+        let examples = [(); 3];
+        let epoch = |components: &[(usize, u32)], epoch_length| {
+            let component = |(len, weight)| MixtureComponent::new(&examples[..len], weight, Order::Sequential);
+            let components = components.iter().copied().map(component).collect();
+            Order::Mixed { components, epoch_length }.epoch(0, 3).map(|order| order.len())
+        };
+        let error = |message: &str| Err(DatasetError::InvalidArgument { message: message.to_string() });
+        assert_eq!(epoch(&[(1, 1), (2, 1)], 0), Ok(0));
+        assert_eq!(
+            epoch(&[(1, 1), (3, 1)], 4),
+            error("the lengths in the mixture add up to 4 for a dataset of length 3")
+        );
+        assert_eq!(epoch(&[(1, 0), (2, 0)], 4), error("a mixture must have at least one positive weight"));
+        assert_eq!(
+            epoch(&[(3, 1), (0, 1)], 4),
+            error("the dataset 1 in the mixture has a positive weight but no examples")
+        );
+    }
+
+    #[test]
     fn test_order_fingerprint() {
         let block_shuffled = |seed, block_lengths: &[usize], window_block_count| {
             Order::BlockShuffled { seed, block_lengths: block_lengths.into(), window_block_count }.fingerprint()
+        };
+        let mixed = |components: &[(usize, u32, u64)], epoch_length| {
+            let component =
+                |(len, weight, seed)| MixtureComponent::new(&vec![(); len], weight, Order::Shuffled { seed });
+            Order::Mixed { components: components.iter().copied().map(component).collect(), epoch_length }.fingerprint()
         };
 
         // Compare the exact results, because a changed fingerprint breaks saved states.
         assert_eq!(Order::Sequential.fingerprint(), 0xa706dd2f4d197e6f);
         assert_eq!(Order::Shuffled { seed: 42 }.fingerprint(), 0x2718a7aabc33db07);
         assert_eq!(block_shuffled(42, &[3, 1], 2), 0x090352ddaac117ff);
+        assert_eq!(mixed(&[(1, 2, 42), (3, 1, 43)], 5), 0xf6d121ee84b79228);
 
         // Every setting changes the fingerprint.
         assert_ne!(Order::Shuffled { seed: 43 }.fingerprint(), Order::Shuffled { seed: 42 }.fingerprint());
         assert_ne!(block_shuffled(43, &[3, 1], 2), block_shuffled(42, &[3, 1], 2));
         assert_ne!(block_shuffled(42, &[1, 3], 2), block_shuffled(42, &[3, 1], 2));
         assert_ne!(block_shuffled(42, &[3, 1], 1), block_shuffled(42, &[3, 1], 2));
+        for (components, epoch_length) in [
+            ([(2, 2, 42), (3, 1, 43)], 5),
+            ([(1, 1, 42), (3, 1, 43)], 5),
+            ([(1, 2, 42), (3, 1, 42)], 5),
+            ([(1, 2, 42), (3, 1, 43)], 6),
+        ] {
+            assert_ne!(mixed(&components, epoch_length), mixed(&[(1, 2, 42), (3, 1, 43)], 5));
+        }
     }
 
     #[test]
@@ -485,6 +736,60 @@ mod tests {
         let mut indices = order.epoch(0, 4).unwrap().iter().collect::<Vec<_>>();
         indices.sort_unstable();
         assert_eq!(indices, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_epoch_order_get_mixed() {
+        let (small, large, unused) = (vec![(); 3], vec![(); 10], vec![(); 5]);
+        let (small_order, large_order) = (Order::Shuffled { seed: 1 }, Order::Shuffled { seed: 2 });
+        let components = Arc::new([
+            MixtureComponent::new(&small, 3, small_order.clone()),
+            MixtureComponent::new(&unused, 0, Order::Sequential),
+            MixtureComponent::new(&large, 4, large_order.clone()),
+            MixtureComponent::new(&unused[..0], 0, Order::Sequential),
+        ]);
+        let order = Order::Mixed { components: components.clone(), epoch_length: 16 };
+        let epochs = (0..20).map(|epoch| order.epoch(epoch, 18).unwrap()).collect::<Vec<_>>();
+        assert!(epochs.iter().all(|epoch| epoch.len() == 16 && epoch.get(16).is_none()));
+
+        // The proportions are exact in each block of seven positions, even if two epochs share the block.
+        let indices = epochs.iter().flat_map(EpochOrder::iter).collect::<Vec<_>>();
+        for block in indices.as_chunks::<7>().0 {
+            assert_eq!(block.iter().filter(|index| **index < 3).count(), 3);
+            assert_eq!(block.iter().filter(|index| **index >= 8).count(), 4);
+        }
+
+        // Each dataset goes through its own passes without regard to the epochs.
+        let passes =
+            |order: Order, len| (0..).flat_map(move |pass| order.epoch(pass, len).unwrap().iter().collect::<Vec<_>>());
+        let small_indices = indices.iter().copied().filter(|index| *index < 3).collect::<Vec<_>>();
+        assert_eq!(small_indices, passes(small_order, 3).take(small_indices.len()).collect::<Vec<_>>());
+        let large_indices = indices.iter().filter(|index| **index >= 8).map(|index| index - 8).collect::<Vec<_>>();
+        assert_eq!(large_indices, passes(large_order, 10).take(large_indices.len()).collect::<Vec<_>>());
+
+        // The epoch length only determines where the sequence is split.
+        let whole = Order::Mixed { components: components.clone(), epoch_length: indices.len() };
+        assert_eq!(whole.epoch(0, 18).unwrap().iter().collect::<Vec<_>>(), indices);
+
+        // A late epoch neither overflows nor needs the earlier ones.
+        let order = Order::Mixed { components, epoch_length: 7 };
+        let mut indices = order.epoch(u64::MAX, 18).unwrap().iter().collect::<Vec<_>>();
+        indices.sort_unstable();
+        assert_eq!(indices[..3], [0, 1, 2]);
+        assert!(indices[3..].iter().all(|index| (8..18).contains(index)));
+    }
+
+    #[test]
+    fn test_epoch_order_get_mixed_nested() {
+        let datasets = [vec![(); 2], vec![(); 3], vec![(); 1]];
+        let component = |index: usize, weight| MixtureComponent::new(&datasets[index], weight, Order::Sequential);
+        let inner = Order::Mixed { components: Arc::new([component(0, 1), component(1, 1)]), epoch_length: 4 };
+        let inner = MixtureComponent::new(&vec![(); 5], 2, inner);
+        let order = Order::Mixed { components: Arc::new([inner, component(2, 1)]), epoch_length: 12 };
+        let indices = order.epoch(0, 6).unwrap().iter().filter(|index| *index < 5).collect::<Vec<_>>();
+
+        // The second epoch of the inner mixture continues with the example `4`.
+        assert_eq!(indices, [2, 0, 3, 1, 4, 0, 2, 1]);
     }
 
     #[test]
