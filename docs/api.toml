@@ -82,8 +82,13 @@ gated-pages = ["ryft_cuda/xla/index.html", "ryft_cuda/kernels/cutile/index.html"
 # well. Give it pages when it is released.
 [[packages]]
 name = "ryft-datasets"
+features = ["checkpoints", "xla", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps"]
 pages = false
 reason = "It is not ready for release, and the guide does not cover it yet."
+gated-pages = [
+  "ryft_datasets/checkpoints/index.html",
+  "ryft_datasets/xla/index.html",
+]
 
 [[packages]]
 name = "ryft-kernels"

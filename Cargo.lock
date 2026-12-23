@@ -1942,7 +1942,10 @@ version = "0.0.1"
 dependencies = [
  "indoc",
  "pretty_assertions",
+ "ryft-checkpoints",
  "ryft-core",
+ "ryft-pjrt",
+ "ryft-xla",
  "serde",
  "serde_json",
  "tempfile",
