@@ -2240,7 +2240,7 @@ mod tests {
                 context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[destination])?;
             } else {
                 // The body has a lower region ID even though its allocation comes second.
-                context.for_loop(0..1, vec![references[0].clone()], |index, state| {
+                context.for_loop(0..1, None, vec![references[0].clone()], |index, state| {
                     let body = index.context();
                     let local = body.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
                     let copy =
@@ -2723,7 +2723,8 @@ mod tests {
             let context = references[0].context();
             let allocate = TmemOperation::Allocate { rows: 128, columns: 32 };
             let destination = context.bind(Extension(Tmem(allocate)), vec![], &[])?;
-            let state = context.for_loop(0..2, vec![destination[0].clone(), references[0].clone()], |_, state| {
+            let inputs = vec![destination[0].clone(), references[0].clone()];
+            let state = context.for_loop(0..2, None, inputs, |_, state| {
                 state[0].write(&state[1].read()?)?;
                 Ok(state)
             })?;

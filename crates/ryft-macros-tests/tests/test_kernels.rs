@@ -1618,7 +1618,7 @@ fn test_kernel_tiled_matmul() {
                 coordinates[1].clone(),
                 accumulator,
             ];
-            let values = context.for_loop(0..1, state, |depth, mut values| {
+            let values = context.for_loop(0..1, None, state, |depth, mut values| {
                 let context = depth.context();
                 let left =
                     context.tile_load(&values[0], vec![32, 32], &[values[2].clone(), depth.clone()], Some(0.0f32))?;
@@ -1700,7 +1700,7 @@ fn test_kernel_loops() {
         let context = references[0].context();
         let accumulator = context.zeros::<f32>([2])?;
         let state = vec![references[0].clone(), accumulator];
-        let values = context.for_loop(0..2, state, |_, mut values| {
+        let values = context.for_loop(0..2, None, state, |_, mut values| {
             let input = values[0].read()?;
             let operation = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
             values[1] = values[0].context().bind(operation, vec![], &[values[1].clone(), input])?.remove(0);

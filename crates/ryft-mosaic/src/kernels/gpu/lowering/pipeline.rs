@@ -974,7 +974,7 @@ mod tests {
         let definition = KernelDefinition::trace(call, |(references, coordinates)| {
             let context = references[0].context();
             let state = vec![references[0].clone(), coordinates[0].clone()];
-            context.for_loop(1..4, state, |index, state| {
+            context.for_loop(1..4, None, state, |index, state| {
                 let body = index.context();
                 let row = index.mul(&body.scalar::<i64>(2)?)?.add(&body.scalar::<i64>(1)?)?;
                 let indices = [state[1].clone(), row, body.scalar::<i64>(0)?];
@@ -1008,10 +1008,10 @@ mod tests {
         let definition = |explicit_copy| {
             KernelDefinition::trace(call.clone(), |(references, _)| {
                 let context = references[0].context();
-                context.for_loop(0..3, references.clone(), |index, state| {
+                context.for_loop(0..3, None, references.clone(), |index, state| {
                     let body = index.context();
                     body.tile_load(&state[1], [4], std::slice::from_ref(&index), Some(0f32))?;
-                    body.for_loop(0..2, state, |index, state| {
+                    body.for_loop(0..2, None, state, |index, state| {
                         let body = index.context();
                         if explicit_copy {
                             let scratch = body.scratch::<f32>([12], 16)?;

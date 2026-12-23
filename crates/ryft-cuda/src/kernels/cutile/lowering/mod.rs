@@ -6050,7 +6050,7 @@ mod tests {
             let context = references[0].context();
             let inputs =
                 vec![references[2].read()?, references[0].read()?, references[1].read()?, references[2].clone()];
-            context.for_loop(0..3, inputs, |_, values: Vec<NestedTracer>| {
+            context.for_loop(0..3, None, inputs, |_, values: Vec<NestedTracer>| {
                 let context = values[0].context();
                 let scaled = context
                     .bind(ArrayIrOperation::from(ArrayOperation::Mul(MulOperation::new())), vec![], &values[..2])?

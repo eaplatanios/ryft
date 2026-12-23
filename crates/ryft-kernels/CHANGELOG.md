@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Changed
 
+- `KernelContextExtension::for_loop` now takes `unroll_factor` after the range. Pass `None` for a plain loop or
+  `Some(n)` to group up to `n` consecutive steps. The body must implement `FnMut` because tracing can call it
+  more than once.
 - `KernelContextExtension::while_loop` now takes `pipeline_stages` after the bound. Pass `None` to inherit the
   kernel schedule or `Some(stages)` to override it for this loop. Compiler reports identify ignored hints.
 - `KernelContextExtension::tile_pipeline` now takes `stages` after the tile bound. Pass `None` for the default of

@@ -2059,7 +2059,7 @@ mod tests {
             let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
             KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
-                context.for_loop(0..4, references.clone(), |index, state| {
+                context.for_loop(0..4, None, references.clone(), |index, state| {
                     let source = ReferenceView::new(state[0].clone())?.dynamic_index(axis, &index)?;
                     let scratch = index.context().scratch::<f32>([4], alignment)?;
                     let token = index.context().async_copy(&source, &scratch)?;

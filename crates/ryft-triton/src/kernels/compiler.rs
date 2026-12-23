@@ -346,11 +346,11 @@ impl KernelCompiler for Compiler {
             .with_dense_body(kernel, |id, operation| match operation {
                 KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
                     let stages = operation.pipeline_stages()?;
-                    let pipeline = lowering::Pipeline::new(kernel, id, stages.get())?;
+                    let counted = lowering::CountedLoop::new(kernel, id, Some(stages))?;
                     let instruction = kernel.definition().body().instruction(id).unwrap();
                     let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
                     let requested = format!("tt.num_stages = {stages} at {location}");
-                    if let Err(reason) = pipeline {
+                    if let Err(reason) = counted {
                         return Some(KernelSetting::Rejected { requested, reason: reason.into() });
                     }
 

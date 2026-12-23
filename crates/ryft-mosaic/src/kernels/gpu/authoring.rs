@@ -199,7 +199,7 @@ where
 /// # fn invalid(left: &Matrix, right: &Matrix) -> Result<Matrix, ProgramError> {
 /// with_tmem_accumulator(left, right, |accumulator| {
 ///     let inputs = vec![left.value().clone(), right.value().clone()];
-///     left.value().context().for_loop(0..2, inputs, |_, state| {
+///     left.value().context().for_loop(0..2, None, inputs, |_, state| {
 ///         let a = ValueProjection::<ArrayType>::into_projected(state[0].clone())?;
 ///         let b = ValueProjection::<ArrayType>::into_projected(state[1].clone())?;
 ///         accumulator.accumulate(&a, &b)?;

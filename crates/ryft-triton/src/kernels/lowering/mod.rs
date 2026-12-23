@@ -23,11 +23,12 @@
 //! Sequential grid axes become `scf.for` loops inside each program, nested in declared axis order, so every program
 //! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. A flat block
 //! index such as `worker + workers * step` tiles both axes when [`BlockMapping::has_mixed_radix_tiling`] proves that
-//! every grid point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded
-//! `while` loops with scalar predicates become `scf.while` loops and conditions become `scf.if` operations. A loop with
-//! an explicit pipeline hint and [proven bounds](VerifiedKernel::loop_bounds) becomes an `scf.for` with
-//! `tt.num_stages`. Even when the requested count matches the kernel default, this attribute lets Triton
-//! pipeline additional loads.
+//! every grid point addresses a distinct window. The last step can leave some or all lanes of a worker masked.
+//!
+//! When [loop bounds](VerifiedKernel::loop_bounds) determine the trip count on entry, the loop becomes an `scf.for`.
+//! Only an explicit pipeline hint sets `tt.num_stages`. Even when the requested count matches the kernel default, this
+//! attribute lets Triton pipeline additional loads. Other scalar loop predicates keep `scf.while` and conditions become
+//! `scf.if`.
 //!
 //! Dot products accumulate in `F32`. The arithmetic lowering checks both input precision and the requested algorithm.
 //! The exponential takes and produces `F32`. Explicit conversions can widen an `F32` tile for an `F64` sum and narrow
@@ -142,6 +143,7 @@
 //! Swaps can yield unobservable placeholders so that nested regions still have well-typed outputs.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use ryft_core::{
@@ -287,7 +289,7 @@ struct PromotedWindow<'c, 't> {
 
 /// A loop whose predicate and semantic bound can be replaced by a single trip count.
 #[derive(Clone)]
-pub(super) struct Pipeline {
+pub(super) struct CountedLoop {
     /// Position of the induction variable in the portable loop state.
     counter: usize,
 
@@ -297,19 +299,19 @@ pub(super) struct Pipeline {
     /// Position of an invariant runtime limit, if any.
     limit: Option<usize>,
 
-    /// Explicit stage count for this loop.
-    stages: usize,
+    /// Explicit stage count, even when it matches the kernel default.
+    stages: Option<NonZeroUsize>,
 }
 
-impl Pipeline {
+impl CountedLoop {
     /// Checks the requested depth only when the loop can use it. Other loops keep their predicate and ignore the hint.
     pub(super) fn new(
         kernel: &VerifiedKernel<'_>,
         id: InstructionId,
-        stages: usize,
+        stages: Option<NonZeroUsize>,
     ) -> Option<Result<Self, &'static str>> {
         let (counter, range, limit) = kernel.loop_bounds(id)?;
-        if stages > 8 {
+        if stages.is_some_and(|stages| stages.get() > 8) {
             return Some(Err("Triton supports at most eight pipeline stages"));
         }
         Some(Ok(Self { counter, range, limit, stages }))
@@ -339,8 +341,8 @@ struct Lowering<'c, 't> {
     /// Instructions that require a workgroup barrier before their memory access.
     barriers_before: HashSet<InstructionId>,
 
-    /// Counted loops with an explicit stage count, indexed by the instruction that binds their initial state.
-    pipelines: HashMap<InstructionId, Pipeline>,
+    /// Counted loops indexed by the instruction that binds their initial state.
+    counted_loops: HashMap<InstructionId, CountedLoop>,
 
     /// Promoted windows whose scope encloses the current point of construction, in the order in which they started.
     windows: Vec<PromotedWindow<'c, 't>>,
@@ -1132,8 +1134,8 @@ impl<'c, 't> Lowering<'c, 't> {
                         })?;
                     let condition = region.with_id(instruction.regions()[0])?;
                     let body = region.with_id(instruction.regions()[1])?;
-                    let pipeline = self.pipelines.get(&InstructionId::new(region.id(), index)).cloned();
-                    self.bounded_while(block, [condition, body], &inputs, bound as i64, pipeline, empty_grid)?
+                    let counted = self.counted_loops.get(&InstructionId::new(region.id(), index)).cloned();
+                    self.bounded_while(block, [condition, body], &inputs, bound as i64, counted, empty_grid)?
                 }
                 operation => {
                     return Err(Error::Unsupported {
@@ -1248,7 +1250,7 @@ impl<'c, 't> Lowering<'c, 't> {
         [condition_region, body_region]: [RegionRef<'_, ArrayIrValue<Array>, KernelOperation>; 2],
         inputs: &[LoweringValue<'c, 't>],
         bound: i64,
-        pipeline: Option<Pipeline>,
+        counted: Option<CountedLoop>,
         empty_grid: bool,
     ) -> Result<Vec<LoweringValue<'c, 't>>, Error> {
         let predicate = &condition_region.atoms()[condition_region.output_ids()[0].index()];
@@ -1262,7 +1264,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // A counted loop takes its counter from the induction variable. The other loop carries and promoted windows
         // have the same order in both forms. Only the general loop needs a separate iteration counter.
-        let counter = pipeline.as_ref().map(|pipeline| pipeline.counter);
+        let counter = counted.as_ref().map(|counted| counted.counter);
         let mut initial = inputs
             .iter()
             .enumerate()
@@ -1277,7 +1279,7 @@ impl<'c, 't> Lowering<'c, 't> {
             initial.iter().map(|value| Ok((value.r#type()?, location))).collect::<Result<Vec<_>, Error>>()?;
         let wide = self.context.signless_integer_type(64);
 
-        let (operation, final_counter) = if let Some(Pipeline { counter, range, limit, stages }) = pipeline {
+        let (operation, final_counter) = if let Some(CountedLoop { counter, range, limit, stages }) = counted {
             let lower = self.integer(block, range.start as i64)?;
             let mut upper = self.integer(block, range.end as i64)?;
             let step = self.integer(block, 1)?;
@@ -1309,8 +1311,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.loop_body(&mut body, body_region, inputs, Some((counter, induction)), count, empty_grid)?;
             body.append_operation(scf::r#yield(&yielded, location)?)?;
             let mut operation = scf::r#for(lower, upper, step, &initial, false, body.try_into()?, location)?;
-            let stages = self.context.integer_attribute(self.context.signless_integer_type(32), stages as i64);
-            operation.set_discardable_attribute("tt.num_stages", stages);
+            if let Some(stages) = stages {
+                let stages =
+                    self.context.integer_attribute(self.context.signless_integer_type(32), stages.get() as i64);
+                operation.set_discardable_attribute("tt.num_stages", stages);
+            }
+
             (block.append_operation(operation)?, Some((counter, end)))
         } else {
             initial.push(self.integer(block, 0)?);
@@ -1480,17 +1486,16 @@ pub(super) fn lower_for_target<'c, 't>(
     context.load_dialect(DialectHandle::arith()?)?;
     context.load_dialect(DialectHandle::scf()?)?;
 
-    let mut pipelines = HashMap::new();
+    let mut counted_loops = HashMap::new();
     for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
         if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation()
-            && let Some(stages) = operation.pipeline_stages()
-            && let Some(pipeline) = Pipeline::new(kernel, id, stages.get())
+            && let Some(counted) = CountedLoop::new(kernel, id, operation.pipeline_stages())
         {
-            let pipeline = pipeline.map_err(|reason| {
+            let counted = counted.map_err(|reason| {
                 Error::Unsupported { operation: WHILE_OPERATION_NAME, reason: reason.into() }
                     .at_instruction(id, instruction.provenance())
             })?;
-            pipelines.insert(id, pipeline);
+            counted_loops.insert(id, counted);
         }
     }
 
@@ -1504,7 +1509,7 @@ pub(super) fn lower_for_target<'c, 't>(
         explicit_maximum: matches!(target, Target::Cuda { major: 10, minor: 0 }),
         promotions,
         barriers_before,
-        pipelines,
+        counted_loops,
         windows: Vec::new(),
     };
 
@@ -1660,8 +1665,6 @@ fn validate_dimension(r#type: &DimensionType) -> Result<(), Error> {
 mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use std::env::var;
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
-    use std::num::NonZeroUsize;
     #[cfg(feature = "cuda")]
     use std::str::from_utf8;
 
@@ -1763,7 +1766,7 @@ mod tests {
             explicit_maximum: false,
             promotions: Vec::new(),
             barriers_before: HashSet::new(),
-            pipelines: HashMap::new(),
+            counted_loops: HashMap::new(),
             windows: Vec::new(),
         }
     }
@@ -2757,7 +2760,7 @@ mod tests {
     #[test]
     fn test_lower_loop_pipeline_stages() {
         // The first loop carries a promoted window and returns its final counter. The second uses a literal limit
-        // greater than its semantic bound. The last loop takes the kernel default.
+        // greater than its semantic bound.
         #[kernel(crate = "ryft_kernels")]
         fn count(
             #[input(data_type = U32, rank = 0)] length: &Array,
@@ -2792,14 +2795,15 @@ mod tests {
         let definition = count::definition(&scalar, &scalar).unwrap();
         let kernel = definition.verify().unwrap();
         let context = Context::new();
-        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let lowered = lower(&context, &kernel, &Options::default(), &schedule).unwrap();
+
+        // The first and last loops use the same depth. Only the explicit request sets the attribute.
         let loops = operations(&lowered.module, "scf.for");
-        assert_eq!(loops.len(), 2);
-        for (operation, stages) in loops.iter().zip([3, 1]) {
-            assert_eq!(operation.integer_attribute("tt.num_stages").unwrap().signless_value(), stages);
-        }
-        let general = operations(&lowered.module, "scf.while");
-        assert_eq!(general.len(), 1);
+        assert_eq!(loops.len(), 3);
+        assert_eq!(loops[0].integer_attribute("tt.num_stages").unwrap().signless_value(), 3);
+        assert_eq!(loops[1].integer_attribute("tt.num_stages").unwrap().signless_value(), 1);
+        assert!(!loops[2].has_attribute("tt.num_stages"));
 
         // The runtime upper bound widens the unsigned limit before clipping it. The literal bound clips exactly.
         let upper = loops[0].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
@@ -2810,7 +2814,7 @@ mod tests {
         assert_eq!(upper.integer_attribute("value").unwrap().signless_value(), 4);
 
         // Each following loop consumes the clipped upper bound converted back to the U32 counter type.
-        for (source, consumer, position) in [(loops[0], loops[1], 3), (loops[1], general[0], 1)] {
+        for (source, consumer, position) in [(loops[0], loops[1], 3), (loops[1], loops[2], 4)] {
             let input = consumer.operand_value(position).unwrap().cast::<OperationResultRef>().unwrap();
             let counter = input.operation().unwrap();
             assert_eq!(counter.name().as_str().unwrap(), "arith.trunci");
@@ -4197,8 +4201,7 @@ mod tests {
 
     #[test]
     fn test_lower_promoted_read_write_loop() {
-        // The `while` loop carries the promoted value after its ordinary carries and before its iteration counter, and
-        // its condition yields the value unchanged.
+        // The induction variable supplies the index, so the promoted window is the only loop carry.
         let definition = double_repeatedly::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1f32, 2.0]).unwrap()], 1),
@@ -4260,64 +4263,51 @@ mod tests {
                 %34 = arith.addi %c0_i64_6, %c2_i64_7 : i64
                 %c0_i64_8 = arith.constant 0 : i64
                 %c0_i64_9 = arith.constant 0 : i64
-                %35:3 = scf.while (%arg1 = %c0_i64_8, %arg2 = %33, %arg3 = %c0_i64_9) : (i64, tensor<2xf32>, i64) -> \
-                    (i64, tensor<2xf32>, i64) {
-                  %c2_i64_16 = arith.constant 2 : i64
-                  %65 = arith.cmpi slt, %arg3, %c2_i64_16 : i64
-                  %66:2 = scf.if %65 -> (i1, tensor<2xf32>) {
-                    %c2_i64_17 = arith.constant 2 : i64
-                    %67 = arith.cmpi slt, %arg1, %c2_i64_17 : i64
-                    scf.yield %67, %arg2 : i1, tensor<2xf32>
-                  } else {
-                    %false = arith.constant false
-                    scf.yield %false, %arg2 : i1, tensor<2xf32>
-                  }
-                  scf.condition(%66#0) %arg1, %66#1, %arg3 : i64, tensor<2xf32>, i64
-                } do {
-                ^bb0(%arg1: i64, %arg2: tensor<2xf32>, %arg3: i64):
-                  %c1_i64_16 = arith.constant 1 : i64
+                %c2_i64_10 = arith.constant 2 : i64
+                %c1_i64_11 = arith.constant 1 : i64
+                %35 = scf.for %arg1 = %c0_i64_9 to %c2_i64_10 step %c1_i64_11 iter_args(%arg2 = %33) -> \
+                    (tensor<2xf32>)  : i64 {
+                  %c1_i64_18 = arith.constant 1 : i64
                   %65 = arith.addf %arg2, %arg2 : tensor<2xf32>
-                  %66 = arith.addi %arg1, %c1_i64_16 : i64
-                  %c1_i64_17 = arith.constant 1 : i64
-                  %67 = arith.addi %arg3, %c1_i64_17 : i64
-                  scf.yield %66, %65, %67 : i64, tensor<2xf32>, i64
+                  %66 = arith.addi %arg1, %c1_i64_18 : i64
+                  scf.yield %65 : tensor<2xf32>
                 }
-                %true_10 = arith.constant true
-                %36 = tt.splat %true_10 : i1 -> tensor<2xi1>
+                %true_12 = arith.constant true
+                %36 = tt.splat %true_12 : i1 -> tensor<2xi1>
                 %37 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
                 %38 = tt.reshape %37 : tensor<2xi32> -> tensor<2xi32>
                 %39 = arith.extsi %38 : tensor<2xi32> to tensor<2xi64>
                 %40 = tt.broadcast %39 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_11 = arith.constant 2 : i64
-                %41 = tt.splat %c2_i64_11 : i64 -> tensor<2xi64>
+                %c2_i64_13 = arith.constant 2 : i64
+                %41 = tt.splat %c2_i64_13 : i64 -> tensor<2xi64>
                 %42 = arith.cmpi slt, %40, %41 : tensor<2xi64>
                 %43 = arith.andi %36, %42 : tensor<2xi1>
                 %44 = tt.splat %true : i1 -> tensor<2xi1>
                 %45 = arith.andi %43, %44 : tensor<2xi1>
-                %c0_i64_12 = arith.constant 0 : i64
-                %46 = tt.splat %c0_i64_12 : i64 -> tensor<2xi64>
+                %c0_i64_14 = arith.constant 0 : i64
+                %46 = tt.splat %c0_i64_14 : i64 -> tensor<2xi64>
                 %47 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
                 %48 = arith.addi %47, %40 : tensor<2xi64>
                 %49 = tt.splat %2 : i64 -> tensor<2xi64>
                 %50 = arith.cmpi slt, %48, %49 : tensor<2xi64>
                 %51 = arith.andi %45, %50 : tensor<2xi1>
-                %c2_i64_13 = arith.constant 2 : i64
-                %52 = tt.splat %c2_i64_13 : i64 -> tensor<2xi64>
+                %c2_i64_15 = arith.constant 2 : i64
+                %52 = tt.splat %c2_i64_15 : i64 -> tensor<2xi64>
                 %53 = arith.cmpi sge, %48, %46 : tensor<2xi64>
                 %54 = arith.cmpi slt, %48, %52 : tensor<2xi64>
                 %55 = arith.andi %53, %54 : tensor<2xi1>
                 %56 = arith.andi %51, %55 : tensor<2xi1>
-                %c0_i64_14 = arith.constant 0 : i64
-                %57 = tt.splat %c0_i64_14 : i64 -> tensor<2xi64>
+                %c0_i64_16 = arith.constant 0 : i64
+                %57 = tt.splat %c0_i64_16 : i64 -> tensor<2xi64>
                 %58 = arith.select %55, %48, %57 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_15 = arith.constant 1 : i64
-                %59 = tt.splat %c1_i64_15 : i64 -> tensor<2xi64>
+                %c1_i64_17 = arith.constant 1 : i64
+                %59 = tt.splat %c1_i64_17 : i64 -> tensor<2xi64>
                 %60 = arith.muli %58, %59 : tensor<2xi64>
                 %61 = arith.addi %57, %60 : tensor<2xi64>
                 %62 = arith.select %56, %61, %57 : tensor<2xi1>, tensor<2xi64>
                 %63 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
                 %64 = tt.addptr %63, %62 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %64, %35#1, %56 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                tt.store %64, %35, %56 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }

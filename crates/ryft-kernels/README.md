@@ -1151,7 +1151,9 @@ for k in 0..DEPTH_TILES {
 
 The index stays a staged `I64` scalar. A shorter final group runs only the remaining steps. Each addition still uses the
 previous total. The two products read independent tiles, so a compiler can load the second pair of tiles while computing
-the first product. The equivalent tracing method is `KernelContextExtension::unrolled_for_loop`.
+the first product. With the [explicit tracing API][authoring], call
+`context.for_loop(0..DEPTH_TILES, Some(2), inputs, body)` to trace the same pairs. Pass `None` to trace one step
+without spending the unrolling budget.
 
 To favor reuse of a right tile across rows, declare `grid(row = grouped(ROWS, 2), column = COLUMNS)`. In row-major grid
 order, the first two programs compute tiles `[0, 0]` and `[1, 0]`. Both read `right_tiles.load([k, 0])` at each step.

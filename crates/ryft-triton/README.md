@@ -311,11 +311,11 @@ Triton accepts one to eight pipeline stages and defaults to two. It rejects an e
 one and three stages alongside the default. It also tries `Options::default().with_warp_count(8)?` with the default
 schedule to request eight warps per program instead of four.
 
-Use `#[pipeline(stages = 3)]` next to `#[bound(64)]` to request three stages for a single loop. If
-`VerifiedKernel::loop_bounds` proves the trip count, the compiler sets `tt.num_stages` on the corresponding `scf.for`.
+When `VerifiedKernel::loop_bounds` proves the trip count, the compiler emits `scf.for` and leaves the pipeline depth
+to the kernel schedule. Use `#[pipeline(stages = 3)]` next to `#[bound(64)]` to set `tt.num_stages` on a single loop.
 An explicit count can make loads eligible for pipelining even when they do not feed a dot product. The tuning key
 therefore distinguishes an explicit hint from an equal kernel default. The report marks a forwarded hint as `Applied`
-even if Triton finds no loads to move. Other predicates keep `scf.while` and report the hint as `Ignored`.
+even if Triton finds no loads to move. Other predicates keep `scf.while` and report any hint as `Ignored`.
 
 The schema stays at version 1 until the first release. Restoration checks the contents of each record, including all
 limits. Regenerate incompatible records from earlier builds along with any ahead-of-time (AOT) bundles and tuning

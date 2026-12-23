@@ -4095,7 +4095,8 @@ mod tests {
             KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let result = references[0].context().for_loop(0..4, vec![references[0].read()?], |index, values| {
+            let initial = references[0].read()?;
+            let result = references[0].context().for_loop(0..4, None, vec![initial], |index, values| {
                 let context = index.context();
                 let one = context.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
                 let next = context.bind(
@@ -4501,7 +4502,8 @@ mod tests {
             KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let output = references[0].context().for_loop(0..3, vec![references[0].read()?], |index, inputs| {
+            let initial = references[0].read()?;
+            let output = references[0].context().for_loop(0..3, None, vec![initial], |index, inputs| {
                 let body = index.context();
                 let one = body.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
                 body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &[inputs[0].clone(), one])
@@ -4551,7 +4553,8 @@ mod tests {
                 |_, inputs| Ok(inputs[2].clone()),
                 |_, mut inputs| {
                     // Return the first carry through an inner loop to exercise both indirect and direct forwarding.
-                    let inner = inputs[0].context().for_loop(0..1, vec![inputs[0].clone()], |_, inputs| Ok(inputs))?;
+                    let inner =
+                        inputs[0].context().for_loop(0..1, None, vec![inputs[0].clone()], |_, inputs| Ok(inputs))?;
                     inputs[0] = inner[0].clone();
                     inputs.swap(0, 1);
                     Ok(inputs)

@@ -2,20 +2,20 @@
 //! used only in an inactive specialization. The actual predicate and body determine which values must cross the region
 //! boundary. Keeping unused references there would make them escape their original region.
 //!
-//! [Partially unrolled loops](KernelContextExtension::unrolled_for_loop) and
-//! [windowed pipelines](KernelContextExtension::tile_pipeline_loop) share the same loop machinery.
+//! [Partially unrolled loops](super::KernelContextExtension::for_loop) and
+//! [windowed pipelines](super::KernelContextExtension::tile_pipeline_loop) share the same loop machinery.
 //! Both trace a fixed number of steps in a nested region and a shorter final group if needed.
 
 use std::ops::Range;
 
 use ryft_core::macros::check_count;
 use ryft_core::{
-    AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, Context, FlatProgram,
-    MulOperation, NestedTracingContext, ProgramError, ReferenceIdentity, StagingContext, Tracer, TypeError, Typed,
-    WhileOperation,
+    AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, CompareOperation,
+    ComparisonDirection, Context, FlatProgram, MulOperation, NestedTracingContext, ProgramError, ReferenceIdentity,
+    StagingContext, Tracer, TypeError, Typed, WhileOperation,
 };
 
-use super::{KernelContextExtension, charge_unrolled_iterations, validate_kernel_tracer};
+use super::{charge_unrolled_iterations, validate_kernel_tracer};
 
 /// Checks both endpoints before tracing a loop, even when grouping makes the loop counter itself smaller.
 pub(super) fn range_bounds(range: &Range<usize>) -> Result<(i64, i64), ProgramError> {
@@ -104,42 +104,62 @@ where
     Ok(state)
 }
 
-/// Traces consecutive steps with the original range's absolute indices and checks each intermediate state.
-pub(super) fn unrolled_for_loop<C, F>(
+/// Traces one unit-step range. A plain loop counts individual steps and a grouped loop counts groups.
+pub(super) fn range_loop<C>(
     context: &C,
     range: Range<usize>,
-    factor: usize,
     inputs: Vec<C::Value>,
-    mut function: F,
+    function: impl FnOnce(
+        Tracer<NestedTracingContext<C>>,
+        Vec<Tracer<NestedTracingContext<C>>>,
+    ) -> Result<Vec<Tracer<NestedTracingContext<C>>>, ProgramError>,
 ) -> Result<Vec<C::Value>, ProgramError>
 where
     C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>>,
     C::Operation: From<ArrayIrOperation<Array>>,
-    F: FnMut(
-        Tracer<NestedTracingContext<C>>,
-        Vec<Tracer<NestedTracingContext<C>>>,
-    ) -> Result<Vec<Tracer<NestedTracingContext<C>>>, ProgramError>,
 {
-    if factor == 0 {
-        return Err(TypeError::invalid("kernel loop unroll factor must be positive").into());
-    }
+    let (start, end) = range_bounds(&range)?;
 
-    range_bounds(&range)?;
+    let index = context.lift(ArrayIrValue::Array(Array::scalar(start)?))?;
+    let mut state = vec![index];
+    state.extend(inputs);
+    let types = state.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
 
-    for input in &inputs {
-        validate_kernel_tracer(context, input)?;
-    }
+    let (_, condition) = NestedTracingContext::trace(
+        context.clone(),
+        |state: Vec<_>| {
+            let context = state[0].context();
+            let end = context.lift(ArrayIrValue::Array(Array::scalar(end)?))?;
+            let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
+            context.bind(ArrayIrOperation::from(compare), vec![], &[state[0].clone(), end])
+        },
+        types.clone(),
+    )?;
 
-    grouped_loop(context, range.len(), factor, inputs, |base, length, mut state| {
-        let nested = base.context();
-        let signature = carry_signature(nested, &state)?;
-        for offset in 0..length {
-            let index = step_index(&base, range.start + offset)?;
-            state = function(index, state)?;
-            validate_carries(nested, &state, &signature, "kernel unrolled loop")?;
-        }
-        Ok(state)
-    })
+    let (_, body) = NestedTracingContext::trace(
+        context.clone(),
+        |mut state: Vec<_>| {
+            let index = state.remove(0);
+            let values = function(index.clone(), state)?;
+
+            let context = index.context();
+            let one = context.lift(ArrayIrValue::Array(Array::scalar(1i64)?))?;
+            let mut next = context.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &[index.clone(), one])?;
+            check_count!("output", next, 1, ProgramError);
+            next.extend(values);
+            Ok(next)
+        },
+        types,
+    )?;
+
+    let operation = WhileOperation::new().with_iteration_bound(range.len().max(1))?;
+    let mut outputs = bind_loop(context, operation, state, condition, body)?;
+
+    // `WhileOperation` returns the entire loop state, starting with the final index. Discard that internal index so
+    // `for_loop` returns only the caller's carried values.
+    outputs.remove(0);
+
+    Ok(outputs)
 }
 
 /// Stages one loop for complete groups and optionally a single iteration for the tail. Both use absolute group
@@ -170,7 +190,7 @@ where
             continue;
         }
 
-        inputs = context.for_loop(range, inputs, |step, state| {
+        inputs = range_loop(context, range, inputs, |step, state| {
             let base = if width == 1 {
                 step
             } else {
@@ -182,6 +202,7 @@ where
             group(base, length, state)
         })?;
     }
+
     Ok(inputs)
 }
 
@@ -237,10 +258,10 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayType, AssertOperation, AssertionError, DataType, ReferenceType, WHILE_OPERATION_NAME};
+    use ryft_core::{ArrayType, AssertOperation, AssertionError, DataType, WHILE_OPERATION_NAME};
 
+    use crate::authoring::KernelContextExtension;
     use crate::authoring::tests::TestContext;
-    use crate::authoring::with_kernel_unroll_budget;
 
     use super::*;
 
@@ -304,7 +325,7 @@ mod tests {
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context().clone();
-                context.for_loop(0..1, inputs, |index, state| {
+                context.for_loop(0..1, None, inputs, |index, state| {
                     index.context().bind(AssertOperation::<ArrayIrType>::new("first"), vec![], &state[..1])?;
                     Ok(state)
                 })
@@ -354,7 +375,7 @@ mod tests {
         let context = TestContext::new();
         let value = context.input(ArrayIrType::Array(ArrayType::scalar(DataType::I64)));
         assert_eq!(
-            context.for_loop(0..0, vec![value], |_, _| Ok(vec![])).unwrap_err(),
+            context.for_loop(0..0, None, vec![value], |_, _| Ok(vec![])).unwrap_err(),
             ProgramError::Type(TypeError::invalid(format!(
                 "`{WHILE_OPERATION_NAME}` body output type signature mismatch: expected [i64[], i64[]] but got [i64[]]",
             ))),
@@ -367,104 +388,9 @@ mod tests {
         let context = TestContext::new();
         let foreign = TestContext::new().input(ArrayIrType::Array(ArrayType::scalar(DataType::I64)));
         assert_eq!(
-            context.for_loop(0..2, vec![foreign], |_, state| Ok(state)).unwrap_err(),
+            context.for_loop(0..2, None, vec![foreign], |_, state| Ok(state)).unwrap_err(),
             ProgramError::MismatchedProgramBuilders,
         );
-        assert!(context.builder().borrow().instructions().is_empty());
-    }
-
-    #[test]
-    fn test_unrolled_for_loop_short_ranges() {
-        // Charge the actual number of traced steps, including the one checked step for a zero-trip loop.
-        for (range, factor, traced, result) in [(3..3, 2, 1, 8i64), (3..5, usize::MAX, 2, 4), (0..5, 1, 1, 4)] {
-            let mut calls = 0;
-            let (_, program) = TestContext::trace(
-                |inputs: Vec<_>| {
-                    let context = inputs[0].context().clone();
-                    with_kernel_unroll_budget(|| {
-                        charge_unrolled_iterations(1024 - traced)?;
-                        context.unrolled_for_loop(range, factor, inputs, |index, _| {
-                            calls += 1;
-                            Ok(vec![index])
-                        })
-                    })
-                },
-                vec![ArrayIrType::Array(ArrayType::scalar(DataType::I64))],
-            )
-            .unwrap();
-            assert_eq!(calls, traced);
-            let input = ArrayIrValue::Array(Array::scalar(8i64).unwrap());
-            assert_eq!(program.interpret(vec![input]), Ok(vec![ArrayIrValue::Array(Array::scalar(result).unwrap())]));
-        }
-    }
-
-    #[test]
-    fn test_unrolled_for_loop_limits() {
-        let context = TestContext::new();
-        let unreachable = |_, _| panic!("the loop body must not run before validation");
-        with_kernel_unroll_budget(|| {
-            assert_eq!(
-                context.unrolled_for_loop(0..0, 0, vec![], unreachable),
-                Err(ProgramError::Type(TypeError::invalid("kernel loop unroll factor must be positive"))),
-            );
-
-            if let Some(overflow) = (i64::MAX as usize).checked_add(1) {
-                assert_eq!(
-                    context.unrolled_for_loop(0..overflow, 2, vec![], unreachable),
-                    Err(ProgramError::Type(TypeError::invalid(
-                        "kernel range end exceeds the signed 64-bit index domain",
-                    ))),
-                );
-            }
-
-            // Reserving a full body and its tail needs 1,025 slots. Failure must leave the entire budget available.
-            assert_eq!(
-                context.unrolled_for_loop(0..1025, 1024, vec![], unreachable),
-                Err(ProgramError::Type(TypeError::invalid(
-                    "kernel definition exceeds the limit of `1024` unrolled iterations",
-                ))),
-            );
-            charge_unrolled_iterations(1024).unwrap();
-        });
-        assert!(context.builder().borrow().instructions().is_empty());
-    }
-
-    #[test]
-    fn test_unrolled_for_loop_carries() {
-        let context = TestContext::new();
-        let reference = ReferenceType::new(ArrayType::scalar(DataType::I64));
-        let left = context.input(reference.clone().into());
-        let right = context.input(reference.into());
-        let initial = context.input(ArrayType::scalar(DataType::I32).into());
-
-        with_kernel_unroll_budget(|| {
-            let mut calls = 0;
-            let result = context.unrolled_for_loop(0..2, 2, vec![left, right], |_, mut state| {
-                calls += 1;
-                state.swap(0, 1);
-                Ok(state)
-            });
-            assert_eq!(calls, 1);
-            assert_eq!(
-                result,
-                Err(ProgramError::Type(TypeError::invalid("kernel unrolled loop carry changed reference identity"))),
-            );
-            assert_eq!(
-                context.unrolled_for_loop(0..2, 2, vec![initial.clone()], |index, _| Ok(vec![index])),
-                Err(ProgramError::Type(TypeError::invalid("kernel unrolled loop carry changed type"))),
-            );
-
-            // An empty range still checks one step, even with the largest possible factor.
-            assert_eq!(
-                context.unrolled_for_loop(3..3, usize::MAX, vec![initial.clone()], |_, _| Ok(vec![])),
-                Err(ProgramError::InvalidOutputCount { expected: 1, actual: 0 }),
-            );
-            let foreign = NestedTracingContext::new(context.clone()).input(ArrayType::scalar(DataType::I32).into());
-            assert_eq!(
-                context.unrolled_for_loop(0..2, 2, vec![initial], |_, _| Ok(vec![foreign.clone()])),
-                Err(ProgramError::MismatchedProgramBuilders),
-            );
-        });
         assert!(context.builder().borrow().instructions().is_empty());
     }
 }

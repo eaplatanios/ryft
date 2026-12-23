@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   limit. The compiler report identifies forwarded and ignored hints. Tuning distinguishes the stage count of each
   loop that receives a hint.
 
+### Changed
+
+- Triton now lowers bounded loops with a proven trip count to `scf.for` even without a pipeline hint. Only explicit
+  hints set `tt.num_stages` on the loop.
+
 ## [0.0.1] - 2026-12-21
 
 ### Added

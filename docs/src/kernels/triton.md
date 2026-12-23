@@ -78,11 +78,11 @@ A [bounded loop](kernel-language.md#prefetching-tiles-in-a-bounded-loop) can ove
 example, `#[pipeline(stages = 3)]` on `while i < count` requests three stages if `i` starts at zero, advances by one
 and `count` stays fixed. The runtime count can be zero or exceed the bound. The bound still limits execution.
 
-For a loop with [proven bounds](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.loop_bounds),
-the report marks the hint as `Applied` and gives its source location. This means Ryft passed `tt.num_stages` to
-Triton. An explicit count can make additional loads eligible for pipelining, even if it matches the kernel default.
-Triton decides which loads to move. A loop with a changing limit keeps its original predicate and reports the hint as
-`Ignored`.
+Ryft lowers loops with [proven bounds](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.loop_bounds)
+to `scf.for` even without a hint. Only an explicit hint sets `tt.num_stages` on the loop. This can make additional
+loads eligible for pipelining, even when the count matches the kernel default. The report marks the hint as
+`Applied` and gives its source location. Triton decides which loads to move. A loop with a changing limit keeps
+its predicate in `scf.while` and reports any hint as `Ignored`.
 
 ### Targets
 

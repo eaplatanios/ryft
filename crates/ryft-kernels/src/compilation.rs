@@ -1901,7 +1901,7 @@ mod tests {
             let context = references[0].context();
             let outer = context.scratch::<i32>([], 4)?;
             outer.write(&references[0].read()?)?;
-            context.for_loop(0..2, vec![outer.clone()], |index, inputs| {
+            context.for_loop(0..2, None, vec![outer.clone()], |index, inputs| {
                 let inner = index.context().scratch::<i32>([], 4)?;
                 inner.write(&inputs[0].read()?)?;
                 inputs[0].write(&inner.read()?)?;
@@ -2043,7 +2043,7 @@ mod tests {
             let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 let initial = references[0].read()?;
-                let values = context.for_loop(range.clone(), vec![initial], |index, _| Ok(vec![index]))?;
+                let values = context.for_loop(range.clone(), None, vec![initial], |index, _| Ok(vec![index]))?;
                 references[1].write(&values[0])
             })
             .unwrap();
