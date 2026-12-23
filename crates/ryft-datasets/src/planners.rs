@@ -420,20 +420,10 @@ impl<const N: usize> PackedPlanner<N> {
         remainder: Remainder,
     ) -> Result<Self, DatasetError> {
         validate_row_count(row_count)?;
-        if N == 0 || capacities.contains(&0) {
-            return Err(DatasetError::InvalidArgument {
-                message: "a row must have at least one capacity and none of them can be zero".to_string(),
-            });
-        }
-
+        validate_capacities(&capacities)?;
         for (index, size) in sizes.iter().enumerate() {
-            for (usage, capacity) in size.usage.iter().zip(&capacities) {
-                if usage > capacity {
-                    let message = format!("the example uses {usage} of a capacity of {capacity}");
-                    let source = Box::new(DatasetError::InvalidArgument { message });
-                    return Err(DatasetError::Example { index, source });
-                }
-            }
+            validate_usage(&size.usage, &capacities)
+                .map_err(|error| DatasetError::Example { index, source: Box::new(error) })?;
         }
 
         Ok(Self {
@@ -828,11 +818,31 @@ impl<const N: usize> PackedRow<N> {
 }
 
 /// Returns an error if batches with `row_count` rows would be empty.
-fn validate_row_count(row_count: usize) -> Result<(), DatasetError> {
+pub(crate) fn validate_row_count(row_count: usize) -> Result<(), DatasetError> {
     if row_count == 0 {
         return Err(DatasetError::InvalidArgument { message: "a batch must have at least one row".to_string() });
     }
     Ok(())
+}
+
+/// Returns an error if rows with the given `capacities` could not hold any example.
+pub(crate) fn validate_capacities(capacities: &[u64]) -> Result<(), DatasetError> {
+    if capacities.is_empty() || capacities.contains(&0) {
+        return Err(DatasetError::InvalidArgument {
+            message: "a row must have at least one capacity and none of them can be zero".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Returns an error if an example with the given `usage` does not fit into an empty row with the given `capacities`.
+pub(crate) fn validate_usage(usage: &[u64], capacities: &[u64]) -> Result<(), DatasetError> {
+    match usage.iter().zip(capacities).find(|(usage, capacity)| usage > capacity) {
+        Some((usage, capacity)) => Err(DatasetError::InvalidArgument {
+            message: format!("the example uses {usage} of a capacity of {capacity}"),
+        }),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

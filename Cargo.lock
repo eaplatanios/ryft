@@ -2228,6 +2228,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "bytes",
+ "flate2",
  "glob",
  "indoc",
  "lru",
@@ -2242,6 +2243,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "zstd",
 ]
 
 [[package]]

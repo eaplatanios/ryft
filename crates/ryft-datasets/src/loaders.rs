@@ -73,31 +73,34 @@ use crate::errors::DatasetError;
 use crate::orders::fingerprint;
 use crate::planners::{BatchPlan, BatchPlanner, EpochPlan};
 
-/// Default number of batches that a [`DataLoader`] loads ahead of time.
-const DEFAULT_PREFETCH_COUNT: usize = 2;
+/// Default number of batches that a loader loads ahead of time.
+pub(crate) const DEFAULT_PREFETCH_COUNT: usize = 2;
 
 /// Version of the format of [`DataLoaderState`].
 const STATE_VERSION: u32 = 1;
 
-/// Value of one training step together with the plan that it was loaded from.
+/// Value of one training step together with metadata of type `P`.
+///
+/// The batches of a [`DataLoader`] hold the [`BatchPlan`] that they were loaded from. A stream has no plan, so the
+/// batches of a [`StreamLoader`](crate::StreamLoader) hold a [`StreamStep`](crate::StreamStep) instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Batch<T> {
-    /// Plan of the whole batch, including rows that this process did not load.
-    plan: Arc<BatchPlan>,
+pub struct Batch<T, P = Arc<BatchPlan>> {
+    /// Metadata of the batch.
+    metadata: P,
 
     /// Contents of the batch.
     value: T,
 }
 
-impl<T> Batch<T> {
-    /// Pairs `value` with the `plan` that it was loaded from.
-    pub(crate) fn new(plan: Arc<BatchPlan>, value: T) -> Self {
-        Self { plan, value }
+impl<T, P> Batch<T, P> {
+    /// Pairs `value` with its `metadata`.
+    pub(crate) fn new(metadata: P, value: T) -> Self {
+        Self { metadata, value }
     }
 
-    /// Returns the plan of the whole batch. It also contains the rows that this process did not load.
-    pub fn plan(&self) -> &BatchPlan {
-        &self.plan
+    /// Returns the metadata of this batch.
+    pub fn metadata(&self) -> &P {
+        &self.metadata
     }
 
     /// Returns the contents of this batch.
@@ -105,51 +108,66 @@ impl<T> Batch<T> {
         &self.value
     }
 
-    /// Returns the contents of this batch without its plan.
+    /// Returns the contents of this batch without its metadata.
     pub fn into_value(self) -> T {
         self.value
     }
 
-    /// Returns the shared plan and the contents of this batch.
-    pub fn into_parts(self) -> (Arc<BatchPlan>, T) {
-        (self.plan, self.value)
+    /// Returns the metadata and the contents of this batch.
+    pub fn into_parts(self) -> (P, T) {
+        (self.metadata, self.value)
     }
 }
 
-/// Position of a row that a [`DataLoader`] passes to its `collate` function along with the examples.
+impl<T> Batch<T> {
+    /// Returns the plan of the whole batch. It also contains the rows that this process did not load.
+    pub fn plan(&self) -> &BatchPlan {
+        &self.metadata
+    }
+}
+
+/// Position of a row that a loader passes to its `collate` function along with the examples. `P` is the type of the
+/// metadata of the [`Batch`] that the row belongs to.
 #[derive(Clone, Debug)]
-pub struct RowContext {
-    /// Plan of the batch that the row belongs to.
-    plan: Arc<BatchPlan>,
+pub struct RowContext<P = Arc<BatchPlan>> {
+    /// Metadata of the batch that the row belongs to.
+    metadata: P,
 
     /// Index of the row within the batch.
     row: usize,
 }
 
-impl RowContext {
-    /// Creates the context of `row` in the batch that `plan` describes.
-    pub(crate) fn new(plan: Arc<BatchPlan>, row: usize) -> Self {
-        Self { plan, row }
+impl<P> RowContext<P> {
+    /// Creates the context of `row` in the batch with the given `metadata`.
+    pub(crate) fn new(metadata: P, row: usize) -> Self {
+        Self { metadata, row }
     }
 
-    /// Returns the epoch that the row belongs to.
-    pub fn epoch(&self) -> u64 {
-        self.plan.epoch()
-    }
-
-    /// Returns the step within the epoch.
-    pub fn step(&self) -> usize {
-        self.plan.step()
+    /// Returns the metadata of the batch that the row belongs to.
+    pub(crate) fn metadata(&self) -> &P {
+        &self.metadata
     }
 
     /// Returns the index of the row along the leading dimension of the whole batch.
     pub fn row(&self) -> usize {
         self.row
     }
+}
+
+impl RowContext {
+    /// Returns the epoch that the row belongs to.
+    pub fn epoch(&self) -> u64 {
+        self.metadata.epoch()
+    }
+
+    /// Returns the step within the epoch.
+    pub fn step(&self) -> usize {
+        self.metadata.step()
+    }
 
     /// Returns the indices of the examples in the row, in the order in which `collate` receives them.
     pub fn indices(&self) -> &[usize] {
-        &self.plan.rows()[self.row]
+        &self.metadata.rows()[self.row]
     }
 
     /// Derives a seed for the example at `index` in this epoch. Pass it to any random number generator.
@@ -799,7 +817,7 @@ impl JobQueue {
 
 /// Calls `function` and converts a panic to an error. A failure ends the loader, so nothing observes a value that the
 /// panic left in an inconsistent state.
-fn catch_panic<T>(function: impl FnOnce() -> Result<T, DatasetError>) -> Result<T, DatasetError> {
+pub(crate) fn catch_panic<T>(function: impl FnOnce() -> Result<T, DatasetError>) -> Result<T, DatasetError> {
     catch_unwind(AssertUnwindSafe(function)).unwrap_or_else(|payload| Err(DatasetError::from_worker_panic(payload)))
 }
 

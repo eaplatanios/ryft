@@ -12,6 +12,10 @@
 //! With the `hugging-face` feature, `HuggingFaceDataset` finds the files of a dataset on the Hugging Face Hub and reads
 //! them in one of the first two formats.
 //!
+//! The `compression` feature adds `CompressedJsonLinesDataset` for JSON Lines files that are compressed with gzip or
+//! Zstandard. Such files provide no random access. The dataset therefore only implements [`Dataset`](crate::Dataset),
+//! with one shard per file, and has none of the blocks that the next section describes.
+//!
 //! The files can be on a local disk or on any other [`FileSystem`](ryft_core::FileSystem). They must not change while
 //! a dataset uses them.
 //!
@@ -72,6 +76,8 @@ pub mod json;
 
 #[cfg(feature = "parquet")]
 pub mod arrow;
+#[cfg(feature = "compression")]
+pub mod compressed;
 #[cfg(feature = "hugging-face")]
 pub mod hugging_face;
 #[cfg(feature = "parquet")]
@@ -83,6 +89,8 @@ pub use json::JsonLinesDataset;
 
 #[cfg(feature = "parquet")]
 pub use arrow::ArrowDataset;
+#[cfg(feature = "compression")]
+pub use compressed::{CompressedJsonLinesDataset, CompressedJsonLinesIterator};
 #[cfg(feature = "hugging-face")]
 pub use hugging_face::{HuggingFaceDataset, HuggingFaceOptions};
 #[cfg(feature = "parquet")]

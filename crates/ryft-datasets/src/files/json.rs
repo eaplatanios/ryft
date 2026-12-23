@@ -145,9 +145,7 @@ impl FileFormat for JsonLines {
     }
 
     fn decode<T: DeserializeOwned>(contents: &Lines, position: usize) -> Result<T, String> {
-        // The parser counts lines within the value, which has only one.
-        serde_json::from_slice(&contents.bytes[contents.ranges[position].clone()])
-            .map_err(|error| error.to_string().replace(" at line 1 column ", " at column "))
+        decode_line(&contents.bytes[contents.ranges[position].clone()])
     }
 
     fn describe(contents: &Lines, block: &Block<LineRange>, position: usize, row: usize) -> String {
@@ -242,8 +240,14 @@ fn find_lines(
     Ok((blocks, line_count))
 }
 
+/// Decodes the example in `line`. Returns the reason if this fails.
+pub(super) fn decode_line<T: DeserializeOwned>(line: &[u8]) -> Result<T, String> {
+    // The parser counts lines within the value, which has only one.
+    serde_json::from_slice(line).map_err(|error| error.to_string().replace(" at line 1 column ", " at column "))
+}
+
 /// Returns `true` if `line` contains only whitespace, as defined by JSON.
-fn is_blank(line: &[u8]) -> bool {
+pub(super) fn is_blank(line: &[u8]) -> bool {
     line.iter().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
 }
 

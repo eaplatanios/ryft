@@ -58,7 +58,7 @@
 
 use std::sync::Arc;
 
-use crate::adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, SelectedDataset};
+use crate::adapters::{ConcatenatedDataset, ExpandedDataset, MappedDataset, SelectedDataset, ShuffledDataset};
 use crate::errors::DatasetError;
 
 /// Examples that can be read in sequence. The sequence may be infinite.
@@ -103,6 +103,36 @@ pub trait Dataset: Send + Sync {
         Self: Sized,
     {
         MappedDataset::new(self, function)
+    }
+
+    /// Shuffles the examples of each shard within windows of `window_size` consecutive examples. The last window
+    /// of a shard can be shorter. The order depends only on `seed`, the shard, and the number of the window.
+    ///
+    /// ```rust
+    /// # use ryft_datasets::{Dataset, DatasetError};
+    /// # fn main() -> Result<(), DatasetError> {
+    /// let shuffled = vec![0, 1, 2, 3, 4, 5, 6].shuffle(3, 42)?;
+    /// assert_eq!(shuffled.iterate(0, None)?.collect::<Result<Vec<_>, _>>()?, [2, 0, 1, 4, 3, 5, 6]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// An iterator holds the examples of one window in memory. Larger windows mix the examples better, but continuing
+    /// from a position reads its window again. This works for every dataset, including an infinite one. For an
+    /// [`IndexedDataset`], prefer an [`Order`](crate::Order), which shuffles all examples and holds none of
+    /// them in memory.
+    ///
+    /// Every iterator over the same shard returns the same order. A [`StreamLoader`](crate::StreamLoader) can shuffle
+    /// a dataset in another order each time that it starts over.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatasetError::InvalidArgument`] if `window_size` is zero.
+    fn shuffle(self, window_size: usize, seed: u64) -> Result<ShuffledDataset<Self>, DatasetError>
+    where
+        Self: Sized,
+    {
+        ShuffledDataset::new(self, window_size, seed)
     }
 }
 

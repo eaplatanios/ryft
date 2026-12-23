@@ -7,9 +7,10 @@ use ryft_core::FileSystemError;
 
 /// A failure while opening a dataset, reading its examples or running a caller's function on them.
 ///
-/// [`Self::Example`] adds the index of an example to the failure that it caused. [`Self::Row`] adds the position of a
-/// row in a batch, and its source is a [`Self::Example`] if one of the examples in the row could not be loaded. A panic
-/// in a caller's function on a worker thread becomes [`Self::WorkerPanicked`].
+/// [`Self::Example`] adds the index of an example to the failure that it caused. [`Self::Row`] adds the position
+/// of a row in a batch, and its source is a [`Self::Example`] if one of the examples in the row could not be loaded.
+/// [`Self::Shard`] and [`Self::StreamRow`] do the same for a [`StreamLoader`](crate::StreamLoader), whose examples have
+/// no index. A panic in a caller's function on a worker thread becomes [`Self::WorkerPanicked`].
 ///
 /// Datasets and functions defined outside this crate can preserve a typed cause with [`Self::custom`]. Two
 /// [`Self::Custom`] errors compare equal only when they share the same payload, as they do after cloning.
@@ -34,6 +35,24 @@ pub enum DatasetError {
         epoch: u64,
 
         step: usize,
+
+        row: usize,
+
+        #[source]
+        source: Box<Self>,
+    },
+
+    #[error("failed to read shard {shard}: {source}")]
+    Shard {
+        shard: usize,
+
+        #[source]
+        source: Box<Self>,
+    },
+
+    #[error("failed to prepare row {row} at step {step}: {source}")]
+    StreamRow {
+        step: u64,
 
         row: usize,
 

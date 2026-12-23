@@ -78,12 +78,13 @@ These functions return a new dataset and compute its examples when they are read
 | Function | Result |
 |---|---|
 | `map` | Applies a function to each example |
+| `shuffle` | Shuffles the examples within windows of a given size |
 | `select` | Keeps the examples at the given indices, in the given order |
 | `expand` | Turns each example into a given number of outputs |
 | `concatenate` | Appends another dataset with the same type of examples |
 
-`map` works for every `Dataset` and the other three require an `IndexedDataset`. Each function consumes the dataset.
-Call it on a reference or an `Arc` to keep using the original, as in `(&examples).select(indices)`.
+`map` and `shuffle` work for every `Dataset` and the other three require an `IndexedDataset`. Each function consumes the
+dataset. Call it on a reference or an `Arc` to keep using the original, as in `(&examples).select(indices)`.
 
 A function that fails returns a `DatasetError`. Wrap your own error type with `DatasetError::custom`. The error takes
 the place of the example, so no failure is skipped silently.
@@ -134,6 +135,9 @@ Datasets read files in blocks of about 256 KiB or more, so shuffling all example
 blocks of a window fit into the cache. With `FileOptions::with_index_path`, later runs do not have to search the files
 for these blocks again.
 
+Compressed JSON Lines files provide no random access. The `compression` feature adds a `CompressedJsonLinesDataset` for
+them, which you can use for [streaming](#streaming).
+
 ## Hugging Face Hub
 
 The `hugging-face` feature opens a dataset on the [Hugging Face Hub](https://huggingface.co/datasets) by its name.
@@ -177,7 +181,8 @@ data.
 
 The dataset reads Parquet and uncompressed JSON Lines files directly. For other formats, it reads the Parquet files that
 the Hub creates automatically. The Hub converts only the beginning of a large split, which you have to accept with
-`with_partial_conversion`. Datasets that need a Python script are not supported.
+`with_partial_conversion`. Datasets that need a Python script are not supported. To stream compressed JSON Lines files
+instead of their conversion, pass the result of `HuggingFaceOptions::find_files` to `CompressedJsonLinesDataset::open`.
 
 Private and gated datasets need an access token. Call `with_token_from_environment` on the file system to read it from
 `HF_TOKEN`, or pass it to `with_token`. The Hub also allows more requests with a token, which helps with datasets that
@@ -333,6 +338,67 @@ The loader stops after one epoch unless you call `with_epoch_count`. By default,
 current one and uses a thread for each processor. `wait_time` returns the time that your loop has spent waiting for
 batches. If it keeps growing, try `with_worker_count` or `with_prefetch_count`.
 
+## Streaming
+
+A `StreamLoader` builds batches from any `Dataset`, such as compressed files or a generator that never ends. Each
+row reads its own shards of the dataset, and a compressed file is one shard. The following example also needs the
+`compression` feature and `flate2`. It reads two files into batches with two rows, which have space for four words each:
+
+```rust
+use std::fs::File;
+use std::io::Write;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+
+use ryft_datasets::{CompressedJsonLinesDataset, DatasetError, StreamLoader};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let paths = ["0.jsonl.gz", "1.jsonl.gz"].map(|name| directory.path().join(name));
+    let lines = ["\"a b c\"\n\"d e\"\n\"f\"\n", "\"g h\"\n\"i j\"\n\"k l m n\"\n"];
+    for (path, lines) in paths.iter().zip(lines) {
+        let mut encoder = GzEncoder::new(File::create(path)?, Compression::default());
+        encoder.write_all(lines.as_bytes())?;
+        encoder.finish()?;
+    }
+
+    let loader = || {
+        let documents = CompressedJsonLinesDataset::<String>::open(&paths)?;
+        let measure = |document: &String| Ok([document.split(' ').count() as u64]);
+        StreamLoader::new(documents, measure, [4], 2, |_, documents| Ok::<_, DatasetError>(documents.join(" ")))
+    };
+
+    let mut training = loader()?;
+    let batch = training.next().transpose()?.ok_or("there are no batches")?;
+    assert_eq!(batch.value(), &["a b c", "g h i j"]);
+
+    let mut resumed = loader()?;
+    resumed.restore(training.state().clone())?;
+    let batch = resumed.next().transpose()?.ok_or("there are no batches")?;
+    assert_eq!(batch.value(), &["d e f", "k l m n"]);
+    let batch = resumed.next().transpose()?.ok_or("there are no batches")?;
+    assert_eq!(batch.value(), &["a b c", "g h i j"]);
+
+    Ok(())
+}
+```
+
+`measure` returns how much an example uses of each capacity of a row. A row takes examples in order until it is full or
+the next one does not fit. The document `d e` does not fit into the first row of the first batch, so the next batch
+starts with it. Raise the capacity from `4` to `5` and `a b c d e` becomes the first row.
+
+After the last document of its files, a row starts with the first one again. The loader never ends, so your training
+loop decides how many steps to run. Call `with_shuffle` to visit the shards of a row in a new order each time and to
+shuffle their examples within windows. The dataset needs at least one shard per row.
+
+If the examples have random access, prefer a `DataLoader`. It shuffles all of them, needs less padding, and can visit
+each one exactly once, which matters for evaluation.
+
+The state contains the position of every row. Restoring decompresses the current file of each row up to that position.
+Each process of a distributed run only knows its own rows. To save all of them with `ryft-checkpoints`, use the
+`StreamLoaderHandler` of the `checkpoints` feature. The run can then continue with another number of processes.
+
 ## Placing Batches on Devices
 
 Enable the `xla` feature to receive each batch as global arrays on the devices of a mesh. The following example also
@@ -369,7 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The function returns the host arrays of one row. They can form any `Parameterized` structure, such as the pair above,
 and each batch has the same structure. The rows become the leading dimension of its arrays. A thread uploads the next
-batch while your training step runs.
+batch while your training step runs. A `PlacedDataLoader` also accepts a `StreamLoader`.
 
 In a distributed run, create the same loader on every process. Each of them loads only the rows of its own devices.
 Before the first batch, the processes compare their planners and positions through the distributed runtime of the
