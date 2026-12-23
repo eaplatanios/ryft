@@ -28,9 +28,8 @@ use serde_json::json;
 use ryft::checkpoints::codecs::{encode_mxfp8, encode_nvfp4};
 use ryft::checkpoints::{
     ArrayCheckpoint, ArraySpecification, CheckpointError, FileRecord, IndexedSafetensorsCheckpoint, Nvfp4OuterScale,
-    Nvfp4ScaleSelection,
 };
-use ryft::{DataType, Parameterized, Typed};
+use ryft::{DataType, Nvfp4ScaleSelection, Parameterized, Typed};
 use ryft_models::inkling::{
     INKLING_2_MINI_ARRAY_COUNT, INKLING_2_SMALL_ARRAY_COUNT, INKLING_2_SMALL_MXFP8_ARRAY_COUNT,
     inkling_2_mini_manifest, inkling_2_small_manifest, inkling_2_small_mxfp8_manifest,

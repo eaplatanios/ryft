@@ -148,27 +148,38 @@ the signs of the block scales. Each instruction consumes 64 elements along `K`. 
 32 `F8E4M3FN` elements. Use complete groups, up to 128 scales per row and a power of two from 32 through 512 for `N`.
 Each block computes 128 rows. Use two blocks per cluster for 256 rows.
 
-Pass a [`BlockScaleRule`][scale-rule] to `nvfp4_quantize` to choose the outer scales while tracing. For example, use one
-scale per token and a shared scale for a complete expert weight matrix.
+Pass [`Nvfp4GlobalScaling`][global-scaling] and [`Nvfp4ScaleSelection`][scale-selection] to `nvfp4_quantize` to choose
+the outer scales and block targets while tracing. For example, use one outer scale per token and a shared scale for a
+complete expert weight matrix.
 
 ```rust,ignore
-let (left, left_scales, tokens) =
-    nvfp4_quantize(input.load(), BlockScaleRule::FourOverSixPerSlice);
-let (right, right_scales, expert) =
-    nvfp4_quantize(weights.load(), BlockScaleRule::FourOverSixPerGroup);
+let (left, left_scales, tokens) = nvfp4_quantize(
+    input.load(),
+    Nvfp4GlobalScaling::PerSlice,
+    Nvfp4ScaleSelection::FourOverSix,
+);
+let (right, right_scales, expert) = nvfp4_quantize(
+    weights.load(),
+    Nvfp4GlobalScaling::PerGroup,
+    Nvfp4ScaleSelection::Six,
+);
 let product = tmem_scaled_matmul(left, right, left_scales, right_scales);
 output.store(product * tokens * expert);
 ```
 
-Both rules select four only when it gives a smaller sum of absolute reconstruction errors than six. To sum products
-across tiles with the same outer scales, multiply the completed sum once. Use `nvfp4_dequantize` or `mxfp8_dequantize`
-to reconstruct a tile for a `BF16` product in the same kernel. For independent activation rows, try several small tiles
-per expert.
+`Six` targets a maximum magnitude of six in every block and skips reconstruction error calculations. `FourOverSix`
+also tries four and selects it only when it gives a smaller sum of absolute reconstruction errors than six. Either
+choice works with both kinds of outer scale.
+
+To sum products across tiles with the same outer scales, multiply the completed sum once. Use `nvfp4_dequantize` or
+`mxfp8_dequantize` to reconstruct a tile for a `BF16` product in the same kernel. For independent activation rows, try
+several small tiles per expert.
 
 When one tile holds all the weights of an expert, the compute warps can reduce its largest magnitude together. To pack
 several weight tiles in parallel, compute the largest magnitude across the expert first. Pass this finite, non-negative
-maximum as an `F32` window of shape `[1, 1]` to `nvfp4_quantize_with_maximum(weights.load(), maximum.load())`. This uses
-`FourOverSixPerGroup` and returns the same outer scale for each tile. Passing the unscaled maximum preserves rounding.
+maximum as an `F32` window of shape `[1, 1]` to
+`nvfp4_quantize_with_maximum(weights.load(), maximum.load(), Nvfp4ScaleSelection::Six)`. This uses `PerGroup` and
+returns the same outer scale for each tile. Passing the unscaled maximum preserves rounding.
 
 When the outer scales come from separate read-only parameters, write
 `output.store(product * tokens.load() * expert.load())`. For a product with 128 rows, use complete `F32` windows of
@@ -290,5 +301,6 @@ storage required by the kernel, including alignment gaps and barriers.
   of `ryft-xla-sys` records the format versions and the plugin requirements of the Mosaic GPU runtime.
 - [CUDA](cuda.md) and [Triton](triton.md) compile the same kernel with the other two GPU compilers.
 
-[scale-rule]: ../api/ryft_core/operations/quantization/enum.BlockScaleRule.html
+[global-scaling]: ../api/ryft_core/operations/quantization/enum.Nvfp4GlobalScaling.html
+[scale-selection]: ../api/ryft_core/operations/quantization/enum.Nvfp4ScaleSelection.html
 [while-loop]: ../api/ryft_kernels/authoring/trait.KernelContextExtension.html#method.while_loop

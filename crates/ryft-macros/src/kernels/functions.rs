@@ -132,10 +132,6 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(&segment.ident, "kernel bodies cannot use reserved `__kernel_` names"));
         }
 
-        if call.args.is_empty() {
-            return Err(syn::Error::new_spanned(path, "kernel functions require at least one staged argument"));
-        }
-
         let specialized = self.inline_helper_path(path);
         let path = specialized.as_ref().unwrap_or(path);
         let bare = path.segments.first().filter(|_| path.leading_colon.is_none() && path.segments.len() == 1);
@@ -159,6 +155,15 @@ impl KernelCodeGenerator {
         let mut references = Vec::new();
         let mut inputs = TokenStream::new();
         for (index, argument) in call.args.iter().enumerate() {
+            // A qualified constant selects a policy while tracing. Bare names still refer to staged bindings.
+            if let syn::Expr::Path(option) = unparen(argument)
+                && option.path.segments.len() > 1
+            {
+                let option = self.generate_option_path(option, scope)?;
+                arguments.push(quote_spanned!(argument.span()=> const { #option }));
+                continue;
+            }
+
             let name = format_ident!("__kernel_input_{index}", span = argument.span());
             if let syn::Expr::Reference(reference) = unparen(argument) {
                 let mutability = reference.mutability;
@@ -219,6 +224,10 @@ impl KernelCodeGenerator {
 
             inputs.extend(quote!(let #name = #kernels::__private::#projection(&__kernel_context, #value)?;));
             arguments.push(quote_spanned!(argument.span()=> &#name));
+        }
+
+        if inputs.is_empty() {
+            return Err(syn::Error::new_spanned(path, "kernel functions require at least one staged argument"));
         }
 
         if references.len() > 1 {
@@ -406,6 +415,10 @@ mod tests {
             call(parse_quote!(empty())).unwrap_err().to_string(),
             "kernel functions require at least one staged argument",
         );
+        assert_eq!(
+            call(parse_quote!(helper(Policy::Default))).unwrap_err().to_string(),
+            "kernel functions require at least one staged argument",
+        );
     }
 
     #[test]
@@ -440,7 +453,7 @@ mod tests {
         assert_eq!(error(parse_quote!(self::helper([]))), "kernel functions require staged values as arguments");
 
         // The projection of each argument follows its kind. The result can be either an array or a dimension.
-        let expression = parse_quote!(helper(offset, i));
+        let expression = parse_quote!(helper(offset, i, Policy::Default));
         let value = mapped_generator().generate_unscoped_value(&expression, &mapped_scope()).unwrap();
         let offset = scoped(quote!(offset.clone()));
         let coordinate = scoped(quote!(i.clone()));
@@ -451,7 +464,7 @@ mod tests {
                 let __kernel_input_0 = kernels::__private::kernel_input(&__kernel_context, #offset)?;
                 let __kernel_input_1 = kernels::__private::kernel_dimension_input(&__kernel_context, #coordinate)?;
                 let __kernel_result: ::core::result::Result<_, kernels::__private::core::ProgramError>
-                    = helper(&__kernel_input_0, &__kernel_input_1);
+                    = helper(&__kernel_input_0, &__kernel_input_1, const { Policy::Default });
                 let __kernel_output_0 = __kernel_result?;
                 kernels::__private::kernel_output(&__kernel_context, __kernel_output_0)?
             })

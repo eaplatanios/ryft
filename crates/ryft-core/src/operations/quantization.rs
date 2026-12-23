@@ -134,6 +134,44 @@ impl<P: Parameter + Capability> Capability for BlockQuantizedValue<P> {
     type Universe = P::Universe;
 }
 
+/// How [`BlockScaleRule::Nvfp4`] groups blocks to compute the global scale `g` and encoder `e`.
+/// Both factors use the largest magnitude `amax` in the group. They round independently at the input precision.
+/// Computing `1 / g` in place of `e` can change the encoded elements.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Nvfp4GlobalScaling {
+    /// Each slice fixes every index outside the block axes. For example, blocking the last axis of a matrix gives
+    /// one slice per row. The input determines every scale, so callers cannot supply a global scale.
+    ///
+    /// The activation recipe uses `g = amax · (1 / 1536)` and `e = 1536 / amax`. The denominator `1536 = 6 · 256`
+    /// keeps the largest scales of both targets (i.e., `256` and `384`) within the range of `f8e4m3fn`.
+    PerSlice,
+
+    /// Each group of slices shares one scale. Pass each group's largest magnitude in place of the global scale in
+    /// [`BlockQuantize`] or [`BlockScaledDot::call`]. For weights of shape `[experts, rows, columns]`, maxima of shape
+    /// `[experts, 1, 1]` give each expert its own scale. Maxima must be finite and non-negative, with extent one along
+    /// every block axis. If omitted, a single maximum covers the entire input.
+    ///
+    /// The weight recipe uses `g = amax / 2688` and `e = 2688 / amax`, where `2688 = 6 · 448` is the product of the
+    /// largest element and block scale magnitudes.
+    PerGroup,
+}
+
+/// Chooses how [`BlockScaleRule::Nvfp4`] fits the largest magnitude of each block to the element range.
+/// The target is approximate because the block scale itself rounds to `f8e4m3fn`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Nvfp4ScaleSelection {
+    /// Target `6`, the largest finite element magnitude.
+    Six,
+
+    /// Try targets `6` and `4`. Choose `4` only if it gives a strictly smaller sum of absolute reconstruction errors
+    /// over the block. A tie keeps `6`. Both candidates round to the nearest element, independent of rounding noise.
+    ///
+    /// The error of an input `x` with element `q`, block scale `s` and global scale `g` is `|(q · s) · g - x|`.
+    /// Errors are summed in adjacent pairs as a balanced binary tree in row-major order, so the block size must
+    /// be a power of two.
+    FourOverSix,
+}
+
 /// Rule that derives the scale of a block from its largest magnitude in [`BlockQuantize`]. The scale data type selects
 /// the recipe (refer to [`BlockQuantize`]), and this rule selects a variant of that recipe.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -151,36 +189,42 @@ pub enum BlockScaleRule {
     /// `MXFP8` weights of models that are released in that format. It requires `f8e8m0fnu` scales.
     RoundUp,
 
-    /// The four-over-six rule of `NVFP4`. Every block also tries the scale that maps its largest magnitude to the
-    /// element `4` rather than to the largest finite element `6`, and thus spends the finer part of the element grid on
-    /// the whole block. The block keeps that scale only when it reconstructs the block with a strictly smaller sum of
-    /// absolute errors than the scale for `6` does, both with rounding to the nearest element.
+    /// The `NVFP4` recipe with `f4e2m1fn` elements, `f8e4m3fn` block scales and a global scale derived from the
+    /// largest magnitude of each slice or group. [`BlockQuantizedValue::global_scale`] stores this scale for
+    /// reconstruction.
     ///
-    /// This rule follows the activation quantization of the reference kernels of the `NVFP4` checkpoints that use it,
-    /// including its global scales. Every group of values that share their indices along the axes other than the block
-    /// axes (e.g., every row for a single block axis) gets the global scale `g = amax · (1 / 1536)`, where `amax` is
-    /// the largest magnitude of the group and `1536 = 6 · 256` keeps the largest scales of both targets (i.e., `256`
-    /// and `384`) within the range of `f8e4m3fn`. With the encoder `e = 1536 / amax` and the decoder `d = 1 / e`, the
-    /// scale of a block for the target element `t` is `max_abs(block) · (e · (1 / t))` clamped to `448` and rounded to
-    /// `f8e4m3fn`, and its values are multiplied by `1 / (scale · d)`. Every quotient is a division at the input
-    /// precision that saturates at its largest finite value. A group of zeros thus has a zero global scale and finite
-    /// factors, and a block whose scale rounds to zero dequantizes to zero, because its non-zero values saturate to the
-    /// largest finite element. The reconstruction error of a value `x` with the element `q` is `|(q · scale) · g - x|`,
-    /// and the errors of a block are summed in adjacent pairs (i.e., as a balanced binary tree in row-major order).
-    /// Inputs must be finite. A group with an infinite or NaN value gets a non-finite global scale, NaN block scales,
-    /// and saturated elements. A backend that flushes subnormal values to zero (e.g., XLA's CPU backend) gives
-    /// different results for subnormal inputs and for groups whose largest magnitude is below `1536 · 2^-126`,
-    /// whose global scales and decoders are subnormal.
+    /// Given the encoder `e` of each group and decoder `d = 1 / e`, the scale of a block for the target element `t`
+    /// is `max_abs(block) · (e · (1 / t))` clamped to `448` and rounded to `f8e4m3fn`. Each input value is multiplied
+    /// by `1 / (scale · d)`. Quotients saturate at the largest finite value of the input type. An all-zero group has
+    /// a zero global scale and finite factors. A block whose scale rounds to zero reconstructs as zero even when
+    /// non-zero values saturate to the largest finite element.
     ///
-    /// The rule thus owns the global scales, which [`BlockQuantize`] returns with the quantized value. Their groups
-    /// always span the axes other than the block axes, and their denominator is fixed, because the required scale and
-    /// element types determine it. The rule therefore does not apply with a global scale that the caller provides
-    /// (e.g., one per array or one per expert). It requires `f8e4m3fn` scales, `f4e2m1fn` elements, a block size that
-    /// is a power of two, and no provided global scale.
-    FourOverSix,
+    /// Inputs must be finite. A slice with an infinite or NaN value gets a non-finite global scale, NaN block scales
+    /// and saturated elements. Backends that flush subnormal values to zero (e.g., XLA's CPU backend) can give
+    /// different results for subnormal inputs and for groups whose global scales or decoders are subnormal.
+    Nvfp4 {
+        /// Which blocks share a global scale and how to compute it.
+        global_scaling: Nvfp4GlobalScaling,
+
+        /// Which target magnitudes to consider for each block.
+        scale_selection: Nvfp4ScaleSelection,
+    },
 }
 
 impl BlockScaleRule {
+    /// Returns the `NVFP4` rule that compares targets four and six with the provided global scaling.
+    pub const fn four_over_six(global_scaling: Nvfp4GlobalScaling) -> Self {
+        Self::Nvfp4 { global_scaling, scale_selection: Nvfp4ScaleSelection::FourOverSix }
+    }
+
+    /// Returns how this rule derives its global scales from maxima, if applicable.
+    fn nvfp4_global_scaling(self) -> Option<Nvfp4GlobalScaling> {
+        match self {
+            Self::Nvfp4 { global_scaling, .. } => Some(global_scaling),
+            Self::Standard | Self::RoundUp => None,
+        }
+    }
+
     /// Validates that this rule applies to the recipe that `scale_type` selects for blocks of `block_size` elements
     /// of `element_type`.
     fn validate(
@@ -196,25 +240,27 @@ impl BlockScaleRule {
             Self::RoundUp => Err(TypeError::invalid(format!(
                 "`{name}` round up scales require `f8e8m0fnu` scales but got `{scale_type}` scales",
             ))),
-            Self::FourOverSix if scale_type != DataType::F8E4M3FN || element_type != DataType::F4E2M1FN => {
-                Err(TypeError::invalid(format!(
-                    "`{name}` four-over-six scales require `f8e4m3fn` scales and `f4e2m1fn` elements but got \
-                     `{scale_type}` scales and `{element_type}` elements",
-                )))
+            Self::Nvfp4 { scale_selection, .. } => {
+                if scale_type != DataType::F8E4M3FN || element_type != DataType::F4E2M1FN {
+                    return Err(TypeError::invalid(format!(
+                        "`{name}` `NVFP4` requires `f8e4m3fn` scales and `f4e2m1fn` elements but got \
+                         `{scale_type}` scales and `{element_type}` elements",
+                    )));
+                }
+                if scale_selection == Nvfp4ScaleSelection::FourOverSix && !block_size.is_power_of_two() {
+                    return Err(TypeError::invalid(format!(
+                        "`{name}` four-over-six scales require a block size that is a power of two but got \
+                         {block_size}",
+                    )));
+                }
+                Ok(())
             }
-            Self::FourOverSix if !block_size.is_power_of_two() => Err(TypeError::invalid(format!(
-                "`{name}` four-over-six scales require a block size that is a power of two but got {block_size}",
-            ))),
-            Self::FourOverSix => Ok(()),
         }
     }
 }
 
 /// Name used in diagnostics for [`BlockQuantize`].
 const BLOCK_QUANTIZE_NAME: &str = "block_quantize";
-
-/// Denominator of the global scales of [`BlockScaleRule::FourOverSix`] (refer to its documentation).
-const FOUR_OVER_SIX_GLOBAL_SCALE_DENOMINATOR: f64 = 6.0 * 256.0;
 
 /// Value-level block quantization capability. [`BlockQuantize::block_quantize`] splits an `f32` or `f64` array into an
 /// array of narrow elements and an array of scales with one scale per block of consecutive values along the last
@@ -255,8 +301,8 @@ const FOUR_OVER_SIX_GLOBAL_SCALE_DENOMINATOR: f64 = 6.0 * 256.0;
 /// The power of two `2^floor(log2(max_abs(block)))` of the MX recipe keeps only the exponent bits of the block maximum,
 /// so it is exact for every block maximum, including those just below a power of two. The `quantize` helper of JAX
 /// instead rounds `max_abs(block) / element_max` up to a power of two, which [`BlockScaleRule::RoundUp`] selects.
-/// [`BlockScaleRule::FourOverSix`] likewise selects a variant of the `NVFP4` recipe, which computes its own global
-/// scales, multiplies by reciprocal factors instead of dividing, and allows zero scales (refer to its documentation).
+/// [`BlockScaleRule::Nvfp4`] derives global scales from slice or group maxima, multiplies by reciprocal factors and
+/// allows zero scales. [`Nvfp4ScaleSelection`] chooses the target magnitude independently of the global scaling.
 ///
 /// Both recipes round their scales and elements to the grids of the narrow types arithmetically (i.e., with exact
 /// power of two spacings derived from exponent bits) before converting them, so that every conversion is exact. This
@@ -302,28 +348,33 @@ pub trait BlockQuantize<T = <Self as Capability>::Universe>: Capability + Parame
     ///
     /// A `global_scale` divides `self` before the block scales are computed, as in the `NVFP4` recipe, which scales
     /// tensors both globally and per block, and as with the `global_scale` of the JAX `quantize` helper, so the
-    /// dequantized value of an element is `element * scale * global_scale`. [`BlockScaleRule::FourOverSix`] computes
-    /// grouped global scales instead. The returned representation retains the global scale so that [`BlockDequantize`]
-    /// reconstructs the original magnitude. Uniform `rounding_noise` samples in `[0, 1)` (e.g., drawn with
-    /// [`RandomState::random_uniform`]) replace rounding to nearest (with ties to even) with stochastic rounding.
-    /// Each scaled value `x` rounds to `floor(x / ulp + noise) · ulp`, where `ulp` is the spacing of the element type
-    /// grid at `x`, so that it rounds up with probability equal to its distance from the grid value below it, in units
-    /// of `ulp`, and quantization is unbiased within the finite range of the element type up to the rounding of the
-    /// noise addition at the computation type. Results past the largest finite magnitude of the element type saturate
-    /// to it. The spacing is computed exactly from the exponent bits of `x`.
+    /// dequantized value of an element is `element * scale * global_scale`. [`Nvfp4GlobalScaling::PerSlice`]
+    /// computes one scale per slice, and [`Nvfp4GlobalScaling::PerGroup`] takes group maxima in place of global
+    /// scales. The returned representation retains the global scale so that [`BlockDequantize`] reconstructs the
+    /// original magnitude.
+    ///
+    /// Uniform `rounding_noise` samples in `[0, 1)` (e.g., drawn with [`RandomState::random_uniform`]) replace rounding
+    /// to nearest (with ties to even) with stochastic rounding. Each scaled value `x` rounds to `floor(x / ulp + noise)
+    /// · ulp`, where `ulp` is the spacing of the element type grid at `x`, so that it rounds up with probability equal
+    /// to its distance from the grid value below it, in units of `ulp`, and quantization is unbiased within the finite
+    /// range of the element type up to the rounding of the noise addition at the computation type. Results past the
+    /// largest finite magnitude of the element type saturate to it. The spacing is computed exactly from the exponent
+    /// bits of `x`.
     ///
     /// `self` must be an `f32` or `f64` array of rank at least one, `block_size` must be at least two, `block_axes`
     /// must name at least one distinct axis, and the extent of every block axis must be a positive multiple of
-    /// `block_size`, because [`ScaledDot`] requires non-empty scales whose blocks have at least two values along
-    /// each contracting dimension. A `global_scale` must have the data type of `self` and either rank 0 or the shape
-    /// of a grouped global scale of `self` (refer to [`BlockQuantizedValue`]), which divides every group of values by
-    /// its own scale. It requires `f8e4m3fn` scales, because power of two scales already span the range of their
-    /// element types (JAX likewise rejects global scales for MX formats). A `rounding_noise` array must have the data
-    /// type and shape of `self`. Returns a [`ProgramError`] if these requirements are not met, if `element_type` is
-    /// not one of `f4e2m1fn`, `f8e4m3fn`, and `f8e5m2`, if `scale_type` is not one of `f8e4m3fn` and `f8e8m0fnu`, if
-    /// `scale_rule` does not apply to these types, block size, and global scale (refer to [`BlockScaleRule`]), or if a
-    /// composed operation fails. Homogeneous arrays require static shapes. Array IR values assert unknown block extents
-    /// at runtime before reshaping, and preserve dynamic non-block extents, including empty ones. Known violations are
+    /// `block_size`, because [`ScaledDot`] requires non-empty scales whose blocks have at least two values along each
+    /// contracting dimension. A `global_scale` must have the data type of `self` and either rank 0 or the shape of a
+    /// grouped global scale (refer to [`BlockQuantizedValue`]). For [`Nvfp4GlobalScaling::PerGroup`], each block
+    /// axis of a grouped maximum must have extent one.
+    ///
+    /// Global scaling requires `f8e4m3fn` scales, because power of two scales already span the range of their element
+    /// types (JAX likewise rejects global scales for MX formats). A `rounding_noise` array must have the data type and
+    /// shape of `self`. Returns a [`ProgramError`] if these requirements are not met, if `element_type` is not one of
+    /// `f4e2m1fn`, `f8e4m3fn`, and `f8e5m2`, if `scale_type` is not one of `f8e4m3fn` and `f8e8m0fnu`, if `scale_rule`
+    /// does not apply to these types, block size, and global scale (refer to [`BlockScaleRule`]), or if a composed
+    /// operation fails. Homogeneous arrays require static shapes. Array IR values assert unknown block extents at
+    /// runtime before reshaping, and preserve dynamic non-block extents, including empty ones. Known violations are
     /// rejected before composing operations.
     ///
     /// # Parameters
@@ -333,7 +384,7 @@ pub trait BlockQuantize<T = <Self as Capability>::Universe>: Capability + Parame
     ///   - `scale_type`: Data type of the scales, which selects the quantization recipe.
     ///   - `scale_rule`: Rule that derives the scale of each block within that recipe.
     ///   - `block_axes`: Axes along which blocks extend. Negative axes count backward from the input rank.
-    ///   - `global_scale`: Optional scale that divides `self`, or every group of its values, before block scaling.
+    ///   - `global_scale`: Scale of each group, or its maximum magnitude for [`Nvfp4GlobalScaling::PerGroup`].
     ///   - `rounding_noise`: Optional uniform samples in `[0, 1)` that select stochastic rounding.
     fn block_quantize_with_options<A: Into<Axes>>(
         &self,
@@ -425,9 +476,10 @@ where
         );
         let domain = self.domain();
 
-        // A global scale divides the input before anything else, so the block scales describe the globally scaled
-        // values. The scalar is broadcast with its own type, keeping its placement, and the division aligns it.
+        // A supplied group maximum is in the original units. Only the standard recipe first divides by a global
+        // scale, keeping the scalar's placement when broadcasting it.
         let input = match global_scale {
+            _ if scale_rule.nvfp4_global_scaling() == Some(Nvfp4GlobalScaling::PerGroup) => self.clone(),
             Some(global_scale) if global_scale.r#type().rank() == 0 => {
                 let mut expanded_type = global_scale.r#type().into_owned();
                 for (axis, &size) in dimensions.iter().enumerate() {
@@ -451,9 +503,9 @@ where
         let block_max = input.reshape(block_shape.clone())?.abs()?.reduce(&reduction_axes, ReductionKind::Max)?;
 
         // The elements are divided by the stored scales, which are exactly the values that `ScaledDotOperation`
-        // dequantizes with, or multiplied by their reciprocals under the four-over-six rule. The scales derive from the
-        // input, so the expanded scales keep its memory space, placement, and manual variation and only add replicated
-        // block dimensions, because broadcasting cannot change variation.
+        // dequantizes with, or multiplied by reciprocal factors under `BlockScaleRule::Nvfp4`. The scales derive from
+        // the input, so the expanded scales keep its memory space, placement, and manual variation and only add
+        // replicated block dimensions, because broadcasting cannot change variation.
         let expand = |scales: &V| -> Result<V, ProgramError> {
             let mut expanded_type = scales.r#type().into_owned();
             for &axis in &reduction_axes {
@@ -463,12 +515,15 @@ where
         };
 
         let (scales, quotients, global_scale) = match scale_rule {
-            BlockScaleRule::FourOverSix => {
-                // Every group of scales shares one global scale, which has extents of one along the block axes.
-                let mut group_dimensions = scale_value_type.shape().dimensions().to_vec();
-                block_axes.iter().for_each(|&axis| group_dimensions[axis] = Dimension::Static(1));
-                let group_max =
-                    block_max.reduce(&block_axes, ReductionKind::Max)?.reshape(Shape::new(group_dimensions))?;
+            BlockScaleRule::Nvfp4 { global_scaling, scale_selection } => {
+                let group_max = if global_scaling == Nvfp4GlobalScaling::PerGroup {
+                    group_maximum(&block_max, global_scale)?
+                } else {
+                    let mut group_dimensions = scale_value_type.shape().dimensions().to_vec();
+                    block_axes.iter().for_each(|&axis| group_dimensions[axis] = Dimension::Static(1));
+                    block_max.reduce(&block_axes, ReductionKind::Max)?.reshape(Shape::new(group_dimensions))?
+                };
+
                 let expand_group = |values: &V| values.broadcast_to(scale_value_type.shape().clone());
 
                 // Every halving of a block size dimension sums adjacent pairs of errors, starting with the last one.
@@ -494,10 +549,12 @@ where
                     Ok::<_, ProgramError>(sums)
                 };
 
-                let (scales, reciprocals, global_scale) = select_four_over_six_scales(
+                let (scales, reciprocals, global_scale) = select_nvfp4_scales(
                     &input,
                     &block_max,
                     &group_max,
+                    global_scaling,
+                    scale_selection,
                     element_format,
                     &scale_value_type,
                     &fill,
@@ -668,11 +725,10 @@ where
             }
         }
 
-        // A global scale divides the input before anything else, so the block scales describe the globally scaled
-        // values. The scalar is broadcast to the runtime input extents, keeping its placement, and the division aligns
-        // its manual variation with that of the input.
+        // As in the homogeneous composition, only the standard recipe divides by a supplied global scale.
         let input = ValueProjection::<ArrayType>::into_projected(self.clone())?;
         let input = match global_scale {
+            _ if scale_rule.nvfp4_global_scaling() == Some(Nvfp4GlobalScaling::PerGroup) => input,
             Some(global_scale) => {
                 // A grouped global scale maps every one of its dimensions to the same dimension of the input.
                 let output_axes = match global_scale_type.as_ref().map(ArrayType::rank) {
@@ -727,7 +783,7 @@ where
         };
 
         // The elements are divided by the stored scales, which are exactly the values that dequantization multiplies
-        // them by, or multiplied by their reciprocals under the four-over-six rule. Each scale is repeated over its
+        // them by, or multiplied by reciprocal factors under `BlockScaleRule::Nvfp4`. Each scale is repeated over its
         // block size dimensions and the blocked shape is merged back into the input shape, keeping the placement and
         // manual variation of the scales.
         let expand = |scales: &<V as ValueProjection<ArrayType>>::Projected| {
@@ -738,25 +794,32 @@ where
         };
         let input = ValueProjection::<ArrayType>::into_projected(input)?;
         let (scales, quotients, global_scale) = match scale_rule {
-            BlockScaleRule::FourOverSix => {
-                // Every group of scales shares one global scale, which has extents of one along the block axes.
-                let mut group_dimensions = scale_dimensions.clone();
-                for &axis in &block_axes {
-                    group_dimensions[axis] = context.dimension_constant(1)?;
-                }
-                let group_max = ValueProjection::<ArrayType>::into_projected(
-                    <V as ValueProjection<ArrayType>>::from_projected(
-                        block_max.reduce(&block_axes, ReductionKind::Max)?,
-                    )
-                    .dynamic_reshape(&group_dimensions)?,
-                )?;
+            BlockScaleRule::Nvfp4 { global_scaling, scale_selection } => {
+                let group_max = if global_scaling == Nvfp4GlobalScaling::PerGroup {
+                    let maximum =
+                        global_scale.cloned().map(ValueProjection::<ArrayType>::into_projected).transpose()?;
+                    group_maximum(&block_max, maximum.as_ref())?
+                } else {
+                    let mut group_dimensions = scale_dimensions.clone();
+                    for &axis in &block_axes {
+                        group_dimensions[axis] = context.dimension_constant(1)?;
+                    }
+                    ValueProjection::<ArrayType>::into_projected(
+                        <V as ValueProjection<ArrayType>>::from_projected(
+                            block_max.reduce(&block_axes, ReductionKind::Max)?,
+                        )
+                        .dynamic_reshape(&group_dimensions)?,
+                    )?
+                };
+
                 let group_type = group_max.r#type().into_owned();
-                let group_dynamic_dimensions = group_dimensions
+                let group_dynamic_dimensions = scale_dimensions
                     .iter()
                     .zip(group_type.shape().dimensions())
                     .filter(|(_, dimension)| dimension.value().is_none())
                     .map(|(value, _)| value.clone())
                     .collect::<Vec<_>>();
+
                 let fill_factors = |r#type: &ArrayType, value: f64| {
                     if r#type.rank() == 0 || r#type.shape() != group_type.shape() {
                         return fill_scales(r#type, value);
@@ -764,10 +827,12 @@ where
                     let factors = context.dynamic_fill(r#type, value, &group_dynamic_dimensions)?;
                     Ok(ValueProjection::<ArrayType>::into_projected(factors)?)
                 };
-                let scale_rank_axes = (0..input_type.rank()).collect::<Vec<_>>();
+
+                let group_axes = (0..group_type.rank()).collect::<Vec<_>>();
+
                 let expand_group = |values: &<V as ValueProjection<ArrayType>>::Projected| {
                     let expanded = <V as ValueProjection<ArrayType>>::from_projected(values.clone())
-                        .dynamic_broadcast(&scale_dimensions, &scale_rank_axes)?;
+                        .dynamic_broadcast(&scale_dimensions, &group_axes)?;
                     Ok::<_, ProgramError>(ValueProjection::<ArrayType>::into_projected(expanded)?)
                 };
 
@@ -798,10 +863,12 @@ where
                     Ok::<_, ProgramError>(sums)
                 };
 
-                let (scales, reciprocals, global_scale) = select_four_over_six_scales(
+                let (scales, reciprocals, global_scale) = select_nvfp4_scales(
                     &input,
                     &block_max,
                     &group_max,
+                    global_scaling,
+                    scale_selection,
                     element_format,
                     &scale_value_type,
                     &fill_factors,
@@ -897,10 +964,10 @@ fn validate_block_quantize_inputs(
     }
 
     if let Some(global_scale_type) = global_scale {
-        if scale_rule == BlockScaleRule::FourOverSix {
+        if scale_rule.nvfp4_global_scaling() == Some(Nvfp4GlobalScaling::PerSlice) {
             return Err(TypeError::invalid(format!(
-                "`{BLOCK_QUANTIZE_NAME}` global scale does not apply to four-over-six scales, which compute their own \
-                 global scales",
+                "`{BLOCK_QUANTIZE_NAME}` global scale does not apply to `Nvfp4GlobalScaling::PerSlice`, \
+                 which computes its own global scales",
             ))
             .into());
         }
@@ -916,6 +983,17 @@ fn validate_block_quantize_inputs(
             return Err(TypeError::invalid(format!(
                 "`{BLOCK_QUANTIZE_NAME}` global scale must be a `{computation_type}` array of rank 0 or with the \
                  shape of the input `{input_type}` up to extents of one but got `{global_scale_type}`",
+            ))
+            .into());
+        }
+
+        if scale_rule.nvfp4_global_scaling() == Some(Nvfp4GlobalScaling::PerGroup)
+            && global_scale_type.rank() != 0
+            && block_axes.iter().any(|&axis| global_scale_type.dimension(axis).value() != Some(1))
+        {
+            return Err(TypeError::invalid(format!(
+                "`{BLOCK_QUANTIZE_NAME}` `NVFP4` group maxima must have extent one along the block axes \
+                 {block_axes:?} but got `{global_scale_type}`",
             ))
             .into());
         }
@@ -992,7 +1070,7 @@ where
                     ComparisonDirection::LessThanOrEqual,
                 )?
                 .select(&scales, &scales.mul(&fill(scale_value_type, 2.0)?)?)?,
-            BlockScaleRule::Standard | BlockScaleRule::FourOverSix => scales,
+            BlockScaleRule::Standard | BlockScaleRule::Nvfp4 { .. } => scales,
         };
         scales.clamp(
             &fill(&ArrayType::scalar(computation_type), smallest_scale)?,
@@ -1003,17 +1081,36 @@ where
     Ok(stored_scales)
 }
 
-/// Returns the block scales of [`BlockScaleRule::FourOverSix`] together with their reciprocal factors, which multiply
-/// the values of every block in place of a division by its scale, and the global scale of every group. For every block,
-/// the scale maps the block maximum to the element `4` when it reconstructs the block with a strictly smaller sum of
-/// absolute errors than the scale that maps it to the largest finite element, and to that element otherwise. Both
-/// candidates round their elements to the nearest value, so that the choice does not depend on rounding noise.
+/// Returns the supplied group maxima or the largest magnitude of the entire input.
+fn group_maximum<V>(block_max: &V, maximum: Option<&V>) -> Result<V, ProgramError>
+where
+    V: Value<Type = ArrayType> + Abs + Clamp + Reduce,
+    V::Domain: Fill<f64, V>,
+{
+    if let Some(maximum) = maximum {
+        // A zero of either sign must yield a positive encoder when used as the denominator.
+        return maximum.abs();
+    }
+
+    // The maximum of an empty group is negative infinity. Give it a zero scale like an all-zero group.
+    let axes = (0..block_max.r#type().rank()).collect::<Vec<_>>();
+    let scalar = ArrayType::scalar(block_max.r#type().data_type());
+    let domain = block_max.domain();
+    block_max
+        .reduce(&axes, ReductionKind::Max)?
+        .clamp(&domain.fill(&scalar, 0.0)?, &domain.fill(&scalar, f64::INFINITY)?)
+}
+
+/// Returns the `NVFP4` block scales, the reciprocal factors that multiply the values of each block and the global
+/// scale of each group. Only [`Nvfp4ScaleSelection::FourOverSix`] reconstructs the candidates to compare errors.
 ///
 /// # Parameters
 ///
 ///   - `input`: Input whose element type is the computation type.
 ///   - `block_max`: Largest magnitude of every block of `input`.
-///   - `group_max`: Largest magnitude of every group of `input`, with extents of one along the block axes.
+///   - `group_max`: Largest magnitude of every group of `input`, scalar or with extent one along the block axes.
+///   - `global_scaling`: Rule for computing the global scale and encoder from each maximum.
+///   - `scale_selection`: Choice of targets for the largest magnitude in each block.
 ///   - `element_format`: Grid parameters of the element type.
 ///   - `scale_value_type`: Type of the scales at the computation type.
 ///   - `fill_scales`: Function that fills scalars and values with the shape of the scales or of `group_max`.
@@ -1022,10 +1119,12 @@ where
 ///   - `expand_group`: Function that repeats the value of every group over its scales.
 ///   - `block_sum`: Function that sums a value with the shape of `input` over every block in adjacent pairs.
 #[allow(clippy::too_many_arguments)]
-fn select_four_over_six_scales<V, F, G, E, X, S>(
+fn select_nvfp4_scales<V, F, G, E, X, S>(
     input: &V,
     block_max: &V,
     group_max: &V,
+    global_scaling: Nvfp4GlobalScaling,
+    scale_selection: Nvfp4ScaleSelection,
     element_format: BlockElementFormat,
     scale_value_type: &ArrayType,
     fill_scales: &F,
@@ -1057,13 +1156,25 @@ where
     // The global scale, the encoder, and the decoder of every group round separately, as in the reference kernels.
     let computation_type = block_max.r#type().data_type();
     let group_type = group_max.r#type().into_owned();
-    let denominator = FOUR_OVER_SIX_GLOBAL_SCALE_DENOMINATOR;
-    let global_scales = group_max.mul(&fill_scales(&group_type, 1.0 / denominator)?)?;
+    let (global_scales, denominator) = match global_scaling {
+        Nvfp4GlobalScaling::PerSlice => {
+            let denominator = 6.0 * 256.0;
+            (group_max.mul(&fill_scales(&group_type, 1.0 / denominator)?)?, denominator)
+        }
+        Nvfp4GlobalScaling::PerGroup => {
+            // A zero group has scale zero for any positive divisor. Choosing one keeps the divisor dynamic so XLA
+            // cannot replace division by `2688` with multiplication by its rounded reciprocal, which can change a tie.
+            let denominator = 6.0 * 448.0;
+            let zero = group_max.compare(&fill_scales(&group_type, 0.0)?, ComparisonDirection::Equal)?;
+            let divisor = zero.select(&fill_scales(&group_type, 1.0)?, &fill_scales(&group_type, denominator)?)?;
+            (group_max.div(&divisor)?, denominator)
+        }
+    };
+
     let encoders = divide(denominator, group_max, fill_scales)?;
     let decoders = expand_group(&divide(1.0, &encoders, fill_scales)?)?;
-    let expanded_global_scales = expand(&expand_group(&global_scales)?)?;
-    let magnitudes = input.abs()?;
-    let candidate = |target: f64| -> Result<(V, V, V), ProgramError> {
+
+    let candidate = |target: f64| -> Result<(V, V), ProgramError> {
         let factors = expand_group(&encoders.mul(&fill_scales(&group_type, 1.0 / target)?)?)?;
         let scales = block_max.mul(&factors)?.clamp(
             &fill_scales(&ArrayType::scalar(computation_type), 0.0)?,
@@ -1071,21 +1182,40 @@ where
         )?;
         let scales = round_to_floating_point_grid(&scales, -6, 3, None, &|value| fill_scales(scale_value_type, value))?;
         let reciprocals = divide(1.0, &scales.mul(&decoders)?, fill_scales)?;
-
-        // The reconstruction has the sign of the input, so comparing magnitudes gives the absolute error. The absolute
-        // value between the product and the subtraction keeps a compiler from fusing them, which would change the
-        // rounding of near ties.
-        let elements =
-            quantize_block_elements(&input.mul(&expand(&reciprocals)?)?, element_format, None, fill_elements)?;
-        let reconstruction = elements.mul(&expand(&scales)?)?.mul(&expanded_global_scales)?;
-        let errors = block_sum(&reconstruction.abs()?.sub(&magnitudes)?.abs()?)?;
-        Ok((scales, reciprocals, errors))
+        Ok((scales, reciprocals))
     };
 
-    let (six_scales, six_reciprocals, six_errors) = candidate(element_format.max)?;
-    let (four_scales, four_reciprocals, four_errors) = candidate(4.0)?;
-    let four = four_errors.compare(&six_errors, ComparisonDirection::LessThan)?;
-    Ok((four.select(&four_scales, &six_scales)?, four.select(&four_reciprocals, &six_reciprocals)?, global_scales))
+    match scale_selection {
+        Nvfp4ScaleSelection::Six => {
+            let (scales, reciprocals) = candidate(element_format.max)?;
+            Ok((scales, reciprocals, global_scales))
+        }
+        Nvfp4ScaleSelection::FourOverSix => {
+            let expanded_global_scales = expand(&expand_group(&global_scales)?)?;
+            let magnitudes = input.abs()?;
+            let evaluate = |target: f64| -> Result<(V, V, V), ProgramError> {
+                let (scales, reciprocals) = candidate(target)?;
+
+                // The reconstruction has the sign of the input, so comparing magnitudes gives the absolute error.
+                // Taking the absolute value of the product prevents fusion with the subtraction, which would
+                // change the rounding of near ties.
+                let elements =
+                    quantize_block_elements(&input.mul(&expand(&reciprocals)?)?, element_format, None, fill_elements)?;
+                let reconstruction = elements.mul(&expand(&scales)?)?.mul(&expanded_global_scales)?;
+                let errors = block_sum(&reconstruction.abs()?.sub(&magnitudes)?.abs()?)?;
+                Ok((scales, reciprocals, errors))
+            };
+
+            let (six_scales, six_reciprocals, six_errors) = evaluate(element_format.max)?;
+            let (four_scales, four_reciprocals, four_errors) = evaluate(4.0)?;
+            let four = four_errors.compare(&six_errors, ComparisonDirection::LessThan)?;
+            Ok((
+                four.select(&four_scales, &six_scales)?,
+                four.select(&four_reciprocals, &six_reciprocals)?,
+                global_scales,
+            ))
+        }
+    }
 }
 
 /// Returns `numerator / value` at the computation type, saturated at its largest finite value.
@@ -2387,8 +2517,8 @@ const BLOCK_SCALED_DOT_NAME: &str = "block_scaled_dot";
 /// assigns to the left-hand side input, the right-hand side input, and/or the gradients. The scale data type selects
 /// the [`BlockQuantize`] recipe and the [`BlockScaleRule`] selects a variant of it. Formats with
 /// [`F8E4M3FN`](DataType::F8E4M3FN) scales (e.g., `NVFP4`) use a global scale in addition to their block scales.
-/// [`BlockScaledDot::call`] accepts or computes this global scale, except for formats with
-/// [four-over-six](BlockScaleRule::FourOverSix) scales, which compute their own.
+/// [`BlockScaledDot::call`] accepts or computes this global scale. [`BlockScaleRule::Nvfp4`] derives it from the
+/// maximum of each [slice](Nvfp4GlobalScaling::PerSlice) or [group](Nvfp4GlobalScaling::PerGroup).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockScaleFormat {
     /// Number of consecutive values along the contracting dimension that share one scale.
@@ -2484,20 +2614,24 @@ impl BlockScaleFormat {
 /// Source of the global scales of [`BlockScaleFormat`]s that use global scales.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlockScaledGlobalScaling {
-    /// Global scales are optional inputs of [`BlockScaledDot::call`], and absent ones are `1`. This matches the
-    /// `global_scale` of the JAX `BlockScaleConfig`, whose default is `1`. Absent scales suit inputs whose block maxima
-    /// lie roughly within `[element_max · 2^-9, element_max · 448]` (e.g., `[6 · 2^-9, 6 · 448]` for `NVFP4`), where
-    /// `element_max` is the largest finite magnitude of the element type. In particular, quantized `NVFP4` backward
-    /// contractions usually need a gradient global scale (or [current](Self::Current) scaling), because gradients are
-    /// often much smaller and the smallest block scale flushes them to zero.
+    /// Global scales are optional inputs of [`BlockScaledDot::call`], and absent ones are `1` for the standard rule.
+    /// [`Nvfp4GlobalScaling::PerGroup`] takes optional maxima and [`Nvfp4GlobalScaling::PerSlice`] computes its own
+    /// scales. The standard rule matches the `global_scale` of the JAX `BlockScaleConfig`, whose default is `1`.
+    /// Absent scales suit inputs whose block maxima lie roughly within `[element_max · 2^-9, element_max · 448]`
+    /// (e.g., `[6 · 2^-9, 6 · 448]` for `NVFP4`), where `element_max` is the largest finite magnitude of the element
+    /// type. In particular, quantized `NVFP4` backward contractions usually need a gradient global scale (or
+    /// [current](Self::Current) scaling), because gradients are often much smaller and the smallest block scale
+    /// flushes them to zero.
     #[default]
     Provided,
 
-    /// Every quantized tensor computes its global scale from its own current maximum magnitude `max_abs` as `max_abs /
-    /// (element_max · 448)`, so that the largest value maps to the largest finite element and scale magnitudes. This is
-    /// the default `NVFP4` recipe of NVIDIA Transformer Engine, which never clips. The maximum is local to each device
-    /// shard inside manual regions, whereas Transformer Engine reduces it across the devices that share a tensor (e.g.,
-    /// a tensor parallel group), so use provided scales where the shards must agree.
+    /// Compute global scales from the current input. The standard rule uses `max_abs / (element_max · 448)`, so the
+    /// largest magnitude maps to the largest finite element and scale magnitudes. This is the default `NVFP4` recipe
+    /// of NVIDIA Transformer Engine. [Per-group scaling](Nvfp4GlobalScaling::PerGroup) uses the entire input as one
+    /// group. [Per-slice scaling](Nvfp4GlobalScaling::PerSlice) still computes `max_abs · (1 / 1536)` for each slice.
+    ///
+    /// Inside manual regions each maximum is local to its device shard. Transformer Engine reduces it across the
+    /// devices that share a tensor (e.g., a tensor parallel group). Use provided scales where the shards must agree.
     Current,
 }
 
@@ -2919,15 +3053,19 @@ where
     /// Quantized backward contractions block the products of the free extents of both inputs, so differentiation
     /// requires each of them to be a multiple of the gradient format's block size and, unless the residuals are
     /// [quantized](BlockScaledDotResidualPolicy::Quantized), of its input format's block size (and of `16` for
-    /// Hadamard transforms of the left free extents). Global scales must be real floating-point arrays that are only
-    /// present for formats with global scales under [`BlockScaledGlobalScaling::Provided`], except for four-over-six
-    /// scales, which compute their own (refer to [`BlockScaleRule::FourOverSix`]). The left and right global scales
-    /// have rank 0 or are grouped global scales of their inputs (refer to [`BlockQuantizedValue`]) with the extent one
-    /// along the contracting dimensions, which give every group of values its own scale (e.g., one scale per row of the
-    /// left input). Differentiating a call with grouped global scales and quantized backward contractions requires
-    /// quantized residuals. A gradient global scale must have rank 0 and additionally requires quantized backward
-    /// contractions. A random generator state must be present exactly when stochastic gradient rounding is enabled and
-    /// must have a generator state type. Refer to [`RandomAlgorithm::from_state_type`] for more information.
+    /// Hadamard transforms of the left free extents).
+    ///
+    /// Global scales must be real floating-point arrays. Supply them only for formats with global scales under
+    /// [`BlockScaledGlobalScaling::Provided`]. [`Nvfp4GlobalScaling::PerSlice`] computes its own global scales.
+    /// For [`Nvfp4GlobalScaling::PerGroup`], pass the maximum magnitude of each group in place of its scale so
+    /// the encoder and global scale round independently. The left and right global scales have rank 0 or are grouped
+    /// global scales of their inputs (refer to [`BlockQuantizedValue`]) with the extent one along the contracting
+    /// dimensions, which give every group of values its own scale (e.g., one scale per row of the left input).
+    /// With tiled right scales, `NVFP4` group maxima may vary only along the batching dimensions. Differentiating a
+    /// call with grouped global scales and quantized backward contractions requires quantized residuals. A gradient
+    /// global scale must have rank 0 and additionally requires quantized backward contractions. A random generator
+    /// state must be present exactly when stochastic gradient rounding is enabled and must have a generator state type.
+    /// Refer to [`RandomAlgorithm::from_state_type`] for more information.
     ///
     /// Note that this function is differentiable only with respect to `lhs` and `rhs`. The global scales and random
     /// state receive structural zero cotangents.
@@ -2993,10 +3131,10 @@ where
         ];
         for (name, global_scale, format, input) in global_scales {
             let Some(global_scale) = global_scale else { continue };
-            if format.scale_rule == BlockScaleRule::FourOverSix {
+            if format.scale_rule.nvfp4_global_scaling() == Some(Nvfp4GlobalScaling::PerSlice) {
                 return Err(TypeError::invalid(format!(
-                    "`{BLOCK_SCALED_DOT_NAME}` {name} global scale does not apply to four-over-six scales, which \
-                     compute their own global scales",
+                    "`{BLOCK_SCALED_DOT_NAME}` {name} global scale does not apply to `Nvfp4GlobalScaling::PerSlice`, \
+                     which computes its own global scales",
                 ))
                 .into());
             }
@@ -3030,8 +3168,14 @@ where
                 ))
                 .into());
             };
+
+            // The dot rule validates the axis indices later. Check only the extents that exist in the scale.
+            let extents = r#type.shape().dimensions();
             if !has_global_scale_shape(&r#type, &input_type)
-                || contracting_dimensions.iter().any(|&axis| r#type.dimension(axis).value() != Some(1))
+                || contracting_dimensions
+                    .iter()
+                    .filter_map(|&axis| extents.get(axis))
+                    .any(|extent| extent.value() != Some(1))
             {
                 return Err(TypeError::invalid(format!(
                     "`{BLOCK_SCALED_DOT_NAME}` {name} global scale must have rank 0 or the shape of its input \
@@ -3040,6 +3184,23 @@ where
                 ))
                 .into());
             }
+        }
+
+        // A weight tile spans both the free and the contracting dimensions, so all its rows share the same maximum.
+        if configuration.tiled_rhs_scales
+            && configuration.rhs_format.scale_rule.nvfp4_global_scaling() == Some(Nvfp4GlobalScaling::PerGroup)
+            && let Some(maximum) = &rhs_global_scale
+            && maximum.r#type().shape().dimensions().iter().enumerate().any(|(axis, extent)| {
+                !dimensions.rhs_batching_dimensions().contains(&axis) && extent.value() != Some(1)
+            })
+        {
+            return Err(TypeError::invalid(format!(
+                "`{}` tiled `NVFP4` group maxima may vary only along the batching \
+                 dimensions of the right-hand side input but got `{}`",
+                BLOCK_SCALED_DOT_NAME,
+                maximum.r#type(),
+            ))
+            .into());
         }
 
         let random_state = random_state.map(RandomState::into_value);
@@ -3088,9 +3249,10 @@ where
 /// with one of two policies:
 ///
 ///   - **Unquantized Backward Contractions:** With original inputs, contract the output cotangent with the other
-///     input at `f32` (or `f64`), so that quantization acts as a straight-through estimator. When the gradient format
-///     uses global scales, gradients of values of inputs whose formats use global scales and that the forward
-///     quantization clipped (i.e., whose magnitudes exceed `global_scale · element_max · 448`) are zero. With quantized
+///     input at `f32` (or `f64`), so that quantization acts as a straight-through estimator. When both the gradient
+///     and the input use global scales, gradients are zero for input magnitudes above the clipping threshold.
+///     The standard rule uses `global_scale · element_max · 448`. [Per-group scaling](Nvfp4GlobalScaling::PerGroup)
+///     uses the supplied maximum directly. Scales computed from current maxima need no clipping mask. With quantized
 ///     residuals, dequantize the other input and contract it with the output cotangent, rounding both to `bf16`.
 ///     These gradients are those of the saved values, with no clipping mask.
 ///   - **Quantized Backward Contractions:** Quantize the output cotangent with the gradient format and the other input
@@ -3291,7 +3453,7 @@ enum GlobalScale<V> {
     /// No global scale, for formats without global scales.
     None,
 
-    /// Provided global scale (absent provided scales are `1`; i.e., [`GlobalScale::None`]).
+    /// Provided global scale, or a group maximum for [`Nvfp4GlobalScaling::PerGroup`].
     Provided(V),
 
     /// Global scale computed from the current maximum magnitude of the tensor.
@@ -3840,7 +4002,14 @@ impl<'o> BlockScaledDotRules<'o> {
                             )?,
                             GlobalScale::Current => return Ok(cotangent),
                         };
-                        let threshold = threshold.mul(&self.fill(value, format.largest_unclipped_value()?)?)?;
+
+                        // A supplied group maximum is already the clipping threshold in the units of the input.
+                        let threshold =
+                            if format.scale_rule.nvfp4_global_scaling() == Some(Nvfp4GlobalScaling::PerGroup) {
+                                threshold
+                            } else {
+                                threshold.mul(&self.fill(value, format.largest_unclipped_value()?)?)?
+                            };
                         let kept = value.abs()?.compare(&threshold, ComparisonDirection::LessThanOrEqual)?;
                         kept.select(&cotangent, &self.fill(value, 0.0)?)
                     };
@@ -3869,13 +4038,15 @@ impl<'o> BlockScaledDotRules<'o> {
     }
 
     /// Returns the provided global scales of both inputs in the form that the normalized layout of their inputs takes.
-    /// A rank-0 scale is returned unchanged. A grouped scale is expanded over the batching and free dimensions of its
-    /// input, transposed like that input, and merged to the shape `[batch, free, 1]`.
+    /// A rank-0 scale is returned unchanged. A grouped scale is transposed like its input and merged to the shape
+    /// `[batch, free, 1]`. A scale shared across the free dimensions keeps the shape `[batch, 1, 1]`.
     fn normalize_global_scales<V: Value<Type = ArrayType> + Broadcast + Reshape + Transpose>(
         &self,
         lhs_global_scale: Option<&V>,
         rhs_global_scale: Option<&V>,
     ) -> Result<(Option<V>, Option<V>), ProgramError> {
+        let dimensions = &self.configuration.dimensions;
+        let batch_rank = dimensions.lhs_batching_dimensions().len();
         let normalize = |global_scale: Option<&V>,
                          shape: &[usize],
                          permutation: &[usize],
@@ -3883,14 +4054,20 @@ impl<'o> BlockScaledDotRules<'o> {
                          canonical_shape: [usize; 3]|
          -> Result<Option<V>, ProgramError> {
             let Some(global_scale) = global_scale else { return Ok(None) };
-            if global_scale.r#type().rank() == 0 {
+            let scale_type = global_scale.r#type();
+            if scale_type.rank() == 0 {
                 return Ok(Some(global_scale.clone()));
             }
+
+            // Preserve one maximum per matrix instead of saving a copy for each row in the forward residuals.
+            let free_axes = &permutation[batch_rank..permutation.len() - contracting_dimensions.len()];
+            let shared = free_axes.iter().all(|&axis| scale_type.dimension(axis).value() == Some(1));
             let grouped_shape = shape
                 .iter()
                 .enumerate()
                 .map(|(axis, &extent)| {
-                    Dimension::Static(if contracting_dimensions.contains(&axis) { 1 } else { extent })
+                    let repeat = contracting_dimensions.contains(&axis) || shared && free_axes.contains(&axis);
+                    Dimension::Static(if repeat { 1 } else { extent })
                 })
                 .collect::<Vec<_>>();
             let global_scale = global_scale.broadcast_to(Shape::new(grouped_shape))?;
@@ -3900,11 +4077,11 @@ impl<'o> BlockScaledDotRules<'o> {
                 global_scale.transpose(permutation.to_vec())?
             };
             let [batch, free, _] = canonical_shape;
+            let free = if shared { 1 } else { free };
             let normalized_shape = vec![Dimension::Static(batch), Dimension::Static(free), Dimension::Static(1)];
             Ok(Some(global_scale.reshape(Shape::new(normalized_shape))?))
         };
 
-        let dimensions = &self.configuration.dimensions;
         Ok((
             normalize(
                 lhs_global_scale,
@@ -3937,6 +4114,9 @@ impl<'o> BlockScaledDotRules<'o> {
             (BlockScaledGlobalScaling::Provided, Some(global_scale)) => {
                 Ok(GlobalScale::Provided(global_scale.convert_element_type(self.computation_type)?))
             }
+            (BlockScaledGlobalScaling::Provided, None) if format.scale_rule.nvfp4_global_scaling().is_some() => {
+                Ok(GlobalScale::Current)
+            }
             (BlockScaledGlobalScaling::Provided, None) => Ok(GlobalScale::None),
         }
     }
@@ -3957,11 +4137,11 @@ impl<'o> BlockScaledDotRules<'o> {
         V: Value<Type = ArrayType> + Abs + Broadcast + BlockQuantize + Clamp + Div + Mul + Reduce + Reshape,
         V::Domain: Fill<f64, V>,
     {
-        // Four-over-six scales compute their own global scales, whatever the source of the other global scales.
+        // `BlockScaleRule::Nvfp4` computes its own global scales. Groups can use a supplied maximum.
         let global_scale = match global_scale {
-            _ if format.scale_rule == BlockScaleRule::FourOverSix => None,
             GlobalScale::None => None,
             GlobalScale::Provided(global_scale) => Some(global_scale),
+            GlobalScale::Current if format.scale_rule.nvfp4_global_scaling().is_some() => None,
             GlobalScale::Current => {
                 // `max_abs / (element_max · 448)` maps the largest magnitude to the largest element and scale. Clamping
                 // the scale to the smallest normal value keeps it positive for tensors whose values are all zero.
@@ -5804,7 +5984,7 @@ mod tests {
                 4,
                 DataType::F4E2M1FN,
                 DataType::F8E4M3FN,
-                BlockScaleRule::FourOverSix,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                 -1,
                 None,
                 None,
@@ -5822,7 +6002,7 @@ mod tests {
                 4,
                 DataType::F4E2M1FN,
                 DataType::F8E4M3FN,
-                BlockScaleRule::FourOverSix,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                 -1,
                 None,
                 Some(&noise),
@@ -5866,7 +6046,7 @@ mod tests {
                 16,
                 DataType::F4E2M1FN,
                 DataType::F8E4M3FN,
-                BlockScaleRule::FourOverSix,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                 -1,
                 None,
                 None,
@@ -5889,6 +6069,68 @@ mod tests {
     }
 
     #[test]
+    fn test_block_quantize_with_options_nvfp4_six() {
+        // Targeting six requires no pairwise error reduction, so a block of three elements is valid. The first
+        // block gets scale 176 even though targeting four would reconstruct every value exactly.
+        let input = Array::vector(vec![4f32, 3.0, -1.0, 6.0, -0.0, 0.0]).unwrap();
+        let quantized = input
+            .block_quantize_with_options(
+                3,
+                DataType::F4E2M1FN,
+                DataType::F8E4M3FN,
+                BlockScaleRule::Nvfp4 {
+                    global_scaling: Nvfp4GlobalScaling::PerSlice,
+                    scale_selection: Nvfp4ScaleSelection::Six,
+                },
+                -1,
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(quantized.global_scale, Some(Array::vector(vec![1f32 / 256.0]).unwrap()));
+        assert_eq!(quantized.scales.logical_bytes(), [0x73, 0x78]);
+        assert_eq!(quantized.elements.logical_bytes(), [7, 6, 11, 7, 8, 0]);
+    }
+
+    #[test]
+    fn test_block_quantize_with_options_nvfp4_per_group() {
+        // The first expert's maximum lies outside this tile. Its first block chooses four and the tie in its second
+        // block keeps six. For the second expert, using the reciprocal of the rounded global scale would encode `6.625`
+        // as `1` instead of `0.5`. The last expert's negative zero maximum must produce a positive zero scale.
+        let mut values = [0f32; 24];
+        values[..8].copy_from_slice(&[4.0, 2.0, 1.0, -0.0, 6.0, 3.0, 0.0, 0.0]);
+        values[8..10].copy_from_slice(&[53.0, 6.625]);
+        values[12] = -53.0;
+        let weights = Array::from_elements(ArrayType::new_static(DataType::F32, [3, 2, 4]), &values).unwrap();
+        let group_type = ArrayType::new_static(DataType::F32, [3, 1, 1]);
+        let maxima = Array::from_elements(group_type.clone(), &[2688f32, 53.0, -0.0]).unwrap();
+        let global_scale = Some(Array::from_elements(group_type, &[1f32, 53.0 / 2688.0, 0.0]).unwrap());
+        for (scale_selection, scale, [first, second, third]) in
+            [(Nvfp4ScaleSelection::Six, 0x33, [7, 5, 3]), (Nvfp4ScaleSelection::FourOverSix, 0x38, [6, 4, 2])]
+        {
+            let quantized = weights
+                .block_quantize_with_options(
+                    4,
+                    DataType::F4E2M1FN,
+                    DataType::F8E4M3FN,
+                    BlockScaleRule::Nvfp4 { global_scaling: Nvfp4GlobalScaling::PerGroup, scale_selection },
+                    -1,
+                    Some(&maxima),
+                    None,
+                )
+                .unwrap();
+
+            assert_eq!(quantized.global_scale, global_scale);
+            assert_eq!(quantized.scales.logical_bytes(), [scale, 0x38, 0x7e, 0x7e, 0, 0]);
+            assert_eq!(
+                quantized.elements.logical_bytes(),
+                [first, second, third, 8, 7, 5, 0, 0, 7, 1, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            );
+        }
+    }
+
+    #[test]
     fn test_block_quantize_with_options_scale_rules_dynamic_extents() {
         // The four-over-six rule compares the reconstruction errors of both scales of every block at the runtime
         // extents, and the program agrees with the eager composition.
@@ -5899,7 +6141,7 @@ mod tests {
                     4,
                     DataType::F4E2M1FN,
                     DataType::F8E4M3FN,
-                    BlockScaleRule::FourOverSix,
+                    BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                     -1,
                     None,
                     None,
@@ -6143,7 +6385,7 @@ mod tests {
                 4,
                 DataType::F4E2M1FN,
                 DataType::F8E4M3FN,
-                BlockScaleRule::FourOverSix,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                 -1,
                 None,
                 None,
@@ -6297,13 +6539,13 @@ mod tests {
                 4,
                 DataType::F4E2M1FN,
                 DataType::F8E8M0FNU,
-                BlockScaleRule::FourOverSix,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                 -1,
                 None,
                 None,
             ),
             Err(ProgramError::from(TypeError::invalid(format!(
-                "`{BLOCK_QUANTIZE_NAME}` four-over-six scales require `f8e4m3fn` scales and `f4e2m1fn` elements but \
+                "`{BLOCK_QUANTIZE_NAME}` `NVFP4` requires `f8e4m3fn` scales and `f4e2m1fn` elements but \
                  got `f8e8m0fnu` scales and `f4e2m1fn` elements",
             )))),
         );
@@ -6312,13 +6554,13 @@ mod tests {
                 4,
                 DataType::F8E4M3FN,
                 DataType::F8E4M3FN,
-                BlockScaleRule::FourOverSix,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                 -1,
                 None,
                 None,
             ),
             Err(ProgramError::from(TypeError::invalid(format!(
-                "`{BLOCK_QUANTIZE_NAME}` four-over-six scales require `f8e4m3fn` scales and `f4e2m1fn` elements but \
+                "`{BLOCK_QUANTIZE_NAME}` `NVFP4` requires `f8e4m3fn` scales and `f4e2m1fn` elements but \
                  got `f8e4m3fn` scales and `f8e4m3fn` elements",
             )))),
         );
@@ -6329,7 +6571,7 @@ mod tests {
                 6,
                 DataType::F4E2M1FN,
                 DataType::F8E4M3FN,
-                BlockScaleRule::FourOverSix,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                 -1,
                 None,
                 None,
@@ -6343,14 +6585,29 @@ mod tests {
                 4,
                 DataType::F4E2M1FN,
                 DataType::F8E4M3FN,
-                BlockScaleRule::FourOverSix,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
                 -1,
                 Some(&Array::scalar(1.0f32).unwrap()),
                 None,
             ),
             Err(ProgramError::from(TypeError::invalid(format!(
-                "`{BLOCK_QUANTIZE_NAME}` global scale does not apply to four-over-six scales, which compute their own \
-                 global scales",
+                "`{BLOCK_QUANTIZE_NAME}` global scale does not apply to `Nvfp4GlobalScaling::PerSlice`, which \
+                 computes its own global scales",
+            )))),
+        );
+        assert_eq!(
+            input.block_quantize_with_options(
+                4,
+                DataType::F4E2M1FN,
+                DataType::F8E4M3FN,
+                BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerGroup),
+                -1,
+                Some(&input),
+                None,
+            ),
+            Err(ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_QUANTIZE_NAME}` `NVFP4` group maxima must have extent one along the block axes [1] \
+                 but got `f32[2, 8]`",
             )))),
         );
     }
@@ -8780,8 +9037,8 @@ mod tests {
 
         // Formats use the standard scale rule unless another one is selected, which changes nothing else.
         assert_eq!(nvfp4.scale_rule(), BlockScaleRule::Standard);
-        let four_over_six = nvfp4.with_scale_rule(BlockScaleRule::FourOverSix);
-        assert_eq!(four_over_six.scale_rule(), BlockScaleRule::FourOverSix);
+        let four_over_six = nvfp4.with_scale_rule(BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice));
+        assert_eq!(four_over_six.scale_rule(), BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice));
         assert_eq!(four_over_six.with_scale_rule(BlockScaleRule::Standard), nvfp4);
         assert_ne!(four_over_six, nvfp4);
 
@@ -9110,12 +9367,43 @@ mod tests {
             ))),
         ));
 
+        let (lhs, rhs) = (cyclic_matrix(4, 8, &[1.0]), cyclic_matrix(8, 4, &[1.0]));
+        let invalid_dimensions = block_scaled_dot::<EagerArrayContext>(BlockScaledDotConfiguration::new(
+            DotDimensionNumbers::new(vec![1], vec![2], Vec::new(), Vec::new()),
+            nvfp4,
+        ))
+        .unwrap();
+        assert_eq!(
+            invalid_dimensions.call(lhs.clone(), rhs.clone(), None, Some(cyclic_matrix(1, 1, &[1.0])), None, None),
+            Err(ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_SCALED_DOT_NAME}` right-hand side dimension index out of bounds",
+            )))),
+        );
+
+        let tiled = block_scaled_dot::<EagerArrayContext>(
+            configuration
+                .clone()
+                .with_rhs_format(nvfp4.with_scale_rule(BlockScaleRule::Nvfp4 {
+                    global_scaling: Nvfp4GlobalScaling::PerGroup,
+                    scale_selection: Nvfp4ScaleSelection::Six,
+                }))
+                .with_quantized_backward(true)
+                .with_tiled_rhs_scales(true),
+        )
+        .unwrap();
+        assert_eq!(
+            tiled.call(lhs.clone(), rhs.clone(), None, Some(cyclic_matrix(1, 4, &[1.0])), None, None),
+            Err(ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_SCALED_DOT_NAME}` tiled `NVFP4` group maxima may vary only along the batching \
+                 dimensions of the right-hand side input but got `f32[1, 4]`",
+            )))),
+        );
+
         // Grouped global scales follow the groups of an input, which the cotangent does not have. The quantized
         // backward contractions of the original inputs would contract the dimensions along which they vary, which
         // only differentiation rejects.
         let quantized =
             block_scaled_dot::<EagerArrayContext>(configuration.clone().with_quantized_backward(true)).unwrap();
-        let (lhs, rhs) = (cyclic_matrix(4, 8, &[1.0]), cyclic_matrix(8, 4, &[1.0]));
         assert_eq!(
             quantized.call(lhs.clone(), rhs.clone(), None, None, Some(cyclic_matrix(4, 1, &[1.0])), None),
             Err(ProgramError::from(TypeError::invalid(format!(
@@ -9197,14 +9485,14 @@ mod tests {
         );
         let four_over_six = block_scaled_dot::<EagerArrayContext>(BlockScaledDotConfiguration::new(
             DotDimensionNumbers::matmul(),
-            nvfp4.with_scale_rule(BlockScaleRule::FourOverSix),
+            nvfp4.with_scale_rule(BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice)),
         ))
         .unwrap();
         assert_eq!(
             four_over_six.call(lhs.clone(), rhs.clone(), Some(Array::scalar(1.0f32).unwrap()), None, None, None),
             Err(ProgramError::from(TypeError::invalid(format!(
-                "`{BLOCK_SCALED_DOT_NAME}` left global scale does not apply to four-over-six scales, which compute \
-                 their own global scales",
+                "`{BLOCK_SCALED_DOT_NAME}` left global scale does not apply to `Nvfp4GlobalScaling::PerSlice`, \
+                 which computes its own global scales",
             )))),
         );
 
@@ -9530,6 +9818,39 @@ mod tests {
     }
 
     #[test]
+    fn test_block_scaled_dot_differentiation_four_over_six_per_group() {
+        let format = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
+        let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
+        let configuration = BlockScaledDotConfiguration::new(
+            dimensions,
+            format.with_scale_rule(BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice)),
+        )
+        .with_rhs_format(format.with_scale_rule(BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerGroup)))
+        .with_residual_policy(BlockScaledDotResidualPolicy::Quantized)
+        .with_quantized_backward(false);
+        let function = block_scaled_dot::<EagerArrayContext>(configuration).unwrap();
+        let lhs = Array::matrix(1, 4, vec![6.0f32, 4.4, 3.0, 1.5]).unwrap();
+        let rhs = Array::matrix(2, 4, vec![4.0f32, 3.0, 2.0, 1.1, 2688.0, 0.0, 0.0, 0.0]).unwrap();
+        let maximum = Array::matrix(1, 1, vec![2688f32]).unwrap();
+        let (output, pullback) = differentiate_at((lhs.clone(), rhs.clone(), maximum))
+            .vjp(|(lhs, rhs, maximum)| function.call(lhs, rhs, None, Some(maximum), None, None))
+            .unwrap();
+
+        // The activation reconstructs as `[6, 4.5, 3, 1.5]` and the first weight row as `[4, 3, 2, 1]`. Both gradients
+        // must use these saved values. The second weight row sets the global scale of the whole matrix to one.
+        assert_eq!(output, Array::matrix(1, 2, vec![45f32, 16128.0]).unwrap());
+        assert_eq!(function.call(lhs, rhs, None, None, None, None), Ok(output));
+        assert_eq!(
+            pullback.apply_materialized(Array::matrix(1, 2, vec![1f32, -0.5]).unwrap()),
+            Ok((
+                Array::matrix(1, 4, vec![-1340f32, 3.0, 2.0, 1.0]).unwrap(),
+                Array::matrix(2, 4, vec![6f32, 4.5, 3.0, 1.5, -3.0, -2.25, -1.5, -0.75]).unwrap(),
+                Array::matrix(1, 1, vec![0f32]).unwrap(),
+            )),
+        );
+    }
+
+    #[test]
     fn test_block_scaled_dot_differentiation_quantized_residuals() {
         // With quantized residuals, both gradient contractions read the quantized forward inputs rather than the
         // original ones, and quantize them again in the gradient format along the dimension that they contract.
@@ -9674,7 +9995,7 @@ mod tests {
     }
 
     #[test]
-    fn test_block_scaled_dot_differentiation_four_over_six_input_residuals() {
+    fn test_block_scaled_dot_differentiation_four_over_six_per_slice_input_residuals() {
         // Under four-over-six scales, the backward contractions quantize the original inputs again along the dimension
         // that they contract, with new grouped global scales. Every row and every column of every array holds the
         // values `6`, `4.5`, `3`, and `1.5`, which the scale for the element `4` represents exactly with the global
@@ -9682,7 +10003,7 @@ mod tests {
         // gradients therefore equal those of the plain dot product only if every quantization uses four-over-six
         // scales.
         let format = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN)
-            .with_scale_rule(BlockScaleRule::FourOverSix);
+            .with_scale_rule(BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice));
         let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), format)
             .with_quantized_backward(true)
             .with_residual_policy(BlockScaledDotResidualPolicy::Inputs);
@@ -9795,6 +10116,31 @@ mod tests {
         };
         assert_eq!(lhs_cotangent, masked(&lhs, &expected.0, 2, 8));
         assert_eq!(rhs_cotangent, masked(&rhs, &expected.1, 8, 3));
+
+        // The activation maximum `3072` sets the row's global scale to two, so it keeps its gradient even though it
+        // exceeds `2688`. A supplied weight maximum of three clips the second weight and masks its gradient.
+        let configuration = BlockScaledDotConfiguration::new(
+            DotDimensionNumbers::matmul(),
+            nvfp4.with_scale_rule(BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice)),
+        )
+        .with_rhs_format(nvfp4.with_scale_rule(BlockScaleRule::Nvfp4 {
+            global_scaling: Nvfp4GlobalScaling::PerGroup,
+            scale_selection: Nvfp4ScaleSelection::Six,
+        }));
+        let function = block_scaled_dot::<EagerArrayContext>(configuration).unwrap();
+        let lhs = Array::matrix(1, 4, vec![3072f32, 1.0, 0.0, 0.0]).unwrap();
+        let rhs = Array::matrix(4, 1, vec![1f32, 4.0, 0.0, 0.0]).unwrap();
+        let (_, pullback) = differentiate_at((lhs, rhs))
+            .with_captures(Array::scalar(3f32).unwrap())
+            .vjp(|(lhs, rhs), maximum| function.call(lhs, rhs, None, Some(maximum), None, None))
+            .unwrap();
+        assert_eq!(
+            pullback.apply_materialized(Array::matrix(1, 1, vec![1f32]).unwrap()),
+            Ok((
+                Array::matrix(1, 4, vec![1f32, 4.0, 0.0, 0.0]).unwrap(),
+                Array::matrix(4, 1, vec![3072f32, 0.0, 0.0, 0.0]).unwrap(),
+            )),
+        );
     }
 
     #[test]

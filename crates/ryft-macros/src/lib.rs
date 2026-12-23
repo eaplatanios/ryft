@@ -911,6 +911,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// dimension by reference as a projected tracer. Generic capability bounds let a helper work both in the outer body and
 /// in nested conditions and loops.
 ///
+/// To select a policy while tracing, pass a qualified constant such as `Nvfp4ScaleSelection::FourOverSix` alongside
+/// the staged arguments. The macro passes the constant by value. A bare name refers to a kernel binding.
+///
 /// A helper can compute a dimension for use as a tile index, as in `tiles.load([helper(group)])`. The macro cannot see
 /// the helper's return type. To use the result in dimension arithmetic or pass it to another helper as a dimension,
 /// bind it with `let tile: Dimension = helper(group);`. The tile functions of `KernelRead` and `KernelWrite` require

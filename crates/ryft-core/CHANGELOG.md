@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `WhileOperation::with_pipeline_stages` to request a pipeline stage count for one loop, which is only relevant
   for loops that appear within kernel implementations. Portable programs preserve the hint and semantic keys omit it.
   Binary formats reserve a field for the optional stage count.
+- Added `BlockScaleRule::Nvfp4` to choose global scaling and block scale selection independently. Use
+  `Nvfp4ScaleSelection::Six` to skip the comparison with four. With `Nvfp4GlobalScaling::PerGroup`, pass each group's
+  largest magnitude to `BlockQuantize` or `BlockScaledDot::call` to round its encoder and scale independently.
 
 ### Changed
 
@@ -48,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Eager `ArrayReference` accesses now combine nested views into one slice when placement permits. Reads then copy only
   the selected elements, and partial writes copy the root once. Dense slices copy contiguous ranges in bulk. Whole
   slices and complete replacements share storage when their types match.
+- Use `BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice)` for the original four-over-six rule.
 
 ### Changed
 

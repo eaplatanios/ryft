@@ -5,8 +5,8 @@ use std::error::Error;
 use std::iter::successors;
 
 use ryft::{
-    Array, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, ProgramError,
-    Reshape, Typed, bf16,
+    Array, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, Nvfp4GlobalScaling,
+    ProgramError, Reshape, Typed, bf16,
 };
 
 use super::native::{SIZE, WIDTH};
@@ -41,10 +41,13 @@ pub(super) fn check(inputs: &[Array], outputs: &[Array]) -> Result<(), Box<dyn E
                 .collect::<Vec<_>>();
             let maximum = scores.iter().map(|&(_, score, _)| score).fold(f32::NEG_INFINITY, f32::max);
             let sum = scores.iter().map(|&(_, score, _)| (score - maximum).exp()).sum::<f32>();
+            let projection =
+                scores.iter().map(|&(_, score, gradient)| (score - maximum).exp() * gradient / sum).sum::<f32>();
+
             for (key, score, gradient) in scores {
                 let index = row * TOKENS + key;
                 probabilities[index] = (score - maximum).exp() / sum;
-                derivatives[index] = gradient;
+                derivatives[index] = probabilities[index] * (gradient - projection);
             }
         }
     }
@@ -55,35 +58,9 @@ pub(super) fn check(inputs: &[Array], outputs: &[Array]) -> Result<(), Box<dyn E
         orientations(&Array::from_elements(shape, data)?)
     };
     let (weights, weight_columns) = decode(&probabilities)?;
+    let (derivatives, derivative_columns) = decode(&derivatives)?;
     let mut output = vec![0f32; queries.len()];
     let mut value_gradient = vec![0f32; queries.len()];
-    let original = inputs[3].elements::<bf16>()?;
-    for token in 0..TOKENS {
-        for head in 0..HEADS {
-            let row = token * HEADS + head;
-            let start = row * SIZE;
-            for key in successors(Some(token), |&key| parent(key)) {
-                let index = row * TOKENS + key;
-                let offset = (key * GROUPS + head / MEMBERS) * SIZE;
-                let partial = (key * HEADS + head) * SIZE;
-                for i in 0..SIZE {
-                    output[start + i] += weights[index] * value_columns[offset + i];
-                    value_gradient[partial + i] += weight_columns[index] * cotangent_columns[start + i];
-                }
-            }
-
-            // Form the projection from our own rounded output and the original output cotangent. The
-            // softmax derivative uses the probability before quantization.
-            let correction = (start..start + SIZE)
-                .map(|i| bf16::from_f32(output[i]).to_f32() * original[i].to_f32())
-                .sum::<f32>();
-            for i in row * TOKENS..(row + 1) * TOKENS {
-                derivatives[i] = probabilities[i] * (derivatives[i] - correction);
-            }
-        }
-    }
-
-    let (derivatives, derivative_columns) = decode(&derivatives)?;
     let mut query_gradient = vec![0f32; queries.len()];
     let mut key_gradient = vec![0f32; queries.len()];
     for token in 0..TOKENS {
@@ -94,6 +71,8 @@ pub(super) fn check(inputs: &[Array], outputs: &[Array]) -> Result<(), Box<dyn E
                 let offset = (key * GROUPS + head / MEMBERS) * SIZE;
                 let partial = (key * HEADS + head) * SIZE;
                 for i in 0..SIZE {
+                    output[row * SIZE + i] += weights[index] * value_columns[offset + i];
+                    value_gradient[partial + i] += weight_columns[index] * cotangent_columns[row * SIZE + i];
                     query_gradient[row * SIZE + i] += derivatives[index] * key_columns[offset + i];
                     key_gradient[partial + i] += derivative_columns[index] * query_columns[row * SIZE + i];
                 }
@@ -124,6 +103,12 @@ pub(super) fn check(inputs: &[Array], outputs: &[Array]) -> Result<(), Box<dyn E
         check_metrics(actual, &expected, name)?;
     }
 
+    // The attention distribution at a root is constant. Its query gradient must vanish exactly.
+    let gradient = outputs[1].elements::<bf16>()?;
+    for token in (0..TOKENS).filter(|&token| parent(token).is_none()) {
+        let start = token * HEADS * SIZE;
+        assert!(gradient[start..start + HEADS * SIZE].iter().all(|&value| value == bf16::ZERO));
+    }
     Ok(())
 }
 
@@ -135,7 +120,7 @@ fn orientations(input: &Array) -> Result<(Vec<f32>, Vec<f32>), ProgramError> {
             16,
             DataType::F4E2M1FN,
             DataType::F8E4M3FN,
-            BlockScaleRule::FourOverSixPerSlice,
+            BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
             axis,
             None,
             None,

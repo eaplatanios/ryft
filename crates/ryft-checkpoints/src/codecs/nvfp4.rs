@@ -27,25 +27,12 @@
 //! # }
 //! ```
 
-use ryft_core::{f4e2m1fn, f8e4m3fn};
+use ryft_core::{Nvfp4ScaleSelection, f4e2m1fn, f8e4m3fn};
 
 use crate::codecs::{CodecError, E2M1_VALUES, E4M3_MAXIMUM, E4M3_VALUES};
 
 /// Number of values that share one block scale in the `NVFP4` format.
 pub const NVFP4_BLOCK_SIZE: usize = 16;
-
-/// Chooses how [`encode_nvfp4`] fits the largest magnitude of each block to the available element range.
-/// The target is approximate because the block scale itself rounds to `F8E4M3FN`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Nvfp4ScaleSelection {
-    /// Target `6`, the largest element magnitude. The released Inkling 2 Mini weights use this rule.
-    Six,
-
-    /// Try targets `6` and `4`. Choose `4` only if it gives a strictly smaller sum of absolute reconstruction errors
-    /// over the block. A tie keeps `6`. This implements the mean absolute error criterion used by the native activation
-    /// kernels because both candidates cover the same 16 values.
-    FourOverSix,
-}
 
 /// The outer scale shared by one group of `NVFP4` blocks and the factors needed to encode that group.
 ///
@@ -264,6 +251,8 @@ pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Res
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use ryft_core::{Array, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, Nvfp4GlobalScaling, Reshape};
+
     use super::*;
 
     // The first two blocks of one output row from the first expert projection in Inkling 2 Mini, layer 0, expert 3.
@@ -397,6 +386,47 @@ mod tests {
         values[1] = 3.0;
         let (_, scales) = encode_nvfp4(&values, outer_scale, Nvfp4ScaleSelection::FourOverSix).unwrap();
         assert_eq!(scales, [0x38]);
+    }
+
+    #[test]
+    fn test_encode_nvfp4_block_quantize() {
+        // With the supplied maximum, four wins the first block and ties six in the second. With the input maximum,
+        // the third block distinguishes the independently rounded encoder from the reciprocal of the stored scale.
+        let mut values = [0f32; 4 * NVFP4_BLOCK_SIZE];
+        values[..3].copy_from_slice(&[4.0, 2.0, 1.0]);
+        values[16..18].copy_from_slice(&[6.0, 3.0]);
+        values[32..34].copy_from_slice(&[53.0, 6.625]);
+        values[48] = -0.0;
+        let input = Array::vector(values.to_vec()).unwrap();
+        let group_maximum = Array::scalar(2688f32).unwrap();
+        let activations = Nvfp4OuterScale::for_activations(&values);
+        let weights = Nvfp4OuterScale::for_weights(53.0, NVFP4_DENOMINATOR).unwrap();
+        let group = Nvfp4OuterScale::for_weights(2688.0, NVFP4_DENOMINATOR).unwrap();
+
+        for (global_scaling, outer_scale, maximum) in [
+            (Nvfp4GlobalScaling::PerSlice, activations, None),
+            (Nvfp4GlobalScaling::PerGroup, weights, None),
+            (Nvfp4GlobalScaling::PerGroup, group, Some(&group_maximum)),
+        ] {
+            for scale_selection in [Nvfp4ScaleSelection::Six, Nvfp4ScaleSelection::FourOverSix] {
+                let (packed, scales) = encode_nvfp4(&values, outer_scale, scale_selection).unwrap();
+                let quantized = input
+                    .block_quantize_with_options(
+                        NVFP4_BLOCK_SIZE,
+                        DataType::F4E2M1FN,
+                        DataType::F8E4M3FN,
+                        BlockScaleRule::Nvfp4 { global_scaling, scale_selection },
+                        -1,
+                        maximum,
+                        None,
+                    )
+                    .unwrap();
+                let pairs = quantized.elements.reshape([values.len() / 2, 2]).unwrap();
+                assert_eq!(pairs.bitcast_element_type(DataType::U8).unwrap().logical_bytes(), packed);
+                assert_eq!(quantized.scales.logical_bytes(), scales);
+                assert_eq!(quantized.global_scale.unwrap().logical_bytes(), outer_scale.scale().to_le_bytes());
+            }
+        }
     }
 
     #[test]

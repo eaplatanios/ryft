@@ -19,7 +19,10 @@
 //! Add `--cuda --nvfp4` on a B200 to use native block-scaled tensor core products throughout both passes.
 //! Queries, keys, values and output cotangents are packed along channels and separately along groups of 64
 //! tokens. The kernels compute softmax in F32 and quantize probabilities or score cotangents immediately
-//! before multiplying them. The backward pass treats each rounding operation as the identity.
+//! before multiplying them. The backward pass treats rounding as the identity and uses the encoding
+//! along each product's contracting axis. To differentiate softmax, it subtracts the probability-weighted
+//! mean of the same packed `dO Vᵀ` products. The two encodings of V can differ, so `dO · O` would give
+//! a different mean.
 //!
 //! The host interpreter uses 16 channels per head. Mosaic GPU uses 256 channels with the CUDA 13 PJRT plugin.
 //! Each mode checks every output and gradient by following parent pointers. The BF16 and mixed modes use an
@@ -41,8 +44,8 @@ use std::iter::successors;
 
 use ryft::kernels::KernelCall;
 use ryft::{
-    Array, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, Mul, ProgramError,
-    Reduce, ReductionKind, Reshape, Transpose, Typed, bf16,
+    Array, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, Mul,
+    Nvfp4GlobalScaling, ProgramError, Reduce, ReductionKind, Reshape, Transpose, Typed, bf16,
 };
 
 use self::kernels::{ROWS, WINDOW_TILES, forward, key_gradients, query_gradients, value_gradients};
@@ -166,7 +169,7 @@ fn reconstruct(inputs: &mut [Array]) -> Result<(), ProgramError> {
             16,
             DataType::F4E2M1FN,
             DataType::F8E4M3FN,
-            BlockScaleRule::FourOverSixPerSlice,
+            BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
             -1,
             None,
             None,
@@ -396,7 +399,10 @@ mod cuda {
     use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft::pjrt::Value as PjrtValue;
     use ryft::xla::{CompilationOptions, KernelCompilerBinding, PlacementOptions, Platform, Session, Type, Value};
-    use ryft::{ArrayType, BlockScaleRule, ParameterProjection, ProgramError, Reshape, StagedFunction, Typed, kernel};
+    use ryft::{
+        ArrayType, Nvfp4GlobalScaling, Nvfp4ScaleSelection, ParameterProjection, ProgramError, Reshape, StagedFunction,
+        Typed, kernel,
+    };
 
     use super::{GROUPS, HEADS, Precision, TOKENS, attention, check, example, reconstruct};
 
@@ -411,7 +417,8 @@ mod cuda {
         #[output(data_type = BF16, shape = [input.shape()[0], 256], block = [4, 256], index = [tile, 0])]
         output: &mut Array,
     ) {
-        let (elements, scales, outer) = nvfp4_quantize(input.load(), BlockScaleRule::FourOverSixPerSlice);
+        let (elements, scales, outer) =
+            nvfp4_quantize(input.load(), Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
         output.store(nvfp4_dequantize(elements, scales, outer));
     }
 

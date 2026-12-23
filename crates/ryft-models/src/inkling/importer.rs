@@ -427,11 +427,10 @@ pub(super) mod tests {
     use std::io::Cursor;
 
     use pretty_assertions::assert_eq;
-    use ryft_checkpoints::Nvfp4ScaleSelection;
     use ryft_checkpoints::codecs::{encode_mxfp8, encode_nvfp4};
     #[cfg(feature = "safetensors")]
     use ryft_checkpoints::{SafetensorsCheckpoint, write_safetensors};
-    use ryft_core::{Slice, Typed};
+    use ryft_core::{Nvfp4ScaleSelection, Slice, Typed};
 
     use crate::inkling::tests::{test_configuration, test_decoder};
     use crate::tests::{MemoryCheckpoint, test_checkpoint};

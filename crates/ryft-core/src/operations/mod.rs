@@ -188,7 +188,8 @@ pub use manipulation::{
 pub use quantization::{
     BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockScaleFormat, BlockScaleRule, BlockScaledDot,
     BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledDotResiduals, BlockScaledGlobalScaling,
-    SCALED_DOT_OPERATION_NAME, ScaledDot, ScaledDotOperation, block_scaled_dot,
+    Nvfp4GlobalScaling, Nvfp4ScaleSelection, SCALED_DOT_OPERATION_NAME, ScaledDot, ScaledDotOperation,
+    block_scaled_dot,
 };
 pub use random::{
     CategoricalSamplingMode, DROPOUT_OPERATION_NAME, Dropout, DropoutOperation, DynamicRngBitGenerator,

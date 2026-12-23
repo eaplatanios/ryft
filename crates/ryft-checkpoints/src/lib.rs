@@ -324,7 +324,7 @@ mod resizing;
 pub use ryft_macros::Checkpointable;
 
 pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
-pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
+pub use codecs::{CodecError, Nvfp4OuterScale};
 pub use contexts::Context;
 pub use errors::{CheckpointError, CustomCheckpointError};
 pub use formats::{ArrayFormat, ShardWriter, WholeArrayWriter};

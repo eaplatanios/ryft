@@ -386,12 +386,13 @@ impl KernelCodeGenerator {
         }
     }
 
-    /// Precision and rounding options are Rust paths. A bare name must not resolve past a kernel view just because its
-    /// generated code uses different names for the captured metadata.
-    fn generate_option_path(&self, path: &syn::ExprPath, scope: &Scope) -> syn::Result<TokenStream> {
+    /// Compile-time options are Rust paths. A bare name must not resolve past a kernel view just because its generated
+    /// code uses different names for the captured metadata.
+    pub(super) fn generate_option_path(&self, path: &syn::ExprPath, scope: &Scope) -> syn::Result<TokenStream> {
         if let Some(segment) = path.path.segments.iter().find(|segment| is_reserved(&segment.ident)) {
             return Err(syn::Error::new_spanned(&segment.ident, "kernel bodies cannot use reserved `__kernel_` names"));
         }
+
         if path.qself.is_none()
             && let Some(name) = path.path.get_ident()
         {
@@ -401,10 +402,12 @@ impl KernelCodeGenerator {
                     "staged kernel binding cannot be used as an operation option",
                 ));
             }
+
             if self.shadows_parent_item(name, Some(scope)) {
                 return Ok(quote!(super::#path));
             }
         }
+
         Ok(quote!(#path))
     }
 

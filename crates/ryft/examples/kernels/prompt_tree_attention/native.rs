@@ -6,8 +6,7 @@ use ryft::kernels::{KernelCallContext, KernelDefinition, KernelError};
 use ryft::mosaic::kernels::gpu::{GpuOperation, nvfp4_quantize, tmem_scaled_matmul};
 use ryft::xla::ArrayCompilationTracer;
 use ryft::{
-    ArrayType, BlockScaleRule, ConvertElementType, DataType, Mul, ProgramError, Reduce, ReductionKind, Reshape,
-    Transpose, Typed, kernel,
+    ArrayType, DataType, Nvfp4GlobalScaling, Nvfp4ScaleSelection, ProgramError, Reshape, Transpose, Typed, kernel,
 };
 
 use super::kernels::{ROWS, reverse_mask, tree_mask};
@@ -37,7 +36,8 @@ fn pack<const K: usize>(
     scales: &mut Array,
     #[output(data_type = F32, shape = [input.shape()[0], 1], block = [4, 1], index = [tile, 0])] outer: &mut Array,
 ) {
-    let (packed, blocks, factors) = nvfp4_quantize(input.load(), BlockScaleRule::FourOverSixPerSlice);
+    let (packed, blocks, factors) =
+        nvfp4_quantize(input.load(), Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
     elements.store(packed);
     scales.store(blocks);
     outer.store(factors);
@@ -61,8 +61,10 @@ fn product<const SHARING: usize>(
     scaled
 }
 
-/// Compute softmax statistics once across all channels. This lets every output tile round normalized
-/// probabilities, independently of the order in which the keys are visited.
+/// Compute the softmax statistics and the probability-weighted mean of each row of `dO Vᵀ`. The backward
+/// pass must subtract the mean of the same products it uses for the derivative. Taking the inner product
+/// of `dO` with the stored output would use a different encoding of V and rounded probabilities, giving
+/// a spurious derivative even for a query with just one visible key.
 #[kernel(
     extension = GpuOperation,
     inline_helpers(tree_mask),
@@ -76,19 +78,38 @@ fn statistics(
     #[input(data_type = U8, rank = 2)] keys: &Array,
     #[input(data_type = F8E4M3FN, rank = 2)] key_scales: &Array,
     #[input(data_type = F32, rank = 2)] key_outer: &Array,
+    #[input(data_type = U8, rank = 2, block = [ROWS, SIZE / 2], index = [head * ROW_TILES + tile, 0])]
+    cotangents: &Array,
+    #[input(data_type = F8E4M3FN, rank = 2, block = [ROWS, SIZE / 16], index = [head * ROW_TILES + tile, 0])]
+    cotangent_scales: &Array,
+    #[input(data_type = F32, rank = 2, block = [ROWS, 1], index = [head * ROW_TILES + tile, 0])]
+    cotangent_outer: &Array,
+    #[input(data_type = U8, rank = 2)] values: &Array,
+    #[input(data_type = F8E4M3FN, rank = 2)] value_scales: &Array,
+    #[input(data_type = F32, rank = 2)] value_outer: &Array,
     #[input(data_type = U32, rank = 2)] subtree_ends: &Array,
     #[input(data_type = U32, rank = 2)] tiles: &Array,
     #[input(data_type = U32, rank = 2, block = [1, 1], index = [tile, 0])] counts: &Array,
     #[output(data_type = F32, shape = [HEADS, TOKENS], block = [1, ROWS], index = [head, tile])] maxima: &mut Array,
     #[output(data_type = F32, shape = [HEADS, TOKENS], block = [1, ROWS], index = [head, tile])]
     normalizers: &mut Array,
+    #[output(data_type = F32, shape = [HEADS, TOKENS], block = [1, ROWS], index = [head, tile])]
+    projections: &mut Array,
 ) {
     let query = queries.load();
     let scales = query_scales.load();
     let outer = query_outer.load();
+    let cotangent = cotangents.load();
+    let cotangent_blocks = cotangent_scales.load();
+    let cotangent_factor = cotangent_outer.load();
+
     let key_tiles = keys.tiles([WIDTH, SIZE / 2]).pad(0);
     let blocks = key_scales.tiles([WIDTH, SIZE / 16]).pad(0);
     let factors = key_outer.tiles([WIDTH, 1]).pad(0.0);
+    let value_tiles = values.tiles([WIDTH, SIZE / 2]).pad(0);
+    let value_blocks = value_scales.tiles([WIDTH, SIZE / 16]).pad(0);
+    let value_factors = value_outer.tiles([WIDTH, 1]).pad(0.0);
+
     let slots = tiles.tiles([1, 1]).pad(0);
     let ends = subtree_ends.tiles([1, WIDTH]).pad(0);
     let count = counts.load().reshape([]);
@@ -97,6 +118,7 @@ fn statistics(
 
     let mut maximum = full::<f32>([ROWS, 1], -3.4028235e38);
     let mut normalizer = zeros::<f32>([ROWS, 1]);
+    let mut projection = zeros::<f32>([ROWS, 1]);
     let mut slot = 0u32;
 
     #[bound(TOKENS / WIDTH)]
@@ -111,17 +133,29 @@ fn statistics(
             blocks.load([row, 0u32]),
             factors.load([row, 0u32]),
         );
+        let gradient = product::<1, _>(
+            cotangent,
+            cotangent_blocks,
+            cotangent_factor,
+            value_tiles.load([row, 0u32]),
+            value_blocks.load([row, 0u32]),
+            value_factors.load([row, 0u32]),
+        );
+
         let allowed = tree_mask::<ROWS, WIDTH>(query_tile, key_tile, ends.load([0u32, key_tile]).reshape([WIDTH]));
         let masked = select(allowed, scores, -3.4028235e38);
         let next = maximum.maximum(masked.max_keep_dims([1]));
         let weights = select(allowed, (masked - next).exp(), 0.0);
-        normalizer = normalizer * (maximum - next).exp() + weights.sum_keep_dims([1]);
+        let decay = (maximum - next).exp();
+        normalizer = normalizer * decay + weights.sum_keep_dims([1]);
+        projection = projection * decay + (weights * gradient).sum_keep_dims([1]);
         maximum = next;
         slot += 1u32;
     }
 
     maxima.store(maximum.reshape([1, ROWS]));
     normalizers.store(normalizer.reshape([1, ROWS]));
+    projections.store((projection / normalizer).reshape([1, ROWS]));
 }
 
 /// Multiply probabilities by V, score cotangents by K or Q, or transposed probabilities by the output
@@ -270,7 +304,8 @@ fn weighted_sum<const SHARING: usize, const DERIVATIVE: usize, const CHANNELS: u
             weights
         };
 
-        let (packed, block_scales, factor) = nvfp4_quantize(coefficients, BlockScaleRule::FourOverSixPerSlice);
+        let (packed, block_scales, factor) =
+            nvfp4_quantize(coefficients, Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
         let source_tile = row * scalar::<u32>(SIZE / CHANNELS) + channel;
         sum += product::<1, _>(
             packed,
@@ -314,6 +349,29 @@ fn packed_types(rows: usize, width: usize) -> [ArrayType; 3] {
         ArrayType::new_static(DataType::F8E4M3FN, [rows, width / 16]),
         ArrayType::new_static(DataType::F32, [rows, 1]),
     ]
+}
+
+/// The output cotangents have the query layout and the values have the key layout.
+fn statistics_definition() -> Result<KernelDefinition<GpuOperation>, KernelError> {
+    let [query, query_scales, query_outer] = packed_types(HEADS * TOKENS, SIZE);
+    let [key, key_scales, key_outer] = packed_types(GROUPS * TOKENS, SIZE);
+    statistics::definition(
+        &query,
+        &query_scales,
+        &query_outer,
+        &key,
+        &key_scales,
+        &key_outer,
+        &query,
+        &query_scales,
+        &query_outer,
+        &key,
+        &key_scales,
+        &key_outer,
+        &ArrayType::new_static(DataType::U32, [1, TOKENS]),
+        &ArrayType::new_static(DataType::U32, [ROW_TILES, TOKENS / WIDTH]),
+        &ArrayType::new_static(DataType::U32, [ROW_TILES, 1]),
+    )
 }
 
 /// The softmax derivative needs two live score tiles. Use narrower output columns to leave room for both.
@@ -363,16 +421,16 @@ fn apply<const SHARING: usize>(
     left: &Packed,
     right: &Packed,
     source: &Packed,
-    derivative: Option<(&Packed, &Packed, &ArrayCompilationTracer)>,
+    derivative: Option<(&Packed, &Packed)>,
     statistics: &[ArrayCompilationTracer],
     ends: &ArrayCompilationTracer,
     visits: &[ArrayCompilationTracer],
 ) -> Result<ArrayCompilationTracer, ProgramError> {
     let definition = weighted_sum_definition::<SHARING>(derivative.is_some()).map_err(ProgramError::custom)?;
-    let (other, partner, projection) = derivative.unwrap_or((left, right, &statistics[0]));
+    let (other, partner) = derivative.unwrap_or((left, right));
     let mut arguments = [left, right, other, partner, source].into_iter().flatten().cloned().collect::<Vec<_>>();
     arguments.extend_from_slice(statistics);
-    arguments.extend([projection.clone(), ends.clone()]);
+    arguments.push(ends.clone());
     arguments.extend_from_slice(visits);
 
     let output = ends.value().context().call_projected_kernel(&definition, &arguments)?.remove(0);
@@ -392,39 +450,15 @@ pub(super) fn attention(inputs: &[ArrayCompilationTracer]) -> Result<[ArrayCompi
     let forward = &inputs[5..7];
     let reverse = &inputs[7..9];
 
-    let definition = statistics::definition(
-        &query[0].r#type(),
-        &query[1].r#type(),
-        &query[2].r#type(),
-        &key[0].r#type(),
-        &key[1].r#type(),
-        &key[2].r#type(),
-        &ends.r#type(),
-        &forward[0].r#type(),
-        &forward[1].r#type(),
-    )
-    .map_err(ProgramError::custom)?;
-    let arguments = [&query[..], &key[..], std::slice::from_ref(&ends), forward].concat();
+    let definition = statistics_definition().map_err(ProgramError::custom)?;
+    let arguments = [&query[..], &key[..], &cotangent[..], &value[..], std::slice::from_ref(&ends), forward].concat();
     let statistics = ends.value().context().call_projected_kernel(&definition, &arguments)?;
     let output = apply::<1>(&query, &key, &value_columns, None, &statistics, &ends, forward)?;
 
-    // Keep the projection in F32 using the original output cotangents. The matrix products use their packed rows.
-    let projections = inputs[3]
-        .convert_element_type(DataType::F32)?
-        .mul(&output.convert_element_type(DataType::F32)?)?
-        .reduce(&[2], ReductionKind::Sum)?
-        .transpose([1, 0])?;
     let query_gradient =
-        apply::<1>(&query, &key, &key_columns, Some((&cotangent, &value, &projections)), &statistics, &ends, forward)?;
-    let key_gradient = apply::<MEMBERS>(
-        &key,
-        &query,
-        &query_columns,
-        Some((&value, &cotangent, &projections)),
-        &statistics,
-        &ends,
-        reverse,
-    )?;
+        apply::<1>(&query, &key, &key_columns, Some((&cotangent, &value)), &statistics, &ends, forward)?;
+    let key_gradient =
+        apply::<MEMBERS>(&key, &query, &query_columns, Some((&value, &cotangent)), &statistics, &ends, reverse)?;
     let value_gradient = apply::<MEMBERS>(&key, &query, &cotangent_columns, None, &statistics, &ends, reverse)?;
 
     Ok([output, query_gradient, sum_heads::<SIZE, _>(&key_gradient)?, sum_heads::<SIZE, _>(&value_gradient)?])
@@ -440,7 +474,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_weighted_sum_definition() -> Result<(), Box<dyn Error>> {
+    fn test_attention() -> Result<(), Box<dyn Error>> {
         let target = Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?;
         let options = Options::default().with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
@@ -448,6 +482,7 @@ mod tests {
         // Long prompts exceed the enumeration limit. Require a static proof of tile coverage for each
         // traversal and check that its live tiles fit in one B200 block.
         for definition in [
+            statistics_definition()?,
             weighted_sum_definition::<1>(false)?,
             weighted_sum_definition::<1>(true)?,
             weighted_sum_definition::<MEMBERS>(true)?,

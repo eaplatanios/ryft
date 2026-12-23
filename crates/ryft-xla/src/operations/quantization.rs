@@ -493,9 +493,9 @@ mod tests {
         AddOperation, Array as CoreArray, ArrayOperation, BlockQuantize, BlockQuantizedValue, BlockScaleFormat,
         BlockScaleRule, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledGlobalScaling,
         ConvertElementType, Device, DeviceMesh, DimensionBounds, DimensionVariable, DotDimensionNumbers, EagerContext,
-        Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder as ArrayIrProgramBuilder,
-        ProjectedContext, RandomAlgorithm, RandomState, ScaledDot, Sharding, Typed, block_scaled_dot, differentiate_at,
-        f4e2m1fn, f8e4m3fn,
+        Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Nvfp4GlobalScaling, Nvfp4ScaleSelection, Placeholder,
+        ProgramBuilder as ArrayIrProgramBuilder, ProjectedContext, RandomAlgorithm, RandomState, ScaledDot, Sharding,
+        Typed, block_scaled_dot, differentiate_at, f4e2m1fn, f8e4m3fn,
     };
     use ryft_mlir::Context as MlirContext;
 
@@ -542,12 +542,8 @@ mod tests {
         Ok(unproject_plain_program(program))
     }
 
-    /// Compiles one four-over-six rule and returns its element codes, block scales and outer scales.
-    fn compile_four_over_six(
-        values: &[f32],
-        shape: [usize; 2],
-        rule: BlockScaleRule,
-    ) -> Result<(Array, Array, Array), Error> {
+    /// Compiles one `NVFP4` rule and returns its element codes, block scales and outer scales.
+    fn compile_nvfp4(values: &[f32], shape: [usize; 2], rule: BlockScaleRule) -> Result<(Array, Array, Array), Error> {
         let client = execution_client();
         let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
@@ -627,7 +623,7 @@ mod tests {
             .into_iter()
             .for_each(|(index, value)| values[index] = value);
         let (elements, scales, global_scale) =
-            compile_four_over_six(&values, [4, 32], BlockScaleRule::FourOverSixPerSlice)?;
+            compile_nvfp4(&values, [4, 32], BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice))?;
 
         let global_scales = values
             .as_chunks::<32>()
@@ -648,21 +644,26 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_block_quantize_four_over_six_per_group_matches_codec() -> Result<(), Error> {
+    fn test_compile_block_quantize_nvfp4_per_group_matches_codec() -> Result<(), Error> {
         // Both rows use the second row's maximum. Dividing by 2688 favors four in the first block. Multiplying by the
         // rounded reciprocal would favor six and change both non-zero elements.
         let mut values = [0f32; 32];
         values[..2].copy_from_slice(&[1.375, 0.25]);
         values[16] = 33.0;
-        let (elements, scales, global_scale) =
-            compile_four_over_six(&values, [2, 16], BlockScaleRule::FourOverSixPerGroup)?;
 
-        assert_eq!(values_from_bytes::<f32>(&global_scale.copy_to_host_bytes()?), vec![33f32 / 2688.0]);
-        assert_eq!(scales.copy_to_host_bytes()?, vec![0x5e, 0x7e]);
-        let mut codes = vec![0u8; 32];
-        codes[..2].copy_from_slice(&[6, 1]);
-        codes[16] = 7;
-        assert_eq!(elements.copy_to_host_bytes()?, codes);
+        for (scale_selection, first_scale, first_codes) in
+            [(Nvfp4ScaleSelection::Six, 0x59, [7, 2]), (Nvfp4ScaleSelection::FourOverSix, 0x5e, [6, 1])]
+        {
+            let rule = BlockScaleRule::Nvfp4 { global_scaling: Nvfp4GlobalScaling::PerGroup, scale_selection };
+            let (elements, scales, global_scale) = compile_nvfp4(&values, [2, 16], rule)?;
+
+            assert_eq!(values_from_bytes::<f32>(&global_scale.copy_to_host_bytes()?), vec![33f32 / 2688.0]);
+            assert_eq!(scales.copy_to_host_bytes()?, vec![first_scale, 0x7e]);
+            let mut codes = vec![0u8; 32];
+            codes[..2].copy_from_slice(&first_codes);
+            codes[16] = 7;
+            assert_eq!(elements.copy_to_host_bytes()?, codes);
+        }
         Ok(())
     }
 

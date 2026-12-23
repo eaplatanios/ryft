@@ -27,10 +27,10 @@ use ryft_core::{
     BlockScaleRule, BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledDotResiduals,
     Broadcast, Clamp, Compare, CompositeCallContext, CompositeVjp, ConvertElementType, CustomRuleDefinition, DataType,
     Div, Domain, DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Gather,
-    GatherDimensionNumbers, GatherMode, GatherOptions, Iota, ManualVariationAlignment, Mul, ProgramError,
-    RaggedDotDimensionNumbers, Random, RandomState, Reduce, ReductionKind, Rem, Reshape, ScaledDot, ScaledDotOperation,
-    ScatterDimensionNumbers, ScatterMode, ScatterOptions, ScatterReductionKind, Select, SortDirection, StagingContext,
-    Sub, SymbolicZeroVjp, TopK, Transpose, Typed, Value, block_scaled_dot,
+    GatherDimensionNumbers, GatherMode, GatherOptions, Iota, ManualVariationAlignment, Mul, Nvfp4GlobalScaling,
+    ProgramError, RaggedDotDimensionNumbers, Random, RandomState, Reduce, ReductionKind, Rem, Reshape, ScaledDot,
+    ScaledDotOperation, ScatterDimensionNumbers, ScatterMode, ScatterOptions, ScatterReductionKind, Select,
+    SortDirection, StagingContext, Sub, SymbolicZeroVjp, TopK, Transpose, Typed, Value, block_scaled_dot,
 };
 
 use crate::layers::{scale, static_shape};
@@ -420,7 +420,9 @@ impl BlockScaledFormat {
     /// Returns the activation format shared by training and inference.
     fn activation_format(self) -> BlockScaleFormat {
         match self {
-            Self::Nvfp4 => BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::FourOverSixPerSlice),
+            Self::Nvfp4 => {
+                BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice))
+            }
             Self::Mxfp8 => BlockScaleFormat::mxfp8().with_scale_rule(BlockScaleRule::RoundUp),
         }
     }
@@ -569,7 +571,7 @@ where
 /// global scale per row, `amax · (1 / 1536)`, and block scales that follow the four-over-six rule. `MXFP8` block scales
 /// are rounded up to a power of two. These are the rules of the weights of the Inkling 2 Mini release and of its native
 /// reference kernels, which the host codecs of [`ryft_checkpoints::codecs`] reproduce byte for byte. The activations
-/// match those kernels byte for byte (refer to [`BlockScaleRule::FourOverSixPerSlice`]). The weights use the arithmetic
+/// match those kernels byte for byte (refer to [`BlockScaleRule::four_over_six`]). The weights use the arithmetic
 /// of `ryft-core`, which divides where the reference kernels multiply by reciprocals, so individual weight values can
 /// round differently.
 ///
@@ -714,9 +716,8 @@ where
         let input = input.convert_element_type(DataType::F32)?;
         let weights = weights.convert_element_type(DataType::F32)?;
 
-        // `NVFP4` weights have one global scale per expert. The four-over-six rule computes the global scales of the
-        // `NVFP4` activations itself, one per row (i.e., per token, and per expert for grouped inputs). `MXFP8` has no
-        // global scales.
+        // `NVFP4` weights have one global scale per expert. The activation quantizer computes one global scale per
+        // row (i.e., per token, and per expert for grouped inputs). `MXFP8` has no global scales.
         let weights_scales = match format {
             BlockScaledFormat::Nvfp4 => {
                 // An expert of zeros gets the smallest positive normal scale rather than zero, so that its values
@@ -741,10 +742,10 @@ where
 /// projector to [`Inkling2Decoder::bind`](crate::inkling::Inkling2Decoder::bind) with floating-point master weights.
 /// The projector retains its [`BlockScaledDot`] across training steps.
 ///
-/// In each [grouped projection](ExpertProjector::project_grouped), each activation row has its own scale, and all
-/// output rows of an expert share a weight scale. Both sides choose block scales with the four-over-six rule (see
-/// [`BlockScaleRule::FourOverSixPerSlice`] and [`BlockScaleRule::FourOverSixPerGroup`]). The contracted dimension must
-/// be a multiple of 16.
+/// In each [grouped projection](ExpertProjector::project_grouped), each activation row has its own
+/// [global scale](Nvfp4GlobalScaling::PerSlice), and all output rows of an expert share a
+/// [weight scale](Nvfp4GlobalScaling::PerGroup). Both inputs choose block scales with the
+/// [four-over-six rule](BlockScaleRule::four_over_six). The contracted dimension must be a multiple of 16.
 ///
 /// The backward pass reconstructs both inputs from [quantized residuals](BlockScaledDotResidualPolicy::Quantized). It
 /// rounds them and the output cotangent to `bf16` and accumulates both gradient products in `f32`. Replaying the
@@ -798,9 +799,10 @@ where
     /// Returns a [`ProgramError`] if the grouped projection function cannot be created.
     pub fn new(nvfp4_layer_count: usize, output_type: DataType) -> Result<Self, ProgramError> {
         let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![1], vec![0]);
+        let weight_rule = BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerGroup);
         let configuration = BlockScaledFormat::Nvfp4
             .configuration(dimensions, BlockScaledBackwardPrecision::Bf16)
-            .with_rhs_format(BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::FourOverSixPerGroup));
+            .with_rhs_format(BlockScaleFormat::nvfp4().with_scale_rule(weight_rule));
         Ok(Self { grouped: block_scaled_dot(configuration)?, nvfp4_layer_count, output_type })
     }
 }
@@ -881,7 +883,8 @@ where
 /// [`ExpertProjector::project_quantized`] to pass the weights with their scales. Selecting experts gathers the
 /// corresponding scales and element bytes together, before any `NVFP4` bytes are split into pairs of elements.
 ///
-/// Only the activations are quantized. For `NVFP4`, [`BlockScaleRule::FourOverSixPerSlice`] reproduces the checkpoint
+/// Only the activations are quantized. For `NVFP4`, the [four-over-six rule](BlockScaleRule::four_over_six) with
+/// [one global scale per row](Nvfp4GlobalScaling::PerSlice) reproduces the checkpoint
 /// [codec](ryft_checkpoints::codecs::encode_nvfp4) byte for byte, including the order of the `f32` reconstruction and
 /// error sums.
 ///
@@ -1397,11 +1400,11 @@ where
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use ryft_checkpoints::Nvfp4OuterScale;
     use ryft_checkpoints::codecs::{decode_mxfp8, decode_nvfp4, encode_mxfp8, encode_nvfp4};
-    use ryft_checkpoints::{Nvfp4OuterScale, Nvfp4ScaleSelection};
     use ryft_core::{
-        Array, ArrayOperation, AssertionError, EagerContext, FillLike, OneLike, RandomAlgorithm, Slice, TypeError,
-        differentiate_at,
+        Array, ArrayOperation, AssertionError, EagerContext, FillLike, Nvfp4ScaleSelection, OneLike, RandomAlgorithm,
+        Slice, TypeError, differentiate_at,
     };
 
     use crate::tests::assert_close;
