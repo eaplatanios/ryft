@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Hugging Face Hub. Enable `checkpoints` as well to load Safetensors files from a model repository.
 - Added the `datasets` feature, which exposes the new `ryft-datasets` crate through `ryft::datasets`. The `checkpoints`,
   `hugging-face`, `object-store`, and `xla` features extend it if they are enabled as well.
+- Added the `kernels_prompt_tree_attention` example for grouped-query attention over shared prompt prefixes. It
+  checks the forward pass and all three gradients with `BF16` products, reconstructed `NVFP4` inputs or native
+  block-scaled `NVFP4` products on a B200.
 
 ### Changed
 

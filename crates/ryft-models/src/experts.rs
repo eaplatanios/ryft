@@ -10,6 +10,7 @@
 //!   - [`FloatingExpertProjector`] computes both projections at one floating-point data type with ordinary gradients.
 //!   - [`BlockScaledExpertProjector`] quantizes floating-point weights on every call and implements the mixed precision
 //!     training recipe of Inkling 2.
+//!   - [`Nvfp4ExpertProjector`] trains grouped projections with four-over-six `NVFP4` inputs and `bf16` gradients.
 //!   - [`QuantizedExpertProjector`] reuses the quantized weights and scales from a checkpoint for inference.
 //!
 //! [Routed execution](ExpertProjector::project_routed) receives the selected indices and weights for both projections
@@ -27,7 +28,7 @@ use ryft_core::{
     Broadcast, Clamp, Compare, CompositeCallContext, CompositeVjp, ConvertElementType, CustomRuleDefinition, DataType,
     Div, Domain, DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Gather,
     GatherDimensionNumbers, GatherMode, GatherOptions, Iota, ManualVariationAlignment, Mul, ProgramError,
-    RaggedDotDimensionNumbers, Random, Reduce, ReductionKind, Rem, Reshape, ScaledDot, ScaledDotOperation,
+    RaggedDotDimensionNumbers, Random, RandomState, Reduce, ReductionKind, Rem, Reshape, ScaledDot, ScaledDotOperation,
     ScatterDimensionNumbers, ScatterMode, ScatterOptions, ScatterReductionKind, Select, SortDirection, StagingContext,
     Sub, SymbolicZeroVjp, TopK, Transpose, Typed, Value, block_scaled_dot,
 };
@@ -419,7 +420,7 @@ impl BlockScaledFormat {
     /// Returns the activation format shared by training and inference.
     fn activation_format(self) -> BlockScaleFormat {
         match self {
-            Self::Nvfp4 => BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::FourOverSix),
+            Self::Nvfp4 => BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::FourOverSixPerSlice),
             Self::Mxfp8 => BlockScaleFormat::mxfp8().with_scale_rule(BlockScaleRule::RoundUp),
         }
     }
@@ -463,6 +464,15 @@ pub enum BlockScaledBackwardPrecision {
 /// Tracers of the inputs of a block-scaled projection, namely the activations, the weights, and the optional global
 /// scales and random generator state of [`BlockScaledDot::call`].
 type ProjectionInputs<C> = (DomainTracer<C>, DomainTracer<C>, [Vec<DomainTracer<C>>; 4]);
+
+/// Differentiation rule of a block-scaled projection. Its residuals include the forward values and scales.
+type ProjectionVjp<C> = SymbolicZeroVjp<
+    <C as Domain>::Constant,
+    <C as Domain>::Operation,
+    ProjectionInputs<C>,
+    DomainTracer<C>,
+    BlockScaledDotResiduals<DomainTracer<C>>,
+>;
 
 /// Retained block-scaled projection functions for a backend [`Domain`] `C`, one for every combination of
 /// [`BlockScaledFormat`] and input layout. The functions own their differentiation rules, so they are created once
@@ -559,8 +569,8 @@ where
 /// global scale per row, `amax · (1 / 1536)`, and block scales that follow the four-over-six rule. `MXFP8` block scales
 /// are rounded up to a power of two. These are the rules of the weights of the Inkling 2 Mini release and of its native
 /// reference kernels, which the host codecs of [`ryft_checkpoints::codecs`] reproduce byte for byte. The activations
-/// match those kernels byte for byte (refer to [`BlockScaleRule::FourOverSix`]). The weights use the arithmetic of
-/// `ryft-core`, which divides where the reference kernels multiply by reciprocals, so individual weight values can
+/// match those kernels byte for byte (refer to [`BlockScaleRule::FourOverSixPerSlice`]). The weights use the arithmetic
+/// of `ryft-core`, which divides where the reference kernels multiply by reciprocals, so individual weight values can
 /// round differently.
 ///
 /// # Backward
@@ -643,18 +653,8 @@ where
     DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>,
     V: ArrayOperations<Type = ArrayType> + Value<Domain = Call> + ManualVariationAlignment<ArrayType> + Random,
     Call: CompositeCallContext<Type = ArrayType, Value = V, Constant = C::Constant, Operation = C::Operation>,
-    CustomRuleDefinition<Call::Constant, Call::Operation>: CompositeVjp<
-            SymbolicZeroVjp<
-                C::Constant,
-                C::Operation,
-                ProjectionInputs<C>,
-                DomainTracer<C>,
-                BlockScaledDotResiduals<DomainTracer<C>>,
-            >,
-            DomainTracer<C>,
-            ProjectionInputs<C>,
-            DomainTracer<C>,
-        >,
+    CustomRuleDefinition<Call::Constant, Call::Operation>:
+        CompositeVjp<ProjectionVjp<C>, DomainTracer<C>, ProjectionInputs<C>, DomainTracer<C>>,
 {
     fn project_shared(&self, layer: usize, input: &V, weights: &V) -> Result<V, ProgramError> {
         self.project(layer, layer, false, input, weights)
@@ -674,47 +674,9 @@ where
         projections: [ExpertProjection<'_, V>; 2],
         activate: &dyn Fn(&V, &V) -> Result<V, ProgramError>,
     ) -> Result<V, ProgramError> {
-        // Keep the full token axis even for masked batches and experts with only a few selected rows. The `MXFP8`
-        // backward pass quantizes along that axis.
-        let layout = RouteLayout::new(input, indices, routing, active, &projections)?;
-        if layout.tokens == 0 {
-            return input.zero_like();
-        }
-        let [ExpertProjection::Floating(gate_up), ExpertProjection::Floating(down)] = projections else {
-            return Err(ProgramError::InvalidArgument {
-                message: format!("projector does not support quantized weights in layer {layer}"),
-            });
-        };
-
-        let rows = layout.tokens.checked_mul(layout.experts).ok_or_else(|| ProgramError::InvalidArgument {
-            message: format!("expert activation row count overflows in layer {layer}"),
-        })?;
-        let (input, routing) = match active {
-            Some(mask) => (mask.select(input, &input.zero_like()?)?, mask.select(routing, &routing.zero_like()?)?),
-            None => (input.clone(), routing.clone()),
-        };
-        let routing = dense_weights(&layout.indices, &routing, layout.experts)?.reshape([rows, 1])?;
-        let output = self.project(layer, visit, false, &input, gate_up)?.reshape([rows, layout.gate_up])?;
-        let activation = activate(&output, &routing)?;
-        layout.validate_activation(&activation, rows)?;
-        let activation = activation.reshape([layout.tokens, layout.experts, layout.intermediate])?;
-        let output = self.project(layer, visit, true, &activation, down)?;
-
-        // Mask the output too. Otherwise an unrelated token's cotangent can set the quantization scale for an entire
-        // block of this expert's weight gradient. A selected route can have a zero weight and still need its routing
-        // gradient, so derive membership from the indices.
-        let selected = match active {
-            Some(mask) => mask.convert_element_type(DataType::I32)?.broadcast_to([layout.tokens, layout.selected])?,
-            None => layout.indices.one_like()?,
-        };
-        let selected = dense_weights(&layout.indices, &selected, layout.experts)?
-            .convert_element_type(DataType::Boolean)?
-            .reshape([layout.tokens, layout.experts, 1])?;
-        selected
-            .select(&output, &output.zero_like()?)?
-            .convert_element_type(DataType::F32)?
-            .reduce(&[1], ReductionKind::Sum)?
-            .convert_element_type(input.r#type().data_type())
+        project_dense(layer, input, indices, routing, active, projections, activate, |grouped, input, weights| {
+            self.project(layer, visit, grouped, input, weights)
+        })
     }
 }
 
@@ -727,36 +689,12 @@ where
     DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>,
     V: ArrayOperations<Type = ArrayType> + Value<Domain = Call> + ManualVariationAlignment<ArrayType> + Random,
     Call: CompositeCallContext<Type = ArrayType, Value = V, Constant = C::Constant, Operation = C::Operation>,
-    CustomRuleDefinition<Call::Constant, Call::Operation>: CompositeVjp<
-            SymbolicZeroVjp<
-                C::Constant,
-                C::Operation,
-                ProjectionInputs<C>,
-                DomainTracer<C>,
-                BlockScaledDotResiduals<DomainTracer<C>>,
-            >,
-            DomainTracer<C>,
-            ProjectionInputs<C>,
-            DomainTracer<C>,
-        >,
+    CustomRuleDefinition<Call::Constant, Call::Operation>:
+        CompositeVjp<ProjectionVjp<C>, DomainTracer<C>, ProjectionInputs<C>, DomainTracer<C>>,
 {
     /// Contracts shared or grouped activations, using a distinct key per projection for stochastic rounding.
     fn project(&self, layer: usize, visit: usize, grouped: bool, input: &V, weights: &V) -> Result<V, ProgramError> {
-        let input_shape = static_shape(input)?;
-        let weights_shape = static_shape(weights)?;
-        if input_shape.len() != 2 + usize::from(grouped)
-            || weights_shape.len() != 3
-            || input_shape.contains(&0)
-            || weights_shape.contains(&0)
-        {
-            return Err(ProgramError::InvalidArgument {
-                message: format!(
-                    "expected non-empty rank-{} activations and rank-3 expert weights in layer {layer}",
-                    2 + usize::from(grouped),
-                ),
-            });
-        }
-
+        let experts = validate_projection(layer, grouped, input, weights)?;
         let format = self.format(layer);
         let projections = if grouped { &self.projections.grouped } else { &self.projections.shared };
         let projection = &projections[format as usize];
@@ -768,7 +706,7 @@ where
             let data = data.ok_or_else(|| ProgramError::InvalidArgument {
                 message: format!("expert visit {visit} overflows the `u32` data folded into the generator key"),
             })?;
-            Some(state.fold_in_rng_key(data)?)
+            Some(RandomState::new(state.clone()).fold_in_rng_key(data)?)
         } else {
             None
         };
@@ -783,7 +721,7 @@ where
             BlockScaledFormat::Nvfp4 => {
                 // An expert of zeros gets the smallest positive normal scale rather than zero, so that its values
                 // divide to zero.
-                let amax = weights.abs()?.reduce(&[1, 2], ReductionKind::Max)?.reshape([weights_shape[0], 1, 1])?;
+                let amax = weights.abs()?.reduce(&[1, 2], ReductionKind::Max)?.reshape([experts, 1, 1])?;
                 let scale = Div::div(&amax, &amax.fill_like(NVFP4_WEIGHT_DENOMINATOR)?)?;
                 Some(scale.maximum(&amax.fill_like(f32::MIN_POSITIVE)?)?)
             }
@@ -798,11 +736,152 @@ where
     }
 }
 
+/// [Expert projector](ExpertProjector) that uses `NVFP4` for grouped inputs in the leading layers. Shared inputs and
+/// all projections in the remaining layers use [ordinary `bf16` contractions](FloatingExpertProjector). Pass this
+/// projector to [`Inkling2Decoder::bind`](crate::inkling::Inkling2Decoder::bind) with floating-point master weights.
+/// The projector retains its [`BlockScaledDot`] across training steps.
+///
+/// In each [grouped projection](ExpertProjector::project_grouped), each activation row has its own scale, and all
+/// output rows of an expert share a weight scale. Both sides choose block scales with the four-over-six rule (see
+/// [`BlockScaleRule::FourOverSixPerSlice`] and [`BlockScaleRule::FourOverSixPerGroup`]). The contracted dimension must
+/// be a multiple of 16.
+///
+/// The backward pass reconstructs both inputs from [quantized residuals](BlockScaledDotResidualPolicy::Quantized). It
+/// rounds them and the output cotangent to `bf16` and accumulates both gradient products in `f32`. Replaying the
+/// forward pass requires no random state.
+pub struct Nvfp4ExpertProjector<C: Domain<Type = ArrayType>>
+where
+    DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>,
+{
+    /// Projection that batches the inputs and weights over experts.
+    grouped: BlockScaledDot<C>,
+
+    /// Number of leading layers whose grouped projections use `NVFP4`.
+    nvfp4_layer_count: usize,
+
+    /// Data type of the results of the projections.
+    output_type: DataType,
+}
+
+impl<C: Domain<Type = ArrayType>> Nvfp4ExpertProjector<C>
+where
+    C::Constant: 'static,
+    C::Operation: 'static + From<ScaledDotOperation>,
+    DomainTracer<C>: Abs
+        + Add
+        + Broadcast
+        + BlockQuantize
+        + Clamp
+        + Compare
+        + ConvertElementType
+        + Div
+        + Dot
+        + Floor
+        + Mul
+        + ManualVariationAlignment<ArrayType>
+        + Random
+        + Reduce
+        + Rem
+        + Reshape
+        + Select
+        + Sub
+        + Transpose,
+    DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>
+        + Fill<f64, DomainTracer<C>>
+        + Iota<DomainTracer<C>>,
+{
+    /// Creates a projector that uses `NVFP4` for grouped projections in layers `0..nvfp4_layer_count` and converts the
+    /// results of all projections to `output_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if the grouped projection function cannot be created.
+    pub fn new(nvfp4_layer_count: usize, output_type: DataType) -> Result<Self, ProgramError> {
+        let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![1], vec![0]);
+        let configuration = BlockScaledFormat::Nvfp4
+            .configuration(dimensions, BlockScaledBackwardPrecision::Bf16)
+            .with_rhs_format(BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::FourOverSixPerGroup));
+        Ok(Self { grouped: block_scaled_dot(configuration)?, nvfp4_layer_count, output_type })
+    }
+}
+
+impl<C, V, Call> ExpertProjector<V> for Nvfp4ExpertProjector<C>
+where
+    C: Domain<Type = ArrayType>,
+    C::Constant: 'static,
+    C::Operation: 'static,
+    DomainTracer<C>: 'static,
+    DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>,
+    V: ArrayOperations<Type = ArrayType> + Value<Domain = Call> + ManualVariationAlignment<ArrayType>,
+    Call: CompositeCallContext<Type = ArrayType, Value = V, Constant = C::Constant, Operation = C::Operation>,
+    CustomRuleDefinition<Call::Constant, Call::Operation>:
+        CompositeVjp<ProjectionVjp<C>, DomainTracer<C>, ProjectionInputs<C>, DomainTracer<C>>,
+{
+    fn project_shared(&self, layer: usize, input: &V, weights: &V) -> Result<V, ProgramError> {
+        FloatingExpertProjector::new(DataType::BF16)
+            .project_shared(layer, input, weights)?
+            .convert_element_type(self.output_type)
+    }
+
+    fn project_grouped(&self, layer: usize, input: &V, weights: &V) -> Result<V, ProgramError> {
+        if layer >= self.nvfp4_layer_count {
+            return FloatingExpertProjector::new(DataType::BF16)
+                .project_grouped(layer, input, weights)?
+                .convert_element_type(self.output_type);
+        }
+
+        let experts = validate_projection(layer, true, input, weights)?;
+        let input = input.convert_element_type(DataType::F32)?;
+        let weights = weights.convert_element_type(DataType::F32)?;
+
+        // The scales are constant in the backward rule. Avoid saving the master weights to differentiate the maximum.
+        let maximum = weights.stop_gradient()?.abs()?.reduce(&[1, 2], ReductionKind::Max)?.reshape([experts, 1, 1])?;
+        self.grouped
+            .call(input, weights, None, Some(maximum), None, None)?
+            .convert_element_type(self.output_type)?
+            .transpose([1, 0, 2])
+    }
+
+    fn project_routed(
+        &self,
+        visit: (usize, usize),
+        input: &V,
+        indices: &V,
+        routing: &V,
+        active: Option<&V>,
+        projections: [ExpertProjection<'_, V>; 2],
+        activate: &dyn Fn(&V, &V) -> Result<V, ProgramError>,
+    ) -> Result<V, ProgramError> {
+        let (_, layer) = visit;
+
+        // A ragged contraction can skip unselected experts when its `bf16` results reach the `f32` sum unchanged.
+        if layer >= self.nvfp4_layer_count && matches!(self.output_type, DataType::BF16 | DataType::F32) {
+            return FloatingExpertProjector::new(DataType::BF16).project_routed(
+                visit,
+                input,
+                indices,
+                routing,
+                active,
+                projections,
+                &|output, routing| activate(&output.convert_element_type(self.output_type)?, routing),
+            );
+        }
+
+        project_dense(layer, input, indices, routing, active, projections, activate, |grouped, input, weights| {
+            if grouped {
+                self.project_grouped(layer, input, weights)
+            } else {
+                self.project_shared(layer, input, weights)
+            }
+        })
+    }
+}
+
 /// Projects activations against fixed `NVFP4` or `MXFP8` weights during inference. Use
 /// [`ExpertProjector::project_quantized`] to pass the weights with their scales. Selecting experts gathers the
 /// corresponding scales and element bytes together, before any `NVFP4` bytes are split into pairs of elements.
 ///
-/// Only the activations are quantized. For `NVFP4`, [`BlockScaleRule::FourOverSix`] reproduces the checkpoint
+/// Only the activations are quantized. For `NVFP4`, [`BlockScaleRule::FourOverSixPerSlice`] reproduces the checkpoint
 /// [codec](ryft_checkpoints::codecs::encode_nvfp4) byte for byte, including the order of the `f32` reconstruction and
 /// error sums.
 ///
@@ -1183,6 +1262,83 @@ where
     )
 }
 
+/// Checks both ranks before reducing over weight rows and channels and returns the number of experts.
+fn validate_projection<V: ArrayOperations<Type = ArrayType>>(
+    layer: usize,
+    grouped: bool,
+    input: &V,
+    weights: &V,
+) -> Result<usize, ProgramError> {
+    let input_shape = static_shape(input)?;
+    let weights_shape = static_shape(weights)?;
+    if input_shape.len() != 2 + usize::from(grouped)
+        || weights_shape.len() != 3
+        || input_shape.contains(&0)
+        || weights_shape.contains(&0)
+    {
+        return Err(ProgramError::InvalidArgument {
+            message: format!(
+                "expected non-empty rank-{} activations and rank-3 expert weights in layer {layer}",
+                2 + usize::from(grouped),
+            ),
+        });
+    }
+    Ok(weights_shape[0])
+}
+
+/// Keeps the full token axis even for masked batches and experts with only a few selected rows. One grouped contraction
+/// processes all experts. The `MXFP8` backward pass also quantizes along the token axis.
+fn project_dense<V: ArrayOperations<Type = ArrayType>>(
+    layer: usize,
+    input: &V,
+    indices: &V,
+    routing: &V,
+    active: Option<&V>,
+    projections: [ExpertProjection<'_, V>; 2],
+    activate: &dyn Fn(&V, &V) -> Result<V, ProgramError>,
+    project: impl Fn(bool, &V, &V) -> Result<V, ProgramError>,
+) -> Result<V, ProgramError> {
+    let layout = RouteLayout::new(input, indices, routing, active, &projections)?;
+    if layout.tokens == 0 {
+        return input.zero_like();
+    }
+    let [ExpertProjection::Floating(gate_up), ExpertProjection::Floating(down)] = projections else {
+        return Err(ProgramError::InvalidArgument {
+            message: format!("projector does not support quantized weights in layer {layer}"),
+        });
+    };
+
+    let rows = layout.tokens.checked_mul(layout.experts).ok_or_else(|| ProgramError::InvalidArgument {
+        message: format!("expert activation row count overflows in layer {layer}"),
+    })?;
+    let (input, routing) = match active {
+        Some(mask) => (mask.select(input, &input.zero_like()?)?, mask.select(routing, &routing.zero_like()?)?),
+        None => (input.clone(), routing.clone()),
+    };
+    let routing = dense_weights(&layout.indices, &routing, layout.experts)?.reshape([rows, 1])?;
+    let output = project(false, &input, gate_up)?.reshape([rows, layout.gate_up])?;
+    let activation = activate(&output, &routing)?;
+    layout.validate_activation(&activation, rows)?;
+    let activation = activation.reshape([layout.tokens, layout.experts, layout.intermediate])?;
+    let output = project(true, &activation, down)?;
+
+    // Mask the output too. Otherwise an unrelated token's cotangent can set the quantization scale for an entire block
+    // of this expert's weight gradient. A selected route can have a zero weight and still need its routing gradient, so
+    // derive membership from the indices.
+    let selected = match active {
+        Some(mask) => mask.convert_element_type(DataType::I32)?.broadcast_to([layout.tokens, layout.selected])?,
+        None => layout.indices.one_like()?,
+    };
+    let selected = dense_weights(&layout.indices, &selected, layout.experts)?
+        .convert_element_type(DataType::Boolean)?
+        .reshape([layout.tokens, layout.experts, 1])?;
+    selected
+        .select(&output, &output.zero_like()?)?
+        .convert_element_type(DataType::F32)?
+        .reduce(&[1], ReductionKind::Sum)?
+        .convert_element_type(input.r#type().data_type())
+}
+
 /// Portable implementation for projectors that can read individual tokens' selected weights.
 fn project_rows<V: ArrayOperations, X: ExpertProjector<V> + ?Sized>(
     projector: &X,
@@ -1305,6 +1461,42 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// Checks the saved elements and scales against the checkpoint codec and returns the packed bytes and the
+    /// independently decoded values. Each group contains one activation row or all the rows of an expert's weights.
+    fn decode_nvfp4_residuals(
+        values: &Array,
+        elements: &Array,
+        scales: &Array,
+        global: &Array,
+        weights: bool,
+    ) -> (Array, Array) {
+        let &[experts, rows, width] = static_shape(values).unwrap().as_slice() else { unreachable!() };
+        let packed =
+            elements.reshape([experts, rows, width / 2, 2]).unwrap().bitcast_element_type(DataType::U8).unwrap();
+        let group = if weights { rows * width } else { width };
+        let globals = global.elements::<f32>().unwrap();
+        assert_eq!(globals.len(), experts * rows * width / group);
+
+        let mut decoded = Vec::new();
+        for (index, values) in values.elements::<f32>().unwrap().chunks_exact(group).enumerate() {
+            let outer = if weights {
+                let maximum = values.iter().fold(0.0f32, |maximum, value| maximum.max(f32::abs(*value)));
+                Nvfp4OuterScale::for_weights(maximum, 2688.0).unwrap()
+            } else {
+                Nvfp4OuterScale::for_activations(values)
+            };
+            let bytes = &packed.storage_bytes()[index * group / 2..(index + 1) * group / 2];
+            let scales = &scales.storage_bytes()[index * group / 16..(index + 1) * group / 16];
+            let expected = encode_nvfp4(values, outer, Nvfp4ScaleSelection::FourOverSix).unwrap();
+            assert_eq!(bytes, expected.0);
+            assert_eq!(scales, expected.1);
+            assert_eq!(globals[index], outer.scale());
+            decoded.extend(decode_nvfp4(bytes, scales, globals[index]).unwrap());
+        }
+
+        (packed, Array::from_elements(values.r#type().into_owned(), &decoded).unwrap())
     }
 
     /// Asserts that two lists of `f32` values agree within a `tolerance` relative to the largest expected magnitude,
@@ -1948,6 +2140,111 @@ mod tests {
         let expected = gradient(0.0);
         assert!(expected.elements::<f32>().unwrap().iter().any(|&value| value != 0.0));
         assert_eq!(gradient(1e12), expected);
+    }
+
+    #[test]
+    fn test_nvfp4_expert_projector_new() {
+        let projector = Nvfp4ExpertProjector::<TestDomain>::new(1, DataType::BF16).unwrap();
+        let configuration = projector.grouped.configuration();
+        assert_eq!(configuration.residual_policy(), BlockScaledDotResidualPolicy::Quantized);
+        assert!(!configuration.quantized_backward());
+        assert_eq!(configuration.accumulation_type(), DataType::F32);
+    }
+
+    #[test]
+    fn test_nvfp4_expert_projector_project_shared() {
+        // This width cannot form an `NVFP4` block, even in a layer whose grouped projection uses `NVFP4`.
+        let projector = Nvfp4ExpertProjector::<TestDomain>::new(1, DataType::BF16).unwrap();
+        let input = random_array(&[3, 5], 1);
+        let weights = random_array(&[2, 4, 5], 2);
+        let expected = FloatingExpertProjector::new(DataType::BF16).project_shared(0, &input, &weights).unwrap();
+        assert_eq!(projector.project_shared(0, &input, &weights), Ok(expected));
+    }
+
+    #[test]
+    fn test_nvfp4_expert_projector_project_grouped() {
+        // The first layer after the `NVFP4` prefix also accepts a partial block.
+        let projector = Nvfp4ExpertProjector::<TestDomain>::new(1, DataType::BF16).unwrap();
+        let input = random_array(&[3, 2, 5], 3);
+        let weights = random_array(&[2, 4, 5], 4);
+        let expected = FloatingExpertProjector::new(DataType::BF16).project_grouped(1, &input, &weights).unwrap();
+        assert_eq!(projector.project_grouped(1, &input, &weights), Ok(expected));
+    }
+
+    #[test]
+    fn test_nvfp4_expert_projector_project_grouped_differentiation() {
+        let projector = Nvfp4ExpertProjector::<TestDomain>::new(1, DataType::F32).unwrap();
+        let input = random_array(&[3, 2, 32], 5);
+        let weights = random_array(&[2, 5, 32], 6);
+        let seed = random_array(&[3, 2, 5], 7);
+        let forward = || {
+            differentiate_at((input.clone(), weights.clone()))
+                .vjp(|(input, weights)| projector.project_grouped(0, &input, &weights))
+                .unwrap()
+        };
+        let (output, pullback) = forward();
+
+        // The batched contraction stores the expert axis first. The backward pass needs one activation scale per row
+        // and one weight scale per expert.
+        let [inputs, input_scales, input_global, elements, scales, global, ..] = pullback.residuals() else {
+            panic!("missing quantized residuals");
+        };
+        let grouped = input.transpose([1, 0, 2]).unwrap();
+        let (_, decoded_input) = decode_nvfp4_residuals(&grouped, inputs, input_scales, input_global, false);
+        let decoded_input = decoded_input.transpose([1, 0, 2]).unwrap();
+        let (packed, decoded_weights) = decode_nvfp4_residuals(&weights, elements, scales, global, true);
+        let floating = FloatingExpertProjector::new(DataType::F32);
+        let expected = floating.project_grouped(0, &decoded_input, &decoded_weights).unwrap();
+        assert_relatively_close(&output.elements::<f32>().unwrap(), &expected.elements::<f32>().unwrap(), 1e-5);
+
+        // Round the operands before the reference contractions, keeping their accumulations in `f32`.
+        let round = |values: &Array| {
+            values.convert_element_type(DataType::BF16).unwrap().convert_element_type(DataType::F32).unwrap()
+        };
+        let reference = |input: &Array, weights: &Array| {
+            let (_, pullback) = differentiate_at((round(input), round(weights)))
+                .vjp(|(input, weights)| floating.project_grouped(0, &input, &weights))
+                .unwrap();
+            pullback.apply_materialized(round(&seed)).unwrap()
+        };
+        let gradients = pullback.apply_materialized(seed.clone()).unwrap();
+        assert_eq!(gradients, reference(&decoded_input, &decoded_weights));
+        let unquantized = reference(&input, &weights);
+        assert_ne!(gradients.0, unquantized.0);
+        assert_ne!(gradients.1, unquantized.1);
+
+        // The checkpoint projector uses the same bytes. Replaying the forward pass reproduces every residual.
+        let inference = QuantizedExpertProjector::new(DataType::F32);
+        assert_eq!(inference.project_quantized(0, &input, &packed, scales, Some(global), None), Ok(output.clone()));
+        let (replay, replay_pullback) = forward();
+        assert_eq!(output, replay);
+        assert_eq!(pullback.residuals(), replay_pullback.residuals());
+        assert_eq!(gradients, replay_pullback.apply_materialized(seed).unwrap());
+    }
+
+    #[test]
+    fn test_nvfp4_expert_projector_project_routed() {
+        // The physical layer selects the precision even when a loop revisits it.
+        let projector = Nvfp4ExpertProjector::<TestDomain>::new(1, DataType::F32).unwrap();
+        let input = random_array(&[2, 3], 8);
+        let gate_up = random_array(&[2, 16, 3], 9);
+        let down = random_array(&[2, 3, 16], 10);
+        let indices = Array::matrix(2, 1, vec![0i32, 1]).unwrap();
+        let routing = Array::matrix(2, 1, vec![0.5f32, 1.0]).unwrap();
+        let projections = [ExpertProjection::Floating(&gate_up), ExpertProjection::Floating(&down)];
+        let expected =
+            project_rows(&projector, 0, &input, &indices, &routing, None, projections.clone(), &Mul::mul).unwrap();
+        assert_eq!(
+            projector.project_routed((2, 0), &input, &indices, &routing, None, projections.clone(), &Mul::mul),
+            Ok(expected),
+        );
+
+        let expected =
+            project_rows(&projector, 1, &input, &indices, &routing, None, projections.clone(), &Mul::mul).unwrap();
+        assert_eq!(
+            projector.project_routed((3, 1), &input, &indices, &routing, None, projections, &Mul::mul),
+            Ok(expected),
+        );
     }
 
     #[test]

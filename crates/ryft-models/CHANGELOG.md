@@ -11,3 +11,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Initial release.
+- Added [`Nvfp4ExpertProjector`](src/experts.rs) for grouped expert training with four-over-six `NVFP4` activations and
+  weights, `bf16` gradient products, and selectable `bf16` final layers.

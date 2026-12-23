@@ -169,6 +169,10 @@ name = "kernels_paged_decode"
 path = "examples/kernels/paged_decode/main.rs"
 
 [[example]]
+name = "kernels_prompt_tree_attention"
+path = "examples/kernels/prompt_tree_attention/main.rs"
+
+[[example]]
 name = "kernels_rules"
 path = "examples/kernels/rules.rs"
 required-features = ["xla"]

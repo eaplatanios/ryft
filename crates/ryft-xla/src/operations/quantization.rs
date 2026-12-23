@@ -542,6 +542,33 @@ mod tests {
         Ok(unproject_plain_program(program))
     }
 
+    /// Compiles one four-over-six rule and returns its element codes, block scales and outer scales.
+    fn compile_four_over_six(
+        values: &[f32],
+        shape: [usize; 2],
+        rule: BlockScaleRule,
+    ) -> Result<(Array, Array, Array), Error> {
+        let client = execution_client();
+        let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
+        let session = Session::builder().client(client).build()?;
+        let input = replicated_array(&session, &mesh, DataType::F32, &shape, &values_to_bytes(values));
+        let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType, ArrayType)> = compile(
+            // The traced function cannot return errors, so it panics on the errors of the operations it stages.
+            move |input| {
+                let BlockQuantizedValue { elements, scales, global_scale } = input
+                    .block_quantize_with_options(16, DataType::F4E2M1FN, DataType::F8E4M3FN, rule, -1, None, None)
+                    .unwrap();
+                (elements, scales, global_scale.unwrap())
+            },
+            input.r#type().into_owned(),
+            &session,
+            CompilationOptions::new(mesh),
+        )?;
+
+        compiled.executable().execute(&session, input)
+    }
+
     #[test]
     fn test_compile_block_quantize_dynamic_extents() -> Result<(), Error> {
         let client = execution_client();
@@ -582,39 +609,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_block_quantize_four_over_six_matches_codec() -> Result<(), Error> {
+    fn test_compile_block_quantize_four_over_six_per_slice_matches_codec() -> Result<(), Error> {
         // The compiled four-over-six rule reproduces the bytes of the `NVFP4` checkpoint codec, like the reference
         // backend does. The first row ties with adjacent pairs but favors four with a left fold, and it has a subnormal
         // scale. Encoders derived from rounded global scales would change an element in the second and fourth rows and
         // the scale of the second block in the third row.
-        let client = execution_client();
-        let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
-        let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
-        let session = Session::builder().client(client).build()?;
-        let placed = |data_type: DataType, shape: &[usize]| {
-            ArrayType::new_static(data_type, shape.to_vec())
-                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), shape.len()))
-        };
-        let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType, ArrayType)> = compile(
-            // The traced function cannot return errors, so it panics on the errors of the operations it stages.
-            |input| {
-                let BlockQuantizedValue { elements, scales, global_scale } = input
-                    .block_quantize_with_options(
-                        16,
-                        DataType::F4E2M1FN,
-                        DataType::F8E4M3FN,
-                        BlockScaleRule::FourOverSix,
-                        -1,
-                        None,
-                        None,
-                    )
-                    .unwrap();
-                (elements, scales, global_scale.unwrap())
-            },
-            placed(DataType::F32, &[4, 32])?,
-            &session,
-            CompilationOptions::new(mesh.clone()),
-        )?;
         let mut values = [0f32; 128];
         values[..8].copy_from_slice(&[8.0, 5.0, 6.0, 7.0, 1.0, 2.0, 5.0, 3.0]);
         values[16] = -0.000_1;
@@ -627,14 +626,9 @@ mod tests {
         [(119, -1792.0), (123, 10240.0), (124, -1280.0)]
             .into_iter()
             .for_each(|(index, value)| values[index] = value);
-        let input = Array::from_host_buffer(
-            &session,
-            placed(DataType::F32, &[4, 32])?,
-            mesh.clone(),
-            None,
-            values_to_bytes(&values).as_slice(),
-        )?;
-        let (elements, scales, global_scale) = compiled.executable().execute(&session, input)?;
+        let (elements, scales, global_scale) =
+            compile_four_over_six(&values, [4, 32], BlockScaleRule::FourOverSixPerSlice)?;
+
         let global_scales = values
             .as_chunks::<32>()
             .0
@@ -649,6 +643,25 @@ mod tests {
         [(32, 15), (37, 2), (44, 6)].into_iter().for_each(|(index, code)| codes[index] = code);
         [(69, 15), (83, 9), (85, 14)].into_iter().for_each(|(index, code)| codes[index] = code);
         [(119, 10), (123, 7), (124, 10)].into_iter().for_each(|(index, code)| codes[index] = code);
+        assert_eq!(elements.copy_to_host_bytes()?, codes);
+        Ok(())
+    }
+
+    #[test]
+    fn test_compile_block_quantize_four_over_six_per_group_matches_codec() -> Result<(), Error> {
+        // Both rows use the second row's maximum. Dividing by 2688 favors four in the first block. Multiplying by the
+        // rounded reciprocal would favor six and change both non-zero elements.
+        let mut values = [0f32; 32];
+        values[..2].copy_from_slice(&[1.375, 0.25]);
+        values[16] = 33.0;
+        let (elements, scales, global_scale) =
+            compile_four_over_six(&values, [2, 16], BlockScaleRule::FourOverSixPerGroup)?;
+
+        assert_eq!(values_from_bytes::<f32>(&global_scale.copy_to_host_bytes()?), vec![33f32 / 2688.0]);
+        assert_eq!(scales.copy_to_host_bytes()?, vec![0x5e, 0x7e]);
+        let mut codes = vec![0u8; 32];
+        codes[..2].copy_from_slice(&[6, 1]);
+        codes[16] = 7;
         assert_eq!(elements.copy_to_host_bytes()?, codes);
         Ok(())
     }

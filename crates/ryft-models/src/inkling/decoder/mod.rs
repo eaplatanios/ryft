@@ -241,10 +241,11 @@ impl<V: ArrayOperations + TopK> Inkling2Decoder<V>
 where
     V::Type: ArrayMemberType,
 {
-    /// Binds the weights to a configuration and an expert projection policy. Reuse the result for multiple
-    /// evaluations. For floating-point weights use [`Inkling2Configuration::bind`] or supply a
-    /// [block-scaled projector](crate::BlockScaledExpertProjector) for mixed precision training. For packed weights
-    /// use a [quantized projector](crate::QuantizedExpertProjector).
+    /// Binds the weights to a configuration and an expert projection policy. Reuse the result for multiple evaluations.
+    /// For floating-point weights, use [`Inkling2Configuration::bind`] or supply a projector for mixed precision
+    /// training. [`BlockScaledExpertProjector`](crate::BlockScaledExpertProjector) follows the Inkling recipe and
+    /// [`Nvfp4ExpertProjector`](crate::Nvfp4ExpertProjector) quantizes only the grouped projections of the leading
+    /// layers. For packed weights use a [quantized projector](crate::QuantizedExpertProjector).
     ///
     /// # Errors
     ///
@@ -957,7 +958,7 @@ mod tests {
     use crate::inkling::tests::{test_configuration, test_configuration_with_schedule, test_decoder, test_inputs};
     use crate::tests::assert_close;
     use crate::{
-        BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, Inkling2Importer,
+        BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, Inkling2Importer, Nvfp4ExpertProjector,
         QuantizedExpertProjector,
     };
 
@@ -1763,6 +1764,28 @@ mod tests {
         assert_ne!(logits, reference);
         assert!(logits.elements::<f32>().unwrap().iter().all(|value| value.is_finite()));
         assert_eq!(decoder.bind(&configuration, &projector(4)).unwrap().logits(&inputs).unwrap(), logits);
+    }
+
+    #[test]
+    fn test_inkling_2_model_logits_nvfp4_experts() {
+        let configuration = test_configuration().with_compute_type(DataType::BF16).unwrap();
+        let decoder = test_decoder(&configuration);
+        let inputs = test_inputs(&[&[11, 42, 7]], 1);
+        let logits = |count| {
+            let projector = Nvfp4ExpertProjector::<EagerContext<Array, ArrayOperation<Array>>>::new(
+                count,
+                configuration.compute_type(),
+            )
+            .unwrap();
+            decoder.bind(&configuration, &projector).unwrap().logits(&inputs).unwrap()
+        };
+
+        // With no layers selected, the projector reproduces the default `bf16` model through every loop visit.
+        let reference = configuration.bind(&decoder).unwrap().logits(&inputs).unwrap();
+        assert_eq!(logits(0), reference);
+        let mixed = logits(configuration.nvfp4_layer_count());
+        assert_ne!(mixed, reference);
+        assert!(mixed.elements::<f32>().unwrap().iter().all(|value| value.is_finite()));
     }
 
     #[test]

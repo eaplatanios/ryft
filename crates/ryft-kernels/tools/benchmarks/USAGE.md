@@ -152,6 +152,9 @@ The default run includes pages, transfers and matrix. Use `--adapters Triton CuT
 page and transfer tests. Matrix and tensor memory use Mosaic. The [workload definitions](workloads.py) specify the
 expected cases, order, reference policy, environment and sample counts.
 
+The [shared runner](kernels/execution.rs) times host dispatch and waits for the execution fence on all participating
+devices. Timings on resident inputs exclude uploads and result readback.
+
 - [Pages](kernels/pages.rs) compares separate uploads, a packed input and replacement of only active pages. The last
   policy also fuses append and attention.
 - [Transfers](kernels/readback.rs) compares blocking transfers, asynchronous uploads and queued readback using the same
@@ -260,6 +263,52 @@ reloaded executable must preserve all inputs and match every `F32` result comput
 ```sh
 CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
     kernels::tensor_memory::test_tensor_memory_block_scaled_on_cuda
+```
+
+Use the same build on one B200 for the compiler-managed [block-scaled products](kernels/tensor_memory.rs) and the
+[grouped projection](kernels/grouped.rs). Leave command buffers disabled when checking which instructions ran.
+
+```sh
+for case in tensor_memory::test_tensor_memory_scaled_product_on_cuda \
+            tensor_memory::test_tensor_memory_scaled_loop_on_cuda \
+            grouped::test_grouped_projection_on_cuda; do
+    CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture "kernels::$case" || exit 1
+done
+```
+
+The product test compares prepacked `MXFP8` and `NVFP4` inputs across compiler-managed tensor memory, explicit tensor
+memory and XLA. Check the `cudnn` field before attributing a time to cuDNN. The two backends receive the same logical
+values in their respective physical layouts. The `samples_sha256` digests cover the physical bytes and can differ
+between backends. The timed products use positive scales because cuDNN can ignore scale signs. Both Mosaic paths also
+check signed `NVFP4` scales and a 512-channel split. The loop test changes both scale tiles every iteration and compares
+one stage with three at runtime limits of zero, one, seven and eight. The semantic bound is seven.
+
+The projection test uses 16 experts, each with 128 tokens, 128 input channels and 128 output channels. Mosaic launches
+192 threads per block. Each forward block computes 32 output channels for all tokens of one expert. The `inference`
+pass uses prepacked inputs. The `packing` pass packs four activation rows per block and one expert's weights per block.
+The `parallel_packing` pass first finds the maximum absolute weight of each expert, then packs four weight rows per
+block with that maximum. Its timings include the reduction and the selection of one outer scale per expert.
+
+All training calls pack the inputs, compute the forward product and accumulate both `BF16` gradient products in `F32`.
+The `training` pass decodes each tile in the gradient kernel that consumes it. The `batched` pass decodes rows in
+parallel before two XLA matrix products batched across experts. The `parallel_batched` pass uses the same products
+with the parallel weight packer. The test checks packed bytes and scales exactly. Relative L2 limits against
+independently reconstructed inputs are 0.001 for the output and 0.0001 for each gradient. Integers must match exactly.
+
+Each `grouped` record contains 11 samples after three warmups for each measurement. The original and reloaded programs
+take turns running first. Use `host_ns` for synchronized latency. For every pass, each `batch_ns` sample measures the
+time to submit 16 independent calls on the same resident inputs and wait for all of them. Divide by `batch_size` for the
+amortized time per call. The test checks every output of the final batch after timing. The compiler reports peak device
+storage in `peak_bytes` and temporary storage in `temporary_bytes` for a single call.
+
+To measure submission with XLA's default command buffer policy, run the projection test alone with empty `XLA_FLAGS`.
+XLA may capture several launches in a single graph, reducing dispatch time without changing the precision or the
+numerical checks. The `command_buffers` field records the requested policy (`default` or `disabled`). Check a trace
+to confirm which calls used a graph.
+
+```sh
+XLA_FLAGS='' CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::grouped::test_grouped_projection_on_cuda
 ```
 
 On two GPUs, the [gather test](kernels/gather.rs) stages a portable peer kernel through XLA and Mosaic. Compare its

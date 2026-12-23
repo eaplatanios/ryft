@@ -128,6 +128,57 @@ For a single block, try `target.with_threads_per_block(192)?` to dedicate one wa
 matrix instructions. The first four warps handle the other computation. Compare this schedule with 128 threads on your
 own workload. Two-block clusters require 128 threads per block.
 
+### Block-Scaled Products
+
+Use `ryft::kernels::scaled_dot(left, right, left_scales, right_scales)` in a portable kernel. The scales of a `[M, K]`
+by `[K, N]` product have shapes `[M, L]` and `[R, N]`. Their block sizes are `K / L` and `K / R`. The interpreter
+multiplies each logical element by its block scale in `BF16` and accumulates in `F32`.
+
+For native rounding, import `tmem_scaled_matmul` and `GpuOperation` from `ryft::mosaic::kernels::gpu`, declare
+`#[kernel(extension = GpuOperation)]` and select `Mma::Tmem`. Pass the same four inputs in the following layouts.
+The right-hand side scales always have one row per output channel.
+
+| Format  | Left elements | Right elements | Left scales   | Right scales  | Block scale type |
+| ------- | ------------- | -------------- | ------------- | ------------- | ---------------- |
+| `NVFP4` | `[M, K / 2]`  | `[N, K / 2]`   | `[M, K / 16]` | `[N, K / 16]` | `F8E4M3FN`       |
+| `MXFP8` | `[M, K]`      | `[K, N]`       | `[M, K / 32]` | `[N, K / 32]` | `F8E8M0FNU`      |
+
+For `NVFP4`, pack each pair of `F4E2M1FN` elements into one `U8`, earlier element in the low nibble. Mosaic preserves
+the signs of the block scales. Each instruction consumes 64 elements along `K`. For `MXFP8`, each instruction consumes
+32 `F8E4M3FN` elements. Use complete groups, up to 128 scales per row and a power of two from 32 through 512 for `N`.
+Each block computes 128 rows. Use two blocks per cluster for 256 rows.
+
+Pass a [`BlockScaleRule`][scale-rule] to `nvfp4_quantize` to choose the outer scales while tracing. For example, use one
+scale per token and a shared scale for a complete expert weight matrix.
+
+```rust,ignore
+let (left, left_scales, tokens) =
+    nvfp4_quantize(input.load(), BlockScaleRule::FourOverSixPerSlice);
+let (right, right_scales, expert) =
+    nvfp4_quantize(weights.load(), BlockScaleRule::FourOverSixPerGroup);
+let product = tmem_scaled_matmul(left, right, left_scales, right_scales);
+output.store(product * tokens * expert);
+```
+
+Both rules select four only when it gives a smaller sum of absolute reconstruction errors than six. To sum products
+across tiles with the same outer scales, multiply the completed sum once. Use `nvfp4_dequantize` or `mxfp8_dequantize`
+to reconstruct a tile for a `BF16` product in the same kernel. For independent activation rows, try several small tiles
+per expert.
+
+When one tile holds all the weights of an expert, the compute warps can reduce its largest magnitude together. To pack
+several weight tiles in parallel, compute the largest magnitude across the expert first. Pass this finite, non-negative
+maximum as an `F32` window of shape `[1, 1]` to `nvfp4_quantize_with_maximum(weights.load(), maximum.load())`. This uses
+`FourOverSixPerGroup` and returns the same outer scale for each tile. Passing the unscaled maximum preserves rounding.
+
+When the outer scales come from separate read-only parameters, write
+`output.store(product * tokens.load() * expert.load())`. For a product with 128 rows, use complete `F32` windows of
+shape `[128, 1]` and `[1, 1]`. If each intermediate result has only one consumer, the compiler can apply both factors
+to each vector as it leaves tensor memory. Each multiplication rounds separately in the order written.
+
+The compiler reserves both sets of scales and the accumulator within the 512 tensor memory columns. Splitting the output
+splits the right-hand side scales with it. In a loop, the compiler can copy invariant scales once and prefetch changing
+tiles alongside their elements. Check the report for the native instruction and channel split.
+
 ### Reusing Tensor Memory in a Loop
 
 With `Mma::Tmem`, the compiler can keep a portable loop's unscaled sum and an invariant left-hand side input in tensor
@@ -139,11 +190,20 @@ multiply a fixed matrix by a tile, subtract the mean of each row, convert to `BF
 the second product to a running sum. Each row can also multiply its previous sum by a scalar before the addition. Both
 tiles must have a layout that the matrix instructions can read directly from shared memory.
 
-Call `report.require_applied("product_pipeline")?` on the result of `Compiler::report` to check that the compiler paired
-the products. The block alternates between two sets of tensor memory columns for the first product. This lets the next
-product start while the computation warps finish the current rows. Each thread reduces its row in the original order.
-A reduction across rows or a second reader of the old sum prevents pairing. The compiler then considers the usual
-placements, including splitting the output channels across blocks.
+The row computation can combine two independent products of the same shape and contraction size. For example, multiply
+one result by the difference between the other result and a read-only column of row offsets. The compiler keeps one
+fixed input in tensor memory and packs the other in shared memory once before the loops. A tile used transposed in a
+projection can also supply the final product in its original orientation.
+
+Call `report.require_applied("product_pipeline")?` on the result of `Compiler::report` to check the schedule. The block
+alternates between two sets of tensor memory columns for the projections. This lets the next iteration start while the
+computation warps finish the current rows. Each thread reduces its row in the original order. A reduction across rows or
+a second reader of the old sum prevents pairing. The compiler then considers the usual placements, including splitting
+the output channels across blocks.
+
+You can reshape the final matrix before storing it. For example, a product with 128 rows and 32 columns can fill
+a contiguous output tile of shape `[64, 64]`. The compiler keeps the product in tensor memory if consecutive rows
+of the destination have no gaps. A tile covering only half of each destination row needs the ordinary store path.
 
 A call to `tmem_matmul` in a bounded loop starts a fresh product each iteration. To control the allocations yourself,
 use [`KernelDefinition::trace`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.trace) and stage the
@@ -185,6 +245,11 @@ Sequential loops can reuse storage after all copies and products complete. A nes
 parent's tiles are still live. If two loops reuse a packed matrix input, each loop reports the bytes it uses. The
 block reserves the buffer once. Use `CompiledKernel::shared_memory_bytes` to check the block budget.
 
+For output tiles already in shared memory, a single block can issue a bulk transfer to global memory. The compiler
+uses this path for a complete, contiguous tile of at least 32 KiB when the store is the only use of a write-only
+parameter. The block waits for completion before reusing the tile. Products that write directly from tensor memory
+keep their direct stores.
+
 ## Running on a GPU
 
 The second program compiles `square_samples` for the first CUDA device and runs it. It needs Linux, a Hopper or
@@ -225,4 +290,5 @@ storage required by the kernel, including alignment gaps and barriers.
   of `ryft-xla-sys` records the format versions and the plugin requirements of the Mosaic GPU runtime.
 - [CUDA](cuda.md) and [Triton](triton.md) compile the same kernel with the other two GPU compilers.
 
+[scale-rule]: ../api/ryft_core/operations/quantization/enum.BlockScaleRule.html
 [while-loop]: ../api/ryft_kernels/authoring/trait.KernelContextExtension.html#method.while_loop

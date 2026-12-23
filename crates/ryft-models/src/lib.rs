@@ -69,7 +69,7 @@ pub use cache::{KeyValueCache, KeyValueCacheLayout};
 pub use errors::{ConfigurationError, Error};
 pub use experts::{
     BlockScaledBackwardPrecision, BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections,
-    ExpertProjection, ExpertProjector, FloatingExpertProjector, QuantizedExpertProjector,
+    ExpertProjection, ExpertProjector, FloatingExpertProjector, Nvfp4ExpertProjector, QuantizedExpertProjector,
 };
 pub use gemma::{
     Gemma4Cache, Gemma4Configuration, Gemma4Decoder, Gemma4Importer, Gemma4Model, Gemma4Variant, export_gemma_4_decoder,

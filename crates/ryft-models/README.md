@@ -179,6 +179,11 @@ a Released Model](#using-a-released-model) describes.
    `MXFP8` backward contractions. To keep the same quantized forward inputs and compute deterministic gradients, use
    `BlockScaledProjections::with_backward_precision(BlockScaledBackwardPrecision::Bf16)` and pass `None` for the
    projector's random state.
+
+   For four-over-six `NVFP4` quantization of both activations and weights in grouped projections, bind
+   `Nvfp4ExpertProjector::<C>::new(nvfp4_layer_count, configuration.compute_type())?` for your backend domain `C`. This
+   keeps shared-input projections and layers from `nvfp4_layer_count` onwards in `bf16`. The grouped `NVFP4` backward
+   pass reconstructs the saved inputs and accumulates both `bf16` gradient products in `f32`.
 4. Use [`ryft::tokenizers`][ryft-tokenizers] to load the release's `tokenizer.json` with
    `HuggingFaceTokenizer::from_file` (Gemma, Inkling and Muse) or the Mistral `tekken.json` with
    `TekkenTokenizer::from_file`. For a plain prompt, import `ryft::tokenizers::{SpecialTokenEncoding, Tokenizer}` and
