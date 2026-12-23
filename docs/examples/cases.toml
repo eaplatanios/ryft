@@ -53,6 +53,10 @@ object_store = { version = "0.14.2", default-features = false, features = ["aws"
 ryft-datasets = {}
 tempfile = { version = "3.27.0" }
 
+[dependency-sets.xla-datasets]
+ryft = {}
+ryft-datasets = { features = ["xla"] }
+
 [dependency-sets.reference-cuda]
 ryft = { default-features = false, features = ["cuda"] }
 
@@ -2517,6 +2521,22 @@ owner = "ryft-datasets"
 markdown = { path = "crates/ryft-datasets/README.md", heading = "Planning Batches", index = 1 }
 dependencies = "datasets-tempfile"
 group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-loading-batches"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Loading Batches", index = 1 }
+dependencies = "datasets-tempfile"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "datasets-placing-batches-on-devices"
+owner = "ryft-datasets"
+markdown = { path = "crates/ryft-datasets/README.md", heading = "Placing Batches on Devices", index = 1 }
+dependencies = "xla-datasets"
+group = "xla-cpu"
 check = "run"
 
 [[cases]]

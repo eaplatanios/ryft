@@ -50,7 +50,7 @@ jobs:
           import os
           import subprocess
 
-          # Isolate the largest test binaries. Checkpoints run both alone and with XLA enabled by the facade.
+          # Isolate the largest test binaries. Checkpoints and datasets run both alone and with XLA next to the facade.
           groups = {
               "Core": ["ryft-core"],
               "Host": [
@@ -59,7 +59,7 @@ jobs:
               ],
               "Native Bindings": ["ryft-xla-sys", "ryft-mlir", "ryft-pjrt"],
               "Backends": ["ryft-xla", "ryft-mosaic", "ryft-triton"],
-              "Facade": ["ryft", "ryft-checkpoints"],
+              "Facade": ["ryft", "ryft-checkpoints", "ryft-datasets"],
               "Macro Integration": ["ryft-macros-tests"],
           }
           metadata = json.loads(subprocess.check_output([
@@ -107,7 +107,8 @@ jobs:
           fi
           if [[ "$GROUP" == Facade ]]; then
             # The facade enables XLA by default. Adding `checkpoints` makes the checkpoint tests run with XLA as well.
-            args+=(--features=ryft/checkpoints,ryft/optimizers)
+            # The facade does not include datasets yet, so their features are listed separately.
+            args+=(--features=ryft/checkpoints,ryft/optimizers,ryft-datasets/checkpoints,ryft-datasets/xla)
 
             # Linking the entire native library into each example can exhaust the runner's disk.
             /usr/bin/time -v cargo test "${args[@]}" --tests
