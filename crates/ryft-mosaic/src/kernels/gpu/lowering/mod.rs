@@ -158,6 +158,9 @@ struct SharedMemory {
     /// Byte offsets relative to the aligned base of the shared allocation.
     offsets: Vec<usize>,
 
+    /// Required byte alignment of the shared allocation before applying the offsets.
+    alignment: usize,
+
     /// Total required bytes, including alignment padding.
     bytes: usize,
 }
@@ -2293,8 +2296,8 @@ mod tests {
     use ryft_mlir::dialects::mosaic::gpu::{mosaic_gpu_serde_pass_manager, mosaic_gpu_serde_version};
     use ryft_mlir::dialects::nvgpu;
     use ryft_mlir::{
-        Attribute, BlockArgumentRef, DialectHandle, MemRefTypeRef, OperationRef, OperationResultRef, Region, WalkOrder,
-        WalkResult,
+        Attribute, BlockArgumentRef, DialectHandle, IntegerAttributeRef, MemRefTypeRef, OperationRef,
+        OperationResultRef, Region, WalkOrder, WalkResult,
     };
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
@@ -2387,8 +2390,13 @@ mod tests {
     }
 
     /// Shared buffers use address space 3. Global buffers use the default address space.
-    fn is_shared(value: KernelValue<'_, '_>) -> bool {
-        value.r#type().unwrap().cast::<MemRefTypeRef>().unwrap().memory_space().unwrap().is_some()
+    pub(super) fn is_shared(value: KernelValue<'_, '_>) -> bool {
+        let memref = value.r#type().unwrap().cast::<MemRefTypeRef>().unwrap();
+        memref
+            .memory_space()
+            .unwrap()
+            .and_then(|space| space.cast::<IntegerAttributeRef>())
+            .is_some_and(|space| space.signless_value() == 3)
     }
 
     /// Returns the global loads and stores in the order emitted, ignoring copies between shared buffers.

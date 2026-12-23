@@ -1382,10 +1382,12 @@ mod tests {
         KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{BlockArgumentRef, Context, MemRefTypeRef, Operation};
+    use ryft_mlir::{BlockArgumentRef, Context, Operation};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, lowering, producer};
+    use crate::kernels::gpu::lowering::tests::{
+        assert_serializes, deserialize, integer_constant, is_shared, lowering, producer,
+    };
     use crate::kernels::gpu::lowering::{Plan, SharedMemory, module, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
@@ -2071,8 +2073,7 @@ mod tests {
                 if name == "memref.load"
                     && scale_tiles.len() < 2
                     && operation.result_type(0).unwrap().to_string() == "i8"
-                    && let Some(input) = operation.operand_value(0).unwrap().r#type().unwrap().cast::<MemRefTypeRef>()
-                    && input.memory_space().unwrap().is_some()
+                    && is_shared(operation.operand_value(0).unwrap())
                 {
                     let index = producer(operation.operand_value(1).unwrap());
                     let row_start = producer(index.operand_value(0).unwrap());

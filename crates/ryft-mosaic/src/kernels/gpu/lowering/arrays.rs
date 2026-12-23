@@ -1121,7 +1121,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Verifies the source for tests that inspect the IR without serializing it.
+    /// Verifies the source before inspecting the lowered operations.
     fn verified_module<'c, 't>(mlir_context: &'c MlirContext<'t>, definition: &KernelDefinition) -> Module<'c, 't> {
         let module = lower_module(mlir_context, definition);
         assert_eq!(module.verify(), Ok(true));

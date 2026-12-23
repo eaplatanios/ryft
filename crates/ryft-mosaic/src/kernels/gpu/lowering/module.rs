@@ -471,9 +471,9 @@ fn dynamic_shared_memory<'c, 't>(
     block: &mut DetachedBlock<'c, 't>,
     shared_memory: &SharedMemory,
 ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
-    let Some(alignment) = shared_memory.buffers.iter().map(|&(_, alignment)| alignment).max() else {
+    if shared_memory.buffers.is_empty() {
         return Ok(Vec::new());
-    };
+    }
 
     let location = mlir_context.unknown_location();
     let byte = mlir_context.signless_integer_type(8);
@@ -490,6 +490,7 @@ fn dynamic_shared_memory<'c, 't>(
     // The pinned GPU-to-NVVM conversion aligns the dynamic base to 16 bytes. Compute the correction once for stricter
     // TMA and matrix alignments. All view offsets are relative to this aligned origin.
     let index = mlir_context.index_type();
+    let alignment = shared_memory.alignment;
     let padding = if alignment > 16 {
         let address = append(block, memref::extract_aligned_pointer_as_index(base, location)?)?;
         let zero = append(block, arith::constant(mlir_context.integer_attribute(index, 0), location)?)?;

@@ -163,7 +163,7 @@ impl KernelTarget for Target {
                 });
             }
 
-            // CUDA guarantees the static budget even when PJRT omits the device's opt-in limit.
+            // Use the default per-block limit when PJRT omits the device's opt-in capacity.
             let available = match device.attributes().get("shared_memory_per_block_optin") {
                 Some(PjrtValue::I64(bytes)) if *bytes > 0 => *bytes as usize,
                 _ => DEFAULT_SHARED_MEMORY_BYTES,

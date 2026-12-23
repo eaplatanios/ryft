@@ -659,41 +659,53 @@ impl Plan {
 }
 
 impl SharedMemory {
-    /// Places stricter alignments first so that leading padding is paid only once. Offsets stay in buffer order.
+    /// Places stricter alignments first and keeps the offsets in buffer order.
     pub(super) fn new(buffers: Vec<(ArrayType, usize)>, maximum: usize) -> Result<Self, Error> {
         const ALIGNMENTS: [usize; 3] = [256, 128, 16];
-        if buffers.iter().any(|(_, alignment)| !ALIGNMENTS.contains(alignment)) {
-            return Err(Error::Invalid { message: "shared memory alignment must be 16, 128, or 256 bytes".to_owned() });
+
+        let mut alignment = 16;
+        for &(_, requested) in &buffers {
+            if !ALIGNMENTS.contains(&requested) {
+                return Err(Error::Invalid {
+                    message: "shared memory alignment must be 16, 128, or 256 bytes".to_owned(),
+                });
+            }
+            alignment = alignment.max(requested);
         }
 
+        // The dynamic base is at least 16-byte aligned. Reserve the correction once, outside the view offsets.
+        let padding = alignment - 16;
         let mut offsets = vec![0; buffers.len()];
-        let mut required = 0usize;
-        let mut base_alignment = 16;
-        for alignment in ALIGNMENTS {
-            for (index, (r#type, requested)) in buffers.iter().enumerate() {
-                if *requested != alignment {
-                    continue;
-                }
+        let mut place = |end: usize, index: usize| {
+            let (r#type, requested) = &buffers[index];
+            let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
+            let offset = end
+                .checked_next_multiple_of(*requested)
+                .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
+            offsets[index] = offset;
+            offset.checked_add(bytes).ok_or(Error::SharedMemory { required: usize::MAX, maximum })
+        };
 
-                base_alignment = base_alignment.max(alignment);
-                let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
-                let offset = required
-                    .checked_next_multiple_of(alignment)
-                    .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
-                offsets[index] = offset;
-                required = offset.checked_add(bytes).ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
+        let mut end = 0;
+        for priority in ALIGNMENTS {
+            for (index, &(_, requested)) in buffers.iter().enumerate() {
+                if requested == priority {
+                    end = place(end, index)?;
+                }
             }
         }
 
-        // The dynamic shared memory base is already aligned to 16 bytes.
-        required = required
-            .checked_add(base_alignment - 16)
-            .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
+        // A barrier between two TMA destinations can occupy an alignment gap in declaration order.
+        if alignment > 16 && end > maximum.saturating_sub(padding) {
+            end = end.min((0..buffers.len()).try_fold(0, place)?);
+        }
+
+        let required = end.checked_add(padding).ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
         if required > maximum {
             return Err(Error::SharedMemory { required, maximum });
         }
 
-        Ok(Self { buffers, offsets, bytes: required })
+        Ok(Self { buffers, offsets, alignment, bytes: required })
     }
 }
 
@@ -2929,6 +2941,25 @@ mod tests {
         // and its scalar representation stay in registers.
         assert_eq!(drains, [true, true, false, false]);
         assert_eq!(plan.shared_memory.bytes, 4);
+    }
+
+    #[test]
+    fn test_shared_memory_new() {
+        // Two complete TMA copies fit under 48 KiB only if the first barrier occupies the gap before the second tile.
+        let barrier = ArrayType::scalar(DataType::U64);
+        let buffers = vec![
+            (ArrayType::new_static(DataType::F32, [4]), 128),
+            (barrier.clone(), 16),
+            (ArrayType::new_static(DataType::F32, [191, 64]), 128),
+            (barrier, 16),
+        ];
+        let layout = SharedMemory::new(buffers, DEFAULT_SHARED_MEMORY_BYTES).unwrap();
+        assert_eq!(layout.bytes, 49_144);
+        assert_eq!(layout.offsets, [0, 16, 128, 49_024]);
+        assert!(matches!(
+            SharedMemory::new(layout.buffers, 49_143),
+            Err(Error::SharedMemory { required: 49_144, maximum: 49_143 }),
+        ));
     }
 
     #[test]
