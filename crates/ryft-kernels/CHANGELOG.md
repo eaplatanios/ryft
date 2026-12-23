@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - `KernelContextExtension::while_loop` now takes `pipeline_stages` after the bound. Pass `None` to inherit the
   kernel schedule or `Some(stages)` to override it for this loop. Compiler reports identify ignored hints.
+- `KernelContextExtension::tile_pipeline` now takes `stages` after the tile bound. Pass `None` for the default of
+  two stages or `Some(n)` to choose a positive stage count.
 - Kernel sources now use version 2 to record loop pipeline hints. Version 1 JSON sources remain readable.
   The semantic key stays at version 1.
 - Artifact caches must account for `KernelDefinition::loop_pipeline_stages` alongside the semantic key and

@@ -6169,6 +6169,7 @@ mod tests {
                 };
                 let outputs = context.while_loop(
                     2,
+                    None,
                     vec![input, index],
                     |condition, state| {
                         let end = condition.lift(ArrayIrValue::Array(Array::scalar(end)?))?;

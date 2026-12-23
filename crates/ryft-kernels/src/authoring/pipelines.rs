@@ -370,7 +370,7 @@ mod tests {
             let output = ReferenceView::new(references[1].clone())?;
             references[0]
                 .context()
-                .tile_pipeline(&references[0], 3, |index, tile| output.clone().index(0, index)?.write(&tile))
+                .tile_pipeline(&references[0], 3, None, |index, tile| output.clone().index(0, index)?.write(&tile))
         })
         .unwrap();
 
@@ -412,17 +412,17 @@ mod tests {
         let consume = |_, _| panic!("invalid or empty pipeline reached the consumer");
         with_kernel_unroll_budget(|| {
             assert_eq!(
-                context.tile_pipeline(&scalar, 2, consume),
+                context.tile_pipeline(&scalar, 2, None, consume),
                 Err(ProgramError::Type(TypeError::invalid("kernel tile pipelines require a leading tile axis"))),
             );
             assert_eq!(
-                context.tile_pipeline(&selected, 3, consume),
+                context.tile_pipeline(&selected, 3, None, consume),
                 Err(ProgramError::Type(TypeError::invalid("kernel tile pipelines require a static source view"))),
             );
 
-            context.tile_pipeline(&input(&[0, 3]), 0, consume).unwrap();
+            context.tile_pipeline(&input(&[0, 3]), 0, None, consume).unwrap();
             assert_eq!(
-                context.tile_pipeline_with_stages(&rows, 2, 0, consume),
+                context.tile_pipeline(&rows, 2, Some(0), consume),
                 Err(ProgramError::Type(TypeError::invalid("kernel tile pipelines require a positive stage count"))),
             );
 
@@ -446,7 +446,7 @@ mod tests {
             // One enclosing unrolled iteration leaves fewer than 1,024 slots. Fail before the first allocation.
             kernel_unroll_iteration().unwrap();
             assert_eq!(
-                context.tile_pipeline(&input(&[1024]), 1024, consume),
+                context.tile_pipeline(&input(&[1024]), 1024, None, consume),
                 Err(ProgramError::Type(TypeError::invalid(
                     "kernel definition exceeds the limit of `1024` unrolled iterations",
                 ))),
@@ -468,9 +468,9 @@ mod tests {
             KernelDefinition::trace(operation.clone(), |(references, _)| {
                 let source = &references[0];
                 let alias = ReferenceView::new(source.clone())?;
-                source
-                    .context()
-                    .tile_pipeline(source, 3, |index, tile| alias.clone().index(0, (index + offset) % 3)?.write(&tile))
+                source.context().tile_pipeline(source, 3, None, |index, tile| {
+                    alias.clone().index(0, (index + offset) % 3)?.write(&tile)
+                })
             })
             .unwrap()
         };

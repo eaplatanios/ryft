@@ -288,13 +288,14 @@ impl KernelCodeGenerator {
         scope.merge_assignments(&body_scope, None);
         let provenance = self.generate_provenance_scope(loop_expression.span(), scope);
 
-        let (operation, arguments) = if grouped {
-            let stages = stages.unwrap_or_else(|| quote!(2));
-            (quote!(tile_pipeline_group), quote!(#bound, #stages))
-        } else if let Some(stages) = stages {
-            (quote!(tile_pipeline_with_stages), quote!(#bound, #stages))
+        let (operation, stages) = if grouped {
+            (quote!(tile_pipeline_group), stages.unwrap_or_else(|| quote!(2)))
         } else {
-            (quote!(tile_pipeline), bound)
+            let stages = match stages {
+                Some(stages) => quote!(::core::option::Option::Some(#stages)),
+                None => quote!(::core::option::Option::None),
+            };
+            (quote!(tile_pipeline), stages)
         };
 
         Ok(quote! {
@@ -302,7 +303,8 @@ impl KernelCodeGenerator {
                 #kernels::KernelContextExtension::#operation(
                     &__kernel_context,
                     #source,
-                    #arguments,
+                    #bound,
+                    #stages,
                     |#index, #bindings| {
                         let _ = #index;
                         #(let _ = &#tiles;)*
@@ -682,9 +684,9 @@ mod tests {
     fn test_kernel_code_generator_generate_tile_pipeline() {
         let generator = generator();
         let provenance = provenance();
-        for (options, operation, arguments) in [
-            (quote!(8), quote!(tile_pipeline), quote!(8)),
-            (quote!(8, stages = N), quote!(tile_pipeline_with_stages), quote!(8, N)),
+        for (options, stages) in [
+            (quote!(8), quote!(::core::option::Option::None)),
+            (quote!(8, stages = N), quote!(::core::option::Option::Some(N))),
         ] {
             let statement = parse_quote! {
                 #[pipeline(#options)]
@@ -694,10 +696,11 @@ mod tests {
                 generator.generate_statement(&statement, &mut scope()).unwrap().to_string(),
                 quote! {
                     __kernel_context.invoke_with_provenance_scope(#provenance, || {
-                        kernels::KernelContextExtension::#operation(
+                        kernels::KernelContextExtension::tile_pipeline(
                             &__kernel_context,
                             &(left),
-                            #arguments,
+                            8,
+                            #stages,
                             |row, tile| {
                                 let _ = row;
                                 let _ = &tile;

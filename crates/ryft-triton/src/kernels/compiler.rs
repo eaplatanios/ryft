@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, EffectClass, Typed};
 use ryft_kernels::{
     KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration,
-    KernelCompilerReport, KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
+    KernelCompilerReport, KernelInstructionLocation, KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_mlir::{Context, StringRef};
 use ryft_xla_sys::JAX_COMMIT;
@@ -304,6 +304,16 @@ impl KernelCompilerConfiguration for Compiler {
         configuration["maximum_scratch_bytes"] = Value::Null;
         configuration["limits"]["maximum_instructions"] = Value::Null;
         configuration["limits"]["maximum_tile_elements"] = Value::Null;
+
+        // An explicit stage count can enable pipelining of non-dot loads even when it equals the kernel default.
+        for (name, decision) in report.settings() {
+            if name.starts_with("pipeline_stages[")
+                && let KernelSetting::Applied(stages) = decision
+            {
+                configuration[name] = Value::String(stages.clone());
+            }
+        }
+
         serde_json::to_vec(&configuration).map_err(Error::from).map_err(KernelCompilationError::from)
     }
 }
@@ -330,9 +340,26 @@ impl KernelCompiler for Compiler {
             effective = effective.with_pipeline_stages(stages);
         }
 
+        let mut overrides = Vec::new();
         let mut report = KernelCompilerReport::new(*schedule, effective)
             .with_setting("warp_count", KernelSetting::Applied(options.warp_count().to_string()))
             .with_dense_body(kernel, |id, operation| match operation {
+                KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
+                    let stages = operation.pipeline_stages()?;
+                    kernel.loop_bounds(id)?;
+                    let instruction = kernel.definition().body().instruction(id).unwrap();
+                    let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
+                    let requested = format!("tt.num_stages = {stages} at {location}");
+                    if stages.get() > 8 {
+                        return Some(KernelSetting::Rejected {
+                            requested,
+                            reason: "Triton supports at most eight pipeline stages".into(),
+                        });
+                    }
+
+                    overrides.push((id, stages));
+                    Some(KernelSetting::Applied(requested))
+                }
                 KernelOperation::AsyncCopy(_) => Some(KernelSetting::Emulated {
                     requested: "async copy".into(),
                     effective: "private snapshot published at wait".into(),
@@ -358,6 +385,13 @@ impl KernelCompiler for Compiler {
                 }
                 _ => None,
             });
+
+        for (id, stages) in overrides {
+            report = report.with_setting(
+                format!("pipeline_stages[{},{}]", id.region().index(), id.index()),
+                KernelSetting::Applied(stages.to_string()),
+            );
+        }
 
         if stages.get() > 8 {
             report = report.with_setting(
@@ -1238,6 +1272,68 @@ mod tests {
         assert_eq!(compiler.configuration_key(&target, &options, &schedule).unwrap(), artifact);
         assert_eq!(key, code);
         assert_eq!(report.tuning_key(key), Some(tuning));
+    }
+
+    #[test]
+    fn test_compiler_report_loop_pipeline_stages() {
+        // The second loop takes a non-unit step and must keep its original predicate.
+        #[kernel(crate = "ryft_kernels")]
+        fn count<const STAGES: usize, const OTHER: usize>(
+            #[input(data_type = U32, rank = 0)] length: &Array,
+            #[output(data_type = U32, shape = [])] output: &mut Array,
+        ) {
+            let limit = length.load();
+            let mut i = 0u32;
+            #[bound(7)]
+            #[pipeline(stages = STAGES)]
+            while i < limit {
+                i += 1u32;
+            }
+
+            let mut j = 0u32;
+            #[bound(7)]
+            #[pipeline(stages = OTHER)]
+            while j < limit {
+                j += 2u32;
+            }
+
+            output.store(i + j);
+        }
+
+        let compiler = Compiler { configuration: Configuration::Linked(versions()), cancellation: Arc::default() };
+        let target = Target::Cuda { major: 12, minor: 1 };
+        let options = Options::default();
+        let report = |definition: &KernelDefinition| {
+            let kernel = definition.verify().unwrap();
+            compiler.report(&kernel, &target, &options, &KernelSchedule::new())
+        };
+
+        let scalar = ArrayType::scalar(DataType::U32);
+        let definition = count::definition::<2, 3>(&scalar).unwrap();
+        let decisions = report(&definition);
+        assert!(decisions.settings().values().any(|setting| {
+            matches!(setting, KernelSetting::Applied(value) if value.starts_with("tt.num_stages = 2 at "))
+        }));
+        assert!(decisions.settings().values().any(|setting| {
+            matches!(setting, KernelSetting::Ignored(value) if value.starts_with("3 pipeline stages at "))
+        }));
+
+        let invalid = count::definition::<9, 1>(&scalar).unwrap();
+        assert!(report(&invalid).settings().values().any(|setting| {
+            matches!(setting, KernelSetting::Rejected { requested, .. } if requested.starts_with("tt.num_stages = 9 at "))
+        }));
+        let kernel = invalid.verify().unwrap();
+        let error = compiler.admit(&kernel, &target, &options, &KernelSchedule::new()).unwrap_err();
+        assert!(error.to_string().contains("Triton supports at most eight pipeline stages"));
+
+        #[cfg(feature = "cuda")]
+        {
+            let key = |report| compiler.code_generation_key(&target, &options, &report).unwrap();
+            let other = count::definition::<2, 1>(&scalar).unwrap();
+            let changed = count::definition::<3, 2>(&scalar).unwrap();
+            assert_eq!(key(decisions.clone()), key(report(&other)));
+            assert_ne!(key(decisions), key(report(&changed)));
+        }
     }
 
     #[test]
