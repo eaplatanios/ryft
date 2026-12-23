@@ -5,7 +5,9 @@ use quote::{ToTokens, format_ident, quote};
 
 use crate::helpers::idents::same_name;
 
-use super::{GridExtent, KernelCodeGenerator, Peer, Scope, ShapeAnnotation, identifier, is_reserved, unparen};
+use super::{
+    GridExtent, KernelCodeGenerator, Peer, Scope, ShapeAnnotation, ValueKind, identifier, is_reserved, unparen,
+};
 
 /// Determines which operations and input shapes are available in a static expression.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -15,6 +17,9 @@ enum Metadata {
 
     /// An integer expression for a size, axis, index, or bound.
     Size,
+
+    /// An integer expression for a constant dimension, whose literals can have any integer suffix.
+    Dimension,
 
     /// The number of participating devices. This count must be known before computing the shape of a gathered input.
     PeerRanks,
@@ -111,6 +116,12 @@ impl KernelCodeGenerator {
         self.generate_metadata(expression, scope, Metadata::Size)
     }
 
+    /// Generates the checked `usize` value of a constant dimension. [`Scope::static_dependency`] determines which
+    /// expressions qualify.
+    pub(super) fn generate_static_dimension(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<TokenStream> {
+        self.generate_metadata(unparen(expression), Some(scope), Metadata::Dimension)
+    }
+
     /// Generates the number of participating devices before the gathered input has a shape.
     pub(super) fn generate_peer_ranks(&self, expression: &syn::Expr) -> syn::Result<TokenStream> {
         self.generate_metadata(expression, None, Metadata::PeerRanks)
@@ -128,6 +139,10 @@ impl KernelCodeGenerator {
         let Self { kernels, core, .. } = self;
         let generate = |input| self.generate_metadata(input, scope, metadata);
         match expression {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(literal), .. }) if metadata == Metadata::Dimension => {
+                let value = parse_integer(literal)?;
+                Ok(quote!(#value))
+            }
             syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(literal), .. }) => {
                 validate_integer(literal)?;
                 Ok(quote!(#literal))
@@ -152,7 +167,7 @@ impl KernelCodeGenerator {
                     }
 
                     if self.parameters.iter().any(|parameter| same_name(&parameter.name, name))
-                        || self.inline.iter().flatten().any(|input| same_name(input, name))
+                        || self.inline.iter().flatten().any(|input| same_name(&input.name, name))
                     {
                         return Err(syn::Error::new_spanned(
                             name,
@@ -297,7 +312,12 @@ impl KernelCodeGenerator {
             }
             let ShapeAnnotation::Rank(rank) = argument.shape else { unreachable!() };
             Some(rank)
-        } else if self.inline.iter().flatten().any(|input| same_name(input, &name)) {
+        } else if self
+            .inline
+            .iter()
+            .flatten()
+            .any(|input| input.kind != ValueKind::Dimension && same_name(&input.name, &name))
+        {
             None
         } else {
             return Err(syn::Error::new_spanned(&call.receiver, "unknown shape metadata input"));
@@ -448,6 +468,52 @@ impl KernelCodeGenerator {
     }
 }
 
+/// What the value of a static expression in a kernel body depends on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum StaticDependency {
+    /// Integer literals only. Such an expression is also valid array arithmetic.
+    Literals,
+
+    /// At least one constant, input shape or unrolled index, which array arithmetic does not accept.
+    Metadata,
+}
+
+impl Scope {
+    /// Returns what a static expression depends on, or [`None`] if tracing cannot evaluate `expression`. A staged
+    /// binding or view hides a constant with the same name. An unknown name counts as a constant because only Rust can
+    /// resolve it.
+    pub(super) fn static_dependency(&self, expression: &syn::Expr) -> Option<StaticDependency> {
+        match unparen(expression) {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_), .. }) => Some(StaticDependency::Literals),
+            syn::Expr::Path(syn::ExprPath { qself: None, path, .. }) => path
+                .get_ident()
+                .is_none_or(|name| !self.contains_staged(name) && !is_reserved(name))
+                .then_some(StaticDependency::Metadata),
+            syn::Expr::Index(_) => Some(StaticDependency::Metadata),
+            syn::Expr::Binary(binary)
+                if matches!(
+                    binary.op,
+                    syn::BinOp::Add(_)
+                        | syn::BinOp::Sub(_)
+                        | syn::BinOp::Mul(_)
+                        | syn::BinOp::Div(_)
+                        | syn::BinOp::Rem(_)
+                ) =>
+            {
+                Some(self.static_dependency(&binary.left)?.max(self.static_dependency(&binary.right)?))
+            }
+            syn::Expr::MethodCall(call)
+                if ["div_ceil", "min", "max", "saturating_sub"].iter().any(|method| call.method == method)
+                    && call.args.len() == 1
+                    && call.turbofish.is_none() =>
+            {
+                Some(self.static_dependency(&call.receiver)?.max(self.static_dependency(&call.args[0])?))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Returns the literal inside any parentheses and forwarded groups, excluding negative and computed values.
 pub(super) fn integer_literal(expression: &syn::Expr) -> Option<&syn::LitInt> {
     match unparen(expression) {
@@ -478,7 +544,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use syn::parse_quote;
 
-    use crate::kernels::tests::{generator, input_extent, invisible_group, mapped_generator, scope};
+    use crate::kernels::tests::{generator, input_extent, invisible_group, mapped_generator, mapped_scope, scope};
 
     use super::*;
 
@@ -781,6 +847,20 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_code_generator_generate_static_dimension() {
+        let generator = generator();
+        let generate =
+            |expression| generator.generate_static_dimension(&expression, &scope()).map(|value| value.to_string());
+        assert_eq!(generate(parse_quote!((0x1_0u8))).unwrap(), quote!(16usize).to_string());
+        assert_eq!(generate(parse_quote!(WIDTH)).unwrap(), quote!(WIDTH).to_string());
+        assert_eq!(
+            generate(parse_quote!(WIDTH - 2i32)).unwrap(),
+            generator.generate_size(&parse_quote!(WIDTH - 2usize), Some(&scope())).unwrap().to_string(),
+        );
+        assert_eq!(generate(parse_quote!(1typo)).unwrap_err().to_string(), "invalid kernel integer suffix `typo`");
+    }
+
+    #[test]
     fn test_kernel_code_generator_metadata_grammar() {
         let generator = generator();
         let scope = scope();
@@ -844,6 +924,49 @@ mod tests {
             axis(parse_quote!(-LAST)).unwrap_err(),
             "kernel `argmax` requires an integer literal or a const parameter"
         );
+    }
+
+    #[test]
+    fn test_scope_static_dependency() {
+        let mut scope = mapped_scope();
+        scope.static_indices.push(format_ident!("window"));
+
+        for expression in [parse_quote!(3), parse_quote!((0u32)), parse_quote!(1 + 2u8 * 3), parse_quote!(5.min(2))] {
+            assert_eq!(scope.static_dependency(&expression), Some(StaticDependency::Literals));
+        }
+
+        for expression in [
+            parse_quote!(N),
+            parse_quote!(self::N),
+            parse_quote!(window),
+            parse_quote!(window * 4 + 1),
+            parse_quote!(left.shape()[0].div_ceil(8) / N % 2 - 1),
+            parse_quote!(8.saturating_sub(N.max(window))),
+        ] {
+            assert_eq!(scope.static_dependency(&expression), Some(StaticDependency::Metadata));
+        }
+
+        for expression in [
+            parse_quote!(i),
+            parse_quote!(offset),
+            parse_quote!(N + i),
+            parse_quote!(-1),
+            parse_quote!(1.5),
+            parse_quote!(N as i32),
+            parse_quote!(N == 1),
+            parse_quote!(N.pow(2)),
+            parse_quote!(helper(N)),
+            parse_quote!(__kernel_context),
+        ] {
+            assert_eq!(scope.static_dependency(&expression), None);
+        }
+
+        // The view hides the unqualified constant even in a larger expression.
+        mapped_generator()
+            .generate_statement(&parse_quote!(let N = left.tiles([1, 1]);), &mut scope)
+            .unwrap();
+        assert_eq!(scope.static_dependency(&parse_quote!(N + 1)), None);
+        assert_eq!(scope.static_dependency(&parse_quote!(self::N + 1)), Some(StaticDependency::Metadata));
     }
 
     #[test]

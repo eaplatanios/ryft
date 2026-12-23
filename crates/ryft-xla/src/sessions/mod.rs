@@ -9543,13 +9543,13 @@ pub(crate) mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let requirements = [RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET)];
         let session = Session::builder().client(client).build()?;
-        let mut resources = session.runtimes().prepare(&requirements, &mesh, None)?;
+        let mut resources = session.runtimes().prepare(&requirements, &mesh, &[])?;
         let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_none());
         assert_eq!(options, Vec::new());
         assert!(retained.is_none());
         let session = Session::builder().client(client).print_sink(PrintCapture::new()).build()?;
-        let mut resources = session.runtimes().prepare(&requirements, &mesh, None)?;
+        let mut resources = session.runtimes().prepare(&requirements, &mesh, &[])?;
         let (context, options, _) = resources.take_for_submission();
         assert!(context.is_some());
         assert_eq!(options.len(), 1);
@@ -9567,7 +9567,7 @@ pub(crate) mod tests {
             .runtime_extensions(RuntimeExtensions::empty())
             .print_sink(PrintCapture::new())
             .build()?;
-        let mut resources = session.runtimes().prepare(&requirements, &mesh, None)?;
+        let mut resources = session.runtimes().prepare(&requirements, &mesh, &[])?;
         let (context, _, _) = resources.take_for_submission();
         assert!(context.is_some());
         Ok(())

@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added support for `tiles.load([indices])` without `pad` in `#[kernel]` when every index selects a complete tile.
+- Kernel dimensions now support arithmetic with constants, const parameters, array extents and unrolled indices, as in
+  `group * N + window`. Tracing reports negative or overflowing static expressions.
+- Specialized branches and unrolled iterations can now update dimensions in the enclosing scope.
+- Rust helpers and inline kernels now accept and return dimensions. Use `let tile: Dimension = value;` to declare the
+  result of a helper or a static expression as a dimension.
+
+### Changed
+
+- Static tile indices such as `tiles.load([0, N])` now stage constant dimensions instead of scalar arrays, so compilers
+  can prove that they select complete tiles. This changes the semantic keys of kernels with literal tile indices.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

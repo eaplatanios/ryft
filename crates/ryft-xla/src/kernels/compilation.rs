@@ -486,7 +486,8 @@ impl Session {
         let binding = options
             .kernel_compiler_binding()
             .or_else(|| self.compilation_options().kernel_compiler_binding())
-            .ok_or_else(|| CompiledKernelError::Invalid { message: "a compiler binding is required".to_owned() })?;
+            .ok_or_else(|| CompiledKernelError::Invalid { message: "a compiler binding is required".to_owned() })?
+            .for_kernel(definition);
         let configuration = binding.configuration().to_vec();
         let compiler_report = binding.report(definition)?;
 
@@ -579,10 +580,11 @@ impl Session {
     /// For serialized native kernels, the session must explicitly install the platform provider after establishing
     /// trust in the producer. Neither a checksum nor a matching binding authorizes execution.
     ///
-    /// This session checks the configuration of `binding` and the live environment before restoring the executable.
-    /// It uses `binding` only for identity and never invokes its compiler. XLA validates its build identity, flags,
-    /// platform, and executable ABI. The restored executable must match the kernel's stateless signature and the
-    /// devices of `mesh` in order. Each device must receive each input it reads in full, including over auto mesh axes.
+    /// This session checks the configuration that `binding` selects for the kernel and the live environment before
+    /// restoring the executable. Assignments for other kernels can differ. Loading never invokes the compiler. XLA
+    /// validates its build identity, flags, platform, and executable ABI. The restored executable must match the
+    /// kernel's stateless signature and the devices of `mesh` in order. Each device must receive each input it reads in
+    /// full, including over auto mesh axes.
     ///
     /// # Errors
     ///
@@ -596,6 +598,7 @@ impl Session {
         binding: &KernelCompilerBinding,
         mesh: &DeviceMesh,
     ) -> Result<LoadedKernel, CompiledKernelError> {
+        let binding = binding.for_kernel(&kernel.definition);
         if binding.configuration() != kernel.manifest.configuration {
             return Err(CompiledKernelError::Invalid { message: "compiler binding configuration mismatch".to_owned() });
         }
@@ -1570,30 +1573,27 @@ pub(super) mod tests {
         let vector = ArrayType::new_static(DataType::F32, [2]);
         let add_one_definition = add_one_definition();
         let add_one_binding = cpu_binding(b"cpu-kernel-compiler", ADD_ONE_CUSTOM_CALL_TARGET, 16);
-        let inherited_session = Session::builder()
+        let bindings = binding(1).with_kernel(&add_one_definition, add_one_binding.clone()).unwrap();
+        let session = Session::builder()
             .client(client)
-            .compilation_options(SessionCompilationOptions::new().with_kernel_compiler_binding(add_one_binding.clone()))
+            .compilation_options(SessionCompilationOptions::new().with_kernel_compiler_binding(bindings.clone()))
             .build()
             .unwrap()
             .with_device_mesh(mesh.clone());
-        let inherited_kernel = inherited_session
-            .compile_kernel(&add_one_definition, CompilationOptions::new(mesh.clone()), 16)
-            .unwrap();
+
+        let kernel = session.compile_kernel(&add_one_definition, CompilationOptions::new(mesh.clone()), 16).unwrap();
         assert_eq!(
-            inherited_kernel.report().configuration_digest(),
+            kernel.report().configuration_digest(),
             hex::encode(Sha256::digest(add_one_binding.configuration())),
         );
-        let inherited_loaded = inherited_session.load_kernel(&inherited_kernel, &add_one_binding, &mesh).unwrap();
-        let inherited_input = Array::from_host_buffer(
-            &inherited_session,
-            vector,
-            mesh,
-            None,
-            [5.0f32, 6.0].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let inherited_outputs = inherited_loaded.execute(vec![inherited_input]).unwrap();
-        assert_eq!(inherited_outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![6.0f32, 7.0]);
+
+        // Assigning another kernel does not change the executable's identity.
+        let changed = bindings.with_kernel(&definition(), binding(2)).unwrap();
+        let loaded = session.load_kernel(&kernel, &changed, &mesh).unwrap();
+        let input_bytes = [5.0f32, 6.0].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+        let input = Array::from_host_buffer(&session, vector, mesh, None, input_bytes).unwrap();
+        let outputs = loaded.execute(vec![input]).unwrap();
+        assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![6.0f32, 7.0]);
     }
 
     #[test]

@@ -148,11 +148,23 @@ error: a copy token is not a kernel helper argument, complete the copy with `pen
 227 |     identity(pending);
     |              ^^^^^^^
 
-error: kernel helper argument is a dimension, cast it to a scalar array with `i as i64`
-   --> tests/kernels/error_helpers.rs:233:14
+error: kernel borrows require a parameter, scratch allocation, or view
+   --> tests/kernels/error_helpers.rs:233:15
     |
-233 |     identity(i);
-    |              ^
+233 |     identity(&i);
+    |               ^
+
+error: unknown kernel binding `WIDTH`
+   --> tests/kernels/error_helpers.rs:241:28
+    |
+241 |     output.store(((index * WIDTH) as i32).broadcast([1], []));
+    |                            ^^^^^
+
+error: kernel locals only accept the type `Dimension`
+   --> tests/kernels/error_helpers.rs:246:16
+    |
+246 |     let value: Array = identity(1);
+    |                ^^^^^
 
 error[E0425]: cannot find function `duplciate` in this scope
   --> tests/kernels/error_helpers.rs:14:18
@@ -206,17 +218,17 @@ error[E0308]: mismatched types
     | --------------------------------- arguments to this function are incorrect
 ...
 135 |     let escaped = escape(&x);
-    |                   ^^^^^^ expected `ProjectedValue<ArrayType, Tracer<_>>`, found `&KernelReference<'_, _>`
+    |                   ^^^^^^ expected `ProjectedValue<_, Tracer<_>>`, found `&KernelReference<'_, _>`
     |
-    = note: expected struct `ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>`
+    = note: expected struct `ProjectedValue<_, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>`
             found reference `&ryft_kernels::authoring::references::KernelReference<'_, TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>`
 note: function defined here
    --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
     |
-    | pub fn kernel_output<C: StagingContext<Type = ArrayIrType>>(
+    | pub fn kernel_output<T: Type, C: StagingContext<Type = ArrayIrType>>(
     |        ^^^^^^^^^^^^^
 
-error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+error[E0277]: kernel helpers can return only staged arrays and dimensions, or unit as a statement
    --> tests/kernels/error_helpers.rs:154:5
     |
 152 | #[kernel(crate = "ryft_kernels")]
@@ -225,7 +237,7 @@ error[E0277]: a kernel helper statement must return unit or one staged array ins
 154 |     duplicate(1);
     |     ^^^^^^^^^ unsatisfied trait bound
     |
-    = note: destructure multiple results explicitly, using `_` for discarded array results
+    = note: wrap the result in `Result` and destructure tuples explicitly, using `_` for discarded results
 help: the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `(ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>, ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>)`
       but it is implemented for `()`
    --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
@@ -234,7 +246,7 @@ help: the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not imple
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     = help: for that trait implementation, expected `()`, found `(ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>, ProjectedValue<ArrayType, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>)`
 
-error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+error[E0277]: kernel helpers can return only staged arrays and dimensions, or unit as a statement
    --> tests/kernels/error_helpers.rs:160:5
     |
 158 | #[kernel(crate = "ryft_kernels")]
@@ -244,7 +256,7 @@ error[E0277]: a kernel helper statement must return unit or one staged array ins
     |     ^^^^^^ unsatisfied trait bound
     |
     = help: the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `&ryft_kernels::authoring::references::KernelReference<'_, TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>`
-    = note: destructure multiple results explicitly, using `_` for discarded array results
+    = note: wrap the result in `Result` and destructure tuples explicitly, using `_` for discarded results
 help: the following other types implement trait `ryft_kernels::authoring::KernelStatementResult<C>`
    --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
     |
@@ -253,8 +265,11 @@ help: the following other types implement trait `ryft_kernels::authoring::Kernel
 ...
     | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<ArrayType, Tracer<C>> {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<ArrayType, Tracer<C>>`
+...
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<DimensionType, Tracer<C>> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<DimensionType, Tracer<C>>`
 
-error[E0277]: a kernel helper statement must return unit or one staged array inside `Result`
+error[E0277]: kernel helpers can return only staged arrays and dimensions, or unit as a statement
    --> tests/kernels/error_helpers.rs:170:5
     |
 168 | #[kernel(crate = "ryft_kernels")]
@@ -263,7 +278,7 @@ error[E0277]: a kernel helper statement must return unit or one staged array ins
 170 |     host_number(1);
     |     ^^^^^^^^^^^ the trait `ryft_kernels::authoring::KernelStatementResult<_>` is not implemented for `i32`
     |
-    = note: destructure multiple results explicitly, using `_` for discarded array results
+    = note: wrap the result in `Result` and destructure tuples explicitly, using `_` for discarded results
 help: the following other types implement trait `ryft_kernels::authoring::KernelStatementResult<C>`
    --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
     |
@@ -272,3 +287,33 @@ help: the following other types implement trait `ryft_kernels::authoring::Kernel
 ...
     | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<ArrayType, Tracer<C>> {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<ArrayType, Tracer<C>>`
+...
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<DimensionType, Tracer<C>> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<DimensionType, Tracer<C>>`
+
+error[E0277]: kernel helpers can return only staged arrays and dimensions, or unit as a statement
+   --> tests/kernels/error_helpers.rs:258:22
+    |
+256 | #[kernel(crate = "ryft_kernels")]
+    | --------------------------------- required by a bound introduced by this call
+257 | fn discarded_reference(#[output(data_type = I32, shape = [])] output: &mut Array) {
+258 |     let (value, _) = with_reference(1);
+    |                      ^^^^^^^^^^^^^^ unsatisfied trait bound
+    |
+    = help: the trait `ryft_kernels::authoring::KernelStatementResult<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>` is not implemented for `ProjectedValue<ReferenceType<ArrayType>, Tracer<TracingContext<ArrayIrValue<ryft_core::Array>, KernelOperation<_>>>>`
+    = note: wrap the result in `Result` and destructure tuples explicitly, using `_` for discarded results
+help: the following other types implement trait `ryft_kernels::authoring::KernelStatementResult<C>`
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<ArrayType, Tracer<C>> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<ArrayType, Tracer<C>>`
+...
+    | impl<C: StagingContext<Type = ArrayIrType>> KernelStatementResult<C> for ProjectedValue<DimensionType, Tracer<C>> {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ProjectedValue<DimensionType, Tracer<C>>`
+note: required by a bound in `ryft_kernels::authoring::kernel_output`
+   --> $WORKSPACE/crates/ryft-kernels/src/authoring/mod.rs
+    |
+    | pub fn kernel_output<T: Type, C: StagingContext<Type = ArrayIrType>>(
+...
+    |     ProjectedValue<T, Tracer<C>>: KernelStatementResult<C>,
+    |                                   ^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `kernel_output`

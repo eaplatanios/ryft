@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when the mesh axes of its type split the batch evenly.
 - Added the lowering of `HermitianEigendecompositionOperation` to XLA's `Eigh` custom call, with outputs of `NaN` for
   matrices whose decomposition does not converge.
+- Added `KernelCompilerBinding::with_kernel` to assign a compiler to one kernel definition. Calls with the same semantic
+  key use the same binding. Each selected binding can reuse its own disk cache entries, and bindings with the same
+  runtime identifier share one private runtime.
 - Added the lowering of `SingularValueDecompositionOperation` to a loop of one-sided Jacobi rotations, with outputs of
   `NaN` for matrices whose decomposition does not converge.
 
@@ -23,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Persistent compilation keys now include `ryft_xla_sys::XLA_BUILD`, so executables from another native build of the
   same OpenXLA commit are not reused.
+- XLA now compiles calls with the same kernel semantic key once per program compilation. Each call keeps its own
+  placement and source locations. Staged calls without an exact key bypass both kernel caches. The compiler may still
+  require a key.
 
 ## [0.0.2] - 2026-12-21
 

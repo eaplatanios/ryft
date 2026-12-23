@@ -1,25 +1,28 @@
 //! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
-//! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. A separate device
-//! test checks two-block `MXFP8` and `NVFP4` products.
+//! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. Separate device
+//! tests check opt-in shared memory, pipelined products across loop iterations, packed attention tiles, centered
+//! projections, split output channels and two-block `MXFP8` and `NVFP4` products.
 
 use std::env;
 use std::num::NonZeroUsize;
 
 use serde_json::json;
 
+use ryft::kernels::KernelOperation::Extension;
 use ryft::kernels::{
-    Grid, KernelCallContext, KernelCallOperation, KernelCompiler, KernelDefinition, KernelOperation, KernelParameter,
-    KernelParameterAccess, KernelSchedule,
+    Grid, KernelCallContext, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
+    KernelExtension, KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
 };
+use ryft::mosaic::kernels::gpu::GpuOperation::Tmem;
 use ryft::mosaic::kernels::gpu::{
-    Compiler, GpuOperation, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator,
+    Compiler, GpuOperation, Mma, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
-use ryft::xla::KernelCompilerBinding;
+use ryft::xla::{KernelCompilerBinding, KernelExtension as XlaKernelExtension};
 use ryft::{
-    Add, Array, ArrayElement, ArrayIrType, ArrayType, Context, DataType, Dot, DotDimensionNumbers, ParameterProjection,
-    ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer, Typed, bf16, f4e2m1fn,
-    f8e4m3fn, f16, kernel,
+    Add, Array, ArrayElement, ArrayIrType, ArrayType, Compare, Context, DataType, Dot, DotDimensionNumbers,
+    ParameterProjection, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer,
+    Transpose, Typed, ValueProjection, bf16, f4e2m1fn, f8e4m3fn, f16, kernel,
 };
 
 use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
@@ -29,6 +32,9 @@ use super::qualification::Sample;
 const ROWS: usize = 128;
 const CONTRACTION: usize = 16;
 const COLUMNS: usize = 32;
+const LOOP_ITERATIONS: usize = 7;
+const TOKENS: usize = 64;
+const CELL: usize = 8;
 
 /// A projected matrix in the enclosing kernel trace.
 type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
@@ -92,6 +98,82 @@ fn series<T: ArrayElement>(
     output: &mut Array,
 ) {
     output.store(tmem_matmul_sum([&a, &c, &c, &a, &a, &c, &a], [&b, &d, &d, &b, &b, &d, &b]));
+}
+
+/// Reduce packed tiles of output gradients or values. For scores the left matrix contracts the channel axis instead,
+/// so the same packed cells describe a transposed key matrix.
+#[kernel(extension = GpuOperation)]
+fn attention_product(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] packed: &Array,
+    #[input(data_type = U32, rank = 0)] limit: &Array,
+    #[output(data_type = F32, shape = [ROWS, packed.shape()[1] / left.shape()[1]])] output: &mut Array,
+) {
+    let matrix = left.load();
+    let tiles = packed.tiles([1, packed.shape()[1]]).pad(0.0);
+    let count = limit.load();
+    let mut total = zeros::<f32>([ROWS, packed.shape()[1] / left.shape()[1]]);
+    let mut index = 0u32;
+    #[bound(LOOP_ITERATIONS)]
+    while index < count {
+        let tile = tiles
+            .load([index, 0u32])
+            .reshape([packed.shape()[1] / TOKENS / CELL, TOKENS / CELL, CELL, CELL])
+            .transpose([1, 2, 0, 3])
+            .reshape([TOKENS, packed.shape()[1] / TOKENS]);
+        #[specialize]
+        let right = if left.shape()[1] == TOKENS { tile } else { tile.transpose([1, 0]) };
+        total += matrix.dot::<f32>(right);
+        index += 1u32;
+    }
+    output.store(total);
+}
+
+/// Center each row of a projection and mask its originally non-positive entries. Load the two tiles in reverse product
+/// order so that their uses determine which tile supplies each product.
+#[kernel]
+fn centered_projection(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] projections: &Array,
+    #[input(data_type = BF16, rank = 2)] weights: &Array,
+    #[input(data_type = U32, rank = 0)] limit: &Array,
+    #[output(data_type = F32, shape = [ROWS, COLUMNS])] output: &mut Array,
+) {
+    let matrix = left.load();
+    let first = projections.tiles([1, projections.shape()[1]]).pad(0.0);
+    let second = weights.tiles([1, weights.shape()[1]]).pad(0.0);
+    let count = limit.load();
+    let mut total = full::<f32>([ROWS, COLUMNS], 3.0);
+    let mut index = 0u32;
+    #[bound(LOOP_ITERATIONS)]
+    while index < count {
+        let weight = second
+            .load([index, 0u32])
+            .reshape([COLUMNS / CELL, weights.shape()[1] / COLUMNS / CELL, CELL, CELL])
+            .transpose([1, 2, 0, 3])
+            .reshape([weights.shape()[1] / COLUMNS, COLUMNS]);
+        let projection = first
+            .load([index, 0u32])
+            .reshape([projections.shape()[1] / COLUMNS / CELL, COLUMNS / CELL, CELL, CELL])
+            .transpose([1, 2, 0, 3])
+            .reshape([COLUMNS, projections.shape()[1] / COLUMNS]);
+        let projected = matrix.dot::<f32>(projection);
+        let mean = projected.sum_keep_dims([1]) / scalar::<f32>(projections.shape()[1] / COLUMNS);
+        let centered = select(projected > 0.0, projected - mean, 0.0);
+        total = total * (mean + 1.0) + (centered as bf16).dot::<f32>(weight);
+        index += 1u32;
+    }
+    output.store(total);
+}
+
+/// Write each group of output channels directly to its final position.
+#[kernel(extension = GpuOperation)]
+fn split_product(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+) {
+    output.store(left.load().dot::<f32>(right.load()));
 }
 
 /// A prime period of 251 gives adjacent tiles distinct inputs. Every partial sum has magnitude at most 7 × 16 × 125²,
@@ -206,18 +288,19 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     }
 }
 
-/// Compile and reload one native product before checking it on successive inputs.
+/// Compile and reload a native matrix kernel before checking it on the device.
 fn compile_product(
     runner: &DeviceRunner,
     name: &str,
-    definition: &KernelDefinition<GpuOperation>,
+    definition: &KernelDefinition<impl KernelExtension + Into<XlaKernelExtension>>,
     target: Target,
+    options: Options,
     schedule: KernelSchedule,
 ) -> Program {
     let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
         Compiler,
         target,
-        Options::default(),
+        options,
         schedule,
         MosaicGpuCustomCallAdapter,
         1024,
@@ -245,7 +328,7 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
             .with_producer_warps(NonZeroUsize::new(warps).unwrap())
             .with_buffering_depth(NonZeroUsize::new(2).unwrap())
             .with_maximum_scratch_bytes(16 * 1024);
-        let program = compile_product(runner, "series", &definition, target.clone(), schedule);
+        let program = compile_product(runner, "series", &definition, target.clone(), Options::default(), schedule);
 
         for seed in [0, 1, 0] {
             let sample = sample([rows, columns], &[4, 3], seed, convert);
@@ -254,8 +337,8 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
     }
 }
 
-/// Trace the two scale copies and the product with a separate completion wait for each operation.
-fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
+/// Give each matrix kernel read-only inputs and one write-only result.
+fn product_call(sample: &Sample) -> KernelCallOperation {
     let mut parameters = sample
         .inputs()
         .iter()
@@ -265,19 +348,200 @@ fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
         .collect::<Vec<_>>();
     let output = sample.expected()[0].r#type().into_owned();
     parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
-    let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+    KernelCallOperation::new(Grid::empty(), parameters).unwrap()
+}
 
-    KernelDefinition::trace(call, |(references, _)| {
+/// Publish a product or scale copy before the next tensor memory access.
+fn issue_and_wait<C>(operation: TmemOperation, inputs: &[Tracer<C>]) -> Result<(), ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    let context = inputs[0].context();
+    let token = context.bind(Extension(Tmem(operation)), vec![], inputs)?;
+    context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
+    context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
+    Ok(())
+}
+
+/// Keep the left-hand side input and accumulator in tensor memory across a runtime number of iterations.
+fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
+    KernelDefinition::trace(product_call(sample), |(references, _)| {
+        let [left, first, second, initial, limit, output] = references.as_slice() else { unreachable!() };
+        let context = left.context();
+        let input =
+            TmemOperation::AllocateInput { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::BF16 };
+        let allocation = TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16 };
+        let operand = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
+        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+
+        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[left.read()?, operand.clone()])?;
+        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[initial.read()?, accumulator.clone()])?;
+
+        let state = vec![context.scalar::<i64>(0)?, limit.read()?, accumulator, operand, first.clone(), second.clone()];
+        let results = context.while_loop(
+            LOOP_ITERATIONS,
+            state,
+            |_, state| state[0].less_than(&state[1]),
+            |body, mut state| {
+                let [index, _, accumulator, left, first, second] = state.as_slice() else { unreachable!() };
+                let indices = [index.clone(), body.scalar::<i64>(0)?];
+                let first = body.tile_load(first, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
+                let product = TmemOperation::MmaFromTmem { accumulate: true };
+                issue_and_wait(product, &[left.clone(), first, accumulator.clone()])?;
+
+                let sum = body
+                    .bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(accumulator))?
+                    .remove(0);
+                body.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[sum.add(&sum)?, accumulator.clone()])?;
+
+                let second = body.tile_load(second, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
+                issue_and_wait(product, &[left.clone(), second, accumulator.clone()])?;
+
+                state[0] = state[0].add(&body.scalar::<i64>(1)?)?;
+                Ok(state)
+            },
+        )?;
+
+        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &results[2..3])?;
+        output.write(&result[0])?;
+        for allocation in &results[2..4] {
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], std::slice::from_ref(allocation))?;
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// Different column rotations in each iteration expose stale tiles after a slot wraps. The first product rotates by the
+/// iteration number and the second subtracts a rotation by one more column. All sums are exact integers in `F32`.
+fn loop_sample(limit: i64) -> Sample {
+    let left = (0..ROWS * COLUMNS).map(|i| bf16::from_f32((i % 251) as f32 - 125.0)).collect::<Vec<_>>();
+    let rows = LOOP_ITERATIONS * COLUMNS;
+    let mut first = vec![bf16::ZERO; rows * COLUMNS];
+    let mut second = first.clone();
+    for iteration in 0..LOOP_ITERATIONS {
+        let offset = iteration * COLUMNS * COLUMNS;
+        for column in 0..COLUMNS {
+            first[offset + (column + iteration) % COLUMNS * COLUMNS + column] = bf16::ONE;
+            second[offset + (column + iteration + 1) % COLUMNS * COLUMNS + column] = -bf16::ONE;
+        }
+    }
+
+    let initial = (1..=ROWS * COLUMNS).map(|i| i as f32).collect::<Vec<_>>();
+    let mut expected = initial.clone();
+    for iteration in 0..limit.clamp(0, LOOP_ITERATIONS as i64) as usize {
+        for (row, input) in expected.chunks_exact_mut(COLUMNS).zip(left.chunks_exact(COLUMNS)) {
+            for (column, sum) in row.iter_mut().enumerate() {
+                let index = (column + iteration) % COLUMNS;
+                *sum = 2.0 * (*sum + input[index].to_f32()) - input[(index + 1) % COLUMNS].to_f32();
+            }
+        }
+    }
+
+    let inputs = vec![
+        Array::matrix(ROWS, COLUMNS, left).unwrap(),
+        Array::matrix(rows, COLUMNS, first).unwrap(),
+        Array::matrix(rows, COLUMNS, second).unwrap(),
+        Array::matrix(ROWS, COLUMNS, initial).unwrap(),
+        Array::scalar(limit).unwrap(),
+    ];
+
+    Sample::new(inputs, vec![Array::matrix(ROWS, COLUMNS, expected).unwrap()])
+}
+
+/// Compute each product in logical matrix order before packing any tiles. A runtime limit selects a prefix of the
+/// packed rows. Without a limit the kernel reads a single ordinary matrix and splits the output channels.
+fn attention_sample([contraction, columns]: [usize; 2], limit: Option<u32>) -> Sample {
+    let tiles = if limit.is_some() { LOOP_ITERATIONS } else { 1 };
+    let width = contraction * columns;
+    let left = (0..ROWS * contraction).map(|i| (73 * i % 137) as i32 - 68).collect::<Vec<_>>();
+
+    // Vary the stride after 257 columns so even the 512-channel result has distinct columns. The largest possible
+    // partial sum is bounded by 7 × 256 × 68 × 128, below the exact integer limit of `F32`.
+    let right = (0..tiles * width)
+        .map(|i| ((131 * i + (i / columns) * (i % columns / 257)) % 257) as i32 - 128)
+        .collect::<Vec<_>>();
+    let mut expected = vec![0i32; ROWS * columns];
+    for tile in right.chunks_exact(width).take(limit.unwrap_or(1) as usize) {
+        for (row, result) in left.chunks_exact(contraction).zip(expected.chunks_exact_mut(columns)) {
+            for (&value, values) in row.iter().zip(tile.chunks_exact(columns)) {
+                for (sum, &input) in result.iter_mut().zip(values) {
+                    *sum += value * input;
+                }
+            }
+        }
+    }
+
+    let left = left.into_iter().map(|value| bf16::from_f32(value as f32)).collect();
+    let mut inputs = vec![Array::matrix(ROWS, contraction, left).unwrap()];
+    if let Some(limit) = limit {
+        // Store eight channels of every token before moving to the next eight channels. Keys have tokens on the column
+        // axis of the logical right matrix.
+        let mut packed = Vec::with_capacity(right.len());
+        for tile in right.chunks_exact(width) {
+            for group in (0..width / TOKENS).step_by(CELL) {
+                for token in 0..TOKENS {
+                    for channel in group..group + CELL {
+                        let index =
+                            if contraction == TOKENS { token * columns + channel } else { channel * columns + token };
+                        packed.push(bf16::from_f32(tile[index] as f32));
+                    }
+                }
+            }
+        }
+        inputs.push(Array::matrix(tiles, width, packed).unwrap());
+        inputs.push(Array::scalar(limit).unwrap());
+    } else {
+        let right = right.into_iter().map(|value| bf16::from_f32(value as f32)).collect();
+        inputs.push(Array::matrix(contraction, columns, right).unwrap());
+    }
+
+    let expected = Array::matrix(ROWS, columns, expected.into_iter().map(|value| value as f32).collect()).unwrap();
+    Sample::new(inputs, vec![expected])
+}
+
+/// Both right-hand side inputs use packed eight-by-eight cells. For repeated products each group of eight projection
+/// columns has four ones, so the row scales are 0.5, 1 or 1.5 and every accumulation is exact in `F32`.
+fn projection_sample(definition: &KernelDefinition, width: usize, limit: u32) -> Sample {
+    let size = COLUMNS * width;
+    let mut left = (0..ROWS * COLUMNS).map(|index| bf16::from_f32((index % 3) as f32 - 1.0)).collect::<Vec<_>>();
+    left[COLUMNS..2 * COLUMNS].fill(bf16::ZERO);
+    let mut projections = (0..LOOP_ITERATIONS * size)
+        .map(|index| {
+            let shift = index / CELL + index / (CELL * COLUMNS) + index / size;
+            if (index + shift) % CELL < CELL / 2 { bf16::ONE } else { bf16::ZERO }
+        })
+        .collect::<Vec<_>>();
+    let mut weights = (0..LOOP_ITERATIONS * size)
+        .map(|index| bf16::from_f32((index % 5) as f32 - 2.0))
+        .collect::<Vec<_>>();
+
+    // The first projected row sums to one in source order. Read only its fifth entry so that a reassociated sum changes
+    // both the scale of the non-zero seed and the centered value.
+    if limit == 1 {
+        left[0] = bf16::ONE;
+        projections[..size].fill(bf16::ZERO);
+        projections[0] = bf16::from_f32(16_777_216.0);
+        projections[2] = -projections[0];
+        projections[4] = bf16::ONE;
+        weights[..size].fill(bf16::ZERO);
+        weights[4 * CELL] = bf16::ONE;
+    }
+
+    let inputs = vec![
+        Array::matrix(ROWS, COLUMNS, left).unwrap(),
+        Array::matrix(LOOP_ITERATIONS, size, projections).unwrap(),
+        Array::matrix(LOOP_ITERATIONS, size, weights).unwrap(),
+        Array::scalar(limit).unwrap(),
+    ];
+    let expected = definition.interpret(inputs.clone(), 1).unwrap();
+    Sample::new(inputs, expected)
+}
+
+/// Trace the two scale copies and the product with a separate completion wait for each operation.
+fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
+    KernelDefinition::trace(product_call(sample), |(references, _)| {
         let context = references[0].context();
-        let bind = |operation, inputs: &[_]| {
-            context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation)), vec![], inputs)
-        };
-        let complete = |operation, inputs: &[_]| -> Result<(), ProgramError> {
-            let token = bind(operation, inputs)?.remove(0);
-            bind(TmemOperation::Commit, std::slice::from_ref(&token))?;
-            bind(TmemOperation::Wait, &[token])?;
-            Ok(())
-        };
 
         let mut operands = vec![references[0].read()?, references[1].read()?];
         let scale_type = sample.inputs()[2].r#type();
@@ -286,24 +550,24 @@ fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
         for (index, rows) in [(2, 2 * ROWS), (3, COLUMNS)] {
             let source = references[index].read()?;
             let allocation = TmemOperation::AllocateScales { rows: rows as u16, blocks, data_type };
-            let scales = bind(allocation, &[])?.remove(0);
-            complete(TmemOperation::CopyScales, &[source, scales.clone()])?;
+            let scales = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+            issue_and_wait(TmemOperation::CopyScales, &[source, scales.clone()])?;
             operands.push(scales);
         }
 
         let allocation = TmemOperation::Allocate { rows: (2 * ROWS) as u16, columns: COLUMNS as u16 };
-        operands.push(bind(allocation, &[])?.remove(0));
+        operands.push(context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0));
         let product = if data_type == DataType::F8E4M3FN {
             TmemOperation::MmaNvfp4 { accumulate: false }
         } else {
             TmemOperation::MmaBlockScaled { accumulate: false }
         };
-        complete(product, &operands)?;
+        issue_and_wait(product, &operands)?;
 
-        let result = bind(TmemOperation::Load, &operands[4..])?.remove(0);
+        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], &operands[4..])?.remove(0);
         references[4].write(&result)?;
         for allocation in &operands[2..] {
-            bind(TmemOperation::Release, std::slice::from_ref(allocation))?;
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], std::slice::from_ref(allocation))?;
         }
         Ok(())
     })
@@ -381,15 +645,199 @@ fn scaled_sample(scale_type: DataType, mixed: bool) -> Sample {
 }
 
 #[test]
+#[ignore = "requires a CUDA 13 device with 225 KiB of shared memory per block"]
+fn test_dynamic_shared_memory_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        // Two shared arrays of 28,800 `F32` elements require exactly 225 KiB. The transpose exchanges data across
+        // threads and exercises the end of both allocations.
+        let bytes = 225 * 1024;
+        let target = runner.mosaic_target().with_maximum_shared_memory_bytes(bytes).unwrap();
+        let input = Array::matrix(192, 150, (0..28_800).map(|index| index as f32).collect()).unwrap();
+        let expected = input.matrix_transpose().unwrap();
+        let sample = Sample::new(vec![input], vec![expected]);
+        let definition = KernelDefinition::<GpuOperation>::trace(product_call(&sample), |(references, _)| {
+            let input = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+            references[1].write(input.matrix_transpose()?.value())
+        })
+        .unwrap();
+
+        let schedule = KernelSchedule::default();
+        let compiled =
+            Compiler.compile(&definition.verify().unwrap(), &target, &Options::default(), &schedule).unwrap();
+        assert_eq!(compiled.shared_memory_bytes(), bytes);
+
+        let program = compile_product(runner, "transpose", &definition, target, Options::default(), schedule);
+        check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for dynamic shared memory");
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with tensor memory"]
+fn test_tensor_memory_loop_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        let target = runner
+            .mosaic_target()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(64 * 1024)
+            .unwrap();
+        let samples = [-1, 0, 1, 3, 7, 8].map(loop_sample);
+        let definition = loop_product(&samples[0]);
+        let kernel = definition.verify().unwrap();
+        for stages in [1, 3] {
+            let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+            if stages > 1 {
+                let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
+                report.require_applied("pipeline_stages").unwrap();
+                let copies = report
+                    .settings()
+                    .values()
+                    .filter(|setting| matches!(setting, KernelSetting::Applied(name) if name == "cp.async"))
+                    .count();
+                assert_eq!(copies, 2);
+            }
+
+            let program = compile_product(runner, "loop", &definition, target.clone(), Options::default(), schedule);
+            for sample in &samples {
+                check_product(&program, &program.upload_inputs(sample.inputs()), sample);
+            }
+        }
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with tensor memory"]
+fn test_tensor_memory_attention_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        let target = runner.mosaic_target().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+
+        // Start with the value gradient Pᵀ × dO. Keep Pᵀ fixed while the output gradient changes on each iteration.
+        for (name, shape, variants) in [
+            ("value_gradient", [64, 64], &[(128, 1), (192, 1), (128, 3), (192, 3)][..]),
+            ("values", [64, 256], &[(192, 2)]),
+            ("split_values", [64, 512], &[(192, 2)]),
+            ("keys", [256, 64], &[(192, 3)]),
+        ] {
+            let samples = [7, 1].map(|limit| attention_sample(shape, Some(limit)));
+            let [left, packed, limit] = samples[0].inputs() else { unreachable!() };
+            let definition = attention_product::definition(&left.r#type(), &packed.r#type(), &limit.r#type()).unwrap();
+            let kernel = definition.verify().unwrap();
+
+            let mut programs = Vec::new();
+            for &(threads, stages) in variants {
+                let target = target.clone().with_threads_per_block(threads).unwrap();
+                let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+                let report = Compiler.report(&kernel, &target, &options, &schedule);
+                report.require_applied("mma").unwrap();
+                if stages > 1 {
+                    report.require_applied("pipeline_stages").unwrap();
+                }
+
+                if shape[1] == 512 {
+                    // The full sum alone needs 256 KiB. Each block must copy only its own half of each packed row.
+                    let split = KernelSetting::Applied(
+                        "tcgen05, left in tensor memory, 2 × 256 output channels across 2 blocks".into(),
+                    );
+                    assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
+                }
+
+                let program = compile_product(runner, name, &definition, target, options.clone(), schedule);
+                for limit in [0, 3, 8, 0] {
+                    let sample = attention_sample(shape, Some(limit));
+                    check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+                }
+
+                let inputs = program.upload_inputs(samples[0].inputs());
+                let record = json!({
+                    "product": name, "threads": threads, "stages": stages, "iterations": 7,
+                    "rows": ROWS, "contraction": shape[0], "columns": shape[1],
+                });
+                programs.push((program, inputs, record));
+            }
+            measure_products("tensor_memory_attention", programs, &samples);
+        }
+
+        // Check every channel on both sides of the split.
+        let sample = attention_sample([64, 512], None);
+        let [left, right] = sample.inputs() else { unreachable!() };
+        let definition = split_product::definition(&left.r#type(), &right.r#type()).unwrap();
+        let target = target.with_threads_per_block(192).unwrap();
+        let schedule = KernelSchedule::default();
+        let report = Compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
+        let split = KernelSetting::Applied("tcgen05, left in tensor memory, 2 × 256 output channels".into());
+        assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
+
+        let program = compile_product(runner, "split", &definition, target, options, schedule);
+        check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with tensor memory"]
+fn test_tensor_memory_projection_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        let target = runner
+            .mosaic_target()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let left = ArrayType::new_static(DataType::BF16, [ROWS, COLUMNS]);
+        let limit = ArrayType::scalar(DataType::U32);
+
+        for width in [32, 64] {
+            let packed = ArrayType::new_static(DataType::BF16, [LOOP_ITERATIONS, COLUMNS * width]);
+            let definition = centered_projection::definition(&left, &packed, &packed, &limit).unwrap();
+            let kernel = definition.verify().unwrap();
+            let samples = [7, 1].map(|limit| projection_sample(&definition, width, limit));
+            let checks = [0, 2, 8].map(|limit| projection_sample(&definition, width, limit));
+            let mut programs = Vec::new();
+            for stages in [1, 2, 3] {
+                let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+                let report = Compiler.report(&kernel, &target, &options, &schedule);
+                report.require_applied("mma").unwrap();
+                assert_eq!(report.require_applied("product_pipeline").is_ok(), stages > 1, "{report:?}");
+
+                let program =
+                    compile_product(runner, "projection", &definition, target.clone(), options.clone(), schedule);
+                for sample in &checks {
+                    check_product(&program, &program.upload_inputs(sample.inputs()), sample);
+                }
+
+                let inputs = program.upload_inputs(samples[0].inputs());
+                let record = json!({ "width": width, "stages": stages, "iterations": LOOP_ITERATIONS });
+                programs.push((program, inputs, record));
+            }
+            measure_products("tensor_memory_projection", programs, &samples);
+        }
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
+}
+
+#[test]
 #[ignore = "requires a CUDA 13 device with two-block tensor memory products"]
 fn test_tensor_memory_block_scaled_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
         let target = runner.mosaic_target().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let schedule = KernelSchedule::default();
         for (name, scale_type) in [("MXFP8", DataType::F8E8M0FNU), ("NVFP4", DataType::F8E4M3FN)] {
             let samples = [false, true].map(|mixed| scaled_sample(scale_type, mixed));
             let definition = scaled_product(&samples[0]);
-            let program = compile_product(runner, name, &definition, target.clone(), KernelSchedule::default());
+            let program = compile_product(runner, name, &definition, target.clone(), Options::default(), schedule);
 
             for sample in samples {
                 check_product(&program, &program.upload_inputs(sample.inputs()), &sample);

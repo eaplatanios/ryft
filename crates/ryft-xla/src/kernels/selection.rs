@@ -1001,6 +1001,7 @@ impl Search<'_> {
                     let key = definition
                         .semantic_key()
                         .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+                    let binding = binding.map(|binding| binding.for_key(Some(&key)));
                     keys.push(key);
                     report.identity = hex::encode(Sha256::digest(serde_json::to_vec(&keys)?));
 
@@ -1728,7 +1729,9 @@ mod tests {
         let add_one = add_one_definition();
         let mut catalog = KernelCatalog::new(0);
         let mut prepare = |key: &[u8]| {
-            let binding = cpu_binding(key, ADD_ONE_CUSTOM_CALL_TARGET, 1024);
+            let binding = cpu_binding(b"default", ADD_ONE_CUSTOM_CALL_TARGET, 1024)
+                .with_kernel(&add_one, cpu_binding(key, ADD_ONE_CUSTOM_CALL_TARGET, 1024))
+                .unwrap();
             let options = fixture.compilation.clone().with_kernel_compiler_binding(binding);
             let split = split_region("two calls", options, &add_one);
             fixture.prepare(&tuner, vec![split], &mut catalog).unwrap()

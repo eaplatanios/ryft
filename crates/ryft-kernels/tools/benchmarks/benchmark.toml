@@ -9,6 +9,6 @@ benchmark-rocm = ["ryft/rocm-10"]
 benchmark-tensor-memory = []
 
 [dev-dependencies]
-ryft = { workspace = true, features = ["cutile", "mosaic", "triton"] }
+ryft = { path = "../ryft", default-features = false, features = ["cutile", "mosaic", "triton"] }
 hex.workspace = true
 sha2.workspace = true

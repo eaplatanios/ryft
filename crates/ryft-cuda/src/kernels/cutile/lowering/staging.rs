@@ -12,7 +12,7 @@ use ryft_kernels::{KERNEL_CALL_OPERATION_NAME, PeerStaging, VerifiedKernel};
 
 use crate::kernels::cutile::intrinsics::CuTileExtension;
 use crate::kernels::cutile::tiles::{Block, Reduction, Value as TileValue, pointer};
-use crate::kernels::cutile::{Error, PEER_PARAMETER_ALIGNMENT};
+use crate::kernels::cutile::{Error, PARAMETER_ALIGNMENT};
 
 use super::{Lowering, ScalarFacts, Value, element, unsupported};
 
@@ -96,7 +96,7 @@ impl Lowering {
         let elements = self.function.scalar(ScalarType::I32, layout.elements() as u64)?;
         let extent = [layout.chunk_elements() as i32];
         let input = self.globals[layout.source()].pointer;
-        let output = self.function.assume_divisible_by(remote, PEER_PARAMETER_ALIGNMENT)?;
+        let output = self.function.assume_divisible_by(remote, PARAMETER_ALIGNMENT)?;
         let input = self.function.tensor_view(input, &[elements], &[1])?;
         let output = self.function.tensor_view(output, &[elements], &[1])?;
         let input = self.function.partition_view(input, &extent, None)?;
@@ -114,7 +114,7 @@ impl Lowering {
 
         self.function.begin(&[]);
         let index = self.function.subtract(block, chunks)?;
-        let replica = self.function.assume_divisible_by(local, PEER_PARAMETER_ALIGNMENT)?;
+        let replica = self.function.assume_divisible_by(local, PARAMETER_ALIGNMENT)?;
 
         // Producers publish just one shard. Consumers index the entire logical array, with the local half permanently
         // ready for a gather. A checked window never straddles the boundary between shards.
@@ -189,7 +189,7 @@ impl Lowering {
 
         self.enter(KERNEL_CALL_OPERATION_NAME)?;
         self.function.begin(&[]);
-        self.region(ScalarFacts::new(entry), inputs, kernel, None)?;
+        self.region(ScalarFacts::new(entry), inputs, kernel)?;
         self.function.yield_with(&[]);
         let local = self.function.end();
 
@@ -198,7 +198,7 @@ impl Lowering {
             (global.pointer, global.view) = source;
         }
         self.function.begin(&[]);
-        self.region(ScalarFacts::new(entry), inputs, kernel, None)?;
+        self.region(ScalarFacts::new(entry), inputs, kernel)?;
         self.function.yield_with(&[]);
         let fallback = self.function.end();
         self.depth -= 1;

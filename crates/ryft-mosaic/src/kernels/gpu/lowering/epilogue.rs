@@ -1,0 +1,457 @@
+//! Initial values and mapped stores for a loop whose computation threads each own a complete row.
+//!
+//! Each [`Initializer`] supplies a matrix or a scalar per row before the first iteration. The invariant matrix and
+//! running sum stay in tensor memory until the [`Epilogue`] writes the outputs. Only complete parameter windows can
+//! bypass the ordinary masking code. Each row uses the stride of the original parameter, even when the block owns only
+//! a few of its columns.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use ryft_core::{
+    ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, DivOperation, Typed,
+};
+use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel};
+use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::{arith, vector};
+use ryft_mlir::{DetachedBlock, Type, Value};
+
+use crate::kernels::gpu::Error;
+use crate::kernels::gpu::lowering::arrays::{one_bits, splat};
+use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Participants, append};
+
+/// The initial value of a matrix or a scalar per row. The entry region computes any broadcast scalar once.
+pub(super) struct Initializer {
+    /// Index of the entry instruction replaced by initialization. A constant atom has no instruction.
+    instruction: Option<usize>,
+
+    /// Value to read or repeat for each row.
+    source: Source,
+
+    /// Element type before packing the row into tensor memory columns.
+    data_type: DataType,
+
+    /// Number of elements per row, or one for a row scalar.
+    width: usize,
+}
+
+impl Initializer {
+    /// Recognizes a uniform value or an immutable parameter read at the start of the loop chain.
+    pub(super) fn new<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        atom: AtomId,
+    ) -> Option<Self> {
+        let entry = kernel.definition().body().entry_region_ref();
+        let value = &entry.atoms()[atom.index()];
+        let r#type = value.r#type();
+        let array = r#type.as_array_type().ok()?;
+        let data_type = array.data_type();
+        let width = match array.static_shape()?.dimensions() {
+            [128] | [128, 1] => 1,
+            [128, width] if *width != 0 && width.is_multiple_of(32) => *width,
+            _ => return None,
+        };
+        if width > 1 && !matches!(data_type, DataType::F32 | DataType::F16 | DataType::BF16) {
+            return None;
+        }
+
+        let (instruction, source) = if let Some(ArrayIrValue::Array(array)) = value.as_constant() {
+            (None, Source::Literal(splat(array)?))
+        } else {
+            // A scalar produced by an earlier loop is unavailable when the resident columns are initialized.
+            let (index, instruction) = entry
+                .instructions()
+                .iter()
+                .take_while(|instruction| {
+                    !matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+                })
+                .enumerate()
+                .find(|(_, instruction)| instruction.outputs() == [atom])?;
+            let KernelOperation::Portable(operation) = instruction.operation() else { return None };
+            let source = match operation {
+                ArrayIrOperation::Array(ArrayOperation::Zero(_) | ArrayOperation::ZeroLike(_)) => Source::Literal(0),
+                ArrayIrOperation::Array(ArrayOperation::One(_) | ArrayOperation::OneLike(_)) => {
+                    Source::Literal(one_bits(data_type))
+                }
+                ArrayIrOperation::Array(ArrayOperation::Constant(value)) => Source::Literal(splat(value.value())?),
+                ArrayIrOperation::Array(ArrayOperation::FillLike(fill)) => Source::Literal(splat(fill.value())?),
+                ArrayIrOperation::Array(ArrayOperation::Broadcast(_)) => {
+                    let input = instruction.inputs()[0];
+                    if entry.atoms()[input.index()].r#type().as_array_type().ok()?.rank() != 0 {
+                        return None;
+                    }
+                    Source::Scalar(input)
+                }
+                ArrayIrOperation::ReferenceRead(read) if read.transforms().is_empty() => {
+                    let input = instruction.inputs()[0];
+                    complete_parameter(kernel, input, KernelParameterAccess::ReadOnly)?;
+                    Source::Parameter(input)
+                }
+                _ => return None,
+            };
+            (Some(index), source)
+        };
+
+        Some(Self { instruction, source, data_type, width })
+    }
+
+    /// Returns the entry instruction replaced by the initial register or tensor memory value.
+    pub(super) fn instructions(&self) -> impl Iterator<Item = usize> {
+        self.instruction.into_iter()
+    }
+}
+
+/// A row can either have a common initial value or read its own elements from a mapped window.
+#[derive(Copy, Clone)]
+enum Source {
+    /// Bit pattern of one element repeated across the entire array.
+    Literal(u64),
+
+    /// Entry atom holding a scalar to broadcast across all rows.
+    Scalar(AtomId),
+
+    /// Entry reference to a read-only parameter whose window contains every row.
+    Parameter(AtomId),
+}
+
+/// A single matrix result and independent stores of row values or the final counter.
+pub(super) struct Epilogue {
+    /// Range of entry instructions replaced by the final stores, starting just after the last loop.
+    instructions: Range<usize>,
+
+    /// Entry reference to the parameter that receives the matrix.
+    output: AtomId,
+
+    /// Position of the row scalar that divides the sum before conversion, if normalization is required.
+    divisor: Option<usize>,
+
+    /// Destination reference and position in the final row state for each additional store. The counter comes last in
+    /// the state, after the row scalars.
+    statistics: Vec<(AtomId, usize)>,
+}
+
+impl Epilogue {
+    /// Accepts a direct store or a row normalization followed by an optional narrowing conversion. Reshapes of the row
+    /// state preserve its flat index. Every store must name a distinct write-only parameter.
+    pub(super) fn new<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        sum: AtomId,
+        rows: &[AtomId],
+    ) -> Option<Self> {
+        let entry = kernel.definition().body().entry_region_ref();
+        let instructions = entry.instructions();
+        let last = instructions.iter().rposition(|instruction| {
+            matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+        })?;
+        let mut positions = vec![None; entry.atoms().len()];
+        for (position, row) in rows.iter().enumerate() {
+            positions[row.index()] = Some(position);
+        }
+
+        let mut value = sum;
+        let mut divisor = None;
+        let mut converted = false;
+        let mut output = None;
+        let mut statistics = Vec::new();
+        let mut destinations = HashSet::new();
+        for instruction in &instructions[last + 1..] {
+            let KernelOperation::Portable(operation) = instruction.operation() else { return None };
+            let inputs = instruction.inputs();
+            match operation {
+                ArrayIrOperation::Array(ArrayOperation::Div(_))
+                    if inputs[0] == value && output.is_none() && !converted && divisor.is_none() =>
+                {
+                    let factor = entry.atoms()[inputs[1].index()].r#type();
+                    if factor.as_array_type().ok()?.static_shape()?.dimensions() != [128, 1] {
+                        return None;
+                    }
+                    divisor = Some(positions[inputs[1].index()]?);
+                    value = instruction.outputs()[0];
+                }
+                ArrayIrOperation::Array(ArrayOperation::ConvertElementType(conversion))
+                    if inputs[0] == value && output.is_none() && !converted && !conversion.bitcast() =>
+                {
+                    value = instruction.outputs()[0];
+                    let result = entry.atoms()[value.index()].r#type();
+                    if !matches!(result.as_array_type().ok()?.data_type(), DataType::BF16 | DataType::F16) {
+                        return None;
+                    }
+                    converted = true;
+                }
+                ArrayIrOperation::Array(ArrayOperation::Reshape(_)) => {
+                    positions[instruction.outputs()[0].index()] = Some(positions[inputs[0].index()]?);
+                }
+                ArrayIrOperation::ReferenceWrite(write) if write.transforms().is_empty() => {
+                    let destination = inputs[0];
+                    if !destinations.insert(destination) {
+                        return None;
+                    }
+                    complete_parameter(kernel, destination, KernelParameterAccess::WriteOnly)?;
+                    if inputs[1] == value && output.is_none() {
+                        output = Some(destination);
+                    } else {
+                        statistics.push((destination, positions[inputs[1].index()]?));
+                    }
+                }
+                _ => return None,
+            }
+        }
+
+        Some(Self { instructions: last + 1..instructions.len(), output: output?, divisor, statistics })
+    }
+
+    /// Returns the entry instructions replaced by the final stores.
+    pub(super) fn instructions(&self) -> impl Iterator<Item = usize> {
+        self.instructions.clone()
+    }
+}
+
+impl<'c, 't> Lowering<'c, 't> {
+    /// Writes a complete row in power-of-two groups of packed words. The caller waits once for all initial stores.
+    pub(super) fn initialize_matrix(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        lane: KernelValue<'c, 't>,
+        first_column: usize,
+        initial: &Initializer,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        let elements = 32 / initial.data_type.bit_width();
+        let columns = initial.width / elements;
+        let width = 1 << columns.trailing_zeros().min(6);
+        if let Source::Parameter(input) = initial.source {
+            let window = values[input.index()].as_ref().unwrap().reference();
+            let stride = self.index(block, window.strides[0])?;
+            let start = self.row_major_index(block, self.thread, stride, window.offset)?;
+            for column in (0..columns).step_by(width) {
+                let offset = self.index(block, column * elements)?;
+                let index = append(block, arith::addi(start, offset, self.location)?)?;
+                let words = self.load_global_vector(block, window, index, width)?;
+                self.tmem_store_vector(block, lane, first_column + column, words)?;
+            }
+        } else {
+            let scalar = self.initialize_row(block, initial, values)?;
+            let row = self.broadcast_vector(block, scalar, width * elements)?;
+            let result_type = self.tmem_words(width)?;
+            let packed =
+                append(block, vector::bit_cast(vector::BitCastArguments { source: row, result_type }, self.location)?)?;
+            for column in (0..columns).step_by(width) {
+                self.tmem_store_vector(block, lane, first_column + column, packed)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Reads one scalar for this lane, including when the first loop has no iterations.
+    pub(super) fn initialize_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        initial: &Initializer,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        match initial.source {
+            Source::Literal(bits) => self.literal(block, initial.data_type, bits),
+            Source::Scalar(input) => {
+                let zero = self.index(block, 0)?;
+                self.load(block, values[input.index()].as_ref().unwrap().array(), zero)
+            }
+            Source::Parameter(input) => {
+                let window = values[input.index()].as_ref().unwrap().reference();
+                let (index, _) = self.address(block, window, self.thread)?;
+                self.load(block, &window.buffer, index)
+            }
+        }
+    }
+
+    /// Streams the result from tensor memory to the mapped output. Division precedes rounding, including on rows whose
+    /// normalizer is zero. Only one thread writes a scalar counter shared by all rows.
+    pub(super) fn store_outputs(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        lane: KernelValue<'c, 't>,
+        first_column: usize,
+        outputs: &Epilogue,
+        rows: &[KernelValue<'c, 't>],
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        let window = values[outputs.output.index()].as_ref().unwrap().reference();
+        let stride = self.index(block, window.strides[0])?;
+        let start = self.row_major_index(block, self.thread, stride, window.offset)?;
+        let data_type = window.buffer.r#type.data_type();
+        let width = window.shape[1].min(64);
+        let columns = width / (32 / data_type.bit_width());
+        let divisor =
+            outputs.divisor.map(|position| self.broadcast_vector(block, rows[position], width)).transpose()?;
+
+        for column in (0..window.shape[1]).step_by(width) {
+            let mut row = self.tmem_load_vector(block, lane, first_column + column, width)?;
+            if let Some(divisor) = divisor {
+                let operation = ArrayOperation::Div(DivOperation::new());
+                row = self.scalar(block, &operation, DataType::F32, DataType::F32, &[row, divisor])?;
+            }
+            let packed = self.tmem_pack_vector(block, row, data_type, columns)?;
+            let offset = self.index(block, column)?;
+            let index = append(block, arith::addi(start, offset, self.location)?)?;
+            self.store_global_vector(block, window, index, packed)?;
+        }
+
+        for &(destination, position) in &outputs.statistics {
+            let window = values[destination.index()].as_ref().unwrap().reference();
+            if window.shape.iter().all(|&extent| extent == 1) {
+                self.with_participants(block, Participants::FirstThread, |lowering, body| {
+                    lowering.store(body, &window.buffer, window.offset, rows[position])
+                })?;
+            } else {
+                let (index, _) = self.address(block, window, self.thread)?;
+                self.store(block, &window.buffer, index, rows[position])?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Repeats a row scalar across the current group of columns.
+    pub(super) fn broadcast_vector(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: KernelValue<'c, 't>,
+        width: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let dimensions = [VectorTypeDimension::Fixed(width)];
+        let vector = self.mlir_context.vector_type(source.r#type()?, &dimensions, self.location)?;
+        append(
+            block,
+            vector::broadcast(vector::BroadcastArguments { source, result_type: vector.as_ref() }, self.location)?,
+        )
+    }
+}
+
+/// Requires a complete window on every grid point. Matrix transfers also require the outer stride to preserve the
+/// 16-byte alignment of every vector. Both the tile width and the vector length are multiples of 16 bytes.
+fn complete_parameter<Extension: KernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    reference: AtomId,
+    access: KernelParameterAccess,
+) -> Option<()> {
+    let definition = kernel.definition();
+    let index = definition.body().input_ids().iter().position(|&input| input == reference)?;
+    let parameter = definition.operation().parameters().get(index)?;
+    let mapping = parameter.mapping();
+    let array = parameter.r#type();
+    let shape = array.static_shape()?;
+    if parameter.access() != access || !mapping.has_complete_tiles(definition.operation().grid(), shape.dimensions()) {
+        return None;
+    }
+
+    if let [128, width] = mapping.block_shape()
+        && *width > 1
+        && !(shape.dimensions()[1] * array.data_type().bit_width()).is_multiple_of(128)
+    {
+        return None;
+    }
+
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::ArrayType;
+    use ryft_macros::kernel;
+
+    use super::*;
+
+    #[test]
+    fn test_initializer_new() {
+        /// A scalar can seed the whole matrix. A vector can supply a distinct value for each row.
+        #[kernel(crate = "ryft_kernels")]
+        fn seeds(
+            #[input(data_type = F32, rank = 0)] scalar: &Array,
+            #[input(data_type = F32, rank = 1)] rows: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let uniform = scalar.load().broadcast([128, 32], []);
+            let varying = rows.load().broadcast([128, 32], [0]);
+            output.store(uniform + varying);
+        }
+
+        let scalar = ArrayType::scalar(DataType::F32);
+        let rows = ArrayType::new_static(DataType::F32, [128]);
+        let definition = seeds::definition(&scalar, &rows).unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let [scalar, uniform, rows, varying, ..] = entry.instructions() else { unreachable!() };
+
+        let matrix = Initializer::new(&kernel, uniform.outputs()[0]).unwrap();
+        assert_eq!(matrix.width, 32);
+        assert!(matches!(matrix.source, Source::Scalar(input) if input == scalar.outputs()[0]));
+
+        let row = Initializer::new(&kernel, rows.outputs()[0]).unwrap();
+        assert_eq!(row.width, 1);
+        assert!(matches!(row.source, Source::Parameter(input) if input == entry.input_ids()[1]));
+        assert!(Initializer::new(&kernel, varying.outputs()[0]).is_none());
+    }
+
+    #[test]
+    fn test_epilogue_new() {
+        /// Returns the normalized sum, its divisor and the number of completed iterations.
+        #[kernel(crate = "ryft_kernels")]
+        fn normalize(
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = BF16, shape = [128, 32])] output: &mut Array,
+            #[output(data_type = F32, shape = [1, 128])] scales: &mut Array,
+            #[output(data_type = U32, shape = [])] count: &mut Array,
+        ) {
+            let end = limit.load();
+            let mut total = zeros::<f32>([128, 32]);
+            let mut scale = full::<f32>([128, 1], 1.0);
+            let mut index = 0u32;
+            #[bound(2)]
+            while index < end {
+                total += 1.0;
+                scale += 1.0;
+                index += 1u32;
+            }
+
+            output.store((total / scale) as bf16);
+            scales.store(scale.reshape([1, 128]));
+            count.store(index);
+        }
+
+        let definition = normalize::definition(&ArrayType::scalar(DataType::U32)).unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region();
+        let [.., division, _, _, _, _, count] = entry.instructions() else { unreachable!() };
+        let [sum, divisor] = *division.inputs() else { unreachable!() };
+        let counter = count.inputs()[1];
+        let outputs = Epilogue::new(&kernel, sum, &[divisor, counter]).unwrap();
+        assert_eq!(outputs.output, entry.input_ids()[1]);
+        assert_eq!(outputs.divisor, Some(0));
+        assert_eq!(outputs.statistics, [(entry.input_ids()[2], 0), (entry.input_ids()[3], 1)]);
+
+        // A result needed outside the schedule cannot be silently dropped.
+        assert!(Epilogue::new(&kernel, sum, &[divisor]).is_none());
+    }
+
+    #[test]
+    fn test_complete_parameter() {
+        /// Each program reads one column group using the full input row stride.
+        #[kernel(crate = "ryft_kernels", grid(tile = 2))]
+        fn copy(
+            #[input(data_type = F32, rank = 2, block = [128, 32], index = [0, tile], boundary = masked)] input: &Array,
+            #[output(data_type = F32, shape = [128, 64], block = [128, 32], index = [0, tile])] output: &mut Array,
+        ) {
+            output.store(input.load_or(0.0));
+        }
+
+        // Short rows require padding. An odd row stride leaves the second row misaligned.
+        for (width, accepted) in [(64, true), (60, false), (65, false)] {
+            let definition = copy::definition(&ArrayType::new_static(DataType::F32, [128, width])).unwrap();
+            let kernel = definition.verify().unwrap();
+            let input = definition.body().input_ids()[0];
+            assert_eq!(complete_parameter(&kernel, input, KernelParameterAccess::ReadOnly).is_some(), accepted);
+        }
+    }
+}

@@ -441,3 +441,36 @@ fn test_kernel_inline_unroll_budget() {
     );
     assert_eq!(CALLS.get(), 1024);
 }
+
+/// Splits a position into the index of its group and its offset within the group, which is also returned as an array.
+#[kernel(inline, crate = "ryft_kernels")]
+fn split<const SIZE: usize>(position: &Dimension) -> (Dimension, Dimension, Array) {
+    let offset = position % SIZE;
+    (position / SIZE, offset, offset as i32)
+}
+
+/// Returns a constant dimension that is independent of the input.
+#[kernel(inline, crate = "ryft_kernels")]
+fn last<const SIZE: usize>(_values: &Array) -> Dimension {
+    SIZE - 1
+}
+
+#[test]
+fn test_kernel_inline_dimensions() {
+    /// Reverses the groups of the input and adds ten times the offset of each element.
+    #[kernel(crate = "ryft_kernels", grid(i = 6), inline_helpers(split, last))]
+    fn reversed(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [6], block = [1], index = [i])] output: &mut Array,
+    ) {
+        let tiles = input.tiles([1]).pad(0);
+        let (group, offset, shift) = split::<2>(i);
+        let first: Dimension = group;
+        let start: Dimension = last::<3>(shift);
+        let index: Dimension = offset;
+        output.store(tiles.load([(start - first) * 2 + index]) + shift * 10);
+    }
+
+    let input = Array::vector((1..=6).collect::<Vec<i32>>()).unwrap();
+    assert_eq!(reversed(&input), Ok(Array::vector(vec![5i32, 16, 3, 14, 1, 12]).unwrap()));
+}

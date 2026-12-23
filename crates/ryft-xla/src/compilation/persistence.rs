@@ -669,7 +669,7 @@ impl Session {
         program: &LoweredProgram,
         bytes: &[u8],
     ) -> Result<Option<CompiledProgram>, Error> {
-        if program.invocation().kernel_runtime().is_some() {
+        if !program.invocation().kernel_runtimes().is_empty() {
             return Ok(None);
         }
         self.restore_for_lowering(program, bytes)
@@ -730,7 +730,7 @@ impl Session {
             executable_bytes,
             Some(invocation),
             invocation.pjrt_compilation_options().clone(),
-            invocation.kernel_runtime().cloned(),
+            invocation.kernel_runtimes().to_vec(),
         )
     }
 
@@ -747,7 +747,13 @@ impl Session {
             return Ok(None);
         };
         let compilation_options = metadata.compilation_options()?;
-        self.load_persisted_executable(metadata, executable_bytes, None, compilation_options, kernel_runtime)
+        self.load_persisted_executable(
+            metadata,
+            executable_bytes,
+            None,
+            compilation_options,
+            kernel_runtime.into_iter().collect(),
+        )
     }
 
     /// Reads the metadata record and the serialized executable from the envelope `bytes`. Returns `None` for an
@@ -788,7 +794,7 @@ impl Session {
         executable_bytes: &[u8],
         request: Option<&InvocationMetadata>,
         compilation_options: PjrtCompilationOptions,
-        kernel_runtime: Option<KernelRuntime>,
+        kernel_runtimes: Vec<KernelRuntime>,
     ) -> Result<Option<CompiledProgram>, Error> {
         let target = self.target()?;
         let identity = metadata.identity;
@@ -823,9 +829,9 @@ impl Session {
             .into());
         }
 
-        let invocation = invocation.with_kernel_runtime(kernel_runtime);
+        let invocation = invocation.with_kernel_runtimes(kernel_runtimes);
         if let Some(request) = request
-            && request.kernel_runtime().is_some()
+            && !request.kernel_runtimes().is_empty()
             && request.incompatible_field(&invocation).is_some()
         {
             return Ok(None);
@@ -833,7 +839,8 @@ impl Session {
 
         // Loading an executable may resolve its custom-call target. Only a live verified request or the original
         // in-memory standalone kernel can supply a private runtime.
-        self.runtimes().ensure_with_kernel(invocation.runtime_requirements(), invocation.kernel_runtime())?;
+        self.runtimes()
+            .ensure_with_kernels(invocation.runtime_requirements(), invocation.kernel_runtimes())?;
         let executable = self.client().deserialize_and_load_executable(
             executable_bytes,
             Some(invocation.pjrt_compilation_options()),

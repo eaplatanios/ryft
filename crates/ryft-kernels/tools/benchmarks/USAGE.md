@@ -168,8 +168,9 @@ expected cases, order, reference policy, environment and sample counts.
 ### Compare Tensor Memory with XLA
 
 Selecting the [tensor memory workload](kernels/tensor_memory.rs) enables `benchmark-tensor-memory` in both builds. Both
-revisions must support producer warps. Other workloads can still compare earlier revisions. The first command checks the
-build without a GPU. The second needs a GPU with tensor memory and Nsight Systems.
+revisions must support producer warps and accept optional padding in `KernelContextExtension::tile_load`. Other
+workloads can still compare earlier revisions. The first command checks the build without a GPU. The second needs a
+GPU with tensor memory and Nsight Systems.
 
 ```sh
 python3 "$tools/run.py" --workloads tensor_memory --check
@@ -196,8 +197,8 @@ between kernels. Inspect the `kernels` list for launch shapes and resources.
 
 ### Check Tensor Memory on B200
 
-Two optional checks run independently of the timed comparisons. Build the benchmark target once from the working tree in
-a private directory. Keep `build` set for later commands that use the CUDA benchmark binary `$build/test-A`. Here A uses
+Run these checks separately from the timed comparisons. Build the benchmark target once from the working tree in a
+private directory. Keep `build` set for later commands that use the CUDA benchmark binary `$build/test-A`. Here A uses
 the working source tree because the snapshot takes `run.ROOT` as its baseline. Set `first` and, for the gather, `second`
 to the full UUIDs of the assigned GPUs. When running tests with `--exact`, check that one test passed. A stale name can
 match zero tests and still return success.
@@ -215,6 +216,42 @@ run.build(build, "A", False, run.workloads.features(["tensor_memory"]))
 PY
 export RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer=
 ```
+
+The [shared memory test](kernels/tensor_memory.rs) transposes a 192 × 150 `F32` matrix. The two shared arrays require
+exactly 225 KiB per block. The test checks the compiler's byte count and compares the reloaded executable's output with
+the host transpose.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_dynamic_shared_memory_on_cuda
+```
+
+The [loop test](kernels/tensor_memory.rs) keeps the left matrix and accumulator in tensor memory. Each iteration reads
+two different tiles and doubles the accumulator between products. The test compares one and three pipeline stages with
+the same host reference for runtime limits −1, 0, 1, 3, 7 and 8. The negative limit skips the loop. Seven iterations
+reuse every slot. The last limit exceeds the bound and must still execute only seven iterations. Each reloaded
+executable must preserve all five inputs.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_tensor_memory_loop_on_cuda
+```
+
+The [attention products](kernels/tensor_memory.rs) compare 128 threads with 192 threads per block for a small value
+gradient. Both use one and three pipeline stages. The test varies the runtime limit from zero to eight, including
+repeated launches after all three slots have wrapped. It also checks 64-token tiles with 256 channels packed in 8 × 8
+cells, using two stages for values and three for transposed keys. With 512 output channels, the packed sum assigns 256
+channels to each of two blocks. A final product computes both groups in one block. Every output must match the integer
+reference exactly and every input must remain unchanged.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_tensor_memory_attention_on_cuda
+```
+
+Each `tensor_memory_attention` record gives the shape, thread count, stage count and 32 synchronized `host_ns` timings
+for seven iterations after four warmups. Timings include dispatch and exclude compilation, reload and input transfer.
+These measurements cover individual products and do not measure an attention layer.
 
 On one GPU, the [two-block products](kernels/tensor_memory.rs) use `MXFP8` at K=64 and `NVFP4` at K=128. The first input
 set doubles the left scale at row 128. The second varies both operands and scales, including signed `NVFP4` scales. Each

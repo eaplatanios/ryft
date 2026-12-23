@@ -301,7 +301,7 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::xori(packed, bits, self.location)?)
     }
 
-    /// Combines an aligned shared memory address in units of 16 bytes with the instruction's descriptor fields.
+    /// Builds a matrix descriptor for an aligned shared memory buffer.
     pub(super) fn mma_descriptor(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -309,6 +309,16 @@ impl<'c, 't> Lowering<'c, 't> {
         fields: u64,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let pointer = self.shared_address(block, buffer)?;
+        self.mma_descriptor_at(block, pointer, fields)
+    }
+
+    /// Bits 4 through 17 of the byte address encode the tile's starting position in units of 16 bytes.
+    pub(super) fn mma_descriptor_at(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        pointer: KernelValue<'c, 't>,
+        fields: u64,
+    ) -> Result<KernelValue<'c, 't>, Error> {
         let mask = self.integer(block, 64, 0x3ffff)?;
         let shift = self.integer(block, 64, 4)?;
         let address = append(block, arith::andi(pointer, mask, self.location)?)?;
@@ -574,10 +584,10 @@ mod tests {
         // the maximum of eight outstanding groups, even when the operation is selected explicitly.
         let nine_groups = [None, None, None, None, None, None, None, Some(7), Some(0)];
         for (operation, options, data_type, stages, waits, bytes) in [
-            (portable.clone(), &options, DataType::F16, 1, &[Some(0), Some(0)][..], 11_744),
-            (portable.clone(), &options, DataType::F16, 2, &[None, Some(0)], 11_744),
-            (portable, &options, DataType::BF16, 2, &[None, Some(1), Some(0)], 16_352),
-            (explicit, &Options::default(), DataType::BF16, 8, &nine_groups, 44_000),
+            (portable.clone(), &options, DataType::F16, 1, &[Some(0), Some(0)][..], 11_264),
+            (portable.clone(), &options, DataType::F16, 2, &[None, Some(0)], 11_264),
+            (portable, &options, DataType::BF16, 2, &[None, Some(1), Some(0)], 15_872),
+            (explicit, &Options::default(), DataType::BF16, 8, &nine_groups, 43_520),
         ] {
             let definition = definition(operation, data_type, waits.len() * 16, 8);
             let kernel = definition.verify().unwrap();

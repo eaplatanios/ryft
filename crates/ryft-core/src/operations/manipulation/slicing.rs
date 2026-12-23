@@ -858,6 +858,10 @@ impl Slice for Array {
     ) -> Result<Self, ProgramError> {
         // Concrete arrays are statically shaped, so the output extents that the type rule infers are all static.
         let output_type = self.r#type().slice(start_indices, limits, strides)?;
+        if output_type.eq(self.r#type().as_ref()) {
+            return Ok(self.clone());
+        }
+
         let axes = start_indices
             .iter()
             .zip(output_type.shape().dimensions())
@@ -1305,9 +1309,12 @@ impl UpdateSlice for ArrayType {
 
 impl UpdateSlice for Array {
     fn update_slice(&self, update: &Self, start_indices: &[usize]) -> Result<Self, ProgramError> {
-        // Type inference preserves the input's shape, element type, memory, and physical layout; only sharding
-        // metadata can change. Apply that validated metadata without broadcasting and copying the updated bytes.
         let output_type = self.r#type().update_slice(update.r#type().as_ref(), start_indices)?;
+        if output_type.eq(update.r#type().as_ref()) {
+            return Ok(update.clone());
+        }
+
+        // The input's physical layout stays the same. Apply the inferred sharding without copying again.
         let output = self.clone().replace_block(update, start_indices);
         Ok(Self::new_unchecked(output_type, output.shared_storage_bytes().clone()))
     }
@@ -4658,6 +4665,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use approx::assert_abs_diff_eq;
     use indoc::indoc;
     use pretty_assertions::assert_eq;
@@ -5681,6 +5690,11 @@ mod tests {
             ArrayType::new_static(DataType::U16, [5]).with_layout(Layout::Strided(StridedLayout::new(vec![-2])));
         let vector = Array::from_elements(input_type, &[1u16, 2, 3, 4, 5]).unwrap();
         assert_eq!(vector.slice(&[1], &[5], &[2]).unwrap().elements::<u16>(), Ok(vec![2, 4]));
+
+        // A complete slice keeps the layout and shares the storage of its input.
+        let complete = vector.slice(&[0], &[5], &[1]).unwrap();
+        assert_eq!(complete, vector);
+        assert!(Arc::ptr_eq(complete.shared_storage_bytes(), vector.shared_storage_bytes()));
     }
 
     #[test]
@@ -6431,6 +6445,14 @@ mod tests {
         assert_eq!(updated.r#type().as_ref(), &input_type);
         assert_eq!(updated.elements::<u16>(), Ok(vec![1, 10, 20, 4, 5]));
         assert_eq!(updated.storage_bytes(), [5, 0, 4, 0, 20, 0, 10, 0, 1, 0]);
+
+        // A complete replacement can share storage only when the update has the destination layout.
+        let update = Array::vector(vec![6u16, 7, 8, 9, 10]).unwrap();
+        let replaced = vector.update_slice(&update, &[0]).unwrap();
+        assert_eq!(replaced.r#type().as_ref(), &input_type);
+        assert_eq!(replaced.storage_bytes(), [10, 0, 9, 0, 8, 0, 7, 0, 6, 0]);
+        let complete = vector.update_slice(&replaced, &[0]).unwrap();
+        assert!(Arc::ptr_eq(complete.shared_storage_bytes(), replaced.shared_storage_bytes()));
     }
 
     #[test]

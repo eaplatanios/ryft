@@ -16,6 +16,8 @@
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
@@ -58,13 +60,13 @@ use crate::kernels::caching::KernelArtifact;
 use crate::kernels::tuning::SharedKernelCompiler;
 use crate::kernels::{
     CustomCallOperationKernelExtension, KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension,
-    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
+    placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding, with_kernel_provenance,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
 use crate::{
-    Array as XlaArray, Constant, Error, LowerableOperation, LoweringContext, LoweringError, Operation,
-    ProgramLoweringOperation, RuntimeProvider, Session, Target, Type, Value as XlaValue,
+    Array as XlaArray, Constant, CustomCallOperationExtension, Error, LowerableOperation, LoweringContext,
+    LoweringError, Operation, ProgramLoweringOperation, RuntimeProvider, Session, Target, Type, Value as XlaValue,
 };
 
 /// Kernel extension operation from any compiler, carried by XLA staging until explicit compiler selection.
@@ -1635,12 +1637,12 @@ impl<T: KernelTarget> KernelTarget for Arc<T> {
     }
 }
 
-/// One explicitly enabled compiler and its custom call adapter, selected by the enclosing XLA compilation options.
+/// A default compiler and custom call adapter with optional [per-kernel assignments](Self::with_kernel).
 ///
 /// Equality and hashing include the extension family, complete configuration key, verification budget and availability
-/// of a private runtime. The binding owns no executable, runtime registry, or cache. Each selection revalidates the
-/// current attached body, checks the compiler and adapter configurations against the keys captured at binding time
-/// before and after their use, and propagates failures to the caller.
+/// of a private runtime for each binding. The binding owns no executable, runtime registry, or cache. Each selection
+/// revalidates the attached body, checks the compiler and adapter configurations against the keys captured at binding
+/// time before and after their use, and propagates failures to the caller.
 #[derive(Clone)]
 pub struct KernelCompilerBinding {
     /// Optional local runtime, checked against the compiler and adapter before type erasure.
@@ -1663,6 +1665,9 @@ pub struct KernelCompilerBinding {
 
     /// Typed compiler and adapter retained behind the selection boundary owned by XLA.
     compile: Arc<CompileKernel>,
+
+    /// Present only when individual kernels have their own bindings.
+    assignments: Option<Arc<KernelAssignments>>,
 }
 
 impl KernelCompilerBinding {
@@ -1810,7 +1815,7 @@ impl KernelCompilerBinding {
             })
         };
 
-        let compile: Arc<CompileKernel> = Arc::new(move |definition, facts, cache| {
+        let compile: Arc<CompileKernel> = Arc::new(move |definition, facts, entry, cache| {
             let components = checked()?;
             let (compiler, target, options, adapter, compiler_configuration, adapter_configuration) =
                 components.as_ref();
@@ -1821,50 +1826,61 @@ impl KernelCompilerBinding {
                 .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             let definition = KernelDefinition::new(definition.operation().clone(), body)?;
             let verified = definition.verify_with_limit(maximum_programs)?;
-            let execution = facts.execution_key()?;
-            let configuration = encode_length_prefixed_pair(compiler_configuration, execution.as_bytes());
 
-            // A cache hit skips native compilation only. Admission still enforces the current resource limits,
-            // cancellation signal and target support before we consult the local artifact.
-            let artifact = if let Some((disk, authentication, handler)) = cache {
+            // A hit still requires live admission, including resource limits and cancellation. On a miss without disk
+            // storage the compiler performs these checks itself.
+            let admit = || {
                 compiler
                     .admit(&verified, target, options, &schedule)
                     .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
-                checked()?;
+                checked().map(|_| ())
+            };
 
-                let entry = KernelArtifact::new(
-                    disk,
-                    authentication,
-                    handler,
-                    &verified,
-                    &configuration,
-                    adapter_configuration,
-                )?;
-
-                if let Some(call) = entry.load(&verified, &configuration, adapter, adapter_configuration) {
-                    checked()?;
-                    return Ok(call);
+            let entry = match entry {
+                Some(Entry::Occupied(entry)) => {
+                    admit()?;
+                    return Ok(Cow::Borrowed(entry.into_mut()));
                 }
+                Some(Entry::Vacant(entry)) => Some(entry),
+                None => None,
+            };
 
-                Some(entry)
+            let execution = facts.execution_key()?;
+            let configuration = encode_length_prefixed_pair(compiler_configuration, execution.as_bytes());
+            let semantic = entry.as_ref().map(|entry| entry.key().as_str());
+            let artifact = if let Some(((disk, authentication, handler), key)) = cache.zip(semantic) {
+                admit()?;
+                Some(KernelArtifact::new(disk, authentication, handler, key, &configuration, adapter_configuration))
             } else {
                 None
             };
 
-            let output = verified.compile_and_check_configuration(
-                compiler,
-                target,
-                options,
-                &schedule,
-                compiler_configuration,
-            )?;
+            let call = if let Some(call) = artifact
+                .as_ref()
+                .and_then(|entry| entry.load(&verified, &configuration, adapter, adapter_configuration))
+            {
+                checked()?;
+                call
+            } else {
+                let output = verified.compile_and_check_configuration(
+                    compiler,
+                    target,
+                    options,
+                    &schedule,
+                    compiler_configuration,
+                )?;
+                let call =
+                    verified.build_custom_call(semantic, &configuration, &output, adapter, adapter_configuration)?;
+                if let Some(artifact) = artifact {
+                    artifact.store(&verified, adapter, &call);
+                }
+                call
+            };
 
-            let call = verified.build_custom_call(&configuration, &output, adapter, adapter_configuration)?;
-            if let Some(artifact) = artifact {
-                artifact.store(&verified, adapter, &call);
-            }
-
-            Ok(call)
+            Ok(match entry {
+                Some(entry) => Cow::Borrowed(entry.insert(call)),
+                None => Cow::Owned(call),
+            })
         });
 
         Ok(Self {
@@ -1875,42 +1891,96 @@ impl KernelCompilerBinding {
             inspect,
             code_generation_key,
             compile,
+            assignments: None,
         })
     }
 
-    /// Returns the private runtime available for locally compiled kernels. The session checks the entire program
-    /// before using it. A returned runtime cannot be installed as a session-wide [`RuntimeProvider`].
+    /// Uses `binding` for every call with the same [semantic key](KernelDefinition::semantic_key) as `definition`. A
+    /// later assignment replaces the previous one for the same key. Only the compiler that `binding` selects for this
+    /// definition is assigned. Other definitions keep their current compilers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCallError::Type`] if `definition` has no exact semantic key.
+    pub fn with_kernel<Extension: PortableKernelExtension>(
+        mut self,
+        definition: &KernelDefinition<Extension>,
+        binding: Self,
+    ) -> Result<Self, KernelCallError> {
+        let key = definition.semantic_key()?;
+        let binding = if binding.assignments.is_some() { binding.for_key(Some(&key)).clone() } else { binding };
+
+        let assignments = match &mut self.assignments {
+            Some(assignments) => assignments,
+            None => {
+                let default = self.clone();
+                self.assignments.insert(Arc::new(KernelAssignments {
+                    default,
+                    bindings: BTreeMap::new(),
+                    configuration: Vec::new(),
+                }))
+            }
+        };
+        let assignments = Arc::make_mut(assignments);
+        assignments.bindings.insert(key, binding);
+
+        assignments.configuration.clone_from(&self.configuration);
+        for (key, binding) in &assignments.bindings {
+            append_length_prefixed_pair(&mut assignments.configuration, key.as_bytes(), binding.configuration());
+        }
+        Ok(self)
+    }
+
+    /// Returns the binding for `definition`, using the default when the definition has no exact key or no assignment. A
+    /// failure in the selected compiler propagates to the caller without trying another compiler.
+    pub fn for_kernel<Extension: PortableKernelExtension>(&self, definition: &KernelDefinition<Extension>) -> &Self {
+        if self.assignments.is_none() {
+            return self;
+        }
+        self.for_key(definition.semantic_key().ok().as_deref())
+    }
+
+    /// Returns the default compiler's private runtime. The session checks the entire program before using it. A
+    /// returned runtime cannot be installed as a session-wide [`RuntimeProvider`].
     #[inline]
     pub fn runtime(&self) -> Option<&KernelRuntime> {
         self.runtime.as_ref()
     }
 
-    /// Returns the full compiler and custom call adapter configurations for artifact compatibility checks.
-    /// This identity is independent of the kernel body. For tuning, combine [`Self::code_generation_key`] with
-    /// the [compiler report](Self::report) for the same definition using [`KernelCompilerReport::tuning_key`].
+    /// Returns the default compiler and adapter configuration followed by every assigned semantic key and its
+    /// configuration in key order. Use [`Self::for_kernel`] to obtain just the selected compiler's configuration.
     #[inline]
     pub fn configuration(&self) -> &[u8] {
-        &self.configuration
+        match &self.assignments {
+            Some(assignments) => &assignments.configuration,
+            None => &self.configuration,
+        }
     }
 
-    /// Returns the host verifier work limit configured for this binding.
+    /// Returns the host verifier work limit configured for the default compiler.
     #[inline]
     pub fn maximum_programs(&self) -> usize {
         self.maximum_programs
     }
 
     /// Combines the compiler's [code generation key](ryft_kernels::KernelCompilerConfiguration::code_generation_key)
-    /// with the custom call adapter's configuration key. Supply a [report](Self::report) obtained from this binding.
-    /// The query uses the recorded compiler decisions without reconstructing or verifying the kernel. Pass the result
-    /// to the same report's [`tuning_key`](KernelCompilerReport::tuning_key) to compare candidates for that kernel.
-    /// Use [`Self::configuration`] for deployment and artifact compatibility checks.
+    /// with the custom call adapter's configuration key. For per-kernel assignments, call this on the binding returned
+    /// by [`Self::for_kernel`] for the definition that produced the [report](Self::report). The query uses the recorded
+    /// compiler decisions without reconstructing or verifying the kernel. Pass the result to the same report's
+    /// [`tuning_key`](KernelCompilerReport::tuning_key) to compare candidates for that kernel. For deployment and
+    /// artifact compatibility checks, use [`Self::configuration`].
     ///
     /// # Errors
     ///
-    /// Returns [`KernelCallError`] if the report requests a different schedule, key construction fails or the
-    /// compiler or adapter configuration has changed.
+    /// Returns [`KernelCallError`] if the binding has per-kernel assignments, the report requests a different schedule,
+    /// key construction fails or the compiler or adapter configuration has changed.
     #[inline]
     pub fn code_generation_key(&self, report: &KernelCompilerReport) -> Result<Vec<u8>, KernelCallError> {
+        if self.assignments.is_some() {
+            return Err(KernelCallError::Invalid {
+                message: "select the compiler with `for_kernel` before computing the code generation key".into(),
+            });
+        }
         (self.code_generation_key)(report)
     }
 
@@ -1921,7 +1991,7 @@ impl KernelCompilerBinding {
     /// Returns [`KernelCallError`] if verification, target compatibility, compiler admission or either configuration
     /// check fails.
     pub fn admit(&self, definition: &KernelDefinition, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
-        (self.inspect)(definition, Inspection::Admit(facts))
+        (self.for_kernel(definition).inspect)(definition, Inspection::Admit(facts))
     }
 
     /// Describes compiler decisions for a portable definition. Call [`Self::admit`] to check the installation
@@ -1932,8 +2002,16 @@ impl KernelCompilerBinding {
     /// Returns [`KernelCallError`] if verification or a configuration check fails.
     pub fn report(&self, definition: &KernelDefinition) -> Result<KernelCompilerReport, KernelCallError> {
         let mut report = KernelCompilerReport::default();
-        (self.inspect)(definition, Inspection::Report(&mut report))?;
+        (self.for_kernel(definition).inspect)(definition, Inspection::Report(&mut report))?;
         Ok(report)
+    }
+
+    /// Selects a compiler when the caller has already computed the semantic key.
+    pub(super) fn for_key(&self, key: Option<&str>) -> &Self {
+        match &self.assignments {
+            Some(assignments) => key.and_then(|key| assignments.bindings.get(key)).unwrap_or(&assignments.default),
+            None => self,
+        }
     }
 
     /// Verifies the portable body once and uses the same report for diagnostics and the code generation key. The report
@@ -1962,19 +2040,61 @@ impl KernelCompilerBinding {
         compiler_configuration: &[u8],
         adapter_configuration: &[u8],
     ) -> bool {
-        self.configuration == encode_length_prefixed_pair(compiler_configuration, adapter_configuration)
+        self.assignments.is_none()
+            && self.configuration == encode_length_prefixed_pair(compiler_configuration, adapter_configuration)
     }
 
-    /// Verifies and compiles the attached body using the selected target, then builds its custom call.
-    fn compile(
+    /// Returns the assigned bindings without their cached encoding for equality and hashing.
+    fn bindings(&self) -> Option<&BTreeMap<String, Self>> {
+        self.assignments.as_ref().map(|assignments| &assignments.bindings)
+    }
+
+    /// Verifies the attached body and returns its custom call before placement and source locations. A body without an
+    /// exact semantic key bypasses both caches.
+    fn compile<'o>(
         &self,
         definition: &KernelDefinition<KernelExtension>,
         facts: &KernelExecutionFacts,
-        cache: Option<(&DiskCache, &CacheKey)>,
-    ) -> Result<CustomCallOperation, KernelCallError> {
-        let cache =
-            cache.zip(self.runtime()).map(|((disk, key), runtime)| (disk, key, runtime.provider().identifier()));
-        (self.compile)(definition, facts, cache)
+        calls: &'o mut KernelCalls,
+        disk: Option<&DiskCache>,
+    ) -> Result<Cow<'o, CustomCallOperation>, KernelCallError> {
+        let key = definition.semantic_key().ok();
+        let binding = self.for_key(key.as_deref());
+        let entry = key.map(|key| calls.compiled.entry(key));
+        let runtime = binding.runtime();
+
+        // A repeated call still needs live admission, but its runtime requirements are already known.
+        let cache = match &entry {
+            Some(Entry::Occupied(_)) => return (binding.compile)(definition, facts, entry, None),
+            Some(Entry::Vacant(_)) => disk.zip(runtime).and_then(|(disk, runtime)| {
+                let authentication = calls.authentication.get_or_init(|| CacheKey::load(disk)).as_ref()?;
+                Some((disk, authentication, runtime.provider().identifier()))
+            }),
+            None => None,
+        };
+        let call = (binding.compile)(definition, facts, entry, cache)?;
+
+        let identifier = runtime.map(|runtime| runtime.provider().identifier());
+        if let Some(identifier) = identifier
+            && !calls.runtimes.contains_key(identifier)
+        {
+            calls.runtimes.insert(identifier.to_owned(), runtime.cloned());
+        }
+
+        // A private provider applies to the entire invocation. Another adapter cannot use it by naming the same handler
+        // or declaring its requirement, regardless of which call we visit first.
+        if self.assignments.is_some() {
+            let requirements = call
+                .runtime_requirements()
+                .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
+            for name in std::iter::once(call.target_name()).chain(requirements.iter().map(|r| r.identifier())) {
+                if Some(name) != identifier {
+                    calls.runtimes.insert(name.to_owned(), None);
+                }
+            }
+        }
+
+        Ok(call)
     }
 }
 
@@ -1983,7 +2103,7 @@ impl Debug for KernelCompilerBinding {
         formatter
             .debug_struct("KernelCompilerBinding")
             .field("extension_type_id", &self.extension_type_id)
-            .field("configuration", &self.configuration)
+            .field("configuration", &self.configuration())
             .field("maximum_programs", &self.maximum_programs)
             .finish_non_exhaustive()
     }
@@ -1995,6 +2115,7 @@ impl PartialEq for KernelCompilerBinding {
             && self.runtime.is_some() == other.runtime.is_some()
             && self.configuration == other.configuration
             && self.maximum_programs == other.maximum_programs
+            && self.bindings() == other.bindings()
     }
 }
 
@@ -2006,7 +2127,21 @@ impl Hash for KernelCompilerBinding {
         self.runtime.is_some().hash(state);
         self.configuration.hash(state);
         self.maximum_programs.hash(state);
+        self.bindings().hash(state);
     }
+}
+
+/// Single compiler bindings in semantic key order, independent of the order of assignment.
+#[derive(Clone)]
+struct KernelAssignments {
+    /// The original binding without any assignments.
+    default: KernelCompilerBinding,
+
+    /// The compiler to use for each explicitly assigned definition.
+    bindings: BTreeMap<String, KernelCompilerBinding>,
+
+    /// The default configuration followed by each semantic key and its compiler and adapter configuration.
+    configuration: Vec<u8>,
 }
 
 /// Inspects a portable kernel using the same compiler and adapter as the bound compilation callback.
@@ -2018,11 +2153,12 @@ type ComputeCodeGenerationKey = dyn Fn(&KernelCompilerReport) -> Result<Vec<u8>,
 /// Compiles a kernel with the binding's explicitly selected extension family.
 type CompileKernel = dyn Send
     + Sync
-    + Fn(
+    + for<'o> Fn(
         &KernelDefinition<KernelExtension>,
         &KernelExecutionFacts,
+        Option<Entry<'o, String, CustomCallOperation>>,
         Option<(&DiskCache, &CacheKey, &str)>,
-    ) -> Result<CustomCallOperation, KernelCallError>;
+    ) -> Result<Cow<'o, CustomCallOperation>, KernelCallError>;
 
 /// Operations on a verified portable body that need access to the typed compiler behind a binding.
 enum Inspection<'a> {
@@ -2045,6 +2181,41 @@ enum Inspection<'a> {
     },
 }
 
+/// Resources shared by all reachable calls during one selection.
+#[derive(Default)]
+struct KernelCalls {
+    /// Unplaced calls keyed by exact semantics. Each key selects exactly one binding.
+    compiled: HashMap<String, CustomCallOperation>,
+
+    /// Loaded once, only if a selected binding can use the disk cache.
+    authentication: OnceCell<Option<CacheKey>>,
+
+    /// Private providers in identifier order. A conflicting call permanently excludes its identifier.
+    runtimes: BTreeMap<String, Option<KernelRuntime>>,
+}
+
+/// A program after selection and the private providers authorized for its generated calls.
+#[derive(Debug)]
+pub(crate) struct SelectedKernels {
+    /// The program with reachable kernel calls replaced by XLA custom calls.
+    program: FlatProgram<Session>,
+
+    /// Private runtimes available to the generated calls, deduplicated and sorted by provider identifier.
+    runtimes: Vec<KernelRuntime>,
+}
+
+impl SelectedKernels {
+    /// Returns the program after kernel selection.
+    pub(crate) fn program(&self) -> &FlatProgram<Session> {
+        &self.program
+    }
+
+    /// Takes the private runtimes for the invocation, leaving the program available for lowering.
+    pub(crate) fn take_runtimes(&mut self) -> Vec<KernelRuntime> {
+        std::mem::take(&mut self.runtimes)
+    }
+}
+
 /// Checks the placement of previously compiled kernel calls, selects reachable kernel calls, discharges their state
 /// proven local, and extracts the remaining region closure. A program that needs no replacements returns [`None`].
 /// Dormant transform rule regions retain their unselected carriers until a transform makes them executable. A kernel
@@ -2057,7 +2228,7 @@ pub(crate) fn select_kernels(
     lowering_rules: &LoweringRules,
     disk_cache: Option<&DiskCache>,
     execution_facts: impl FnOnce() -> Result<KernelExecutionFacts, KernelCallError>,
-) -> Result<Option<FlatProgram<Session>>, KernelCallError> {
+) -> Result<Option<SelectedKernels>, KernelCallError> {
     /// Manual axes common to every executable path to each region, keyed by region identifier and axis name.
     type ExecutableRegions = HashMap<RegionId, BTreeMap<String, LogicalMesh>>;
 
@@ -2227,8 +2398,7 @@ pub(crate) fn select_kernels(
     })?;
 
     let facts = execution_facts()?;
-    let authentication = disk_cache.filter(|_| binding.runtime().is_some()).and_then(CacheKey::load);
-    let cache = disk_cache.zip(authentication.as_ref());
+    let mut calls = KernelCalls::default();
     let regions = program
         .regions()
         .iter()
@@ -2262,7 +2432,7 @@ pub(crate) fn select_kernels(
                             .iter()
                             .map(|atom| region.atoms()[atom.index()].r#type().into_owned())
                             .collect::<Vec<_>>();
-                        operation.output_types_for(&actual_input_types)?;
+                        let output_types = operation.output_types_for(&actual_input_types)?;
 
                         // Kernel parameter types omit placement. Validate the placement of the values that the call
                         // receives, preserving original input indices for diagnostics.
@@ -2277,8 +2447,9 @@ pub(crate) fn select_kernels(
                         // The compiler sees the per-device kernel. The custom call that replaces the kernel call is
                         // declared for the placement of the values that the call receives and must give its outputs
                         // the types that the kernel call gave them, since the instruction keeps its output atoms.
-                        let compiled = binding.compile(&definition, &facts, cache)?;
-                        let compiled = placed_custom_call(operation, &compiled, &actual_input_types)?;
+                        let compiled = binding.compile(&definition, &facts, &mut calls, disk_cache)?;
+                        let compiled = placed_custom_call(&compiled, &actual_input_types, &output_types)?;
+                        let compiled = with_kernel_provenance(&definition, compiled)?;
 
                         return Ok(Instruction::new(
                             compiled.into(),
@@ -2302,6 +2473,9 @@ pub(crate) fn select_kernels(
         })
         .collect::<Result<Vec<_>, KernelCallError>>()?;
 
+    // Release the unplaced images and their keys before `to_program` copies the reachable regions.
+    drop(calls.compiled);
+
     let arena =
         RegionArena::from_regions(regions).map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
     let selected = RegionRef::new(&arena, program.entry())
@@ -2312,7 +2486,7 @@ pub(crate) fn select_kernels(
         validate_no_emitted_kernels(&selected, platform, lowering_rules)?;
     }
 
-    Ok(Some(selected))
+    Ok(Some(SelectedKernels { program: selected, runtimes: calls.runtimes.into_values().flatten().collect() }))
 }
 
 /// Builds the ordinary functional primal region shared by canonical composite carriers, which applies `definition` to
@@ -2730,11 +2904,16 @@ pub(super) fn definition_from_body(
 /// never collide.
 fn encode_length_prefixed_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(2 * size_of::<u64>() + first.len() + second.len());
+    append_length_prefixed_pair(&mut bytes, first, second);
+    bytes
+}
+
+/// Appends two components to an existing configuration without copying earlier components.
+fn append_length_prefixed_pair(bytes: &mut Vec<u8>, first: &[u8], second: &[u8]) {
     for component in [first, second] {
         bytes.extend_from_slice(&(component.len() as u64).to_le_bytes());
         bytes.extend_from_slice(component);
     }
-    bytes
 }
 
 #[cfg(test)]
@@ -2757,12 +2936,13 @@ mod tests {
         DimensionFromScalarOperation, DimensionType, DimensionValue, EffectClasses, EmptyRegionDriver,
         Error as CoreError, InstructionId, Layout, LiftedCustomRules, Memory, MeshAxis, MulOperation, NamedComposite,
         NothingSavable, PARALLEL_PERMUTE_OPERATION_NAME, ParameterProjection, PartialEvaluation, PartitionedProgram,
-        PrintOperation, ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver, RecursiveReferenceDischargeDriver,
-        ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead,
-        ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation,
-        RegionDriver, RematerializeOperation, ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate,
-        SCAN_OPERATION_NAME, ScanOperation, ShardMapOptions, StagedFunction, StagedProgram, TiledLayout,
-        TransferToMemoryOperation, ValueProjection, WhileOperation, composite, shard_map,
+        PrintOperation, ProgramBatchingOutputAxesPolicy, ProvenanceScope, RecursiveBatchingDriver,
+        RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeTarget,
+        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot, ReferenceSource, ReferenceType,
+        ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation, ReshapeOperation,
+        ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation, ShardMapOptions,
+        StagedFunction, StagedProgram, TiledLayout, TransferToMemoryOperation, ValueProjection, WhileOperation,
+        composite, shard_map,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
@@ -2780,7 +2960,9 @@ mod tests {
         FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, ImageAdapter, binding, cpu_binding,
         definition, mapping_assertion_definition,
     };
-    use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, configuration_digest};
+    use crate::kernels::{
+        KERNEL_PROVENANCE_ATTRIBUTE, KERNEL_SCHEMA_ATTRIBUTE, KERNEL_SEMANTIC_ATTRIBUTE, configuration_digest,
+    };
     use crate::lowering::programs::ProgramLoweringAnalysisExtension;
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::test_manual_mesh;
@@ -2790,8 +2972,8 @@ mod tests {
     };
     use crate::{
         Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, CompositeReplacement, FromPjrt,
-        LoweringOptions, LoweringRule, LoweringRuleContext, ProgramLoweringExtension, Reference,
-        SessionCompilationOptions, Value, compile, ordered_io_runtime_provider, trace_with_context,
+        LoweringOptions, LoweringRule, LoweringRuleContext, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringExtension,
+        Reference, SessionCompilationOptions, Value, compile, ordered_io_runtime_provider, trace_with_context,
     };
 
     use super::*;
@@ -2811,6 +2993,18 @@ mod tests {
                 inspect(definition, action)
             });
             self
+        }
+    }
+
+    impl SelectedKernels {
+        /// Returns the private runtimes of the selected calls in provider identifier order.
+        fn runtimes(&self) -> &[KernelRuntime] {
+            &self.runtimes
+        }
+
+        /// Consumes a selection when a test needs only the program.
+        fn into_program(self) -> FlatProgram<Session> {
+            self.program
         }
     }
 
@@ -2882,6 +3076,9 @@ mod tests {
 
         fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
             let _ = identity;
+            if self.key == 0 {
+                return Err(TypeError::invalid("fixture extension has no semantic key"));
+            }
             let mut key = b"ryft-xla.test.fixture\0v1\0".to_vec();
             key.extend_from_slice(&(FAMILY as u64).to_le_bytes());
             key.extend_from_slice(&self.key.to_le_bytes());
@@ -2951,12 +3148,13 @@ mod tests {
         .unwrap()
     }
 
-    /// Traces a scalar identity through a typed operation of the fixture compiler.
-    fn extended_definition() -> KernelDefinition<FixtureExtension<0>> {
+    /// Traces a scalar identity through a typed operation of the fixture compiler. A zero key models an extension
+    /// without a semantic encoding.
+    fn extended_definition(key: u32) -> KernelDefinition<FixtureExtension<0>> {
         KernelDefinition::trace(scalar_call(), |(references, _)| {
             let input = references[0].read()?;
             let output = references[0].context().bind(
-                PortableKernelOperation::Extension(FixtureExtension::<0> { key: 1 }),
+                PortableKernelOperation::Extension(FixtureExtension::<0> { key }),
                 vec![],
                 &[input],
             )?;
@@ -3399,6 +3597,18 @@ mod tests {
         .unwrap()
     }
 
+    /// Binds the inert image adapter to its private test runtime for authenticated disk cache lookups.
+    fn image_binding(target: FixtureTarget, options: u32, adapter: &Arc<ImageAdapter>) -> KernelCompilerBinding {
+        let mut binding =
+            KernelCompilerBinding::new(Compiler, target, options, KernelSchedule::default(), Arc::clone(adapter), 1)
+                .unwrap();
+
+        // SAFETY: This fixture only checks kernel selection. It never submits the synthetic call for execution.
+        binding.runtime =
+            Some(unsafe { KernelRuntime::new::<Compiler, ImageAdapter>(ordered_io_runtime_provider(["fixture"])) });
+        binding
+    }
+
     /// Reconstructs the portable identity from its staged body, as selection does before compilation.
     fn restored_definition() -> KernelDefinition<KernelExtension> {
         let portable = definition();
@@ -3411,6 +3621,7 @@ mod tests {
         select_kernels(program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
             .unwrap()
             .unwrap()
+            .into_program()
     }
 
     /// Stages a peer call over one vector input that supplies two elements per device.
@@ -3987,7 +4198,8 @@ mod tests {
         let selected =
             select_kernels(&program, Some(&binding(1)), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .into_program();
         let targets = selected.reference_discharge_targets(0).unwrap();
         assert_eq!(targets, vec![ReferenceDischargeTarget::External(ReferenceSource::Input { index: 0 })]);
         let discharged = selected.partially_discharge_references(0, &targets).unwrap();
@@ -5111,6 +5323,7 @@ mod tests {
             select_kernels(&manual, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
                 .unwrap()
                 .unwrap()
+                .program()
                 .to_string(),
             indoc! {"
                 lambda %0:f32[3, 4][sharding={mesh<['x'=2:manual]>, [{}, {'x'}]}] .
@@ -5150,6 +5363,7 @@ mod tests {
             )
                 .unwrap()
                 .unwrap()
+                .program()
                 .to_string(),
             indoc! {"
                 lambda %0:f32[3, 4][sharding={mesh<['x'=2:explicit]>, [{}, {'x'}]}] .
@@ -6359,7 +6573,7 @@ mod tests {
 
     #[test]
     fn test_kernel_call_context_call_projected_kernel() {
-        let definition = extended_definition();
+        let definition = extended_definition(1);
         let scalar = ArrayType::scalar(DataType::F32);
         let projected = trace_with_context(
             |context, input: ArrayTracer| context.call_projected_kernel(&definition, &[input]),
@@ -7763,7 +7977,7 @@ mod tests {
 
     #[test]
     fn test_kernel_compiler_binding_new_with_extensions() {
-        let definition = extended_definition();
+        let definition = extended_definition(1);
         let (_, program) = TestContext::trace(
             |inputs: Vec<TestTracer>| inputs[0].context().call_kernel(&definition, &inputs),
             definition.operation().input_types(),
@@ -7819,10 +8033,12 @@ mod tests {
         let binding = extension_binding::<0>("fixture");
         // Identical compiler configuration never bypasses the current body's family admission.
         assert_eq!(portable.configuration(), binding.configuration());
+        let binding = portable.with_kernel(&definition, binding).unwrap();
         let selected =
             select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .into_program();
         let compiler_configuration =
             Compiler.configuration_key(&FixtureTarget::Available, &1, &KernelSchedule::default()).unwrap();
         let producer =
@@ -7878,6 +8094,42 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_compiler_binding_with_kernel() {
+        let copy = differentiable_definition();
+        let square = square_definition();
+        let first = binding(1).with_kernel(&copy, binding(2)).unwrap().with_kernel(&square, binding(3)).unwrap();
+        let second = binding(1).with_kernel(&square, binding(3)).unwrap().with_kernel(&copy, binding(2)).unwrap();
+        let bindings = HashMap::from([(first.clone(), "original")]);
+        assert_eq!(first, second);
+        assert_eq!(bindings.get(&second), Some(&"original"));
+        assert_eq!(first.configuration(), second.configuration());
+        assert_eq!(first.for_kernel(&definition()), &binding(1));
+        assert_eq!(first.for_kernel(&copy), &binding(2));
+        assert_eq!(first.for_kernel(&square), &binding(3));
+
+        // Replacing an assignment leaves the original binding intact. Only the selected compiler transfers.
+        let changed = second.with_kernel(&copy, binding(3)).unwrap();
+        assert_ne!(first, changed);
+        assert_eq!(bindings.get(&changed), None);
+        assert_ne!(first.configuration(), changed.configuration());
+        assert_eq!(changed.with_kernel(&copy, first.clone()).unwrap(), first);
+        assert_eq!(binding(1).with_kernel(&copy, first).unwrap().for_kernel(&square), &binding(1));
+
+        // The configuration describes the artifact. Equality also distinguishes the accepted extension family.
+        let extended = extended_definition(1);
+        let portable = binding(1).with_kernel(&extended, binding(1)).unwrap();
+        let other = binding(1).with_kernel(&extended, extension_binding::<0>("ryft.test.aot")).unwrap();
+        assert_eq!(portable.configuration(), other.configuration());
+        assert_ne!(portable, other);
+        assert_ne!(hash_of(&portable), hash_of(&other));
+
+        assert_eq!(
+            binding(1).with_kernel(&extended_definition(0), binding(2)),
+            Err(KernelCallError::Type(TypeError::invalid("fixture extension has no semantic key"))),
+        );
+    }
+
+    #[test]
     fn test_kernel_compiler_binding_configuration() {
         let expected = [&5u64.to_le_bytes()[..], &[1, 2, 0, 0, 0], &13u64.to_le_bytes(), b"ryft.test.aot"].concat();
         assert_eq!(binding(2).configuration(), expected);
@@ -7920,6 +8172,7 @@ mod tests {
             1,
         )
         .unwrap();
+        let unavailable = binding(1).with_kernel(&definition, unavailable).unwrap();
         assert!(matches!(unavailable.admit(&definition, &facts), Err(KernelCallError::Compiler(_))));
         let changed = KernelExecutionFacts { platform_name: "other".into(), ..facts };
         assert_eq!(
@@ -7932,7 +8185,7 @@ mod tests {
     fn test_kernel_compiler_binding_report() {
         let definition = definition();
         let schedule = KernelSchedule::new().with_maximum_scratch_bytes(0);
-        let binding = KernelCompilerBinding::new(
+        let assigned = KernelCompilerBinding::new(
             Compiler,
             FixtureTarget::Available,
             u32::MAX,
@@ -7941,6 +8194,7 @@ mod tests {
             1,
         )
         .unwrap();
+        let binding = binding(1).with_kernel(&definition, assigned).unwrap();
         let report = binding.report(&definition).unwrap();
         assert_eq!(report.requested_schedule(), schedule);
         assert!(report.require_applied("maximum_scratch_bytes").is_err());
@@ -7952,7 +8206,16 @@ mod tests {
         let inspections = Arc::new(AtomicUsize::new(0));
         let first = binding(1).with_inspection_count(inspections.clone());
         let second = binding(2);
-        let report = first.report(&definition).unwrap();
+        let combined = second.clone().with_kernel(&definition, first).unwrap();
+        let report = combined.report(&definition).unwrap();
+        assert_eq!(
+            combined.code_generation_key(&report),
+            Err(KernelCallError::Invalid {
+                message: "select the compiler with `for_kernel` before computing the code generation key".into(),
+            }),
+        );
+
+        let first = combined.for_kernel(&definition);
         let other_report = second.report(&definition).unwrap();
         drop(definition);
 
@@ -7996,7 +8259,8 @@ mod tests {
         let portable = definition();
         let definition = restored_definition();
         let first_facts = facts().unwrap();
-        let first = binding.compile(&definition, &first_facts, None).unwrap();
+        let mut calls = KernelCalls::default();
+        let first = binding.compile(&definition, &first_facts, &mut calls, None).unwrap();
         assert_eq!(
             first.to_string(),
             indoc! {"
@@ -8017,7 +8281,8 @@ mod tests {
             encode_length_prefixed_pair(&compiler_configuration, first_facts.execution_key().unwrap().as_bytes());
         assert_eq!(first.validate_kernel_identity(&verified, Some((&producer, b"ryft.test.aot"))), Ok(()));
         let changed_version = KernelExecutionFacts { platform_version: "2".into(), ..first_facts.clone() };
-        let second = binding.compile(&definition, &changed_version, None).unwrap();
+        let mut calls = KernelCalls::default();
+        let second = binding.compile(&definition, &changed_version, &mut calls, None).unwrap();
         assert_eq!(
             second.validate_kernel_identity(&verified, Some((&producer, b"ryft.test.aot"))),
             Err(KernelCallError::Invalid {
@@ -8031,43 +8296,33 @@ mod tests {
     fn test_kernel_compiler_binding_compile_authenticated_cache() {
         let directory = tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap();
-        let key = CacheKey::for_test();
         let adapter = Arc::new(ImageAdapter::default());
-        let bind = |options| {
-            let mut binding = KernelCompilerBinding::new(
-                Compiler,
-                FixtureTarget::Available,
-                options,
-                KernelSchedule::default(),
-                Arc::clone(&adapter),
-                1,
-            )
-            .unwrap();
-            // SAFETY: This fixture only checks kernel selection. It never submits the synthetic call for execution.
-            binding.runtime =
-                Some(unsafe { KernelRuntime::new::<Compiler, ImageAdapter>(ordered_io_runtime_provider(["fixture"])) });
-            binding
-        };
         let definition = restored_definition();
         let facts = facts().unwrap();
-        let first = bind(1).compile(&definition, &facts, Some((&cache, &key))).unwrap();
+
+        let mut calls = KernelCalls::default();
+        let first = image_binding(FixtureTarget::Available, 1, &adapter)
+            .compile(&definition, &facts, &mut calls, Some(&cache))
+            .unwrap();
         assert_eq!(adapter.builds(), 1);
 
         // Reopen the disk and construct another binding. A fresh compiler must see the identical call and alias map.
         let reopened = DiskCache::open(directory.path()).unwrap();
-        let storage = Some((&reopened, &key));
-        assert_eq!(bind(1).compile(&definition, &facts, storage), Ok(first.clone()));
+        let storage = Some(&reopened);
+        let binding = image_binding(FixtureTarget::Available, 1, &adapter);
+        assert_eq!(binding.compile(&definition, &facts, &mut KernelCalls::default(), storage), Ok(first.clone()));
         assert_eq!(adapter.builds(), 1);
 
         // Matching configuration bytes do not authorize a caller without the private runtime.
-        let mut explicit = bind(1);
+        let mut explicit = binding.clone();
         explicit.runtime = None;
-        assert_eq!(explicit.compile(&definition, &facts, storage), Ok(first.clone()));
+        assert_eq!(explicit.compile(&definition, &facts, &mut KernelCalls::default(), storage), Ok(first.clone()));
         assert_eq!(adapter.builds(), 2);
 
         let changed = KernelExecutionFacts { platform_version: "2".into(), ..facts.clone() };
-        assert_ne!(bind(1).compile(&definition, &changed, storage).unwrap(), first);
-        assert_ne!(bind(2).compile(&definition, &facts, storage).unwrap(), first);
+        assert_ne!(binding.compile(&definition, &changed, &mut KernelCalls::default(), storage).unwrap(), first);
+        let other = image_binding(FixtureTarget::Available, 2, &adapter);
+        assert_ne!(other.compile(&definition, &facts, &mut KernelCalls::default(), storage).unwrap(), first);
         assert_eq!(adapter.builds(), 4);
     }
 
@@ -8086,7 +8341,7 @@ mod tests {
         .unwrap();
         for binding in [binding(1), unavailable] {
             assert_eq!(
-                binding.compile(&definition, &changed_platform, None).unwrap_err(),
+                binding.compile(&definition, &changed_platform, &mut KernelCalls::default(), None).unwrap_err(),
                 KernelCallError::Invalid { message: "fixture execution platform mismatch".into() },
             );
         }
@@ -8136,17 +8391,18 @@ mod tests {
         };
         let binding = bind(false);
         let report = binding.report(&portable).unwrap();
-        assert_eq!(binding.compile(&definition, &facts, None).unwrap().target_name(), "fixture");
+        let mut calls = KernelCalls::default();
+        assert_eq!(binding.compile(&definition, &facts, &mut calls, None).unwrap().target_name(), "fixture");
         configuration.store(1, Ordering::SeqCst);
         let error = KernelCallError::Invalid {
             message: "selected kernel custom call adapter configuration changed after binding".into(),
         };
         assert_eq!(binding.code_generation_key(&report).unwrap_err(), error);
-        assert_eq!(binding.compile(&definition, &facts, None).unwrap_err(), error);
+        assert_eq!(binding.compile(&definition, &facts, &mut calls, None).unwrap_err(), error);
 
         configuration.store(0, Ordering::SeqCst);
         assert_eq!(
-            bind(true).compile(&definition, &facts, None).unwrap_err(),
+            bind(true).compile(&definition, &facts, &mut KernelCalls::default(), None).unwrap_err(),
             KernelCallError::Invalid {
                 message: "kernel custom call adapter configuration changed during compilation".into(),
             },
@@ -8225,16 +8481,17 @@ mod tests {
         };
         let binding = bind(false);
         let report = binding.report(&portable).unwrap();
-        assert_eq!(binding.compile(&definition, &facts, None).unwrap().target_name(), "fixture");
+        let mut calls = KernelCalls::default();
+        assert_eq!(binding.compile(&definition, &facts, &mut calls, None).unwrap().target_name(), "fixture");
         configuration.store(1, Ordering::SeqCst);
         let error =
             KernelCallError::Invalid { message: "selected kernel compiler configuration changed after binding".into() };
         assert_eq!(binding.code_generation_key(&report).unwrap_err(), error);
-        assert_eq!(binding.compile(&definition, &facts, None).unwrap_err(), error);
+        assert_eq!(binding.compile(&definition, &facts, &mut calls, None).unwrap_err(), error);
 
         configuration.store(0, Ordering::SeqCst);
         assert_eq!(
-            bind(true).compile(&definition, &facts, None).unwrap_err(),
+            bind(true).compile(&definition, &facts, &mut KernelCalls::default(), None).unwrap_err(),
             KernelCallError::Invalid { message: "kernel compiler configuration changed during compilation".into() },
         );
     }
@@ -8247,6 +8504,188 @@ mod tests {
         assert_eq!(selected.to_string(), SELECTED_IDENTITY);
         assert!(selected.effects().classes().is_empty());
         assert_eq!(selected.regions().len(), 1);
+    }
+
+    #[test]
+    fn test_select_kernels_compiles_each_distinct_kernel_once() {
+        let copy: KernelDefinition = KernelDefinition::trace(scalar_call(), |(references, _)| {
+            references[0].context().invoke_with_provenance_scope(ProvenanceScope::new("copy"), || {
+                references[0].write(&references[0].read()?)
+            })
+        })
+        .unwrap();
+
+        let scalar = ArrayType::scalar(DataType::F32);
+        let replicated = Sharding::replicated(test_manual_mesh("device", 2), 0);
+        let placed = scalar.clone().with_sharding(replicated).unwrap();
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let context = inputs[0].context();
+                let first = context.call_kernel(&copy, &inputs[..1])?;
+                let squared = context.call_kernel(&square_definition(), &first)?;
+                let last = context.call_kernel(&differentiable_definition(), &inputs[1..])?;
+                Ok(vec![squared[0].clone(), last[0].clone()])
+            },
+            vec![Type::Array(scalar.clone()), Type::Array(placed.clone())],
+        )
+        .unwrap();
+
+        let admissions = Arc::new(AtomicUsize::new(0));
+        let compilations = Arc::new(AtomicUsize::new(0));
+        let target =
+            FixtureTarget::Counting { admissions: Arc::clone(&admissions), compilations: Arc::clone(&compilations) };
+        let adapter = Arc::new(ImageAdapter::default());
+        let binding = image_binding(target, 1, &adapter);
+        let select = |cache| {
+            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), cache, facts)
+                .unwrap()
+                .unwrap()
+                .into_program()
+        };
+
+        // The compiler must admit all three calls, even though both copies use the same code.
+        let selected = select(None);
+        assert_eq!(admissions.load(Ordering::Relaxed), 3);
+        assert_eq!(compilations.load(Ordering::Relaxed), 2);
+
+        // Only the first copy has a source location and only the last has a placed input.
+        let [first, squared, last] = selected.instructions() else { panic!("expected three calls") };
+        let (Operation::CustomCall(first), Operation::CustomCall(squared), Operation::CustomCall(last)) =
+            (first.operation(), squared.operation(), last.operation())
+        else {
+            panic!("expected three custom calls");
+        };
+        assert_eq!(first.output_types(), &[scalar]);
+        assert_eq!(last.output_types(), &[placed]);
+        assert_eq!(first.input_output_aliases(), last.input_output_aliases());
+        assert_eq!(
+            first.attributes(),
+            last.clone().with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, r#"["copy"]"#).attributes(),
+        );
+        assert_ne!(squared.attributes(), last.attributes());
+
+        // A new selection starts empty. With a disk cache only the first selection needs the compiler.
+        let expected = selected.to_string();
+        assert_eq!(select(None).to_string(), expected);
+        assert_eq!(compilations.load(Ordering::Relaxed), 4);
+
+        let directory = tempdir().unwrap();
+        let cache = DiskCache::open(directory.path()).unwrap();
+        assert_eq!(select(Some(&cache)).to_string(), expected);
+        assert_eq!(compilations.load(Ordering::Relaxed), 6);
+
+        // A warm selection loads each image once. The second copy reuses the already validated image.
+        let validations = adapter.validations();
+        assert_eq!(select(Some(&cache)).to_string(), expected);
+        assert_eq!(adapter.validations() - validations, 2);
+        assert_eq!(compilations.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn test_select_kernels_per_kernel_bindings() {
+        let copy = differentiable_definition();
+        let square = square_definition();
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let context = inputs[0].context();
+                let first = context.call_kernel(&copy, &inputs)?;
+                context.call_kernel(&square, &first)
+            },
+            copy.operation().input_types(),
+        )
+        .unwrap();
+
+        let directory = tempdir().unwrap();
+        let cache = DiskCache::open(directory.path()).unwrap();
+        let select = |binding: &KernelCompilerBinding| {
+            select_kernels(
+                &program,
+                Some(binding),
+                &["fixture".to_owned()],
+                LoweringRules::builtin(),
+                Some(&cache),
+                facts,
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        // Only the square uses the image compiler. Its disk entry survives a change to the default compiler.
+        let adapter = Arc::new(ImageAdapter::default());
+        let image = image_binding(FixtureTarget::Available, 1, &adapter);
+        let mixed = cpu_binding(b"copy", "copy", 1).with_kernel(&square, image.clone()).unwrap();
+        let selected = select(&mixed);
+        assert_eq!(selected.runtimes().len(), 1);
+
+        let targets = selected.program().instructions().iter().map(|instruction| {
+            let Operation::CustomCall(call) = instruction.operation() else { panic!("expected a custom call") };
+            call.target_name()
+        });
+        assert_eq!(targets.collect::<Vec<_>>(), ["copy", ORDERED_IO_RUNTIME_IDENTIFIER]);
+        assert_eq!(adapter.builds(), 1);
+
+        let other = image_binding(FixtureTarget::Available, 2, &adapter);
+        let shared = other.with_kernel(&square, image.clone()).unwrap();
+        let selected = select(&shared);
+        assert_eq!(selected.runtimes().len(), 1);
+        assert_eq!(adapter.builds(), 2);
+        assert_eq!(select(&shared).program().to_string(), selected.program().to_string());
+        assert_eq!(adapter.builds(), 2);
+
+        // An unselected assignment grants no runtime. A call that names the same handler requires an explicit provider,
+        // whichever call occurs first.
+        let unused = binding(1).with_kernel(&definition(), image.clone()).unwrap();
+        assert!(select(&unused).runtimes().is_empty());
+
+        let explicit = cpu_binding(b"explicit", ORDERED_IO_RUNTIME_IDENTIFIER, 1);
+        let first = explicit.clone().with_kernel(&copy, image.clone()).unwrap();
+        let last = explicit.with_kernel(&square, image).unwrap();
+        assert!(select(&first).runtimes().is_empty());
+        assert!(select(&last).runtimes().is_empty());
+    }
+
+    #[test]
+    fn test_select_kernels_without_semantic_key() {
+        let definition = extended_definition(0);
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let context = inputs[0].context();
+                let first = context.call_kernel(&definition, &inputs)?;
+                context.call_kernel(&definition, &first)
+            },
+            definition.operation().input_types(),
+        )
+        .unwrap();
+
+        let compilations = Arc::new(AtomicUsize::new(0));
+        let default = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<0>>(
+            Compiler,
+            FixtureTarget::Counting { admissions: Arc::default(), compilations: Arc::clone(&compilations) },
+            1,
+            KernelSchedule::default(),
+            Adapter::new("fixture"),
+            1,
+        )
+        .unwrap();
+
+        let binding = default.with_kernel(&extended_definition(1), binding(2)).unwrap();
+        let selected =
+            select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
+                .unwrap()
+                .unwrap()
+                .into_program();
+        assert_eq!(compilations.load(Ordering::Relaxed), 2);
+
+        // Execution still recognizes the kernel, but a consumer cannot recover a reusable artifact from the call.
+        let Operation::CustomCall(call) = selected.instructions()[0].operation() else {
+            panic!("expected a custom call");
+        };
+        assert!(call.has_kernel_attribute());
+        assert!(!call.attributes().iter().any(|(name, _)| name == KERNEL_SEMANTIC_ATTRIBUTE));
+        assert_eq!(
+            call.validate_kernel_identity(&definition.verify().unwrap(), None),
+            Err(KernelCallError::Invalid { message: "incomplete or mistyped kernel identity annotations".into() }),
+        );
     }
 
     #[test]
@@ -8624,7 +9063,8 @@ mod tests {
         let selected_custom_scan =
             select_kernels(&program, Some(&binding(1)), &["fixture".to_owned()], &custom_scan_rules, None, facts)
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .into_program();
         assert_eq!(
             selected_custom_scan.to_string(),
             indoc! {"
@@ -8792,6 +9232,7 @@ mod tests {
             })
             .unwrap()
             .unwrap()
+            .into_program()
         };
         let cpu = select(&["cpu".to_owned()]);
         let both = select(&["cpu".to_owned(), "cuda".to_owned()]);
@@ -8901,8 +9342,10 @@ mod tests {
             Err(Error::KernelCall(KernelCallError::Invalid { message }))
                 if message == "kernel call has no explicitly enabled XLA compiler binding",
         ));
-        let selected =
-            select_kernels(&program, Some(&binding(1)), &cpu_and_cuda, &rules, None, facts).unwrap().unwrap();
+        let selected = select_kernels(&program, Some(&binding(1)), &cpu_and_cuda, &rules, None, facts)
+            .unwrap()
+            .unwrap()
+            .into_program();
         let region = selected.instructions()[0].regions()[0];
         let body = selected.region_ref(region).unwrap();
         let [call] = body.instructions() else {
@@ -9145,11 +9588,13 @@ mod tests {
         let first =
             select_kernels(&program, Some(&successful), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .into_program();
         let second =
             select_kernels(&program, Some(&successful), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .into_program();
         assert_eq!(first.to_string(), SELECTED_IDENTITY);
         assert_eq!(second.to_string(), first.to_string());
         assert!(first.effects().classes().is_empty());

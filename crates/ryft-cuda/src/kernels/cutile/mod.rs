@@ -54,11 +54,15 @@
 //! [Restoring a configuration](Compiler::from_configuration) requires an exact match with [`lowering_sha256`]. A change
 //! to any hashed input invalidates earlier configurations, manifests, and tuning records.
 //!
-//! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
+//! When an elementwise floating-point product feeds only an addition or subtraction, the lowering can contract them
 //! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma). This
 //! rounds once. For example, `f32::MAX * 2.0 - f32::MAX` then yields `f32::MAX`. If another live instruction needs the
 //! product, its separate rounding can overflow to infinity. Hardware `f32` global atomic additions follow NVIDIA GPU
 //! memory controller semantics and may flush subnormal inputs and results to zero.
+//!
+//! For a loop update such as `total += left.dot::<f32>(right)`, the lowering can use the previous total as the matrix
+//! accumulator. This can change the rounding of the sum. A product that another operation also uses or that needs a
+//! separate conversion keeps its own accumulator.
 //!
 //! # Explicit Implementations
 //!
@@ -336,9 +340,9 @@ impl Target {
 /// Code generation controls, bounded Tile IR construction limits, and subprocess supervision deadlines.
 ///
 /// [`Self::optimization_level`], [`Self::line_info`], [`Self::worker_warps`], [`Self::occupancy`],
-/// [`Self::pointer_loads`] and [`Self::tma_stores`] affect generated Tile IR or cubin output and participate in the
-/// relocatable compiler configuration key. Construction budgets, timeouts and byte limits govern host admission and
-/// subprocess execution.
+/// [`Self::pointer_loads`], [`Self::tma_stores`] and [`Self::clamped_indices`] affect generated Tile IR or cubin output
+/// and participate in the relocatable compiler configuration key. Construction budgets, timeouts and byte limits govern
+/// host admission and subprocess execution.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Options {
     /// Assembler optimization level in `0..=3`.
@@ -353,11 +357,14 @@ pub struct Options {
     /// Optional CTA occupancy hint (i.e., `occupancy`).
     occupancy: Option<u32>,
 
-    /// Sorted, distinct indices of matrix inputs to load through element pointers.
+    /// Sorted, distinct indices of inputs to load through element pointers.
     pointer_loads: Vec<usize>,
 
     /// Whether the assembler may use the Tensor Memory Accelerator for stores through partition views.
     tma_stores: bool,
+
+    /// Whether to limit indices to their valid range instead of rejecting kernels that would have to check them.
+    clamped_indices: bool,
 
     /// Compile a separate range of the flattened grid for each rank of a gather.
     per_shard: bool,
@@ -380,6 +387,9 @@ pub struct Options {
     /// Total wall-clock deadline of one admission or compilation, including toolchain probes.
     process_timeout: Duration,
 
+    /// Whether to keep the optimization remarks of the assembler.
+    remarks: bool,
+
     /// Maximum bytes retained from each child output stream.
     maximum_diagnostic_bytes: usize,
 
@@ -397,6 +407,7 @@ impl Options {
             occupancy: None,
             pointer_loads: Vec::new(),
             tma_stores: true,
+            clamped_indices: false,
             per_shard: false,
             static_shapes: false,
             cluster_size: None,
@@ -404,6 +415,7 @@ impl Options {
             maximum_instructions: 16_384,
             compiler_timeout: Duration::from_secs(120),
             process_timeout: Duration::from_secs(150),
+            remarks: false,
             maximum_diagnostic_bytes: MAXIMUM_DIAGNOSTIC_BYTES,
             maximum_artifact_bytes: MAXIMUM_ARTIFACT_BYTES,
         }
@@ -461,15 +473,17 @@ impl Options {
         Ok(self)
     }
 
-    /// Selects read-only matrices to load through element pointers even when the whole tile fits a partition view.
-    /// This lets the assembler schedule different copy instructions for the two operands of a dot. For example,
+    /// Selects read-only arrays to load through element pointers even when the whole tile fits a partition view.
+    /// This lets the assembler schedule different copy instructions for the two inputs of a dot. For example,
     /// `Options::new().with_pointer_loads([1])` keeps the first input eligible for a partition load and computes
     /// element addresses for the second. The assembler chooses the instructions and their overlap.
     ///
     /// Indices start at zero and count reference parameters in declaration order, including outputs, mutable inputs and
     /// peer references. Prefetched scalars are excluded. Each call replaces the previous selection. An empty selection
-    /// restores the default. Compilation rejects missing parameters, writable references and ranks other than two. The
-    /// choice affects neither staging copies nor publication flags.
+    /// restores the default. Compilation rejects missing parameters and writable references. The choice affects neither
+    /// staging copies nor publication flags.
+    ///
+    /// See [`Compiler`] for the `partition[i]` settings in the [compiler report](ryft_kernels::KernelCompiler::report).
     pub fn with_pointer_loads(mut self, parameters: impl IntoIterator<Item = usize>) -> Self {
         self.pointer_loads = parameters.into_iter().collect();
         self.pointer_loads.sort_unstable();
@@ -483,6 +497,22 @@ impl Options {
     /// lowering.
     pub fn with_tma_stores(mut self, enabled: bool) -> Self {
         self.tma_stores = enabled;
+        self
+    }
+
+    /// Controls what happens to an index that must be checked while the kernel runs, such as the index of a tile load
+    /// without padding that comes from a table. A running cuTile kernel cannot report a failure, so compilation rejects
+    /// such a kernel by default. When enabled, the kernel limits the index to its valid range instead.
+    ///
+    /// A kernel compiled with this option never uses an invalid index to access memory outside an array, but it
+    /// accesses a different tile than requested and reports no error. For example, a load of tile `-1` returns tile
+    /// `0`, and a store through a negative tile index overwrites tile `0`. Enable it only if all indices are known to
+    /// be valid. The [interpreter](ryft_kernels::KernelDefinition::interpret) returns an error for an invalid index and
+    /// can verify this. The compiler report lists each limited index as
+    /// [`Emulated`](ryft_kernels::KernelSetting::Emulated). Indices that are proven to be valid (e.g., by the range of
+    /// a loop) are not affected.
+    pub fn with_clamped_indices(mut self, enabled: bool) -> Self {
+        self.clamped_indices = enabled;
         self
     }
 
@@ -555,6 +585,16 @@ impl Options {
         Ok(self)
     }
 
+    /// Controls whether [`CompiledKernel::remarks`] returns the optimization remarks of `tileiras`, which tell whether
+    /// it copies tiles with the Tensor Memory Accelerator and which tensor core instructions it selects. The generated
+    /// code is the same with and without them, so this option does not take part in the configuration key.
+    /// A [native implementation](Self::with_ptx) has no remarks. The remarks count toward the
+    /// [diagnostic limit](Self::with_maximum_diagnostic_bytes).
+    pub fn with_remarks(mut self, enabled: bool) -> Self {
+        self.remarks = enabled;
+        self
+    }
+
     /// Limits stdout and stderr separately for each tool invocation, including version probes. The supervisor stops the
     /// process group if either stream exceeds `maximum` bytes. Exceeding the limit during capture or after replacing
     /// invalid UTF-8 sequences returns [`Error::Tool`] with each diagnostic clipped at a character boundary.
@@ -608,24 +648,14 @@ impl Options {
         &self.pointer_loads
     }
 
-    /// Checks the selection against the full signature, including any peer references.
-    fn validate_pointer_loads<E: CuTileExtension>(&self, kernel: &VerifiedKernel<'_, E>) -> Result<(), Error> {
-        let parameters = kernel.definition().operation().parameters();
-        for &index in &self.pointer_loads {
-            if !parameters.get(index).is_some_and(|parameter| {
-                parameter.access() == KernelParameterAccess::ReadOnly && parameter.r#type().rank() == 2
-            }) {
-                return Err(Error::Invalid {
-                    message: format!("pointer loads require a read-only matrix at parameter {index}"),
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// Returns whether partition stores may use the Tensor Memory Accelerator.
     pub fn tma_stores(&self) -> bool {
         self.tma_stores
+    }
+
+    /// Returns whether the kernel limits indices that it cannot check to their valid range.
+    pub fn clamped_indices(&self) -> bool {
+        self.clamped_indices
     }
 
     /// Returns the Tile IR construction budget.
@@ -643,6 +673,11 @@ impl Options {
         self.process_timeout
     }
 
+    /// Returns whether compilation keeps the optimization remarks of the assembler.
+    pub fn remarks(&self) -> bool {
+        self.remarks
+    }
+
     /// Returns the maximum retained bytes per output stream.
     pub fn maximum_diagnostic_bytes(&self) -> usize {
         self.maximum_diagnostic_bytes
@@ -651,6 +686,19 @@ impl Options {
     /// Returns the maximum accepted cubin size.
     pub fn maximum_artifact_bytes(&self) -> usize {
         self.maximum_artifact_bytes
+    }
+
+    /// Checks the selection against the full signature, including any peer references.
+    fn validate_pointer_loads<E: CuTileExtension>(&self, kernel: &VerifiedKernel<'_, E>) -> Result<(), Error> {
+        let parameters = kernel.definition().operation().parameters();
+        for &index in &self.pointer_loads {
+            if parameters.get(index).is_none_or(|parameter| parameter.access() != KernelParameterAccess::ReadOnly) {
+                return Err(Error::Invalid {
+                    message: format!("pointer loads require a read-only array at parameter {index}"),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -688,6 +736,9 @@ pub struct CompiledKernel {
 
     /// Ryft manifest retained for reload without invoking the assembler.
     manifest: Vec<u8>,
+
+    /// Optimization remarks of the assembler, if the options requested them.
+    remarks: Option<String>,
 }
 
 impl CompiledKernel {
@@ -795,16 +846,7 @@ impl CompiledKernel {
             return Err(Error::Artifact { message: "manifest does not match the lowered parameters or grid".into() });
         }
 
-        Self::new(
-            kernel,
-            peer,
-            parsed,
-            manifest.to_vec(),
-            cubin,
-            semantic_key,
-            assembly.programs_per_shard,
-            assembly.tensor_maps(),
-        )
+        Self::new(kernel, peer, parsed, manifest.to_vec(), cubin, semantic_key, assembly.programs_per_shard, ptx)
     }
 
     /// Serializes the manifest once while the compiler still owns the validated lowering and its digests.
@@ -815,11 +857,11 @@ impl CompiledKernel {
         cubin: Vec<u8>,
         semantic_key: String,
         programs_per_shard: Option<u32>,
-        tensor_maps: Vec<PtxTensorMap>,
+        ptx: Option<&PtxKernel>,
     ) -> Result<Self, Error> {
         let encoded = serde_json::to_vec(&manifest)?;
         Self::validate_size(encoded.len(), cubin.len())?;
-        Self::new(kernel, peer, manifest, encoded, cubin, semantic_key, programs_per_shard, tensor_maps)
+        Self::new(kernel, peer, manifest, encoded, cubin, semantic_key, programs_per_shard, ptx)
     }
 
     /// Builds the physical argument mapping and checks the cubin and launch contract for both fresh and restored
@@ -832,8 +874,9 @@ impl CompiledKernel {
         cubin: Vec<u8>,
         semantic_key: String,
         programs_per_shard: Option<u32>,
-        tensor_maps: Vec<PtxTensorMap>,
+        ptx: Option<&PtxKernel>,
     ) -> Result<Self, Error> {
+        let tensor_maps = ptx.map_or_else(Vec::new, |binding| binding.tensor_maps().to_vec());
         let mut arguments = Vec::new();
         for (index, parameter) in parsed.parameters.into_iter().enumerate() {
             arguments.push(CudaKernelParameterBinding::Array(index));
@@ -860,6 +903,14 @@ impl CompiledKernel {
             .map(|parameter| parameter.r#type().into_owned())
             .collect();
 
+        // Generated code assumes aligned arrays, whereas a PTX entry states its own requirement. The peer launcher
+        // checks its addresses itself, because the flags of a staged input only need the alignment of a `u32`.
+        let pointer_alignment = match ptx {
+            Some(binding) => binding.artifact().pointer_alignment(),
+            None if peer.is_some() => 1,
+            None => PARAMETER_ALIGNMENT,
+        };
+
         let artifact = CudaKernelArtifact::new(
             CudaArtifactFormat::Cubin,
             cubin,
@@ -870,6 +921,7 @@ impl CompiledKernel {
             CudaKernelAbi::new("cutile_python_v2", 2, abi)
                 .map_err(|error| Error::Artifact { message: error.to_string() })?,
         )
+        .and_then(|artifact| artifact.with_pointer_alignment(pointer_alignment))
         .map_err(|error| Error::Artifact { message: error.to_string() })?;
 
         // Only automatic subdivision turns a single logical invocation into multiple physical blocks. Both compilation
@@ -891,6 +943,7 @@ impl CompiledKernel {
             configuration_key: parsed.configuration_key,
             semantic_key,
             manifest,
+            remarks: None,
         })
     }
 
@@ -901,7 +954,11 @@ impl CompiledKernel {
     /// buffers and exact in-place updates need no copy. The check compares device address ranges and assumes that
     /// overlapping storage uses the same virtual mapping.
     ///
-    /// For a [native implementation](PtxKernel), respect the entry point's declared alignment requirements.
+    /// The generated code assumes that every array starts at a multiple of 16 bytes, which holds for buffers from XLA
+    /// and for CUDA allocations. A direct launch or a command buffer rejects any other pointer, such as one to a
+    /// subview that starts at an arbitrary element. Copy such a subview to an aligned allocation first. For a
+    /// [native implementation](PtxKernel), respect the entry point's declared alignment requirements. Declare them with
+    /// [`CudaKernelArtifact::with_pointer_alignment`] on the artifact of the binding to have launches check them.
     ///
     /// Keep this artifact or restore it with [`Self::from_manifest`]. Constructing a new [`CudaKernelArtifact`] from
     /// the image and flattened ABI alone loses the array spans needed for these checks. An explicit grid retains its
@@ -935,6 +992,14 @@ impl CompiledKernel {
         &self.manifest
     }
 
+    /// Returns the optimization remarks that `tileiras` printed for this kernel. Returns [`None`] for a native PTX
+    /// implementation, a kernel restored from a manifest or cache, or a compilation that did not
+    /// [request remarks](Options::with_remarks). Their text can change with each release of `tileiras`, so avoid
+    /// relying on it in code.
+    pub fn remarks(&self) -> Option<&str> {
+        self.remarks.as_deref()
+    }
+
     /// Enforces the same size bounds before decoding a persisted manifest and before publishing a fresh artifact.
     fn validate_size(manifest_bytes: usize, cubin_bytes: usize) -> Result<(), Error> {
         if manifest_bytes > MAXIMUM_MANIFEST_BYTES || cubin_bytes > MAXIMUM_ARTIFACT_BYTES {
@@ -944,8 +1009,9 @@ impl CompiledKernel {
     }
 }
 
-/// Required byte alignment of array bases in a peer launch. Publication flags need only `u32` alignment.
-pub(crate) const PEER_PARAMETER_ALIGNMENT: u64 = 16;
+/// Alignment in bytes that generated code assumes for the start of every array, because `tileiras` only copies tiles in
+/// bulk from and to aligned arrays. The publication flags of a peer launch need only `u32` alignment.
+pub(crate) const PARAMETER_ALIGNMENT: u64 = 16;
 
 /// A cubin paired with the checked group signature used by [`Compiler::compile_peer`].
 ///
@@ -1016,6 +1082,11 @@ impl CompiledPeerKernel {
     #[inline]
     pub fn manifest(&self) -> &[u8] {
         self.compiled().manifest()
+    }
+
+    /// Returns the [optimization remarks](CompiledKernel::remarks) of the assembler, if the options requested them.
+    pub fn remarks(&self) -> Option<&str> {
+        self.compiled().remarks()
     }
 
     /// Returns whether each physical launch covers a separate [shard](PeerKernel::programs_per_shard).
@@ -1129,11 +1200,15 @@ struct Configuration {
     /// Optional CTA occupancy hint (i.e., `occupancy`).
     occupancy: Option<u32>,
 
-    /// Sorted, distinct indices of read-only matrix parameters lowered with element pointers.
+    /// Sorted, distinct indices of read-only array parameters lowered with element pointers.
     pointer_loads: Vec<usize>,
 
     /// Whether the assembler may use the Tensor Memory Accelerator for partition stores.
     tma_stores: bool,
+
+    /// Whether indices that would need a runtime check are limited to their valid range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    clamped_indices: bool,
 
     /// Whether to split the launch by rank.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1174,6 +1249,7 @@ impl Configuration {
             occupancy: options.occupancy(),
             pointer_loads: options.pointer_loads().to_vec(),
             tma_stores: options.tma_stores(),
+            clamped_indices: options.clamped_indices(),
             per_shard: options.per_shard,
             static_shapes: options.static_shapes,
             cluster_size: options.cluster_size,
@@ -1193,6 +1269,7 @@ impl Configuration {
             && self.occupancy == options.occupancy()
             && self.pointer_loads == options.pointer_loads()
             && self.tma_stores == options.tma_stores()
+            && self.clamped_indices == options.clamped_indices()
             && self.per_shard == options.per_shard
             && self.static_shapes == options.static_shapes
             && self.cluster_size == options.cluster_size
@@ -1243,6 +1320,7 @@ impl Configuration {
             occupancy: self.occupancy,
             pointer_loads: self.pointer_loads.clone(),
             tma_stores: self.tma_stores,
+            clamped_indices: self.clamped_indices,
             per_shard: self.per_shard,
             static_shapes: self.static_shapes,
             cluster_size: self.cluster_size,
@@ -1314,11 +1392,6 @@ impl Assembly {
             (target.architecture(), [1, 1, 1], 0)
         };
         Ok(Self { tile_ir, ptx, grid, programs_per_shard, target, block, shared_memory_bytes })
-    }
-
-    /// Optional extra arguments for explicitly bound native code.
-    fn tensor_maps(&self) -> Vec<PtxTensorMap> {
-        self.ptx.as_ref().map_or_else(Vec::new, |binding| binding.tensor_maps().to_vec())
     }
 
     /// Returns the exact bytes to hash and pass to the selected assembler.
@@ -1638,8 +1711,16 @@ pub(crate) mod tests {
 
     /// Restores a structurally valid cuTile output for `verified`.
     pub(crate) fn fixture_output_for<E: CuTileExtension>(verified: &VerifiedKernel<'_, E>) -> CompiledKernel {
+        fixture_output_with_options(verified, &Options::default())
+    }
+
+    /// Restores a structurally valid cuTile output for `verified` compiled with `options`.
+    pub(super) fn fixture_output_with_options<E: CuTileExtension>(
+        verified: &VerifiedKernel<'_, E>,
+        options: &Options,
+    ) -> CompiledKernel {
         let bytes = cubin();
-        let manifest = serde_json::to_vec(&manifest(verified, &bytes)).unwrap();
+        let manifest = serde_json::to_vec(&manifest_with_options(verified, &bytes, options)).unwrap();
         CompiledKernel::from_manifest(verified, &manifest, bytes).unwrap()
     }
 
@@ -1677,6 +1758,21 @@ pub(crate) mod tests {
         let left = ArrayType::new_static(DataType::F32, [33, 35]);
         let right = ArrayType::new_static(DataType::F32, [35, 34]);
         matmul::definition(&left, &right).unwrap()
+    }
+
+    /// Copies the pair of matrix rows that a runtime index selects. Each pair is a complete tile and has no padding.
+    pub(super) fn selected_rows() -> KernelDefinition {
+        #[kernel(crate = "ryft_kernels")]
+        fn select(
+            #[input(data_type = I32, rank = 0)] index: &Array,
+            #[input(data_type = F32, rank = 2)] values: &Array,
+            #[output(data_type = F32, shape = [2, 4])] output: &mut Array,
+        ) {
+            let rows = values.tiles([2, 4]);
+            output.store(rows.load([index.load(), 0i32]));
+        }
+
+        select::definition(&ArrayType::scalar(DataType::I32), &ArrayType::new_static(DataType::F32, [4, 4])).unwrap()
     }
 
     /// A `BF16` product followed by an `F32` fused multiply-add, both staged as explicit cuTile intrinsics.
@@ -2161,6 +2257,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_options_with_clamped_indices() {
+        assert!(!Options::default().clamped_indices());
+        let options = Options::default().with_clamped_indices(true);
+        assert!(options.clamped_indices());
+        assert_eq!(options.with_clamped_indices(false), Options::default());
+    }
+
+    #[test]
     fn test_options_with_per_shard_launches() {
         let options = Options::default().with_per_shard_launches(true);
         assert!(options.per_shard);
@@ -2236,6 +2340,13 @@ pub(crate) mod tests {
                         == "process timeout must exceed the positive compiler timeout and be at most 86400 seconds",
             ));
         }
+    }
+
+    #[test]
+    fn test_options_with_remarks() {
+        assert!(!Options::default().remarks());
+        assert!(Options::default().with_remarks(true).remarks());
+        assert_eq!(Options::default().with_remarks(true).with_remarks(false), Options::default());
     }
 
     #[test]
@@ -2576,6 +2687,7 @@ pub(crate) mod tests {
     fn test_compiled_kernel_artifact() {
         let (_, output) = fixture_output();
         assert_eq!(output.artifact().bytes(), cubin());
+        assert_eq!(output.artifact().pointer_alignment(), 16);
         assert_eq!(
             output.artifact().abi().parameters(),
             &[
@@ -2795,6 +2907,7 @@ pub(crate) mod tests {
         let schedule = KernelSchedule::new();
         let maps = [PtxTensorMap::new(2, [128, 64]), PtxTensorMap::new(1, [128, 64])];
         let artifact = ptx_artifact(PtxKernel::abi(&kernel, true, maps.len()).unwrap(), 4);
+        let artifact = artifact.with_pointer_alignment(64).unwrap();
         // SAFETY: The fixture exercises manifest restoration without assembling or executing the entry.
         let binding = unsafe { PtxKernel::bind_peer(&peer, artifact.clone(), true, maps.to_vec()) }.unwrap();
         let options = Options::new().with_ptx(binding.clone());
@@ -2813,6 +2926,7 @@ pub(crate) mod tests {
         assert_eq!(compiled.tensor_maps(), &maps);
         assert_eq!(compiled.programs_per_shard(), Some(4));
         assert_eq!(compiled.artifact().abi().parameters().len(), 23);
+        assert_eq!(compiled.artifact().pointer_alignment(), 64);
 
         // The ABI and the PTX bytes alone cannot identify the order or transfer shape of the maps.
         let smaller = PtxTensorMap::new(2, [32, 64]);
@@ -2983,6 +3097,14 @@ pub(crate) mod tests {
         assert!(!configuration.matches(target, &options.clone().with_pointer_loads([1]), &schedule));
         assert!(!configuration.matches(target, &options.clone().with_tma_stores(false), &schedule));
         assert!(!configuration.matches(target, &options, &KernelSchedule::default()));
+
+        // The default leaves no trace in the serialized key, and the manifest restores the enabled option.
+        assert!(!serde_json::to_string(&configuration).unwrap().contains("clamped_indices"));
+        let options = options.with_clamped_indices(true);
+        assert!(!configuration.matches(target, &options, &schedule));
+        let configuration = Configuration::new(test_toolchain(), target, &options, &schedule);
+        assert!(serde_json::to_string(&configuration).unwrap().contains(r#""clamped_indices":true"#));
+        assert!(configuration.lowering_options().clamped_indices());
     }
 
     #[test]

@@ -169,13 +169,14 @@
 //! and shape arithmetic. In a tiled kernel, the statement `let [row, column] = output.tile_index();` outside loops and
 //! conditions binds the coordinates of the current tile. A tile view is declared as a `let` initializer such as
 //! `let tiles = input.tiles([width]).pad(0.0);` and loaded with `tiles.load([index])`, where the index counts tiles.
-//! Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding value. For a writable
-//! view, `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`] that
-//! clips the tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate on a
-//! subarray. Dynamic stores can update an initialized `inout` array but cannot establish output coverage.
-//! `output.store(value)` writes the window of the current program. Use `window_mask()` on a reference or view to
-//! identify its valid elements. The functions `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where`
-//! take explicit masks. Allocate local storage with `scratch` or `scratch_aligned`. To copy between views, write
+//! Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding value. Without `pad`,
+//! every index must select a complete tile, and an index that may not do so is checked at runtime. For a writable view,
+//! `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`] that clips the
+//! tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate on a subarray.
+//! Dynamic stores can update an initialized `inout` array but cannot establish output coverage. `output.store(value)`
+//! writes the window of the current program. Use `window_mask()` on a reference or view to identify its valid elements.
+//! The functions `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where` take explicit masks. Allocate
+//! local storage with `scratch` or `scratch_aligned`. To copy between views, write
 //! `let token = input.slice([0..2]).copy_to(buffer.slice([2..4]));` and call `token.wait();` in the same region before
 //! accessing the destination or modifying the source. The [initialization analysis](initialization) tracks the selected
 //! storage through aliases. A compiler can impose further restrictions on copies.
@@ -372,17 +373,23 @@
 //!
 //! ## Reusing Rust Functions
 //!
-//! A kernel can call a Rust function on staged arrays, passing each array as a borrowed
-//! [`ProjectedValue`](ryft_core::ProjectedValue). A helper can return one or several arrays and propagate
-//! [`ProgramError`](ryft_core::ProgramError)s. Use generic capability bounds to call the same helper inside and outside
-//! a loop or condition. The Rust code runs while tracing, including in both branches of a staged condition. The
-//! operations it stages run when the corresponding branch executes. A helper used as a statement can return unit or one
-//! array inside the `Result`. The macro checks even discarded arrays against the current trace.
+//! A kernel can call a Rust function on staged arrays and dimensions, passing each value as a borrowed
+//! [`ProjectedValue`](ryft_core::ProjectedValue). A helper can return one value or a flat tuple of values and propagate
+//! [`ProgramError`](ryft_core::ProgramError)s. A helper used as a statement can return unit, an array or a dimension
+//! inside the `Result`. The macro checks even discarded values against the current trace.
 //!
-//! Use `#[kernel(inline)]` for computations over staged arrays expressed in kernel syntax, as in `double` above. The
-//! helper takes one or more borrowed arrays and returns an array or a flat tuple of arrays. It shares the caller's
-//! staging context and operation family. Calling another kernel would stage a separate launch, which verification
-//! rejects inside a kernel.
+//! Use generic capability bounds to call the same helper inside and outside a loop or condition. The Rust code runs
+//! while tracing, including in both branches of a staged condition. The operations it stages run when the corresponding
+//! branch executes.
+//!
+//! Use `#[kernel(inline)]` to express a helper in kernel syntax, as in `double` above. Declare its inputs as `&Array`
+//! or `&Dimension` and its outputs as `Array`, `Dimension` or a flat tuple of either kind. The helper shares the
+//! caller's staging context and operation family. Calling another kernel would stage a separate launch, which
+//! verification rejects inside a kernel.
+//!
+//! Both kinds of helpers can compute a tile index. Use a returned dimension directly as an index, or write
+//! `let tile: Dimension = helper(group);` to use it in dimension arithmetic. The macro needs the annotation because it
+//! cannot inspect the helper's return type.
 //!
 //! To let a helper read or write a view, pass it by reference. Here `mean` receives a row selected at runtime through
 //! [`KernelRead`], a scalar destination through [`KernelWrite`], and an array containing the row length.
@@ -597,24 +604,26 @@ pub use validation::{
 /// The generated code needs the core crate at a path derived from the kernel namespace, because a procedural attribute
 /// cannot see which path its caller uses to reach other crates. Generated kernel bodies use
 /// [`ScalarLiteral`](authoring::ScalarLiteral) to convert unsuffixed numeric literals to the inferred element type.
-/// Calls to Rust helpers use [`kernel_input`](authoring::kernel_input) and [`kernel_output`](authoring::kernel_output)
-/// to check and convert staged arrays. [`KernelStatementResult`](authoring::KernelStatementResult) checks discarded
-/// results. [`KernelReference`](authoring::references::KernelReference) preserves the selected view and access
-/// permissions of each borrowed reference. Static branches and unrolled loops use `kernel_input` to ensure that only
-/// staged arrays leave their scope. Each unrolled iteration calls
-/// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
-/// [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static decisions have been made.
-/// [`KernelSignature`](authoring::KernelSignature) checks new bindings against a kernel specialization.
-/// [`CyclicAxis`](authoring::CyclicAxis) and [`GroupedAxis`](authoring::GroupedAxis) compute the same logical
-/// index in block mappings and the kernel body.
+/// Calls to Rust helpers use [`kernel_input`](authoring::kernel_input) for staged arrays,
+/// [`kernel_dimension_input`](authoring::kernel_dimension_input) for dimensions and
+/// [`kernel_output`](authoring::kernel_output) for results of both kinds.
+/// [`KernelStatementResult`](authoring::KernelStatementResult) checks discarded results.
+/// [`KernelReference`](authoring::references::KernelReference) preserves the selected view and access permissions of
+/// each borrowed reference. Static branches and unrolled loops use
+/// [`kernel_static_output`](authoring::kernel_static_output) to allow only arrays and dimensions to leave their scope.
+/// Each unrolled iteration calls [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the
+/// definition's tracing budget. [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static
+/// decisions have been made. [`KernelSignature`](authoring::KernelSignature) checks new bindings against a kernel
+/// specialization. [`CyclicAxis`](authoring::CyclicAxis) and [`GroupedAxis`](authoring::GroupedAxis) compute the same
+/// logical index in block mappings and the kernel body.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
     pub use crate::authoring::references::KernelReference;
     pub use crate::authoring::{
-        CyclicAxis, GroupedAxis, KernelSignature, KernelStatementResult, ScalarLiteral, kernel_input, kernel_output,
-        kernel_unroll_iteration,
+        CyclicAxis, GroupedAxis, KernelSignature, KernelStatementResult, ScalarLiteral, kernel_dimension_input,
+        kernel_input, kernel_output, kernel_static_output, kernel_unroll_iteration,
     };
     pub use crate::calls::trace_kernel;
 }

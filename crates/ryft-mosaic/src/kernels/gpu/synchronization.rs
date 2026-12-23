@@ -39,15 +39,24 @@
 //! Canonical operand owners identify the packed storage. Lowering handles descriptor encoding and accumulation.
 //!
 //! The first warp allocates and releases tensor memory. The elected thread issues, commits and waits for matrix
-//! operations. A CTA barrier publishes each allocation and completed result. Allocation leaves the contents undefined,
-//! so accumulation requires a completed overwrite. Each completion token must be committed and waited on exactly once.
-//! Each warp loads its own checked selections. A CTA barrier must order those reads before an overwrite or release.
-//! Lowering emits the proxy and load fences.
+//! operations. A CTA barrier publishes each allocation, collective store and completed result. Allocation leaves the
+//! contents undefined, so accumulation requires a completed overwrite. An unscaled product can reserve its left-hand
+//! side input in tensor memory until completion. Each completion token must be committed and waited on exactly once.
+//! Four computation warps load their own selections. A CTA barrier orders those reads before an overwrite or release.
+//! Lowering emits the proxy, load and store fences.
+//!
+//! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 threads, thread 128 issues
+//! them and the last warp copies the next tiles of a pipelined loop. Each tile stays reserved until its producer waits
+//! and the CTA publishes the copy. Reuse also requires a barrier after the last reader, including a product that reads
+//! the tile directly.
+//!
+//! The compiler's private pipeline for two dependent products uses per-slot publication between warps. Its replay
+//! checks physical column ranges and the generations of each handoff between the block barriers around the loop.
 //!
 //! Cluster replay keeps each CTA's storage and pending resources separate. Each cluster barrier follows a local
 //! completion barrier. Distributed row copies involve both CTAs between these barriers. The simulator compares byte
-//! ranges to detect conflicting accesses to the same physical storage. A tensor instruction recorded in the elected CTA
-//! updates both allocation states. Each CTA acquires its own completion and reads its own half of the result rows.
+//! ranges to detect conflicting accesses to the same physical storage. A tensor instruction recorded in the elected
+//! CTA updates both allocation states. Each CTA acquires its own completion and reads its own half of the result rows.
 //! Shared scale copies initialize both destinations with a single issue in the elected CTA.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -62,7 +71,7 @@ use ryft_core::{
     ProgramError, ReferenceAccessMode, ValueId,
 };
 
-use crate::kernels::gpu::{MAXIMUM_COPY_GROUPS, WGMMA_MAXIMUM_STAGES};
+use crate::kernels::gpu::{MAXIMUM_COPY_GROUPS, SPECIALIZED_THREADS, WGMMA_MAXIMUM_STAGES, tensor_issuer};
 
 /// Invalid communication, unsynchronized access or incomplete CTA progress.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -284,7 +293,8 @@ pub enum SynchronizationEvent {
         /// Tensor memory allocation that holds the accumulator.
         destination: ValueId,
 
-        /// Buffer owner and static selection of the left-hand side input.
+        /// Buffer owner and static selection of the left-hand side input. An unscaled product can read an initialized
+        /// tensor memory allocation distinct from the destination.
         left: (ValueId, ArrayReferenceTransform),
 
         /// Buffer owner and static selection of the right-hand side input.
@@ -317,7 +327,8 @@ pub enum SynchronizationEvent {
         /// Canonical owner of the accumulator, with a separate allocation in each CTA.
         destination: ValueId,
 
-        /// Buffer owner and static selection of the left-hand side input for each CTA, indexed by CTA rank.
+        /// Buffer owner and static selection of the left-hand side input for each CTA, indexed by rank. An unscaled
+        /// product can read each CTA's rows of an initialized tensor memory allocation distinct from the destination.
         left: [(ValueId, ArrayReferenceTransform); 2],
 
         /// Buffer owner and static selection of the right-hand side input for each CTA, indexed by CTA rank.
@@ -361,13 +372,19 @@ pub enum SynchronizationEvent {
         token: ValueId,
     },
 
-    /// Reads this thread's tensor memory selection as part of a uniform load by the entire CTA.
+    /// Reads this thread's tensor memory selection as part of a uniform load by the four computation warps.
     LoadTensorMemory {
         /// Canonical owner of the tensor memory allocation to read.
         value: ValueId,
 
         /// Static selection read by this thread. In a cluster the selection must lie within this CTA's rows.
         transform: ArrayReferenceTransform,
+    },
+
+    /// The four computation warps overwrite this CTA's rows. A CTA barrier publishes their stores.
+    StoreTensorMemory {
+        /// Canonical owner of the tensor memory allocation to initialize or overwrite.
+        value: ValueId,
     },
 
     /// Releases a completed allocation collectively in threads 0 through 31.
@@ -461,7 +478,7 @@ impl SynchronizationEvent {
     fn tensor_collective(&self) -> Option<(ValueId, usize)> {
         match self {
             Self::AllocateTensorMemory { value } | Self::ReleaseTensorMemory { value } => Some((*value, 32)),
-            Self::LoadTensorMemory { value, .. } => Some((*value, 128)),
+            Self::LoadTensorMemory { value, .. } | Self::StoreTensorMemory { value } => Some((*value, 128)),
             _ => None,
         }
     }
@@ -488,6 +505,9 @@ pub struct CtaSynchronization {
 
     /// Canonical types of all global and shared transport buffers.
     storage: HashMap<ValueId, ArrayType>,
+
+    /// Whether dedicated warps issue tensor memory products and asynchronous copies.
+    specialized: bool,
 
     /// Checked operations. Each uniform event has one shared record.
     records: Vec<RecordedEvent>,
@@ -522,11 +542,20 @@ impl CtaSynchronization {
         Ok(Self {
             participants,
             storage,
+            specialized: false,
             records: vec![],
             cost: 0,
             events: vec![vec![]; participants.get() as usize],
             event_count: 0,
         })
+    }
+
+    /// Assigns separate warps to products and copies before recording events. Ordinary kernels can use the same CTA
+    /// size and distribute copies over all threads.
+    pub(super) fn with_specialized_warps(mut self, specialized: bool) -> Self {
+        debug_assert!(!specialized || self.participants.get() == SPECIALIZED_THREADS);
+        self.specialized = specialized;
+        self
     }
 
     /// Returns the declared CTA participant count.
@@ -565,15 +594,22 @@ impl CtaSynchronization {
         self.record_threads(thread as usize..thread as usize + 1, instruction, event)
     }
 
-    /// Records the same event in every thread. Commit, wait, barrier and WGMMA events consume one budget unit per warp.
-    /// Accesses still cost one unit per thread because replay checks each reader independently against the live
-    /// reservations and access history.
+    /// Records the same event in every participating thread. Commit, wait, barrier, tensor memory store and WGMMA
+    /// events consume one budget unit per warp. Ordinary accesses cost one unit per thread because replay checks each
+    /// reader independently against the live reservations and access history.
     pub(super) fn record_uniform(
         &mut self,
         instruction: InstructionId,
         event: SynchronizationEvent,
     ) -> Result<(), SynchronizationError> {
-        self.record_threads(0..self.events.len(), instruction, event)
+        let count = if self.specialized
+            && matches!(event, SynchronizationEvent::Access { .. } | SynchronizationEvent::StoreTensorMemory { .. })
+        {
+            128
+        } else {
+            self.events.len()
+        };
+        self.record_threads(0..count, instruction, event)
     }
 
     /// Replays the recorded events in deterministic rounds and returns the thread and instruction of each event.
@@ -770,6 +806,7 @@ impl CtaSynchronization {
         let mut cost = match event {
             SynchronizationEvent::CommitGroup
             | SynchronizationEvent::WaitGroup { .. }
+            | SynchronizationEvent::StoreTensorMemory { .. }
             | SynchronizationEvent::Barrier { .. }
             | SynchronizationEvent::PipelineBarrier { .. }
             | SynchronizationEvent::ClusterBarrier { .. } => threads.len().div_ceil(32),
@@ -777,7 +814,8 @@ impl CtaSynchronization {
             _ => threads.len(),
         };
 
-        // Membership rules restrict elected operations to thread zero or the first warp.
+        let participants = self.participants.get();
+        let supports_tensor_memory = participants == 128 || self.specialized;
         let last_thread = threads.end as u32 - 1;
         let mut accesses = vec![];
         match &event {
@@ -792,7 +830,7 @@ impl CtaSynchronization {
                     reason: "requires between one and eight outstanding copy groups",
                 });
             }
-            event if event.is_wgmma() && self.participants.get() != 128 => {
+            event if event.is_wgmma() && participants != 128 => {
                 return Err(SynchronizationError::Wgmma {
                     instruction,
                     reason: "requires exactly one complete 128-thread warpgroup",
@@ -818,12 +856,13 @@ impl CtaSynchronization {
             }
             SynchronizationEvent::AllocateTensorMemory { value }
             | SynchronizationEvent::ReleaseTensorMemory { value }
+            | SynchronizationEvent::StoreTensorMemory { value }
             | SynchronizationEvent::LoadTensorMemory { value, .. } => {
-                if self.participants.get() != 128 {
+                if !supports_tensor_memory || last_thread >= 128 {
                     return Err(SynchronizationError::TensorMemory {
                         value: *value,
                         instruction,
-                        reason: "requires exactly one complete 128-thread CTA",
+                        reason: "requires a computation warp in a 128-thread or specialized CTA",
                     });
                 }
 
@@ -856,7 +895,7 @@ impl CtaSynchronization {
             | SynchronizationEvent::CommitTensorMemory { token }
             | SynchronizationEvent::CommitTensorMemoryCluster { token }
             | SynchronizationEvent::WaitTensorMemory { token }
-                if self.participants.get() != 128 || last_thread != 0 =>
+                if !supports_tensor_memory || threads.len() != 1 || last_thread != tensor_issuer(participants) =>
             {
                 return Err(SynchronizationError::TensorMemory {
                     value: *token,
@@ -927,14 +966,30 @@ impl CtaSynchronization {
                 if !matches!(mode, ReferenceAccessMode::Read | ReferenceAccessMode::Write) {
                     return Err(SynchronizationError::AccessMode { mode: *mode });
                 }
+
+                if self.specialized && last_thread >= 128 {
+                    return Err(SynchronizationError::Copy {
+                        instruction,
+                        reason: "ordinary tile accesses require a computation warp",
+                    });
+                }
+
                 accesses.push(self.resolve_access(*value, transform, *mode == ReferenceAccessMode::Write)?);
             }
             SynchronizationEvent::AsyncCopy { source, destination } => {
+                if self.specialized && threads.start < 160 {
+                    return Err(SynchronizationError::Copy {
+                        instruction,
+                        reason: "asynchronous copies require the last warp of a specialized CTA",
+                    });
+                }
+
                 let source = self.resolve_access(source.0, &source.1, false)?;
                 let destination = self.resolve_access(destination.0, &destination.1, true)?;
                 if source.ranges.len() != 1 || destination.ranges.len() != 1 {
                     return Err(SynchronizationError::CopyAlignment);
                 }
+
                 accesses = vec![source, destination];
                 let source = &accesses[0].ranges[0];
                 let destination = &accesses[1].ranges[0];
@@ -1057,8 +1112,28 @@ impl CtaSynchronization {
                     });
                 }
 
+                if let SynchronizationEvent::IssueTensorMemoryCluster { left, .. } = event
+                    && left.iter().any(|(value, _)| states[0].tensor_roots.contains(value))
+                {
+                    // A single tensor memory address names the two CTAs' respective groups of 128 rows.
+                    for (rank, (value, transform)) in left.iter().enumerate() {
+                        let axes = ArrayReferenceTransformPath::root()
+                            .with_transform(transform.clone())
+                            .root_slice_axes(&self.storage[value])
+                            .unwrap();
+                        if *value != left[0].0 || axes.len() != 2 || axes[0] != ArraySliceAxis::new(rank * 128, 128, 1)
+                        {
+                            return Err(SynchronizationError::TensorMemory {
+                                value: *value,
+                                instruction: *instruction,
+                                reason: "cluster product requires each CTA's rows of the same tensor memory input",
+                            });
+                        }
+                    }
+                }
+
                 for (block, state) in states.iter_mut().enumerate() {
-                    state.issue_tensor(Some(block), source_record)?;
+                    state.issue_tensor(0, Some(block), source_record)?;
                 }
             }
             _ => return Ok(false),
@@ -1239,10 +1314,10 @@ struct TensorMemory {
     /// Instruction that allocated this storage.
     allocation: InstructionId,
 
-    /// Whether allocation has crossed its first CTA barrier.
+    /// Whether the allocation and any subsequent store have crossed a CTA barrier.
     published: bool,
 
-    /// Whether a completed overwriting matrix operation initialized its contents.
+    /// Whether a store or completed asynchronous write initialized its contents.
     initialized: bool,
 
     /// Whether a matrix result is awaiting publication to the CTA.
@@ -1256,12 +1331,12 @@ struct TensorMemory {
 }
 
 impl TensorMemory {
-    /// Checks whether the allocation is available for a load, an overwrite or release.
+    /// Checks whether the allocation is available for a read, an overwrite or release.
     fn validate_access(
         &self,
         value: ValueId,
         instruction: InstructionId,
-        loading: bool,
+        reading: bool,
     ) -> Result<(), SynchronizationError> {
         if self.released {
             return Err(SynchronizationError::TensorMemory { value, instruction, reason: "is released" });
@@ -1283,7 +1358,15 @@ impl TensorMemory {
             });
         }
 
-        if self.loaded && !loading {
+        if reading && !self.initialized {
+            return Err(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "is loaded before initialization",
+            });
+        }
+
+        if self.loaded && !reading {
             return Err(SynchronizationError::TensorMemory {
                 value,
                 instruction,
@@ -1301,10 +1384,13 @@ struct TensorOperation<'o> {
     /// Instruction that created the reservation.
     instruction: InstructionId,
 
+    /// Thread elected to issue the operation and acquire its completion.
+    issuer: usize,
+
     /// Canonical destination allocation.
     destination: ValueId,
 
-    /// Shared operand selections borrowed from the recorded issue.
+    /// Operand selections borrowed from the recorded issue. A tensor memory input reserves its entire allocation.
     sources: &'o [Access],
 
     /// Each scale operand reserves its entire tensor memory allocation.
@@ -1323,7 +1409,8 @@ impl TensorOperation<'_> {
 
     /// Only the elected thread observes its own wait before CTA publication.
     fn visible_to(&self, thread: usize) -> bool {
-        self.completion == TensorCompletion::Published || self.completion == TensorCompletion::Waited && thread == 0
+        self.completion == TensorCompletion::Published
+            || self.completion == TensorCompletion::Waited && thread == self.issuer
     }
 }
 
@@ -1463,9 +1550,10 @@ impl<'o> CtaState<'o> {
                 | SynchronizationEvent::WgmmaWait { .. }
                 | SynchronizationEvent::AllocateTensorMemory { .. }
                 | SynchronizationEvent::ReleaseTensorMemory { .. }
+                | SynchronizationEvent::StoreTensorMemory { .. }
                 | SynchronizationEvent::LoadTensorMemory { .. } => continue,
                 SynchronizationEvent::IssueTensorMemory { .. } | SynchronizationEvent::CopyTensorMemory { .. } => {
-                    self.issue_tensor(None, record)?;
+                    self.issue_tensor(thread, None, record)?;
                 }
                 SynchronizationEvent::CommitTensorMemory { token } => self.commit_tensor(*token, instruction, false)?,
                 SynchronizationEvent::WaitTensorMemory { token } => {
@@ -1656,7 +1744,7 @@ impl<'o> CtaState<'o> {
         self.publish(synchronization, clustered, progressed)
     }
 
-    /// Applies the storage transition after the native allocation, load, or release participants rendezvous.
+    /// Applies the storage transition after the native allocation, load, store or release participants rendezvous.
     fn tensor_collective(
         &mut self,
         value: ValueId,
@@ -1694,14 +1782,6 @@ impl<'o> CtaState<'o> {
             memory.validate_access(value, instruction, loading)?;
 
             if loading {
-                if !memory.initialized {
-                    return Err(SynchronizationError::TensorMemory {
-                        value,
-                        instruction,
-                        reason: "is loaded before initialization",
-                    });
-                }
-
                 // A native load synchronizes each warp separately. Only a CTA barrier orders the last reader in every
                 // warp before the first warp releases the allocation or an elected thread reuses it.
                 memory.loaded = true;
@@ -1714,7 +1794,12 @@ impl<'o> CtaState<'o> {
                     });
                 }
 
-                memory.released = true;
+                if matches!(event, SynchronizationEvent::StoreTensorMemory { .. }) {
+                    memory.initialized = true;
+                    memory.published = false;
+                } else {
+                    memory.released = true;
+                }
             }
         }
 
@@ -1722,7 +1807,12 @@ impl<'o> CtaState<'o> {
     }
 
     /// Applies one CTA's actual storage effects of a local or collective native tensor instruction.
-    fn issue_tensor(&mut self, block: Option<usize>, record: &'o RecordedEvent) -> Result<(), SynchronizationError> {
+    fn issue_tensor(
+        &mut self,
+        issuer: usize,
+        block: Option<usize>,
+        record: &'o RecordedEvent,
+    ) -> Result<(), SynchronizationError> {
         let (instruction, ref event) = record.operation;
         let (token, destination, accumulate, scales) = match event {
             SynchronizationEvent::IssueTensorMemory { token, destination, accumulate, scales, .. }
@@ -1774,7 +1864,25 @@ impl<'o> CtaState<'o> {
             }
             _ => record.accesses.as_slice(),
         };
-        if sources.iter().any(|source| self.tensor_roots.contains(&source.value)) {
+
+        // Keep both inputs reserved until completion. Only shared storage participates in the byte-range history.
+        let shared = if let [left, _] = sources
+            && scales.is_empty()
+            && left.value != *destination
+            && self.tensor_roots.contains(&left.value)
+        {
+            let memory = self.tensor_memory.get(&left.value).ok_or(SynchronizationError::TensorMemory {
+                value: left.value,
+                instruction,
+                reason: "is not allocated",
+            })?;
+            memory.validate_access(left.value, instruction, true)?;
+            &sources[1..]
+        } else {
+            sources
+        };
+
+        if shared.iter().any(|source| self.tensor_roots.contains(&source.value)) {
             return Err(SynchronizationError::TensorMemory {
                 value: *destination,
                 instruction,
@@ -1802,6 +1910,7 @@ impl<'o> CtaState<'o> {
             *token,
             TensorOperation {
                 instruction,
+                issuer,
                 destination: *destination,
                 sources,
                 scales,
@@ -1809,7 +1918,7 @@ impl<'o> CtaState<'o> {
             },
         );
 
-        self.record_accesses(0, instruction, sources, Some(Completion::Tensor(*token)))
+        self.record_accesses(issuer, instruction, shared, Some(Completion::Tensor(*token)))
     }
 
     /// Attaches an issued completion token to its native barrier exactly once.
@@ -2445,6 +2554,394 @@ impl<'o> CtaState<'o> {
     }
 }
 
+/// Barrier arrays for a pair of dependent products. The copy ring can be deeper than the two intermediate tiles.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProductBarrier {
+    /// All computation warps have published the invariant input and the current sum.
+    Initial,
+
+    /// The copy issuer has published the metadata and the transfers for one input slot have finished.
+    Input,
+
+    /// The first product has written an intermediate tile for the computation warps to read.
+    Projection,
+
+    /// All computation warps have published the converted rows and any changes to the sum.
+    Rows,
+
+    /// The second product has updated the sum and released its input slot.
+    Release,
+}
+
+impl ProductBarrier {
+    /// Returns the total number of barriers required by the loop.
+    pub(super) const fn count(stages: usize) -> usize {
+        Self::Release.offset(stages) + stages
+    }
+
+    /// Number of physical barriers in the array.
+    pub(super) const fn slots(self, stages: usize) -> usize {
+        match self {
+            Self::Initial => 1,
+            Self::Input | Self::Release => stages,
+            Self::Projection | Self::Rows => 2,
+        }
+    }
+
+    /// First slot in the shared array of eight-byte barriers.
+    pub(super) const fn offset(self, stages: usize) -> usize {
+        match self {
+            Self::Initial => 0,
+            Self::Input => 1,
+            Self::Projection => 1 + stages,
+            Self::Rows => 3 + stages,
+            Self::Release => 5 + stages,
+        }
+    }
+
+    /// Each computation warp publishes its rows once. Only one thread issues copies and one issues products.
+    pub(super) const fn arrivals(self) -> usize {
+        match self {
+            Self::Initial | Self::Rows => 4,
+            Self::Input | Self::Projection | Self::Release => 1,
+        }
+    }
+}
+
+/// One synchronization site in the copy issuer, matrix issuer or computation warps, in their respective program orders.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProductAction {
+    /// The copy issuer waits for the second product to finish reading a slot before refilling it.
+    WaitForReuse,
+
+    /// The copy issuer publishes one slot. A padded tile contributes no bytes to either count at runtime.
+    Copy {
+        /// Maximum byte count assigned to the transaction barrier before accounting for padding.
+        expected: usize,
+
+        /// Sum of the planned transfer sizes before subtracting skipped tiles.
+        transferred: usize,
+    },
+
+    /// The matrix issuer waits for the invariant input and the initial sum.
+    WaitForInitial,
+
+    /// The matrix issuer acquires the input slot for the first product.
+    WaitForInput,
+
+    /// The matrix issuer starts the first product in the next intermediate tile.
+    Project,
+
+    /// The matrix issuer waits for all converted rows before starting the second product.
+    WaitForRows,
+
+    /// The second product adds to the sum and signals the release of its input slot on completion.
+    Accumulate,
+
+    /// The computation warps publish the starting contents of tensor memory.
+    Initialize {
+        /// Number of warps contributing one arrival each to the initial barrier.
+        warps: usize,
+    },
+
+    /// The computation warps acquire the intermediate tile written by the first product.
+    WaitForProjection,
+
+    /// The computation warps acquire the same input slot as the matrix issuer for their own row calculations.
+    WaitForData,
+
+    /// The computation warps wait for the previous accumulation before updating the sum.
+    WaitForPrevious,
+
+    /// The computation warps publish the converted input and any rescaled sum.
+    Publish {
+        /// Number of warps contributing one arrival each to the row barrier.
+        warps: usize,
+    },
+
+    /// The computation warps acquire the last accumulation before the loop releases its storage.
+    Drain,
+}
+
+impl ProductAction {
+    /// The same barrier identifies the publication and all of its consumers.
+    pub(super) fn barrier(self) -> ProductBarrier {
+        match self {
+            Self::WaitForReuse | Self::Accumulate | Self::WaitForPrevious | Self::Drain => ProductBarrier::Release,
+            Self::Copy { .. } | Self::WaitForInput | Self::WaitForData => ProductBarrier::Input,
+            Self::WaitForInitial | Self::Initialize { .. } => ProductBarrier::Initial,
+            Self::Project | Self::WaitForProjection => ProductBarrier::Projection,
+            Self::WaitForRows | Self::Publish { .. } => ProductBarrier::Rows,
+        }
+    }
+
+    /// Whether this site acquires a publication.
+    pub(super) fn is_wait(self) -> bool {
+        matches!(
+            self,
+            Self::WaitForReuse
+                | Self::WaitForInitial
+                | Self::WaitForInput
+                | Self::WaitForRows
+                | Self::WaitForProjection
+                | Self::WaitForData
+                | Self::WaitForPrevious
+                | Self::Drain,
+        )
+    }
+}
+
+/// A private product pipeline has a fixed set of participants. Record each role once, then replay enough iterations to
+/// cover all slot and parity combinations. Explicit tensor memory operations retain the ordinary CTA publication rules.
+pub(super) struct ProductSynchronization {
+    /// Source loop instruction used to attribute synchronization failures.
+    instruction: InstructionId,
+
+    /// Number of slots in the input ring. The intermediate tiles always alternate between two slots.
+    stages: usize,
+
+    /// Waits and transfers in the order emitted for the copy issuer.
+    copies: Vec<ProductAction>,
+
+    /// Waits and matrix instructions in the order emitted for the matrix issuer.
+    products: Vec<ProductAction>,
+
+    /// Initialization, row updates and final drain in the order shared by all computation warps.
+    rows: Vec<ProductAction>,
+}
+
+impl ProductSynchronization {
+    /// Starts an empty record for one loop with `stages` input slots.
+    pub(super) fn new(instruction: InstructionId, stages: usize) -> Self {
+        Self { instruction, stages, copies: Vec::new(), products: Vec::new(), rows: Vec::new() }
+    }
+
+    /// The invariant, both intermediate tiles and the sum are simultaneously live. Only the packed rows may reuse
+    /// intermediate columns, and only after the computation warps have read their own rows.
+    pub(super) fn validate_columns(
+        &self,
+        allocated: usize,
+        invariant: Range<usize>,
+        intermediates: [Range<usize>; 2],
+        sum: Range<usize>,
+        packed_width: usize,
+    ) -> Result<(), SynchronizationError> {
+        let [first, second] = intermediates;
+        if !(32..=512).contains(&allocated)
+            || !allocated.is_power_of_two()
+            || first.len() != second.len()
+            || packed_width == 0
+            || packed_width > first.len()
+        {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires two equal intermediate tiles large enough for the packed rows",
+            });
+        }
+
+        let ranges = [invariant, first, second, sum];
+        for (index, range) in ranges.iter().enumerate() {
+            if range.is_empty()
+                || range.end > allocated
+                || ranges[..index].iter().any(|other| range.start < other.end && other.start < range.end)
+            {
+                return Err(SynchronizationError::Barrier {
+                    instruction: self.instruction,
+                    reason: "requires disjoint product tiles within the tensor memory allocation",
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The three role bodies may be emitted in any order. Preserve the order of each role's actual sites.
+    pub(super) fn record(&mut self, action: ProductAction) {
+        match action {
+            ProductAction::WaitForReuse | ProductAction::Copy { .. } => self.copies.push(action),
+            ProductAction::WaitForInitial
+            | ProductAction::WaitForInput
+            | ProductAction::Project
+            | ProductAction::WaitForRows
+            | ProductAction::Accumulate => self.products.push(action),
+            ProductAction::Initialize { .. }
+            | ProductAction::WaitForProjection
+            | ProductAction::WaitForData
+            | ProductAction::WaitForPrevious
+            | ProductAction::Publish { .. }
+            | ProductAction::Drain => self.rows.push(action),
+        }
+    }
+
+    /// Check the order of the emitted sites within each role, then replay their handoffs with a full copy ring.
+    pub(super) fn simulate(&self) -> Result<(), SynchronizationError> {
+        if !(2..=MAXIMUM_COPY_GROUPS).contains(&self.stages) {
+            return Err(SynchronizationError::Barrier {
+                instruction: self.instruction,
+                reason: "requires between two and eight input slots",
+            });
+        }
+
+        let instruction = self.instruction;
+        let [reuse @ ProductAction::WaitForReuse, copy @ ProductAction::Copy { expected, transferred }] =
+            self.copies[..]
+        else {
+            return Err(SynchronizationError::Barrier { instruction, reason: "requires input release before reuse" });
+        };
+        if expected != transferred || !expected.is_multiple_of(16) || expected >= 1 << 20 {
+            return Err(SynchronizationError::Copy {
+                instruction,
+                reason: "requires matching aligned transaction bytes",
+            });
+        }
+
+        let [
+            initial @ ProductAction::WaitForInitial,
+            input @ ProductAction::WaitForInput,
+            project @ ProductAction::Project,
+            rows @ ProductAction::WaitForRows,
+            accumulate @ ProductAction::Accumulate,
+        ] = self.products[..]
+        else {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires ordered product issues and waits",
+            });
+        };
+
+        let [
+            initialize @ ProductAction::Initialize { warps: initial_warps },
+            projection @ ProductAction::WaitForProjection,
+            data @ ProductAction::WaitForData,
+            previous @ ProductAction::WaitForPrevious,
+            publish @ ProductAction::Publish { warps },
+            drain @ ProductAction::Drain,
+        ] = self.rows[..]
+        else {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires ordered row accesses and drain",
+            });
+        };
+
+        if initial_warps != initialize.barrier().arrivals() || warps != publish.barrier().arrivals() {
+            return Err(SynchronizationError::Barrier {
+                instruction,
+                reason: "requires publication by all four warps",
+            });
+        }
+
+        // Check the prologue and drain separately. Four rotations restore parity of both the input and intermediate
+        // slots even for an odd stage count.
+        for count in [0, 1, 4 * self.stages + 1] {
+            let mut slots = [ProductSlot::default(); ProductBarrier::count(MAXIMUM_COPY_GROUPS)];
+            let mut apply = |action: ProductAction, iteration: usize| {
+                let barrier = action.barrier();
+                let width = barrier.slots(self.stages);
+                let index = barrier.offset(self.stages) + iteration % width;
+                slots[index].apply(instruction, action, iteration / width, iteration + self.stages < count)
+            };
+
+            apply(initialize, 0)?;
+            apply(initial, 0)?;
+            for iteration in 0..count.min(self.stages) {
+                apply(copy, iteration)?;
+            }
+
+            // The issuer reads the converted rows before its next projection reuses their columns. Issue the following
+            // projection first, except at the tail where only the last accumulation remains.
+            for step in 0..=count {
+                if step < count {
+                    apply(input, step)?;
+                    apply(project, step)?;
+                }
+
+                if step == 0 {
+                    continue;
+                }
+
+                let iteration = step - 1;
+
+                apply(projection, iteration)?;
+                apply(data, iteration)?;
+
+                if iteration > 0 {
+                    apply(previous, iteration - 1)?;
+                }
+
+                apply(publish, iteration)?;
+                apply(rows, iteration)?;
+                apply(accumulate, iteration)?;
+
+                if iteration + self.stages < count {
+                    apply(reuse, iteration)?;
+                    apply(copy, iteration + self.stages)?;
+                }
+            }
+
+            if count != 0 {
+                apply(drain, count - 1)?;
+            }
+
+            if slots.iter().any(|slot| slot.readers != [false; 2]) {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "exits with an unobserved product publication",
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Pending readers of a single physical slot. The matrix issuer and computation warps both wait for the input. The
+/// computation warps and copy issuer both wait for a completed sum before reusing its slot. Full generations catch
+/// stale waits even when their native parity agrees.
+#[derive(Copy, Clone, Default)]
+struct ProductSlot {
+    /// Next generation that may be published, counting all rotations even when the barrier parity repeats.
+    next_generation: usize,
+
+    /// Readers still waiting for the current generation. The second flag tracks an additional wait by the computation
+    /// warps for input data or by the copy issuer for a slot it will reuse.
+    readers: [bool; 2],
+}
+
+impl ProductSlot {
+    /// Publishes a generation or consumes one of its outstanding waits. A completed accumulation needs a second reader
+    /// only if the copy issuer will reuse this slot before the loop ends.
+    fn apply(
+        &mut self,
+        instruction: InstructionId,
+        action: ProductAction,
+        generation: usize,
+        reused: bool,
+    ) -> Result<(), SynchronizationError> {
+        if action.is_wait() {
+            let reader = usize::from(matches!(action, ProductAction::WaitForReuse | ProductAction::WaitForData));
+            if self.next_generation != generation + 1 || !self.readers[reader] {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "wait names a stale or unissued product generation",
+                });
+            }
+            self.readers[reader] = false;
+        } else {
+            if self.next_generation != generation || self.readers != [false; 2] {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "reuses an unobserved product generation",
+                });
+            }
+            self.next_generation += 1;
+            self.readers =
+                [true, matches!(action, ProductAction::Copy { .. }) || action == ProductAction::Accumulate && reused];
+        }
+        Ok(())
+    }
+}
+
 /// One checked access, retaining physical ranges derived by canonical array addressing.
 #[derive(Clone, Debug)]
 struct Access {
@@ -2711,9 +3208,10 @@ mod tests {
 
     /// Records an issue, commit and wait by the elected thread followed by CTA publication.
     fn tensor_completion(synchronization: &mut CtaSynchronization, start: usize, token: ValueId, accumulate: bool) {
+        let issuer = tensor_issuer(synchronization.participants().get());
         synchronization
             .record(
-                0,
+                issuer,
                 instruction(start),
                 SynchronizationEvent::IssueTensorMemory {
                     token,
@@ -2726,10 +3224,10 @@ mod tests {
             )
             .unwrap();
         synchronization
-            .record(0, instruction(start + 1), SynchronizationEvent::CommitTensorMemory { token })
+            .record(issuer, instruction(start + 1), SynchronizationEvent::CommitTensorMemory { token })
             .unwrap();
         synchronization
-            .record(0, instruction(start + 2), SynchronizationEvent::WaitTensorMemory { token })
+            .record(issuer, instruction(start + 2), SynchronizationEvent::WaitTensorMemory { token })
             .unwrap();
         collective(synchronization, start + 3, SynchronizationEvent::Barrier { site: start });
     }
@@ -2748,7 +3246,9 @@ mod tests {
         original: &CtaSynchronization,
         mut edit: impl FnMut(&mut CtaSynchronization, u32, InstructionId, &mut SynchronizationEvent) -> bool,
     ) -> CtaSynchronization {
-        let mut result = CtaSynchronization::new(original.participants(), original.storage.clone()).unwrap();
+        let mut result = CtaSynchronization::new(original.participants(), original.storage.clone())
+            .unwrap()
+            .with_specialized_warps(original.specialized);
         for (thread, events) in original.events.iter().enumerate() {
             for index in events {
                 let (instruction, event) = &original.records[*index].operation;
@@ -3017,6 +3517,54 @@ mod tests {
             Err(SynchronizationError::TensorMemory {
                 value: value(3),
                 instruction: instruction(2),
+                reason: "issue, commit, and wait require the elected CTA thread",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_specialized_warps() {
+        let copy = SynchronizationEvent::AsyncCopy {
+            source: (value(0), transform(0, 16)),
+            destination: (value(1), transform(0, 16)),
+        };
+        assert_eq!(fixture(192).record(159, instruction(0), copy.clone()), Ok(()));
+
+        // With specialization the issue warp no longer copies tiles or stores results.
+        let mut synchronization = fixture(192).with_specialized_warps(true);
+        assert_eq!(
+            synchronization.record(159, instruction(0), copy),
+            Err(SynchronizationError::Copy {
+                instruction: instruction(0),
+                reason: "asynchronous copies require the last warp of a specialized CTA",
+            }),
+        );
+        assert_eq!(
+            synchronization.record(128, instruction(1), SynchronizationEvent::StoreTensorMemory { value: value(3) }),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(1),
+                reason: "requires a computation warp in a 128-thread or specialized CTA",
+            }),
+        );
+
+        let read = SynchronizationEvent::Access {
+            value: value(1),
+            transform: transform(0, 16),
+            mode: ReferenceAccessMode::Read,
+        };
+        assert_eq!(
+            synchronization.record(160, instruction(2), read),
+            Err(SynchronizationError::Copy {
+                instruction: instruction(2),
+                reason: "ordinary tile accesses require a computation warp",
+            }),
+        );
+        assert_eq!(
+            synchronization.record(0, instruction(3), SynchronizationEvent::WaitTensorMemory { token: value(4) }),
+            Err(SynchronizationError::TensorMemory {
+                value: value(4),
+                instruction: instruction(3),
                 reason: "issue, commit, and wait require the elected CTA thread",
             }),
         );
@@ -3386,6 +3934,71 @@ mod tests {
             Err(SynchronizationError::Barrier {
                 instruction: instruction(1),
                 reason: "requires matching barrier kinds and wait depths in every thread",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_specialized_tile_reuse() {
+        let mut synchronization = with_storage(192, [(value(2), ArrayType::new_static(DataType::F32, [128, 8]))])
+            .with_specialized_warps(true);
+
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(0), SynchronizationEvent::AllocateTensorMemory { value: value(2) })
+                .unwrap();
+        }
+        collective(&mut synchronization, 1, SynchronizationEvent::Barrier { site: 1 });
+
+        // Two transfers reuse the same slot. Computation reads the first tile and a matrix issue consumes the second.
+        let copy = SynchronizationEvent::AsyncCopy {
+            source: (value(0), transform(0, 16)),
+            destination: (value(1), transform(0, 16)),
+        };
+        synchronization.record(160, instruction(2), copy.clone()).unwrap();
+        collective(&mut synchronization, 3, SynchronizationEvent::CommitGroup);
+        collective(&mut synchronization, 4, SynchronizationEvent::WaitGroup { remaining: 0 });
+        collective(&mut synchronization, 5, SynchronizationEvent::Barrier { site: 5 });
+
+        let read = SynchronizationEvent::Access {
+            value: value(1),
+            transform: transform(0, 16),
+            mode: ReferenceAccessMode::Read,
+        };
+        collective(&mut synchronization, 6, read);
+        collective(&mut synchronization, 7, SynchronizationEvent::Barrier { site: 7 });
+
+        synchronization.record(191, instruction(8), copy).unwrap();
+        collective(&mut synchronization, 9, SynchronizationEvent::CommitGroup);
+        collective(&mut synchronization, 10, SynchronizationEvent::WaitGroup { remaining: 0 });
+        collective(&mut synchronization, 11, SynchronizationEvent::Barrier { site: 11 });
+
+        collective(&mut synchronization, 12, SynchronizationEvent::StoreTensorMemory { value: value(2) });
+        collective(&mut synchronization, 13, SynchronizationEvent::Barrier { site: 13 });
+        tensor_completion(&mut synchronization, 14, value(3), true);
+        tensor_release(&mut synchronization, 18);
+
+        let trace = synchronization.simulate().unwrap();
+        let readers = trace.iter().filter_map(|&(thread, id)| (id == instruction(6)).then_some(thread));
+        assert_eq!(readers.collect::<Vec<_>>(), (0..128).collect::<Vec<_>>());
+        let issuers = trace.iter().filter_map(|&(thread, id)| (id == instruction(14)).then_some(thread));
+        assert_eq!(issuers.collect::<Vec<_>>(), [128]);
+
+        // The copy warp must finish the first transfer, and every reader must finish before reuse.
+        let pending = replay_with(&synchronization, |_, _, id, _| id != instruction(4));
+        assert_eq!(
+            pending.simulate(),
+            Err(SynchronizationError::PendingBarrier { instruction: instruction(5), thread: 160, site: 5 }),
+        );
+        let raced = replay_with(&synchronization, |_, _, id, _| id != instruction(7));
+        assert_eq!(
+            raced.simulate(),
+            Err(SynchronizationError::Race {
+                value: value(1),
+                first_thread: 0,
+                first: instruction(6),
+                second_thread: 191,
+                second: instruction(8),
             }),
         );
     }
@@ -4103,6 +4716,99 @@ mod tests {
                 reason: "is released",
             }),
         );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_store() {
+        let mut synchronization = with_storage(
+            128,
+            [
+                (value(0), ArrayType::new_static(DataType::BF16, [128, 32])),
+                (value(1), ArrayType::new_static(DataType::BF16, [32, 32])),
+                (value(2), ArrayType::new_static(DataType::F32, [128, 32])),
+            ],
+        );
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(0), SynchronizationEvent::AllocateTensorMemory { value: value(2) })
+                .unwrap();
+            synchronization
+                .record(thread, instruction(1), SynchronizationEvent::AllocateTensorMemory { value: value(0) })
+                .unwrap();
+        }
+        collective(&mut synchronization, 2, SynchronizationEvent::Barrier { site: 2 });
+        collective(&mut synchronization, 3, SynchronizationEvent::StoreTensorMemory { value: value(2) });
+        collective(&mut synchronization, 4, SynchronizationEvent::Barrier { site: 4 });
+        collective(&mut synchronization, 5, SynchronizationEvent::StoreTensorMemory { value: value(0) });
+        collective(&mut synchronization, 6, SynchronizationEvent::Barrier { site: 6 });
+        synchronization
+            .record(
+                0,
+                instruction(7),
+                SynchronizationEvent::IssueTensorMemory {
+                    token: value(3),
+                    destination: value(2),
+                    left: (
+                        value(0),
+                        ArrayReferenceTransform::Slice {
+                            axes: vec![ArraySliceAxis::new(0, 128, 1), ArraySliceAxis::new(0, 32, 1)],
+                        },
+                    ),
+                    right: (value(1), ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 32, 1); 2] }),
+                    accumulate: true,
+                    scales: vec![],
+                },
+            )
+            .unwrap();
+
+        // Publishing the accumulator does not initialize the left-hand side input or publish its store.
+        let uninitialized = replay_with(&synchronization, |_, _, source, _| source != instruction(5));
+        assert_eq!(
+            uninitialized.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(0),
+                instruction: instruction(7),
+                reason: "is loaded before initialization",
+            }),
+        );
+        let unpublished = replay_with(&synchronization, |_, _, source, _| source != instruction(6));
+        assert_eq!(
+            unpublished.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(0),
+                instruction: instruction(7),
+                reason: "allocation is not published to the CTA",
+            }),
+        );
+
+        // The elected thread's wait alone cannot permit all warps to overwrite the input.
+        synchronization
+            .record(0, instruction(8), SynchronizationEvent::CommitTensorMemory { token: value(3) })
+            .unwrap();
+        synchronization
+            .record(0, instruction(9), SynchronizationEvent::WaitTensorMemory { token: value(3) })
+            .unwrap();
+        let mut early = synchronization.clone();
+        collective(&mut early, 10, SynchronizationEvent::StoreTensorMemory { value: value(0) });
+        assert_eq!(
+            early.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(0),
+                instruction: instruction(10),
+                reason: "operand is reserved by unfinished matrix work",
+            }),
+        );
+
+        collective(&mut synchronization, 10, SynchronizationEvent::Barrier { site: 10 });
+        collective(&mut synchronization, 11, SynchronizationEvent::StoreTensorMemory { value: value(0) });
+        collective(&mut synchronization, 12, SynchronizationEvent::Barrier { site: 12 });
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(13), SynchronizationEvent::ReleaseTensorMemory { value: value(0) })
+                .unwrap();
+        }
+        tensor_release(&mut synchronization, 14);
+        assert_eq!(synchronization.simulate().unwrap().last(), Some(&(31, instruction(14))));
     }
 
     #[test]
@@ -4901,6 +5607,35 @@ mod tests {
         let wait = peer_trace.iter().position(|entry| *entry == (1, 0, instruction(5))).unwrap();
         assert!(issue < write && write < wait);
 
+        // A tensor memory product must read the local allocation's rows in each CTA.
+        let reversed = ctas.each_ref().map(|cta| {
+            replay_with(cta, |result, thread, source, event| {
+                if source == instruction(0) {
+                    result
+                        .record(thread, instruction(13), SynchronizationEvent::AllocateTensorMemory { value: value(0) })
+                        .unwrap();
+                }
+                if source == instruction(2) {
+                    result
+                        .record(thread, instruction(14), SynchronizationEvent::StoreTensorMemory { value: value(0) })
+                        .unwrap();
+                    result.record(thread, instruction(15), SynchronizationEvent::Barrier { site: 15 }).unwrap();
+                }
+                if let SynchronizationEvent::IssueTensorMemoryCluster { left, .. } = event {
+                    left.swap(0, 1);
+                }
+                true
+            })
+        });
+        assert_eq!(
+            reversed[0].simulate_cluster(&reversed[1]),
+            Err(SynchronizationError::TensorMemory {
+                value: value(0),
+                instruction: instruction(3),
+                reason: "cluster product requires each CTA's rows of the same tensor memory input",
+            }),
+        );
+
         // Check both ends of the partition. A load starting on the last local row can still cross the boundary.
         for (block, rows) in [(0, ArraySliceAxis::new(127, 2, 1)), (1, ArraySliceAxis::new(0, 1, 1))] {
             let mut wrong_rows = ctas.clone();
@@ -5052,5 +5787,96 @@ mod tests {
                 reason: "collective wait has no committed issue",
             }),
         );
+    }
+
+    #[test]
+    fn test_product_synchronization_validate_columns() {
+        let pipeline = ProductSynchronization::new(instruction(1), 2);
+        assert_eq!(pipeline.validate_columns(256, 0..64, [64..96, 96..128], 128..256, 16), Ok(()));
+
+        // The second intermediate tile is still live while the previous product reads the first.
+        assert_eq!(
+            pipeline.validate_columns(256, 0..64, [64..96, 80..112], 128..256, 16),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires disjoint product tiles within the tensor memory allocation",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_product_synchronization_simulate() {
+        let mut pipeline = ProductSynchronization::new(instruction(1), 3);
+        for action in [
+            ProductAction::WaitForReuse,
+            ProductAction::Copy { expected: 128, transferred: 128 },
+            ProductAction::WaitForInitial,
+            ProductAction::WaitForInput,
+            ProductAction::Project,
+            ProductAction::WaitForRows,
+            ProductAction::Accumulate,
+            ProductAction::Initialize { warps: 4 },
+            ProductAction::WaitForProjection,
+            ProductAction::WaitForData,
+            ProductAction::WaitForPrevious,
+            ProductAction::Publish { warps: 4 },
+            ProductAction::Drain,
+        ] {
+            pipeline.record(action);
+        }
+        assert_eq!(pipeline.simulate(), Ok(()));
+
+        // The smallest ring must have room for the next projection before issuing the current accumulation.
+        pipeline.stages = 2;
+        assert_eq!(pipeline.simulate(), Ok(()));
+
+        pipeline.copies[1] = ProductAction::Copy { expected: 128, transferred: 112 };
+        assert_eq!(
+            pipeline.simulate(),
+            Err(SynchronizationError::Copy {
+                instruction: instruction(1),
+                reason: "requires matching aligned transaction bytes",
+            }),
+        );
+
+        pipeline.copies[1] = ProductAction::Copy { expected: 0, transferred: 0 };
+        assert_eq!(pipeline.simulate(), Ok(()));
+
+        pipeline.rows[4] = ProductAction::Publish { warps: 3 };
+        assert_eq!(
+            pipeline.simulate(),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires publication by all four warps",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_product_slot_apply() {
+        let mut release = ProductSlot::default();
+        let id = instruction(1);
+        release.apply(id, ProductAction::Accumulate, 0, true).unwrap();
+        release.apply(id, ProductAction::WaitForReuse, 0, true).unwrap();
+
+        // The copy issuer can reuse the input, but the computation warps still need the previous sum.
+        assert_eq!(
+            release.apply(id, ProductAction::Accumulate, 1, false),
+            Err(SynchronizationError::Barrier { instruction: id, reason: "reuses an unobserved product generation" }),
+        );
+        release.apply(id, ProductAction::WaitForPrevious, 0, true).unwrap();
+        release.apply(id, ProductAction::Accumulate, 1, false).unwrap();
+        release.apply(id, ProductAction::WaitForPrevious, 1, false).unwrap();
+        release.apply(id, ProductAction::Accumulate, 2, false).unwrap();
+
+        // The native parity has wrapped, so generation zero would have the same low bit.
+        assert_eq!(
+            release.apply(id, ProductAction::Drain, 0, false),
+            Err(SynchronizationError::Barrier {
+                instruction: id,
+                reason: "wait names a stale or unissued product generation",
+            }),
+        );
+        assert_eq!(release.apply(id, ProductAction::Drain, 2, false), Ok(()));
     }
 }

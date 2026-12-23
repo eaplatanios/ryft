@@ -1,4 +1,4 @@
-use ryft_core::ProgramError;
+use ryft_core::{ArrayType, ProgramError, ProjectedValue, ReferenceType};
 use ryft_macros::kernel;
 
 fn duplicate<V: Clone>(value: &V) -> Result<(V, V), ProgramError> {
@@ -229,8 +229,34 @@ fn unborrowed_token(
 }
 
 #[kernel(crate = "ryft_kernels", grid(i = 1))]
-fn dimension(#[output(data_type = I32, shape = [1], block = [1], index = [i])] output: &mut Array) {
-    identity(i);
+fn borrowed_dimension(#[output(data_type = I32, shape = [1], block = [1], index = [i])] output: &mut Array) {
+    identity(&i);
+}
+
+const WIDTH: usize = 2;
+
+#[kernel(crate = "ryft_kernels", grid(i = 1))]
+fn unannotated_dimension(#[output(data_type = I32, shape = [1], block = [1], index = [i])] output: &mut Array) {
+    let index = identity(i);
+    output.store(((index * WIDTH) as i32).broadcast([1], []));
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn annotated_array(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    let value: Array = identity(1);
+    output.store(value);
+}
+
+fn with_reference<V>(
+    _value: &ProjectedValue<ArrayType, V>,
+) -> Result<(ProjectedValue<ArrayType, V>, ProjectedValue<ReferenceType<ArrayType>, V>), ProgramError> {
+    Err(ProgramError::PoisonedValue)
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn discarded_reference(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    let (value, _) = with_reference(1);
+    output.store(value);
 }
 
 fn main() {}

@@ -70,10 +70,64 @@ verified kernel, target, set of options and schedule, how the compiler would tre
 `layout` and `element_type` entries describe the two buffers of `square_samples`, the `f32` input and the `f32` output,
 both dense and row-major. `Applied("2")` means that the compiler will use the requested cluster size.
 
-Change the target to `Target::new(8, 0)?` and run the program again. The first line becomes `target: sm_80`, and the
-cluster size is now `Rejected` with the reason "cooperative CTAs require compute capability 9.0 or newer". The other
-settings do not change. A report does not admit or compile the kernel. It says how the settings would be handled if
-compilation succeeds. Admission and compilation check the whole body, the target and the toolchain.
+The `partition` entries tell how the kernel accesses each buffer. A _partition view_ divides an array into complete
+tiles, and the assembler can copy such a tile in bulk. If one access does not qualify, the compiler computes a pointer
+for each element instead. The results are the same, but the copy can be much slower. Here both entries are `Emulated`,
+because the last tile of five samples is incomplete. Each entry names the first such access, its line in the program and
+the reason. With `8` samples, both entries would be `Applied`. Call `report.require_applied("partition[0]")?` to stop
+your program if a change to the kernel makes it lose the partition view of its first buffer.
+
+Change the target to `Target::new(8, 0)?` and run the program again. The first line becomes `target: sm_80`, and
+the cluster size is now `Rejected` with the reason "cooperative CTAs require compute capability 9.0 or newer". The
+`partition` entries disappear because the compiler cannot lower the kernel with that setting. A report does not admit or
+compile the kernel. Admission and compilation check the whole body, the target and the toolchain.
+
+A running cuTile kernel cannot report an invalid index. Compilation therefore rejects a kernel whose index needs a check
+at runtime, such as a tile load without padding at an index read from an array. If you know that all indices are valid,
+`with_clamped_indices(true)` compiles the kernel and limits each such index to its valid range. An invalid index then
+selects the wrong tile without an error, so check your indices with the interpreter first. The report lists each limited
+index as `Emulated`.
+
+### Summing Matrix Products
+
+Suppose each program reads a scalar `U32` count from a table and visits at most four tiles. Load `count` once before the
+loop, start `index` at `0u32` and add `1u32` on each iteration. With `#[bound(4)]` on `while index < count`, cuTile uses
+`min(count, 4)` as the loop end. A count of zero skips the body. Even if the count exceeds four, `index` stays below
+four in the body, so a load from a view of four complete tiles needs no runtime check. Changing the count inside the
+loop or taking a step other than one keeps the general loop that evaluates the condition on each active iteration.
+
+For an update such as `total += left.dot::<f32>(right)`, the matrix multiply can use the previous total as its
+accumulator. This lets the assembler keep the sum in tensor memory. The product then has no separate rounding step, so
+the result can differ from the interpreter. Using the product elsewhere or scaling the total first keeps the product
+separate. Check the assembler remarks to see which instructions the target uses.
+
+### Checking Compiled Kernels
+
+Run the kernel on the target GPU and compare every output with
+[`KernelDefinition::interpret`](../api/ryft_kernels/calls/struct.KernelDefinition.html#method.interpret) on the same
+inputs. For example, on an NVIDIA B200 a kernel that accumulated two independent sums of matrix products compiled
+without an error. The first output was correct, but columns 256 through 511 of the second were close to the sum of both
+expected outputs. Telling `tileiras` that each buffer starts on a 16-byte boundary avoided this error. Ryft supplies
+that information for every array. Repeat the check when you change the kernel, compiler or GPU.
+
+Try zero, one and several iterations. Choose inputs that make the sums easy to tell apart. For example, let each dot
+product have 16 terms. If every term is 1 on the first iteration and 2 on the second, the first sum is 48 everywhere.
+For the second sum, use −1 in the first 256 columns and −2 in the remaining columns on both iterations. Expect −32 and
+−64 in the two halves. These integers are exact in both `BF16` and `F32`, even when the assembler fuses the products and
+additions. Also try representative inputs with the rounding tolerance your application allows.
+
+When [choosing a tile size](tuning-and-ahead-of-time-bundles.md#choosing-a-tile-size),
+[`KernelTuner::prepare_contract`](../api/ryft_xla/kernels/tuning/struct.KernelTuner.html#method.prepare_contract) runs
+an ordinary XLA implementation as the reference. Supply a complete set of inputs, called a _seed_, for each case you
+want to check. The tuner rejects a candidate before timing it if any output differs from the reference beyond the
+contract's tolerance on any seed.
+
+To check the reference itself, call
+[`with_expected`](../api/ryft_xla/kernels/selection/struct.KernelSelectionOptions.html#method.with_expected) on
+`KernelSelectionOptions`. Pass one vector of host arrays per seed, in output order. For two seeds and two sums, pass
+`vec![vec![first_a, second_a], vec![first_b, second_b]]` with the answers from the interpreter or an independent
+calculation. If the reference fails this check, the search stops. A cache hit checks the reference and the winner again.
+Use `with_refresh(true)` to repeat the full search.
 
 ### The Toolchain
 
@@ -113,6 +167,28 @@ order. Each array contributes its device pointer followed by its shape extents a
 integers, which is the calling convention of kernels exported by cuTile Python. On the DGX Spark the program printed
 `architecture: sm_121`, `grid: [3, 1, 1]`, one block for each grid point of `square_samples`, and these arguments:
 `Array(0)`, `Scalar(I32(5))` and `Scalar(I32(1))` for the samples, then the same for the squares with `Array(1)`.
+
+The compiled code assumes that every array starts at a multiple of 16 bytes. The assembler needs that guarantee to copy
+whole tiles with the Tensor Memory Accelerator (TMA), the hardware unit that moves tiles in bulk. Buffers from XLA and
+ordinary CUDA allocations always qualify. If you launch the artifact yourself with a pointer into the middle of an
+allocation, the launcher returns an error for a misaligned address. Copy such a subview to its own allocation first.
+
+To learn what the assembler did with each tile, compile with `Options::new().with_remarks(true)` and print
+[`CompiledKernel::remarks`](../api/ryft_cuda/kernels/cutile/struct.CompiledKernel.html#method.remarks). For a product of
+two 32 by 32 matrices, `tileiras` 13.3 prints entries like this one:
+
+```text
+remark[passed]: Load operation successfully optimized to use TMA
+  --> loc(unknown)
+   |
+   = name: RemarkMemoryLoadOptimized
+   = note: Instruction = TMA Load instruction
+   = note: Shape = [32, 32]
+```
+
+Other entries name the instruction that computes each matrix product and, if it does not run on the tensor cores, the
+reason. The remarks do not change the compiled code or its configuration key. The manifest does not store them, so a
+restored kernel has none.
 
 The manifest records the versions of `tileiras` and `ptxas`, the SHA-256 digest of `libnvvm` and a _configuration key_.
 The key identifies the lowering, the digests of the three installed files, the target and the code generation options,

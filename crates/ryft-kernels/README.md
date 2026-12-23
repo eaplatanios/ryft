@@ -1185,9 +1185,9 @@ tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the 
 
 ### Reusing and Extending a Kernel
 
-- Write a [Rust helper][helper] to reuse arithmetic and return one or more arrays. The helper runs while Ryft traces the
-  body. For example, if you define a helper named `update`, call `update(&source, &mut destination, value)` to give it a
-  readable view, a writable view and a value. Ryft checks that a mutable borrow cannot overlap another argument.
+- Write a [Rust helper][helper] to reuse arithmetic over arrays and dimensions. The helper runs while Ryft traces the
+  body. For example, call `update(&source, &mut destination, value)` to give your `update` function a readable view, a
+  writable view and a value. Ryft checks that a mutable borrow cannot overlap another argument.
 - An [inline helper][inline] such as `double` above uses kernel syntax and infers the caller's `KernelExtension` family
   by default. Both kinds of helpers work inside a staged condition or loop. Calling a kernel inside another kernel would
   stage a nested launch, which verification rejects. Use `#[specialize]` on an `if` or `#[unroll]` on a bounded `for` to
@@ -1202,19 +1202,20 @@ tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the 
   read-only window can select static indices and unit-stride slices while keeping the destination private. It must still
   fill the whole scratch slot.
 - To update a matrix, declare `cache` as an `inout` parameter and supply a row index `index` and four new `values`.
-  After `let row = cache.dynamic_index(0, index);` and `let tiles = row.tiles([4]);`, `tiles.store([1], values);` writes
-  columns 4 through 7 of the chosen row, clipped at the edge. Such a store leaves the other elements untouched and
-  cannot establish full initialization of a write-only output. Negative dynamic indices count once from the end of the
-  view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
+  After `let row = cache.dynamic_index(0, index);` and `let tiles = row.tiles([4]);`, `tiles.load([1])` reads columns 4
+  through 7 of the chosen row. The row must have at least 8 columns. Use `row.tiles([4]).pad(0)` if you want zeros for
+  missing elements. A store such as `tiles.store([1], values);` clips writes at the edge and cannot establish full
+  initialization of a write-only output. Negative dynamic indices count once from the end of the view, then the
+  index is clamped to the view's bounds. Tile coordinates must be non-negative.
 - To call an operation defined by a compiler, select its operation family with `#[kernel(extension = E)]`. Replace `E`
   with a type that implements `KernelExtension`, such as `ryft::mosaic::kernels::gpu::GpuOperation`. If you name your
   kernel `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile
   it with a compatible compiler. For XLA, use `context.call_kernel` with
   [`KernelCompilerBinding::new_with_extensions`][xla-staging]. The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul`
   and `tmem_matmul` in the `GpuOperation` family can trace in nested regions. The compiler checks target support
-  separately. For example, it can lower the tensor memory protocol of `tmem_matmul` only in the entry region on a
-  supported architecture. Use `with_tmem_accumulator` to sum several products before loading the result. An inline
-  helper selects the same family with `#[kernel(inline, extension = E)]`.
+  separately. On a supported architecture it can lower `tmem_matmul` in the entry region and in bounded loop bodies.
+  Use `with_tmem_accumulator` to sum several products before loading the result. An inline helper selects the same
+  family with `#[kernel(inline, extension = E)]`.
 - For direct control over the grid, parameter mappings and tracing context, construct a `KernelCallOperation` and pass
   it to [`KernelDefinition::trace`][calls]. The resulting definition uses the same verification checks.
 
