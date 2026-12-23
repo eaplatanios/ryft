@@ -17,7 +17,9 @@ use ryft_mlir::dialects::{arith, llvm, scf};
 use ryft_mlir::{Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
 
 use crate::kernels::gpu::Error;
-use crate::kernels::gpu::lowering::arrays::{element_bits, is_pointwise, one_bits, reduction_identity, splat};
+use crate::kernels::gpu::lowering::arrays::{
+    element_bits, integer_predicate, is_pointwise, one_bits, reduction_identity, splat,
+};
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append, shape};
 
@@ -40,6 +42,9 @@ pub(super) struct Rows {
 
     /// Shared comparison whose bounds can let a warp skip the same predicate at several selections.
     predicate: Option<AtomId>,
+
+    /// Ordered comparisons of consecutive unsigned columns that can use offsets from the first column.
+    relative: Vec<bool>,
 
     /// Estimated scalar work after unrolling reductions and repeating the predicate at each selection.
     work: usize,
@@ -220,17 +225,93 @@ impl Rows {
             }
         }
 
+        // Translate each bound once and correct each comparison for wrapping subtraction.
+        let relative = Self::relative_comparisons(body, &widths)?;
+        let comparisons = relative.iter().filter(|&&relative| relative).count();
+        work = work.checked_add(comparisons.checked_mul(2 + 4 * columns)?)?;
+
         // Bound the cost of materializing the predicate separately at each selection.
         if let Some(predicate) = predicate {
             work = work.checked_mul(selections[predicate.index()])?;
         }
 
-        (widths[product.index()] == columns).then_some(Self { widths, product, left, factor, updates, predicate, work })
+        (widths[product.index()] == columns).then_some(Self {
+            widths,
+            product,
+            left,
+            factor,
+            updates,
+            predicate,
+            relative,
+            work,
+        })
     }
 
     /// Charges each scalar evaluation, including the unrolled steps of a row reduction.
     pub(super) fn work(&self) -> usize {
         self.work
+    }
+
+    /// Recognizes shifted column indices compared with one bound per row. Translating arbitrary inputs to a
+    /// common origin would add work without eliminating any per-column arithmetic.
+    fn relative_comparisons<Extension: KernelExtension>(
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        widths: &[usize],
+    ) -> Option<Vec<bool>> {
+        #[derive(Copy, Clone)]
+        enum Columns {
+            Uniform,
+            Index,
+            Shifted,
+            Other,
+        }
+
+        let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().ok().cloned();
+        let mut columns = widths
+            .iter()
+            .map(|&width| if width == 1 { Columns::Uniform } else { Columns::Other })
+            .collect::<Vec<_>>();
+        let mut relative = vec![false; widths.len()];
+        for instruction in body.instructions() {
+            let [output] = instruction.outputs() else { continue };
+            if widths[output.index()] <= 1 {
+                continue;
+            }
+
+            let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() else {
+                continue;
+            };
+            let inputs = instruction.inputs();
+            let input = |index: usize| columns[inputs[index].index()];
+
+            columns[output.index()] = match operation {
+                ArrayOperation::Iota(iota) if iota.dimension() + 1 == array(*output)?.rank() => Columns::Index,
+                ArrayOperation::IotaLike(iota) if iota.dimension() + 1 == array(*output)?.rank() => Columns::Index,
+                ArrayOperation::Reshape(_)
+                | ArrayOperation::Transpose(_)
+                | ArrayOperation::Broadcast(_)
+                | ArrayOperation::BroadcastLike(_) => input(0),
+                ArrayOperation::Add(_) => match (input(0), input(1)) {
+                    (Columns::Index | Columns::Shifted, Columns::Uniform)
+                    | (Columns::Uniform, Columns::Index | Columns::Shifted) => Columns::Shifted,
+                    _ => Columns::Other,
+                },
+                ArrayOperation::Compare(compare)
+                    if matches!((input(0), input(1)), (Columns::Shifted, Columns::Uniform))
+                        && array(inputs[0])?.data_type() == DataType::U32
+                        && !matches!(
+                            compare.direction(),
+                            ComparisonDirection::Equal | ComparisonDirection::NotEqual,
+                        ) =>
+                {
+                    relative[output.index()] = true;
+                    Columns::Other
+                }
+                _ => Columns::Other,
+            };
+        }
+
+        Some(relative)
     }
 
     /// Both selection inputs come from the enclosing block. Omit the predicate and its producers unless another output
@@ -519,6 +600,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let row = if id == rows.product {
                 input
             } else {
+                // Every lane reads the same row. A single aligned vector lets the backend use wide shared loads.
                 let pointer = self.shared_pointer_at(block, input)?;
                 let dimensions = [VectorTypeDimension::Fixed(width)];
                 let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
@@ -652,36 +734,21 @@ impl<'c, 't> Lowering<'c, 't> {
                         ArrayOperation::Reduce(reduction) => {
                             vec![self.reduce_row(block, reduction.kind(), data_type, input(0))?]
                         }
+                        ArrayOperation::Compare(compare) if rows.relative[output.index()] => {
+                            self.compare_columns(block, input(0), input(1)[0], compare.direction())?
+                        }
                         _ => {
                             let source = array(inputs[0]).data_type();
-                            let guard = if Some(*output) == rows.predicate
-                                && let ArrayOperation::Compare(compare) = operation
-                            {
-                                comparison_guard(body, inputs[0], compare.direction())
-                            } else {
-                                None
-                            };
-
-                            let first = guard.map_or(inputs[0], |(_, value)| value);
-
                             let mut row = Vec::with_capacity(width);
                             let mut elements = Vec::with_capacity(inputs.len());
                             for column in 0..width {
-                                let element = |id: AtomId| {
-                                    let row = &values[id.index()];
-                                    row[if row.len() == 1 { 0 } else { column }]
-                                };
-
                                 elements.clear();
-                                elements.push(element(first));
-                                elements.extend(inputs[1..].iter().copied().map(element));
-
-                                let mut result = self.scalar(block, operation, source, data_type, &elements)?;
-                                if let Some((condition, _)) = guard {
-                                    result = append(block, arith::andi(element(condition), result, location)?)?;
+                                for id in inputs {
+                                    let values = &values[id.index()];
+                                    elements.push(values[if values.len() == 1 { 0 } else { column }]);
                                 }
 
-                                row.push(result);
+                                row.push(self.scalar(block, operation, source, data_type, &elements)?);
                             }
 
                             row
@@ -693,6 +760,34 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         Ok(())
+    }
+
+    /// Compares consecutive unsigned columns with a common bound. Subtracting the first column lets the compiler
+    /// fold each offset to a constant. The order reverses exactly when one of the two subtractions wraps.
+    fn compare_columns(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        columns: &[KernelValue<'c, 't>],
+        bound: KernelValue<'c, 't>,
+        direction: ComparisonDirection,
+    ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+        let location = self.location;
+        let predicate = integer_predicate(direction, false);
+        let less = IntegerComparisonPredicate::UnsignedLessThan;
+        let first = columns[0];
+        let limit = append(block, arith::subi(bound, first, location)?)?;
+        let below = append(block, arith::cmpi(bound, first, less, location)?)?;
+
+        let mut row = Vec::with_capacity(columns.len());
+        for &column in columns {
+            let offset = append(block, arith::subi(column, first, location)?)?;
+            let within = append(block, arith::cmpi(offset, limit, predicate, location)?)?;
+            let wrapped = append(block, arith::cmpi(column, first, less, location)?)?;
+            let reverse = append(block, arith::xori(below, wrapped, location)?)?;
+            row.push(append(block, arith::xori(within, reverse, location)?)?);
+        }
+
+        Ok(row)
     }
 
     /// Use exactly the scalar carry order of the ordinary lowering, including its initial identity.
@@ -717,27 +812,6 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.reduction_result(block, kind, data_type, row.len(), shift, result)
     }
-}
-
-/// Splits `select(p, x, MAX) < y` into `p && x < y` for unsigned values. The dual uses zero and `>`.
-/// A non-strict comparison can still succeed at the endpoint.
-fn comparison_guard<Extension: KernelExtension>(
-    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-    input: AtomId,
-    direction: ComparisonDirection,
-) -> Option<(AtomId, AtomId)> {
-    let endpoint = match direction {
-        ComparisonDirection::LessThan => u64::from(u32::MAX),
-        ComparisonDirection::GreaterThan => 0,
-        _ => return None,
-    };
-    let instruction = body.instructions().iter().find(|instruction| instruction.outputs() == [input])?;
-    let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Select(_))) = instruction.operation() else {
-        return None;
-    };
-    let [predicate, value, other] = instruction.inputs() else { unreachable!() };
-    let ArrayIrValue::Array(constant) = body.atoms()[other.index()].as_constant()? else { return None };
-    (constant.r#type().data_type() == DataType::U32 && splat(constant)? == endpoint).then_some((*predicate, *value))
 }
 
 /// A view or selection can expand a row scalar without changing the column indices of an existing row.
@@ -860,6 +934,7 @@ mod tests {
         let [_, _, product, .., conversion, _] = body.instructions() else { unreachable!() };
         let rows = Rows::new(body, 32, product.outputs()[0], conversion.outputs()[0], None, &[], &[]).unwrap();
         let predicate = rows.predicate.unwrap();
+        assert!(rows.relative[predicate.index()]);
         assert_eq!(rows.direct_widths(body, predicate)[predicate.index()], 0);
 
         let context = Context::new();
@@ -884,27 +959,40 @@ mod tests {
     }
 
     #[test]
-    fn test_comparison_guard() {
-        /// Replaces rejected columns with each endpoint of the unsigned range.
-        #[kernel(crate = "ryft_kernels")]
-        fn endpoints(#[output(data_type = U32, shape = [32])] output: &mut Array) {
-            let columns = iota::<u32>(32);
-            let keep = columns < 16u32;
-            let high = select(keep, columns, 4_294_967_295u32);
-            let low = select(keep, columns, 0u32);
-            output.store(high + low);
-        }
+    fn test_lowering_compare_columns() {
+        let context = Context::new();
+        let location = context.unknown_location();
+        let index = context.index_type().as_ref();
+        let mut block = context.block(&[(index, location), (index, location)]);
+        let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+        let first = lowering.integer(&mut block, 32, u64::from(u32::MAX)).unwrap();
+        let next = lowering.integer(&mut block, 32, 0).unwrap();
+        let bound = lowering.integer(&mut block, 32, 1).unwrap();
+        let columns = [first, next];
+        let row = lowering.compare_columns(&mut block, &columns, bound, ComparisonDirection::LessThanOrEqual).unwrap();
 
-        let definition = endpoints::definition().unwrap();
-        let body = definition.body().entry_region_ref();
-        let [columns, keep, high, low, ..] = body.instructions() else { unreachable!() };
-        let guard = Some((keep.outputs()[0], columns.outputs()[0]));
-        let high = high.outputs()[0];
-        let low = low.outputs()[0];
-        assert_eq!(comparison_guard(body, high, ComparisonDirection::LessThan), guard);
-        assert_eq!(comparison_guard(body, low, ComparisonDirection::GreaterThan), guard);
-        assert_eq!(comparison_guard(body, high, ComparisonDirection::LessThanOrEqual), None);
-        assert_eq!(comparison_guard(body, low, ComparisonDirection::GreaterThanOrEqual), None);
-        assert_eq!(comparison_guard(body, low, ComparisonDirection::LessThan), None);
+        // Both the second column and the bound wrap when translated. The first column stays at zero.
+        let result = producer(row[1]);
+        assert_eq!(result.name().as_str(), Ok("arith.xori"));
+        let comparison = producer(result.operand_value(0).unwrap());
+        assert_eq!(
+            comparison.integer_attribute("predicate").unwrap().signless_value(),
+            IntegerComparisonPredicate::UnsignedLessThanOrEqual as i64,
+        );
+        let reverse = producer(result.operand_value(1).unwrap());
+        assert_eq!(reverse.name().as_str(), Ok("arith.xori"));
+        for (index, input) in [next, bound].into_iter().enumerate() {
+            let offset = producer(comparison.operand_value(index).unwrap());
+            assert_eq!(offset.name().as_str(), Ok("arith.subi"));
+            let wrapped = producer(reverse.operand_value(1 - index).unwrap());
+            assert_eq!(
+                wrapped.integer_attribute("predicate").unwrap().signless_value(),
+                IntegerComparisonPredicate::UnsignedLessThan as i64,
+            );
+            for operation in [offset, wrapped] {
+                assert_eq!(operation.operand_value(0).unwrap(), input);
+                assert_eq!(operation.operand_value(1).unwrap(), first);
+            }
+        }
     }
 }

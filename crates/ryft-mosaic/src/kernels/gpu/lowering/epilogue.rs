@@ -364,6 +364,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_initializer_new() {
+        /// A scalar can seed the whole matrix. A vector can supply a distinct value for each row.
+        #[kernel(crate = "ryft_kernels")]
+        fn seeds(
+            #[input(data_type = F32, rank = 0)] scalar: &Array,
+            #[input(data_type = F32, rank = 1)] rows: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let uniform = scalar.load().broadcast([128, 32], []);
+            let varying = rows.load().broadcast([128, 32], [0]);
+            output.store(uniform + varying);
+        }
+
+        let scalar = ArrayType::scalar(DataType::F32);
+        let rows = ArrayType::new_static(DataType::F32, [128]);
+        let definition = seeds::definition(&scalar, &rows).unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let [scalar, uniform, rows, varying, ..] = entry.instructions() else { unreachable!() };
+
+        let matrix = Initializer::new(&kernel, uniform.outputs()[0]).unwrap();
+        assert_eq!(matrix.width, 32);
+        assert!(matches!(matrix.source, Source::Scalar(input) if input == scalar.outputs()[0]));
+
+        let row = Initializer::new(&kernel, rows.outputs()[0]).unwrap();
+        assert_eq!(row.width, 1);
+        assert!(matches!(row.source, Source::Parameter(input) if input == entry.input_ids()[1]));
+        assert!(Initializer::new(&kernel, varying.outputs()[0]).is_none());
+    }
+
+    #[test]
     fn test_epilogue_new() {
         /// Returns the normalized sum, its divisor and the number of completed iterations.
         #[kernel(crate = "ryft_kernels")]
