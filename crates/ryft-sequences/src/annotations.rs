@@ -1,0 +1,596 @@
+//! Attach typed labels to the elements of a sequence, or to the boundaries between them, and find the labels of the
+//! corresponding elements after the sequence was transformed.
+//!
+//! [`Annotations`] keeps its labels apart from the sequence, so a caller can label borrowed text or tokens without
+//! copying them, and several collections can label the same sequence. A non-empty range is a _span_ that labels the
+//! elements in it. An empty range `p..p` is a _point_ that labels the boundary before the element at position `p`,
+//! or the end of the sequence. Entries can nest, overlap, coincide or leave gaps.
+//!
+//! # Example
+//!
+//! The text `football` consists of 8 bytes. In the following example, one label covers the word, two cover its halves
+//! and one marks a point. In the diagrams, numbers mark the boundaries:
+//!
+//! ```rust
+//! # use ryft_sequences::{Alignment, AlignmentBuilder, Annotations, Bytes, Projection, Tokens};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! //              0 1 2 3 4 5 6 7 8
+//! // Bytes:       |f|o|o|t|b|a|l|l|
+//! // Spans:       |     word      |
+//! //              |prefix |suffix |
+//! // Point:               ^ omitted action
+//! let labels = [(0..8, "word"), (0..4, "prefix"), (4..4, "omitted action"), (4..8, "suffix")];
+//! let annotations = Annotations::<Bytes, _>::new(8, labels)?;
+//!
+//! // Two spans contain the `b`, which is the element at position 4. The point is at the boundary before it.
+//! assert_eq!(annotations.spans_at(4)?.map(|(_, label)| *label).collect::<Vec<_>>(), ["word", "suffix"]);
+//! assert_eq!(annotations.points_at(4)?.map(|(_, label)| *label).collect::<Vec<_>>(), ["omitted action"]);
+//!
+//! // A tokenizer merges the 8 bytes into a single token. Vertical lines connect boundaries that correspond exactly.
+//! //
+//! //              0 1 2 3 4 5 6 7 8
+//! // Bytes:       |f|o|o|t|b|a|l|l|
+//! //              |               |
+//! // Tokens:      |   football    |
+//! //              0               1
+//! let mut builder = AlignmentBuilder::new();
+//! builder.add_shared(0..8, 0..1);
+//! builder.add_boundary(0, 0);
+//! builder.add_boundary(8, 1);
+//! let alignment: Alignment<Bytes, Tokens> = builder.build(8, 1)?;
+//!
+//! // All three spans overlap the token, so each of them labels it.
+//! //
+//! // Tokens:      |   football    |
+//! // Spans:       |     word      |
+//! //              |    prefix     |
+//! //              |    suffix     |
+//! let overlapping = annotations.project(&alignment, Projection::Overlapping)?;
+//! assert_eq!(overlapping.indexed().spans_at(0)?.count(), 3);
+//!
+//! // Only the word contains all bytes of the token.
+//! //
+//! // Tokens:      |   football    |
+//! // Spans:       |     word      |
+//! let contained = annotations.project(&alignment, Projection::Contained)?;
+//! assert_eq!(contained.indexed().spans_at(0)?.map(|(_, (_, label))| *label).collect::<Vec<_>>(), ["word"]);
+//!
+//! // The point at the boundary 4 is inside the token, so it has no position in the output.
+//! assert_eq!(overlapping.groups()[2], (&(4..4, "omitted action"), vec![]));
+//! # Ok(())
+//! # }
+//! ```
+
+use std::iter::successors;
+use std::marker::PhantomData;
+use std::ops::Range;
+use std::slice::from_ref;
+
+use thiserror::Error;
+
+use crate::{Alignment, Projection};
+
+/// Error produced when constructing, querying or projecting [`Annotations`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
+pub enum AnnotationError {
+    #[error("range `{range:?}` is invalid for a sequence of extent {extent}")]
+    InvalidRange { range: Range<usize>, extent: usize },
+
+    #[error("position {position} is out of bounds for a sequence of extent {extent}")]
+    InvalidPosition { position: usize, extent: usize },
+
+    #[error("boundary {boundary} is out of bounds for a sequence of extent {extent}")]
+    InvalidBoundary { boundary: usize, extent: usize },
+
+    #[error("expected an alignment with source extent {expected} but got {actual}")]
+    ExtentMismatch { expected: usize, actual: usize },
+}
+
+/// Labels of type `A` on spans and points of a sequence whose positions `Axis` describes
+/// (e.g., [`Bytes`](crate::Bytes)).
+///
+/// Each entry pairs a range of positions with its label. The collection orders its entries by start, then by end and
+/// then by insertion, and every query returns them in that order with their original ranges. Queries take time
+/// logarithmic in the number of entries for each result, even if long spans enclose many short ones.
+///
+/// If `Axis` is your own type, derive [`Clone`], [`Debug`] and [`PartialEq`] for it to use them for the annotations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Annotations<Axis, A> {
+    /// Number of elements in the annotated sequence.
+    extent: usize,
+
+    /// Spans and points with their labels.
+    entries: IntervalIndex<A>,
+
+    /// [`PhantomData`] marker tying this collection to the axis of the annotated sequence.
+    marker: PhantomData<fn() -> Axis>,
+}
+
+impl<Axis, A> Annotations<Axis, A> {
+    /// Creates [`Annotations`] from `entries` in any order for a sequence of `extent` elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnnotationError::InvalidRange`] if a range starts after its end or ends after `extent`.
+    pub fn new<I: IntoIterator<Item = (Range<usize>, A)>>(extent: usize, entries: I) -> Result<Self, AnnotationError> {
+        let entries = entries.into_iter().collect::<Vec<_>>();
+        for (range, _) in &entries {
+            validate_range(range, extent)?;
+        }
+        Ok(Self { extent, entries: IntervalIndex::new(entries), marker: PhantomData })
+    }
+
+    /// Returns the number of elements in the annotated sequence.
+    #[inline]
+    pub fn extent(&self) -> usize {
+        self.extent
+    }
+
+    /// Returns all spans and points with their labels.
+    #[inline]
+    pub fn entries(&self) -> &[(Range<usize>, A)] {
+        self.entries.entries()
+    }
+
+    /// Returns the spans that contain the element at `position`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnnotationError::InvalidPosition`] if the sequence has no such element.
+    pub fn spans_at(&self, position: usize) -> Result<impl Iterator<Item = &(Range<usize>, A)>, AnnotationError> {
+        if position >= self.extent {
+            return Err(AnnotationError::InvalidPosition { position, extent: self.extent });
+        }
+        Ok(self.entries.overlapping(position..position + 1))
+    }
+
+    /// Returns the spans that share at least one element with `range`. An empty range shares none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnnotationError::InvalidRange`] if `range` starts after its end or ends after the sequence.
+    pub fn overlapping(
+        &self,
+        range: Range<usize>,
+    ) -> Result<impl Iterator<Item = &(Range<usize>, A)>, AnnotationError> {
+        validate_range(&range, self.extent)?;
+        Ok(self.entries.overlapping(range))
+    }
+
+    /// Returns the points at `boundary`, which can be the end of the sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnnotationError::InvalidBoundary`] if `boundary` is after the end of the sequence.
+    pub fn points_at(&self, boundary: usize) -> Result<impl Iterator<Item = &(Range<usize>, A)>, AnnotationError> {
+        if boundary > self.extent {
+            return Err(AnnotationError::InvalidBoundary { boundary, extent: self.extent });
+        }
+
+        // The order of the entries puts equal points next to each other and before the spans with the same start.
+        let entries = self.entries();
+        let start = entries.partition_point(|(range, _)| (range.start, range.end) < (boundary, boundary));
+        Ok(entries[start..].iter().take_while(move |(range, _)| *range == (boundary..boundary)))
+    }
+
+    /// Projects each entry on its own to the output of `alignment`.
+    ///
+    /// `projection` decides which elements of the output belong to a span, as in [`Alignment::targets`]. A point only
+    /// projects to the boundaries that correspond to it exactly, as in [`Alignment::target_boundaries`]. An entry can
+    /// therefore have several ranges in the output or none at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnnotationError::ExtentMismatch`] if the input of `alignment` has another extent than this sequence.
+    pub fn project<Target>(
+        &self,
+        alignment: &Alignment<Axis, Target>,
+        projection: Projection,
+    ) -> Result<ProjectedAnnotations<'_, Target, A>, AnnotationError> {
+        if alignment.source_extent() != self.extent {
+            return Err(AnnotationError::ExtentMismatch { expected: self.extent, actual: alignment.source_extent() });
+        }
+
+        // The entries are in bounds for the alignment because both have the same extent.
+        let groups = self.entries().iter().map(|entry| {
+            let range = &entry.0;
+            let ranges = if range.is_empty() {
+                let boundaries = alignment.target_boundaries(range.start).unwrap();
+                boundaries.into_iter().map(|boundary| boundary..boundary).collect()
+            } else {
+                alignment.targets(from_ref(range), projection).unwrap()
+            };
+            (entry, ranges)
+        });
+
+        Ok(ProjectedAnnotations { extent: alignment.target_extent(), groups: groups.collect(), marker: PhantomData })
+    }
+}
+
+/// Result of [`Annotations::project`], which pairs each original entry with its ranges in the transformed sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectedAnnotations<'o, Axis, A> {
+    /// Number of elements in the transformed sequence.
+    extent: usize,
+
+    /// Original entries in their order, each with its ranges in the transformed sequence.
+    groups: Vec<(&'o (Range<usize>, A), Vec<Range<usize>>)>,
+
+    /// [`PhantomData`] marker tying the ranges to the axis of the transformed sequence.
+    marker: PhantomData<fn() -> Axis>,
+}
+
+impl<'o, Axis, A> ProjectedAnnotations<'o, Axis, A> {
+    /// Returns the number of elements in the transformed sequence.
+    #[inline]
+    pub fn extent(&self) -> usize {
+        self.extent
+    }
+
+    /// Returns one group per original entry, in the order of the entries. A group pairs the entry with its ranges in
+    /// the transformed sequence. The ranges of a span are sorted and disjoint, and those of a point are sorted points.
+    /// An entry without a counterpart in the transformed sequence has no ranges.
+    #[inline]
+    pub fn groups(&self) -> &[(&'o (Range<usize>, A), Vec<Range<usize>>)] {
+        &self.groups
+    }
+
+    /// Returns the projected ranges as [`Annotations`] of the transformed sequence. Each range is labeled with a
+    /// reference to its original entry, which distinguishes entries with equal ranges and labels.
+    pub fn indexed(&self) -> Annotations<Axis, &'o (Range<usize>, A)> {
+        let entries = self.groups.iter().flat_map(|(entry, ranges)| ranges.iter().map(|range| (range.clone(), *entry)));
+        Annotations { extent: self.extent, entries: IntervalIndex::new(entries.collect()), marker: PhantomData }
+    }
+}
+
+/// Values on ranges of positions, ordered by start, end and insertion, with an index for overlap queries.
+///
+/// The entries form a balanced binary tree. The middle entry of a slice is the root of its tree, and the entries before
+/// and after it form the two subtrees. Storing the largest end in every subtree lets a query skip all subtrees that end
+/// too early, while still finding a long range that starts far before the query.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IntervalIndex<T> {
+    /// Ranges with their values.
+    entries: Vec<(Range<usize>, T)>,
+
+    /// Largest end of the non-empty ranges in the subtree of each entry, or zero if there are none.
+    maximum_ends: Vec<usize>,
+}
+
+impl<T> IntervalIndex<T> {
+    /// Creates an [`IntervalIndex`] over `entries`. Sorting takes linear time if they are already in order.
+    pub(crate) fn new(mut entries: Vec<(Range<usize>, T)>) -> Self {
+        entries.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut maximum_ends = vec![0; entries.len()];
+        Self::fill_maximum_ends(&entries, &mut maximum_ends);
+        Self { entries, maximum_ends }
+    }
+
+    /// Returns all entries in order.
+    #[inline]
+    pub(crate) fn entries(&self) -> &[(Range<usize>, T)] {
+        &self.entries
+    }
+
+    /// Returns the entries that share at least one position with `range`, in order.
+    pub(crate) fn overlapping(&self, range: Range<usize>) -> impl Iterator<Item = &(Range<usize>, T)> {
+        let find = move |first: usize| {
+            // Neighboring entries often overlap the same range, so try the next entry before searching the tree.
+            let next = self.entries.get(first).filter(|(next, _)| !next.is_empty() && next.end > range.start);
+            next.map(|_| first)
+                .or_else(|| self.find(0..self.entries.len(), first, range.start))
+                .filter(|index| !range.is_empty() && self.entries[*index].0.start < range.end)
+        };
+
+        successors(find(0), move |index| find(index + 1)).map(|index| &self.entries[index])
+    }
+
+    /// Returns the first index at or after `first` in the subtree over `indices` whose non-empty range ends after
+    /// `position`.
+    fn find(&self, indices: Range<usize>, first: usize, position: usize) -> Option<usize> {
+        if indices.is_empty() || indices.end <= first {
+            return None;
+        }
+
+        let middle = indices.start + indices.len() / 2;
+        if self.maximum_ends[middle] <= position {
+            return None;
+        }
+
+        let range = &self.entries[middle].0;
+        let matches = middle >= first && !range.is_empty() && range.end > position;
+        self.find(indices.start..middle, first, position)
+            .or_else(|| matches.then_some(middle))
+            .or_else(|| self.find(middle + 1..indices.end, first, position))
+    }
+
+    /// Fills `maximum_ends` for the tree over `entries` and returns the largest end in it.
+    fn fill_maximum_ends(entries: &[(Range<usize>, T)], maximum_ends: &mut [usize]) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+
+        let middle = entries.len() / 2;
+        let range = &entries[middle].0;
+        let before = Self::fill_maximum_ends(&entries[..middle], &mut maximum_ends[..middle]);
+        let after = Self::fill_maximum_ends(&entries[middle + 1..], &mut maximum_ends[middle + 1..]);
+        maximum_ends[middle] = if range.is_empty() { 0 } else { range.end }.max(before).max(after);
+
+        maximum_ends[middle]
+    }
+}
+
+/// Checks that `range` belongs to a sequence of `extent` elements.
+fn validate_range(range: &Range<usize>, extent: usize) -> Result<(), AnnotationError> {
+    if range.start > range.end || range.end > extent {
+        return Err(AnnotationError::InvalidRange { range: range.clone(), extent });
+    }
+    Ok(())
+}
+
+#[allow(clippy::single_range_in_vec_init)]
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use crate::{AlignmentBuilder, Bytes, Tokens};
+
+    use super::*;
+
+    /// Returns labels on the 8 bytes of `football`, some of which share a range.
+    fn annotations() -> Annotations<Bytes, &'static str> {
+        let entries = [
+            (4..8, "suffix"),
+            (4..4, "first point"),
+            (0..8, "word"),
+            (0..4, "prefix"),
+            (8..8, "end"),
+            (4..4, "second point"),
+            (0..8, "noun"),
+        ];
+        Annotations::new(8, entries).unwrap()
+    }
+
+    /// Compares every query in a sequence of `extent` elements with a scan over all entries.
+    fn assert_matches_scan(extent: usize, ranges: Vec<Range<usize>>) {
+        let index = IntervalIndex::new(ranges.into_iter().enumerate().map(|(id, range)| (range, id)).collect());
+        for start in 0..=extent {
+            for end in start..=extent {
+                let expected = index.entries().iter().filter(|(range, _)| range.start.max(start) < range.end.min(end));
+                assert_eq!(index.overlapping(start..end).collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn test_annotation_error() {
+        let error = AnnotationError::InvalidRange { range: 3..9, extent: 8 };
+        assert_eq!(error.to_string(), "range `3..9` is invalid for a sequence of extent 8");
+        let error = AnnotationError::InvalidPosition { position: 8, extent: 8 };
+        assert_eq!(error.to_string(), "position 8 is out of bounds for a sequence of extent 8");
+        let error = AnnotationError::InvalidBoundary { boundary: 9, extent: 8 };
+        assert_eq!(error.to_string(), "boundary 9 is out of bounds for a sequence of extent 8");
+        let error = AnnotationError::ExtentMismatch { expected: 8, actual: 7 };
+        assert_eq!(error.to_string(), "expected an alignment with source extent 8 but got 7");
+    }
+
+    #[test]
+    fn test_annotations_new() {
+        // Entries with equal ranges keep their insertion order.
+        let annotations = annotations();
+        assert_eq!(
+            annotations.entries(),
+            &[
+                (0..4, "prefix"),
+                (0..8, "word"),
+                (0..8, "noun"),
+                (4..4, "first point"),
+                (4..4, "second point"),
+                (4..8, "suffix"),
+                (8..8, "end"),
+            ],
+        );
+
+        // An empty sequence still has one boundary.
+        let annotations = Annotations::<Bytes, _>::new(0, [(0..0, "point")]).unwrap();
+        assert_eq!(annotations.entries(), &[(0..0, "point")]);
+    }
+
+    #[test]
+    fn test_annotations_new_errors() {
+        for range in [Range { start: 4, end: 3 }, 0..9, 9..9, usize::MAX..usize::MAX] {
+            assert_eq!(
+                Annotations::<Bytes, _>::new(8, [(0..8, "word"), (range.clone(), "invalid")]),
+                Err(AnnotationError::InvalidRange { range, extent: 8 }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_annotations_extent() {
+        assert_eq!(annotations().extent(), 8);
+    }
+
+    #[test]
+    fn test_annotations_entries() {
+        let annotations = Annotations::<Bytes, _>::new(4, [(2..4, "span"), (0..0, "point")]).unwrap();
+        assert_eq!(annotations.entries(), &[(0..0, "point"), (2..4, "span")]);
+    }
+
+    #[test]
+    fn test_annotations_spans_at() {
+        let annotations = annotations();
+        assert_eq!(
+            annotations.spans_at(3).unwrap().collect::<Vec<_>>(),
+            vec![&(0..4, "prefix"), &(0..8, "word"), &(0..8, "noun")],
+        );
+        assert_eq!(
+            annotations.spans_at(4).unwrap().collect::<Vec<_>>(),
+            vec![&(0..8, "word"), &(0..8, "noun"), &(4..8, "suffix")],
+        );
+        assert_eq!(
+            annotations.spans_at(8).map(Iterator::count),
+            Err(AnnotationError::InvalidPosition { position: 8, extent: 8 }),
+        );
+    }
+
+    #[test]
+    fn test_annotations_overlapping() {
+        let annotations = annotations();
+        assert_eq!(
+            annotations.overlapping(3..5).unwrap().collect::<Vec<_>>(),
+            vec![&(0..4, "prefix"), &(0..8, "word"), &(0..8, "noun"), &(4..8, "suffix")],
+        );
+
+        // Spans that only touch the query share no element with it, and neither does any span with an empty query.
+        assert_eq!(
+            annotations.overlapping(0..4).unwrap().collect::<Vec<_>>(),
+            vec![&(0..4, "prefix"), &(0..8, "word"), &(0..8, "noun")],
+        );
+        assert_eq!(annotations.overlapping(4..4).unwrap().count(), 0);
+
+        for range in [Range { start: 4, end: 3 }, 8..9] {
+            assert_eq!(
+                annotations.overlapping(range.clone()).map(Iterator::count),
+                Err(AnnotationError::InvalidRange { range, extent: 8 }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_annotations_points_at() {
+        let annotations = annotations();
+        assert_eq!(annotations.points_at(0).unwrap().count(), 0);
+        assert_eq!(
+            annotations.points_at(4).unwrap().collect::<Vec<_>>(),
+            vec![&(4..4, "first point"), &(4..4, "second point")],
+        );
+        assert_eq!(annotations.points_at(8).unwrap().collect::<Vec<_>>(), vec![&(8..8, "end")]);
+        assert_eq!(
+            annotations.points_at(9).map(Iterator::count),
+            Err(AnnotationError::InvalidBoundary { boundary: 9, extent: 8 }),
+        );
+    }
+
+    #[test]
+    fn test_annotations_project() {
+        // This label does not implement `Clone`.
+        #[derive(Debug, PartialEq)]
+        struct Label(usize);
+
+        // The first two inputs share an output, the third appears twice, and the last does not appear at all.
+        let mut builder = AlignmentBuilder::new();
+        builder.add_shared(0..2, 0..1);
+        builder.add_consecutive(2, 1..2);
+        builder.add_generated(2..3);
+        builder.add_consecutive(2, 3..4);
+        builder.add_generated(4..5);
+        let alignment: Alignment<Bytes, Tokens> = builder.build(4, 5).unwrap();
+        let ranges = [0..1, 0..2, 2..2, 2..3, 3..4, 4..4];
+        let labels = ranges.into_iter().enumerate().map(|(index, range)| (range, Label(index)));
+        let annotations = Annotations::new(4, labels).unwrap();
+        let entries = annotations.entries();
+
+        // Entries without a counterpart in the output keep an empty group.
+        let projected = annotations.project(&alignment, Projection::Overlapping).unwrap();
+        assert_eq!(
+            projected.groups(),
+            &[
+                (&entries[0], vec![0..1]),
+                (&entries[1], vec![0..1]),
+                (&entries[2], vec![1..1, 3..3]),
+                (&entries[3], vec![1..2, 3..4]),
+                (&entries[4], vec![]),
+                (&entries[5], vec![]),
+            ],
+        );
+
+        // This projection drops the first span, which only covers a part of an output. The points stay the same.
+        let projected = annotations.project(&alignment, Projection::Contained).unwrap();
+        assert_eq!(
+            projected.groups(),
+            &[
+                (&entries[0], vec![]),
+                (&entries[1], vec![0..1]),
+                (&entries[2], vec![1..1, 3..3]),
+                (&entries[3], vec![1..2, 3..4]),
+                (&entries[4], vec![]),
+                (&entries[5], vec![]),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_annotations_project_errors() {
+        assert_eq!(
+            annotations().project(&Alignment::identity(7), Projection::Overlapping),
+            Err(AnnotationError::ExtentMismatch { expected: 8, actual: 7 }),
+        );
+    }
+
+    #[test]
+    fn test_projected_annotations_extent() {
+        let mut builder = AlignmentBuilder::new();
+        builder.add_shared(0..8, 0..1);
+        let alignment: Alignment<Bytes, Tokens> = builder.build(8, 1).unwrap();
+        assert_eq!(annotations().project(&alignment, Projection::Overlapping).unwrap().extent(), 1);
+    }
+
+    #[test]
+    fn test_projected_annotations_groups() {
+        let annotations = Annotations::new(2, [(1..2, "span"), (0..0, "point")]).unwrap();
+        let projected = annotations.project(&Alignment::<Bytes, Bytes>::identity(2), Projection::Overlapping).unwrap();
+        assert_eq!(projected.groups(), &[(&(0..0, "point"), vec![0..0]), (&(1..2, "span"), vec![1..2])]);
+    }
+
+    #[test]
+    fn test_projected_annotations_indexed() {
+        // Swapping the halves of the text splits the word and changes the order of the entries. The boundary 4 becomes
+        // both the start and the end of the output.
+        let mut builder = AlignmentBuilder::new();
+        builder.add_consecutive(4, 0..4);
+        builder.add_consecutive(0, 4..8);
+        let alignment: Alignment<Bytes, Bytes> = builder.build(8, 8).unwrap();
+        let annotations = Annotations::new(8, [(0..4, "half"), (2..6, "middle"), (4..4, "point"), (4..8, "half")]);
+        let annotations = annotations.unwrap();
+        let entries = annotations.entries();
+        let indexed = annotations.project(&alignment, Projection::Contained).unwrap().indexed();
+        assert_eq!(
+            indexed.entries(),
+            &[
+                (0..0, &entries[2]),
+                (0..2, &entries[1]),
+                (0..4, &entries[3]),
+                (4..8, &entries[0]),
+                (6..8, &entries[1]),
+                (8..8, &entries[2]),
+            ],
+        );
+
+        // Queries on the output agree with a scan over the projected entries.
+        for position in 0..indexed.extent() {
+            let expected = indexed.entries().iter().filter(|(range, _)| range.contains(&position));
+            assert_eq!(indexed.spans_at(position).unwrap().collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+        }
+        for boundary in 0..=indexed.extent() {
+            let expected = indexed.entries().iter().filter(|(range, _)| *range == (boundary..boundary));
+            assert_eq!(indexed.points_at(boundary).unwrap().collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn test_interval_index_overlapping() {
+        // Use every set of spans and points in a sequence of three elements. Insert the last range first.
+        let ranges = (0..=3).flat_map(|start| (start..=3).map(move |end| start..end)).collect::<Vec<_>>();
+        for subset in 0..1usize << ranges.len() {
+            let selected = (0..ranges.len()).rev().filter(|index| subset >> index & 1 == 1);
+            assert_matches_scan(3, selected.map(|index| ranges[index].clone()).collect());
+        }
+
+        // Combine nested spans, repeated points and equal spans with a long gap between the short spans.
+        let nested = (0..20).map(|depth| depth..40 - depth);
+        let points = vec![10..10; 5].into_iter().chain(vec![40..40; 5]);
+        let short = [0..1, 1..2, 37..38, 37..38, 39..40];
+        assert_matches_scan(40, nested.chain(points).chain(short).collect());
+    }
+}

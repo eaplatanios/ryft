@@ -5,8 +5,9 @@
 //! can combine both. Input positions can be omitted, repeated and reordered. A transformation records these origins
 //! with an [`AlignmentBuilder`] while it produces its output.
 //!
-//! [`Alignment::sources`] traces an output position back to the input, [`Alignment::project`] finds the output of a
-//! selection of input positions, and [`Alignment::then`] joins the alignments of two consecutive transformations.
+//! [`Alignment::sources`] traces a selection of output positions back to the input, [`Alignment::targets`] finds the
+//! output of a selection of input positions, and [`Alignment::then`] joins the alignments of two consecutive
+//! transformations.
 //!
 //! # Boundaries
 //!
@@ -14,7 +15,8 @@
 //! sequence. The origins of the output elements do not say where an input boundary ends up. A token that merges the
 //! bytes `0..8` contains the boundary 4, while the boundaries 0 and 8 correspond exactly to its start and its end.
 //! An alignment therefore also records pairs of input and output boundaries that correspond exactly.
-//! [`Alignment::project_boundary`] only uses these pairs and never rounds a boundary to a nearby one.
+//! [`Alignment::target_boundaries`] and [`Alignment::source_boundaries`] only use these pairs and
+//! never round a boundary to a nearby one.
 //!
 //! # Example
 //!
@@ -50,23 +52,23 @@
 //! let alignment: Alignment<Messages, Tokens> = builder.build(3, 3)?;
 //!
 //! // Trace each token back to its messages.
-//! assert!(alignment.sources(0)?.is_empty()); // `<s>`      <- generated
+//! assert!(alignment.sources(&[0..1])?.is_empty()); // `<s>`      <- generated
 //! assert!(alignment.has_generated_part(0)?);
-//! assert_eq!(alignment.sources(1)?, [0..2]); // `football` <- `foot`, `ball`
-//! assert_eq!(alignment.sources(2)?, [2..3]); // `!`        <- `!`
+//! assert_eq!(alignment.sources(&[1..2])?, [0..2]); // `football` <- `foot`, `ball`
+//! assert_eq!(alignment.sources(&[2..3])?, [2..3]); // `!`        <- `!`
 //!
 //! // Find the tokens of `ball`. The message overlaps `football`, but it does not contain all of that token.
-//! assert_eq!(alignment.project(&[1..2], Projection::Overlapping)?, [1..2]);
-//! assert!(alignment.project(&[1..2], Projection::Contained)?.is_empty());
+//! assert_eq!(alignment.targets(&[1..2], Projection::Overlapping)?, [1..2]);
+//! assert!(alignment.targets(&[1..2], Projection::Contained)?.is_empty());
 //!
 //! // `foot` and `ball` together contain all of `football`.
-//! assert_eq!(alignment.project(&[0..2], Projection::Contained)?, [1..2]);
+//! assert_eq!(alignment.targets(&[0..2], Projection::Contained)?, [1..2]);
 //!
 //! // Follow the vertical lines. The boundary between `foot` and `ball` has none, because it is inside `football`.
-//! assert_eq!(alignment.project_boundary(0)?, [1]);
-//! assert!(alignment.project_boundary(1)?.is_empty());
-//! assert_eq!(alignment.project_boundary(2)?, [2]);
-//! assert_eq!(alignment.project_boundary(3)?, [3]);
+//! assert_eq!(alignment.target_boundaries(0)?, [1]);
+//! assert!(alignment.target_boundaries(1)?.is_empty());
+//! assert_eq!(alignment.target_boundaries(2)?, [2]);
+//! assert_eq!(alignment.target_boundaries(3)?, [3]);
 //! # Ok(())
 //! # }
 //! ```
@@ -102,7 +104,7 @@ pub enum AlignmentError {
     ExtentMismatch { expected: usize, actual: usize },
 }
 
-/// How [`Alignment::project`] treats an output position that comes from several input positions.
+/// How [`Alignment::targets`] treats an output position that comes from several input positions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Projection {
     /// Select an output position if any of its input positions is in the selection.
@@ -145,15 +147,15 @@ pub enum Projection {
 /// let alignment: Alignment<Bytes, Bytes> = builder.build(input.len(), output.len())?;
 ///
 /// // Trace each output byte back to the input.
-/// assert_eq!(alignment.sources(0)?, [0..1]); // `a` <- `a`
-/// assert_eq!(alignment.sources(1)?, [2..3]); // `b` <- `b`
-/// assert!(alignment.sources(2)?.is_empty()); // `.` <- generated
+/// assert_eq!(alignment.sources(&[0..1])?, [0..1]); // `a` <- `a`
+/// assert_eq!(alignment.sources(&[1..2])?, [2..3]); // `b` <- `b`
+/// assert!(alignment.sources(&[2..3])?.is_empty()); // `.` <- generated
 ///
 /// // Follow the vertical lines from both sides of the first space. The end of the input has no line, because the
 /// // builder did not record where it belongs.
-/// assert_eq!(alignment.project_boundary(1)?, [1]);
-/// assert_eq!(alignment.project_boundary(2)?, [1]);
-/// assert!(alignment.project_boundary(4)?.is_empty());
+/// assert_eq!(alignment.target_boundaries(1)?, [1]);
+/// assert_eq!(alignment.target_boundaries(2)?, [1]);
+/// assert!(alignment.target_boundaries(4)?.is_empty());
 /// # Ok(())
 /// # }
 /// ```
@@ -330,12 +332,13 @@ impl AlignmentBuilder {
 /// assert_eq!(alignment.target_extent(), 3);
 ///
 /// // The last token comes from the bytes of ` cat`, and the bytes of `cat` are a part of that token.
-/// assert_eq!(alignment.sources(2)?, [3..7]);
-/// assert_eq!(alignment.project(&[4..7], Projection::Overlapping)?, [2..3]);
+/// assert_eq!(alignment.sources(&[2..3])?, [3..7]);
+/// assert_eq!(alignment.targets(&[4..7], Projection::Overlapping)?, [2..3]);
 ///
 /// // The end of `the` is a token boundary, but the start of `cat` is inside the last token.
-/// assert_eq!(alignment.project_boundary(3)?, [2]);
-/// assert!(alignment.project_boundary(4)?.is_empty());
+/// assert_eq!(alignment.target_boundaries(3)?, [2]);
+/// assert!(alignment.target_boundaries(4)?.is_empty());
+/// assert_eq!(alignment.source_boundaries(2)?, [3]);
 /// # Ok(())
 /// # }
 /// ```
@@ -404,16 +407,30 @@ impl<Source, Target> Alignment<Source, Target> {
         self.target_extent
     }
 
-    /// Returns the input positions that the output element at `position` comes from, as sorted ranges with gaps between
-    /// them. For example, `[1..3]` contains the input positions 1 and 2. The result is empty for an element that was
-    /// generated entirely.
+    /// Returns the input positions that the output positions in `ranges` come from, as sorted ranges with gaps between
+    /// them. For example, `[1..3]` contains the input positions 1 and 2. The result is empty if the selected output was
+    /// generated entirely. An empty range selects nothing. Use [`Self::source_boundaries`] to trace a boundary.
     ///
     /// # Errors
     ///
-    /// Returns [`AlignmentError::InvalidPosition`] if the output has no such element.
-    pub fn sources(&self, position: usize) -> Result<Vec<Range<usize>>, AlignmentError> {
-        self.validate_target_position(position)?;
-        Ok(self.origins.sources(position..position + 1).0)
+    /// Returns [`AlignmentError::InvalidRange`] if a range starts after its end or ends after the output.
+    pub fn sources(&self, ranges: &[Range<usize>]) -> Result<Vec<Range<usize>>, AlignmentError> {
+        for range in ranges {
+            validate_range(range, self.target_extent)?;
+        }
+        Ok(union(ranges.iter().flat_map(|range| self.origins.sources(range.clone()).0).collect()))
+    }
+
+    /// Returns the sorted input boundaries that correspond exactly to the output boundary `boundary`. The result is
+    /// empty if the boundary falls inside generated output or if the transformation did not record where it comes from.
+    /// It has several boundaries if the transformation dropped the input between them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlignmentError::InvalidBoundary`] if `boundary` is after the end of the output.
+    pub fn source_boundaries(&self, boundary: usize) -> Result<Vec<usize>, AlignmentError> {
+        validate_boundary(boundary, self.target_extent)?;
+        Ok(self.boundaries.sources(boundary..boundary + 1).0.into_iter().flatten().collect())
     }
 
     /// Returns whether the output element at `position` was generated, at least in part. Such an element can also have
@@ -432,12 +449,12 @@ impl<Source, Target> Alignment<Source, Target> {
     ///
     /// The `ranges` form a single selection, which matters for [`Projection::Contained`]. If the input positions 0 and
     /// 1 share an output position, that projection returns the output position only if `ranges` covers both. An empty
-    /// range selects nothing. Use [`Self::project_boundary`] to project a boundary.
+    /// range selects nothing. Use [`Self::target_boundaries`] to follow a boundary.
     ///
     /// # Errors
     ///
     /// Returns [`AlignmentError::InvalidRange`] if a range starts after its end or ends after the input.
-    pub fn project(
+    pub fn targets(
         &self,
         ranges: &[Range<usize>],
         projection: Projection,
@@ -458,7 +475,7 @@ impl<Source, Target> Alignment<Source, Target> {
     /// # Errors
     ///
     /// Returns [`AlignmentError::InvalidBoundary`] if `boundary` is after the end of the input.
-    pub fn project_boundary(&self, boundary: usize) -> Result<Vec<usize>, AlignmentError> {
+    pub fn target_boundaries(&self, boundary: usize) -> Result<Vec<usize>, AlignmentError> {
         validate_boundary(boundary, self.source_extent)?;
         Ok(self
             .boundaries
@@ -813,13 +830,19 @@ mod tests {
             Self { source_extent: self.source_extent, origins, boundaries }
         }
 
-        /// Checks every query of `alignment`, including the projections of all sets of input positions.
+        /// Checks every query of `alignment`, including those for all sets of input positions and output positions.
         fn assert_matches(&self, alignment: &Alignment<Bytes, Bytes>) {
             assert_eq!(alignment.source_extent(), self.source_extent);
             assert_eq!(alignment.target_extent(), self.origins.len());
-            for (position, (sources, generated)) in self.origins.iter().enumerate() {
-                assert_eq!(alignment.sources(position), Ok(maximal_ranges(sources.iter().copied())));
+            for (position, (_, generated)) in self.origins.iter().enumerate() {
                 assert_eq!(alignment.has_generated_part(position), Ok(*generated));
+            }
+
+            for subset in 0..1usize << self.origins.len() {
+                let selected = (0..self.origins.len()).filter(|target| subset >> target & 1 == 1);
+                let selection = selected.clone().rev().map(|target| target..target + 1).collect::<Vec<_>>();
+                let sources = selected.flat_map(|target| &self.origins[target].0).copied().collect::<BTreeSet<_>>();
+                assert_eq!(alignment.sources(&selection), Ok(maximal_ranges(sources.into_iter())));
             }
 
             for subset in 0..1usize << self.source_extent {
@@ -831,14 +854,20 @@ mod tests {
                 let contained = overlapping
                     .clone()
                     .filter(|target| !self.origins[*target].1 && self.origins[*target].0.is_subset(&selected));
-                assert_eq!(alignment.project(&selection, Projection::Overlapping), Ok(maximal_ranges(overlapping)));
-                assert_eq!(alignment.project(&selection, Projection::Contained), Ok(maximal_ranges(contained)));
+                assert_eq!(alignment.targets(&selection, Projection::Overlapping), Ok(maximal_ranges(overlapping)));
+                assert_eq!(alignment.targets(&selection, Projection::Contained), Ok(maximal_ranges(contained)));
             }
 
             for boundary in 0..=self.source_extent {
                 let targets = self.boundaries.iter().filter(|(source, _)| *source == boundary);
                 let targets = targets.map(|(_, target)| *target).collect::<Vec<_>>();
-                assert_eq!(alignment.project_boundary(boundary), Ok(targets));
+                assert_eq!(alignment.target_boundaries(boundary), Ok(targets));
+            }
+
+            for boundary in 0..=self.origins.len() {
+                let sources = self.boundaries.iter().filter(|(_, target)| *target == boundary);
+                let sources = sources.map(|(source, _)| *source).collect::<Vec<_>>();
+                assert_eq!(alignment.source_boundaries(boundary), Ok(sources));
             }
         }
     }
@@ -922,14 +951,14 @@ mod tests {
         let mut builder = AlignmentBuilder::new();
         builder.add_consecutive(1, 0..2);
         let alignment = builder.build::<Bytes, Bytes>(3, 2).unwrap();
-        assert_eq!(alignment.sources(0), Ok(vec![1..2]));
-        assert_eq!(alignment.sources(1), Ok(vec![2..3]));
+        assert_eq!(alignment.sources(&[0..1]), Ok(vec![1..2]));
+        assert_eq!(alignment.sources(&[1..2]), Ok(vec![2..3]));
 
         // Both outer boundaries of the run correspond to each other as well.
-        assert_eq!(alignment.project_boundary(0), Ok(vec![]));
-        assert_eq!(alignment.project_boundary(1), Ok(vec![0]));
-        assert_eq!(alignment.project_boundary(2), Ok(vec![1]));
-        assert_eq!(alignment.project_boundary(3), Ok(vec![2]));
+        assert_eq!(alignment.target_boundaries(0), Ok(vec![]));
+        assert_eq!(alignment.target_boundaries(1), Ok(vec![0]));
+        assert_eq!(alignment.target_boundaries(2), Ok(vec![1]));
+        assert_eq!(alignment.target_boundaries(3), Ok(vec![2]));
     }
 
     #[test]
@@ -937,10 +966,10 @@ mod tests {
         let mut builder = AlignmentBuilder::new();
         builder.add_shared(1..3, 0..2);
         let alignment = builder.build::<Bytes, Bytes>(3, 2).unwrap();
-        assert_eq!(alignment.sources(0), Ok(vec![1..3]));
-        assert_eq!(alignment.sources(1), Ok(vec![1..3]));
-        assert_eq!(alignment.project_boundary(1), Ok(vec![]));
-        assert_eq!(alignment.project_boundary(3), Ok(vec![]));
+        assert_eq!(alignment.sources(&[0..1]), Ok(vec![1..3]));
+        assert_eq!(alignment.sources(&[1..2]), Ok(vec![1..3]));
+        assert_eq!(alignment.target_boundaries(1), Ok(vec![]));
+        assert_eq!(alignment.target_boundaries(3), Ok(vec![]));
     }
 
     #[test]
@@ -949,8 +978,8 @@ mod tests {
         builder.add_shared(0..1, 0..1);
         builder.add_generated(0..2);
         let alignment = builder.build::<Bytes, Bytes>(1, 2).unwrap();
-        assert_eq!((alignment.sources(0), alignment.has_generated_part(0)), (Ok(vec![0..1]), Ok(true)));
-        assert_eq!((alignment.sources(1), alignment.has_generated_part(1)), (Ok(vec![]), Ok(true)));
+        assert_eq!((alignment.sources(&[0..1]), alignment.has_generated_part(0)), (Ok(vec![0..1]), Ok(true)));
+        assert_eq!((alignment.sources(&[1..2]), alignment.has_generated_part(1)), (Ok(vec![]), Ok(true)));
     }
 
     #[test]
@@ -959,8 +988,8 @@ mod tests {
         builder.add_shared(0..2, 0..1);
         builder.add_boundary(2, 1);
         let alignment = builder.build::<Bytes, Bytes>(2, 1).unwrap();
-        assert_eq!(alignment.project_boundary(0), Ok(vec![]));
-        assert_eq!(alignment.project_boundary(2), Ok(vec![1]));
+        assert_eq!(alignment.target_boundaries(0), Ok(vec![]));
+        assert_eq!(alignment.target_boundaries(2), Ok(vec![1]));
     }
 
     #[test]
@@ -1052,7 +1081,7 @@ mod tests {
     #[test]
     fn test_alignment_identity() {
         // The only boundary of an empty sequence corresponds to itself.
-        assert_eq!(Alignment::<Bytes, Bytes>::identity(0).project_boundary(0), Ok(vec![0]));
+        assert_eq!(Alignment::<Bytes, Bytes>::identity(0).target_boundaries(0), Ok(vec![0]));
 
         // A long identity takes a single row, also after a join.
         let identity = Alignment::<Bytes, Bytes>::identity(1_000_000);
@@ -1060,8 +1089,8 @@ mod tests {
             assert_eq!(alignment.origins.rows.entries(), &[(0..1_000_000, Origin::Consecutive(0))]);
             assert_eq!(alignment.boundaries.rows.entries(), &[(0..1_000_001, Origin::Consecutive(0))]);
         }
-        assert_eq!(identity.sources(999_999), Ok(vec![999_999..1_000_000]));
-        assert_eq!(identity.project(&[10..20], Projection::Contained), Ok(vec![10..20]));
+        assert_eq!(identity.sources(&[999_999..1_000_000]), Ok(vec![999_999..1_000_000]));
+        assert_eq!(identity.targets(&[10..20], Projection::Contained), Ok(vec![10..20]));
     }
 
     #[test]
@@ -1093,9 +1122,37 @@ mod tests {
         builder.add_consecutive(1, 0..1);
         builder.add_generated(1..2);
         let alignment = builder.build::<Bytes, Bytes>(4, 2).unwrap();
-        assert_eq!(alignment.sources(0), Ok(vec![0..2, 3..4]));
-        assert_eq!(alignment.sources(1), Ok(vec![]));
-        assert_eq!(alignment.sources(2), Err(AlignmentError::InvalidPosition { position: 2, extent: 2 }));
+        assert_eq!(alignment.sources(&[0..1]), Ok(vec![0..2, 3..4]));
+        assert_eq!(alignment.sources(&[1..2]), Ok(vec![]));
+
+        // The ranges can overlap and have any order, and an empty range selects nothing.
+        assert_eq!(alignment.sources(&[1..2, 0..2, 2..2]), Ok(vec![0..2, 3..4]));
+        assert_eq!(alignment.sources(&[]), Ok(vec![]));
+        assert_eq!(alignment.sources(&[0..0]), Ok(vec![]));
+
+        for range in [Range { start: 2, end: 1 }, 1..3] {
+            assert_eq!(
+                alignment.sources(&[0..1, range.clone()]),
+                Err(AlignmentError::InvalidRange { range, extent: 2 }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_alignment_source_boundaries() {
+        // The element between two copies was dropped, and the output ends with generated elements.
+        let mut builder = AlignmentBuilder::new();
+        builder.add_consecutive(0, 0..1);
+        builder.add_consecutive(2, 1..2);
+        builder.add_generated(2..4);
+        builder.add_boundary(3, 4);
+        let alignment = builder.build::<Bytes, Bytes>(3, 4).unwrap();
+        assert_eq!(alignment.source_boundaries(0), Ok(vec![0]));
+        assert_eq!(alignment.source_boundaries(1), Ok(vec![1, 2]));
+        assert_eq!(alignment.source_boundaries(2), Ok(vec![3]));
+        assert_eq!(alignment.source_boundaries(3), Ok(vec![]));
+        assert_eq!(alignment.source_boundaries(4), Ok(vec![3]));
+        assert_eq!(alignment.source_boundaries(5), Err(AlignmentError::InvalidBoundary { boundary: 5, extent: 4 }));
     }
 
     #[test]
@@ -1111,7 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn test_alignment_project() {
+    fn test_alignment_targets() {
         // Two inputs share the second output. The last input is copied to both ends of the output.
         let mut builder = AlignmentBuilder::new();
         builder.add_consecutive(3, 0..1);
@@ -1119,31 +1176,31 @@ mod tests {
         builder.add_generated(2..3);
         builder.add_consecutive(3, 3..4);
         let alignment = builder.build::<Bytes, Bytes>(4, 4).unwrap();
-        assert_eq!(alignment.project(&[1..2], Projection::Overlapping), Ok(vec![1..2]));
-        assert_eq!(alignment.project(&[1..2], Projection::Contained), Ok(vec![]));
-        assert_eq!(alignment.project(&[3..4], Projection::Contained), Ok(vec![0..1, 3..4]));
+        assert_eq!(alignment.targets(&[1..2], Projection::Overlapping), Ok(vec![1..2]));
+        assert_eq!(alignment.targets(&[1..2], Projection::Contained), Ok(vec![]));
+        assert_eq!(alignment.targets(&[3..4], Projection::Contained), Ok(vec![0..1, 3..4]));
 
         // The ranges form one selection, no matter how they are ordered or split.
         for selection in [vec![1..3], vec![2..3, 1..2], vec![1..3, 2..3, 0..0]] {
-            assert_eq!(alignment.project(&selection, Projection::Contained), Ok(vec![1..2]));
+            assert_eq!(alignment.targets(&selection, Projection::Contained), Ok(vec![1..2]));
         }
 
         // An omitted input and an empty range have no output.
         for selection in [vec![], vec![0..1], vec![2..2]] {
-            assert_eq!(alignment.project(&selection, Projection::Overlapping), Ok(vec![]));
-            assert_eq!(alignment.project(&selection, Projection::Contained), Ok(vec![]));
+            assert_eq!(alignment.targets(&selection, Projection::Overlapping), Ok(vec![]));
+            assert_eq!(alignment.targets(&selection, Projection::Contained), Ok(vec![]));
         }
 
         for range in [Range { start: 2, end: 1 }, 3..5] {
             assert_eq!(
-                alignment.project(&[0..1, range.clone()], Projection::Overlapping),
+                alignment.targets(&[0..1, range.clone()], Projection::Overlapping),
                 Err(AlignmentError::InvalidRange { range, extent: 4 }),
             );
         }
     }
 
     #[test]
-    fn test_alignment_project_boundary() {
+    fn test_alignment_target_boundaries() {
         // The run repeats the input. The boundary inside the shared origin was not recorded.
         let mut builder = AlignmentBuilder::new();
         builder.add_consecutive(0, 0..2);
@@ -1151,12 +1208,12 @@ mod tests {
         builder.add_shared(2..4, 4..5);
         builder.add_boundary(4, 5);
         let alignment = builder.build::<Bytes, Bytes>(4, 5).unwrap();
-        assert_eq!(alignment.project_boundary(0), Ok(vec![0, 2]));
-        assert_eq!(alignment.project_boundary(1), Ok(vec![1, 3]));
-        assert_eq!(alignment.project_boundary(2), Ok(vec![2, 4]));
-        assert_eq!(alignment.project_boundary(3), Ok(vec![]));
-        assert_eq!(alignment.project_boundary(4), Ok(vec![5]));
-        assert_eq!(alignment.project_boundary(5), Err(AlignmentError::InvalidBoundary { boundary: 5, extent: 4 }));
+        assert_eq!(alignment.target_boundaries(0), Ok(vec![0, 2]));
+        assert_eq!(alignment.target_boundaries(1), Ok(vec![1, 3]));
+        assert_eq!(alignment.target_boundaries(2), Ok(vec![2, 4]));
+        assert_eq!(alignment.target_boundaries(3), Ok(vec![]));
+        assert_eq!(alignment.target_boundaries(4), Ok(vec![5]));
+        assert_eq!(alignment.target_boundaries(5), Err(AlignmentError::InvalidBoundary { boundary: 5, extent: 4 }));
     }
 
     #[test]
