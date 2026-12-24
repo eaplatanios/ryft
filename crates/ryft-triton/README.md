@@ -23,9 +23,9 @@
     src="https://img.shields.io/badge/guide-platanios.ai%2Fryft-blue" alt="Guide"></a>
 </p>
 
-`ryft-triton` compiles a verified [Ryft kernel][ryft-kernels] to NVIDIA PTX or an AMD HSA code object (HSACO). You can
-[compile the kernel without a GPU](#compiling-without-a-gpu) and [load it later](#persistence-and-deployment) on a
-compatible machine. You can also [run it on a GPU](#compiling-a-kernel) through [`ryft-xla`][ryft-xla].
+`ryft-triton` compiles a verified [Ryft kernel][ryft-kernels] to NVIDIA PTX, a CUDA cubin or an AMD HSA code object
+(HSACO). You can [compile without a GPU](#compiling-without-a-gpu) and [load the kernel](#persistence-and-deployment)
+on a compatible machine. You can also [run it on a GPU](#compiling-a-kernel) through [`ryft-xla`][ryft-xla].
 
 Ryft builds Triton IR (TTIR) with [`ryft-mlir`][ryft-mlir] and calls the [native Triton compiler][xla-sys-triton]
 through the `ryft-xla-sys` C API. Compilation requires neither Python nor JAX Pallas. The `xla` feature adds the
@@ -40,11 +40,11 @@ for that target. These features apply to [`ryft`][ryft] with `triton` enabled an
 
 | Feature                | What it enables                                                           |
 |------------------------|---------------------------------------------------------------------------|
-| `cuda`                 | NVIDIA PTX and the CUDA launcher                                          |
+| `cuda`                 | NVIDIA PTX, cubins, and the CUDA launcher                                 |
 | `rocm`                 | AMD HSA code objects and the ROCm launcher                                |
 | `xla`                  | XLA adapters for the selected backends, enabled by default only in `ryft` |
-| `cuda-12` or `cuda-13` | `cuda`, `xla`, the matching CUDA PJRT plugin and a CUDA archive on Linux  |
-| `rocm-10`              | `rocm`, `xla`, the ROCm PJRT plugin and a ROCm archive on Linux           |
+| `cuda-12` or `cuda-13` | `cuda`, `xla`, the matching CUDA PJRT plugin, and a CUDA archive on Linux |
+| `rocm-10`              | `rocm`, `xla`, the ROCm PJRT plugin, and a ROCm archive on Linux          |
 
 Without `cuda` or `rocm`, you can still inspect compiler reports and recorded configurations. To compile without XLA
 integration, disable the default features of `ryft`, enable `triton` and the desired backends, and supply a compatible
@@ -197,6 +197,7 @@ Examples](#verification-and-examples) for the commands and their hardware requir
 | Target                            | Earlier compiler checks         | Hardware checks                   |
 |-----------------------------------|---------------------------------|-----------------------------------|
 | CUDA `8.0`                        | PTX, pointer ABI, resources     | No SM80 run                       |
+| CUDA `10.0`                       | PTX and cubin atomic updates    | B200, driver 595.91.07            |
 | CUDA `12.1`                       | PTX, pointer ABI, resources     | DGX Spark GB10, driver 580.173.02 |
 | ROCm `gfx908`, `gfx90a`, `gfx942` | HSACO and descriptor inspection | No AMD execution                  |
 
@@ -207,9 +208,17 @@ Examples](#verification-and-examples) for the commands and their hardware requir
 and the runtime requires the pinned PJRT FFI contract.
 
 The CUDA 12 archive uses CUDA 12.9 headers and assembler 12.9.86 for PTX 8.8. The CUDA 13 archive uses CUDA 13.4 headers
-and assembler 13.0.88 for PTX 9.0. TheRock 10.2 uses HIP 7.17. The native compiler embeds ROCm device bitcode at
-revision `53996464fa8d94b182ac4aaa7dc3a109ab524f45`. See the [native source contract in `ryft-rocm`][rocm-contract] for
-the exact ABI. A full native build with CUDA disabled has yet to be qualified.
+and assembler 13.0.88 or 13.4.92 for PTX 9.0.
+
+With assembler 13.4.92 and compute capability 9.0 or newer, strict `F32` atomic additions use PTX 9.4 to preserve
+subnormal operands and results. Put that version of `ptxas` on `PATH` when compiling. Ryft assembles just those kernels
+into cubins for the requested architecture. The standard adapter can then load them on a compatible driver even if its
+JIT cannot parse PTX 9.4. Deployment needs no assembler. Older qualified toolchains and targets use compare-and-swap
+and keep the original PTX version.
+
+TheRock 10.2 uses HIP 7.17. The native compiler embeds ROCm device bitcode at
+revision `53996464fa8d94b182ac4aaa7dc3a109ab524f45`. See the [native source contract in `ryft-rocm`][rocm-contract]
+for the exact ABI. A full native build with CUDA disabled has yet to be qualified.
 
 ### Parameters and Control Flow
 
@@ -255,8 +264,21 @@ Masked loads and stores intersect the explicit mask with the valid part of the w
 clamping. Tile coordinates are checked separately. For example, an `inout` row of six elements can receive two tile
 stores of width four. The second store writes only its first two lanes.
 
-Repeated direct stores require a fully parallel grid and provably disjoint intervals along a common axis of the same
+Repeated replacement stores require a fully parallel grid and provably disjoint intervals along a common axis of one
 view. They must use identical dynamic bindings and be the only accesses to that mutable parameter.
+
+For overlapping tiles, `atomic_accumulate` adds each valid element once. Triton supports whole, masked and tiled atomic
+additions to `F32`, `I32` and `U32` parameters. For `F32`, Triton preserves subnormal operands and results with a native
+addition on [supported CUDA toolchains](#native-toolchain) and compare-and-swap elsewhere. On CUDA, each thread retries
+only its own failed comparisons. Successive additions use workgroup barriers to preserve program order across threads,
+including across loop iterations. These barriers require a native archive with TritonGPU support. A runtime dimension
+check must have no path to a subsequent barrier.
+
+Use `reduce_add` when an `F32` read-write parameter receives only reductions, the order of additions is immaterial and
+subnormals may flush to zero. Triton uses native relaxed additions without workgroup barriers.
+
+The [CUDA XLA adapter][cuda-adapter] supports the read-write aliases that these updates require. Triton can also compile
+the updates for AMD, but the [ROCm XLA adapter][rocm-adapter] rejects read-write parameters.
 
 Triton can keep private, unaliased, dense `F32` scratch windows in local values. Each access must use a whole window in
 the entry region. A copy from a read-only parameter must stay within bounds. It captures the source when issued and
@@ -289,9 +311,9 @@ Ryft borrows the typed MLIR module under an exclusive guard on its context. Trit
 module intact. Ryft limits the size of the returned artifact and diagnostics and releases the native outputs on success,
 failure or cancellation.
 
-Cancellation takes effect at two points. Before the synchronous native call, it prevents compilation from starting.
-After the call, it can discard the result. A call already in progress runs to completion. As with ordinary XLA
-compilation in the same process, there is no hard deadline and a native abort terminates the host process.
+Ryft checks for cancellation before and after the native call, before assembly and before returning the kernel. A call
+already in progress runs to completion. As with ordinary XLA compilation in the same process, there is no hard deadline
+and a native abort terminates the host process.
 
 ## Persistence and Deployment
 

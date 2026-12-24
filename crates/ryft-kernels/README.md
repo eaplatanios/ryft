@@ -1213,6 +1213,14 @@ tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the 
   missing elements. A store such as `tiles.store([1], values);` clips writes at the edge and cannot establish full
   initialization of a write-only output. Negative dynamic indices count once from the end of the view, then the
   index is clamped to the view's bounds. Tile coordinates must be non-negative.
+- To add contributions from parallel programs, pass an initialized `inout` array, declare
+  `let tiles = totals.tiles([rows, columns]);` and call `tiles.atomic_accumulate([row, column], values);`. Each valid
+  element receives a separate atomic addition. Programs may update overlapping tiles when every access to the parameter
+  is an atomic addition. The order can vary, so floating-point sums can differ between runs.
+- When the kernel only sums contributions into an `F32` parameter, use `tiles.reduce_add([row, column], values);`.
+  Supply the initial sum as an `inout` array. Every access to this parameter must be a tile reduction, so the compiler
+  can defer the additions until the kernel completes. Each contribution is added once per valid element. The order
+  can vary. Additions round to nearest with ties to even and may flush subnormal inputs and results to signed zero.
 - To call an operation defined by a compiler, select its operation family with `#[kernel(extension = E)]`. Replace `E`
   with a type that implements `KernelExtension`, such as `ryft::mosaic::kernels::gpu::GpuOperation`. If you name your
   kernel `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile
@@ -1268,8 +1276,9 @@ independent calculation after the launch completes.
   to round queries, keys and values through `NVFP4` before the `BF16` products. The reference uses the same rounded
   inputs. Compare against the original inputs separately to measure the effect of quantization on gradients.
   On a B200, run `cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention --
-  --cuda --mxfp8` to use native block-scaled products. Replace `--mxfp8` with `--nvfp4` to use four-bit products
-  throughout or with `--nvfp4-fp8` to use four bits for the scores and eight bits for all other products.
+  --cuda` for 256 channels per head. Append `--global` for 512 channels with `BF16` products. For native block-scaled
+  products at 256 channels, append `--mxfp8` for eight bits, `--nvfp4` for four bits or `--nvfp4-fp8` to use four bits
+  for the scores and eight bits for all other products.
 
 [authoring]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs

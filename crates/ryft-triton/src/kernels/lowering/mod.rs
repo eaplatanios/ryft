@@ -3,11 +3,11 @@
 //! Every parameter is a typed global pointer, and each access of a window in global memory loads or stores a pointer
 //! tensor under the validity mask of that window, which excludes its physical tile padding, its elements beyond the
 //! enclosing window, and its elements beyond the array. Reference reads and tile loads lower to `tt.load` with that
-//! mask and an explicit `other` value. Reference writes and tile stores lower to `tt.store` under the same mask.
+//! mask and an explicit `other` value. Reference writes and replacement stores use `tt.store` under the same mask.
 //! Admission checks that tile starts rule out overflow and that in-bounds accesses stay in their view. A dynamic
 //! reference index is relative to its enclosing view and clamps to its extent after wrapping a negative index once.
-//! Tile coordinates are checked separately. Repeated direct tile stores must target disjoint intervals on a common axis
-//! of the same view, with no other accesses to that mutable parameter.
+//! Tile coordinates are checked separately. Repeated replacement stores must target disjoint intervals on a common
+//! axis of the same view, with no other accesses to that mutable parameter. Atomic additions may overlap.
 //!
 //! [`MaskedLoadOperation`](ryft_kernels::MaskedLoadOperation) and
 //! [`MaskedStoreOperation`](ryft_kernels::MaskedStoreOperation) intersect the window validity mask with their explicit
@@ -16,9 +16,10 @@
 //! mask itself, which is false on the physical padding. A [`MaskedSwapOperation`](ryft_kernels::MaskedSwapOperation) or
 //! a reference swap through global memory on an active grid requires a dead old value and lowers as a
 //! [store](ryft_kernels::KernelSwapLowering::Store). Promoted windows can yield a live old value. A reference add
-//! update loads its window under the validity mask, adds the update, and stores the sum under the same mask. A
-//! reference atomic add update is one masked `tt.atomic_rmw fadd` with `acq_rel` semantics at `gpu` scope, and a scalar
-//! update of either is broadcast to the window.
+//! update loads its window under the validity mask, adds the update, and stores the sum under the same mask. Atomic
+//! additions use a masked `tt.atomic_rmw` at GPU scope. To preserve subnormals in strict `F32` additions, ROCm uses
+//! `tt.atomic_cas` and CUDA lowers the scalar additions after Triton selects the participating threads. A scalar
+//! reference update is broadcast to the window.
 //!
 //! Sequential grid axes become `scf.for` loops inside each program, nested in declared axis order, so every program
 //! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. A flat block
@@ -93,9 +94,10 @@
 //! another thread before that store, and two stores by different threads can land in either order.
 //!
 //! A CTA-scoped `ttg.barrier` with both global read and write address spaces orders those accesses across the program.
-//! Triton's common conversion lowers it to `gpu.barrier`. The two cases below require a straight-line parallel grid
-//! without assertions, so every thread reaches the barrier. One orders a whole write before a sliced read of the same
-//! write-only window. The other orders the loads of a masked exchange before its stores.
+//! Triton's common conversion lowers it to `gpu.barrier`. A barrier orders a whole write before a sliced read of the
+//! same write-only window or the loads of a masked exchange before its stores. Both cases require a straight-line
+//! parallel grid without assertions. Strict atomic additions can also require barriers in uniform control flow.
+//! Admission rejects runtime assertions that could terminate a thread before a barrier.
 //!
 //! Software pipelining can move eligible loads, including those feeding dots, into earlier iterations of an inner
 //! `scf.for`. Triton's loop scheduler excludes loops containing barriers or assertions and does not schedule
@@ -130,8 +132,11 @@
 //!   - The old value of a promoted masked swap may also be stored directly to a whole, distinct write-only output. A
 //!     workgroup barrier before the swap orders the entry load of every thread before the exit store. Without it, the
 //!     thread computing the output could load the element after a different thread had overwritten it.
-//!   - A parameter that is accumulated atomically has no other access and is never promoted. Atomic updates are atomic
-//!     among themselves in every order, and the interpreter admits every order of floating-point accumulation.
+//!   - A parameter used for atomic additions has no other accesses and is never promoted. A workgroup barrier
+//!     orders successive strict additions even when different threads perform them. Each atomic update reads the
+//!     preceding value in its element's modification order. When a program executes at most one strict addition,
+//!     those orders admit a total order without inter-instruction fences. A parameter used only for tile reductions
+//!     can use relaxed additions without barriers.
 //!   - No non-atomic load in a sequential loop reads memory that another iteration of that loop stores. A mutated
 //!     window read through global memory changes at every step. A promoted window is loaded and stored outside the
 //!     loops of the axes along which it repeats and at a different window for every step of the axes that tile it.
@@ -179,12 +184,15 @@ pub(super) struct Lowered<'c, 't> {
 
     /// Full array types in parameter declaration order.
     parameter_types: Vec<ArrayType>,
+
+    /// Whether workgroup barriers may order successive strict additions within a program.
+    ordered_atomics: bool,
 }
 
 impl<'c, 't> Lowered<'c, 't> {
-    /// Transfers the module and its launch signature together to the native compiler.
-    pub(super) fn into_parts(self) -> (Module<'c, 't>, [u32; 3], Vec<ArrayType>) {
-        (self.module, self.grid, self.parameter_types)
+    /// Transfers the module, launch signature and ordering requirements together to the native compiler.
+    pub(super) fn into_parts(self) -> (Module<'c, 't>, [u32; 3], Vec<ArrayType>, bool) {
+        (self.module, self.grid, self.parameter_types, self.ordered_atomics)
     }
 }
 
@@ -273,8 +281,11 @@ struct MemoryOrdering {
     /// Windows that live in SSA values.
     promotions: Vec<Promotion>,
 
-    /// Entry-region reads and masked exchanges that must follow a workgroup barrier.
+    /// Reads, masked exchanges and strict atomic updates that must follow a workgroup barrier.
     barriers_before: HashSet<InstructionId>,
+
+    /// Dimension conversions that can reach a workgroup barrier and therefore cannot assert at runtime.
+    checks_before_barriers: HashSet<InstructionId>,
 }
 
 /// Current SSA value of the window of a promoted parameter.
@@ -332,14 +343,11 @@ struct Lowering<'c, 't> {
     /// Maximum physical elements in one tile.
     maximum_tile_elements: usize,
 
-    /// Whether the target needs an explicit maximum combiner to avoid Triton's floating-point warp reduction.
-    explicit_maximum: bool,
+    /// CUDA compute capability, or `None` when lowering for ROCm.
+    cuda_capability: Option<(u32, u32)>,
 
-    /// Promoted windows that [`validate_memory_ordering`] admitted.
-    promotions: Vec<Promotion>,
-
-    /// Instructions that require a workgroup barrier before their memory access.
-    barriers_before: HashSet<InstructionId>,
+    /// Memory-ordering decisions for the verified body.
+    ordering: MemoryOrdering,
 
     /// Counted loops indexed by the instruction that binds their initial state.
     counted_loops: HashMap<InstructionId, CountedLoop>,
@@ -735,7 +743,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut lower = |index: usize| {
             let instruction = &region.instructions()[index];
             self.charge(1)?;
-            if self.barriers_before.contains(&InstructionId::new(region.id(), index)) {
+            if self.ordering.barriers_before.contains(&InstructionId::new(region.id(), index)) {
                 self.charge(1)?;
                 block.append_operation(ttg::barrier(
                     ttg::BarrierAddressSpaces::GLOBAL_READ | ttg::BarrierAddressSpaces::GLOBAL_WRITE,
@@ -915,6 +923,15 @@ impl<'c, 't> Lowering<'c, 't> {
                     if !operation.is_infallible_for(data_type)
                         && scalar_values.get_or_insert_with(|| known_scalars(region))[output_ids[0].index()].is_none()
                     {
+                        // An assertion can terminate a thread before it reaches the next workgroup barrier.
+                        if self.ordering.checks_before_barriers.contains(&InstructionId::new(region.id(), index)) {
+                            return Err(Error::Unsupported {
+                                operation: operation.name(),
+                                reason: "a runtime dimension check can prevent threads from reaching a CTA barrier"
+                                    .into(),
+                            });
+                        }
+
                         let minimum = self.integer(block, *range.start() as i64)?;
                         let maximum = self.integer(block, *range.end() as i64)?;
 
@@ -993,17 +1010,15 @@ impl<'c, 't> Lowering<'c, 't> {
                     if let Some(window) = self.promoted(inputs[0].reference()?) =>
                 {
                     let reference = inputs[0].reference()?;
-                    let update =
-                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
+                    let update = self.update(block, operation, reference, inputs[1].native()?, &input_types[1])?;
                     let sum = append(block, arith::addf(self.windows[window].value, update, location)?)?;
                     self.windows[window].value = sum;
                     vec![]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(_)) => {
                     let reference = inputs[0].reference()?;
-                    let update =
-                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
-                    let (pointer, valid) = self.pointers(block, reference)?;
+                    let update = self.update(block, operation, reference, inputs[1].native()?, &input_types[1])?;
+                    let (pointer, valid) = self.pointers(block, reference, None, true)?;
                     let zero = append(
                         block,
                         arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), location)?,
@@ -1017,21 +1032,12 @@ impl<'c, 't> Lowering<'c, 't> {
                     block.append_operation(tt::store(pointer, sum, Some(valid), None, false, location)?)?;
                     vec![]
                 }
-                KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(_)) => {
+                KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(_))
+                | KernelOperation::MaskedAtomicAddUpdate(_) => {
                     let reference = inputs[0].reference()?;
-                    let update =
-                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
-                    let (pointer, valid) = self.pointers(block, reference)?;
-                    block.append_operation(tt::atomic_rmw(
-                        tt::RmwOp::FloatAdd,
-                        pointer,
-                        update,
-                        Some(valid),
-                        tt::MemSemantic::AcquireRelease,
-                        tt::MemSyncScope::Gpu,
-                        self.r#type(DataType::F32, &reference.shape)?,
-                        location,
-                    )?)?;
+                    let update = self.update(block, operation, reference, inputs[1].native()?, &input_types[1])?;
+                    let mask = inputs.get(2).map(LoweringValue::native).transpose()?;
+                    self.atomic_add(block, operation, reference, update, mask)?;
                     vec![]
                 }
                 KernelOperation::TileLoad(_) | KernelOperation::TileStore(_) => {
@@ -1059,8 +1065,12 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
 
                     let value = inputs[inputs.len() - 1].native()?;
-                    if matches!(operation, KernelOperation::TileStore(_)) {
-                        self.write(block, &reference, value, None)?;
+                    if let KernelOperation::TileStore(store) = operation {
+                        if store.is_atomic() {
+                            self.atomic_add(block, operation, &reference, value, None)?;
+                        } else {
+                            self.write(block, &reference, value, None)?;
+                        }
                         vec![]
                     } else {
                         let other = self.splat(block, value, reference.data_type, &reference.shape)?;
@@ -1467,11 +1477,12 @@ pub(super) fn lower_for_target<'c, 't>(
         });
     }
 
-    let MemoryOrdering { promotions, barriers_before } = validate_memory_ordering(kernel)?;
+    let ordering = validate_memory_ordering(kernel)?;
+    let ordered_atomics = !ordering.barriers_before.is_empty();
 
     context.load_dialect(DialectHandle::triton_tt()?)?;
 
-    if let Some(first) = barriers_before.iter().min() {
+    if let Some(first) = ordering.barriers_before.iter().min() {
         let instruction = kernel.definition().body().instruction(*first)?;
         let barriers = DialectHandle::triton_ttg().map_err(|_| {
             Error::Unsupported {
@@ -1506,9 +1517,11 @@ pub(super) fn lower_for_target<'c, 't>(
         location,
         remaining: options.maximum_instructions(),
         maximum_tile_elements: options.maximum_tile_elements(),
-        explicit_maximum: matches!(target, Target::Cuda { major: 10, minor: 0 }),
-        promotions,
-        barriers_before,
+        cuda_capability: match target {
+            Target::Cuda { major, minor } => Some((*major, *minor)),
+            Target::Rocm { .. } => None,
+        },
+        ordering,
         counted_loops,
         windows: Vec::new(),
     };
@@ -1586,7 +1599,7 @@ pub(super) fn lower_for_target<'c, 't>(
         });
     }
 
-    Ok(Lowered { module, grid: [count.max(1) as u32, 1, 1], parameter_types })
+    Ok(Lowered { module, grid: [count.max(1) as u32, 1, 1], parameter_types, ordered_atomics })
 }
 
 /// Appends one-result operations while preserving context-owned native lifetimes.
@@ -1686,8 +1699,9 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::{CmpiOperation, CmpiOperationRef, IntegerComparisonPredicate};
     use ryft_mlir::dialects::triton::tt::{
-        AtomicRmwOperation, AtomicRmwOperationRef, DotOperation as TritonDotOperation, DotOperationRef, InputPrecision,
-        MemSemantic, MemSyncScope, RmwOp, StoreOperation, StoreOperationRef,
+        AtomicCasOperation, AtomicCasOperationRef, AtomicRmwOperation, AtomicRmwOperationRef,
+        DotOperation as TritonDotOperation, DotOperationRef, InputPrecision, MemSemantic, MemSyncScope, RmwOp,
+        StoreOperation, StoreOperationRef,
     };
     use ryft_mlir::{OpRef, OperationRef, OperationResultRef, Region, WalkOrder, WalkResult};
 
@@ -1763,9 +1777,8 @@ mod tests {
             location: context.unknown_location(),
             remaining: options.maximum_instructions(),
             maximum_tile_elements: options.maximum_tile_elements(),
-            explicit_maximum: false,
-            promotions: Vec::new(),
-            barriers_before: HashSet::new(),
+            cuda_capability: Some((12, 1)),
+            ordering: MemoryOrdering::default(),
             counted_loops: HashMap::new(),
             windows: Vec::new(),
         }
@@ -1853,6 +1866,25 @@ mod tests {
         #[inout(data_type = F32, rank = 0)] total: &mut Array,
     ) {
         total.atomic_accumulate(input.load().sum([0]));
+    }
+
+    /// Orders whole, masked and tiled additions across parameters and loop iterations.
+    #[kernel(crate = "ryft_kernels")]
+    fn ordered_additions(
+        #[inout(data_type = F32, rank = 1)] state: &mut Array,
+        #[inout(data_type = F32, rank = 1)] other: &mut Array,
+    ) {
+        let values = ones::<f32>([4]);
+        state.atomic_accumulate(values);
+        other.atomic_accumulate_where(values, iota::<u32>(4) < 3u32);
+        let tiles = state.tiles([2]);
+        let mut i = 0u32;
+
+        #[bound(2)]
+        while i < 2u32 {
+            tiles.atomic_accumulate([i], ones::<f32>([2]));
+            i += 1u32;
+        }
     }
 
     /// Zeroes the output at the first step of a sequential axis and accumulates every masked input window into it.
@@ -2679,6 +2711,7 @@ mod tests {
 
         let compiler = Compiler::new();
         let vector = ArrayType::new_static(DataType::F32, [67]);
+        let state = ArrayType::new_static(DataType::F32, [4]);
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
@@ -2688,6 +2721,7 @@ mod tests {
             async_copy::definition(&vector).unwrap().batched(2, &[Some(1), Some(1)], 10).unwrap(),
             non_positive_exp_sum::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap(),
             extract_negatives::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap(),
+            ordered_additions::definition(&state, &state).unwrap(),
         ] {
             // The native bridge rejects unresolved device functions, including any external math dependencies.
             let kernel = definition.verify().unwrap();
@@ -3439,12 +3473,196 @@ mod tests {
         let atomics = operations(&lowered.module, "tt.atomic_rmw");
         assert_eq!(atomics.len(), 1);
         let atomic = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
-        assert_eq!(atomic.atomic_rmw_op().unwrap().value().unwrap(), RmwOp::FloatAdd);
+        assert_eq!(atomic.atomic_rmw_op().unwrap().value(), Ok(RmwOp::FloatAdd));
+        assert_eq!(atomic.sem().unwrap().value(), Ok(MemSemantic::AcquireRelease));
+        assert_eq!(atomic.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
+        assert!(atomic.mask().unwrap().is_some());
+        assert!(!lowered.ordered_atomics);
+
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        let lowered =
+            lower_for_target(&context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        let atomics = operations(&lowered.module, "tt.atomic_cas");
+        assert_eq!(atomics.len(), 1);
+        let atomic = unsafe { atomics[0].cast::<AtomicCasOperationRef>() }.unwrap();
         assert_eq!(atomic.sem().unwrap().value().unwrap(), MemSemantic::AcquireRelease);
         assert_eq!(atomic.scope().unwrap().value().unwrap(), MemSyncScope::Gpu);
-        assert!(atomic.mask().unwrap().is_some());
+        assert!(operations(&lowered.module, "tt.atomic_rmw").is_empty());
         assert_eq!(atomic.val().unwrap().r#type().unwrap(), context.float32_type().as_ref());
         assert!(operations(&lowered.module, "tt.store").is_empty());
+    }
+
+    #[test]
+    fn test_lower_masked_atomic_add_update() {
+        #[kernel(crate = "ryft_kernels", grid(i = sequential(state.shape()[0].div_ceil(4))))]
+        fn update(#[inout(data_type = F32, rank = 1, block = [4], index = [i], boundary = masked)] state: &mut Array) {
+            state.atomic_accumulate_where(ones::<f32>([4]), iota::<u32>(4) < 2u32);
+        }
+
+        // Intersect the explicit comparison with the validity mask of the partial window.
+        let definition = update::definition(&ArrayType::new_static(DataType::F32, [3])).unwrap();
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let atomics = operations(&lowered.module, "tt.atomic_rmw");
+        let atomic = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
+        let mask = atomic.mask().unwrap().unwrap().cast::<OperationResultRef>().unwrap();
+        assert_eq!(mask.operation().unwrap().name().as_str().unwrap(), "arith.andi");
+
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        let lowered =
+            lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        let loops = operations(&lowered.module, "scf.while");
+        assert_eq!(loops.len(), 1);
+        let mask = loops[0].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(mask.name().as_str().unwrap(), "arith.andi");
+        let explicit = mask.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap();
+        assert_eq!(explicit.operation().unwrap().name().as_str().unwrap(), "arith.cmpi");
+
+        // The first addition also needs a barrier when another iteration can precede it.
+        let definition = update::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap();
+        let kernel = definition.verify().unwrap();
+        assert_eq!(validate_memory_ordering(&kernel).unwrap().barriers_before.len(), 1);
+    }
+
+    #[test]
+    fn test_lower_atomic_tile_store() {
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn update(
+            #[inout(data_type = U32, rank = 1)] state: &mut Array,
+            #[inout(data_type = F32, rank = 1)] totals: &mut Array,
+        ) {
+            let tiles = state.tiles([2]);
+            let sums = totals.tiles([2]);
+
+            // Neither the repeated reductions nor the first strict addition after them require a barrier.
+            for j in 0..2 {
+                sums.reduce_add([j], ones::<f32>([2]));
+            }
+            tiles.atomic_accumulate([i], ones::<u32>([2]));
+        }
+
+        let definition =
+            update::definition(&ArrayType::new_static(DataType::U32, [3]), &ArrayType::new_static(DataType::F32, [3]))
+                .unwrap();
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert!(operations(&lowered.module, "ttg.barrier").is_empty());
+        let atomics = operations(&lowered.module, "tt.atomic_rmw");
+        assert_eq!(atomics.len(), 2);
+        let reduction = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
+        assert_eq!(reduction.atomic_rmw_op().unwrap().value(), Ok(RmwOp::FloatAdd));
+        assert_eq!(reduction.sem().unwrap().value(), Ok(MemSemantic::Relaxed));
+        assert_eq!(reduction.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
+        assert!(reduction.mask().unwrap().is_some());
+
+        let addition = unsafe { atomics[1].cast::<AtomicRmwOperationRef>() }.unwrap();
+        assert_eq!(addition.atomic_rmw_op().unwrap().value(), Ok(RmwOp::Add));
+        assert_eq!(addition.sem().unwrap().value(), Ok(MemSemantic::AcquireRelease));
+        assert_eq!(addition.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
+        assert!(addition.mask().unwrap().is_some());
+    }
+
+    #[test]
+    fn test_lower_conditional_atomic_additions() {
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn update(#[inout(data_type = U32, rank = 1)] total: &mut Array) {
+            if i == 0 {
+                total.atomic_accumulate(ones::<u32>([2]));
+            } else {
+                total.atomic_accumulate(zeros::<u32>([2]));
+            }
+        }
+
+        // The two additions are mutually exclusive, so neither has a predecessor.
+        let definition = update::definition(&ArrayType::new_static(DataType::U32, [2])).unwrap();
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert_eq!(operations(&lowered.module, "tt.atomic_rmw").len(), 2);
+        assert!(operations(&lowered.module, "ttg.barrier").is_empty());
+    }
+
+    #[test]
+    fn test_lower_atomic_addition_dimension_check() {
+        #[kernel(crate = "ryft_kernels", grid(i = sequential(STEPS)))]
+        fn update<const STEPS: usize>(
+            #[input(data_type = I32, rank = 0)] index: &Array,
+            #[inout(data_type = F32, rank = 1)] total: &mut Array,
+            #[inout(data_type = F32, rank = 1)] sums: &mut Array,
+        ) {
+            total.atomic_accumulate(ones::<f32>([2]));
+            total.atomic_accumulate(ones::<f32>([2]));
+            let tiles = sums.tiles([1]);
+            tiles.reduce_add([index.load()], ones::<f32>([1]));
+        }
+
+        // Only a second step can reach a barrier after checking the signed index.
+        let index = ArrayType::scalar(DataType::I32);
+        let array = ArrayType::new_static(DataType::F32, [2]);
+        let single = update::definition::<1>(&index, &array, &array).unwrap();
+        let repeated = update::definition::<2>(&index, &array, &array).unwrap();
+        let kernel = single.verify().unwrap();
+        let ordering = validate_memory_ordering(&kernel).unwrap();
+        assert_eq!(ordering.barriers_before.len(), 1);
+        assert!(ordering.checks_before_barriers.is_empty());
+        let ordering = validate_memory_ordering(&repeated.verify().unwrap()).unwrap();
+        assert_eq!(ordering.checks_before_barriers.len(), 1);
+
+        if DialectHandle::triton_ttg().is_ok() {
+            let context = Context::new();
+            let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+            assert_eq!(operations(&lowered.module, "tt.assert").len(), 1);
+            assert_eq!(
+                rejection(&repeated).1,
+                "a runtime dimension check can prevent threads from reaching a CTA barrier"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lower_atomic_add_ordering() {
+        // The masked update can execute on different threads from the first update. Each iteration must also wait
+        // for the preceding update, including the previous iteration's.
+        let array = ArrayType::new_static(DataType::F32, [4]);
+        let definition = ordered_additions::definition(&array, &array).unwrap();
+        let kernel = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&kernel).unwrap();
+        let mut ordered = ordering
+            .barriers_before
+            .iter()
+            .map(|&id| definition.body().instruction(id).unwrap().operation().name())
+            .collect::<Vec<_>>();
+        ordered.sort_unstable();
+        assert_eq!(ordered, ["masked_atomic_add_update", "tile_store"]);
+
+        let context = Context::new();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default());
+        if DialectHandle::triton_ttg().is_err() {
+            assert!(matches!(
+                lowered.map_err(Error::into_cause),
+                Err(Error::Unsupported { reason, .. })
+                    if reason == "the linked native archive lacks TritonGPU barriers",
+            ));
+            return;
+        }
+
+        let lowered = lowered.unwrap();
+        let mut sequence = Vec::new();
+        lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            let name = operation.name();
+            let name = name.as_str().unwrap();
+            if matches!(name, "tt.atomic_rmw" | "ttg.barrier" | "scf.for") {
+                sequence.push(name.to_owned());
+            }
+            WalkResult::Advance
+        });
+        assert!(lowered.ordered_atomics);
+        assert_eq!(
+            sequence,
+            ["tt.atomic_rmw", "ttg.barrier", "tt.atomic_rmw", "scf.for", "ttg.barrier", "tt.atomic_rmw"]
+        );
     }
 
     #[test]
@@ -4429,6 +4647,25 @@ mod tests {
                 "values read from a read-write parameter may reach memory only elementwise through its own write"
                     .to_owned(),
             ),
+        );
+    }
+
+    #[test]
+    fn test_lower_rejects_half_precision_atomic_addition() {
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = F16, rank = 1)] input: &Array,
+            #[inout(data_type = F16, rank = 1)] state: &mut Array,
+        ) {
+            let tiles = state.tiles([4]);
+            tiles.atomic_accumulate([0], input.load());
+        }
+
+        let array = ArrayType::new_static(DataType::F16, [4]);
+        let definition = update::definition(&array, &array).unwrap();
+        assert_eq!(
+            rejection(&definition),
+            ("tile_store", "atomic additions require F32, I32 or U32 elements".to_owned())
         );
     }
 

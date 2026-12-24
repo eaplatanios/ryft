@@ -144,25 +144,51 @@ impl LowerableOperation for ScaledDotOperation {
         };
 
         if let Some(permutations) = custom_call_permutations {
-            // The custom call needs bounded storage in `[batch, free, contracting]` order. Pad elements with zeros so
-            // they contribute nothing, and pad scales with ones, which `f8e8m0fnu` can represent.
+            // cuDNN reads at least 128 bits along the contracting dimension. A 16-element NVFP4 block occupies only
+            // 64 bits, so complete the final pair of blocks together with its scale.
+            let contracting = dimensions.lhs_contracting_dimensions()[0];
+            let pad_block = input_types[0].data_type() == DataType::F4E2M1FN
+                && matches!(input_types[2].dimension(contracting), Dimension::Static(blocks) if blocks % 2 == 1);
+
+            // The custom call needs bounded storage in `[batch, free, contracting]` order. Pad elements with zeros
+            // so they contribute nothing, and pad scales with ones, which `f8e8m0fnu` can represent.
             let mut operands = Vec::with_capacity(input_values.len());
             for (index, (value, r#type)) in input_values.iter().zip(input_types).enumerate() {
                 let padding_value = if index < 2 { 0.0 } else { 1.0 };
-                let value = r#type.lower_padded_physical_storage(
+                let mut value = r#type.lower_padded_physical_storage(
                     *value,
                     PhysicalStoragePadding::Constant(padding_value),
                     block,
                     mlir_context,
                     location,
                 )?;
+
                 let permutation = &permutations[index % 2];
-                if permutation.iter().enumerate().all(|(axis, source)| axis == *source) {
-                    operands.push(value);
-                    continue;
+                if permutation.iter().enumerate().any(|(axis, source)| axis != *source) {
+                    let transposed = block.append_operation(stable_hlo::transpose(value, permutation, location)?)?;
+                    value = transposed.result(0)?.as_ref();
                 }
-                let transposed = block.append_operation(stable_hlo::transpose(value, permutation, location)?)?;
-                operands.push(transposed.result(0)?.as_ref());
+
+                if pad_block {
+                    let fill = ArrayType::scalar(r#type.data_type()).lower_f64_splat(padding_value, block, location)?;
+                    let rank = r#type.rank();
+
+                    let mut high = vec![0; rank];
+                    high[rank - 1] = if index < 2 { 16 } else { 1 };
+
+                    let padded = block.append_operation(stable_hlo::pad(
+                        value,
+                        fill,
+                        &vec![0; rank],
+                        &high,
+                        &vec![0; rank],
+                        location,
+                    )?)?;
+
+                    value = padded.result(0)?.as_ref();
+                }
+
+                operands.push(value);
             }
 
             let output_type = output_types[0].physical_bound_type()?.lower(mlir_context, location)?;
@@ -823,8 +849,16 @@ mod tests {
                 module {
                   func.func @main(%arg0: tensor<2x16xf4E2M1FN>, %arg1: tensor<2x16xf4E2M1FN>, %arg2: tensor<2x1xf8E4M3FN>, %arg3: tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32> {
                     %0:4 = stablehlo.optimization_barrier %arg0, %arg1, %arg2, %arg3 : tensor<2x16xf4E2M1FN>, tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, tensor<2x1xf8E4M3FN>
-                    %1 = stablehlo.custom_call @__op$block_scaled_dot(%0#0, %0#1, %0#2, %0#3) {operand_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>], result_layouts = [dense<[1, 0]> : tensor<2xindex>]} : (tensor<2x16xf4E2M1FN>, tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32>
-                    return %1 : tensor<2x2xf32>
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>
+                    %1 = stablehlo.pad %0#0, %cst, low = [0, 0], high = [0, 16], interior = [0, 0] : (tensor<2x16xf4E2M1FN>, tensor<f4E2M1FN>) -> tensor<2x32xf4E2M1FN>
+                    %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>
+                    %2 = stablehlo.pad %0#1, %cst_0, low = [0, 0], high = [0, 16], interior = [0, 0] : (tensor<2x16xf4E2M1FN>, tensor<f4E2M1FN>) -> tensor<2x32xf4E2M1FN>
+                    %cst_1 = stablehlo.constant dense<1.000000e+00> : tensor<f8E4M3FN>
+                    %3 = stablehlo.pad %0#2, %cst_1, low = [0, 0], high = [0, 1], interior = [0, 0] : (tensor<2x1xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<2x2xf8E4M3FN>
+                    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f8E4M3FN>
+                    %4 = stablehlo.pad %0#3, %cst_2, low = [0, 0], high = [0, 1], interior = [0, 0] : (tensor<2x1xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<2x2xf8E4M3FN>
+                    %5 = stablehlo.custom_call @__op$block_scaled_dot(%1, %2, %3, %4) {operand_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>], result_layouts = [dense<[1, 0]> : tensor<2xindex>]} : (tensor<2x32xf4E2M1FN>, tensor<2x32xf4E2M1FN>, tensor<2x2xf8E4M3FN>, tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32>
+                    return %5 : tensor<2x2xf32>
                   }
                 }
             "#},
@@ -1222,12 +1256,24 @@ mod tests {
                       tensor<2x1xf8E4M3FN>, %arg3: tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32> {
                     %0:4 = stablehlo.optimization_barrier %arg0, %arg1, %arg2, %arg3 : tensor<2x16xf4E2M1FN>, \
                         tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, tensor<2x1xf8E4M3FN>
-                    %1 = stablehlo.custom_call @__op$block_scaled_dot(%0#0, %0#1, %0#2, %0#3) {operand_layouts = \
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>
+                    %1 = stablehlo.pad %0#0, %cst, low = [0, 0], high = [0, 16], interior = [0, 0] : \
+                        (tensor<2x16xf4E2M1FN>, tensor<f4E2M1FN>) -> tensor<2x32xf4E2M1FN>
+                    %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>
+                    %2 = stablehlo.pad %0#1, %cst_0, low = [0, 0], high = [0, 16], interior = [0, 0] : \
+                        (tensor<2x16xf4E2M1FN>, tensor<f4E2M1FN>) -> tensor<2x32xf4E2M1FN>
+                    %cst_1 = stablehlo.constant dense<1.000000e+00> : tensor<f8E4M3FN>
+                    %3 = stablehlo.pad %0#2, %cst_1, low = [0, 0], high = [0, 1], interior = [0, 0] : \
+                        (tensor<2x1xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<2x2xf8E4M3FN>
+                    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f8E4M3FN>
+                    %4 = stablehlo.pad %0#3, %cst_2, low = [0, 0], high = [0, 1], interior = [0, 0] : \
+                        (tensor<2x1xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<2x2xf8E4M3FN>
+                    %5 = stablehlo.custom_call @__op$block_scaled_dot(%1, %2, %3, %4) {operand_layouts = \
                         [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : \
                         tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>], result_layouts = [dense<[1, 0]> : \
-                        tensor<2xindex>]} : (tensor<2x16xf4E2M1FN>, tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, \
-                        tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32>
-                    return %1 : tensor<2x2xf32>
+                        tensor<2xindex>]} : (tensor<2x32xf4E2M1FN>, tensor<2x32xf4E2M1FN>, tensor<2x2xf8E4M3FN>, \
+                        tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32>
+                    return %5 : tensor<2x2xf32>
                   }
                   func.func @main(%arg0: tensor<2x16xf4E2M1FN>, %arg1: tensor<2x16xf4E2M1FN>, %arg2: \
                       tensor<2x1xf8E4M3FN>, %arg3: tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32> {

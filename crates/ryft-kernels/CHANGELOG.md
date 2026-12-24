@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Added `VerifiedKernel::loop_bounds` to identify unit-step loops with a constant or invariant runtime limit.
 - Kernel bodies support `left.scaled_dot(right, left_scales, right_scales)` through `ryft_core::ScaledDot`. Each
   scale tile determines its own block size. The default accumulation type is `F32`.
+- Added `tiles.atomic_accumulate([indices], value)` and `KernelContextExtension::tile_atomic_accumulate` to add into
+  an initialized tile, clipping at the view and window boundaries. Use `tiles.reduce_add([indices], value)` and
+  `KernelContextExtension::tile_reduce_add` for `F32` sums observed only at kernel completion.
 
 ### Changed
 
@@ -24,7 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   kernel schedule or `Some(stages)` to override it for this loop. Compiler reports identify ignored hints.
 - `KernelContextExtension::tile_pipeline` now takes `stages` after the tile bound. Pass `None` for the default of
   two stages or `Some(n)` to choose a positive stage count.
-- Kernel sources now use version 2 to record loop pipeline hints. Version 1 JSON sources remain readable.
+- Kernel sources now use version 3 to record tile store modes. Version 2 added loop pipeline hints. Versions 1 and
+  2 remain readable in JSON. Migrate positional binary formats that omit field counts with the original reader.
   The semantic key stays at version 1.
 - Artifact caches must account for `KernelDefinition::loop_pipeline_stages` alongside the semantic key and
   compiler configuration. Kernel assignments still match across different loop schedules.
@@ -33,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   valid and invalid indices.
 - Residual policies now classify a kernel launch as one producer. A rematerialized computation can recreate its known
   outputs from the inputs when the launch has only confined, deterministic reference effects.
+- Implementations of `KernelWrite` must provide `tile_atomic_accumulate` and `tile_reduce_add` for tile updates.
 
 ## [0.0.2] - 2026-12-21
 

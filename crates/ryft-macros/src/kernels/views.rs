@@ -360,14 +360,19 @@ impl KernelCodeGenerator {
         scope: &Scope,
     ) -> syn::Result<GeneratedValue> {
         let kernels = &self.kernels;
-        let load = call.method == "load" && call.args.len() == 1;
-        let store = call.method == "store" && call.args.len() == 2;
-        if call.turbofish.is_some() || !(load || store) {
-            return Err(syn::Error::new_spanned(
-                call,
-                "tile views only support `load([indices])` and `store([indices], value)`",
-            ));
-        }
+        let store = match (call.method.to_string().as_str(), call.args.len(), call.turbofish.is_some()) {
+            ("load", 1, false) => None,
+            ("store", 2, false) => Some(quote!(tile_store)),
+            ("atomic_accumulate", 2, false) => Some(quote!(tile_atomic_accumulate)),
+            ("reduce_add", 2, false) => Some(quote!(tile_reduce_add)),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    call,
+                    "tile views only support `load([indices])`, `store([indices], value)`, \
+                     `atomic_accumulate([indices], value)` and `reduce_add([indices], value)`",
+                ));
+            }
+        };
 
         let syn::Expr::Array(indices) = unparen(&call.args[0]) else {
             return Err(syn::Error::new_spanned(&call.args[0], "tile indices require an explicit array"));
@@ -375,7 +380,7 @@ impl KernelCodeGenerator {
 
         if let Some(parameter) = view.target.kind.parameter(&self.parameters) {
             // An output starts uninitialized. The verifier checks that every read follows a definite write.
-            if store && matches!(parameter.access, Access::Input | Access::Prefetch) {
+            if store.is_some() && matches!(parameter.access, Access::Input | Access::Prefetch) {
                 return Err(syn::Error::new_spanned(&call.method, "cannot store through a read-only tile view"));
             }
 
@@ -400,7 +405,15 @@ impl KernelCodeGenerator {
             .collect::<syn::Result<Vec<_>>>()?;
         let target = self.generate_view_target(&view.target, scope)?;
         let shape = &view.shape;
-        if load {
+        if let Some(operation) = store {
+            let value = self.generate_value(&call.args[1], scope)?;
+            let tokens = quote! {
+                #kernels::KernelContextExtension::#operation(
+                    &__kernel_context, &#target, #shape, &[#(#indices),*], &(#value)
+                )?
+            };
+            Ok(GeneratedValue { tokens, kind: ValueKind::Unknown })
+        } else {
             let padding = view.generate_padding();
             let tokens = quote! {
                 #kernels::KernelContextExtension::tile_load(
@@ -408,14 +421,6 @@ impl KernelCodeGenerator {
                 )?
             };
             Ok(GeneratedValue { tokens, kind: ValueKind::ArrayOrDimension })
-        } else {
-            let value = self.generate_value(&call.args[1], scope)?;
-            let tokens = quote! {
-                #kernels::KernelContextExtension::tile_store(
-                    &__kernel_context, &#target, #shape, &[#(#indices),*], &(#value)
-                )?
-            };
-            Ok(GeneratedValue { tokens, kind: ValueKind::Unknown })
         }
     }
 }
@@ -634,6 +639,15 @@ mod tests {
             .to_string()),
         );
         assert_eq!(
+            access(parse_quote!(dst.atomic_accumulate([indices, 1], accumulator))),
+            Ok(quote! {
+                kernels::KernelContextExtension::tile_atomic_accumulate(
+                    &__kernel_context, &output, __kernel_dst_shape, &[#indices, #one], &(#value)
+                )?
+            }
+            .to_string()),
+        );
+        assert_eq!(
             access(parse_quote!(dst.load([indices, 1]))),
             Ok(quote! {
                 kernels::KernelContextExtension::tile_load(
@@ -662,11 +676,16 @@ mod tests {
         let error = |expression| access(expression).unwrap_err();
         assert_eq!(
             error(parse_quote!(tiles.store([0, 0]))),
-            "tile views only support `load([indices])` and `store([indices], value)`"
+            "tile views only support `load([indices])`, `store([indices], value)`, \
+             `atomic_accumulate([indices], value)` and `reduce_add([indices], value)`",
         );
         assert_eq!(error(parse_quote!(tiles.load(indices))), "tile indices require an explicit array");
         assert_eq!(error(parse_quote!(tiles.load([0]))), "tile accesses through `tiles` require `2` indices");
         assert_eq!(error(parse_quote!(row.load([0, 0]))), "tile accesses through `row` require `1` index");
         assert_eq!(error(parse_quote!(row.store([0], accumulator))), "cannot store through a read-only tile view");
+        assert_eq!(
+            error(parse_quote!(row.atomic_accumulate([0], accumulator))),
+            "cannot store through a read-only tile view",
+        );
     }
 }

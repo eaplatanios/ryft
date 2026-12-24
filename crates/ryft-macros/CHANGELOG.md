@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   result of a helper or a static expression as a dimension.
 - Added `#[pipeline(stages = N)]` to override the kernel's pipeline stage count on a bounded `while` loop. The hint can
   appear before or after `#[bound(...)]`.
+- Added `tiles.atomic_accumulate([indices], value)` for element-wise atomic additions through a writable tile view and
+  `tiles.reduce_add([indices], value)` for `F32` sums observed only at kernel completion.
 
 ### Changed
 

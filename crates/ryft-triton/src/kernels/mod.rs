@@ -1,4 +1,4 @@
-//! Compiles verified Ryft kernels to NVIDIA PTX or AMD HSA code objects through typed Triton IR (TTIR).
+//! Compiles verified Ryft kernels to NVIDIA PTX, CUDA cubins, or AMD HSA code objects through typed Triton IR (TTIR).
 //!
 //! Pass a [`Compiler`], [`Target`], [`Options`] and [`KernelSchedule`](ryft_kernels::KernelSchedule) to
 //! [`VerifiedKernel::compile`](ryft_kernels::VerifiedKernel::compile). The compiler checks that it can implement the
@@ -317,7 +317,7 @@ impl Default for Options {
 /// Validated device image and launch ABI owned by the corresponding runtime adapter.
 #[derive(Clone, Debug)]
 pub enum Artifact {
-    /// NVIDIA PTX artifact.
+    /// NVIDIA PTX or a cubin assembled for the target architecture.
     #[cfg(feature = "cuda")]
     Cuda(ryft_cuda::CudaKernelArtifact),
 

@@ -123,7 +123,7 @@ impl<'c, 't> Lowering<'c, 't> {
         use arith::FloatingPointComparisonPredicate as FloatPredicate;
 
         let location = self.location;
-        if !self.explicit_maximum {
+        if self.cuda_capability != Some((10, 0)) {
             return append(block, arith::maximumf(left, right, location)?);
         }
 

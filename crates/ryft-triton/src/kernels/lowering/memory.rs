@@ -6,15 +6,15 @@ use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, ComparisonDirection, DataType, Dimension,
     DimensionOperation, EffectClass, Instruction, InstructionId, Memory, Operation as CoreOperation, ReferenceAccess,
-    ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot, RegionRef, Typed,
+    ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot, RegionId, RegionRef, Typed,
 };
 use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelOperation,
     KernelParameter, KernelParameterAccess, KernelReferenceSummary, KernelSchedule, KernelSwapLowering,
     SCRATCH_OPERATION_NAME, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, VerifiedKernel,
 };
-use ryft_mlir::dialects::arith;
 use ryft_mlir::dialects::triton::tt;
+use ryft_mlir::dialects::{arith, scf};
 use ryft_mlir::{Block, DetachedBlock, Size, Type, Value};
 
 use crate::kernels::Error;
@@ -131,13 +131,15 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((coordinates, mask))
     }
 
-    /// Creates valid pointer tensors and their validity mask, which [`Self::validity`] computes.
+    /// Forms valid pointers and intersects the window's validity mask with the optional explicit `mask`.
     pub(super) fn pointers(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         reference: &Reference<'c, 't>,
+        mask: Option<Native<'c, 't>>,
+        masked: bool,
     ) -> Result<(Native<'c, 't>, Native<'c, 't>), Error> {
-        let (coordinates, mask) = self.validity(block, reference)?;
+        let (coordinates, valid) = self.validity(block, reference)?;
         let zero = self.integer(block, 0)?;
         let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
 
@@ -159,8 +161,13 @@ impl<'c, 't> Lowering<'c, 't> {
                 })?;
         }
 
-        // Invalid lanes use the root pointer, so even masked arithmetic cannot create an overflowing address.
-        offset = append(block, arith::select(mask, offset, zero, self.location)?)?;
+        // Masked operations can use the root pointer for invalid lanes, even on an empty allocation. A compare-and-swap
+        // requires a nonempty allocation. Keep its individually bounded coordinates so the no-op comparisons of clipped
+        // lanes do not all contend for the first element.
+        if masked {
+            offset = append(block, arith::select(valid, offset, zero, self.location)?)?;
+        }
+
         let pointer = if reference.shape.is_empty() {
             reference.pointer
         } else {
@@ -174,6 +181,10 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         let pointers = append(block, tt::addptr(pointer, offset, pointer.r#type()?, self.location)?)?;
+        let mask = match mask {
+            Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
+            None => valid,
+        };
 
         Ok((pointers, mask))
     }
@@ -186,11 +197,7 @@ impl<'c, 't> Lowering<'c, 't> {
         mask: Option<Native<'c, 't>>,
         other: Native<'c, 't>,
     ) -> Result<Native<'c, 't>, Error> {
-        let (pointer, valid) = self.pointers(block, reference)?;
-        let mask = match mask {
-            Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
-            None => valid,
-        };
+        let (pointer, mask) = self.pointers(block, reference, mask, true)?;
         append(
             block,
             tt::load(
@@ -223,43 +230,171 @@ impl<'c, 't> Lowering<'c, 't> {
         value: Native<'c, 't>,
         mask: Option<Native<'c, 't>>,
     ) -> Result<(), Error> {
-        let (pointer, valid) = self.pointers(block, reference)?;
-        let mask = match mask {
-            Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
-            None => valid,
-        };
+        let (pointer, mask) = self.pointers(block, reference, mask, true)?;
         block.append_operation(tt::store(pointer, value, Some(mask), None, false, self.location)?)?;
         Ok(())
     }
 
-    /// Prepares the `F32` `value` of type `r#type` for an additive update of `reference`, broadcasting a scalar to the
-    /// window shape.
+    /// Adds each valid element once. Only an exclusive reduction destination can relax the ordering of its additions.
+    pub(super) fn atomic_add(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        operation: &KernelOperation,
+        reference: &Reference<'c, 't>,
+        value: Native<'c, 't>,
+        mask: Option<Native<'c, 't>>,
+    ) -> Result<(), Error> {
+        let mode = match reference.data_type {
+            DataType::F32 => tt::RmwOp::FloatAdd,
+            DataType::I32 | DataType::U32 => tt::RmwOp::Add,
+            _ => {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic additions require F32, I32 or U32 elements".into(),
+                });
+            }
+        };
+
+        let semantics = atomic_semantics(operation);
+        if self.cuda_capability.is_none()
+            && reference.data_type == DataType::F32
+            && semantics == tt::MemSemantic::AcquireRelease
+        {
+            // Even a masked-off compare-and-swap needs an address.
+            if reference.allocation.contains(&0) {
+                return Ok(());
+            }
+            let (pointer, mask) = self.pointers(block, reference, mask, false)?;
+            return self.atomic_add_f32(block, pointer, value, mask, &reference.shape);
+        }
+
+        let (pointer, mask) = self.pointers(block, reference, mask, true)?;
+        block.append_operation(tt::atomic_rmw(
+            mode,
+            pointer,
+            value,
+            Some(mask),
+            semantics,
+            tt::MemSyncScope::Gpu,
+            value.r#type()?,
+            self.location,
+        )?)?;
+
+        Ok(())
+    }
+
+    /// Preserves subnormal operands and results, which a native global F32 addition can flush to zero.
+    fn atomic_add_f32(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        pointer: Native<'c, 't>,
+        value: Native<'c, 't>,
+        mask: Native<'c, 't>,
+        shape: &[usize],
+    ) -> Result<(), Error> {
+        let location = self.location;
+        let float = value.r#type()?;
+        let integer = self.r#type(DataType::I32, shape)?;
+        let zero = self.context.float_attribute(self.context.float32_type(), 0.0);
+        let zero = append(block, arith::constant(zero, location)?)?;
+        let zero = self.splat(block, zero, DataType::F32, shape)?;
+        let types = [float, mask.r#type()?];
+        let arguments = types.map(|element| (element, location));
+        let mut before = self.context.block(&arguments);
+        let expected = before.argument(0)?.as_ref();
+        let active = before.argument(1)?.as_ref();
+        let sum = append(&mut before, arith::addf(expected, value, location)?)?;
+
+        // Triton has no masked compare-and-swap. Inactive lanes propose the expected bits unchanged at
+        // an in-bounds address. The verifier permits only atomic accesses to this parameter.
+        let desired = append(&mut before, arith::select(active, sum, expected, location)?)?;
+        let previous = append(
+            &mut before,
+            tt::atomic_cas(
+                pointer,
+                expected,
+                desired,
+                tt::MemSemantic::AcquireRelease,
+                tt::MemSyncScope::Gpu,
+                float,
+                location,
+            )?,
+        )?;
+
+        // Match the hardware comparison even for NaNs and signed zeros. Retry only the lanes that failed.
+        let left = append(&mut before, tt::bitcast(previous, integer, location)?)?;
+        let right = append(&mut before, tt::bitcast(expected, integer, location)?)?;
+        let failed =
+            append(&mut before, arith::cmpi(left, right, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
+        let retry = append(&mut before, arith::andi(active, failed, location)?)?;
+        let mut any = retry;
+        if !shape.is_empty() {
+            let count = self.physical(shape)?.iter().product();
+            let flat = self.r#type(DataType::Boolean, &[count])?;
+            let lanes = append(&mut before, tt::reshape(retry, false, false, flat, location)?)?;
+            let boolean = self.context.signless_integer_type(1).as_ref();
+            let mut combine = self.context.block(&[(boolean, location); 2]);
+            let left = combine.argument(0)?.as_ref();
+            let right = combine.argument(1)?.as_ref();
+            let result = append(&mut combine, arith::ori(left, right, location)?)?;
+            combine.append_operation(tt::reduce_return(&[result], location)?)?;
+            any = append(&mut before, tt::reduce(&[lanes], 0, &[boolean], combine.try_into()?, location)?)?;
+        }
+
+        before.append_operation(scf::condition(any, &[previous, retry], location)?)?;
+        let mut after = self.context.block(&arguments);
+        let values = [after.argument(0)?.as_ref(), after.argument(1)?.as_ref()];
+        after.append_operation(scf::r#yield(&values, location)?)?;
+        block.append_operation(scf::r#while(
+            &[zero, mask],
+            &types,
+            before.try_into()?,
+            after.try_into()?,
+            location,
+        )?)?;
+
+        Ok(())
+    }
+
+    /// Prepares an additive update of `reference`, broadcasting a scalar to the window shape.
     pub(super) fn update(
         &self,
         block: &mut DetachedBlock<'c, 't>,
-        operation: &'static str,
+        operation: &KernelOperation,
         reference: &Reference<'c, 't>,
         value: Native<'c, 't>,
         r#type: &ArrayIrType,
     ) -> Result<Native<'c, 't>, Error> {
         let ArrayIrType::Array(r#type) = r#type else {
-            return Err(Error::Unsupported { operation, reason: "expected an ordinary array update".into() });
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "expected an ordinary array update".into(),
+            });
         };
 
-        if reference.data_type != DataType::F32 || r#type.data_type() != DataType::F32 {
+        if matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(_)))
+            && reference.data_type != DataType::F32
+        {
             return Err(Error::Unsupported {
-                operation,
+                operation: operation.name(),
                 reason: "updates require the F32 element type of their reference".into(),
             });
         }
 
+        if r#type.data_type() != reference.data_type {
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "updates require the element type of their reference".into(),
+            });
+        }
+
         if r#type.rank() == 0 {
-            return self.splat(block, value, DataType::F32, &reference.shape);
+            return self.splat(block, value, reference.data_type, &reference.shape);
         }
 
         if shape(r#type)? != reference.shape {
             return Err(Error::Unsupported {
-                operation,
+                operation: operation.name(),
                 reason: "updates require the shape of their window or a scalar shape".into(),
             });
         }
@@ -385,6 +520,7 @@ impl<'c, 't> Lowering<'c, 't> {
         axis: usize,
     ) -> Result<Vec<Reference<'c, 't>>, Error> {
         let promoted = self
+            .ordering
             .promotions
             .iter()
             .filter(|promotion| promotion.axis == axis)
@@ -586,6 +722,69 @@ fn validate_disjoint_tile_stores(
     Err(conflict)
 }
 
+/// Only a parameter used exclusively for tile reductions can relax the ordering of its atomic additions.
+fn atomic_semantics(operation: &KernelOperation) -> tt::MemSemantic {
+    if matches!(operation, KernelOperation::TileStore(store) if store.is_reduction()) {
+        tt::MemSemantic::Relaxed
+    } else {
+        tt::MemSemantic::AcquireRelease
+    }
+}
+
+/// Finds the strict additions that can follow another addition, or, walking backwards from the barriers,
+/// the dimension conversions that can precede a barrier. Each branch inherits the same state. A second
+/// traversal of a loop suffices to account for every subsequent iteration.
+fn ordered_instructions(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+    sources: &HashSet<InstructionId>,
+    backwards: bool,
+    mut seen: bool,
+    visited: &mut HashMap<(RegionId, bool), bool>,
+    ordered: &mut HashSet<InstructionId>,
+) -> Result<bool, Error> {
+    let key = (region.id(), seen);
+    if let Some(&result) = visited.get(&key) {
+        return Ok(result);
+    }
+
+    let instructions = region.instructions();
+    for position in 0..instructions.len() {
+        let index = if backwards { instructions.len() - 1 - position } else { position };
+        let instruction = &instructions[index];
+        let id = InstructionId::new(region.id(), index);
+        let source = sources.contains(&id);
+        let target = if backwards {
+            matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(_)))
+        } else {
+            source
+        };
+
+        if seen && target {
+            ordered.insert(id);
+        }
+
+        seen |= source;
+
+        let mut next = seen;
+
+        for &child in instruction.regions() {
+            next |= ordered_instructions(region.with_id(child)?, sources, backwards, seen, visited, ordered)?;
+        }
+
+        if next && !seen && matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
+            for &child in instruction.regions() {
+                ordered_instructions(region.with_id(child)?, sources, backwards, true, visited, ordered)?;
+            }
+        }
+
+        seen = next;
+    }
+
+    visited.insert(key, seen);
+
+    Ok(seen)
+}
+
 /// Selects the windows to promote to SSA values and the accesses that need workgroup barriers. Rejects the kernel when
 /// neither mechanism can order dependent accesses across threads of one program.
 pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrdering, Error> {
@@ -627,6 +826,26 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
     };
 
     let mut ordering = MemoryOrdering::default();
+
+    // Successive additions can use different lanes, even across parameters. Only strict additions
+    // participate in the program order.
+    let mut additions = HashSet::new();
+    for (&id, effects) in &accesses {
+        if effects.iter().any(|(access, _)| access.mode() == ReferenceAccessMode::AtomicAccumulate)
+            && atomic_semantics(program.instruction(id)?.operation()) != tt::MemSemantic::Relaxed
+        {
+            additions.insert(id);
+        }
+    }
+
+    let repeats =
+        call.grid().axes().iter().any(|axis| {
+            axis.execution() == GridExecution::Sequential && !matches!(axis.extent(), Dimension::Static(1))
+        });
+    if !additions.is_empty() {
+        ordered_instructions(body, &additions, false, repeats, &mut HashMap::new(), &mut ordering.barriers_before)?;
+    }
+
     let straight_line_parallel = !program.effects().classes().contains(EffectClass::OrderedAssertion)
         && call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel)
         && body.instructions().iter().all(|instruction| instruction.regions().is_empty());
@@ -832,6 +1051,17 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             references,
             &read_write,
             straight_line_parallel.then_some(&mut ordering.barriers_before),
+        )?;
+    }
+
+    if !ordering.barriers_before.is_empty() && program.effects().classes().contains(EffectClass::OrderedAssertion) {
+        ordered_instructions(
+            body,
+            &ordering.barriers_before,
+            true,
+            repeats,
+            &mut HashMap::new(),
+            &mut ordering.checks_before_barriers,
         )?;
     }
 

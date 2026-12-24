@@ -39,6 +39,7 @@ hex = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
@@ -47,7 +48,7 @@ pretty_assertions.workspace = true
 
 [features]
 default = []
-cuda = ["dep:ryft-cuda"]
+cuda = ["dep:ryft-cuda", "dep:tempfile"]
 rocm = ["dep:ryft-rocm"]
 xla = ["dep:hex", "dep:ryft-pjrt", "dep:ryft-xla", "ryft-cuda?/xla", "ryft-rocm?/xla"]
 cuda-12 = ["cuda", "xla", "ryft-cuda/cuda-12"]
