@@ -37,6 +37,9 @@ use crate::kernels::gpu::{Error, SPECIALIZED_THREADS, Target, tensor_issuer};
 /// Number of bytes in one native scale tile of 128 rows by four scale blocks.
 const SCALE_TILE_BYTES: usize = 128 * 4;
 
+/// A scale tile uses an unswizzled 128-byte stride and descriptor version one.
+pub(super) const SCALE_DESCRIPTOR: u64 = (1 << 46) | (8 << 32);
+
 /// A load reads a complete 32-column group before waiting. Only packed inputs can have fewer columns.
 const LOAD_WIDTH: usize = 32;
 
@@ -63,8 +66,9 @@ pub(super) struct Tmem<'c, 't> {
 }
 
 impl<'c, 't> Tmem<'c, 't> {
-    /// Selects the sign storage for this tile. An unsigned tile can reuse a previous signed allocation.
-    pub(super) fn with_scale_signs(mut self, signs: Option<Buffer<'c, 't>>) -> Self {
+    /// Selects the logical owner and sign storage of a disjoint scale interval.
+    pub(super) fn with_scale_signs(mut self, owner: ValueId, signs: Option<Buffer<'c, 't>>) -> Self {
+        self.owner = owner;
         self.scale_signs = signs;
         self
     }
@@ -144,7 +148,17 @@ pub(super) fn scale_columns(rows: usize, blocks: usize) -> Result<usize, Error> 
         });
     }
 
-    Ok((scale_stride(rows) * blocks.div_ceil(4)).max(32).next_power_of_two())
+    Ok(scale_width(rows, blocks).max(32).next_power_of_two())
+}
+
+/// Descriptor fields for a matrix with a 32-byte swizzle. The stride spans eight rows in 16-byte units.
+pub(super) fn matrix_descriptor(row_bytes: usize) -> u64 {
+    ((row_bytes as u64 / 2) << 32) | (1 << 46) | (6 << 61)
+}
+
+/// Number of columns occupied by a scale tile before rounding its enclosing allocation.
+pub(super) fn scale_width(rows: usize, blocks: usize) -> usize {
+    scale_stride(rows) * blocks.div_ceil(4)
 }
 
 /// Returns the flat byte transport for groups of four scales in native `32x128b.warpx4` copy order. Each CTA needs just
@@ -282,7 +296,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 contraction,
                 destination.columns,
                 accumulate,
-                scales,
+                scales.map(|[left, right]| [left.address, right.address]),
             )
         })?;
 
@@ -376,7 +390,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Emits one native matrix instruction for each 32-byte group along the contracting axis.
     #[allow(clippy::too_many_arguments)]
-    fn tmem_issue(
+    pub(super) fn tmem_issue(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         left_base: KernelValue<'c, 't>,
@@ -388,7 +402,7 @@ impl<'c, 't> Lowering<'c, 't> {
         contraction: usize,
         columns: usize,
         accumulate: bool,
-        scales: Option<&[Tmem<'c, 't>; 2]>,
+        scales: Option<[KernelValue<'c, 't>; 2]>,
     ) -> Result<(), Error> {
         let packed = data_type == DataType::U8;
         let element_bytes = if scales.is_some() { 1 } else { 2 };
@@ -430,8 +444,8 @@ impl<'c, 't> Lowering<'c, 't> {
             let mut arguments = vec![destination, left_input, right_input, descriptor, enabled];
             let intrinsic = if let Some(scales) = scales {
                 let scale_group = if packed { group } else { group / 4 };
-                let left_scale = self.tmem_offset(block, scales[0].address, scale_group * scale_stride(rows))?;
-                let right_scale = self.tmem_offset(block, scales[1].address, scale_group * scale_stride(columns))?;
+                let left_scale = self.tmem_offset(block, scales[0], scale_group * scale_stride(rows))?;
+                let right_scale = self.tmem_offset(block, scales[1], scale_group * scale_stride(columns))?;
                 arguments.extend([left_scale, right_scale]);
                 if packed {
                     "llvm.nvvm.tcgen05.mma.shared.mxf4nvf4.block_scale.block16"
@@ -485,15 +499,23 @@ impl<'c, 't> Lowering<'c, 't> {
         let block_tiles = blocks.div_ceil(4);
         let local_row_tiles = if partition_rows { 1 } else { rows.div_ceil(128) };
 
+        // Each native word contains four consecutive scales from the same row. A single scale
+        // fills its word by zero extension. Partial groups and strided reads use individual bytes.
+        let wide =
+            blocks.is_multiple_of(4) && source.strides[1] == 1 && !matches!(source.buffer.storage, Storage::View(_));
+        let width = if wide || blocks == 1 { 4 } else { 1 };
+        let alignment = self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(64), 4);
+
         // Both CTAs read the same tensor memory address in their own allocation. Select the left operand's 128
         // rows while packing each CTA's shared source. Right scales stay replicated even for 256 output columns.
-        self.distributed(block, local_row_tiles * block_tiles * SCALE_TILE_BYTES, |lowering, body, index| {
+        self.distributed(block, local_row_tiles * block_tiles * SCALE_TILE_BYTES / width, |lowering, body, index| {
             let tile_bytes = lowering.index(body, SCALE_TILE_BYTES)?;
             let sixteen = lowering.index(body, 16)?;
             let four = lowering.index(body, 4)?;
             let thirty_two = lowering.index(body, 32)?;
             let tile_rows = lowering.index(body, 128)?;
             let block_tiles = lowering.index(body, block_tiles)?;
+            let index = if width == 4 { append(body, arith::muli(index, four, lowering.location)?)? } else { index };
 
             let tile = append(body, arith::divui(index, tile_bytes, lowering.location)?)?;
             let within = append(body, arith::remui(index, tile_bytes, lowering.location)?)?;
@@ -535,17 +557,63 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let valid = append(body, arith::andi(valid_row, valid_column, lowering.location)?)?;
 
-            let integer = lowering.mlir_context.signless_integer_type(8);
+            let byte = |block: &mut DetachedBlock<'c, 't>, bits| {
+                let value = lowering.integer(block, 8, bits)?;
+                if wide { lowering.broadcast_vector(block, value, 4) } else { Ok(value) }
+            };
+            let store = |block: &mut DetachedBlock<'c, 't>, base, index, value| -> Result<(), Error> {
+                if wide {
+                    block.append_operation(vector::store(
+                        vector::StoreArguments {
+                            value_to_store: value,
+                            base,
+                            indices: vec![index],
+                            non_temporal: None,
+                            alignment: Some(alignment),
+                        },
+                        lowering.location,
+                    )?)?;
+                } else {
+                    block.append_operation(memref::store(value, base, &[index], false, None, lowering.location)?)?;
+                }
+                Ok(())
+            };
+
             let mut present = lowering.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
             let source_index = lowering.tmem_source_index(&mut present, source, row, column)?;
-            let value = lowering.load(&mut present, &source.buffer, source_index)?;
+            let value = if wide {
+                let vector = lowering.mlir_context.vector_type(
+                    lowering.mlir_context.signless_integer_type(8),
+                    &[VectorTypeDimension::Fixed(4)],
+                    lowering.location,
+                )?;
+                let aligned = source.strides[0].is_multiple_of(4)
+                    && matches!(&source.static_transform, Some(ArrayReferenceTransform::Slice { axes })
+                        if axes.last().is_some_and(|axis| axis.start().is_multiple_of(4)));
+                append(
+                    &mut present,
+                    vector::load(
+                        vector::LoadArguments {
+                            base: source.buffer.memref(),
+                            indices: vec![source_index],
+                            result_type: vector.as_ref(),
+                            non_temporal: None,
+                            alignment: aligned.then_some(alignment),
+                        },
+                        lowering.location,
+                    )?,
+                )?
+            } else {
+                lowering.load(&mut present, &source.buffer, source_index)?
+            };
+
             let value = if let Some(signs) = &destination.scale_signs {
                 // The packed input reads signs in tile order even when the source starts partway through a matrix.
-                let sign_mask = lowering.integer(&mut present, 8, 0x80)?;
+                let sign_mask = byte(&mut present, 0x80)?;
                 let sign = append(&mut present, arith::andi(value, sign_mask, lowering.location)?)?;
                 let index = lowering.row_major_index(&mut present, row, column_bound, column)?;
-                lowering.store(&mut present, signs, index, sign)?;
-                let magnitude_mask = lowering.integer(&mut present, 8, 0x7f)?;
+                store(&mut present, signs.memref(), index, sign)?;
+                let magnitude_mask = byte(&mut present, 0x7f)?;
                 append(&mut present, arith::andi(value, magnitude_mask, lowering.location)?)?
             } else {
                 value
@@ -554,61 +622,31 @@ impl<'c, 't> Lowering<'c, 't> {
             present.append_operation(scf::r#yield(&[value], lowering.location)?)?;
 
             let mut absent = lowering.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-            let zero = lowering.integer(&mut absent, 8, 0)?;
+            let zero = byte(&mut absent, 0)?;
             absent.append_operation(scf::r#yield(&[zero], lowering.location)?)?;
 
             let value = append(
                 body,
-                scf::r#if(
-                    valid,
-                    &[integer.as_ref()],
-                    present.try_into()?,
-                    Some(absent.try_into()?),
-                    lowering.location,
-                )?,
+                scf::r#if(valid, &[value.r#type()?], present.try_into()?, Some(absent.try_into()?), lowering.location)?,
             )?;
 
-            body.append_operation(memref::store(value, transport, &[index], false, None, lowering.location)?)?;
-
-            Ok(())
+            if blocks == 1 {
+                let integer = lowering.mlir_context.signless_integer_type(32);
+                let word = append(body, arith::extui(value, integer, lowering.location)?)?;
+                let pointer = lowering.element_pointer(body, transport, index, 1, 3)?;
+                body.append_operation(llvm::store(word, pointer, Some(4), false, lowering.location)?)?;
+                Ok(())
+            } else {
+                store(body, transport, index, value)
+            }
         })?;
 
         let barrier = self.tmem_issue_barrier(block, barrier_slot)?;
 
         // Scale tiles are unswizzled, with descriptor version one and a 128-byte stride in 16-byte units.
-        let descriptor = self.mma_descriptor(block, transport, (1 << 46) | (8 << 32))?;
+        let descriptor = self.mma_descriptor(block, transport, SCALE_DESCRIPTOR)?;
         self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
-            let group = lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?;
-            let shape = lowering.mlir_context.nvvm_tcgen05_cp_shape_attribute(nvvm::Tcgen05CpShape::Shape32x128b)?;
-            let multicast =
-                lowering.mlir_context.nvvm_tcgen05_cp_multicast_attribute(nvvm::Tcgen05CpMulticast::Warpx4)?;
-
-            // Keep the allocation's full group stride used by the MMA descriptors. A partitioned copy populates
-            // the first four columns of each group in both CTAs from their respective shared tiles.
-            for row_tile in 0..local_row_tiles {
-                for block_tile in 0..block_tiles {
-                    let offset = lowering.integer(
-                        body,
-                        64,
-                        ((row_tile * block_tiles + block_tile) * (SCALE_TILE_BYTES / 16)) as u64,
-                    )?;
-                    let source = append(body, arith::addi(descriptor, offset, lowering.location)?)?;
-                    let destination = lowering.tmem_offset(
-                        body,
-                        destination.address,
-                        scale_stride(rows) * block_tile + 4 * row_tile,
-                    )?;
-                    body.append_operation(nvvm::tcgen05_cp(
-                        &[destination, source],
-                        &[],
-                        &[("group", group.as_ref()), ("shape", shape.as_ref()), ("multicast", multicast.as_ref())],
-                        false,
-                        lowering.location,
-                    )?)?;
-                }
-            }
-
-            Ok(())
+            lowering.tmem_copy_scales(body, descriptor, destination.address, rows, blocks, partition_rows)
         })?;
 
         // The simulator checks the exact byte count of the logical copy. For an immutable parameter with a runtime
@@ -628,6 +666,45 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         Ok(TmemToken { owner, barrier })
+    }
+
+    /// Issues the packed scale tiles from the elected thread. The caller orders their source writes
+    /// and commits the copies before allowing any consumer to use the destination.
+    pub(super) fn tmem_copy_scales(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        descriptor: KernelValue<'c, 't>,
+        destination: KernelValue<'c, 't>,
+        rows: usize,
+        blocks: usize,
+        partition_rows: bool,
+    ) -> Result<(), Error> {
+        let block_tiles = blocks.div_ceil(4);
+        let local_row_tiles = if partition_rows { 1 } else { rows.div_ceil(128) };
+        let group = self.mlir_context.nvvm_cta_group_kind_attribute(self.tmem_group())?;
+        let shape = self.mlir_context.nvvm_tcgen05_cp_shape_attribute(nvvm::Tcgen05CpShape::Shape32x128b)?;
+        let multicast = self.mlir_context.nvvm_tcgen05_cp_multicast_attribute(nvvm::Tcgen05CpMulticast::Warpx4)?;
+
+        // Keep the allocation's full group stride used by the MMA descriptors. A partitioned copy populates
+        // the first four columns of each group in both CTAs from their respective shared tiles.
+        for row_tile in 0..local_row_tiles {
+            for block_tile in 0..block_tiles {
+                let offset =
+                    self.integer(block, 64, ((row_tile * block_tiles + block_tile) * (SCALE_TILE_BYTES / 16)) as u64)?;
+                let source = append(block, arith::addi(descriptor, offset, self.location)?)?;
+                let destination =
+                    self.tmem_offset(block, destination, scale_stride(rows) * block_tile + 4 * row_tile)?;
+                block.append_operation(nvvm::tcgen05_cp(
+                    &[destination, source],
+                    &[],
+                    &[("group", group.as_ref()), ("shape", shape.as_ref()), ("multicast", multicast.as_ref())],
+                    false,
+                    self.location,
+                )?)?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Attaches the pending operation to its barrier. Kernel verification requires exactly one commit before wait.
@@ -1426,8 +1503,7 @@ impl<'c, 't> Lowering<'c, 't> {
         value: KernelValue<'c, 't>,
         row_bytes: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        // A stride spans eight rows and is measured in 16-byte units. Set version one and the 32-byte swizzle.
-        self.mma_descriptor(block, value, ((row_bytes as u64 / 2) << 32) | (1 << 46) | (6 << 61))
+        self.mma_descriptor(block, value, matrix_descriptor(row_bytes))
     }
 
     /// Returns this thread's logical row, its first array element and the tensor memory base shared by its warp.
@@ -2258,9 +2334,9 @@ mod tests {
 
                 // Trace the first two shared byte reads to the 128-row tile selection for each set of scales.
                 // A collective left read starts at `(block_id % 2) * 128`. All other reads enumerate the tiles.
-                if name == "memref.load"
+                if name == (if packed { "vector.load" } else { "memref.load" })
                     && scale_tiles.len() < 2
-                    && operation.result_type(0).unwrap().to_string() == "i8"
+                    && operation.result_type(0).unwrap().to_string() == (if packed { "vector<4xi8>" } else { "i8" })
                     && is_shared(operation.operand_value(0).unwrap())
                 {
                     let address = producer(operation.operand_value(1).unwrap());
@@ -2283,7 +2359,11 @@ mod tests {
                 }
 
                 // A grid step moves a full input tile. The second CTA starts halfway through that tile.
-                if mapped && name == "vector.store" && is_shared(operation.operand_value(1).unwrap()) {
+                if mapped
+                    && name == "vector.store"
+                    && is_shared(operation.operand_value(1).unwrap())
+                    && operation.operand_value(0).unwrap().r#type().unwrap().to_string() == "vector<8xi8>"
+                {
                     let signed = producer(operation.operand_value(0).unwrap());
                     assert_eq!(signed.name().as_str(), Ok("arith.xori"));
                     let load = producer(signed.operand_value(0).unwrap());
@@ -2400,7 +2480,7 @@ mod tests {
         // Follow the sign stores to their original scale reads. Only the reads include the mapped origin and stride.
         let mut strides = Vec::new();
         for store in operations(&module) {
-            if store.name().as_str() != Ok("memref.store") {
+            if store.name().as_str() != Ok("vector.store") {
                 continue;
             }
             let sign = producer(store.operand_value(0).unwrap());
@@ -2408,6 +2488,7 @@ mod tests {
                 continue;
             }
             let load = producer(sign.operand_value(0).unwrap());
+            assert_eq!(load.result_type(0).unwrap().to_string(), "vector<4xi8>");
             assert!(!is_shared(load.operand_value(0).unwrap()));
             let address = producer(load.operand_value(1).unwrap());
             let source = producer(address.operand_value(1).unwrap());
@@ -2973,14 +3054,22 @@ mod tests {
         let schedule = KernelSchedule::new();
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
 
-        // The same bytes with different scale signs need distinct packed inputs. Without room for the second
-        // input, both products pack into the same buffer inside the loop.
+        // The same bytes with different scale signs need distinct packed inputs and scale intervals.
+        // Without room for the second input, both products refresh the signs and pack inside the loop.
         let context = Context::new();
         for (budget, expected) in [(plan.shared_memory.bytes, 2), (plan.shared_memory.bytes - 1, 0)] {
             let schedule = schedule.with_maximum_scratch_bytes(budget);
             let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
             let mut packed = Vec::new();
+            let mut scales = 0;
             for operation in operations(&module) {
+                if operation.name().as_str() == Ok("nvvm.tcgen05.cp") {
+                    let issuer = operation.parent_operation().unwrap().unwrap();
+                    let parent = issuer.parent_operation().unwrap().unwrap();
+                    if parent.name().as_str() == Ok("gpu.launch") {
+                        scales += 1;
+                    }
+                }
                 if operation.name().as_str() == Ok("vector.store")
                     && is_shared(operation.operand_value(1).unwrap())
                     && producer(operation.operand_value(0).unwrap()).name().as_str() == Ok("arith.xori")
@@ -2993,6 +3082,7 @@ mod tests {
                 }
             }
             assert_eq!(packed.len(), expected);
+            assert_eq!(scales, expected);
             if expected == 2 {
                 assert_ne!(packed[0], packed[1]);
             }

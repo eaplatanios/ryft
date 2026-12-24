@@ -3,16 +3,16 @@
 //! An eligible loop has a known counter range or a runtime limit that can only shorten that range. Each tile normally
 //! comes from a read-only parameter and fits its mapped window or needs a whole tile of padding. A product pipeline
 //! can also replace a tile in place when the iterations access disjoint windows. The compiler reconstructs element
-//! starts from the future counter, unchanged inputs and read-only index tables. The original ordered checks stay
-//! in place.
+//! starts from the future counter, unchanged inputs and read-only index tables. A product pipeline can eliminate
+//! checked scalar conversions only when the full input range is valid.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayType, Atom, AtomId,
-    ComparisonDirection, Concretizable, DataType, DimensionOperation, Instruction, InstructionId, RegionRef, Typed,
-    ValueId,
+    ComparisonDirection, Concretizable, DataType, DimensionOperation, EffectClass, Instruction, InstructionId,
+    Operation, RegionRef, Typed, ValueId,
 };
 use ryft_kernels::{
     BoundaryPolicy, KernelDefinition, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel,
@@ -113,6 +113,11 @@ impl Pipeline {
         self.bulk_bytes.filter(|&bytes| bytes > 16 * threads as usize && bytes < 1 << 20)
     }
 
+    /// Whether any tile has no legal row-wise transfer if the transaction barriers do not fit.
+    pub(super) fn requires_bulk(&self) -> bool {
+        self.loads.iter().any(|load| load.width.is_none())
+    }
+
     /// Returns the maximum transaction size, excluding any locally written metadata.
     pub(super) fn total_bytes(&self) -> usize {
         self.bulk_bytes.unwrap()
@@ -177,8 +182,8 @@ pub(super) struct PipelineLoad {
     /// Elements per output channel in a partitioned copy, or zero for a complete tile.
     channel_stride: usize,
 
-    /// Consecutive elements moved by each asynchronous transfer.
-    width: usize,
+    /// Consecutive elements per row-wise transfer, absent for a tile requiring a bulk transfer.
+    width: Option<usize>,
 
     /// First element along each axis, relative to the source window.
     starts: Vec<Start>,
@@ -208,9 +213,9 @@ impl PipelineLoad {
         &self.tile
     }
 
-    /// Returns the number of elements to copy per transfer.
+    /// Returns the number of elements to copy per ordinary transfer.
     pub(super) fn width(&self) -> usize {
-        self.width
+        self.width.unwrap()
     }
 
     /// Returns the size of one slot. Admission checks the size of the full ring before selecting bulk copies.
@@ -265,9 +270,17 @@ pub(super) fn plan_loop<Extension: KernelExtension>(
     bounds: (usize, Range<usize>, Option<usize>),
     requested: usize,
     captures: &[Option<Start>],
+    bulk_threads: Option<u32>,
     decisions: &mut HashMap<InstructionId, LoopLoad>,
 ) -> Option<Pipeline> {
-    plan_copies(kernel, id, bounds, requested, captures, CopySchedule::Ordinary(decisions))
+    let mut plan = |narrow| {
+        plan_copies(kernel, id, bounds.clone(), requested, captures, CopySchedule::Ordinary { decisions, narrow })
+    };
+    let pipeline = plan(bulk_threads.is_some())?;
+    if pipeline.requires_bulk() && pipeline.bulk_bytes(bulk_threads?).is_none() {
+        return plan(false);
+    }
+    Some(pipeline)
 }
 
 /// A product pipeline must supply every tile in the body from a single contiguous ring. Its producer can fill wholly
@@ -292,6 +305,7 @@ fn plan_copies<Extension: KernelExtension>(
 ) -> Option<Pipeline> {
     let program = kernel.definition().body();
     let product = matches!(schedule, CopySchedule::Product);
+    let narrow = matches!(schedule, CopySchedule::Ordinary { narrow: true, .. });
     if product && id.region() != program.entry() {
         return None;
     }
@@ -361,6 +375,17 @@ fn plan_copies<Extension: KernelExtension>(
     let mut stores = Vec::<PipelineStore>::new();
     for (index, current) in body.instructions().iter().enumerate() {
         let inputs = current.inputs();
+
+        // A product pipeline replaces the entire body. Only a checked scalar conversion whose full input
+        // range is proven by `start` can lose its assertion when the copy issuer reconstructs the index.
+        if product && current.operation().effects().classes().contains(EffectClass::OrderedAssertion) {
+            if !matches!(current.operation(), KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(_))) {
+                return None;
+            }
+            starts[current.outputs()[0].index()] = Some(start(body, current, &starts, &comparisons)?);
+            continue;
+        }
+
         if product && let KernelOperation::TileStore(store) = current.operation() {
             let block = store.block_shape();
             let source = body.input_ids().iter().position(|input| *input == inputs[0])?;
@@ -449,7 +474,7 @@ fn plan_copies<Extension: KernelExtension>(
         let instruction = InstructionId::new(body.id(), index);
         let tile = body.atoms()[output.index()].r#type().as_array_type().unwrap().clone();
         let mut fallback = |reason| {
-            if let CopySchedule::Ordinary(decisions) = &mut schedule
+            if let CopySchedule::Ordinary { decisions, .. } = &mut schedule
                 && tile.data_type().bit_width() == 8
             {
                 decisions.insert(instruction, LoopLoad::Fallback(reason));
@@ -536,7 +561,7 @@ fn plan_copies<Extension: KernelExtension>(
 
         // Each ordinary transfer stays within one row, including for packed elements and scale bytes.
         let bytes = match tile.data_type() {
-            DataType::U8 | DataType::F8E4M3FN | DataType::F8E8M0FNU if !product => 1,
+            DataType::U8 | DataType::F8E4M3FN | DataType::F8E8M0FNU => 1,
             DataType::BF16 | DataType::F16 => 2,
             DataType::I32 | DataType::U32 | DataType::F32 => 4,
             DataType::I64 | DataType::U64 | DataType::F64 => 8,
@@ -556,22 +581,23 @@ fn plan_copies<Extension: KernelExtension>(
             .all(|elements| elements.is_multiple_of(width))
         };
 
-        let Some(width) = [16, 8, 4]
+        let width = [16, 8, 4]
             .into_iter()
             .filter(|&size| size >= bytes)
             .map(|size| size / bytes)
-            .find(|&width| aligned(last, width))
-        else {
-            fallback("tile rows are not aligned for a 4-byte copy");
-            continue;
-        };
+            .find(|&width| aligned(last, width));
 
         // A bulk transfer can span narrow rows. After the first non-singleton axis the tile must cover every
         // physical dimension. Requiring whole tiles along that axis also aligns each leading stride.
         let first = block.iter().position(|&extent| extent > 1).unwrap_or(last);
         let contiguous = block[first + 1..] == shape.dimensions()[first + 1..];
         let size = block.iter().try_fold(bytes, |size, &extent| size.checked_mul(extent))?;
-        let bulk = contiguous && (width * bytes == 16 || (size.is_multiple_of(16) && aligned(first, block[first])));
+        let bulk =
+            contiguous && (width == Some(16 / bytes) || (size.is_multiple_of(16) && aligned(first, block[first])));
+        if width.is_none() && !(bulk && (narrow || product && bytes == 1)) {
+            fallback("tile rows are not aligned for a 4-byte copy");
+            continue;
+        }
 
         let padding = if padded {
             let input = ValueId::new(body.id(), inputs[block.len() + 1]);
@@ -932,7 +958,7 @@ impl<'c, 't> Lowering<'c, 't> {
 /// How the loop handles a load that cannot run ahead.
 enum CopySchedule<'a> {
     /// Keep the load in its own iteration and report the reason.
-    Ordinary(&'a mut HashMap<InstructionId, LoopLoad>),
+    Ordinary { decisions: &'a mut HashMap<InstructionId, LoopLoad>, narrow: bool },
 
     /// Require one contiguous ring for all product inputs.
     Product,
@@ -1212,7 +1238,10 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Add, Compare, Mul, ReferenceRead, Reshape, bf16};
+    use ryft_core::{
+        Add, Compare, Context as CoreContext, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, Mul,
+        ReferenceRead, Reshape, bf16,
+    };
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelInstructionLocation,
         KernelParameter, KernelSchedule, KernelSetting, ParameterWindow,
@@ -1232,7 +1261,7 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
         let id = loop_id(definition);
-        plan_loop(&kernel, id, kernel.loop_bounds(id)?, 4, &capture_starts(entry, None), &mut HashMap::new())
+        plan_loop(&kernel, id, kernel.loop_bounds(id)?, 4, &capture_starts(entry, None), Some(32), &mut HashMap::new())
     }
 
     #[test]
@@ -1316,7 +1345,7 @@ mod tests {
             .unwrap();
         let starts = capture_starts(entry.with_id(id.region()).unwrap(), None);
         let pipeline =
-            plan_loop(&kernel, id, kernel.loop_bounds(id).unwrap(), 4, &starts, &mut HashMap::new()).unwrap();
+            plan_loop(&kernel, id, kernel.loop_bounds(id).unwrap(), 4, &starts, Some(32), &mut HashMap::new()).unwrap();
         assert_eq!(pipeline.loads().len(), 1);
         assert_eq!(pipeline.loads()[0].source(), 2);
     }
@@ -1544,6 +1573,7 @@ mod tests {
             ArrayType::new_static(DataType::F8E4M3FN, [96, 5]),
             ArrayType::new_static(DataType::F8E8M0FNU, [95, 4]),
             ArrayType::new_static(DataType::F8E8M0FNU, [3, 129, 4]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [3, 256, 1]),
         ]
         .into_iter()
         .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
@@ -1558,14 +1588,17 @@ mod tests {
                 body.tile_load(&state[0], [32, 16], &indices, Some(0u8))?;
                 body.tile_load(&state[1], [32, 4], &indices, Some(1u8))?;
                 body.tile_load(&state[2], [32, 4], &indices, Some(1u8))?;
-                body.tile_load(&state[3], [1, 128, 4], &[index.clone(), zero.clone(), zero], Some(1u8))?;
+                let indices = [index.clone(), zero.clone(), zero];
+                body.tile_load(&state[3], [1, 128, 4], &indices, Some(1u8))?;
+                body.tile_load(&state[4], [1, 256, 1], &indices, Some(1u8))?;
                 Ok(state)
             })?;
             Ok(())
         })
         .unwrap();
 
-        // The fourth source has complete rows, but its 516-byte stride can misalign the next bulk transfer.
+        // The fourth source's 516-byte stride precludes bulk transfers for the group. Only the first and
+        // fourth tiles have complete rows wide enough for ordinary copies.
         let pipeline = plan(&definition).unwrap();
         assert_eq!(pipeline.loads().iter().map(PipelineLoad::width).collect::<Vec<_>>(), [16, 4]);
         assert_eq!(pipeline.bulk_bytes(32), None);
@@ -1695,6 +1728,81 @@ mod tests {
         assert_eq!(plan.load_offset(direct.output()), Some(32));
         assert_eq!(plan.total_bytes(), 64);
         assert_eq!(plan.slot_bytes(), 80);
+    }
+
+    #[test]
+    fn test_plan_product_loop_checked_conversion() {
+        let pipeline = |lower, upper| {
+            let bounds = DimensionBounds::new(lower, Some(upper)).unwrap();
+            let source = ArrayType::new_static(DataType::F32, [3, 32]);
+            let parameter = KernelParameter::whole_array(source, KernelParameterAccess::ReadOnly).unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                context.for_loop(0..3, None, references.clone(), |index, state| {
+                    let body = index.context();
+                    let indices = [index.clone(), body.scalar::<i64>(0)?];
+                    body.tile_load(&state[0], [1, 32], &indices, Some(0f32))?;
+                    let dimension = DimensionVariable::new("position", bounds);
+                    body.bind(
+                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(dimension.into())),
+                        vec![],
+                        std::slice::from_ref(&index),
+                    )?;
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region_ref();
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None))
+        };
+
+        // The conversion is observable even though no tile uses its result.
+        assert!(pipeline(0, 3).is_some());
+        assert!(pipeline(1, 3).is_none());
+        assert!(pipeline(0, 2).is_none());
+    }
+
+    #[test]
+    fn test_plan_product_loop_byte_tiles() {
+        let pipeline = |rows, columns| {
+            let parameters = [
+                ArrayType::new_static(DataType::U32, [2]),
+                ArrayType::new_static(DataType::U8, [512, 16]),
+                ArrayType::new_static(DataType::F8E4M3FN, [512, 1]),
+                ArrayType::new_static(DataType::F8E8M0FNU, [rows, columns]),
+            ]
+            .into_iter()
+            .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
+            .collect();
+            let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                context.for_loop(0..2, None, references.clone(), |index, state| {
+                    let body = index.context();
+                    let row = body.tile_load(&state[0], [1], std::slice::from_ref(&index), Some(0u8))?.reshape([])?;
+                    let indices = [row, body.scalar::<u32>(0)?];
+                    body.tile_load(&state[1], [256, 16], &indices, Some(1u8))?;
+                    body.tile_load(&state[2], [256, 1], &indices, Some(1u8))?;
+                    body.tile_load(&state[3], [256, 1], &indices, Some(1u8))?;
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region_ref();
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None))
+        };
+
+        // Narrow rows must cover a complete contiguous tile. Invalid indices fill each tile with its encoding of one.
+        assert!(pipeline(511, 1).is_none());
+        assert!(pipeline(512, 2).is_none());
+        let plan = pipeline(512, 1).unwrap();
+        assert_eq!(plan.total_bytes(), 256 * 18);
+        assert_eq!(plan.loads().iter().map(|load| load.padding).collect::<Vec<_>>(), [Some(1), Some(0x38), Some(0x7f)]);
     }
 
     #[test]

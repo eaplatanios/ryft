@@ -75,10 +75,12 @@ pub mod tmem;
 pub mod validation;
 
 mod epilogue;
+mod packing;
 mod pipeline;
 mod placement;
 mod products;
 mod rows;
+mod scaled;
 mod tiles;
 
 pub(super) use module::serialize;
@@ -562,6 +564,9 @@ enum Participants {
     /// The threads computing array elements and transferring tensor memory rows.
     Compute,
 
+    /// The warp that stages block-scaled operands around the matrix issuer.
+    TensorWarp,
+
     /// The thread responsible for products and their completion in the first block.
     TensorIssuer,
 
@@ -784,7 +789,13 @@ impl<'c, 't> Lowering<'c, 't> {
     where
         F: FnOnce(&mut Self, &mut DetachedBlock<'c, 't>) -> Result<(), Error>,
     {
+        let mut thread = self.thread;
         let (limit, comparison) = match participants {
+            Participants::TensorWarp => {
+                let width = self.index(block, 32)?;
+                thread = append(block, arith::divui(thread, width, self.location)?)?;
+                (tensor_issuer(SPECIALIZED_THREADS) as usize / 32, arith::IntegerComparisonPredicate::Equal)
+            }
             Participants::Compute if !self.specialized => return function(self, block),
             Participants::Compute => (128, arith::IntegerComparisonPredicate::UnsignedLessThan),
             Participants::TensorIssuer if self.specialized => {
@@ -796,8 +807,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 (1, arith::IntegerComparisonPredicate::UnsignedLessThan)
             }
         };
+
         let limit = self.index(block, limit)?;
-        let predicate = append(block, arith::cmpi(self.thread, limit, comparison, self.location)?)?;
+        let predicate = append(block, arith::cmpi(thread, limit, comparison, self.location)?)?;
         let predicate = if let Some(rank) = self.cluster_rank
             && matches!(participants, Participants::ClusterLeader | Participants::TensorIssuer)
         {
@@ -808,10 +820,12 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             predicate
         };
+
         let mut body = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
         function(self, &mut body)?;
         body.append_operation(scf::r#yield(&[], self.location)?)?;
         block.append_operation(scf::r#if(predicate, &[], body.try_into()?, None, self.location)?)?;
+
         Ok(())
     }
 

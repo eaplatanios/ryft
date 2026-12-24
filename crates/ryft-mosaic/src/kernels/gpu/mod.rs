@@ -124,7 +124,13 @@
 //! The matrix warp can start the next iteration's projections in a separate set of columns. The report marks
 //! `product_pipeline` as applied when it selects this schedule. The copy warp can fill wholly out-of-bounds tiles with
 //! padding. A single product can also consume staged rows or produce rows for a reduction or a complete tile store.
-//! Partial tiles, ordered checks and dependencies between rows require ordinary lowering.
+//! Partial tiles, unproven ordered checks and dependencies between rows require ordinary lowering.
+//!
+//! With two stages, block-scaled projections can keep their invariant matrices in shared memory and their scales
+//! in tensor memory. Each projection can use either `MXFP8` or packed `NVFP4`. The matrix warp packs the changing
+//! inputs in alternating slots. The computation warps can carry row statistics or quantize each transformed row
+//! directly into the left input of an `MXFP8` product with an `F32` sum. The compiler requires the complete sum,
+//! both slots and all scale groups to fit before selecting this schedule.
 //!
 //! A zero-initialized sum can also span several blocks when its full width exceeds the shared memory budget. Each block
 //! computes independent channels of the same logical program, including the original loop limits and checks. The
@@ -1023,11 +1029,13 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/mma.rs"),
     include_str!("lowering/module.rs"),
     include_str!("lowering/nvfp4.rs"),
+    include_str!("lowering/packing.rs"),
     include_str!("lowering/pipeline.rs"),
     include_str!("lowering/placement.rs"),
     include_str!("lowering/products.rs"),
     include_str!("lowering/quantization.rs"),
     include_str!("lowering/rows.rs"),
+    include_str!("lowering/scaled.rs"),
     include_str!("lowering/tiles.rs"),
     include_str!("lowering/tmem.rs"),
     include_str!("lowering/validation.rs"),

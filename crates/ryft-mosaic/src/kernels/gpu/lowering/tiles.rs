@@ -1,8 +1,8 @@
-//! Direct tensor core reads of tiles stored as contiguous cells of 8 rows by 8 columns.
+//! Direct tensor core reads of contiguous cells with eight rows of 16 bytes each.
 //!
-//! Cells along the first matrix axis occupy consecutive addresses. The matrix descriptor can read this layout in either
-//! orientation, so the compiler can keep the original shared copy and omit the intervening reshapes, transposes and
-//! operand packing. Other consumers still need their ordinary array layout.
+//! Ordinary products can read 8 by 8 cells in either orientation. Block-scaled products can read an `MXFP8`
+//! operand in 8 by 16 cells with the contraction varying fastest. In either case, the matrix descriptor
+//! addresses the original shared copy. Other consumers still need their ordinary array layout.
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, RegionRef,
@@ -22,8 +22,8 @@ pub(super) struct TileLayout {
     /// Physical shared copy before the shape changes.
     source: ValueId,
 
-    /// Matrix rows before the optional final transpose.
-    rows: usize,
+    /// Strides between cells along the output and contracting axes, in 16-byte units.
+    strides: [usize; 2],
 
     /// Logical size of the contracting axis.
     contraction: usize,
@@ -60,19 +60,14 @@ impl TileLayout {
 
     /// Encodes the two cell strides and version one with no swizzle. The caller supplies the shared address.
     pub(super) fn descriptor(self) -> u64 {
-        let (columns, contraction) = self.strides();
+        let [columns, contraction] = self.strides;
         (1 << 46) | ((columns as u64) << 32) | ((contraction as u64) << 16)
     }
 
-    /// Returns the address increment in 16-byte units for an issue contracting two cells of eight elements each.
+    /// Returns the address increment in 16-byte units for an issue contracting two cells.
     pub(super) fn offset(self, group: usize) -> usize {
-        let (columns, contraction) = self.strides();
+        let [columns, contraction] = self.strides;
         self.column_offset / 8 * columns + group * 2 * contraction
-    }
-
-    /// A cell spans eight 16-byte units. Moving to the next group of columns skips one cell per eight matrix rows.
-    fn strides(self) -> (usize, usize) {
-        if self.contiguous_columns { (self.rows, 8) } else { (8, self.rows) }
     }
 }
 
@@ -153,14 +148,36 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
         let Some(load) = producers[source.index()] else { continue };
         let KernelOperation::TileLoad(load) = load.operation() else { continue };
 
-        // The transpose moves the group of eight columns between the row and column axes of each cell. Check the matrix
-        // shape as well as the element count because a reshape could otherwise change either cell stride.
+        // Check the matrix shape as well as the element count because a reshape could change either cell stride.
         let matrix_type = region.atoms()[restored.index()].r#type();
         let array = matrix_type.as_array_type().unwrap();
         let Some(shape) = array.static_shape() else { continue };
         let &[rows, columns] = shape.dimensions() else { continue };
         let cell_type = region.atoms()[cells.index()].r#type();
         let Some(shape) = cell_type.as_array_type().unwrap().static_shape() else { continue };
+
+        // A block-scaled product can use the raw copy only in the pipeline. Its ordinary path still packs
+        // the restored matrix. Consecutive FP8 cells span sixteen elements along the contracting axis.
+        if array.data_type() == DataType::F8E4M3FN {
+            if restored != right
+                && rows.is_multiple_of(8)
+                && columns.is_multiple_of(16)
+                && columns / 2 <= MAX_DESCRIPTOR_STRIDE
+                && shape.dimensions() == [rows / 8, columns / 16, 8, 16]
+                && transpose.permutation().normalize(4).is_ok_and(|axes| axes == [0, 2, 1, 3])
+            {
+                let layout = TileLayout {
+                    source: ValueId::new(region.id(), source),
+                    strides: [columns / 2, 8],
+                    contraction: columns,
+                    contiguous_columns: false,
+                    column_offset: 0,
+                };
+                matrix.shared_tiles.insert(id, layout);
+            }
+            continue;
+        }
+
         if !matches!(array.data_type(), DataType::BF16 | DataType::F16)
             || load.block_shape().split_last().is_none_or(|(_, leading)| leading.iter().any(|&size| size != 1))
             || rows > MAX_DESCRIPTOR_STRIDE
@@ -175,7 +192,7 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
         let contiguous_columns = right == restored;
         let layout = TileLayout {
             source: ValueId::new(region.id(), source),
-            rows,
+            strides: if contiguous_columns { [rows, 8] } else { [8, rows] },
             contraction: if contiguous_columns { rows } else { columns },
             contiguous_columns,
             column_offset: 0,
@@ -194,6 +211,7 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
         if matrix.transports.values().any(|&owner| owner == id) {
             continue;
         }
+
         matrix.tiles.insert(id, layout);
 
         // Only the original load needs a physical slot, even if the ordinary scalar path would defer its read.

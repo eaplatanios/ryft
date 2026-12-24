@@ -6,6 +6,7 @@
 //! windows can bypass masking. Matrix stores retain the parameter's row stride. A reshape can cross row boundaries
 //! only when the entire output tile occupies one aligned, contiguous interval.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -263,8 +264,11 @@ pub(super) struct Epilogue {
     /// Position of the row scalar that divides the sum before conversion, if normalization is required.
     divisor: Option<usize>,
 
-    /// Destination reference and position in the final row state for each additional store. The counter comes last in
-    /// the state, after the row scalars.
+    /// Numerator and denominator positions for each row division, in order. The quotients follow the final
+    /// loop state so that a store can still read either input.
+    quotients: Vec<[usize; 2]>,
+
+    /// Destination reference and position in the final row state or its quotients for each additional store.
     statistics: Vec<(AtomId, usize)>,
 }
 
@@ -291,6 +295,7 @@ impl Epilogue {
         let mut converted = false;
         let mut reshaped_width = None;
         let mut output = None;
+        let mut quotients = Vec::new();
         let mut statistics = Vec::new();
         let mut destinations = HashSet::new();
         for instruction in &instructions[last + 1..] {
@@ -307,6 +312,21 @@ impl Epilogue {
                     }
                     divisor = Some(positions[inputs[1].index()]?);
                     value = Some(instruction.outputs()[0]);
+                }
+                ArrayIrOperation::Array(ArrayOperation::Div(_)) if !matrix => {
+                    // Broadcasting different row shapes can produce a matrix instead of one quotient per lane.
+                    let numerator = entry.atoms()[inputs[0].index()].r#type();
+                    let array = numerator.as_array_type().ok()?;
+                    if numerator != entry.atoms()[inputs[1].index()].r#type()
+                        || array.data_type() != DataType::F32
+                        || !matches!(array.static_shape()?.dimensions(), [128] | [128, 1])
+                    {
+                        return None;
+                    }
+
+                    let sources = [positions[inputs[0].index()]?, positions[inputs[1].index()]?];
+                    positions[instruction.outputs()[0].index()] = Some(rows.len() + quotients.len());
+                    quotients.push(sources);
                 }
                 ArrayIrOperation::Array(ArrayOperation::ConvertElementType(conversion))
                     if matrix && !converted && !conversion.bitcast() =>
@@ -348,7 +368,15 @@ impl Epilogue {
         if output.is_some() != sum.is_some() {
             return None;
         }
-        Some(Self { instructions: last + 1..instructions.len(), output, reshaped_width, divisor, statistics })
+
+        Some(Self {
+            instructions: last + 1..instructions.len(),
+            output,
+            reshaped_width,
+            divisor,
+            quotients,
+            statistics,
+        })
     }
 
     /// Returns the entry instructions replaced by the final stores.
@@ -490,6 +518,14 @@ impl<'c, 't> Lowering<'c, 't> {
         rows: &[KernelValue<'c, 't>],
         values: &[Option<Lowered<'c, 't>>],
     ) -> Result<(), Error> {
+        let mut rows = Cow::Borrowed(rows);
+        let division = ArrayOperation::Div(DivOperation::new());
+        for &[numerator, denominator] in &outputs.quotients {
+            let inputs = [rows[numerator], rows[denominator]];
+            let quotient = self.scalar(block, &division, DataType::F32, DataType::F32, &inputs)?;
+            rows.to_mut().push(quotient);
+        }
+
         if let Some(output) = outputs.output {
             let window = values[output.index()].as_ref().unwrap().reference();
             let (channels, stride) = match outputs.reshaped_width {
@@ -507,8 +543,7 @@ impl<'c, 't> Lowering<'c, 't> {
             for column in (0..channels).step_by(width) {
                 let mut row = self.tmem_load_vector(block, lane, first_column + column, width)?;
                 if let Some(divisor) = divisor {
-                    let operation = ArrayOperation::Div(DivOperation::new());
-                    row = self.scalar(block, &operation, DataType::F32, DataType::F32, &[row, divisor])?;
+                    row = self.scalar(block, &division, DataType::F32, DataType::F32, &[row, divisor])?;
                 }
                 let packed = self.tmem_pack_vector(block, row, data_type, columns)?;
                 let offset = self.index(block, column)?;
@@ -555,6 +590,24 @@ fn complete_parameter<'a, Extension: KernelExtension>(
     reference: AtomId,
     access: KernelParameterAccess,
 ) -> Option<&'a KernelParameter> {
+    let parameter = parameter_window(kernel, reference, access)?;
+    let array = parameter.r#type();
+    if let [128, width] = parameter.mapping().block_shape()
+        && *width > 1
+        && !(array.static_shape()?.dimensions()[1] * array.data_type().bit_width()).is_multiple_of(128)
+    {
+        return None;
+    }
+
+    Some(parameter)
+}
+
+/// Returns a complete window of a direct parameter with the required access.
+pub(super) fn parameter_window<'a, Extension: KernelExtension>(
+    kernel: &'a VerifiedKernel<'_, Extension>,
+    reference: AtomId,
+    access: KernelParameterAccess,
+) -> Option<&'a KernelParameter> {
     let definition = kernel.definition();
     let index = definition.body().input_ids().iter().position(|&input| input == reference)?;
     let parameter = definition.operation().parameters().get(index)?;
@@ -562,13 +615,6 @@ fn complete_parameter<'a, Extension: KernelExtension>(
     let array = parameter.r#type();
     let shape = array.static_shape()?;
     if parameter.access() != access || !mapping.has_complete_tiles(definition.operation().grid(), shape.dimensions()) {
-        return None;
-    }
-
-    if let [128, width] = mapping.block_shape()
-        && *width > 1
-        && !(shape.dimensions()[1] * array.data_type().bit_width()).is_multiple_of(128)
-    {
         return None;
     }
 
@@ -656,6 +702,36 @@ mod tests {
 
         // A result needed outside the schedule cannot be silently dropped.
         assert!(Epilogue::new(&kernel, Some(sum), &[divisor]).is_none());
+    }
+
+    #[test]
+    fn test_epilogue_new_normalized_rows() {
+        /// Stores the divisor separately before using it to normalize the other row value.
+        #[kernel(crate = "ryft_kernels")]
+        fn normalize(
+            #[output(data_type = F32, shape = [1, 128])] scales: &mut Array,
+            #[output(data_type = F32, shape = [1, 128])] normalized: &mut Array,
+        ) {
+            let mut total = zeros::<f32>([128, 1]);
+            let mut scale = zeros::<f32>([128, 1]);
+            for _index in 0..2 {
+                total += 1.0;
+                scale += 2.0;
+            }
+
+            scales.store(scale.reshape([1, 128]));
+            normalized.store((total / scale).reshape([1, 128]));
+        }
+
+        let definition = normalize::definition().unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region();
+        let [.., division, _, _] = entry.instructions() else { unreachable!() };
+        let [total, scale] = *division.inputs() else { unreachable!() };
+        let outputs = Epilogue::new(&kernel, None, &[total, scale]).unwrap();
+        assert_eq!(outputs.quotients, [[0, 1]]);
+        assert_eq!(outputs.statistics, [(entry.input_ids()[0], 1), (entry.input_ids()[1], 2)]);
+        assert!(Epilogue::new(&kernel, None, &[scale]).is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! Explicit allocations keep their identities.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayReferenceTransform, ArraySliceAxis,
@@ -27,6 +27,8 @@ use crate::kernels::gpu::lowering::{
     arrays, shape, tmem,
 };
 use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::quantization::QuantizationOperation;
+use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Mma, Options, Target};
 
 /// One logical matrix product. Each issue computes a contiguous interval of output channels.
@@ -251,6 +253,9 @@ struct Scales {
     /// Positions of invariant scale arrays in the loop inputs. These copies precede the loop.
     invariant: [Option<usize>; 2],
 
+    /// First column of the left scales. Changing scales share the leading columns.
+    first_column: usize,
+
     /// A left input that can be packed before the loop.
     packed: Option<PackedInput>,
 }
@@ -282,9 +287,8 @@ struct Accumulator {
 }
 
 /// Up to two projections and a dependent update sharing one tensor memory allocation. The sum starts at column zero,
-/// followed by two alternating slots and the packed invariant input. Each slot can hold a second projection alongside
-/// the first, or the converted rows. Without a projection, the rows come from staged inputs. Without an update, the
-/// loop only stores tiles.
+/// followed by two alternating slots and either a packed invariant input or block scales. Without a projection, the
+/// rows come from staged inputs. Without an update, the loop stores tiles or carries row values.
 #[derive(Copy, Clone)]
 pub(super) struct Pair {
     /// Instruction that writes the first tile in a slot.
@@ -302,10 +306,10 @@ pub(super) struct Pair {
     /// Exclusive carry updated by the final product, including any row scale.
     sum: Option<Accumulator>,
 
-    /// Element type shared by all matrix inputs.
+    /// Element type of the first product's inputs. Block-scaled products can use different formats.
     data_type: DataType,
 
-    /// Number of elements contracted by each projection, or zero without one.
+    /// Contraction extent of the first projection in stored elements, or zero without one.
     contraction: usize,
 
     /// Number of columns in each intermediate tile before packing, also the update's contraction extent.
@@ -336,7 +340,7 @@ impl Pair {
         self.first.or(self.update).unwrap()
     }
 
-    /// Returns the loop input position of the invariant matrix held in tensor memory.
+    /// Returns the loop input position of the first projection's invariant matrix.
     pub(super) fn input(&self) -> Option<usize> {
         self.input
     }
@@ -356,12 +360,17 @@ impl Pair {
         self.sum?.scale
     }
 
-    /// Returns the element type of the matrix inputs.
+    /// Returns whether the products use native block scales.
+    pub(super) fn scaled(&self) -> bool {
+        matches!(self.data_type, DataType::F8E4M3FN | DataType::U8)
+    }
+
+    /// Returns the element type of the first product's inputs.
     pub(super) fn data_type(&self) -> DataType {
         self.data_type
     }
 
-    /// Returns the number of elements in each row of the invariant input.
+    /// Returns the number of stored elements in each row of the first invariant input.
     pub(super) fn contraction(&self) -> usize {
         self.contraction
     }
@@ -394,14 +403,19 @@ impl Pair {
         self.channels + slot * self.stride()
     }
 
-    /// Returns the first column of the invariant input.
+    /// Returns the first column after the alternating slots, reserved for the invariant input or block scales.
     pub(super) fn invariant(&self) -> usize {
         self.channels + 2 * self.stride()
     }
 
-    /// Returns the native allocation width. Two input elements fit in each column.
+    /// Block-scaled products reserve 128 columns for scales. Ordinary products pack two input elements per column.
+    pub(super) fn invariant_columns(&self) -> usize {
+        if self.scaled() { 128 } else { self.contraction / 2 }
+    }
+
+    /// Returns the width of the enclosing tensor memory allocation.
     pub(super) fn columns(&self) -> usize {
-        (self.invariant() + self.contraction / 2).next_power_of_two()
+        (self.invariant() + self.invariant_columns()).next_power_of_two()
     }
 }
 
@@ -422,6 +436,9 @@ pub(super) struct Placement {
 
     /// Column counts for the accumulator, packed input and both scale allocations. Zero means absent.
     columns: [usize; 4],
+
+    /// Additional left scale intervals that replay must track independently of the leading columns.
+    scale_offsets: BTreeSet<usize>,
 
     /// Alternative widths that keep the largest possible left-hand side input out of shared memory.
     fallback: Option<[usize; 2]>,
@@ -594,7 +611,7 @@ impl Placement {
             Product {
                 data_type: inputs[0].data_type(),
                 contraction: left[1],
-                scales: Some(Scales { rows, blocks, invariant: [None; 2], packed: None }),
+                scales: Some(Scales { rows, blocks, invariant: [None; 2], first_column: 0, packed: None }),
                 channels,
                 width: channels.min(256),
                 tensor_input: false,
@@ -603,6 +620,7 @@ impl Placement {
                 resident_input: None,
             },
         );
+
         Ok(())
     }
 
@@ -715,10 +733,15 @@ impl Placement {
             let rows = self.products.values().find_map(|product| product.scales).map_or(128, |scales| scales.rows);
             storage.insert(slot(0), ArrayType::new_static(DataType::F32, [rows, result]));
         }
+
         if self.scaled_sum.is_some() {
             storage.insert(slot(1), ArrayType::new_static(DataType::F32, [128, input]));
         } else if input != 0 {
             storage.insert(slot(1), ArrayType::new_static(DataType::U16, [128, input * 2]));
+        }
+
+        for &column in &self.scale_offsets {
+            storage.insert(scale_slot(column), ArrayType::scalar(DataType::U32));
         }
     }
 
@@ -882,24 +905,7 @@ impl Placement {
                 })
                 .collect::<Vec<_>>();
 
-            // Only one pair of scale allocations is live. A second scaled product would replace the first pair.
-            // Likewise, every issue of a split product needs a different interval of right-hand side scales.
-            let mut scaled = products.iter().map(|&(id, _)| id).filter(|id| self.products[id].scales.is_some());
-            if let Some(id) = scaled.next()
-                && scaled.next().is_none()
-            {
-                let product = self.products.get_mut(&id).unwrap();
-                let scales = product.scales.as_mut().unwrap();
-                for (side, &input) in body.instructions()[id.index()].inputs()[2..].iter().enumerate() {
-                    if side == 0 || product.width == product.channels {
-                        scales.invariant[side] = body
-                            .input_ids()
-                            .iter()
-                            .position(|&atom| atom == input)
-                            .filter(|&position| body.output_ids()[position] == input);
-                    }
-                }
-            }
+            self.plan_scales(body, &products);
 
             let available = 512 - self.peak - self.columns[2] - self.columns[3];
             for &(id, _) in &products {
@@ -959,6 +965,59 @@ impl Placement {
         Ok(())
     }
 
+    /// Keep the left scales of invariant inputs in disjoint intervals. All varying inputs reuse the same leading
+    /// columns. Never grow the allocation or narrow a product to retain its scales.
+    fn plan_scales<Extension: KernelExtension>(
+        &mut self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        products: &[(InstructionId, AtomId)],
+    ) {
+        let invariant = |input| {
+            body.input_ids()
+                .iter()
+                .position(|&atom| atom == input)
+                .filter(|&position| body.output_ids()[position] == input)
+        };
+        let count = products.iter().filter(|(id, _)| self.products[id].scales.is_some()).count();
+        let mut retained = Vec::new();
+        let mut column = 0;
+        for &(id, _) in products {
+            let product = self.products.get_mut(&id).unwrap();
+            let Some(scales) = &mut product.scales else { continue };
+            let inputs = body.instructions()[id.index()].inputs();
+
+            // Each issue of a split product needs a different interval of right-hand side scales.
+            if count == 1 && product.width == product.channels {
+                scales.invariant[1] = invariant(inputs[3]);
+            }
+
+            // Another product can reuse the sign buffer. Only retain signed scales if the signs have
+            // already been folded into the packed input or no other scaled product can overwrite them.
+            let width = tmem::scale_width(scales.rows, scales.blocks);
+            if let Some(position) = invariant(inputs[2])
+                && (count == 1 || product.data_type != DataType::U8 || scales.packed.is_some())
+            {
+                retained.push((id, position, width));
+            } else {
+                column = column.max(width);
+            }
+        }
+
+        if column + retained.iter().map(|&(_, _, width)| width).sum::<usize>() > self.columns[2] {
+            return;
+        }
+
+        for (id, position, width) in retained {
+            let scales = self.products.get_mut(&id).unwrap().scales.as_mut().unwrap();
+            scales.invariant[0] = Some(position);
+            scales.first_column = column;
+            if column != 0 {
+                self.scale_offsets.insert(column);
+            }
+            column += width;
+        }
+    }
+
     /// Each 32-bit input column stores two elements. A lane transfers a full vector of 32 elements at a time.
     fn assign(&mut self, [result, input]: [usize; 2]) {
         let direct = self.direct_sum();
@@ -975,10 +1034,9 @@ impl Placement {
 }
 
 impl MatrixPlan {
-    /// Tries a single allocation for one or two projections and a dependent update, or for one product with staged or
-    /// stored rows, before narrowing any channels. All right-hand side inputs must admit direct reads from the copy
-    /// ring. The row planner checks the indexing of the intervening operations.
-    pub(super) fn pair<Extension: KernelExtension>(
+    /// Tries a single allocation for the loop's projections and optional update before narrowing any channels.
+    /// The pipeline checks the staged tiles and the row planner checks the intervening operations.
+    pub(super) fn pair<Extension: KernelExtension + Into<GpuOperation>>(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         id: InstructionId,
@@ -993,77 +1051,145 @@ impl MatrixPlan {
 
         let condition = program.region_ref(instruction.regions()[0]).ok()?;
         let body = program.region_ref(instruction.regions()[1]).ok()?;
-        // The pipeline replaces both regions. Only the tile stores have a corresponding write in the row code.
-        if !condition
-            .instructions()
-            .iter()
-            .chain(body.instructions().iter().filter(|instruction| !stores_tile(instruction.operation())))
-            .all(|instruction| read_only(instruction.operation()))
-        {
+        if !condition.instructions().iter().all(|instruction| read_only(instruction.operation())) {
             return None;
         }
 
-        let products = (0..body.instructions().len())
+        let mut products = (0..body.instructions().len())
             .map(|index| InstructionId::new(body.id(), index))
             .filter(|&id| self.placement.contains(id))
             .collect::<Vec<_>>();
-        if let &[only] = products.as_slice() {
-            return self.single(condition, body, only);
-        }
-
-        let (update, sum) = self.placement.loop_sum(condition, body)?;
-        let mut projections = products.into_iter().filter(|&id| id != update);
-        let first = projections.next()?;
-        let additional = projections.next();
-        if projections.next().is_some() {
-            return None;
-        }
-
+        let first = *products.first()?;
         let projection = &self.placement.products[&first];
-        let product = &self.placement.products[&update];
-        if product.scales.is_some()
-            || self.product_tile(update).is_none()
-            || projection.data_type != product.data_type
-            || !projection.contraction.is_multiple_of(32)
-            || !matches!(projection.channels, 32 | 64 | 128)
-            || product.contraction != projection.channels
-            || product.channels > 256
-        {
-            return None;
+        let scaled = projection.scales.is_some();
+
+        // The pipeline replaces the entire loop. Only the ordinary row code emits tile stores.
+        let mut encoding = None;
+        for instruction in body.instructions() {
+            match instruction.operation() {
+                KernelOperation::Extension(extension) if scaled => match extension.clone().into() {
+                    GpuOperation::BlockScaledMatmul => {}
+                    GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize) if encoding.is_none() => {
+                        encoding = Some(instruction);
+                    }
+                    _ => return None,
+                },
+                operation if read_only(operation) || !scaled && stores_tile(operation) => {}
+                _ => return None,
+            }
         }
+
+        let update = if !scaled {
+            if products.len() == 1 {
+                return self.single(condition, body, first);
+            }
+            Some(self.placement.loop_sum(condition, body)?)
+        } else if let Some(encoding) = encoding {
+            // The row code sends both encoded outputs directly to the update. Neither has ordinary array storage.
+            let update = self.placement.direct_sum()?;
+            let position = self.placement.scaled_sum()?.position;
+            let inputs = program.instruction(update).ok()?.inputs();
+            let coefficients = body.atoms()[encoding.inputs()[0].index()].r#type();
+            let uses = atom_use_counts(body);
+            if update.region() != body.id()
+                || encoding.outputs() != [inputs[0], inputs[2]]
+                || encoding.outputs().iter().any(|output| uses[output.index()] != 1)
+                || coefficients.as_array_type().ok()?.data_type() != DataType::F32
+            {
+                return None;
+            }
+
+            Some((update, Accumulator { input: body.input_ids()[position], position, scale: None }))
+        } else if self.placement.scaled_sum().is_none() {
+            None
+        } else {
+            return None;
+        };
+
+        let (update, sum) = update.unzip();
+        let channels = if let Some(update) = update {
+            let product = &self.placement.products[&update];
+            if products.pop()? != update
+                || product.contraction != projection.channels
+                || product.channels > 256
+                || !scaled && (self.product_tile(update).is_none() || product.data_type != projection.data_type)
+            {
+                return None;
+            }
+            product.channels
+        } else {
+            0
+        };
 
         // Each projection combines an invariant matrix with an independently staged tile. Their outputs occupy
         // adjacent ranges of equal width until the computation warps combine them into one converted tile.
         let invariant = |id: InstructionId| {
             let matrix = &self.placement.products[&id];
-            if id.index() >= update.index()
-                || matrix.scales.is_some()
-                || self.product_tile(id).is_none()
-                || matrix.data_type != projection.data_type
-                || matrix.contraction != projection.contraction
+            let inputs = body.instructions()[id.index()].inputs();
+            if matrix.scales.is_some() != scaled
+                || !matrix.contraction.is_multiple_of(32)
                 || matrix.channels != projection.channels
             {
                 return None;
             }
 
-            invariant_input(condition, body, body.instructions()[id.index()].inputs()[0])
+            if let Some(scales) = matrix.scales {
+                if tmem::scale_width(scales.rows, scales.blocks) > 16
+                    || matrix.contraction > 256
+                    || !matches!(matrix.channels, 32 | 64)
+                    || matrix.accumulator.is_some()
+                {
+                    return None;
+                }
+                invariant_input(condition, body, inputs[2])?;
+            } else if self.product_tile(id).is_none()
+                || matrix.data_type != projection.data_type
+                || matrix.contraction != projection.contraction
+                || !matches!(matrix.channels, 32 | 64 | 128)
+            {
+                return None;
+            }
+
+            invariant_input(condition, body, inputs[0])
         };
+
         let input = invariant(first)?;
-        let additional = match additional {
-            Some(id) => Some((id, invariant(id)?)),
-            None => None,
+        let additional = match products.as_slice() {
+            [_] => None,
+            &[_, id] => Some((id, invariant(id)?)),
+            _ => return None,
         };
+
+        let pair = Pair {
+            first: Some(first),
+            additional,
+            update,
+            input: Some(input),
+            sum,
+            data_type: projection.data_type,
+            contraction: projection.contraction,
+            width: projection.channels,
+            channels,
+        };
+
+        if pair.columns() > 512 {
+            return None;
+        }
+
+        let Some(update) = update else { return Some(pair) };
 
         // Track one bit per projection. Every projection must contribute to the update through the row operations,
         // including views and selections after conversion to the update's input type.
         let mut dependencies = vec![0u8; body.atoms().len()];
         dependencies[body.instructions()[first.index()].outputs()[0].index()] = 1;
+
         let required = if let Some((id, _)) = additional {
             dependencies[body.instructions()[id.index()].outputs()[0].index()] = 2;
             3
         } else {
             1
         };
+
         for operation in &body.instructions()[first.index() + 1..update.index()] {
             let inputs = match operation.operation() {
                 KernelOperation::Portable(ArrayIrOperation::Array(
@@ -1082,22 +1208,8 @@ impl MatrixPlan {
                 dependencies[output.index()] |= mask;
             }
         }
-        if dependencies[body.instructions()[update.index()].inputs()[0].index()] != required {
-            return None;
-        }
 
-        let pair = Pair {
-            first: Some(first),
-            additional,
-            update: Some(update),
-            input: Some(input),
-            sum: Some(sum),
-            data_type: projection.data_type,
-            contraction: projection.contraction,
-            width: projection.channels,
-            channels: product.channels,
-        };
-        (pair.columns() <= 512).then_some(pair)
+        (dependencies[body.instructions()[update.index()].inputs()[0].index()] == required).then_some(pair)
     }
 
     /// Lays out a loop with one product. It either adds rows computed from staged inputs to the sum or projects an
@@ -1206,6 +1318,13 @@ impl MatrixPlan {
 impl Plan {
     /// Describes the physical operands and the output width of each native multiplication.
     pub(crate) fn product_description(&self, id: InstructionId) -> String {
+        let product = &self.matrix.placement.products[&id];
+        let instruction = match (product.scales, product.data_type) {
+            (None, _) => "tcgen05",
+            (Some(_), DataType::U8) => "tcgen05.mma.kind::mxf4nvf4",
+            (Some(_), _) => "tcgen05.mma.kind::mxf8f6f4",
+        };
+
         if let Some(pair) = self.paired.as_ref().and_then(|pipeline| pipeline.pair(id)) {
             return if pair.first().is_none() {
                 format!(
@@ -1218,23 +1337,23 @@ impl Plan {
                     pair.invariant(),
                     pair.channels(),
                 )
-            } else if pair.update().is_none() {
-                format!(
-                    "tcgen05, stored rows, {} channels alternating between tensor memory columns {}..{} and {}..{}",
-                    pair.width(),
-                    pair.intermediate(0),
-                    pair.intermediate(1),
-                    pair.intermediate(1),
-                    pair.invariant(),
-                )
             } else if pair.update() == Some(id) {
-                format!("tcgen05, paired products, resident sum in tensor memory columns 0..{}", pair.channels())
+                format!("{instruction}, paired products, resident sum in tensor memory columns 0..{}", pair.channels())
             } else {
+                let rows = if pair.update().is_some() {
+                    "paired products"
+                } else if pair.scaled() {
+                    "row carries"
+                } else {
+                    "stored rows"
+                };
                 let offset = if pair.first() == Some(id) { 0 } else { pair.width() };
                 let first = pair.intermediate(0) + offset;
                 let second = pair.intermediate(1) + offset;
                 format!(
-                    "tcgen05, paired products, {} channels alternating between tensor memory columns {}..{} and {}..{}",
+                    "{}, {}, {} channels alternating between tensor memory columns {}..{} and {}..{}",
+                    instruction,
+                    rows,
                     pair.width(),
                     first,
                     first + pair.width(),
@@ -1244,15 +1363,9 @@ impl Plan {
             };
         }
 
-        let product = &self.matrix.placement.products[&id];
         let left = if product.tensor_input { "tensor" } else { "shared" };
         let channels = product.width;
         let count = product.channels / channels;
-        let instruction = match (product.scales, product.data_type) {
-            (None, _) => "tcgen05",
-            (Some(_), DataType::U8) => "tcgen05.mma.kind::mxf4nvf4",
-            (Some(_), _) => "tcgen05.mma.kind::mxf8f6f4",
-        };
         let mut description = format!("{instruction}, left in {left} memory, {count} × {channels} output channels");
 
         if let Some(sum) = self.matrix.placement.scaled_sum().filter(|sum| sum.product == id) {
@@ -1567,6 +1680,9 @@ pub(super) struct Products<'c, 't> {
     /// Physical result, optional packed left-hand side input and both sets of scales.
     slots: [Option<Tmem<'c, 't>>; 4],
 
+    /// Left scale views at nonzero offsets in the shared scale allocation.
+    scales: HashMap<usize, Tmem<'c, 't>>,
+
     /// Number of completion tokens emitted so far.
     issued: usize,
 }
@@ -1595,6 +1711,14 @@ impl<'c, 't> Lowering<'c, 't> {
         placement: &Placement,
     ) -> Result<(), Error> {
         self.current_instruction = placement.products.keys().min().copied();
+        // Each disjoint interval needs its own initialization and pending-reader checks in replay.
+        for &column in &placement.scale_offsets {
+            let event = SynchronizationEvent::AllocateTensorMemory { value: scale_slot(column) };
+            for thread in 0..32 {
+                self.record_synchronization(None, thread, event.clone())?;
+            }
+        }
+
         let mut order = [0, 1, 2, 3];
         order.sort_by_key(|&index| Reverse(placement.columns[index]));
         for index in order {
@@ -1605,7 +1729,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.products.slots[index] = Some(self.tmem_allocate(block, owner, width, address, None)?);
             }
         }
+
         self.current_instruction = None;
+
         Ok(())
     }
 
@@ -1656,7 +1782,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 for (side, position) in scales.invariant.into_iter().enumerate() {
                     if let Some(position) = position {
                         let source = self.matrix_reference(block, &carries[position])?;
-                        self.copy_product_scales(block, &source, side, transport)?;
+                        let column = if side == 0 { scales.first_column } else { 0 };
+                        self.copy_product_scales(block, &source, side, column, transport)?;
                     }
                 }
 
@@ -1668,9 +1795,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     let signs = if let Some(position) = input.signs {
                         if scales.invariant[0].is_none() {
                             let source = self.matrix_reference(block, &carries[position])?;
-                            self.copy_product_scales(block, &source, 0, transport)?;
+                            self.copy_product_scales(block, &source, 0, 0, transport)?;
                         }
-                        self.products.slots[2].as_ref().unwrap().scale_signs().cloned()
+                        self.left_scales(scales.first_column).scale_signs().cloned()
                     } else {
                         None
                     };
@@ -1752,7 +1879,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if let Some([left, _]) = &scales
             && product.scales.unwrap().invariant[0].is_none()
         {
-            self.copy_product_scales(block, left, 0, transport)?;
+            self.copy_product_scales(block, left, 0, 0, transport)?;
         }
 
         // The issue barrier publishes both tensor memory stores and the packed right-hand side input together.
@@ -1823,9 +1950,10 @@ impl<'c, 't> Lowering<'c, 't> {
                             *row = ArraySliceAxis::new(row.start() + start * row.stride(), product.width, row.stride());
                         }
                     }
-                    self.copy_product_scales(block, &source, 1, transport)?;
+                    self.copy_product_scales(block, &source, 1, 0, transport)?;
                 }
-                Some([2, 3].map(|index| self.products.slots[index].clone().unwrap()))
+                let left = self.left_scales(product.scales.unwrap().first_column);
+                Some([left.clone(), self.products.slots[3].clone().unwrap()])
             } else {
                 None
             };
@@ -1880,16 +2008,29 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
+    /// Returns the scale interval selected for this product's left input.
+    fn left_scales(&self, column: usize) -> &Tmem<'c, 't> {
+        if column == 0 { self.products.slots[2].as_ref().unwrap() } else { &self.products.scales[&column] }
+    }
+
     /// Publishes a scale tile before reusing its shared transport or reading it in the product.
     fn copy_product_scales(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         source: &Reference<'c, 't>,
         side: usize,
+        column: usize,
         transport: InstructionId,
     ) -> Result<(), Error> {
-        let owner = slot(2 + side);
-        let destination = self.products.slots[2 + side].take().unwrap();
+        let owner = if column == 0 { slot(2 + side) } else { scale_slot(column) };
+        let allocation = self.products.slots[2 + side].as_ref().unwrap();
+        let destination = if column == 0 {
+            allocation.clone()
+        } else {
+            let width = tmem::scale_width(source.shape[0], source.shape[1]);
+            self.tmem_slice(block, allocation, column, width)?
+        };
+
         let data_type = source.buffer.r#type.data_type();
         let array = ArrayType::new_static(data_type, source.shape.clone());
         for plan in &mut self.synchronization {
@@ -1901,7 +2042,7 @@ impl<'c, 't> Lowering<'c, 't> {
             storage: Storage::Shared(scratch[2 + side]),
             r#type: array.with_data_type(DataType::U8),
         });
-        let destination = destination.with_scale_signs(signs);
+        let destination = destination.with_scale_signs(owner, signs);
 
         let token = self.tmem_scale_copy(
             block,
@@ -1912,10 +2053,18 @@ impl<'c, 't> Lowering<'c, 't> {
             scratch[1],
             side == 0 && self.cluster_rank.is_some(),
         )?;
+
         self.products.issued += 1;
+
         self.tmem_commit(block, &token)?;
         self.tmem_wait(block, &token)?;
-        self.products.slots[2 + side] = Some(destination);
+
+        if column == 0 {
+            self.products.slots[2 + side] = Some(destination);
+        } else {
+            self.products.scales.insert(column, destination);
+        }
+
         Ok(())
     }
 
@@ -1933,6 +2082,13 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
+        for &column in &placement.scale_offsets {
+            let event = SynchronizationEvent::ReleaseTensorMemory { value: scale_slot(column) };
+            for thread in 0..32 {
+                self.record_synchronization(None, thread, event.clone())?;
+            }
+        }
+
         self.current_instruction = None;
 
         Ok(())
@@ -1942,6 +2098,11 @@ impl<'c, 't> Lowering<'c, 't> {
 /// Uses the launch's reserved region for physical slots without a source-level result.
 pub(super) fn slot(index: usize) -> ValueId {
     ValueId::new(RegionId::new(usize::MAX), AtomId::new(index))
+}
+
+/// Scale intervals use the high end of the launch region, opposite the completion tokens.
+fn scale_slot(column: usize) -> ValueId {
+    slot(usize::MAX - column)
 }
 
 /// Returns the position of an input that the loop never changes and that its condition does not read.
@@ -2405,6 +2566,66 @@ mod tests {
     }
 
     #[test]
+    fn test_placement_plan_scales() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn sum(
+            #[input(data_type = U8, rank = 2)] left: &Array,
+            #[input(data_type = U8, rank = 2)] right: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] values: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] value_scales: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let factors = left_scales.load();
+            let mut total = zeros::<f32>([128, 32]);
+            for index in 0..3 {
+                let product = tmem_scaled_matmul(matrix, right.load(), factors, right_scales.load());
+                let (elements, scales) = mxfp8_quantize(product);
+                total += tmem_scaled_matmul(elements, values.load(), scales, value_scales.load());
+            }
+            output.store(total);
+        }
+
+        let context = Context::new();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+
+        // The changing `MXFP8` scales need four columns. Keep the `NVFP4` magnitudes beside them only
+        // when both fit in the same allocation. The signed input remains packed in either case.
+        for (blocks, column) in [(4, 4), (32, 0)] {
+            let definition = sum::definition(
+                &ArrayType::new_static(DataType::U8, [128, blocks * 8]),
+                &ArrayType::new_static(DataType::U8, [32, blocks * 8]),
+                &ArrayType::new_static(DataType::F8E4M3FN, [128, blocks]),
+                &ArrayType::new_static(DataType::F8E4M3FN, [32, blocks]),
+                &ArrayType::new_static(DataType::F8E4M3FN, [32, 32]),
+                &ArrayType::new_static(DataType::F8E8M0FNU, [32, 1]),
+            )
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            let placement = &plan.matrix.placement;
+            assert_eq!(placement.columns[2], 32);
+            let first = placement.products.values().find(|product| product.data_type == DataType::U8).unwrap();
+            let scales = first.scales.unwrap();
+            assert!(scales.packed.is_some());
+            assert_eq!(scales.first_column, column);
+            assert_eq!(scales.invariant[0].is_some(), column != 0);
+
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
     fn test_matrix_plan_pair() {
         let target = Target::new(10, 0)
             .unwrap()
@@ -2454,6 +2675,91 @@ mod tests {
         assert_eq!(placement.invariant(), 384);
         assert_eq!(placement.columns(), 512);
         assert!(pair(32, 64).is_none());
+    }
+
+    #[test]
+    fn test_matrix_plan_pair_block_scaled() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn project(
+            #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] right_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] values: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] value_scales: &Array,
+            #[output(data_type = F32, shape = [128, 256])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let scales = left_scales.load();
+            let rows = right.tiles([32, 32]).pad(0);
+            let blocks = right_scales.tiles([32, 1]).pad(1);
+            let weights = values.tiles([256, 32]).pad(0);
+            let factors = value_scales.tiles([256, 1]).pad(1);
+
+            let mut total = zeros::<f32>([128, 256]);
+            for index in 0..3 {
+                let tile = rows.load([index, 0]).transpose([1, 0]);
+                let projection = tmem_scaled_matmul(matrix, tile, scales, blocks.load([index, 0]));
+                let (elements, encoded) = mxfp8_quantize(projection);
+                let cells = weights.load([index, 0]).reshape([32, 2, 8, 16]);
+                let weight = cells.transpose([0, 2, 1, 3]).reshape([256, 32]).transpose([1, 0]);
+                total += tmem_scaled_matmul(elements, weight, encoded, factors.load([index, 0]));
+            }
+            output.store(total);
+        }
+
+        let definition = project::definition(
+            &ArrayType::new_static(DataType::F8E4M3FN, [128, 32]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [128, 1]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [96, 32]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [96, 1]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [768, 32]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [768, 1]),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert!(plan.pairs_products());
+
+        // The first product packs ordinary rows. Only the second can address the cells in its copy slot.
+        assert_eq!(plan.matrix.shared_tiles.len(), 1);
+        let layout = plan.matrix.shared_tiles.values().next().unwrap();
+        assert_eq!(layout.descriptor(), (1 << 46) | (16 << 32) | (8 << 16));
+
+        // The complete pipeline fits in 40 KiB only if it avoids repacking the 8 KiB matrix in each slot.
+        assert!(plan.shared_memory.bytes <= 40 * 1024);
+
+        // Each lane encodes one row in pairs before the update reads it.
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let conversions = operations(&module)
+            .into_iter()
+            .filter(|operation| {
+                operation.name().as_str() == Ok("llvm.call_intrinsic")
+                    && operation.string_attribute("intrin").unwrap().string().as_str()
+                        == Ok("llvm.nvvm.ff.to.e4m3x2.rn")
+            })
+            .map(|operation| integer_constant(operation.operand_value(2).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(conversions, [0; 16]);
+        assert_serializes(&module);
+
+        // If the second slot cannot fit, the ordinary plan must remain available.
+        let mut fallback = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        assert!(!fallback.plan_product_pipeline(&kernel, 2, plan.shared_memory.bytes - 1).unwrap());
+        assert!(!fallback.pairs_products());
+        assert_eq!(
+            fallback.product_fallback.map(|(_, reason)| reason),
+            Some("the complete copy ring exceeds the shared memory budget"),
+        );
     }
 
     #[test]

@@ -107,12 +107,9 @@ impl Precision {
         matches!(self, Self::Mxfp8 | Self::Nvfp4Fp8 | Self::Nvfp4)
     }
 
-    /// Width of a token tile for the row statistics.
-    fn width(self) -> usize {
-        match self {
-            Self::Mxfp8 | Self::Nvfp4Fp8 => 32,
-            Self::Bf16 | Self::Reconstructed | Self::Nvfp4 => 64,
-        }
+    /// Width of a token tile for the query and key gradients.
+    fn gradient_width(self) -> usize {
+        if self == Self::Nvfp4 { 64 } else { 32 }
     }
 }
 
@@ -184,10 +181,11 @@ fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dy
         matrix::<SIZE>(HEADS, 4)?,
         Array::vector(ends.clone())?,
     ];
+    let width = precision.gradient_width();
     inputs.extend(visits(&ends, 64, true, precision)?);
-    if precision != Precision::Nvfp4 {
-        inputs.extend(visits(&ends, 32, true, precision)?);
-        inputs.extend(visits(&ends, 32, false, precision)?);
+    if width != 64 {
+        inputs.extend(visits(&ends, width, true, precision)?);
+        inputs.extend(visits(&ends, width, false, precision)?);
     }
     inputs.extend(visits(&ends, 64, false, precision)?);
 
@@ -586,9 +584,9 @@ mod tests {
 
         // Absolute indices retain the high bits when a single traversal crosses a window boundary.
         let precision = Precision::Mxfp8;
-        let [tiles, counts] = visits(&ends, precision.width(), true, precision)?;
+        let [tiles, counts] = visits(&ends, precision.gradient_width(), true, precision)?;
         assert_eq!(counts.elements::<u32>()?[last], 5);
-        let start = last * (tokens / precision.width());
+        let start = last * (tokens / precision.gradient_width());
         assert_eq!(&tiles.elements::<u32>()?[start..start + 5], &[0, 256, 257, 258, 259]);
         Ok(())
     }

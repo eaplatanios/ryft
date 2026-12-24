@@ -1602,10 +1602,12 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         for (elements, left, right, scales, blocks) in [
+            (DataType::F8E4M3FN, [128, 32], [32, 256], DataType::F8E8M0FNU, 1),
             (DataType::F8E4M3FN, [128, 128], [128, 32], DataType::F8E8M0FNU, 4),
             (DataType::U8, [128, 64], [32, 64], DataType::F8E4M3FN, 8),
         ] {
-            let tiles = [(elements, left), (elements, right), (scales, [128, blocks]), (scales, [32, blocks])];
+            let channels = if elements == DataType::U8 { right[0] } else { right[1] };
+            let tiles = [(elements, left), (elements, right), (scales, [128, blocks]), (scales, [channels, blocks])];
             let parameters = tiles
                 .iter()
                 .map(|&(data_type, [rows, columns])| {
@@ -1636,10 +1638,20 @@ mod tests {
             assert_eq!(sizes.as_slice(), tiles.map(|(_, [rows, columns])| (rows * columns) as i64).repeat(3));
             assert_serializes(&bulk);
 
-            // Without transaction barriers the element tiles still use full vectors, while each scale row occupies its
-            // own transfer in the same group.
             let schedule = schedule.with_maximum_scratch_bytes(bytes - 1);
             let (ordinary, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+
+            // A one-byte row has no ordinary transfer. Dropping the scale rings leaves room for the remaining
+            // bulk transfers and their barriers.
+            if blocks == 1 {
+                let copies = named_operations::<6>(&ordinary, "nvvm.cp.async.bulk.shared.cluster.global");
+                let sizes = copies.map(|copy| integer_constant(copy.operand_value(3).unwrap()));
+                assert_eq!(sizes.as_slice(), [128 * 32, 32 * 256].repeat(3));
+                assert_serializes(&ordinary);
+                continue;
+            }
+
+            // Otherwise the element tiles still use full vectors, while each scale row occupies its own transfer.
             let copies = named_operations::<12>(&ordinary, "nvgpu.device_async_copy");
             let widths =
                 copies.map(|copy| copy.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value());

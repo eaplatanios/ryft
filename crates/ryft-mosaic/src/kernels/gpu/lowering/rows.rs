@@ -31,7 +31,7 @@ pub(super) struct Rows {
     /// inputs.
     products: Vec<AtomId>,
 
-    /// Atom holding the converted left-hand side input to the accumulating product, if any.
+    /// Left-hand side input to the accumulating product, before block quantization if needed.
     left: Option<AtomId>,
 
     /// Arrays whose rows the loop stores, in store order. Each lane writes its own consecutive elements.
@@ -58,6 +58,7 @@ pub(super) struct Rows {
 
 impl Rows {
     /// Declines layouts that need a different row, an unstaged input or incompatible indexing of the same value.
+    /// `available` lists the staged tiles, table entries and invariant rows supplied to the computation warps.
     pub(super) fn new<Extension: KernelExtension>(
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         columns: usize,
@@ -65,7 +66,7 @@ impl Rows {
         left: Option<AtomId>,
         factor: Option<AtomId>,
         carries: &[usize],
-        staged: &[AtomId],
+        available: &[AtomId],
         stored: &[AtomId],
     ) -> Option<Self> {
         let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().ok().cloned();
@@ -77,7 +78,7 @@ impl Rows {
         let mut widths = vec![0; body.atoms().len()];
         if let Some(left) = left {
             if dimensions(left)? != [128, columns]
-                || !matches!(array(left)?.data_type(), DataType::F16 | DataType::BF16)
+                || !matches!(array(left)?.data_type(), DataType::F16 | DataType::BF16 | DataType::F32)
             {
                 return None;
             }
@@ -115,7 +116,7 @@ impl Rows {
             stores.push(value);
         }
 
-        let candidates = staged_rows(body, staged, columns);
+        let candidates = staged_rows(body, available, columns);
         let mut selected = Vec::new();
 
         let mut updates = Vec::with_capacity(carries.len());
@@ -135,7 +136,14 @@ impl Rows {
         let mut selections = vec![0usize; widths.len()];
         let mut predicate = None;
         for instruction in body.instructions().iter().rev() {
-            let [output] = instruction.outputs() else { continue };
+            let [output] = instruction.outputs() else {
+                // The caller encodes the completed rows. No row operation may read one of the encoded outputs.
+                if instruction.outputs().iter().any(|output| widths[output.index()] != 0) {
+                    return None;
+                }
+                continue;
+            };
+
             let width = widths[output.index()];
             if width == 0 || products.contains(output) {
                 continue;
@@ -151,7 +159,7 @@ impl Rows {
 
             let inputs = instruction.inputs();
             match instruction.operation() {
-                KernelOperation::TileLoad(_) if staged.contains(output) => {
+                KernelOperation::TileLoad(_) if available.contains(output) => {
                     // The table entry is a scalar. Other staged inputs supply one contiguous row to every lane.
                     if array(*output)?.element_count().ok()?? != width
                         || width == 1 && !matches!(array(*output)?.data_type(), DataType::U8 | DataType::U32)
@@ -267,7 +275,8 @@ impl Rows {
                 ArrayIrType::Array(array) => {
                     array.rank() == 0
                         || carries.contains(&position)
-                        || body.output_ids().get(position) == Some(input)
+                        || available.contains(input)
+                            && body.output_ids().get(position) == Some(input)
                             && matches!(array.static_shape()?.dimensions(), [128] | [128, 1])
                 }
                 ArrayIrType::Dimension(_) => true,
@@ -405,7 +414,7 @@ impl Rows {
 
 impl<'c, 't> Lowering<'c, 't> {
     /// Shares the row arithmetic between both paths of a selection. Only the predicate needs a separate block.
-    /// The caller publishes the converted input and replaces the loop state only after all readers have finished.
+    /// The caller packs the completed rows and replaces the loop state only after all readers have finished.
     pub(super) fn compute_rows<Extension: KernelExtension>(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -951,7 +960,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
 /// Register values of one lane at the end of the row operations.
 pub(super) struct RowValues<'c, 't> {
-    /// Converted input to the second product.
+    /// Input to the accumulating product, before block quantization if needed.
     pub(super) left: Option<KernelValue<'c, 't>>,
 
     /// Factor applied to the running sum before the second product.
@@ -1192,17 +1201,21 @@ mod tests {
             output.store(total);
         }
 
-        let rows = |definition: &KernelDefinition| {
+        let rows = |definition: &KernelDefinition, supplied: bool| {
             let program = definition.body();
             let instruction = program.instruction(loop_id(definition)).unwrap();
             let body = program.region_ref(instruction.regions()[1]).unwrap();
-            let [product, _, _, conversion, ..] = body.instructions() else { unreachable!() };
-            Rows::new(body, 128, product.outputs().to_vec(), Some(conversion.outputs()[0]), None, &[], &[], &[])
+            let [product, broadcast, _, conversion, ..] = body.instructions() else { unreachable!() };
+            let available = if supplied { broadcast.inputs() } else { &[] };
+            let left = Some(conversion.outputs()[0]);
+            Rows::new(body, 128, product.outputs().to_vec(), left, None, &[], available, &[])
         };
         let matrix = ArrayType::new_static(DataType::BF16, [128, 128]);
         let scales = ArrayType::new_static(DataType::F32, [128]);
-        assert!(rows(&scale::definition::<0>(&matrix, &scales).unwrap()).is_some());
-        assert!(rows(&scale::definition::<1>(&matrix, &scales).unwrap()).is_none());
+        let per_row = scale::definition::<0>(&matrix, &scales).unwrap();
+        assert!(rows(&per_row, true).is_some());
+        assert!(rows(&per_row, false).is_none());
+        assert!(rows(&scale::definition::<1>(&matrix, &scales).unwrap(), true).is_none());
     }
 
     #[test]
@@ -1241,6 +1254,66 @@ mod tests {
             total = addition.operand_value(0).unwrap();
         }
         assert_eq!(integer_constant(producer(total).operand_value(0).unwrap()), 0);
+    }
+
+    #[test]
+    fn test_lowering_compute_rows_before_quantization() {
+        /// Combines two projections with a staged factor per column and a staged offset per row.
+        #[kernel(crate = "ryft_kernels")]
+        fn coefficients(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = F32, rank = 2)] factors: &Array,
+            #[input(data_type = F32, rank = 2)] offsets: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let weights = right.load();
+            let first = matrix.dot::<f32>(weights);
+            let second = matrix.dot::<f32>(weights.transpose([1, 0]));
+            let columns = factors.tiles([32, 1]).pad(1.0);
+            let rows = offsets.tiles([1, 128]).pad(0.0);
+            let scaled = first * columns.load([0, 0]).transpose([1, 0]);
+            output.store(scaled * (second - rows.load([0, 0]).reshape([128, 1])));
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 32]);
+        let factors = ArrayType::new_static(DataType::F32, [32, 1]);
+        let offsets = ArrayType::new_static(DataType::F32, [1, 128]);
+        let definition = coefficients::definition(&left, &right, &factors, &offsets).unwrap();
+        let body = definition.body().entry_region_ref();
+        let [_, _, first, _, second, .., write] = body.instructions() else { unreachable!() };
+        let products = vec![first.outputs()[0], second.outputs()[0]];
+        let loads = body
+            .instructions()
+            .iter()
+            .filter(|instruction| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+            .map(|load| load.outputs()[0])
+            .collect::<Vec<_>>();
+        let rows = Rows::new(body, 32, products, Some(write.inputs()[1]), None, &[], &loads, &[]).unwrap();
+
+        let context = Context::new();
+        let location = context.unknown_location();
+        let index = context.index_type().as_ref();
+        let dimensions = [VectorTypeDimension::Fixed(64)];
+        let vector = context.vector_type(context.float32_type(), &dimensions, location).unwrap();
+        let mut block = context.block(&[(index, location), (index, location), (vector.as_ref(), location)]);
+        let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+        let input = block.argument(2).unwrap().as_ref();
+        let columns = lowering.integer(&mut block, 32, 0).unwrap();
+        let offsets = lowering.integer(&mut block, 32, 128).unwrap();
+        let inputs = [(rows.products[0], input), (rows.products[1], input), (loads[0], columns), (loads[1], offsets)];
+        let values = lowering.compute_rows(&mut block, body, &rows, &inputs).unwrap();
+
+        // The last coefficient uses the last element of each half without rounding either projection.
+        let multiply = producer(producer(values.left.unwrap()).operand_value(1).unwrap());
+        let scaled = producer(multiply.operand_value(0).unwrap());
+        let shifted = producer(multiply.operand_value(1).unwrap());
+        let first = producer(scaled.operand_value(0).unwrap());
+        let second = producer(shifted.operand_value(0).unwrap());
+        assert_eq!(integer_constant(first.operand_value(1).unwrap()), 31);
+        assert_eq!(integer_constant(second.operand_value(1).unwrap()), 63);
     }
 
     #[test]

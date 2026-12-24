@@ -45,6 +45,18 @@ impl Plan {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Self, Error> {
+        Self::build(kernel, target, options, schedule, true)
+    }
+
+    /// A narrow row can only run ahead as part of a bulk transfer. Replan without such tiles if their rings
+    /// or barriers do not fit. Removing a load can also change the loop's table lookup and carry storage.
+    fn build<Extension: KernelExtension + Into<GpuOperation>>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+        narrow: bool,
+    ) -> Result<Self, Error> {
         let body = kernel.definition().body();
         let logical = kernel.definition().operation();
 
@@ -138,7 +150,7 @@ impl Plan {
             producers: target.threads_per_block(),
         };
 
-        let reusable = plan.plan_body(kernel, target, options, schedule)?;
+        let reusable = plan.plan_body(kernel, target, options, schedule, narrow)?;
 
         if options.tma() {
             plan.tma_copies = plan_tma_copies(kernel, plan.buffer_types.len())?;
@@ -217,6 +229,9 @@ impl Plan {
                 Err(Error::SharedMemory { .. }) if plan.release_packed_inputs() => {}
                 Err(Error::SharedMemory { .. }) if plan.split_product() => {}
                 Err(Error::SharedMemory { .. }) if plan.partition_sum(kernel).is_some() => {}
+                Err(Error::SharedMemory { .. }) if plan.pipelines.values().any(pipeline::Pipeline::requires_bulk) => {
+                    return Self::build(kernel, target, options, schedule, false);
+                }
                 layout => {
                     plan.shared_memory = layout?;
                     break;
@@ -260,6 +275,13 @@ impl Plan {
                 Err(Error::SharedMemory { .. }) => {}
                 Err(error) => return Err(error),
             }
+        }
+
+        if plan.pipelines.values().any(|pipeline| {
+            pipeline.requires_bulk()
+                && (plan.pipeline_barriers.is_none() || pipeline.bulk_bytes(target.threads_per_block()).is_none())
+        }) {
+            return Self::build(kernel, target, options, schedule, false);
         }
 
         plan.matrix.placement.plan_residency(kernel, plan.channel_groups)?;
@@ -423,6 +445,7 @@ impl Plan {
         target: &Target,
         options: &Options,
         schedule: &KernelSchedule,
+        narrow: bool,
     ) -> Result<HashSet<RegionId>, Error> {
         let body = kernel.definition().body();
         let mut body_loops = vec![None; body.regions().len()];
@@ -514,9 +537,15 @@ impl Plan {
                     parent = Some(id.region());
                 }
 
-                if let Some(pipeline) =
-                    pipeline::plan_loop(kernel, id, bounds.clone(), stages, &captures, &mut self.pipeline_loads)
-                {
+                if let Some(pipeline) = pipeline::plan_loop(
+                    kernel,
+                    id,
+                    bounds.clone(),
+                    stages,
+                    &captures,
+                    narrow.then_some(target.threads_per_block()),
+                    &mut self.pipeline_loads,
+                ) {
                     self.pipelines.insert(region, pipeline);
                 }
             }
@@ -2008,6 +2037,8 @@ fn uniform_scalars<Extension: KernelExtension>(
             KernelOperation::Portable(ArrayIrOperation::Array(
                 ArrayOperation::Add(_)
                 | ArrayOperation::Mul(_)
+                | ArrayOperation::Compare(_)
+                | ArrayOperation::Select(_)
                 | ArrayOperation::Reshape(_)
                 | ArrayOperation::ConvertElementType(_),
             )) => {
@@ -2247,13 +2278,13 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, ArraySliceAxis, AssertOperation, CastOperation, Compare, ComparisonDirection, ConditionOperation,
-        ConstantOperation, Context, Dimension, DimensionBounds, DimensionFromScalarOperation,
+        Add, ArraySliceAxis, AssertOperation, CastOperation, Compare, CompareOperation, ComparisonDirection,
+        ConditionOperation, ConstantOperation, Context, Dimension, DimensionBounds, DimensionFromScalarOperation,
         DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, EffectClasses, ExpOperation,
         FillLikeOperation, GuardOperation, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType,
         NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ProvenanceScope, ReduceOperation,
         ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, ReferenceWriteOperation, Reshape,
-        ReshapeOperation, Shape, Sharding, TiledLayout,
+        ReshapeOperation, SelectOperation, Shape, Sharding, TiledLayout,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
@@ -3757,17 +3788,24 @@ mod tests {
         let add = ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()));
         let next = builder.add_instruction(add.clone(), vec![], vec![index, one], None).unwrap()[0];
         let sum = builder.add_instruction(add, vec![], vec![carry, index], None).unwrap()[0];
+        let compare =
+            ArrayIrOperation::Array(ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan)));
+        let select = ArrayIrOperation::Array(ArrayOperation::Select(SelectOperation::new()));
+        let inside = builder.add_instruction(compare.clone(), vec![], vec![index, one], None).unwrap()[0];
+        let row = builder.add_instruction(select.clone(), vec![], vec![inside, index, next], None).unwrap()[0];
+        let varying = builder.add_instruction(compare, vec![], vec![sum, one], None).unwrap()[0];
+        let other = builder.add_instruction(select, vec![], vec![varying, index, next], None).unwrap()[0];
         let program = builder
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
-                vec![next, sum],
+                vec![row, other],
                 vec![Placeholder; 2],
                 vec![Placeholder; 2],
             )
             .unwrap();
 
-        // The next counter value is uniform. The sum depends on the carry, and both inputs still need storage.
+        // Both selections have uniform alternatives. Only the first predicate depends solely on the counter.
         let scalars = uniform_scalars(program.entry_region_ref(), Some(0), None, &HashMap::new());
-        assert_eq!(scalars, [false, false, true, true, false]);
+        assert_eq!(scalars, [false, false, true, true, false, true, true, false, false]);
     }
 
     #[test]

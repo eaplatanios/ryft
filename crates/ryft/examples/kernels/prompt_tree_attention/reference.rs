@@ -24,7 +24,7 @@ pub(super) fn check(inputs: &[Array], outputs: &[Array], precision: Precision) -
     };
 
     // Only the score product contracts the queries and keys along their channels.
-    let width = precision.width();
+    let width = precision.gradient_width();
     let tiles = TOKENS / width;
     let decode = |input: &Array, heads, channels| {
         let matrix = input.convert_element_type(DataType::F32)?.reshape([tiles, width, heads, SIZE])?;

@@ -551,26 +551,26 @@ fn packed_types(rows: usize, width: usize, nvfp4: bool) -> [ArrayType; 3] {
 }
 
 /// The output cotangents have the query layout and the values have the key layout.
-fn statistics_definition<const CORRECTION: usize>(
+fn statistics_definition<const BACKWARD: usize>(
     precision: Precision,
 ) -> Result<KernelDefinition<GpuOperation>, KernelError> {
     let definition = match precision {
         Precision::Mxfp8 => {
-            statistics::definition::<CORRECTION, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 1, 1, 32>
+            statistics::definition::<BACKWARD, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 1, 1, 32>
         }
-        Precision::Nvfp4Fp8 if CORRECTION == 0 => {
-            statistics::definition::<CORRECTION, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 32>
+        Precision::Nvfp4Fp8 if BACKWARD == 0 => {
+            statistics::definition::<BACKWARD, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 32>
         }
         Precision::Nvfp4Fp8 => {
-            statistics::definition::<CORRECTION, u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 32>
+            statistics::definition::<BACKWARD, u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 32>
         }
-        Precision::Nvfp4 => statistics::definition::<CORRECTION, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 64>,
+        Precision::Nvfp4 => statistics::definition::<BACKWARD, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 64>,
         Precision::Bf16 | Precision::Reconstructed => unreachable!(),
     };
 
     let [query, query_scales, query_outer] = packed_types(HEADS * TOKENS, SIZE, precision != Precision::Mxfp8);
     let [key, key_scales, key_outer] = packed_types(GROUPS * TOKENS, SIZE, precision != Precision::Mxfp8);
-    let nvfp4 = precision == Precision::Nvfp4 || CORRECTION == 0 && precision == Precision::Nvfp4Fp8;
+    let nvfp4 = precision == Precision::Nvfp4 || BACKWARD == 0 && precision == Precision::Nvfp4Fp8;
     let [cotangent, cotangent_scales, cotangent_outer] = packed_types(HEADS * TOKENS, SIZE, nvfp4);
     let [value, value_scales, value_outer] = packed_types(GROUPS * TOKENS, SIZE, nvfp4);
     definition(
@@ -587,7 +587,7 @@ fn statistics_definition<const CORRECTION: usize>(
         &value_scales,
         &value_outer,
         &ArrayType::new_static(DataType::U32, [1, TOKENS]),
-        &ArrayType::new_static(DataType::U32, [ROW_TILES, TOKENS / precision.width()]),
+        &ArrayType::new_static(DataType::U32, [ROW_TILES, TOKENS / precision.gradient_width()]),
         &ArrayType::new_static(DataType::U32, [ROW_TILES, 1]),
     )
 }
@@ -596,27 +596,23 @@ fn statistics_definition<const CORRECTION: usize>(
 fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
     precision: Precision,
 ) -> Result<KernelDefinition<GpuOperation>, KernelError> {
-    let width = if DERIVATIVE == 0 { 64 } else { precision.width() };
+    let definition = if DERIVATIVE == 0 || precision == Precision::Nvfp4 {
+        weighted_sum_for_width::<SHARING, DERIVATIVE, 64>
+    } else {
+        weighted_sum_for_width::<SHARING, DERIVATIVE, 32>
+    };
+    definition(precision)
+}
+
+/// Specialize the product and its visit table together so that the source scales match the contraction.
+fn weighted_sum_for_width<const SHARING: usize, const DERIVATIVE: usize, const WIDTH: usize>(
+    precision: Precision,
+) -> Result<KernelDefinition<GpuOperation>, KernelError> {
     let definition = match precision {
-        Precision::Mxfp8 if DERIVATIVE == 0 => {
-            weighted_sum::definition::<
-                SHARING,
-                0,
-                f8e4m3fn,
-                f8e8m0fnu,
-                f8e8m0fnu,
-                f8e4m3fn,
-                f8e8m0fnu,
-                f8e8m0fnu,
-                1,
-                1,
-                64,
-            >
-        }
         Precision::Mxfp8 => {
             weighted_sum::definition::<
                 SHARING,
-                1,
+                DERIVATIVE,
                 f8e4m3fn,
                 f8e8m0fnu,
                 f8e8m0fnu,
@@ -625,17 +621,26 @@ fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
                 f8e8m0fnu,
                 1,
                 1,
-                32,
+                WIDTH,
             >
         }
-        Precision::Nvfp4Fp8 if DERIVATIVE == 0 => {
-            weighted_sum::definition::<SHARING, 0, u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 64>
-        }
         Precision::Nvfp4Fp8 => {
-            weighted_sum::definition::<SHARING, 1, u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 32>
+            weighted_sum::definition::<
+                SHARING,
+                DERIVATIVE,
+                u8,
+                f8e4m3fn,
+                f32,
+                f8e4m3fn,
+                f8e8m0fnu,
+                f8e8m0fnu,
+                2,
+                1,
+                WIDTH,
+            >
         }
         Precision::Nvfp4 => {
-            weighted_sum::definition::<SHARING, DERIVATIVE, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 64>
+            weighted_sum::definition::<SHARING, DERIVATIVE, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, WIDTH>
         }
         Precision::Bf16 | Precision::Reconstructed => unreachable!(),
     };
@@ -644,7 +649,7 @@ fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
     let right_rows = GROUPS * SHARING * TOKENS;
     let [left, left_scales, left_outer] = packed_types(left_rows, SIZE, precision != Precision::Mxfp8);
     let [right, right_scales, right_outer] = packed_types(right_rows, SIZE, precision != Precision::Mxfp8);
-    let source = packed_types(right_rows / width * SIZE, width, precision == Precision::Nvfp4);
+    let source = packed_types(right_rows / WIDTH * SIZE, WIDTH, precision == Precision::Nvfp4);
     let [other, other_scales, other_outer] =
         if DERIVATIVE == 1 { packed_types(left_rows, SIZE, precision == Precision::Nvfp4) } else { source.clone() };
     let [partner, partner_scales, partner_outer] =
@@ -671,7 +676,7 @@ fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
         &statistic,
         &statistic,
         &ArrayType::new_static(DataType::U32, [1, TOKENS]),
-        &ArrayType::new_static(DataType::U32, [ROW_TILES, TOKENS / width]),
+        &ArrayType::new_static(DataType::U32, [ROW_TILES, TOKENS / WIDTH]),
         &ArrayType::new_static(DataType::U32, [ROW_TILES, 1]),
     )
 }
@@ -789,8 +794,8 @@ pub(super) fn attention(
 
     let value = encode(&inputs[2], SIZE, precision == Precision::Nvfp4)?;
     let cotangent = encode(&inputs[3], SIZE, precision == Precision::Nvfp4)?;
-    let query_columns = encode(&inputs[0], precision.width(), precision == Precision::Nvfp4)?;
-    let key_columns = encode(&inputs[1], precision.width(), precision == Precision::Nvfp4)?;
+    let query_columns = encode(&inputs[0], precision.gradient_width(), precision == Precision::Nvfp4)?;
+    let key_columns = encode(&inputs[1], precision.gradient_width(), precision == Precision::Nvfp4)?;
     let cotangent_columns = encode(&inputs[3], 64, precision == Precision::Nvfp4)?;
 
     let ends = inputs[4].reshape([1, TOKENS])?;

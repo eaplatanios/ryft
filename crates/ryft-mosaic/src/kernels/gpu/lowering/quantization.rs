@@ -1,9 +1,11 @@
-//! Block quantization. Each lane owns one logical element. An XOR reduction pairs adjacent errors first and keeps the
-//! two halves of an `NVFP4` warp independent. Reconstruction needs no collective.
+//! Block quantization. Each lane owns one element of a distributed tile or a complete register row. An XOR reduction
+//! pairs adjacent errors first and keeps the two halves of an `NVFP4` warp independent. Reconstruction needs no
+//! collective.
 
 use ryft_core::{ArrayType, DataType, Nvfp4GlobalScaling, Nvfp4ScaleSelection};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
-use ryft_mlir::dialects::{arith, gpu, llvm, math, memref};
+use ryft_mlir::dialects::builtin::VectorTypeDimension;
+use ryft_mlir::dialects::{arith, gpu, llvm, math, memref, vector};
 use ryft_mlir::{Attribute, DetachedBlock, Type};
 
 use crate::kernels::gpu::Error;
@@ -45,6 +47,81 @@ impl<'c, 't> Lowering<'c, 't> {
 
         self.barrier(block)?;
         Ok(outputs.iter().map(|buffer| Lowered::Array(buffer.clone().unwrap())).collect())
+    }
+
+    /// Encodes one lane's row of finite `F32` values. The first block's `E8M0` scale occupies the low byte of the
+    /// returned word. Unused bytes are zero.
+    pub(super) fn quantize_mxfp8_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        values: KernelValue<'c, 't>,
+        width: usize,
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+        debug_assert!(matches!(width, 32 | 64 | 128));
+        let location = self.location;
+        let float = self.mlir_context.float32_type();
+        let pair = self.mlir_context.signless_integer_type(16);
+        let dimensions = [VectorTypeDimension::Fixed(width / 2)];
+        let pairs = self.mlir_context.vector_type(pair, &dimensions, location)?;
+        let convert = self.mlir_context.string_attribute("llvm.nvvm.ff.to.e4m3x2.rn");
+
+        // Keep the sign of a rounded zero. LLVM requires an explicit `pzo` operand on this intrinsic.
+        let positive_zero = self.integer(block, 1, 0)?;
+        let mut codes = append(block, llvm::undef(pairs, location)?)?;
+        let mut scales = self.integer(block, 32, 0)?;
+
+        for group in 0..width / 32 {
+            let mut elements = Vec::with_capacity(32);
+            let mut maxima = Vec::with_capacity(32);
+            for column in group * 32..(group + 1) * 32 {
+                let index = self.integer(block, 32, column as u64)?;
+                let value = append(block, llvm::extract_element(values, index, float.as_ref(), location)?)?;
+                elements.push(value);
+                maxima.push(append(block, math::absf(value, location)?)?);
+            }
+
+            // Reduce independent pairs at each level to keep the dependency chain to five maxima.
+            for offset in [16, 8, 4, 2, 1] {
+                for i in 0..offset {
+                    maxima[i] = append(block, arith::maximumf(maxima[i], maxima[i + offset], location)?)?;
+                }
+            }
+
+            let (exponent, inverse) = self.mxfp8_scale(block, maxima[0])?;
+            let shift = self.integer(block, 32, (group * 8) as u64)?;
+            let byte = append(block, arith::shli(exponent, shift, location)?)?;
+            scales = append(block, arith::ori(scales, byte, location)?)?;
+
+            // PTX packs the first operand into the high byte. The earlier column belongs in the low byte.
+            for (i, &[low, high]) in elements.as_chunks::<2>().0.iter().enumerate() {
+                let low = append(block, arith::mulf(low, inverse, location)?)?;
+                let high = append(block, arith::mulf(high, inverse, location)?)?;
+                let code = append(
+                    block,
+                    llvm::call_intrinsic(
+                        &[high, low, positive_zero],
+                        &[],
+                        Some(pair.as_ref()),
+                        convert.as_ref(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        location,
+                    )?,
+                )?;
+
+                let index = self.integer(block, 32, (group * 16 + i) as u64)?;
+                codes = append(block, llvm::insert_element(codes, code, index, pairs.as_ref(), location)?)?;
+            }
+        }
+
+        let dimensions = [VectorTypeDimension::Fixed(width)];
+        let bytes = self.mlir_context.vector_type(self.mlir_context.signless_integer_type(8), &dimensions, location)?;
+        let arguments = vector::BitCastArguments { source: codes, result_type: bytes.as_ref() };
+
+        Ok((append(block, vector::bit_cast(arguments, location)?)?, scales))
     }
 
     /// Computes three separately rounded scale factors per group. Compute warps reduce a single group together.
@@ -207,8 +284,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Computes the standard `MXFP8` scale directly from the biased exponent. The least scale is `2^-126` even for zero
-    /// and subnormal blocks. The largest finite `F8E4M3FN` value has exponent eight.
+    /// Encodes one distributed `MXFP8` block per warp.
     fn quantize_mxfp8(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -217,30 +293,43 @@ impl<'c, 't> Lowering<'c, 't> {
         scales: &Buffer<'c, 't>,
     ) -> Result<(), Error> {
         let location = self.location;
-        let shift = self.integer(block, 32, 23)?;
-        let eight = self.integer(block, 32, 8)?;
-        let twice_bias = self.integer(block, 32, 254)?;
-        let one = self.integer(block, 32, 1)?;
         self.distributed(block, element_count(&shape(&input.r#type)?), |lowering, body, index| {
             let value = lowering.quantization_input(body, input, index)?;
             let magnitude = append(body, math::absf(value, location)?)?;
             let maximum = lowering.reduce_lanes(body, magnitude, 32, false)?;
-            let bits =
-                append(body, arith::bitcast(maximum, lowering.mlir_context.signless_integer_type(32), location)?)?;
-            let exponent = append(body, arith::shrui(bits, shift, location)?)?;
-            let exponent = append(body, arith::subi(exponent, eight, location)?)?;
-            let exponent = append(body, arith::maxsi(exponent, one, location)?)?;
+            let (exponent, inverse) = lowering.mxfp8_scale(body, maximum)?;
             lowering.store_group(body, scales, index, exponent, 32)?;
 
-            // Both the scale and its reciprocal are normal powers of two. Their biased exponents sum to 254.
-            let inverse = append(body, arith::subi(twice_bias, exponent, location)?)?;
-            let bits = append(body, arith::shli(inverse, shift, location)?)?;
-            let inverse = append(body, arith::bitcast(bits, lowering.mlir_context.float32_type(), location)?)?;
             let scaled = append(body, arith::mulf(value, inverse, location)?)?;
             let code = lowering.encode(body, scaled, DataType::F8E4M3FN)?;
             let byte = append(body, arith::trunci(code, lowering.mlir_context.signless_integer_type(8), location)?)?;
             lowering.store(body, elements, index, byte)
         })
+    }
+
+    /// Computes the standard `MXFP8` scale directly from the biased exponent. The least scale is `2^-126` even for zero
+    /// and subnormal blocks. The largest finite `F8E4M3FN` value has exponent eight.
+    fn mxfp8_scale(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        maximum: KernelValue<'c, 't>,
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+        let location = self.location;
+        let shift = self.integer(block, 32, 23)?;
+        let eight = self.integer(block, 32, 8)?;
+        let one = self.integer(block, 32, 1)?;
+        let bits = append(block, arith::bitcast(maximum, self.mlir_context.signless_integer_type(32), location)?)?;
+        let exponent = append(block, arith::shrui(bits, shift, location)?)?;
+        let exponent = append(block, arith::subi(exponent, eight, location)?)?;
+        let exponent = append(block, arith::maxsi(exponent, one, location)?)?;
+
+        // Both the scale and its reciprocal are normal powers of two. Their biased exponents sum to 254.
+        let twice_bias = self.integer(block, 32, 254)?;
+        let inverse = append(block, arith::subi(twice_bias, exponent, location)?)?;
+        let bits = append(block, arith::shli(inverse, shift, location)?)?;
+        let inverse = append(block, arith::bitcast(bits, self.mlir_context.float32_type(), location)?)?;
+
+        Ok((exponent, inverse))
     }
 
     /// Widens a single input exactly before computing group statistics and rounding.
