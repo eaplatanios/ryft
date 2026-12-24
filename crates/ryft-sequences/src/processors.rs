@@ -271,12 +271,15 @@ impl<Input: ?Sized, First: Processor<Input>, Second: Processor<First::Output, So
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::ops::Range;
 
     use pretty_assertions::assert_eq;
     use serde_json::{from_value, json, to_value};
 
     use crate::{
         AlignedTokenizer, AlignmentBuilder, Annotations, Bytes, HuggingFaceTokenizer, Projection, SpecialTokenEncoding,
+        TokenId, Tokens,
     };
 
     use super::*;
@@ -399,6 +402,72 @@ mod tests {
 
             let alignment = builder.build(text.len(), output.len())?;
             Processed::new(text.len(), output.len(), output, alignment)
+        }
+    }
+
+    /// Axis whose positions count the texts of a [`Segment`] tree from left to right.
+    struct Leaves;
+
+    /// Tree of texts. No token crosses the start or the end of a group.
+    enum Segment {
+        /// Leaf with this text.
+        Text(&'static str),
+
+        /// Segments under this label.
+        Group(&'static str, Vec<Segment>),
+    }
+
+    /// Encodes a [`Segment`] tree and returns its tokens and the range of leaves in each group.
+    struct EncodeSegments(HuggingFaceTokenizer);
+
+    impl EncodeSegments {
+        /// Adds the leaves below `segment` to `runs` and its groups to `groups`. Each run is encoded separately, and
+        /// a new one begins at the start and at the end of every group.
+        fn visit(segment: &Segment, runs: &mut Vec<Vec<&'static str>>, groups: &mut Vec<(Range<usize>, &'static str)>) {
+            match segment {
+                Segment::Text(text) => runs.last_mut().unwrap().push(text),
+                Segment::Group(label, children) => {
+                    let start = runs.iter().map(Vec::len).sum();
+                    runs.push(Vec::new());
+                    children.iter().for_each(|child| Self::visit(child, runs, groups));
+                    groups.push((start..runs.iter().map(Vec::len).sum(), label));
+                    runs.push(Vec::new());
+                }
+            }
+        }
+    }
+
+    impl Processor<Segment> for EncodeSegments {
+        type Source = Leaves;
+        type Target = Tokens;
+        type Output = (Vec<TokenId>, Vec<(Range<usize>, &'static str)>);
+        type Error = Box<dyn Error>;
+
+        fn process(&self, segment: &Segment) -> Result<Processed<Leaves, Tokens, Self::Output>, Self::Error> {
+            let (mut runs, mut groups) = (vec![Vec::new()], Vec::new());
+            Self::visit(segment, &mut runs, &mut groups);
+            let (mut tokens, mut leaf_count) = (Vec::new(), 0);
+            let mut builder = AlignmentBuilder::new();
+            for run in runs {
+                let mut text = String::new();
+                let mut run_builder = AlignmentBuilder::new();
+                run_builder.add_boundary(0, 0);
+                for (leaf, content) in run.iter().enumerate() {
+                    let start = text.len();
+                    text.push_str(content);
+                    run_builder.add_shared(leaf..leaf + 1, start..text.len());
+                    run_builder.add_boundary(leaf + 1, text.len());
+                }
+
+                let rendered = run_builder.build::<Leaves, Bytes>(run.len(), text.len())?;
+                let encoded = self.0.fragment_encoder(SpecialTokenEncoding::Literal).process(text.as_str())?;
+                builder.add_alignment(&rendered.then(encoded.alignment())?, leaf_count, tokens.len());
+                leaf_count += run.len();
+                tokens.extend(encoded.into_parts().0);
+            }
+
+            let alignment = builder.build(leaf_count, tokens.len())?;
+            Ok(Processed::new(leaf_count, tokens.len(), (tokens, groups), alignment)?)
         }
     }
 
@@ -604,6 +673,60 @@ mod tests {
             assert_eq!(projected.groups()[0].1, expected_prefix);
             assert_eq!(projected.groups()[1].1, expected_end);
         }
+    }
+
+    #[test]
+    fn test_processor_process_segment_tree() {
+        // Two alternative replies follow the same instruction, which contains a policy.
+        //
+        //                              root
+        //              ┌────────────────┼───────────┐
+        //           instruct          reply       reply
+        //         ┌────┼─────┐      ┌───┴───┐       │
+        //         │  policy  │      │       │       │
+        // Leaves: foot ball  _      foot  ball      ball
+        // Tokens: foot ball  _      football        ball
+        let tree = Segment::Group(
+            "root",
+            vec![
+                Segment::Group(
+                    "instruct",
+                    vec![
+                        Segment::Text("foot"),
+                        Segment::Group("policy", vec![Segment::Text("ball")]),
+                        Segment::Text(" "),
+                    ],
+                ),
+                Segment::Group("reply", vec![Segment::Text("foot"), Segment::Text("ball")]),
+                Segment::Group("reply", vec![Segment::Text("ball")]),
+            ],
+        );
+        let ((tokens, groups), alignment) = EncodeSegments(tokenizer()).process(&tree).unwrap().into_parts();
+        assert_eq!(tokens, vec![9, 12, 0, 13, 12]);
+
+        // Each group covers consecutive leaves, so its label projects to its tokens.
+        let annotations = Annotations::<Leaves, _>::new(alignment.source_extent(), groups).unwrap();
+        let projected = annotations.project(&alignment, Projection::Contained).unwrap();
+        let ranges = projected.groups().iter().map(|((_, label), ranges)| (*label, ranges.clone())).collect::<Vec<_>>();
+        assert_eq!(
+            ranges,
+            vec![
+                ("instruct", vec![0..3]),
+                ("root", vec![0..5]),
+                ("policy", vec![1..2]),
+                ("reply", vec![3..4]),
+                ("reply", vec![4..5]),
+            ],
+        );
+
+        // The texts of the first reply share a token. The boundary between them is inside it, unlike the one between
+        // the replies.
+        assert_eq!(alignment.sources(&[3..4]), Ok(vec![3..5]));
+        assert_eq!(alignment.target_boundaries(4), Ok(vec![]));
+        assert_eq!(alignment.target_boundaries(5), Ok(vec![4]));
+
+        // The path to the second reply skips the first one.
+        assert_eq!(alignment.targets(&[0..3, 5..6], Projection::Contained), Ok(vec![0..3, 4..5]));
     }
 
     #[test]

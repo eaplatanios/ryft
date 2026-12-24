@@ -173,18 +173,20 @@ pub struct AlignmentBuilder {
     /// ```
     origins: Vec<(Range<usize>, Origin)>,
 
-    /// Pairs of input and output boundaries that were added using [`Self::add_boundary`].
+    /// Exact correspondence between input and output boundaries, in the order in which it was added. The ranges contain
+    /// output boundaries, and the origins refer to input boundaries.
     ///
-    /// This is empty in the example of the [`AlignmentBuilder`] documentation, because [`Self::build`] derives the
-    /// boundaries of consecutive origins:
+    /// The example of the [`AlignmentBuilder`] documentation records the following boundaries, all of them in
+    /// [`Self::add_consecutive`]:
     ///
     /// ```text
-    /// (0..1, Consecutive(0))  // Input boundaries 0 and 1 <-> output boundaries 0 and 1
-    /// (1..2, Consecutive(2))  // Input boundaries 2 and 3 <-> output boundaries 1 and 2
+    /// (0..2, Consecutive(0))  // Input boundaries 0 and 1 <-> output boundaries 0 and 1
+    /// (1..3, Consecutive(2))  // Input boundaries 2 and 3 <-> output boundaries 1 and 2
     /// ```
     ///
-    /// Calling `builder.add_boundary(4, 3)` would add the pair `(4, 3)`, which connects the ends of both sequences.
-    boundaries: Vec<(usize, usize)>,
+    /// Calling `builder.add_boundary(4, 3)` would add `(3..4, Consecutive(4))`, which connects the ends of both
+    /// sequences.
+    boundaries: Vec<(Range<usize>, Origin)>,
 }
 
 impl AlignmentBuilder {
@@ -199,6 +201,7 @@ impl AlignmentBuilder {
     /// including the outer ones, correspond to each other exactly.
     #[inline]
     pub fn add_consecutive(&mut self, source: usize, target: Range<usize>) {
+        self.boundaries.push((target.start..target.end.saturating_add(1), Origin::Consecutive(source)));
         self.origins.push((target, Origin::Consecutive(source)));
     }
 
@@ -220,7 +223,63 @@ impl AlignmentBuilder {
     /// Records that the input boundary `source` corresponds exactly to the output boundary `target`.
     #[inline]
     pub fn add_boundary(&mut self, source: usize, target: usize) {
-        self.boundaries.push((source, target));
+        self.boundaries.push((target..target.saturating_add(1), Origin::Consecutive(source)));
+    }
+
+    /// Records all origins and boundaries of `alignment`, whose input starts at the position `source_offset` and whose
+    /// output starts at the position `target_offset`. Use this to join the alignments of parts that were processed
+    /// separately. The builder does not check that all parts have the same axes.
+    ///
+    /// # Example
+    ///
+    /// The following example encodes `foot` and `ball` separately, so that no token contains bytes of both:
+    ///
+    /// ```rust
+    /// # use ryft_sequences::{Alignment, AlignmentBuilder, AlignmentError, Bytes, Tokens};
+    /// # fn main() -> Result<(), AlignmentError> {
+    /// //           0 1 2 3 4 5 6 7 8
+    /// // Bytes:    |f|o|o|t|b|a|l|l|
+    /// //           |       |       |
+    /// // Tokens:   | foot  | ball  |
+    /// //           0       1       2
+    /// let mut builder = AlignmentBuilder::new();
+    /// builder.add_shared(0..4, 0..1);
+    /// builder.add_boundary(0, 0);
+    /// builder.add_boundary(4, 1);
+    ///
+    /// // Both parts have four bytes and one token, so they have the same alignment.
+    /// let part: Alignment<Bytes, Tokens> = builder.build(4, 1)?;
+    /// let mut builder = AlignmentBuilder::new();
+    /// builder.add_alignment(&part, 0, 0);
+    /// builder.add_alignment(&part, 4, 1);
+    /// let alignment: Alignment<Bytes, Tokens> = builder.build(8, 2)?;
+    ///
+    /// assert_eq!(alignment.sources(&[1..2])?, [4..8]);
+    /// assert_eq!(alignment.target_boundaries(4)?, [1]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn add_alignment<Source, Target>(
+        &mut self,
+        alignment: &Alignment<Source, Target>,
+        source_offset: usize,
+        target_offset: usize,
+    ) {
+        // Positions that do not fit in a `usize` become `usize::MAX`, which `build` rejects for every extent.
+        let shift =
+            |range: &Range<usize>, offset: usize| range.start.saturating_add(offset)..range.end.saturating_add(offset);
+
+        let shift_row = |(target, origin): &(Range<usize>, Origin)| {
+            let origin = match origin {
+                Origin::Consecutive(start) => Origin::Consecutive(start.saturating_add(source_offset)),
+                Origin::Shared(source) => Origin::Shared(shift(source, source_offset)),
+                Origin::Generated => Origin::Generated,
+            };
+            (shift(target, target_offset), origin)
+        };
+
+        self.origins.extend(alignment.origins.rows.entries().iter().map(shift_row));
+        self.boundaries.extend(alignment.boundaries.rows.entries().iter().map(shift_row));
     }
 
     /// Builds the [`Alignment`] from a sequence of `source_extent` elements to a sequence of `target_extent` elements.
@@ -243,20 +302,7 @@ impl AlignmentBuilder {
         source_extent: usize,
         target_extent: usize,
     ) -> Result<Alignment<Source, Target>, AlignmentError> {
-        let mut boundaries = Vec::new();
-        for (source, target) in self.boundaries {
-            validate_boundary(source, source_extent)?;
-            validate_boundary(target, target_extent)?;
-            boundaries.push((target..target.saturating_add(1), Origin::Consecutive(source)));
-        }
-
-        for (target, origin) in &self.origins {
-            if matches!(origin, Origin::Consecutive(_)) {
-                boundaries.push((target.start..target.end.saturating_add(1), origin.clone()));
-            }
-        }
-
-        Alignment::new(source_extent, target_extent, self.origins, boundaries)
+        Alignment::new(source_extent, target_extent, self.origins, self.boundaries)
     }
 }
 
@@ -376,6 +422,15 @@ impl<Source, Target> Alignment<Source, Target> {
         }
 
         validate_rows(&origins, source_extent, target_extent)?;
+
+        // Report the boundary itself if a row relates only one pair, instead of a range of boundaries.
+        for (target, origin) in &boundaries {
+            if let (0..=1, Origin::Consecutive(source)) = (target.len(), origin) {
+                validate_boundary(*source, source_extent)?;
+                validate_boundary(target.start, target_extent)?;
+            }
+        }
+
         validate_rows(&boundaries, source_extent + 1, target_extent + 1)?;
 
         let origins = Relation::new(origins);
@@ -831,7 +886,13 @@ mod tests {
         /// Lists the contributors that `builder` records for sequences with the given extents.
         fn new(builder: &AlignmentBuilder, source_extent: usize, target_extent: usize) -> Self {
             let mut origins = vec![(BTreeSet::new(), false); target_extent];
-            let mut boundaries = builder.boundaries.iter().copied().collect::<BTreeSet<_>>();
+            let mut boundaries = BTreeSet::new();
+            for (target, origin) in &builder.boundaries {
+                if let Origin::Consecutive(start) = origin {
+                    boundaries.extend(target.clone().enumerate().map(|(offset, target)| (start + offset, target)));
+                }
+            }
+
             for (target, origin) in &builder.origins {
                 for (offset, position) in target.clone().enumerate() {
                     match origin {
@@ -839,10 +900,6 @@ mod tests {
                         Origin::Shared(source) => origins[position].0.extend(source.clone()),
                         Origin::Generated => origins[position].1 = true,
                     }
-                }
-
-                if let Origin::Consecutive(start) = origin {
-                    boundaries.extend((0..=target.len()).map(|offset| (start + offset, target.start + offset)));
                 }
             }
 
@@ -1034,6 +1091,72 @@ mod tests {
         let alignment = builder.build::<Bytes, Bytes>(2, 1).unwrap();
         assert_eq!(alignment.target_boundaries(0), Ok(vec![]));
         assert_eq!(alignment.target_boundaries(2), Ok(vec![1]));
+    }
+
+    #[test]
+    fn test_alignment_builder_add_alignment() {
+        // An alignment does not change without an offset. The last one has consecutive origins without boundaries.
+        let mut shared = AlignmentBuilder::new();
+        shared.add_shared(0..1, 0..1);
+        shared.add_shared(1..2, 1..2);
+        shared.add_generated(2..4);
+        let mut builders = builders();
+        builders.push(shared);
+        for builder in &builders {
+            let alignment = builder.clone().build::<Bytes, Bytes>(4, 4).unwrap();
+            let mut copy = AlignmentBuilder::new();
+            copy.add_alignment(&alignment, 0, 0);
+            let copy = copy.build::<Bytes, Bytes>(4, 4).unwrap();
+            assert_eq!(to_value(&copy).unwrap(), to_value(&alignment).unwrap());
+        }
+
+        // Join parts that are adjacent, that overlap, and whose inputs are in the opposite order.
+        for (source_offsets, target_offsets) in [([0, 4], [0, 4]), ([0, 2], [0, 3]), ([4, 0], [0, 4])] {
+            for first in &builders {
+                for second in &builders {
+                    let mut builder = AlignmentBuilder::new();
+                    let mut expected = Contributors {
+                        source_extent: 8,
+                        origins: vec![(BTreeSet::new(), false); target_offsets[1] + 4],
+                        boundaries: BTreeSet::new(),
+                    };
+                    for (index, part) in [first, second].into_iter().enumerate() {
+                        let (source_offset, target_offset) = (source_offsets[index], target_offsets[index]);
+                        let alignment = part.clone().build::<Bytes, Bytes>(4, 4).unwrap();
+                        builder.add_alignment(&alignment, source_offset, target_offset);
+                        let part = Contributors::new(part, 4, 4);
+                        for (position, (sources, generated)) in part.origins.into_iter().enumerate() {
+                            let origin = &mut expected.origins[target_offset + position];
+                            origin.0.extend(sources.into_iter().map(|source| source + source_offset));
+                            origin.1 |= generated;
+                        }
+                        let boundaries = part.boundaries.into_iter();
+                        expected.boundaries.extend(
+                            boundaries.map(|(source, target)| (source + source_offset, target + target_offset)),
+                        );
+                    }
+                    expected.assert_matches(&builder.build(8, target_offsets[1] + 4).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_alignment_builder_add_alignment_errors() {
+        let mut shared = AlignmentBuilder::new();
+        shared.add_shared(0..2, 0..2);
+        let shared = shared.build::<Bytes, Bytes>(2, 2).unwrap();
+        for (alignment, source_offset, target_offset, expected) in [
+            (&shared, 1, 0, AlignmentError::InvalidRange { range: 1..3, extent: 2 }),
+            (&shared, 0, 1, AlignmentError::InvalidRange { range: 1..3, extent: 2 }),
+            (&shared, usize::MAX, 0, AlignmentError::InvalidRange { range: usize::MAX..usize::MAX, extent: 2 }),
+            (&shared, 0, usize::MAX, AlignmentError::InvalidRange { range: usize::MAX..usize::MAX, extent: 2 }),
+            (&Alignment::identity(2), usize::MAX, 0, AlignmentError::Overflow { start: usize::MAX, length: 2 }),
+        ] {
+            let mut builder = AlignmentBuilder::new();
+            builder.add_alignment(alignment, source_offset, target_offset);
+            assert_eq!(builder.build::<Bytes, Bytes>(2, 2).unwrap_err(), expected);
+        }
     }
 
     #[test]
