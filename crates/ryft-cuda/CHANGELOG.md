@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   specialized PTX.
 - The CUDA guide now shows how to check compiled kernels against the interpreter and how to check the tuner's reference
   against independent results.
+- cuTile now supports `atomic_accumulate` and `reduce_add` on tile views, including overlapping and clipped windows.
 
 ### Changed
 
@@ -36,10 +37,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - cuTile now ends a zero-based, unit-step `U32` loop at the smaller of its invariant runtime limit and its bound.
 - cuTile can accumulate a matrix product directly into a loop-carried sum when the addition is its only use. This can
   change floating-point rounding.
+- cuTile now retries strict `F32` atomic additions in smaller groups, starting from a device-scoped load.
 
 ### Fixed
 
 - Fixed the error for a counted loop whose index selects a tile inside a nested condition or loop.
+- `atomic_accumulate` now preserves subnormal `F32` operands and results.
 
 ## [0.0.1] - 2026-12-21
 

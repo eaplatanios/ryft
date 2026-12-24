@@ -21,6 +21,13 @@
 //! when its old value is live. The verifier classifies a swap whose old value is dead as a store, including a swap that
 //! initializes its output.
 //!
+//! Successive strict additions use device-scoped acquire-release read-modify-write operations. Each successful update
+//! reads the preceding update in its element's modification order, so that order is a happens-before chain. Memory
+//! tokens order successive instructions within a program, including across loop iterations. A total order extending
+//! these chains preserves both program order and each element's sum. An isolated `F32` addition needs only per-element
+//! ordering because no program can observe the intermediate sums or order two updates. A reduction-only parameter
+//! admits relaxed updates. Complete aligned tiles use a view reduction and other windows use masked pointer additions.
+//!
 //! Dynamic reference indices are relative to the current view. Signed indices below zero first add that axis's extent
 //! once. The resulting index is then clamped to the view. Checked tile coordinates follow a separate rule. The host
 //! rejects an in-bounds tile load or store whose window leaves its view and any tile load or store whose window limit
@@ -103,7 +110,7 @@ use std::collections::HashSet;
 use std::iter::repeat_n;
 use std::ops::RangeInclusive;
 
-use cutile_ir::ir::{PointerAttribute, ScalarType, Signedness};
+use cutile_ir::ir::{MemoryOrdering, PointerAttribute, ScalarType, Signedness};
 
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atom,
@@ -1468,7 +1475,7 @@ impl Lowering {
                             update_type.data_type(),
                             data_type,
                         )?;
-                        self.function.atomic_add(pointers, update, Some(mask))?;
+                        self.function.atomic_add(pointers, update, Some(mask), MemoryOrdering::AcqRel)?;
                         vec![]
                     }
                     KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => {
@@ -1525,7 +1532,22 @@ impl Lowering {
                     KernelOperation::TileStore(operation) => {
                         let (reference, value) =
                             tile_window(operation.block_shape(), operation.validate_total_windows(&types))?;
-                        self.write(operation.name(), &reference, value)?;
+                        if !operation.is_atomic() {
+                            self.write(operation.name(), &reference, value)?;
+                        } else if operation.is_reduction()
+                            && let Some((view, indices)) = self.partition(operation.name(), &reference)?
+                        {
+                            let value = self.emit(value)?;
+                            self.function.reduce_add(view, &indices, value)?;
+                        } else {
+                            let ArrayIrType::Reference(destination) = &types[0] else { unreachable!() };
+                            self.validate_atomic_add(operation.name(), destination.referent().data_type())?;
+                            let (_, pointers, mask) = self.window_pointers(operation.name(), &reference)?;
+                            let value = self.emit(value)?;
+                            let ordering =
+                                if operation.is_reduction() { MemoryOrdering::Relaxed } else { MemoryOrdering::AcqRel };
+                            self.function.atomic_add(pointers, value, Some(mask), ordering)?;
+                        }
                         vec![]
                     }
                     KernelOperation::AsyncCopy(operation) if matches!(inputs[1], Value::Scratch(_)) => {
@@ -1594,7 +1616,7 @@ impl Lowering {
                         let indices = self.emit_all(&indices)?;
                         let value = self.emit(inputs[1].expression()?)?;
                         let (pointers, bounded_mask) = self.element_pointers(parameter, &indices, mask)?;
-                        self.function.atomic_add(pointers, value, Some(bounded_mask))?;
+                        self.function.atomic_add(pointers, value, Some(bounded_mask), MemoryOrdering::AcqRel)?;
                         vec![]
                     }
                     KernelOperation::WindowMask(operation) => {
@@ -7146,6 +7168,33 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_atomic_tile_store() {
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn update(
+            #[inout(data_type = F32, rank = 2)] state: &mut Array,
+            #[inout(data_type = F32, rank = 2)] totals: &mut Array,
+        ) {
+            let tiles = state.tiles([2, 4]);
+            let sums = totals.tiles([2, 4]);
+            let values = ones::<f32>([2, 4]);
+            tiles.atomic_accumulate([0, 0], values);
+            sums.reduce_add([0, 0], values);
+            sums.reduce_add([i, 0], values);
+            tiles.atomic_accumulate([i, 0], values);
+        }
+
+        // Both programs contribute to the first tile. The last tile has one valid row.
+        let array = ArrayType::new_static(DataType::F32, [3, 4]);
+        let definition = update::definition(&array, &array).unwrap();
+        let module = lowered(&definition);
+        let text = module.text();
+        assert_eq!(text.matches("atomic_cas_tko acq_rel device").count(), 2);
+        assert_eq!(text.matches("atomic_red_view_tko").count(), 1);
+        assert_eq!(text.matches("atomic_rmw_tko relaxed device").count(), 1);
+        assert!(!text.contains("store_"));
+    }
+
+    #[test]
     fn test_lower_masked_load() {
         // The masked window limits clip to the array, so the padding element of the second window and the physical
         // padding of every tile take the value `other`.
@@ -7696,8 +7745,7 @@ mod tests {
             "},
         );
 
-        // `MaskedAtomicAddUpdateOperation` intersects its explicit mask with the window and runtime bounds before
-        // emitting `atomic_rmw_tko` with `AtomicRMWMode::AddF` (i.e., `mode = 4`).
+        // Intersect the explicit mask with the window bounds before entering the compare-and-swap loop.
         let masked_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -7762,8 +7810,28 @@ mod tests {
                     %37 = broadcast %36 : tile<1xptr<f32>> -> tile<2xptr<f32>>
                     %38 = offset %37, %19 : tile<2xptr<f32>>, tile<2xi64> -> tile<2xptr<f32>>
                     %39 = andi %35, %31 : tile<2xi1>
-                    %40, %41 = atomic_rmw_tko acq_rel device %38, %11, %39, %3 {mode = 4} : \
-                        tile<2xptr<f32>>, tile<2xf32>, tile<2xi1>, token -> tile<2xf32>, token
+                    %40 = constant <f32: 0.0> : tile<2xf32>
+                    %41, %42 = load_ptr_tko relaxed device %38, %39, %40 token=%3 : \
+                        tile<2xptr<f32>>, tile<2xi1>, tile<2xf32> -> tile<2xf32>, token
+                    %57 = cuda_tile.loop iter_values(%43 = %41, %44 = %39, %45 = %42) : \
+                        tile<2xf32>, tile<2xi1>, token -> token {
+                      %46 = addf %43, %11 : tile<2xf32>
+                      %47, %48 = atomic_cas_tko relaxed device %38, %43, %46, %44 token=%45 : \
+                          tile<2xptr<f32>>, tile<2xf32>, tile<2xf32>, tile<2xi1>, token -> tile<2xf32>, token
+                      %49 = select %44, %47, %43 : tile<2xi1>, tile<2xf32>
+                      %50 = bitcast %49 : tile<2xf32> -> tile<2xi32>
+                      %51 = bitcast %43 : tile<2xf32> -> tile<2xi32>
+                      %52 = cmpi not_equal %50, %51, unsigned : tile<2xi32> -> tile<2xi1>
+                      %56 = reduce %52 dim=0 identities=[0] : tile<2xi1> -> tile<i1> {
+                      ^bb0(%53: tile<i1>, %54: tile<i1>):
+                        %55 = ori %53, %54 : tile<i1>
+                        yield %55 : tile<i1>
+                      }
+                      if %56 {
+                        continue %49, %52, %48 : tile<2xf32>, tile<2xi1>, token
+                      }
+                      break %48 : token
+                    }
                     return
                   }
                 }

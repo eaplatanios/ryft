@@ -646,6 +646,15 @@ of an `inout` cache of shape `[3, 6]` selects the last row. Two width-four tile 
 The second store skips its last two lanes. A transformed view's `window_mask()` reflects the valid part of the original
 window.
 
+Overlapping tile writes can use `atomic_accumulate`. Each valid element receives a device-scoped atomic addition,
+ordered with the program's other atomic additions. This supports `I32`, `U32`, `I64`, `U64`, `F16`, `F32` and `F64`, and
+`BF16` on `sm_90` or newer. For `F32`, cuTile uses compare-and-swap to preserve subnormal operands and results. Large
+tiles use groups of at most 512 elements. Within a group, only elements whose comparisons failed retry.
+
+Use `reduce_add` when an `F32` read-write parameter receives only reductions, the order of additions is immaterial and
+subnormals may flush to zero. cuTile uses a native view reduction for complete, aligned partition tiles and masked
+pointer additions for other windows. Both operations skip elements outside the window.
+
 The compiler promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts whole
 reads and writes of dense row-major `F16`, `BF16` and `F32` device arrays without sharding, with alignment up to 16
 bytes and the same tile limits as other arrays. A copy from an in-bounds read-only parameter window can select static
@@ -666,8 +675,7 @@ propagate failure. With `Options::with_clamped_indices(true)`, it limits an unpr
 instead of rejecting it. An invalid coordinate then selects a different tile without an error. XLA preserves ordered
 assertion tokens even for proved conversions. These tokens do not consume CUDA kernel arguments.
 
-Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
-and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.
+Barriers, target extensions, and block-scaled dots remain outside this subset.
 
 #### Device Verification
 

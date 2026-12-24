@@ -15,17 +15,16 @@
 //!
 //! # Passes
 //!
-//! The builder applies five passes before emitting the verified module.
+//! The builder applies six passes before emitting the verified module:
 //!
-//!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads,
-//!      unused loops and conditions that perform no memory writes, and unused loop-carried values and condition
-//!      results.
-//!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens. A
-//!      caller therefore states no ordering. One pair of tokens orders accesses within a block, conservatively treating
-//!      all parameters as potentially aliased. A load waits for the last store or acquire and joins the last operation.
-//!      An acquire also orders all subsequent reads of the published data. A store or atomic read-modify-write waits
-//!      for the last operation and becomes both. A loop or a condition that accesses memory carries the token of the
-//!      last operation after its other values, followed by the token of the last store when it writes memory.
+//!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads, unused
+//!      loops and conditions that perform no memory writes, and unused loop-carried values and condition results.
+//!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens.
+//!      A caller supplies no tokens. One pair of tokens orders accesses within a block, conservatively treating all
+//!      parameters as potentially aliased. A load waits for the last store or acquire and joins the last operation.
+//!      An acquire also orders all subsequent reads of the published data. A store or atomic update waits for the last
+//!      operation and becomes both. A loop or a condition that accesses memory carries the token of the last operation
+//!      after its other values, followed by the token of the last store when it writes memory.
 //!   3. **Multiply-add fusion** contracts an elementwise floating-point product and the sum or difference that alone
 //!      uses it. The fused operation rounds once, so even an overflowing intermediate product can yield a finite
 //!      result. A matrix product that feeds only the update of a loop carry can accumulate directly into that carry.
@@ -33,6 +32,8 @@
 //!      defined outside of the loop in front of the outermost loop that they do not depend on. Memory loads and
 //!      operations with side effects never hoist out of potentially zero-trip loops.
 //!   5. **Dead code elimination** runs again and removes the tokens that nothing waits for.
+//!   6. **Atomic addition expansion** replaces each strict `F32` addition with a compare-and-swap loop that carries its
+//!      memory token and preserves subnormal operands and results. Large tiles retry in independent groups.
 
 use std::collections::HashMap;
 
@@ -990,9 +991,15 @@ impl Function {
         Ok(())
     }
 
-    /// Appends a device-scoped acquire-release atomic addition of `value` to the elements at `pointers`, optionally
-    /// gated by `mask`, and returns the tile of previous values.
-    pub(super) fn atomic_add(&mut self, pointers: Value, value: Value, mask: Option<Value>) -> Result<Value, Error> {
+    /// Appends a device-scoped atomic addition of `value` to the elements at `pointers` selected by `mask`.
+    /// Only a reduction may request relaxed ordering.
+    pub(super) fn atomic_add(
+        &mut self,
+        pointers: Value,
+        value: Value,
+        mask: Option<Value>,
+        ordering: MemoryOrdering,
+    ) -> Result<(), Error> {
         let (shape, element) = self.pointee(pointers)?;
         let mode = match element {
             ScalarType::I32 | ScalarType::I64 => AtomicRMWMode::Add,
@@ -1019,11 +1026,28 @@ impl Function {
         }
 
         let attributes = vec![
-            ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::AcqRel as i64)),
+            ("memory_ordering_semantics", Attribute::i32(ordering as i64)),
             ("memory_scope", Attribute::i32(MemoryScope::Device as i64)),
             ("mode", Attribute::i32(mode as i64)),
         ];
-        Ok(self.append(Opcode::AtomicRMW, operands, vec![tile(&shape, element)], attributes)[0])
+        self.append(Opcode::AtomicRMW, operands, vec![tile(&shape, element)], attributes);
+        Ok(())
+    }
+
+    /// Adds a complete `f32` tile to a partition without reading back the previous values.
+    pub(super) fn reduce_add(&mut self, view: Value, indices: &[Value], value: Value) -> Result<(), Error> {
+        if self.partition_tile(view, indices)? != *self.r#type(value) || self.scalar_tile(value)?.1 != ScalarType::F32 {
+            return Err(invalid("additive reductions require an f32 tile of the partition view"));
+        }
+
+        let operands = [&[view], indices, &[value]].concat();
+        let attributes = vec![
+            ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Relaxed as i64)),
+            ("memory_scope", Attribute::i32(MemoryScope::Device as i64)),
+            ("mode", Attribute::i32(AtomicRMWMode::AddF as i64)),
+        ];
+        self.append(Opcode::AtomicRedViewTko, operands, vec![], attributes);
+        Ok(())
     }
 
     /// Opens a block whose arguments have the types in `arguments` and returns the argument values. The block receives
@@ -1126,6 +1150,16 @@ impl Function {
         self.fuse_multiply_add(&mut entry);
         self.hoist_loop_invariants(&mut entry);
         self.eliminate_dead_code(&mut entry);
+
+        // With one top-level update and no other synchronization, the per-address orders can always be
+        // merged into a total order. No program observes an intermediate value or orders two additions.
+        let isolated = entry
+            .operations
+            .iter()
+            .filter(|operation| operation.writes_memory() || operation.is_acquire() || !operation.blocks.is_empty())
+            .count()
+            == 1;
+        self.expand_atomic_adds(&mut entry, isolated)?;
         self.module(&entry, symbol, worker_warps, occupancy)
     }
 
@@ -1472,6 +1506,7 @@ impl Function {
                     let groups: &[usize] = match opcode {
                         Opcode::StorePtrTko => &[1, 1, 1, 1],
                         Opcode::StoreViewTko | Opcode::MultimemStoreViewTko => &[1, 1, operation.operands.len() - 2, 1],
+                        Opcode::AtomicRedViewTko => &[1, operation.operands.len() - 2, 1, 1],
                         Opcode::AtomicRMW => {
                             let mask = usize::from(operation.operands.len() == 3);
                             if mask == 1 { &[1, 1, 1, 1] } else { &[1, 1, 0, 1] }
@@ -1583,6 +1618,136 @@ impl Function {
         }
         let mut stack = Vec::new();
         hoist(entry, &mut stack, &mut depths, false);
+    }
+
+    /// Expands strict F32 additions after the frontend passes so each update participates in memory ordering
+    /// as a single operation. Native global additions can flush subnormal operands and results to zero.
+    fn expand_atomic_adds(&mut self, block: &mut Block, isolated: bool) -> Result<(), Error> {
+        // Limit the live estimates and the reduction that decides whether the group retries. Tile sizes
+        // are powers of two, so a larger tile always splits into complete groups.
+        const GROUP_SIZE: i64 = 512;
+
+        for index in (0..block.operations.len()).rev() {
+            let operation = &mut block.operations[index];
+            for nested in &mut operation.blocks {
+                self.expand_atomic_adds(nested, false)?;
+            }
+
+            if operation.opcode != Opcode::AtomicRMW
+                || self.scalar_tile(operation.operands[1])?.1 != ScalarType::F32
+                || !operation
+                    .attributes
+                    .contains(&("memory_ordering_semantics", Attribute::i32(MemoryOrdering::AcqRel as i64)))
+            {
+                continue;
+            }
+
+            let pointers = operation.operands[0];
+            let value = operation.operands[1];
+            let token = *operation.operands.last().unwrap();
+            let shape = self.shape(value)?.to_vec();
+            self.begin(&[]);
+            let mask = if operation.operands.len() == 4 {
+                operation.operands[2]
+            } else {
+                self.full(&shape, ScalarType::I1, 1)?
+            };
+
+            let count = shape.iter().product::<i64>();
+            let ordering = if isolated { MemoryOrdering::Relaxed } else { MemoryOrdering::AcqRel };
+            if count > GROUP_SIZE {
+                let start = self.scalar(ScalarType::I32, 0)?;
+                let end = self.scalar(ScalarType::I32, (count / GROUP_SIZE) as u64)?;
+                let step = self.scalar(ScalarType::I32, 1)?;
+                let arguments = self.begin(&[tile(&[], ScalarType::I32), Type::Token]);
+                let mut group = |source| -> Result<Value, Error> {
+                    let flat = self.reshape(source, &[count])?;
+                    let mut part = self.tile_type(flat)?.clone();
+                    part.shape = vec![GROUP_SIZE];
+                    let result = self.preserve_pointer_attribute(flat, Type::Tile(part));
+                    Ok(self.append(Opcode::Extract, vec![flat, arguments[0]], vec![result], vec![])[0])
+                };
+
+                let (pointers, value, mask) = (group(pointers)?, group(value)?, group(mask)?);
+                let (initial, body) = self.atomic_add_loop(pointers, value, mask, arguments[1], ordering)?;
+                let next = self.append_nested(Opcode::Loop, initial, vec![Type::Token], vec![], vec![body]);
+                self.continue_with(&next);
+                operation.opcode = Opcode::For;
+                operation.operands = vec![start, end, step, token];
+                operation.blocks = vec![self.end()];
+            } else {
+                let (initial, body) = self.atomic_add_loop(pointers, value, mask, token, ordering)?;
+                operation.opcode = Opcode::Loop;
+                operation.operands = initial;
+                operation.blocks = vec![body];
+            }
+
+            // Only the ordering token escapes the update.
+            operation.results.remove(0);
+            operation.attributes.clear();
+            block.operations.splice(index..index, self.blocks.pop().unwrap().operations);
+        }
+        Ok(())
+    }
+
+    /// Builds one compare-and-swap loop. Its initial load may race another addition, so it uses the same
+    /// device scope. Only failed lanes retry, using the observed value as their next estimate.
+    fn atomic_add_loop(
+        &mut self,
+        pointers: Value,
+        value: Value,
+        mask: Value,
+        token: Value,
+        ordering: MemoryOrdering,
+    ) -> Result<(Vec<Value>, Block), Error> {
+        let shape = self.shape(value)?.to_vec();
+        let zero = self.full(&shape, ScalarType::F32, 0)?;
+        let load = self.append(
+            Opcode::LoadPtrTko,
+            vec![pointers, mask, zero, token],
+            vec![tile(&shape, ScalarType::F32), Type::Token],
+            vec![
+                ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Relaxed as i64)),
+                ("memory_scope", Attribute::i32(MemoryScope::Device as i64)),
+                ("operandSegmentSizes", operand_segments(&[1, 1, 1, 1])),
+            ],
+        );
+
+        let arguments = self.begin(&[tile(&shape, ScalarType::F32), tile(&shape, ScalarType::I1), Type::Token]);
+        let expected = arguments[0];
+        let active = arguments[1];
+        let sum = self.add(expected, value)?;
+        let results = self.append(
+            Opcode::AtomicCAS,
+            vec![pointers, expected, sum, active, arguments[2]],
+            vec![tile(&shape, ScalarType::F32), Type::Token],
+            vec![
+                ("memory_ordering_semantics", Attribute::i32(ordering as i64)),
+                ("memory_scope", Attribute::i32(MemoryScope::Device as i64)),
+                ("operandSegmentSizes", operand_segments(&[1, 1, 1, 1, 1])),
+            ],
+        );
+
+        // Compare bits so NaNs and the two signs of zero match the hardware.
+        let previous = self.select(active, results[0], expected)?;
+        let left = self.bitcast(previous, ScalarType::I32)?;
+        let right = self.bitcast(expected, ScalarType::I32)?;
+        let retry = self.compare(ComparisonDirection::NotEqual, left, right, Signedness::Unsigned)?;
+        let mut any = retry;
+        if !shape.is_empty() {
+            let flat = self.reshape(retry, &[shape.iter().product()])?;
+            any = self.reduce(Reduction::Or, flat, 0, Signedness::Unsigned)?;
+        }
+
+        self.begin(&[]);
+        self.continue_with(&[previous, retry, results[1]]);
+        let again = self.end();
+        self.begin(&[]);
+        self.yield_with(&[]);
+        let done = self.end();
+        self.append_nested(Opcode::If, vec![any], vec![], vec![], vec![again, done]);
+        self.append(Opcode::Break, vec![results[1]], vec![], vec![]);
+        Ok((vec![load[0], mask, load[1]], self.end()))
     }
 
     /// Returns the verified module whose entry function has the operations of `entry` and is exported as `symbol`.
@@ -1767,7 +1932,11 @@ impl Operation {
     fn writes_memory(&self) -> bool {
         matches!(
             self.opcode,
-            Opcode::StoreViewTko | Opcode::MultimemStoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW
+            Opcode::StoreViewTko
+                | Opcode::MultimemStoreViewTko
+                | Opcode::StorePtrTko
+                | Opcode::AtomicRMW
+                | Opcode::AtomicRedViewTko
         )
     }
 
@@ -3568,30 +3737,29 @@ mod tests {
     #[test]
     fn test_function_atomic_add() {
         let (mut function, arguments) =
-            Function::new(vec![pointer(ScalarType::F32), pointer(ScalarType::I32), pointer(ScalarType::I8)]);
+            Function::new(vec![pointer(ScalarType::F64), pointer(ScalarType::I32), pointer(ScalarType::I8)]);
         let offsets = function.iota(4, ScalarType::I64).unwrap();
         let float_pointers = function.offset(arguments[0], offsets).unwrap();
         let integer_pointers = function.offset(arguments[1], offsets).unwrap();
-        let float_value = function.scalar(ScalarType::F32, 1.0f32.to_bits() as u64).unwrap();
+        let float_value = function.scalar(ScalarType::F64, 1.0f64.to_bits()).unwrap();
         let integer_value = function.scalar(ScalarType::I32, 2).unwrap();
         let mask = function.full(&[4], ScalarType::I1, 1).unwrap();
 
         // Atomic updates must survive dead code elimination and remain ordered even when their results are unused.
-        function.atomic_add(float_pointers, float_value, None).unwrap();
-        function.atomic_add(float_pointers, float_value, Some(mask)).unwrap();
-        let previous = function.atomic_add(integer_pointers, integer_value, None).unwrap();
-        assert_eq!(function.r#type(previous), &tile(&[4], ScalarType::I32));
+        function.atomic_add(float_pointers, float_value, None, MemoryOrdering::AcqRel).unwrap();
+        function.atomic_add(float_pointers, float_value, Some(mask), MemoryOrdering::AcqRel).unwrap();
+        function.atomic_add(integer_pointers, integer_value, None, MemoryOrdering::AcqRel).unwrap();
 
         assert_eq!(
-            failure(function.atomic_add(arguments[2], integer_value, None)),
+            failure(function.atomic_add(arguments[2], integer_value, None, MemoryOrdering::AcqRel)),
             "malformed Tile IR: atomic additions require 32/64-bit integer or IEEE/bfloat16 floating-point elements",
         );
         assert_eq!(
-            failure(function.atomic_add(float_pointers, integer_value, None)),
+            failure(function.atomic_add(float_pointers, integer_value, None, MemoryOrdering::AcqRel)),
             "malformed Tile IR: atomic additions require a value tile matching the pointer element type and shape",
         );
         assert_eq!(
-            failure(function.atomic_add(float_pointers, float_value, Some(float_value))),
+            failure(function.atomic_add(float_pointers, float_value, Some(float_value), MemoryOrdering::AcqRel)),
             "malformed Tile IR: atomic additions require a Boolean mask matching the pointer shape",
         );
 
@@ -3603,28 +3771,85 @@ mod tests {
             indoc! {"
                 %3 = make_token : token
                 %4 = iota : tile<4xi64>
-                %5 = reshape %0 : tile<ptr<f32>> -> tile<1xptr<f32>>
-                %6 = broadcast %5 : tile<1xptr<f32>> -> tile<4xptr<f32>>
-                %7 = offset %6, %4 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
+                %5 = reshape %0 : tile<ptr<f64>> -> tile<1xptr<f64>>
+                %6 = broadcast %5 : tile<1xptr<f64>> -> tile<4xptr<f64>>
+                %7 = offset %6, %4 : tile<4xptr<f64>>, tile<4xi64> -> tile<4xptr<f64>>
                 %8 = reshape %1 : tile<ptr<i32>> -> tile<1xptr<i32>>
                 %9 = broadcast %8 : tile<1xptr<i32>> -> tile<4xptr<i32>>
                 %10 = offset %9, %4 : tile<4xptr<i32>>, tile<4xi64> -> tile<4xptr<i32>>
-                %11 = constant <f32: 1.0> : tile<f32>
+                %11 = constant <f64: 1.0> : tile<f64>
                 %12 = constant <i32: 2> : tile<i32>
                 %13 = constant <i1: 1> : tile<4xi1>
-                %14 = reshape %11 : tile<f32> -> tile<1xf32>
-                %15 = broadcast %14 : tile<1xf32> -> tile<4xf32>
+                %14 = reshape %11 : tile<f64> -> tile<1xf64>
+                %15 = broadcast %14 : tile<1xf64> -> tile<4xf64>
                 %16, %17 = atomic_rmw_tko acq_rel device %7, %15, %3 {mode = 4} : \
-                    tile<4xptr<f32>>, tile<4xf32>, token -> tile<4xf32>, token
-                %18 = reshape %11 : tile<f32> -> tile<1xf32>
-                %19 = broadcast %18 : tile<1xf32> -> tile<4xf32>
+                    tile<4xptr<f64>>, tile<4xf64>, token -> tile<4xf64>, token
+                %18 = reshape %11 : tile<f64> -> tile<1xf64>
+                %19 = broadcast %18 : tile<1xf64> -> tile<4xf64>
                 %20, %21 = atomic_rmw_tko acq_rel device %7, %19, %13, %17 {mode = 4} : \
-                    tile<4xptr<f32>>, tile<4xf32>, tile<4xi1>, token -> tile<4xf32>, token
+                    tile<4xptr<f64>>, tile<4xf64>, tile<4xi1>, token -> tile<4xf64>, token
                 %22 = reshape %12 : tile<i32> -> tile<1xi32>
                 %23 = broadcast %22 : tile<1xi32> -> tile<4xi32>
                 %24, %25 = atomic_rmw_tko acq_rel device %10, %23, %21 {mode = 3} : \
                     tile<4xptr<i32>>, tile<4xi32>, token -> tile<4xi32>, token
             "},
+        );
+    }
+
+    #[test]
+    fn test_function_atomic_add_groups() {
+        let (mut function, arguments) = Function::new(vec![pointer(ScalarType::F32)]);
+        let offsets = function.iota(1024, ScalarType::I64).unwrap();
+        let pointers = function.offset(arguments[0], offsets).unwrap();
+        let values = function.full(&[1024], ScalarType::F32, 0).unwrap();
+        function.atomic_add(pointers, values, None, MemoryOrdering::AcqRel).unwrap();
+
+        // Each group uses the same index for its pointers, values and mask. Only the token escapes the group.
+        let mut entry = function.blocks.pop().unwrap();
+        function.order_memory(&mut entry);
+        function.expand_atomic_adds(&mut entry, true).unwrap();
+        let group = entry.operations.last().unwrap();
+        assert_eq!(group.opcode, Opcode::For);
+        assert_eq!(group.results.len(), 1);
+        assert_eq!(function.r#type(group.results[0]), &Type::Token);
+
+        let body = &group.blocks[0];
+        let [pointers, values, mask, _, load, retry, next] = body.operations.as_slice() else { unreachable!() };
+        assert_eq!([pointers.opcode, values.opcode, mask.opcode], [Opcode::Extract; 3]);
+        assert_eq!([pointers.operands[1], values.operands[1], mask.operands[1]], [body.arguments[0]; 3]);
+        assert_eq!(function.shape(pointers.results[0]).unwrap(), [512]);
+        assert_eq!(load.operands[3], body.arguments[1]);
+        assert_eq!(retry.opcode, Opcode::Loop);
+        assert_eq!(retry.operands, [load.results[0], mask.results[0], load.results[1]]);
+        assert_eq!(next.operands, retry.results);
+    }
+
+    #[test]
+    fn test_function_reduce_add() {
+        let (mut function, view, _, index, _) = views();
+        let value = function.full(&[4], ScalarType::F32, 0).unwrap();
+        assert_eq!(
+            failure(function.reduce_add(view, &[index], index)),
+            "malformed Tile IR: additive reductions require an f32 tile of the partition view",
+        );
+
+        // The Tile IR printer omits the operands of a view reduction. Check the token chain directly.
+        function.reduce_add(view, &[index], value).unwrap();
+        function.reduce_add(view, &[index], value).unwrap();
+        let mut entry = function.blocks.pop().unwrap();
+        function.order_memory(&mut entry);
+        let [start, .., first, second] = entry.operations.as_slice() else { unreachable!() };
+        assert_eq!(first.opcode, Opcode::AtomicRedViewTko);
+        assert_eq!(first.operands, [view, index, value, start.results[0]]);
+        assert_eq!(second.operands, [view, index, value, first.results[0]]);
+        assert_eq!(
+            first.attributes,
+            [
+                ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Relaxed as i64)),
+                ("memory_scope", Attribute::i32(MemoryScope::Device as i64)),
+                ("mode", Attribute::i32(AtomicRMWMode::AddF as i64)),
+                ("operandSegmentSizes", operand_segments(&[1, 1, 1, 1])),
+            ]
         );
     }
 

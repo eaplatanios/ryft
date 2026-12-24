@@ -57,8 +57,8 @@
 //! When an elementwise floating-point product feeds only an addition or subtraction, the lowering can contract them
 //! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma). This
 //! rounds once. For example, `f32::MAX * 2.0 - f32::MAX` then yields `f32::MAX`. If another live instruction needs the
-//! product, its separate rounding can overflow to infinity. Hardware `f32` global atomic additions follow NVIDIA GPU
-//! memory controller semantics and may flush subnormal inputs and results to zero.
+//! product, its separate rounding can overflow to infinity. Global `F32` additions preserve subnormal inputs and
+//! results for `atomic_accumulate`. A `reduce_add` may flush them to zero.
 //!
 //! For a loop update such as `total += left.dot::<f32>(right)`, the lowering can use the previous total as the matrix
 //! accumulator. This can change the rounding of the sum. A product that another operation also uses or that needs a
