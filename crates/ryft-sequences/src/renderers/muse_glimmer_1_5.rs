@@ -8,11 +8,11 @@ use std::fmt::Write;
 
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::{
-    AlignedRenderer, AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, Messages, ReasoningEffort,
-    Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
-    describe_token, next_special_token, special_token, tokens_before_stop_token, validate_message_fields,
+    AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, Messages, ReasoningEffort, Region,
+    RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, describe_token,
+    next_special_token, special_token, tokens_before_stop_token, validate_message_fields,
 };
-use crate::{AlignedTokenizer, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
+use crate::{Annotations, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
 
 // TODO(eaplatanios): Review this module.
 
@@ -605,10 +605,30 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
         rendering.finish()
     }
 
+    fn render_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish_with_alignment()
+    }
+
     fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
         let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
         self.render_turns(&mut rendering, conversation, true)?;
         rendering.finish()
+    }
+
+    fn render_prompt_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish_with_alignment()
     }
 
     #[inline]
@@ -616,10 +636,13 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
         &self.stop_tokens
     }
 
-    fn parse(&self, tokens: &[TokenId]) -> Result<Message, RendererError> {
+    fn parse_with_regions(&self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
         let special_tokens = &self.special_tokens;
+        let extent = tokens.len();
+        let ends_turn = tokens.last() == Some(&special_tokens.end_of_turn);
         let tokens = tokens_before_stop_token(&self.tokenizer, tokens, &self.stop_tokens)?;
         let mut message = Message::new(Role::Assistant);
+        let mut regions = Vec::new();
         let mut reasoning = None::<String>;
         let mut position = 0;
         while position < tokens.len() {
@@ -671,6 +694,10 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
             position = next_special_token(&self.tokenizer, tokens, position);
             let body = self.tokenizer.decode(&tokens[body_start..position], SpecialTokenDecoding::Keep)?;
 
+            // The stop token `<|eot|>` also ends the last block, but `<|end_of_text|>` only ends the sequence.
+            let body_end = position;
+            let block_end = if position < tokens.len() || ends_turn { position + 1 } else { position };
+
             match tokens.get(position) {
                 Some(token) if *token == special_tokens.end_of_message => position += 1,
                 Some(token) => {
@@ -685,14 +712,23 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
             }
 
             match recipient {
-                "self" => reasoning.get_or_insert_default().push_str(&body),
-                "user" | "commentary" => message = message.with_content_part(ContentPart::Text(body)),
+                "self" => {
+                    reasoning.get_or_insert_default().push_str(&body);
+                    regions.push((block_start..block_end, Region::Reasoning { message: 0 }));
+                }
+                "user" | "commentary" => {
+                    let part = message.content().len();
+                    regions.push((body_start..body_end, Region::Content { message: 0, part }));
+                    message = message.with_content_part(ContentPart::Text(body));
+                }
                 _ => {
                     let tool_call = parse_tool_call(&body).ok_or_else(|| RendererError::MalformedResponse {
                         message: format!(
                             "the tool call block at position {block_start} is not valid `<atem:function_calls>` markup",
                         ),
                     })?;
+                    let call = message.tool_calls().len();
+                    regions.push((block_start..block_end, Region::ToolCall { message: 0, call }));
                     message = message.with_tool_call(tool_call);
                 }
             }
@@ -701,29 +737,7 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
         if let Some(reasoning) = reasoning {
             message = message.with_reasoning(reasoning);
         }
-        Ok(message.normalize_parsed_content())
-    }
-}
-
-impl<T: AlignedTokenizer> AlignedRenderer for MuseGlimmer1_5Renderer<T> {
-    fn render_with_alignment(
-        &self,
-        conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
-        let capacity = self.maximum_sequence_length();
-        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
-        self.render_turns(&mut rendering, conversation, false)?;
-        rendering.finish_with_alignment()
-    }
-
-    fn render_prompt_with_alignment(
-        &self,
-        conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
-        let capacity = self.maximum_sequence_length();
-        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
-        self.render_turns(&mut rendering, conversation, true)?;
-        rendering.finish_with_alignment()
+        Ok(message.into_parsed(extent, regions))
     }
 }
 
@@ -997,10 +1011,10 @@ mod tests {
     use crate::renderers::Turn;
     use crate::renderers::json::JsonError;
     use crate::renderers::tests::{
-        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_sampled_response, rendered,
-        supervised_tokens, tokens,
+        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_parsed_regions, assert_response_regions,
+        assert_sampled_response, rendered, supervised_tokens, tokens,
     };
-    use crate::{Annotations, HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
+    use crate::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
 
     use super::*;
 
@@ -1731,38 +1745,6 @@ mod tests {
     }
 
     #[test]
-    fn test_muse_glimmer_1_5_renderer_render_prompt() {
-        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
-        assert_eq!(
-            renderer().render_prompt(&conversation),
-            rendered(
-                renderer().tokenizer(),
-                &[
-                    (&system_block("Reasoning strength: 512."), false),
-                    ("<|start|>user<|message|>Hi<|eot|><|start|>assistant", false),
-                ],
-                Vec::new(),
-            ),
-        );
-    }
-
-    #[test]
-    #[ignore = "requires a Muse Glimmer 1.5 tokenizer in `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY`"]
-    fn test_muse_glimmer_1_5_renderer_render_prompt_release_parity() {
-        let directory = var("RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY").unwrap();
-        let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
-        let renderer = MuseGlimmer1_5Renderer::new(&tokenizer).unwrap().with_current_date("2026-12-19");
-        let renderer = CheckedRenderer(renderer);
-
-        // The release encodes the whole rendered template at once. `tokenizers` 0.23.3 gives 843 tokens here.
-        let mut text = TOOL_SEGMENTS.iter().map(|(text, _)| *text).collect::<String>();
-        text.push_str("<|start|>assistant");
-        let expected = tokenizer.encode_fragment(&text, SpecialTokenEncoding::Parse).unwrap();
-        assert_eq!(expected.len(), 843);
-        assert_eq!(renderer.render_prompt(&tool_conversation()).unwrap().tokens(), expected);
-    }
-
-    #[test]
     fn test_muse_glimmer_1_5_renderer_render_with_alignment() {
         let renderer = CheckedRenderer(renderer().0.with_current_date("2026-12-19"));
         let arguments = JsonValue::parse(r#"{"k":"<v>"}"#).unwrap();
@@ -1884,6 +1866,38 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_prompt() {
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        assert_eq!(
+            renderer().render_prompt(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[
+                    (&system_block("Reasoning strength: 512."), false),
+                    ("<|start|>user<|message|>Hi<|eot|><|start|>assistant", false),
+                ],
+                Vec::new(),
+            ),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Muse Glimmer 1.5 tokenizer in `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY`"]
+    fn test_muse_glimmer_1_5_renderer_render_prompt_release_parity() {
+        let directory = var("RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY").unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
+        let renderer = MuseGlimmer1_5Renderer::new(&tokenizer).unwrap().with_current_date("2026-12-19");
+        let renderer = CheckedRenderer(renderer);
+
+        // The release encodes the whole rendered template at once. `tokenizers` 0.23.3 gives 843 tokens here.
+        let mut text = TOOL_SEGMENTS.iter().map(|(text, _)| *text).collect::<String>();
+        text.push_str("<|start|>assistant");
+        let expected = tokenizer.encode(&text, SpecialTokenEncoding::Parse).unwrap();
+        assert_eq!(expected.len(), 843);
+        assert_eq!(renderer.render_prompt(&tool_conversation()).unwrap().tokens(), expected);
     }
 
     #[test]
@@ -2079,5 +2093,33 @@ mod tests {
             Err(RendererError::Tokenizer(TokenizerError::Decoding { message }))
                 if message == "unknown token identifier 999",
         ));
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_parse_with_regions() {
+        let call = ToolCall::new("f", JsonValue::parse(r#"{"x":1}"#).unwrap()).unwrap();
+        let message = Message::text(Role::Assistant, "Hi")
+            .with_reasoning("Hm.")
+            .with_tool_call(call.clone())
+            .with_tool_call(call);
+        assert_parsed_regions(&renderer(), &message);
+        assert_parsed_regions(&renderer(), &Message::text(Role::Assistant, "Hi").with_reasoning("Hm."));
+
+        // The region of a text part excludes the header and the end of its block. An empty part has no region.
+        assert_response_regions(
+            &renderer(),
+            renderer().tokenizer(),
+            " to=commentary<|message|><|eom|><|start|>assistant to=user<|message|>b<|eot|>",
+            &[("b", Region::Content { message: 0, part: 1 })],
+        );
+
+        // The token `<|eot|>` ends a block, and `<|end_of_text|>` does not.
+        for (text, expected) in [
+            (" to=self<|message|>a<|eot|>", " to=self<|message|>a<|eot|>"),
+            (" to=self<|message|>a<|end_of_text|>", " to=self<|message|>a"),
+        ] {
+            let expected = [(expected, Region::Reasoning { message: 0 })];
+            assert_response_regions(&renderer(), renderer().tokenizer(), text, &expected);
+        }
     }
 }

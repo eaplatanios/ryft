@@ -1,11 +1,9 @@
 //! Transform sequences in steps and trace the final output back to the original input.
 //!
-//! A [`Processor`] transforms one sequence into another and returns the result as a [`Processed`] value, which pairs
-//! the output with its [`Alignment`]. [`Processor::then`] runs another processor on the output and joins both
-//! alignments, so the result relates the final output to the original input.
-//! The [`fragment_encoder`](crate::AlignedTokenizer::fragment_encoder) and
-//! [`sequence_encoder`](crate::AlignedTokenizer::sequence_encoder) functions of a tokenizer provide the
-//! last step of a pipeline that produces tokens.
+//! A [`Processor`] transforms one sequence into another and returns the result as a [`Processed`] value, which
+//! pairs the output with its [`Alignment`]. [`Processor::then`] runs another processor on the output and joins both
+//! alignments, so the result relates the final output to the original input. The [`encoder`](crate::Tokenizer::encoder)
+//! function of a tokenizer provides the last step of a pipeline that produces tokens.
 //!
 //! The type parameters of an alignment name what the positions on each side count. This crate defines
 //! [`Bytes`](crate::Bytes) and [`Tokens`](crate::Tokens). An application adds a type for its own values, such as
@@ -19,8 +17,8 @@
 //!
 //! ```rust
 //! # use ryft_sequences::{
-//! #     AlignedTokenizer, AlignmentBuilder, AlignmentError, Bytes, HuggingFaceTokenizer, Processed, Processor,
-//! #     Projection, SpecialTokenEncoding,
+//! #     AlignmentBuilder, AlignmentError, Bytes, HuggingFaceTokenizer, Processed, Processor, Projection,
+//! #     SpecialTokenEncoding, Tokenizer,
 //! # };
 //!
 //! /// Positions in a list of words.
@@ -69,7 +67,7 @@
 //! // Bytes:    | a | b | c |
 //! // Tokens:   | a |  bc   |
 //! //           0   1       2
-//! let pipeline = Join.then(tokenizer.fragment_encoder(SpecialTokenEncoding::Literal));
+//! let pipeline = Join.then(tokenizer.encoder(SpecialTokenEncoding::Literal));
 //! let (tokens, alignment) = pipeline.process(&["ab", "c"])?.into_parts();
 //! assert_eq!(tokens, [0, 3]);
 //!
@@ -278,8 +276,8 @@ mod tests {
     use serde_json::{from_value, json, to_value};
 
     use crate::{
-        AlignedTokenizer, AlignmentBuilder, Annotations, Bytes, HuggingFaceTokenizer, Projection, SpecialTokenEncoding,
-        TokenId, Tokens,
+        AlignmentBuilder, Annotations, Bytes, HuggingFaceTokenizer, Projection, SpecialTokenEncoding, TokenId,
+        Tokenizer, Tokens,
     };
 
     use super::*;
@@ -460,7 +458,7 @@ mod tests {
                 }
 
                 let rendered = run_builder.build::<Leaves, Bytes>(run.len(), text.len())?;
-                let encoded = self.0.fragment_encoder(SpecialTokenEncoding::Literal).process(text.as_str())?;
+                let encoded = self.0.encoder(SpecialTokenEncoding::Literal).process(text.as_str())?;
                 builder.add_alignment(&rendered.then(encoded.alignment())?, leaf_count, tokens.len());
                 leaf_count += run.len();
                 tokens.extend(encoded.into_parts().0);
@@ -616,7 +614,7 @@ mod tests {
     #[test]
     fn test_processor_then_actions() {
         let tokenizer = tokenizer();
-        let encoder = tokenizer.fragment_encoder(SpecialTokenEncoding::Literal);
+        let encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
         let actions =
             vec![Action::Say("ball"), Action::Program("kick"), Action::Note, Action::Note, Action::Execute("kick")];
         let request = Request { actions, library: BTreeMap::from([("kick", "foot  ")]) };
@@ -646,7 +644,7 @@ mod tests {
         // Both actions contribute to a single token, and neither of them contains all of its sources.
         let tokenizer = tokenizer();
         let request = Request { actions: vec![Action::Say("foot"), Action::Say("ball")], library: BTreeMap::new() };
-        let pipeline = RenderActions.then(tokenizer.fragment_encoder(SpecialTokenEncoding::Literal));
+        let pipeline = RenderActions.then(tokenizer.encoder(SpecialTokenEncoding::Literal));
         let (tokens, alignment) = pipeline.process(&request).unwrap().into_parts();
         assert_eq!(tokens, vec![13]);
         assert_eq!(alignment.sources(&[0..1]), Ok(vec![0..2]));
@@ -659,7 +657,7 @@ mod tests {
         // Label a prefix of the text and its end before the normalizer removes a space. The token `football` is not in
         // the prefix `foot`, whose end is inside that token.
         let tokenizer = tokenizer();
-        let pipeline = CollapseSpaces.then(tokenizer.fragment_encoder(SpecialTokenEncoding::Literal));
+        let pipeline = CollapseSpaces.then(tokenizer.encoder(SpecialTokenEncoding::Literal));
         for (text, length, expected_tokens, expected_prefix, expected_end) in [
             ("foot  ball", 6, vec![9, 0, 12], vec![0..2], vec![2..2]),
             ("foot  ball", 4, vec![9, 0, 12], vec![0..1], vec![1..1]),

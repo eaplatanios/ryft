@@ -3044,6 +3044,13 @@ environment = """\
   `RYFT_CUTILE_TILEIRAS`"""
 
 [[cases]]
+id = "example-kernels-grouped"
+owner = "ryft"
+example = "kernels_grouped"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
 id = "example-kernels-loops"
 owner = "ryft"
 example = "kernels_loops"
@@ -3061,6 +3068,13 @@ check = "run"
 id = "example-kernels-paged-decode"
 owner = "ryft"
 example = "kernels_paged_decode"
+group = "host"
+check = "run"
+
+[[cases]]
+id = "example-kernels-prompt-tree-attention"
+owner = "ryft"
+example = "kernels_prompt_tree_attention"
 group = "host"
 check = "run"
 
@@ -3125,6 +3139,13 @@ group = "host"
 check = "environment-required"
 manual = true
 environment = "a downloaded Inkling 2 Mini or Small release directory with all indexed shards"
+
+[[cases]]
+id = "example-models-mixed-precision"
+owner = "ryft"
+example = "models_mixed_precision"
+group = "xla-cpu"
+check = "run"
 
 [[cases]]
 id = "example-models-mlp"

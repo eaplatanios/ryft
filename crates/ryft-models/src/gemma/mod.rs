@@ -23,7 +23,7 @@ pub mod vision;
 pub use assistant::Gemma4Assistant;
 pub use audio::{Gemma4Audio, Gemma4AudioEncoder};
 pub use configuration::{Gemma4Configuration, Gemma4Variant};
-pub use decoder::{Gemma4Decoder, Gemma4Model};
+pub use decoder::{Gemma4Decoder, Gemma4Model, Gemma4Training};
 pub use importer::{Gemma4Importer, export_gemma_4_decoder};
 pub use media::Gemma4Media;
 pub use vision::{Gemma4Image, Gemma4VisionEncoder};

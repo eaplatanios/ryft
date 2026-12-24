@@ -6,7 +6,7 @@ use serde_json::json;
 use ryft::kernels::{KernelCallContext, KernelSchedule};
 use ryft::models::{ExpertProjector, MosaicNvfp4ExpertKernel, Nvfp4ExpertProjector};
 use ryft::mosaic::kernels::gpu::{
-    Compiler, GpuOperation, Mma, Options, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize,
+    Compiler, GpuOperation, Mma, Options, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize, tmem_scaled_matmul,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{ArrayCompilationTracer, KernelCompilerBinding, Session};
@@ -17,11 +17,10 @@ use ryft::{
 use ryft_checkpoints::Nvfp4OuterScale;
 use ryft_checkpoints::codecs::{decode_mxfp8, decode_nvfp4, encode_nvfp4};
 
-use crate::kernels::grouped_forward::{SIZE, pack, project};
-
-use super::execution::{DeviceRunner, Program, run_grouped};
+use crate::kernels::execution::{DeviceRunner, Program, run_grouped};
 
 const EXPERTS: usize = 16;
+const SIZE: usize = 128;
 const ROWS: usize = EXPERTS * SIZE;
 const COLUMNS_PER_BLOCK: usize = 32;
 const THREADS: u32 = 192;
@@ -39,32 +38,46 @@ impl Pass {
     /// Keep the model's token-major interface and include all changes of layout in the compiled program.
     fn stage(self, inputs: &[ArrayCompilationTracer]) -> Result<Vec<ArrayCompilationTracer>, ProgramError> {
         let context = inputs[0].value().context();
-        if self == Self::Mxfp8 {
-            let definition = mxfp8::definition(&inputs[0].r#type()).unwrap();
-            return context.call_projected_kernel(&definition, inputs);
-        }
+        let parallel = match self {
+            Self::Mxfp8 => {
+                let definition = mxfp8::definition(&inputs[0].r#type()).unwrap();
+                return context.call_projected_kernel(&definition, inputs);
+            }
+            Self::Inference => {
+                let [left, blocks, rows, right, scales, factors] = inputs else { unreachable!() };
+                let definition = inference::definition(
+                    &left.r#type(),
+                    &blocks.r#type(),
+                    &rows.r#type(),
+                    &right.r#type(),
+                    &scales.r#type(),
+                    &factors.r#type(),
+                )
+                .unwrap();
+                let output = context.call_projected_kernel(&definition, inputs)?.remove(0);
+                return Ok(vec![output.reshape([EXPERTS, SIZE, SIZE])?.transpose([1, 0, 2])?]);
+            }
+            Self::Packing { parallel } | Self::Batched { parallel } => parallel,
+            Self::Training => false,
+        };
 
-        if self == Self::Inference {
-            return Ok(vec![project::<COLUMNS_PER_BLOCK, _>(inputs.try_into().unwrap())?]);
-        }
-
-        if let Self::Packing { parallel } = self {
-            return Ok(pack(&inputs[0], &inputs[1], parallel)?.into());
-        }
-
-        if let Self::Batched { parallel } = self {
-            let projector = Nvfp4ExpertProjector::<ProjectedContext<Session, ArrayType>>::new(1, DataType::F32)?
-                .with_grouped_kernel(MosaicNvfp4ExpertKernel::<COLUMNS_PER_BLOCK>::new(parallel));
-            let (output, pullback) = differentiate_in_parent_at((inputs[0].clone(), inputs[1].clone()))
-                .vjp(|(input, weights)| projector.project_grouped(0, &input, &weights))?;
+        let projector = Nvfp4ExpertProjector::<ProjectedContext<Session, ArrayType>>::new(1, DataType::F32)?
+            .with_grouped_kernel(MosaicNvfp4ExpertKernel::<COLUMNS_PER_BLOCK>::new(parallel));
+        let (output, pullback) = differentiate_in_parent_at((inputs[0].clone(), inputs[1].clone()))
+            .vjp(|(input, weights)| projector.project_grouped(0, &input, &weights))?;
+        if let Self::Batched { .. } = self {
             let (input_gradient, weight_gradient) = pullback.apply_materialized(inputs[2].clone())?;
             return Ok(vec![output, input_gradient, weight_gradient]);
         }
 
+        // Lowering drops the unused forward product when only the packed operands are returned.
+        let packed = pullback.inner().residuals().to_vec().project_parameters::<ArrayType>()?;
+        if let Self::Packing { .. } = self {
+            return Ok(packed);
+        }
+
         // The fused gradient control decodes the inputs inside each contraction.
-        let packed = pack(&inputs[0], &inputs[1], false)?;
-        let output = project::<COLUMNS_PER_BLOCK, _>(&packed)?;
-        let [input, input_scales, tokens, weights, weight_scales, experts] = packed;
+        let [input, input_scales, tokens, weights, weight_scales, experts]: [_; 6] = packed.try_into().unwrap();
         let cotangent = inputs[2].convert_element_type(DataType::BF16)?.transpose([1, 0, 2])?;
         let left = cotangent.reshape([ROWS, SIZE])?;
         let right = cotangent.transpose([0, 2, 1])?.reshape([ROWS, SIZE])?;
@@ -181,6 +194,30 @@ impl Projection {
             Pass::Training | Pass::Batched { .. } => &self.inputs,
         }
     }
+}
+
+/// Measure the product alone with one tile of prepacked activations per expert.
+#[kernel(extension = GpuOperation, grid(expert = EXPERTS, column = SIZE / COLUMNS_PER_BLOCK))]
+fn inference(
+    #[input(data_type = U8, rank = 2, block = [SIZE, SIZE / 2], index = [expert, 0])] left: &Array,
+    #[input(data_type = F8E4M3FN, rank = 2, block = [SIZE, SIZE / 16], index = [expert, 0])] left_scales: &Array,
+    #[input(data_type = F32, rank = 2, block = [SIZE, 1], index = [expert, 0])] left_outer: &Array,
+    #[input(
+        data_type = U8, rank = 2, block = [COLUMNS_PER_BLOCK, SIZE / 2],
+        index = [expert * (SIZE / COLUMNS_PER_BLOCK) + column, 0],
+    )]
+    right: &Array,
+    #[input(
+        data_type = F8E4M3FN, rank = 2, block = [COLUMNS_PER_BLOCK, SIZE / 16],
+        index = [expert * (SIZE / COLUMNS_PER_BLOCK) + column, 0],
+    )]
+    right_scales: &Array,
+    #[input(data_type = F32, rank = 2, block = [1, 1], index = [expert, 0])] right_outer: &Array,
+    #[output(data_type = F32, shape = [ROWS, SIZE], block = [SIZE, COLUMNS_PER_BLOCK], index = [expert, column])]
+    output: &mut Array,
+) {
+    let product = tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load());
+    output.store(product * left_outer.load() * right_outer.load());
 }
 
 /// Decode the saved weights for `dX = G · W` and the saved activations for `dW = Gᵀ · X` inside the consuming block.

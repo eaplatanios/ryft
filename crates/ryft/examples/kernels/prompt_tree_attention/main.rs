@@ -11,11 +11,40 @@
 //!
 //! Numbering tokens in depth-first order puts each subtree in a contiguous interval. For instance, token 99 can
 //! see token 15 because its subtree ends at 192. It cannot see token 16 because that subtree ends at 99, exclusive.
-//! A table skips whole tiles that contain no visible pairs. The kernels check visibility inside the remaining tiles.
+//! By default, tables skip tiles with no visible pairs. The kernels check visibility inside each remaining tile.
 //!
 //! Add `--mixed` to quantize queries, keys and values to NVFP4 and reconstruct them once in BF16 before the
 //! forward pass. The GPU packs and decodes the rows in shared memory. Both passes multiply the same reconstructed
 //! BF16 inputs, accumulate in F32 and keep the output cotangents in BF16.
+//!
+//! By default, three separate kernels compute the gradients in a fixed order. Add `--fused` with BF16, `--mixed`, or
+//! `--online` to compute all three gradients in one traversal. Each program owns 128 keys shared by both query heads.
+//! The largest subtree end tells it how far to scan from its first key, so only the forward pass needs a table.
+//! Two GPU blocks cooperate on each group of 256 output channels. Each program accumulates the key and value
+//! gradients across both heads in F32 before rounding to BF16. Programs reduce partial query gradients in F32.
+//! The GPU can add the contributions in a different order on each run and flush subnormals to zero.
+//!
+//! Use `--balanced` to keep the `BF16` forward pass and replay its scores in `BF16`, then use `E4M3` for the remaining
+//! four products in the fused backward pass. A power of two from 1 to 32 lifts small probabilities and score
+//! derivatives before rounding. Each query chooses this multiplier from its own saved normalizer. The kernel
+//! compensates in the other operands and in the final query gradient, without sharing scales across tokens.
+//!
+//! On a B200, `--cuda --hybrid` packs queries and keys once in `NVFP4` and reuses those rows for score replay.
+//! The online forward pass also saves `E4M3` copies of queries, keys and values. The fused backward pass rounds
+//! the output cotangent to `E5M2` for its wider exponent range and uses `E4M3` for probabilities and score
+//! derivatives. It computes the softmax correction from the original `BF16` cotangent and saved output. The fixed
+//! gains let the kernel prepare all three `E4M3` matrices before the backward pass.
+//!
+//! The balanced and hybrid recipes are experimental. Their reference checks reproduce the chosen rounding.
+//! To assess training quality, also compare the gradients and optimizer updates against `BF16` at the same weights.
+//! Rounding the scores can change which keys receive most of the probability. Even with identical forward results,
+//! errors in the backward pass can accumulate across layers. Use `--cuda --fused` for a `BF16` baseline.
+//!
+//! The synthetic inputs use fixed gains of 512 for the four `FP8` input matrices and 256 for probability
+//! numerators, probabilities and score derivatives.
+//! Values outside the `FP8` range saturate. Recalibrate before changing the data or loss reduction. For example,
+//! multiplying the loss by 256 calls for dividing both the output and score cotangent gains by 256 and adjusting
+//! the compensating factors accordingly.
 //!
 //! On a B200, combine `--cuda` with one of these options to use block-scaled tensor core products.
 //!
@@ -23,12 +52,12 @@
 //! - `--nvfp4-fp8` uses NVFP4 for `Q Kᵀ` and its recomputation, and MXFP8 for the remaining products.
 //! - `--nvfp4` uses NVFP4 throughout. Each block of 16 elements has an E4M3 scale chosen by FourOverSix.
 //!
-//! The kernels pack inputs independently along channels and tokens. The output and value gradient visit 64 tokens
-//! at a time, preserving separate MXFP8 scales for each half. The kernels compute softmax in F32 and quantize the
-//! probabilities or score cotangents before multiplying them. The backward pass treats rounding as the identity
+//! The kernels pack inputs independently along channels and tokens. The output and separate value gradient visit
+//! 64 tokens at a time, preserving one MXFP8 scale for each half. The kernels compute softmax in F32 and quantize
+//! the probabilities or score cotangents before multiplying them. The backward pass treats rounding as the identity
 //! and uses the encoding along each product's contracting axis. To differentiate softmax, it subtracts the
-//! probability-weighted mean of the same packed `dO Vᵀ` products. The two encodings of V can differ,
-//! so `dO · O` would give a different mean.
+//! probability-weighted mean of the same packed `dO Vᵀ` products. The two encodings of V can differ, so `dO · O`
+//! would give a different mean.
 //!
 //! By default, the block-scaled kernels take the output cotangent up front and reuse row statistics across both
 //! passes. Add `--split` to run forward without the cotangent and keep the channel encodings of Q and K on the
@@ -39,25 +68,35 @@
 //! Compared with `--split`, this saves one traversal in each pass. It changes the rounding of the output and
 //! the query and key gradients.
 //!
+//! With `--online --fused`, the query and key gradients share one tile of score derivatives. Each visit encodes
+//! that tile twice in MXFP8, once along queries and once along keys. The value gradient uses the probabilities,
+//! including the unit probability at each root where the score derivative is zero.
+//!
 //! The mask excludes invisible keys from softmax. Packing V along tokens still lets a later token or a sibling in the
-//! same block influence the scale used to round a visible value. Use the BF16 or reconstructed mode when each output
-//! must be independent of all invisible inputs.
+//! same block influence the scale used to round a visible value. `BF16`, reconstructed, balanced and hybrid modes keep
+//! each output independent of invisible inputs.
 //!
 //! The host interpreter uses 16 channels per head. With the CUDA 13 PJRT plugin, `--cuda` uses 256 channels. Add
-//! `--global` to try the 512-channel BF16 schedule on the same tree with the same two query heads. The output and value
-//! gradient visit 64 tokens at a time. The query and key gradients visit 16 to fit both score products.
+//! `--global` to try 512 channels with `BF16` or `--balanced` on the same tree with the same two query heads. The
+//! output and separate value gradient visit 64 tokens at a time. The separate query and key gradients visit 16 to fit
+//! both score products.
 //!
-//! Each mode checks every output and gradient by following parent pointers. The BF16 and reconstructed modes use an
-//! `f64` reference on the original or reconstructed inputs. The block-scaled reference uses dense F32 arithmetic with
-//! the same quantization axes and BF16 output boundaries. These checks measure implementation error within each mode.
-//! Quantization can change both the output and gradients relative to BF16.
+//! Each mode checks every output and gradient by following parent pointers. The `BF16` and reconstructed modes use an
+//! `f64` reference on the original or reconstructed inputs. Other references use `F32` with the same quantization
+//! axes and `BF16` output boundaries. They compute each row's normalizer directly, so the summation order can differ
+//! from the kernel's. These checks measure implementation error within each mode. Quantizing the scores can change
+//! both the output and the gradient direction relative to `BF16`.
 //!
 //! ```sh
 //! cargo run -p ryft --no-default-features --example kernels_prompt_tree_attention
 //! cargo run -p ryft --no-default-features --example kernels_prompt_tree_attention -- --mixed
+//! cargo run -p ryft --no-default-features --example kernels_prompt_tree_attention -- --balanced
 //! cargo test -p ryft --no-default-features --example kernels_prompt_tree_attention
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --fused
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --global
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --balanced
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --hybrid
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --mixed
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --mxfp8
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --nvfp4-fp8
@@ -66,6 +105,8 @@
 //!   -- --cuda --mxfp8 --split
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention \
 //!   -- --cuda --nvfp4-fp8 --online
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention \
+//!   -- --cuda --mxfp8 --online --fused
 //! ```
 
 use std::error::Error;
@@ -73,8 +114,9 @@ use std::iter::successors;
 
 use ryft::kernels::KernelCall;
 use ryft::{
-    Array, ArrayElement, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, Mul,
-    Nvfp4GlobalScaling, ProgramError, Reduce, ReductionKind, Reshape, Transpose, Typed, bf16,
+    And, Array, ArrayElement, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, Clamp, ConvertElementType,
+    DataType, Div, FillLike, Mul, Nvfp4GlobalScaling, OneLike, ProgramError, Reduce, ReductionKind, Reshape, Transpose,
+    Typed, ZeroLike, bf16,
 };
 
 use self::kernels::{ROWS, forward, key_gradients, query_gradients, value_gradients};
@@ -83,12 +125,19 @@ use self::kernels::{ROWS, forward, key_gradients, query_gradients, value_gradien
 #[allow(clippy::too_many_arguments)]
 mod kernels;
 
+// The fused backward pass takes all four matrices and the saved row statistics in one call.
+#[allow(clippy::too_many_arguments)]
+mod fused;
+
+// The `E4M3` backward pass also takes the two `BF16` operands for replaying the scores.
+#[allow(clippy::too_many_arguments)]
+mod balanced;
+
 // Each packed matrix contributes its elements, block scales and, for NVFP4, outer factors.
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "mosaic")]
 mod native;
 
-#[cfg(feature = "mosaic")]
 mod reference;
 
 /// Number of tokens across all trees, a multiple of the output tile size.
@@ -110,6 +159,8 @@ const WINDOW_TILES: usize = 256;
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Precision {
     Bf16,
+    Balanced,
+    Hybrid,
     Reconstructed,
     Mxfp8,
     Nvfp4Fp8,
@@ -119,7 +170,7 @@ enum Precision {
 impl Precision {
     /// Whether the products consume block scales directly on the tensor cores.
     fn is_native(self) -> bool {
-        matches!(self, Self::Mxfp8 | Self::Nvfp4Fp8 | Self::Nvfp4)
+        matches!(self, Self::Hybrid | Self::Mxfp8 | Self::Nvfp4Fp8 | Self::Nvfp4)
     }
 
     /// Width of a token tile for the query and key gradients.
@@ -178,9 +229,8 @@ fn matrix<const SIZE: usize>(heads: usize, mut state: u32) -> Result<Array, Box<
     Ok(Array::from_elements(ArrayType::new_static(DataType::BF16, [TOKENS, heads, SIZE]), &data)?)
 }
 
-/// Computes subtree ends from leaves to roots. Only the fully NVFP4 kernels share the same visit tables
-/// across all four outputs. The other modes use narrower visits for the query and key gradients.
-fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dyn Error>> {
+/// Computes subtree ends from leaves to roots and builds the visit tables for the selected kernels.
+fn example<const SIZE: usize>(precision: Precision, fused: bool) -> Result<Vec<Array>, Box<dyn Error>> {
     let mut ends = (1..=TOKENS as u32).collect::<Vec<_>>();
     for token in (0..TOKENS).rev() {
         if let Some(parent) = parent(token) {
@@ -198,13 +248,18 @@ fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dy
 
     // A single loop avoids unrolling every 256-tile window of a long global sequence.
     let index_type = if SIZE == 512 || precision.is_native() { DataType::U32 } else { DataType::U8 };
-    let width = if SIZE == 512 { 16 } else { precision.gradient_width() };
     inputs.extend(visits(&ends, 64, true, index_type)?);
-    if width != 64 {
-        inputs.extend(visits(&ends, width, true, index_type)?);
-        inputs.extend(visits(&ends, width, false, index_type)?);
+    if matches!(precision, Precision::Balanced | Precision::Hybrid) {
+        let mask = (0..TOKENS).map(|token| if parent(token).is_some() { 1.0f32 } else { 0.0 }).collect::<Vec<_>>();
+        inputs.push(Array::vector(mask)?);
+    } else if !fused {
+        let width = if SIZE == 512 { 16 } else { precision.gradient_width() };
+        if width != 64 {
+            inputs.extend(visits(&ends, width, true, index_type)?);
+            inputs.extend(visits(&ends, width, false, index_type)?);
+        }
+        inputs.extend(visits(&ends, 64, false, index_type)?);
     }
-    inputs.extend(visits(&ends, 64, false, index_type)?);
 
     Ok(inputs)
 }
@@ -246,26 +301,22 @@ fn attention<Index: ArrayElement, const SIZE: usize, const WIDTH: usize, const S
     inputs: &[V],
 ) -> Result<[V; 4], ProgramError>
 where
-    V: KernelCall + ConvertElementType + Reshape + Transpose + Mul + Reduce,
+    V: KernelCall
+        + ZeroLike
+        + OneLike
+        + ConvertElementType
+        + Div
+        + Reshape
+        + Transpose
+        + Mul
+        + Reduce
+        + And
+        + Clamp
+        + FillLike,
 {
-    let [
-        queries,
-        keys,
-        values,
-        cotangents,
-        ends,
-        tiles,
-        counts,
-        query_tiles,
-        query_counts,
-        key_tiles,
-        key_counts,
-        value_tiles,
-        value_counts,
-    ] = inputs
-    else {
+    let [queries, keys, values, cotangents, ends, tiles, counts, backward @ ..] = inputs else {
         return Err(ProgramError::InvalidArgument {
-            message: "expected matrices, subtree ends and four visit tables".into(),
+            message: "expected matrices, subtree ends and visit tables".into(),
         });
     };
 
@@ -286,45 +337,78 @@ where
         .reduce(&[2], ReductionKind::Sum)?
         .transpose([1, 0])?;
     let cotangents = cotangents.reshape([TOKENS, HEADS * SIZE])?;
-    let query_gradient = query_gradients::<Index, WIDTH, SIZE, STAGES, _>(
-        &queries,
-        &keys,
-        &values,
-        &cotangents,
-        &maxima,
-        &normalizers,
-        &projections,
-        &end_rows,
-        query_tiles,
-        query_counts,
-    )?;
-    let key_gradient = key_gradients::<Index, WIDTH, SIZE, STAGES, _>(
-        &queries,
-        &keys,
-        &values,
-        &cotangents,
-        &maxima,
-        &normalizers,
-        &projections,
-        ends,
-        key_tiles,
-        key_counts,
-    )?;
-    let value_gradient = value_gradients::<Index, 64, SIZE, _>(
-        &queries,
-        &keys,
-        &cotangents,
-        &maxima,
-        &normalizers,
-        ends,
-        value_tiles,
-        value_counts,
-    )?;
+
+    let (query_gradient, key_gradient, value_gradient) = match backward {
+        [] => fused::backward::<SIZE, MEMBERS, _>(
+            &queries,
+            &keys,
+            &values,
+            &cotangents,
+            &maxima,
+            &normalizers,
+            &projections,
+            ends,
+        )?,
+        [mask] => balanced::backward::<SIZE, MEMBERS, _>(
+            &queries,
+            &keys,
+            &values,
+            &cotangents,
+            &maxima,
+            &normalizers,
+            &projections,
+            ends,
+            mask,
+        )?,
+        [query_tiles, query_counts, key_tiles, key_counts, value_tiles, value_counts] => {
+            let query_gradient = query_gradients::<Index, WIDTH, SIZE, STAGES, _>(
+                &queries,
+                &keys,
+                &values,
+                &cotangents,
+                &maxima,
+                &normalizers,
+                &projections,
+                &end_rows,
+                query_tiles,
+                query_counts,
+            )?;
+            let key_gradient = key_gradients::<Index, WIDTH, SIZE, STAGES, _>(
+                &queries,
+                &keys,
+                &values,
+                &cotangents,
+                &maxima,
+                &normalizers,
+                &projections,
+                ends,
+                key_tiles,
+                key_counts,
+            )?;
+            let value_gradient = value_gradients::<Index, 64, SIZE, _>(
+                &queries,
+                &keys,
+                &cotangents,
+                &maxima,
+                &normalizers,
+                ends,
+                value_tiles,
+                value_counts,
+            )?;
+            (query_gradient, sum_heads::<SIZE, _>(&key_gradient)?, sum_heads::<SIZE, _>(&value_gradient)?)
+        }
+        _ => {
+            return Err(ProgramError::InvalidArgument {
+                message: "expected a root mask, three backward visit tables or no additional inputs".into(),
+            });
+        }
+    };
+
     Ok([
         output,
         query_gradient.reshape([TOKENS, HEADS, SIZE])?,
-        sum_heads::<SIZE, _>(&key_gradient)?,
-        sum_heads::<SIZE, _>(&value_gradient)?,
+        key_gradient.reshape([TOKENS, GROUPS, SIZE])?,
+        value_gradient.reshape([TOKENS, GROUPS, SIZE])?,
     ])
 }
 
@@ -389,7 +473,12 @@ fn check_metrics(actual: &Array, expected: &[f64], name: &str) -> Result<(), Box
     assert_eq!(actual.len(), expected.len());
     let error = actual.iter().zip(expected).map(|(a, &b)| (a.to_f64() - b).powi(2)).sum::<f64>();
     let norm = expected.iter().map(|value| value * value).sum::<f64>();
-    let relative = (error / norm).sqrt();
+    let relative = if norm == 0.0 {
+        assert_eq!(error, 0.0);
+        0.0
+    } else {
+        (error / norm).sqrt()
+    };
     println!("{name} relative L2 error against the reference = {relative:.6}");
     assert!(relative < 0.01);
     Ok(())
@@ -402,6 +491,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut global = false;
     let mut split = false;
     let mut online = false;
+    let mut fused = false;
     for option in std::env::args().skip(1) {
         let selected = match option.as_str() {
             "--cuda" => {
@@ -420,16 +510,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                 online = true;
                 continue;
             }
+            "--fused" => {
+                fused = true;
+                continue;
+            }
+            "--balanced" => Precision::Balanced,
+            "--hybrid" => {
+                online = true;
+                fused = true;
+                Precision::Hybrid
+            }
             "--mixed" => Precision::Reconstructed,
             "--mxfp8" => Precision::Mxfp8,
             "--nvfp4-fp8" => Precision::Nvfp4Fp8,
             "--nvfp4" => Precision::Nvfp4,
             _ => {
-                return Err(
-                    "expected `--cuda`, `--global`, `--split`, `--online`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` \
-                     or `--nvfp4`"
-                        .into(),
-                );
+                return Err("expected `--cuda`, `--global`, `--fused`, `--split`, `--online`, `--balanced`, \
+                     `--hybrid`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` or `--nvfp4`"
+                    .into());
             }
         };
 
@@ -440,12 +538,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         precision = selected;
     }
 
-    if global && (!cuda || precision != Precision::Bf16) {
-        return Err("`--global` requires `--cuda` without a precision option".into());
+    if global && (!cuda || !matches!(precision, Precision::Bf16 | Precision::Balanced)) {
+        return Err("`--global` requires `--cuda` with BF16 or `--balanced`".into());
     }
 
-    if online && !matches!(precision, Precision::Mxfp8 | Precision::Nvfp4Fp8) {
-        return Err("`--online` requires `--mxfp8` or `--nvfp4-fp8`".into());
+    if fused && precision.is_native() && !online {
+        return Err("`--fused` with block-scaled products requires `--online`".into());
+    }
+
+    if online && !matches!(precision, Precision::Mxfp8 | Precision::Nvfp4Fp8 | Precision::Hybrid) {
+        return Err("`--online` requires `--hybrid`, `--mxfp8` or `--nvfp4-fp8`".into());
     }
 
     if split && !precision.is_native() {
@@ -455,9 +557,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if cuda {
         #[cfg(feature = "mosaic")]
         return if global {
-            cuda::run::<512>(precision, split, online)
+            cuda::run::<512>(precision, split, online, fused)
         } else {
-            cuda::run::<256>(precision, split, online)
+            cuda::run::<256>(precision, split, online, fused)
         };
 
         #[cfg(not(feature = "mosaic"))]
@@ -468,12 +570,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("native block-scaled products require `--cuda`".into());
     }
 
-    let mut inputs = example::<16>(precision)?;
+    let mut inputs = example::<16>(precision, fused)?;
     if precision == Precision::Reconstructed {
         reconstruct(&mut inputs)?;
     }
 
-    check::<16>(&inputs, &attention::<u8, 16, 32, 4, _>(&inputs)?)
+    let outputs = attention::<u8, 16, 32, 4, _>(&inputs)?;
+    if precision == Precision::Balanced {
+        return reference::check_fp8::<16>(&inputs, &outputs, precision);
+    }
+    check::<16>(&inputs, &outputs)
 }
 
 /// Runs the attention kernels, including layout changes and any saved encodings, on the GPU.
@@ -492,7 +598,7 @@ mod cuda {
         Typed, kernel,
     };
 
-    use super::{GROUPS, HEADS, Precision, TOKENS, attention, check, example, reconstruct};
+    use super::{GROUPS, HEADS, MEMBERS, Precision, TOKENS, attention, check, example, fused, reconstruct};
 
     /// Each warp rounds one head of one token. Packed values and scales stay in shared memory.
     #[kernel(
@@ -529,6 +635,7 @@ mod cuda {
         precision: Precision,
         split: bool,
         online: bool,
+        fused: bool,
     ) -> Result<(), Box<dyn Error>> {
         let session = Session::builder().platform(Platform::Cuda).build()?;
         let device = session.client().addressable_devices()?.into_iter().next().ok_or("no CUDA device")?;
@@ -547,9 +654,18 @@ mod cuda {
             MosaicGpuCustomCallAdapter,
             DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
         )?;
+        let binding = if precision == Precision::Balanced {
+            super::balanced::with_backward::<SIZE, MEMBERS>(binding, TOKENS, HEADS)?
+        } else if fused && precision.is_native() {
+            super::native::with_backward(binding, precision)?
+        } else if fused {
+            fused::with_backward::<SIZE, MEMBERS>(binding, TOKENS, HEADS)?
+        } else {
+            binding
+        };
 
-        let mut inputs = example::<SIZE>(precision)?;
-        if online {
+        let mut inputs = example::<SIZE>(precision, fused)?;
+        if online && precision != Precision::Hybrid {
             inputs.push(ryft::Array::vector(root_mask(&inputs[4].elements::<u32>()?))?);
         }
         let options = CompilationOptions::new(session.mesh([])?).with_kernel_compiler_binding(binding);
@@ -610,8 +726,11 @@ mod cuda {
             host.push(output.as_array().ok_or("expected an array output")?.copy_to_host()?);
         }
 
+        if matches!(precision, Precision::Balanced | Precision::Hybrid) {
+            return super::reference::check_fp8::<SIZE>(&inputs, &host, precision);
+        }
         if precision.is_native() {
-            return super::reference::check(&inputs, &host, precision, online);
+            return super::reference::check(&inputs, &host, precision, online, fused);
         }
         if precision == Precision::Reconstructed {
             reconstruct(&mut inputs)?;
@@ -652,7 +771,7 @@ mod tests {
 
     #[test]
     fn test_reconstruct() -> Result<(), Box<dyn Error>> {
-        let inputs = example::<16>(Precision::Bf16)?;
+        let inputs = example::<16>(Precision::Bf16, false)?;
         let mut mixed = inputs.clone();
         reconstruct(&mut mixed)?;
         for (original, rounded) in inputs[..3].iter().zip(&mixed[..3]) {
@@ -661,5 +780,102 @@ mod tests {
         }
         assert_eq!(inputs[3..], mixed[3..]);
         Ok(())
+    }
+
+    #[test]
+    fn test_attention_fused() -> Result<(), Box<dyn Error>> {
+        // The two query heads share a key/value head. The second branch crosses a tile boundary, so its last queries
+        // receive contributions from both key tiles. The final padding token sees only itself.
+        let inputs = example::<16>(Precision::Bf16, true)?;
+        let outputs = attention::<u8, 16, 32, 4, _>(&inputs)?;
+        check::<16>(&inputs, &outputs)
+    }
+
+    #[test]
+    fn test_attention_fused_head_accumulation() -> Result<(), Box<dyn Error>> {
+        // Tokens 1 and 2 attend equally to themselves and token 0. Their values cancel the root's value, so the
+        // output and its projection are zero at both tokens.
+        let mut ends = (1..=ROWS as u32).collect::<Vec<_>>();
+        ends[0] = 3;
+        let mut values = vec![bf16::ONE; ROWS];
+        values[1..3].fill(-bf16::ONE);
+        let mut normalizers = [1f32; ROWS];
+        normalizers[1..3].fill(2.0);
+        let zeros = Array::matrix(8, ROWS, vec![0f32; 8 * ROWS])?;
+
+        // The first and last heads contribute 1 + 1/256 and -1 to both root gradients. Rounding the first
+        // contribution to BF16 before summing the heads would lose the residual.
+        let mut cotangents = vec![bf16::ZERO; ROWS * 8];
+        cotangents[8] = bf16::from_f32(2.0);
+        cotangents[15] = bf16::from_f32(-2.0);
+        cotangents[16] = bf16::from_f32(1.0 / 128.0);
+        let (_, key, value) = fused::backward::<1, 8, _>(
+            &Array::matrix(ROWS, 8, vec![bf16::ONE; ROWS * 8])?,
+            &Array::matrix(ROWS, 1, vec![bf16::ZERO; ROWS])?,
+            &Array::matrix(ROWS, 1, values)?,
+            &Array::matrix(ROWS, 8, cotangents)?,
+            &zeros,
+            &Array::matrix(8, ROWS, normalizers.repeat(8))?,
+            &zeros,
+            &Array::vector(ends)?,
+        )?;
+
+        let mut expected = [bf16::ZERO; ROWS];
+        expected[0] = bf16::from_f32(1.0 / 256.0);
+        expected[2] = -expected[0];
+        assert_eq!(key.elements::<bf16>()?, expected);
+        expected[2] = expected[0];
+        assert_eq!(value.elements::<bf16>()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_attention_fused_empty_interval() -> Result<(), Box<dyn Error>> {
+        // With no queries to visit, both accumulators and the shared query gradient retain their initial values.
+        let matrix = Array::matrix(128, 256, vec![bf16::ONE; 128 * 256])?;
+        let statistics = Array::matrix(1, 128, vec![1f32; 128])?;
+        let ends = Array::vector(vec![0u32; 128])?;
+        let (query, key, value) = fused::backward::<256, 1, _>(
+            &matrix,
+            &matrix,
+            &matrix,
+            &matrix,
+            &statistics,
+            &statistics,
+            &statistics,
+            &ends,
+        )?;
+        let zero = matrix.zero_like()?;
+        assert_eq!(query, zero);
+        assert_eq!(key, zero);
+        assert_eq!(value, zero);
+        Ok(())
+    }
+
+    #[test]
+    fn test_attention_balanced() -> Result<(), Box<dyn Error>> {
+        let mut inputs = example::<16>(Precision::Balanced, true)?;
+        let outputs = attention::<u8, 16, 32, 4, _>(&inputs)?;
+        reference::check_fp8::<16>(&inputs, &outputs, Precision::Balanced)?;
+
+        // Token 99 starts a sibling branch in the same tile as token 98. Its cotangent cannot contribute to the keys
+        // and values on the first branch, including through the scaling factors.
+        let mut cotangents = inputs[3].elements::<bf16>()?;
+        cotangents[99 * HEADS * 16..100 * HEADS * 16].fill(bf16::ZERO);
+        inputs[3] = Array::from_elements(ArrayType::new_static(DataType::BF16, [TOKENS, HEADS, 16]), &cotangents)?;
+        let changed = attention::<u8, 16, 32, 4, _>(&inputs)?;
+        for index in [2, 3] {
+            let original = outputs[index].elements::<bf16>()?;
+            let updated = changed[index].elements::<bf16>()?;
+            let branch = 16 * GROUPS * 16..99 * GROUPS * 16;
+            assert_eq!(original[branch.clone()], updated[branch]);
+            assert_ne!(original, updated);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_metrics_zero_gradient() -> Result<(), Box<dyn Error>> {
+        check_metrics(&Array::vector(vec![bf16::ZERO; 2])?, &[0.0, 0.0], "query gradient")
     }
 }

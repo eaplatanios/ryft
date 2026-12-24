@@ -16,8 +16,9 @@
 //! the token limit, then call [`Renderer::parse`] to interpret the response. Parsing can lose information such as the
 //! spelling of tool arguments and the names of authors. Keep the [sampled tokens](#sampled-tokens) for replay.
 //!
-//! Use an [`AlignedRenderer`] to find the messages that a token comes from and the tokens of each [`Turn`] and
-//! [`Region`] of the conversation. It returns the same tokens and mask as the [`Renderer`].
+//! Use [`Renderer::render_with_alignment`] to find the messages that a token comes from and the tokens of each [`Turn`]
+//! and [`Region`] of the conversation. It returns the same tokens and mask as [`Renderer::render`]. Use
+//! [`Renderer::parse_with_regions`] to label the tokens of a sampled response with the same regions.
 //!
 //! # Sampled Tokens
 //!
@@ -146,8 +147,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    AlignedTokenizer, Alignment, AlignmentBuilder, AlignmentError, Annotations, Bytes, Processed, Processor,
-    Projection, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
+    Alignment, AlignmentBuilder, AlignmentError, Annotations, Bytes, Processed, Processor, Projection,
+    SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError, Tokens,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -183,62 +184,22 @@ pub struct Messages;
 
 /// Converts a [`Conversation`] into the tokens of one model format and parses the responses that the model samples.
 /// Implementations must preserve [sampled tokens](crate::renderers#sampled-tokens) and their supervision.
-pub trait Renderer {
-    /// Returns the number of tokens that fit in the context, including media placeholders and the generation prefix.
-    fn maximum_sequence_length(&self) -> usize;
-
-    /// Renders `conversation` as complete turns with supervision and media placeholder spans. The renderer uses each
-    /// assistant message's [sampled tokens](Message::with_sampled_tokens) verbatim if present.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RendererError::InvalidConversation`] for unsupported inputs, invalid sampled tokens or a conversation
-    /// that exceeds [`Self::maximum_sequence_length`]. Encoding text or serializing tool data can return
-    /// [`RendererError::Tokenizer`] or [`RendererError::Json`], respectively.
-    fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError>;
-
-    /// Renders the context for a new assistant response, including the model's generation prefix, if any. The prefix
-    /// itself is never supervised.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::render`] or [`RendererError::InvalidConversation`] when the format cannot start a
-    /// response here (e.g., after a conversation terminator or inside an unfinished response).
-    fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError>;
-
-    /// Returns the token identifiers at which sampling of an assistant turn stops.
-    fn stop_tokens(&self) -> &[TokenId];
-
-    /// Parses one sampled assistant turn with or without its trailing stop token. The returned message contains only
-    /// the parsed fields. Keep the original [sampled tokens](Message::with_sampled_tokens) for replay, even if parsing
-    /// fails. When a Gemma prompt opens a thought channel, use [`Gemma4Renderer::parse_response`] with that prompt.
-    ///
-    /// Parsing treats one text block as a scalar string unless an empty block accompanies reasoning or tool calls.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RendererError::MalformedResponse`] for malformed output or tokens after a stop token, and
-    /// [`RendererError::Tokenizer`] if decoding fails.
-    fn parse(&self, tokens: &[TokenId]) -> Result<Message, RendererError>;
-}
-
-// TODO(eaplatanios): Can we make `Renderer` always keep alignment around?
-/// [`Renderer`] that can report which messages, turns and regions its tokens belong to.
 ///
-/// The conversations are the same as those of the [`Renderer`] functions, which skip the work of recording this
-/// information. The renderers of this crate implement this trait if their tokenizer is an [`AlignedTokenizer`].
+/// # Tracing Tokens to Messages
 ///
-/// In the [`Alignment`] that both functions return, a token comes from every message whose text it encodes, so adjacent
-/// messages can share a token. [Sampled tokens](Message::with_sampled_tokens) and media placeholders come from the
-/// message that contains them. The formatted arguments of a tool call come from its message, including their
+/// [`Self::render_with_alignment`] and [`Self::render_prompt_with_alignment`] also report which messages, turns and
+/// regions the tokens belong to. The conversations are the same as those of [`Self::render`] and
+/// [`Self::render_prompt`], which skip the work of recording this information.
+///
+/// In the [`Alignment`] that these functions return, a token comes from every message whose text it encodes, so
+/// adjacent messages can share a token. [Sampled tokens](Message::with_sampled_tokens) and media placeholders come from
+/// the message that contains them. The formatted arguments of a tool call come from its message, including their
 /// punctuation and markup but not special tokens. If a format repeats the name of a function in a tool result, the name
 /// comes from the message that supplied it. Everything else is generated, including special tokens, tool declarations
 /// and settings. Text that the format omits has no tokens.
 ///
 /// The alignment has no exact boundaries, because a format can put delimiters between two messages and use a message in
 /// several places. Use [`AnnotatedConversation::turns`] to find where the format starts and ends each turn.
-///
-/// Every pointer that forwards [`Renderer`] also forwards this trait.
 ///
 /// # Example
 ///
@@ -247,8 +208,7 @@ pub trait Renderer {
 ///
 /// ```rust
 /// # use ryft_sequences::{
-/// #     AlignedRenderer, Conversation, Gemma4Renderer, Gemma4Template, HuggingFaceTokenizer, Message, Projection,
-/// #     Role,
+/// #     Conversation, Gemma4Renderer, Gemma4Template, HuggingFaceTokenizer, Message, Projection, Renderer, Role,
 /// # };
 /// #
 /// # const DEFINITION: &str = r#"{
@@ -318,24 +278,58 @@ pub trait Renderer {
 /// # Ok(())
 /// # }
 /// ```
-pub trait AlignedRenderer: Renderer {
-    /// Renders `conversation` like [`Renderer::render`] and aligns the tokens with its messages.
+pub trait Renderer {
+    /// Returns the number of tokens that fit in the context, including media placeholders and the generation prefix.
+    fn maximum_sequence_length(&self) -> usize;
+
+    /// Renders `conversation` as complete turns with supervision and media placeholder spans. The renderer uses each
+    /// assistant message's [sampled tokens](Message::with_sampled_tokens) verbatim if present.
+    ///
+    /// The default implementation calls [`Self::render_with_alignment`] and drops the alignment and the labels.
+    /// Renderers override this function to avoid the work of recording them.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Renderer::render`], or [`RendererError::Alignment`] if the tokenizer reports an
-    /// alignment that does not match the text.
+    /// Returns [`RendererError::InvalidConversation`] for unsupported inputs, invalid sampled tokens or a conversation
+    /// that exceeds [`Self::maximum_sequence_length`]. Encoding text or serializing tool data can return
+    /// [`RendererError::Tokenizer`] or [`RendererError::Json`], respectively.
+    #[inline]
+    fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+        Ok(self.render_with_alignment(conversation)?.into_parts().0.into_rendered())
+    }
+
+    /// Renders `conversation` like [`Self::render`] and aligns the tokens with its messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::render`], or [`RendererError::Alignment`] if the tokenizer reports an alignment
+    /// that does not match the text.
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
     ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError>;
 
-    /// Renders `conversation` like [`Renderer::render_prompt`] and aligns the tokens with its messages. The generation
+    /// Renders the context for a new assistant response, including the model's generation prefix, if any. The prefix
+    /// itself is never supervised.
+    ///
+    /// The default implementation calls [`Self::render_prompt_with_alignment`] and drops the alignment and the labels.
+    /// Renderers override this function to avoid the work of recording them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::render`] or [`RendererError::InvalidConversation`] when the format cannot start a
+    /// response here (e.g., after a conversation terminator or inside an unfinished response).
+    #[inline]
+    fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+        Ok(self.render_prompt_with_alignment(conversation)?.into_parts().0.into_rendered())
+    }
+
+    /// Renders `conversation` like [`Self::render_prompt`] and aligns the tokens with its messages. The generation
     /// prefix has a generated origin and the label [`Region::GenerationPrefix`].
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Renderer::render_prompt`], or [`RendererError::Alignment`] if the tokenizer reports an
+    /// Returns the errors of [`Self::render_prompt`], or [`RendererError::Alignment`] if the tokenizer reports an
     /// alignment that does not match the text.
     fn render_prompt_with_alignment(
         &self,
@@ -359,10 +353,46 @@ pub trait AlignedRenderer: Renderer {
     {
         ConversationProcessor { renderer: self, prompt: true }
     }
+
+    /// Returns the token identifiers at which sampling of an assistant turn stops.
+    fn stop_tokens(&self) -> &[TokenId];
+
+    /// Parses one sampled assistant turn with or without its trailing stop token. The returned message contains only
+    /// the parsed fields. Keep the original [sampled tokens](Message::with_sampled_tokens) for replay, even if parsing
+    /// fails. When a Gemma prompt opens a thought channel, use [`Gemma4Renderer::parse_response`] with that prompt.
+    ///
+    /// Parsing treats one text block as a scalar string unless an empty block accompanies reasoning or tool calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::MalformedResponse`] for malformed output or tokens after a stop token, and
+    /// [`RendererError::Tokenizer`] if decoding fails.
+    #[inline]
+    fn parse(&self, tokens: &[TokenId]) -> Result<Message, RendererError> {
+        Ok(self.parse_with_regions(tokens)?.0)
+    }
+
+    /// Parses `tokens` like [`Self::parse`] and labels the tokens of each part of the message with its [`Region`], in
+    /// which the message has index 0. The annotations cover all of `tokens`, including a stop token.
+    ///
+    /// A region covers the same tokens as the one that [`Self::render_with_alignment`] reports for the same part of a
+    /// message without [sampled tokens](Message::with_sampled_tokens), including delimiters. That function does not
+    /// label the parts of sampled tokens, so use this one for them. The first region can lack a header that the prompt
+    /// already contains, and the last one can lack its closing delimiter if sampling stopped early. If the model splits
+    /// its reasoning into several blocks, each of them has its own range. A part without tokens has no region.
+    ///
+    /// To find the text that a token inside a region contributes to, use [`Tokenizer::decode_with_alignment`] on the
+    /// tokens of that region. When a Gemma prompt opens a thought channel, use
+    /// [`Gemma4Renderer::parse_response_with_regions`] with that prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::parse`].
+    fn parse_with_regions(&self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError>;
 }
 
-/// [`Processor`] that renders a [`Conversation`] with an [`AlignedRenderer`]. Create one with
-/// [`AlignedRenderer::conversation_processor`] or [`AlignedRenderer::prompt_processor`].
+/// [`Processor`] that renders a [`Conversation`] with a [`Renderer`]. Create one with
+/// [`Renderer::conversation_processor`] or [`Renderer::prompt_processor`].
 #[derive(Clone, Debug)]
 pub struct ConversationProcessor<'o, R> {
     /// Renderer of the conversation.
@@ -372,7 +402,7 @@ pub struct ConversationProcessor<'o, R> {
     prompt: bool,
 }
 
-impl<R: AlignedRenderer> Processor<Conversation> for ConversationProcessor<'_, R> {
+impl<R: Renderer> Processor<Conversation> for ConversationProcessor<'_, R> {
     type Source = Messages;
     type Target = Tokens;
     type Output = AnnotatedConversation;
@@ -390,8 +420,7 @@ impl<R: AlignedRenderer> Processor<Conversation> for ConversationProcessor<'_, R
     }
 }
 
-/// Implements [`Renderer`] and [`AlignedRenderer`] for a pointer to a renderer `R` by forwarding every function to that
-/// renderer. The pointer only implements the traits that `R` implements.
+/// Implements [`Renderer`] for a pointer to a renderer `R` by forwarding every function to that renderer.
 macro_rules! impl_renderer_for_pointer {
     // Accepts the pointer type, which must dereference to `R`.
     ($pointer:ty) => {
@@ -407,8 +436,24 @@ macro_rules! impl_renderer_for_pointer {
             }
 
             #[inline]
+            fn render_with_alignment(
+                &self,
+                conversation: &Conversation,
+            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+                (**self).render_with_alignment(conversation)
+            }
+
+            #[inline]
             fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
                 (**self).render_prompt(conversation)
+            }
+
+            #[inline]
+            fn render_prompt_with_alignment(
+                &self,
+                conversation: &Conversation,
+            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+                (**self).render_prompt_with_alignment(conversation)
             }
 
             #[inline]
@@ -420,23 +465,13 @@ macro_rules! impl_renderer_for_pointer {
             fn parse(&self, tokens: &[TokenId]) -> Result<Message, RendererError> {
                 (**self).parse(tokens)
             }
-        }
-
-        impl<R: AlignedRenderer + ?Sized> AlignedRenderer for $pointer {
-            #[inline]
-            fn render_with_alignment(
-                &self,
-                conversation: &Conversation,
-            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
-                (**self).render_with_alignment(conversation)
-            }
 
             #[inline]
-            fn render_prompt_with_alignment(
+            fn parse_with_regions(
                 &self,
-                conversation: &Conversation,
-            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
-                (**self).render_prompt_with_alignment(conversation)
+                tokens: &[TokenId],
+            ) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
+                (**self).parse_with_regions(tokens)
             }
         }
     };
@@ -792,14 +827,22 @@ impl Message {
         self.sampled_tokens.as_deref()
     }
 
+    /// Completes this parsed [`Message`] and the labels of the `extent` tokens that it was parsed from. Parts without
+    /// tokens have no label.
+    ///
     /// A single decoded text block has no record of its original representation. Prefer a scalar unless the template
     /// would omit an explicit empty block alongside reasoning or tool calls.
-    fn normalize_parsed_content(mut self) -> Self {
+    fn into_parsed(
+        mut self,
+        extent: usize,
+        regions: Vec<(Range<usize>, Region)>,
+    ) -> (Self, Annotations<Tokens, Region>) {
         self.string_content = matches!(
             self.content.as_slice(),
             [ContentPart::Text(text)] if !text.is_empty() || (self.reasoning.is_none() && self.tool_calls.is_empty()),
         );
-        self
+        let regions = regions.into_iter().filter(|(range, _)| !range.is_empty());
+        (self, Annotations::new(extent, regions).unwrap())
     }
 }
 
@@ -1050,9 +1093,9 @@ impl RenderedConversation {
 
 /// [`RenderedConversation`] with labels for its turns and for the parts of the conversation that its tokens represent.
 ///
-/// An [`AlignedRenderer`] returns this type together with the [`Alignment`] from the messages to the tokens. The labels
-/// and the alignment answer different questions. For example, the tokens of a tool result can include the name of a
-/// function that comes from an earlier message.
+/// [`Renderer::render_with_alignment`] returns this type together with the [`Alignment`] from the messages to the
+/// tokens. The labels and the alignment answer different questions. For example, the tokens of a tool result can
+/// include the name of a function that comes from an earlier message.
 ///
 /// To train on an entire turn, combine its ranges with [`RenderedConversation::supervision`], which marks the tokens
 /// that the model learns to predict, including the closing delimiter of the turn. To score a response that the model
@@ -1229,7 +1272,7 @@ struct RenderedConversationBuilder<'o, T> {
     capacity: usize,
 
     /// Origins and labels of the tokens, or [`None`] if the caller only needs the conversation.
-    recording: Option<ConversationRecording<T>>,
+    recording: Option<ConversationRecording>,
 }
 
 impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
@@ -1247,12 +1290,8 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
 
     /// Starts a new rendering of `conversation` like [`Self::new`] that also records the origins and labels of its
     /// tokens. Finish it with [`Self::finish_with_alignment`].
-    fn with_alignment(tokenizer: &'o T, capacity: usize, conversation: &Conversation) -> Self
-    where
-        T: AlignedTokenizer,
-    {
+    fn with_alignment(tokenizer: &'o T, capacity: usize, conversation: &Conversation) -> Self {
         let recording = ConversationRecording {
-            encode_fragment: T::encode_fragment_with_alignment,
             message_count: conversation.messages().len(),
             origins: AlignmentBuilder::new(),
             fragment_origins: AlignmentBuilder::new(),
@@ -1362,7 +1401,7 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
             Some(recording) => recording.encode_fragment(self.tokenizer, &self.fragment, self.output.tokens.len()),
             None => self
                 .tokenizer
-                .encode_fragment(&self.fragment, SpecialTokenEncoding::Literal)
+                .encode(&self.fragment, SpecialTokenEncoding::Literal)
                 .map(|tokens| EncodedFragment { tokens, alignment: None })
                 .map_err(RendererError::from),
         };
@@ -1517,16 +1556,11 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
     }
 }
 
-/// Origins and labels that a [`RenderedConversationBuilder`] records for an [`AlignedRenderer`].
+/// Origins and labels that a [`RenderedConversationBuilder`] records for [`Renderer::render_with_alignment`].
 ///
 /// Regions can start and end inside the open fragment, whose tokens are unknown until it ends. Until then, a position
 /// inside it is the number of tokens before the fragment plus the number of bytes before the position.
-struct ConversationRecording<T> {
-    /// [`AlignedTokenizer::encode_fragment_with_alignment`] of the tokenizer. The builder also accepts tokenizers that
-    /// do not implement that trait, so only the constructor of the recording can name the function.
-    encode_fragment:
-        fn(&T, &str, SpecialTokenEncoding) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError>,
-
+struct ConversationRecording {
     /// Number of messages in the conversation.
     message_count: usize,
 
@@ -1555,11 +1589,16 @@ struct ConversationRecording<T> {
     open_regions: Vec<(usize, Region)>,
 }
 
-impl<T> ConversationRecording<T> {
+impl ConversationRecording {
     /// Encodes the open fragment `text`, whose first token will be at position `offset`, and moves the regions that
     /// start or end inside it to its tokens. A token at the edge of a region belongs to the region.
-    fn encode_fragment(&mut self, tokenizer: &T, text: &str, offset: usize) -> Result<EncodedFragment, RendererError> {
-        let encoded = (self.encode_fragment)(tokenizer, text, SpecialTokenEncoding::Literal)?;
+    fn encode_fragment(
+        &mut self,
+        tokenizer: &impl Tokenizer,
+        text: &str,
+        offset: usize,
+    ) -> Result<EncodedFragment, RendererError> {
+        let encoded = tokenizer.encode_with_alignment(text, SpecialTokenEncoding::Literal)?;
         let (tokens, alignment) = encoded.into_parts();
         let origins = take(&mut self.fragment_origins).build::<Messages, Bytes>(self.message_count, text.len())?;
         let origins = origins.then(&alignment)?;
@@ -1594,8 +1633,15 @@ impl<T> ConversationRecording<T> {
 fn special_token(tokenizer: &impl Tokenizer, token: &str) -> Result<TokenId, RendererError> {
     tokenizer
         .token_id(token)
-        .filter(|id| tokenizer.is_special(*id))
+        .filter(|id| is_special_token(tokenizer, *id))
         .ok_or_else(|| RendererError::MissingSpecialToken { token: token.to_string() })
+}
+
+/// Returns whether `token` is a special token of `tokenizer`, whose text decoding can therefore skip. Returns `false`
+/// for unknown identifiers.
+fn is_special_token(tokenizer: &impl Tokenizer, token: TokenId) -> bool {
+    let is_empty = |special_tokens| tokenizer.decode(&[token], special_tokens).map(|text| text.is_empty());
+    is_empty(SpecialTokenDecoding::Skip) == Ok(true) && is_empty(SpecialTokenDecoding::Keep) == Ok(false)
 }
 
 /// Returns a description of `token` for error messages.
@@ -1631,7 +1677,7 @@ fn tokens_before_stop_token<'o>(
 /// Returns the position of the first special token in `tokens` at or after `start`, or the length of `tokens` if there
 /// is none.
 fn next_special_token(tokenizer: &impl Tokenizer, tokens: &[TokenId], start: usize) -> usize {
-    let offset = tokens[start..].iter().position(|token| tokenizer.is_special(*token));
+    let offset = tokens[start..].iter().position(|token| is_special_token(tokenizer, *token));
     offset.map_or(tokens.len(), |offset| start + offset)
 }
 
@@ -1670,7 +1716,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::{from_str, to_string};
 
-    use crate::{SpecialTokenDecoding, TokenDecoder};
+    use crate::TokenDecoder;
 
     use super::*;
 
@@ -1694,39 +1740,6 @@ mod tests {
     impl Tokenizer for TestTokenizer {
         type Decoder<'o> = TestTokenDecoder<'o>;
 
-        fn encode_fragment(
-            &self,
-            text: &str,
-            special_tokens: SpecialTokenEncoding,
-        ) -> Result<Vec<TokenId>, TokenizerError> {
-            let bytes = text.as_bytes();
-            let mut tokens = Vec::new();
-            let mut position = 0;
-            while position < bytes.len() {
-                let special_token = match special_tokens {
-                    SpecialTokenEncoding::Parse => {
-                        (256..self.tokens.len()).find(|id| bytes[position..].starts_with(self.tokens[*id].as_bytes()))
-                    }
-                    SpecialTokenEncoding::Literal => None,
-                };
-                match special_token {
-                    Some(id) => {
-                        tokens.push(id);
-                        position += self.tokens[id].len();
-                    }
-                    None => {
-                        tokens.push(TokenId::from(bytes[position]));
-                        position += 1;
-                    }
-                }
-            }
-            Ok(tokens)
-        }
-
-        fn decoder(&self, special_tokens: SpecialTokenDecoding) -> TestTokenDecoder<'_> {
-            TestTokenDecoder { tokenizer: self, special_tokens, bytes: Vec::new() }
-        }
-
         fn vocabulary_size(&self) -> usize {
             self.tokens.len()
         }
@@ -1739,39 +1752,38 @@ mod tests {
             self.tokens.get(id).map(String::as_str)
         }
 
-        fn is_special(&self, id: TokenId) -> bool {
-            (256..self.tokens.len()).contains(&id)
-        }
-    }
-
-    impl AlignedTokenizer for TestTokenizer {
-        fn encode_fragment_with_alignment(
+        fn encode_with_alignment(
             &self,
             text: &str,
             special_tokens: SpecialTokenEncoding,
         ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
-            let tokens = self.encode_fragment(text, special_tokens)?;
+            let bytes = text.as_bytes();
             let mut builder = AlignmentBuilder::new();
-            let mut start = 0;
-            for (position, &token) in tokens.iter().enumerate() {
-                let end = start + if self.is_special(token) { self.tokens[token].len() } else { 1 };
-                builder.add_shared(start..end, position..position + 1);
-                start = end;
+            let mut tokens = Vec::new();
+            let mut position = 0;
+            while position < bytes.len() {
+                let special_token = match special_tokens {
+                    SpecialTokenEncoding::Parse => {
+                        (256..self.tokens.len()).find(|id| bytes[position..].starts_with(self.tokens[*id].as_bytes()))
+                    }
+                    SpecialTokenEncoding::Literal => None,
+                };
+                let start = position;
+                position += special_token.map_or(1, |id| self.tokens[id].len());
+                builder.add_shared(start..position, tokens.len()..tokens.len() + 1);
+                tokens.push(special_token.unwrap_or(TokenId::from(bytes[start])));
             }
             let alignment = builder.build(text.len(), tokens.len()).unwrap();
             Ok(Processed::new(text.len(), tokens.len(), tokens, alignment).unwrap())
         }
 
-        fn encode_sequence_with_alignment(
-            &self,
-            text: &str,
-            special_tokens: SpecialTokenEncoding,
-        ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
-            self.encode_fragment_with_alignment(text, special_tokens)
+        fn decoder(&self, special_tokens: SpecialTokenDecoding) -> TestTokenDecoder<'_> {
+            TestTokenDecoder { tokenizer: self, special_tokens, bytes: Vec::new(), token_count: 0 }
         }
     }
 
-    /// [`TokenDecoder`] of a [`TestTokenizer`], which returns all of its text from [`TokenDecoder::finish`].
+    /// [`TokenDecoder`] of a [`TestTokenizer`], which returns all of its text from [`TokenDecoder::finish`]. In an
+    /// alignment, that text comes from all tokens.
     pub(super) struct TestTokenDecoder<'o> {
         /// Tokenizer whose tokens this decoder decodes.
         tokenizer: &'o TestTokenizer,
@@ -1781,15 +1793,22 @@ mod tests {
 
         /// Bytes of the tokens decoded so far.
         bytes: Vec<u8>,
+
+        /// Number of tokens decoded so far.
+        token_count: usize,
     }
 
     impl TokenDecoder for TestTokenDecoder<'_> {
-        fn decode(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+        fn decode(
+            &mut self,
+            tokens: &[TokenId],
+            _alignment: Option<&mut AlignmentBuilder>,
+        ) -> Result<String, TokenizerError> {
             let mut bytes = Vec::new();
             for id in tokens {
                 match *id {
                     0..256 => bytes.push(*id as u8),
-                    _ if self.special_tokens == SpecialTokenDecoding::Skip && self.tokenizer.is_special(*id) => {}
+                    _ if self.special_tokens == SpecialTokenDecoding::Skip && *id < self.tokenizer.tokens.len() => {}
                     _ => match self.tokenizer.tokens.get(*id) {
                         Some(token) => bytes.extend_from_slice(token.as_bytes()),
                         None => {
@@ -1800,15 +1819,22 @@ mod tests {
             }
 
             self.bytes.extend(bytes);
+            self.token_count += tokens.len();
             Ok(String::new())
         }
 
-        fn finish(self) -> String {
-            String::from_utf8_lossy(&self.bytes).into_owned()
+        fn finish(self, alignment: Option<&mut AlignmentBuilder>) -> String {
+            let text = String::from_utf8_lossy(&self.bytes).into_owned();
+            if let Some(alignment) = alignment
+                && !text.is_empty()
+            {
+                alignment.add_shared(0..self.token_count, 0..text.len());
+            }
+            text
         }
     }
 
-    /// [`AlignedRenderer`] that ignores its input. Each of its functions returns a different result.
+    /// [`Renderer`] that ignores its input. Each of its functions returns a different result.
     struct TestRenderer;
 
     impl Renderer for TestRenderer {
@@ -1820,20 +1846,6 @@ mod tests {
             RenderedConversation::new(vec![1], vec![false])
         }
 
-        fn render_prompt(&self, _conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-            RenderedConversation::new(vec![2], vec![false])
-        }
-
-        fn stop_tokens(&self) -> &[TokenId] {
-            &[3]
-        }
-
-        fn parse(&self, _tokens: &[TokenId]) -> Result<Message, RendererError> {
-            Ok(Message::text(Role::Assistant, "A"))
-        }
-    }
-
-    impl AlignedRenderer for TestRenderer {
         fn render_with_alignment(
             &self,
             conversation: &Conversation,
@@ -1842,6 +1854,10 @@ mod tests {
             let mut rendering = RenderedConversationBuilder::with_alignment(&tokenizer, 8, conversation);
             rendering.push_tokens(&[4])?;
             rendering.finish_with_alignment()
+        }
+
+        fn render_prompt(&self, _conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+            RenderedConversation::new(vec![2], vec![false])
         }
 
         fn render_prompt_with_alignment(
@@ -1853,15 +1869,34 @@ mod tests {
             rendering.push_tokens(&[5])?;
             rendering.finish_with_alignment()
         }
+
+        fn stop_tokens(&self) -> &[TokenId] {
+            &[3]
+        }
+
+        fn parse(&self, _tokens: &[TokenId]) -> Result<Message, RendererError> {
+            Ok(Message::text(Role::Assistant, "A"))
+        }
+
+        fn parse_with_regions(
+            &self,
+            _tokens: &[TokenId],
+        ) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
+            let regions = vec![(0..1, Region::Content { message: 0, part: 0 })];
+            Ok(Message::text(Role::Assistant, "B").into_parsed(1, regions))
+        }
     }
 
     /// Checks that every function of `renderer` returns the result of a [`TestRenderer`].
-    fn assert_forwarding(renderer: impl AlignedRenderer) {
+    fn assert_forwarding(renderer: impl Renderer) {
         let conversation = Conversation::default();
         assert_eq!(renderer.maximum_sequence_length(), 8);
         assert_eq!(renderer.render(&conversation).unwrap().tokens(), &[1]);
         assert_eq!(renderer.render_prompt(&conversation).unwrap().tokens(), &[2]);
         assert_eq!(renderer.stop_tokens(), &[3]);
+        let (message, regions) = renderer.parse_with_regions(&[]).unwrap();
+        assert_eq!(message, Message::text(Role::Assistant, "B"));
+        assert_eq!(regions.entries(), &[(0..1, Region::Content { message: 0, part: 0 })]);
         assert_eq!(renderer.parse(&[]), Ok(Message::text(Role::Assistant, "A")));
         let processed = renderer.render_with_alignment(&conversation).unwrap();
         assert_eq!(processed.output().rendered().tokens(), &[4]);
@@ -1870,7 +1905,7 @@ mod tests {
     }
 
     /// [`Renderer`] that also renders with an alignment and checks that the conversation or error is the same. The
-    /// tests of every format use it, so their expected results cover both traits.
+    /// tests of every format use it, so their expected results cover both functions.
     pub(super) struct CheckedRenderer<R>(pub(super) R);
 
     impl<R> Deref for CheckedRenderer<R> {
@@ -1881,7 +1916,7 @@ mod tests {
         }
     }
 
-    impl<R: AlignedRenderer> Renderer for CheckedRenderer<R> {
+    impl<R: Renderer> Renderer for CheckedRenderer<R> {
         fn maximum_sequence_length(&self) -> usize {
             self.0.maximum_sequence_length()
         }
@@ -1894,6 +1929,13 @@ mod tests {
             rendered
         }
 
+        fn render_with_alignment(
+            &self,
+            conversation: &Conversation,
+        ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+            self.0.render_with_alignment(conversation)
+        }
+
         #[track_caller]
         fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
             let rendered = self.0.render_prompt(conversation);
@@ -1902,18 +1944,28 @@ mod tests {
             rendered
         }
 
+        fn render_prompt_with_alignment(
+            &self,
+            conversation: &Conversation,
+        ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+            self.0.render_prompt_with_alignment(conversation)
+        }
+
         fn stop_tokens(&self) -> &[TokenId] {
             self.0.stop_tokens()
         }
 
-        fn parse(&self, tokens: &[TokenId]) -> Result<Message, RendererError> {
-            self.0.parse(tokens)
+        fn parse_with_regions(
+            &self,
+            tokens: &[TokenId],
+        ) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
+            self.0.parse_with_regions(tokens)
         }
     }
 
     /// Returns the tokens of `text`, in which `tokenizer` parses special token strings.
     pub(super) fn tokens(tokenizer: &impl Tokenizer, text: &str) -> Vec<TokenId> {
-        tokenizer.encode_fragment(text, SpecialTokenEncoding::Parse).unwrap()
+        tokenizer.encode(text, SpecialTokenEncoding::Parse).unwrap()
     }
 
     /// Returns the expected rendering of `segments`, which are texts in which `tokenizer` parses special token strings,
@@ -2008,6 +2060,48 @@ mod tests {
         assert_eq!(labels, expected);
     }
 
+    /// Checks that parsing the supervised tokens of the rendered `message` returns that message and labels the tokens
+    /// like the renderer does, with and without the final stop token.
+    #[track_caller]
+    pub(super) fn assert_parsed_regions(renderer: &impl Renderer, message: &Message) {
+        let conversation = Conversation::new(vec![message.clone()]);
+        let (conversation, _) = renderer.render_with_alignment(&conversation).unwrap().into_parts();
+        let sampled = supervised_tokens(conversation.rendered());
+        assert!(renderer.stop_tokens().contains(sampled.last().unwrap()));
+        assert!(!conversation.regions().entries().is_empty());
+        for tokens in [sampled.as_slice(), &sampled[..sampled.len() - 1]] {
+            // Express the labels in terms of the supervised tokens, since the prompt supplies the others.
+            let supervision = conversation.rendered().supervision();
+            let position = |boundary: usize| {
+                supervision[..boundary].iter().filter(|supervised| **supervised).count().min(tokens.len())
+            };
+            let expected = conversation.regions().entries().iter();
+            let expected = expected
+                .map(|(range, region)| (position(range.start)..position(range.end), *region))
+                .filter(|(range, _)| !range.is_empty())
+                .collect::<Vec<_>>();
+
+            let (parsed, regions) = renderer.parse_with_regions(tokens).unwrap();
+            assert_eq!(&parsed, message);
+            assert_eq!(regions.extent(), tokens.len());
+            assert_eq!(regions.entries(), &expected);
+        }
+    }
+
+    /// Checks the regions that parsing `text` returns against `expected`, which has the text of each region.
+    #[track_caller]
+    pub(super) fn assert_response_regions(
+        renderer: &impl Renderer,
+        tokenizer: &impl Tokenizer,
+        text: &str,
+        expected: &[(&str, Region)],
+    ) {
+        let tokens = tokens(tokenizer, text);
+        let (_, regions) = renderer.parse_with_regions(&tokens).unwrap();
+        let supervision = vec![true; tokens.len()];
+        assert_labels(tokenizer, &RenderedConversation::new(tokens, supervision).unwrap(), &regions, expected);
+    }
+
     /// Returns a conversation of two tokens, which form a turn. The second token is a region.
     fn annotated_conversation() -> AnnotatedConversation {
         let rendered = RenderedConversation::new(vec![1, 2], vec![false, true]).unwrap();
@@ -2022,44 +2116,79 @@ mod tests {
     }
 
     #[test]
-    fn test_aligned_renderer_conversation_processor() {
+    fn test_renderer_provided_functions() {
+        /// [`Renderer`] that implements only the required functions, with those of a [`TestRenderer`].
+        struct RequiredRenderer;
+
+        impl Renderer for RequiredRenderer {
+            fn maximum_sequence_length(&self) -> usize {
+                TestRenderer.maximum_sequence_length()
+            }
+
+            fn render_with_alignment(
+                &self,
+                conversation: &Conversation,
+            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+                TestRenderer.render_with_alignment(conversation)
+            }
+
+            fn render_prompt_with_alignment(
+                &self,
+                conversation: &Conversation,
+            ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+                TestRenderer.render_prompt_with_alignment(conversation)
+            }
+
+            fn stop_tokens(&self) -> &[TokenId] {
+                TestRenderer.stop_tokens()
+            }
+
+            fn parse_with_regions(
+                &self,
+                tokens: &[TokenId],
+            ) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
+                TestRenderer.parse_with_regions(tokens)
+            }
+        }
+
+        let conversation = Conversation::default();
+        assert_eq!(RequiredRenderer.render(&conversation).unwrap().tokens(), &[4]);
+        assert_eq!(RequiredRenderer.render_prompt(&conversation).unwrap().tokens(), &[5]);
+        assert_eq!(RequiredRenderer.parse(&[]), Ok(Message::text(Role::Assistant, "B")));
+    }
+
+    #[test]
+    fn test_renderer_conversation_processor() {
         let processed = TestRenderer.conversation_processor().process(&Conversation::default()).unwrap();
         assert_eq!(processed.output().rendered().tokens(), &[4]);
     }
 
     #[test]
-    fn test_aligned_renderer_prompt_processor() {
+    fn test_renderer_prompt_processor() {
         let processed = TestRenderer.prompt_processor().process(&Conversation::default()).unwrap();
         assert_eq!(processed.output().rendered().tokens(), &[5]);
     }
 
     #[test]
     fn test_renderer_for_pointer() {
-        /// Checks that a pointer type satisfies a generic renderer bound.
-        fn accepts_renderer<R: Renderer>() {}
-
-        accepts_renderer::<&dyn Renderer>();
-        accepts_renderer::<Box<dyn Renderer>>();
-        accepts_renderer::<Rc<dyn Renderer>>();
-        accepts_renderer::<Arc<dyn Renderer>>();
-        assert_forwarding(&TestRenderer as &dyn AlignedRenderer);
-        assert_forwarding(Box::new(TestRenderer) as Box<dyn AlignedRenderer>);
-        assert_forwarding(Rc::new(TestRenderer) as Rc<dyn AlignedRenderer>);
-        assert_forwarding(Arc::new(TestRenderer) as Arc<dyn AlignedRenderer>);
+        assert_forwarding(&TestRenderer as &dyn Renderer);
+        assert_forwarding(Box::new(TestRenderer) as Box<dyn Renderer>);
+        assert_forwarding(Rc::new(TestRenderer) as Rc<dyn Renderer>);
+        assert_forwarding(Arc::new(TestRenderer) as Arc<dyn Renderer>);
     }
 
     #[test]
     fn test_token_decoder_skip_special_tokens() {
         let tokenizer = TestTokenizer::new(&["</s>"]);
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Skip);
-        assert_eq!(decoder.decode(&[65, 256]), Ok(String::new()));
+        assert_eq!(decoder.decode(&[65, 256], None), Ok(String::new()));
 
         // Skipping known special tokens must still reject unknown identifiers and leave the decoder unchanged.
         assert!(matches!(
-            decoder.decode(&[66, 999]),
+            decoder.decode(&[66, 999], None),
             Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 999",
         ));
-        assert_eq!(decoder.finish(), "A");
+        assert_eq!(decoder.finish(None), "A");
     }
 
     #[test]
@@ -2580,12 +2709,40 @@ mod tests {
 
     #[test]
     fn test_rendered_conversation_builder_with_alignment_errors() {
-        // A tokenizer can return an alignment for another text.
-        let tokenizer = TestTokenizer::new(&[]);
+        /// [`Tokenizer`] that encodes `abc` instead of its input.
+        struct MisalignedTokenizer(TestTokenizer);
+
+        impl Tokenizer for MisalignedTokenizer {
+            type Decoder<'o> = TestTokenDecoder<'o>;
+
+            fn vocabulary_size(&self) -> usize {
+                self.0.vocabulary_size()
+            }
+
+            fn token_id(&self, token: &str) -> Option<TokenId> {
+                self.0.token_id(token)
+            }
+
+            fn token(&self, id: TokenId) -> Option<&str> {
+                self.0.token(id)
+            }
+
+            fn encode_with_alignment(
+                &self,
+                _text: &str,
+                special_tokens: SpecialTokenEncoding,
+            ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+                self.0.encode_with_alignment("abc", special_tokens)
+            }
+
+            fn decoder(&self, special_tokens: SpecialTokenDecoding) -> TestTokenDecoder<'_> {
+                self.0.decoder(special_tokens)
+            }
+        }
+
+        let tokenizer = MisalignedTokenizer(TestTokenizer::new(&[]));
         let conversation = Conversation::new(vec![Message::new(Role::User)]);
         let mut rendering = RenderedConversationBuilder::with_alignment(&tokenizer, 64, &conversation);
-        rendering.recording.as_mut().unwrap().encode_fragment =
-            |tokenizer, _, special_tokens| tokenizer.encode_fragment_with_alignment("abc", special_tokens);
         rendering.push_text("ab", Some(0));
         let error = rendering.end_fragment().unwrap_err();
         assert_eq!(error, RendererError::Alignment(AlignmentError::ExtentMismatch { expected: 2, actual: 3 }));
@@ -2701,6 +2858,16 @@ mod tests {
             special_token(&tokenizer, "<t>"),
             Err(RendererError::MissingSpecialToken { token }) if token == "<t>",
         ));
+    }
+
+    #[test]
+    fn test_is_special_token() {
+        // Token 255 is an incomplete character, and the tokenizer has no token 999.
+        let tokenizer = TestTokenizer::new(&["<s>"]);
+        assert!(is_special_token(&tokenizer, 256));
+        assert!(!is_special_token(&tokenizer, 97));
+        assert!(!is_special_token(&tokenizer, 0xff));
+        assert!(!is_special_token(&tokenizer, 999));
     }
 
     #[test]

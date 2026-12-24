@@ -24,16 +24,16 @@
 
 use ryft_core::{
     Abs, Add, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockQuantizedValue, BlockScaleFormat,
-    BlockScaleRule, BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledDotResiduals,
-    Broadcast, Clamp, Compare, CompositeCallContext, CompositeVjp, ConvertElementType, CustomRuleDefinition, DataType,
-    Div, Domain, DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Gather,
-    GatherDimensionNumbers, GatherMode, GatherOptions, Iota, ManualVariationAlignment, Mul, Nvfp4GlobalScaling,
-    ProgramError, RaggedDotDimensionNumbers, Random, RandomState, Reduce, ReductionKind, Rem, Reshape, ScaledDot,
-    ScaledDotOperation, ScatterDimensionNumbers, ScatterMode, ScatterOptions, ScatterReductionKind, Select,
-    SortDirection, StagingContext, Sub, SymbolicZeroVjp, TopK, Transpose, Typed, Value, block_scaled_dot,
+    BlockScaleRule, BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, Broadcast, Clamp,
+    Compare, CompositeCallContext, CompositeVjp, ConvertElementType, CustomRuleDefinition, DataType, Div, Domain,
+    DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Gather, GatherDimensionNumbers,
+    GatherMode, GatherOptions, Iota, ManualVariationAlignment, Mul, Nvfp4GlobalScaling, ProgramError,
+    RaggedDotDimensionNumbers, Random, RandomState, Reduce, ReductionKind, Rem, Reshape, ScaledDot, ScaledDotOperation,
+    ScatterDimensionNumbers, ScatterMode, ScatterOptions, ScatterReductionKind, Select, SortDirection, StagingContext,
+    Sub, TopK, Transpose, Typed, Value, block_scaled_dot,
 };
 
-use crate::layers::{scale, static_shape};
+use crate::layers::{ProjectionInputs, ProjectionVjp, scale, static_shape};
 use crate::sequences::validate_indices;
 
 // TODO(eaplatanios): Review this module.
@@ -462,19 +462,6 @@ pub enum BlockScaledBackwardPrecision {
     /// Round the reconstructed inputs and output cotangent to `bf16` and accumulate in `f32` without a random key.
     Bf16,
 }
-
-/// Tracers of the inputs of a block-scaled projection, namely the activations, the weights, and the optional global
-/// scales and random generator state of [`BlockScaledDot::call`].
-type ProjectionInputs<C> = (DomainTracer<C>, DomainTracer<C>, [Vec<DomainTracer<C>>; 4]);
-
-/// Differentiation rule of a block-scaled projection. Its residuals include the forward values and scales.
-type ProjectionVjp<C> = SymbolicZeroVjp<
-    <C as Domain>::Constant,
-    <C as Domain>::Operation,
-    ProjectionInputs<C>,
-    DomainTracer<C>,
-    BlockScaledDotResiduals<DomainTracer<C>>,
->;
 
 /// Retained block-scaled projection functions for a backend [`Domain`] `C`, one for every combination of
 /// [`BlockScaledFormat`] and input layout. The functions own their differentiation rules, so they are created once

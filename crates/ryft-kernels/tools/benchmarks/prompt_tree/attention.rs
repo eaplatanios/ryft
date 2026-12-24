@@ -3,47 +3,32 @@
 use ryft::xla::ArrayCompilationTracer as Tracer;
 use ryft::{ConvertElementType, DataType, Mul, ProgramError, Reduce, ReductionKind, Reshape, Transpose};
 
-use super::{
-    Backend, Case, HEADS, Pass, absolute_global, absolute_local, cutile_global, cutile_local, mosaic_global,
-    mosaic_local,
-};
+use super::{Backend, Case, HEADS, Pass, cutile_global, cutile_local, fused, mosaic_global, mosaic_local};
 
 impl Case {
     pub(super) fn attention(&self, pass: Pass, inputs: &[Tracer]) -> Result<Vec<Tracer>, ProgramError> {
         macro_rules! call {
-            // Specialize each kernel for its local and global visit widths. Mosaic needs 32 columns globally.
-            ($kernel:ident, $local:literal, $global:literal, $($arg:expr),+ $(,)?) => {
+            // The two score gradients specify their pipeline depth on each loop.
+            ($kernel:ident, $local:literal $(=> $local_stages:literal)?, $global:literal $(=> $global_stages:literal)?,
+             $cutile:literal, $($arg:expr),+ $(,)?) => {
                 match (self.backend, self.size) {
-                    (Backend::Mosaic, 256) => mosaic_local::$kernel::<$local, 256, _>($($arg),+),
-                    (Backend::Mosaic, 512) => mosaic_global::$kernel::<32, 512, _>($($arg),+),
-                    (Backend::CuTile, 256) => cutile_local::$kernel::<$local, 256, _>($($arg),+),
-                    (Backend::CuTile, 512) => cutile_global::$kernel::<$global, 512, _>($($arg),+),
-                    (Backend::Absolute, 256) => absolute_local::$kernel::<$local, 256, _>($($arg),+),
-                    (Backend::Absolute, 512) => absolute_global::$kernel::<$global, 512, _>($($arg),+),
+                    (Backend::Mosaic | Backend::Fused, 256) => {
+                        mosaic_local::$kernel::<u8, $local, 256, $($local_stages,)? _>($($arg),+)
+                    }
+                    (Backend::Mosaic | Backend::Fused, 512) => {
+                        mosaic_global::$kernel::<u32, $global, 512, $($global_stages,)? _>($($arg),+)
+                    }
+                    (Backend::CuTile, 256) => cutile_local::$kernel::<u8, $local, 256, _>($($arg),+),
+                    (Backend::CuTile, 512) => cutile_global::$kernel::<u8, $cutile, 512, _>($($arg),+),
+                    (Backend::Absolute, 256) => cutile_local::$kernel::<u32, $local, 256, _>($($arg),+),
+                    (Backend::Absolute, 512) => cutile_global::$kernel::<u32, $cutile, 512, _>($($arg),+),
                     _ => unreachable!(),
                 }
             };
         }
 
-        let [
-            queries,
-            keys,
-            values,
-            cotangents,
-            ends,
-            tiles,
-            counts,
-            query_tiles,
-            query_counts,
-            key_tiles,
-            key_counts,
-            value_tiles,
-            value_counts,
-            saved @ ..,
-        ] = inputs
-        else {
-            unreachable!()
-        };
+        let [queries, keys, values, cotangents, ends, tiles, counts, rest @ ..] = inputs else { unreachable!() };
+        let (backward, saved) = rest.split_at(if self.backend == Backend::Fused { 0 } else { 6 });
         let Case { tokens, groups, size, .. } = *self;
         let query = queries.reshape([tokens, HEADS * size])?;
         let key = keys.reshape([tokens, groups * size])?;
@@ -53,7 +38,7 @@ impl Case {
 
         let (output, maxima, normalizers) = if matches!(pass, Pass::Forward | Pass::Joint | Pass::Export) {
             let (output, maxima, normalizers) =
-                call!(forward, 64, 32, &query, &key, &value, &end_rows, tiles, counts,)?;
+                call!(forward, 64, 64, 32, &query, &key, &value, &end_rows, tiles, counts,)?;
             let output = output.reshape([tokens, HEADS, size])?;
             if pass == Pass::Forward {
                 return Ok(vec![output, maxima, normalizers]);
@@ -79,11 +64,25 @@ impl Case {
             outputs.push(output);
         }
 
+        if self.backend == Backend::Fused {
+            let gradients =
+                if size == 256 { fused::backward::<256, 2, Tracer> } else { fused::backward::<512, 8, Tracer> };
+            let (dq, dk, dv) = gradients(&query, &key, &value, &cotangent, &maxima, &normalizers, &projection, ends)?;
+            outputs.push(dq.reshape([tokens, HEADS, size])?);
+            outputs.push(dk.reshape([tokens, groups, size])?);
+            outputs.push(dv.reshape([tokens, groups, size])?);
+            return Ok(outputs);
+        }
+
+        let [query_tiles, query_counts, key_tiles, key_counts, value_tiles, value_counts] = backward else {
+            unreachable!()
+        };
         let all = matches!(pass, Pass::Backward | Pass::Joint | Pass::Export);
         if all || pass == Pass::Dq {
             let gradient = call!(
                 query_gradients,
-                32,
+                32 => 4,
+                16 => 2,
                 16,
                 &query,
                 &key,
@@ -102,7 +101,8 @@ impl Case {
         if all || pass == Pass::Dk {
             let gradient = call!(
                 key_gradients,
-                32,
+                32 => 4,
+                16 => 2,
                 16,
                 &query,
                 &key,
@@ -121,6 +121,7 @@ impl Case {
         if all || pass == Pass::Dv {
             let gradient = call!(
                 value_gradients,
+                64,
                 64,
                 32,
                 &query,

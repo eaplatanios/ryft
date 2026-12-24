@@ -34,6 +34,39 @@ pub(super) fn reverse_mask<const QUERIES: usize, const KEYS: usize>(
     select(key <= query, query, 4294967295u32) < ends.broadcast([KEYS, QUERIES], [0])
 }
 
+/// Count the query tiles for every head sharing this tile of keys. Each token sees itself, so the union of the
+/// subtrees covers every query from the first key up to the largest exclusive end, even across branches and padding.
+#[kernel(inline)]
+pub(super) fn query_visits<const WIDTH: usize, const MEMBERS: usize>(
+    ends: &Array,
+    key_tile: &Array,
+    tiles: &Array,
+) -> Array {
+    let end = (ends.max([0]) + scalar::<u32>(WIDTH - 1)) / scalar::<u32>(WIDTH);
+    let limit = end.maximum(key_tile).minimum(tiles);
+    (limit - key_tile) * scalar::<u32>(MEMBERS)
+}
+
+/// Round the same probabilities and score cotangents for all three ordinary `FP8` updates. The inverse normalizer
+/// includes the probability gain. The factor removes the gains on the two inputs to the gradient product. At roots
+/// both the factor and the correction are zero, so the probability still contributes to the value gradient.
+#[kernel(inline)]
+pub(super) fn gradient_weights(
+    scores: &Array,
+    gradient: &Array,
+    allowed: &Array,
+    maximum: &Array,
+    inverse_normalizer: &Array,
+    factor: &Array,
+    correction: &Array,
+) -> (Array, Array) {
+    let weights = select(allowed, (scores - maximum).exp() * inverse_normalizer, 0.0);
+    let derivative = weights * (gradient * factor - correction);
+    let score_cotangents = derivative.maximum(-448.0).minimum(448.0) as f8e4m3fn;
+    let probabilities = weights.maximum(-448.0).minimum(448.0) as f8e4m3fn;
+    (score_cotangents, probabilities)
+}
+
 /// Computes the online softmax and saves each row's maximum and normalizer for the backward pass.
 #[kernel(
     inline_helpers(tree_mask),

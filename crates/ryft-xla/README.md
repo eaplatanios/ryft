@@ -479,6 +479,8 @@ check when the contract describes unplaced host inputs.
 - The [compilation guide][compilation] explains when to use `stage` to compose functions or `compile` to prepare one
   known signature in advance. The [dispatcher tests][dispatcher] show how to report the reason for a miss.
 - The [multilayer perceptron][mlp] runs the same training loop with built-in and XLA arrays.
+- The [mixed precision example][mixed-precision] traces a projection with a custom reverse rule. It uses `FP8`
+  operands only for the weight gradient and keeps the input gradient in `BF16`.
 - The [cuTile example][cutile-example] stages a kernel for a CUDA device, installs its runtime and checks the result
   against the host interpreter.
 
@@ -503,6 +505,7 @@ check when the contract describes unplaced host inputs.
 [composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/projections.rs
 [kernel-calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
+[mixed-precision]: https://docs.rs/crate/ryft/latest/source/examples/models/mixed_precision.rs
 [mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
 [mlp]: https://docs.rs/crate/ryft/latest/source/examples/models/mlp.rs
 [pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example

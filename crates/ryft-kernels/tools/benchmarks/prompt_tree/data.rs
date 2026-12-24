@@ -1,6 +1,7 @@
 //! Generate a branching test case or load the full tree. All host copies and checks run outside the timed calls.
 
 use std::iter::successors;
+use std::time::Instant;
 use std::{env, fs, thread};
 
 use ryft::xla::{Array as XlaArray, Session, Value};
@@ -62,7 +63,7 @@ impl Case {
             if bytes.len() != self.tokens * 4 {
                 return Err("invalid subtree end file size".into());
             }
-            bytes.chunks_exact(4).map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap())).collect()
+            bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect()
         };
         if ends.iter().enumerate().any(|(i, &end)| end as usize <= i || end as usize > self.tokens) {
             return Err("invalid subtree end".into());
@@ -71,7 +72,12 @@ impl Case {
         inputs.push(upload(end_array.r#type().into_owned(), end_array.storage_bytes())?);
         let width = self.width();
         let gradient = self.gradient_width();
-        for (width, query_major) in [(width, true), (gradient, true), (gradient, false), (width, false)] {
+        let tables: &[(usize, bool)] = if self.backend == Backend::Fused {
+            &[(width, true)]
+        } else {
+            &[(width, true), (gradient, true), (gradient, false), (width, false)]
+        };
+        for &(width, query_major) in tables {
             for array in self.visits(&ends, width, query_major)? {
                 inputs.push(upload(array.r#type().into_owned(), array.storage_bytes())?);
             }
@@ -92,7 +98,13 @@ impl Case {
         Ok(inputs)
     }
 
-    pub(super) fn check(&self, pass: Pass, inputs: &[Value], outputs: &[Value]) -> Result<()> {
+    pub(super) fn check(
+        &self,
+        pass: Pass,
+        inputs: &[Value],
+        outputs: &[Value],
+        mut first_query: Option<&mut Vec<u8>>,
+    ) -> Result<()> {
         let names: &[&str] = match pass {
             Pass::Export => &OUTPUTS,
             Pass::Forward => &["o", "max", "norm"],
@@ -130,17 +142,39 @@ impl Case {
             };
             println!("pass={pass:?} {name} relative_l2={relative:.7}");
             assert!(relative < 0.01);
+
+            // Reduction order can change the last bits of a query gradient. Compare each repeated
+            // check to the first one as well as to the independent control, outside the measured calls.
+            if name == "dq"
+                && let Some(first) = first_query.take()
+            {
+                if first.is_empty() {
+                    *first = bytes;
+                } else {
+                    let mut changed = 0usize;
+                    let mut maximum = 0f32;
+                    for (&a, &b) in bytes.as_chunks::<2>().0.iter().zip(first.as_chunks::<2>().0) {
+                        if a != b {
+                            changed += 1;
+                            let difference = bf16::from_le_bytes(a).to_f32() - bf16::from_le_bytes(b).to_f32();
+                            maximum = maximum.max(difference.abs());
+                        }
+                    }
+                    println!("pass={pass:?} dq changed={changed} maximum_absolute_difference={maximum}");
+                }
+            }
         }
         Ok(())
     }
 
     fn visits(&self, ends: &[u32], width: usize, query_major: bool) -> Result<[Array; 2]> {
-        let height = if self.size == 512 && self.backend != Backend::Mosaic { 64 } else { 128 };
+        let start = Instant::now();
+        let height = if self.size == 512 && !self.backend.is_mosaic() { 64 } else { 128 };
         let rows = self.tokens / height;
         let columns = self.tokens / width;
 
-        // Eight unrolled windows exceed the synchronization analysis budget for the global Mosaic key gradient.
-        let absolute = self.backend == Backend::Absolute || (self.backend == Backend::Mosaic && self.size == 512);
+        // Avoid unrolling every 256-tile window of a long global sequence on Mosaic.
+        let absolute = self.backend == Backend::Absolute || (self.backend.is_mosaic() && self.size == 512);
         let capacity = if absolute { columns } else { 256 };
         let windows = columns.div_ceil(capacity);
         let mut slots = vec![0u32; rows * windows * capacity];
@@ -162,10 +196,12 @@ impl Case {
             }
         }
 
-        println!("height={height} width={width} query_major={query_major} visits={}", counts.iter().sum::<u32>());
+        let visits = counts.iter().sum::<u32>();
         let tiles = Array::matrix(rows, windows * capacity, slots)?;
         let tiles = if absolute { tiles } else { tiles.convert_element_type(DataType::U8)? };
-        Ok([tiles, Array::matrix(rows, windows, counts)?])
+        let counts = Array::matrix(rows, windows, counts)?;
+        println!("height={height} width={width} query_major={query_major} visits={visits} build={:?}", start.elapsed());
+        Ok([tiles, counts])
     }
 
     fn export(&self, inputs: &[Value], outputs: &[Value]) -> Result<()> {

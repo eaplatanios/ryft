@@ -16,7 +16,7 @@ use crate::DecoderOperations;
 use crate::gemma::Gemma4Cache;
 use crate::gemma::attention::Positions;
 use crate::gemma::configuration::Gemma4Configuration;
-use crate::gemma::decoder::{Gemma4Layer, normalize};
+use crate::gemma::decoder::{Gemma4Layer, LayerInputs, normalize};
 use crate::gemma::importer::Gemma4Importer;
 use crate::layers::{project, static_shape};
 use crate::parameters::{FLOAT_TYPES, specification, validate_parameter};
@@ -194,7 +194,8 @@ where
 
         for (layer, weights) in self.layers.iter().enumerate() {
             let positions = if configuration.is_local_layer(layer) { &mut local } else { &mut global };
-            state = weights.forward(&configuration, layer, &state, &valid, None, positions, None)?;
+            let inputs = LayerInputs { state: &state, valid: &valid, per_layer: None };
+            state = weights.forward(&configuration, layer, inputs, positions, None, None)?;
         }
 
         let state = normalize(&configuration, &state.reshape([batch, configuration.hidden_size()])?, &self.norm)?;

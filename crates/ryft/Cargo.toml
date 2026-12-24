@@ -212,6 +212,11 @@ path = "examples/models/inkling_2_import.rs"
 required-features = ["checkpoints"]
 
 [[example]]
+name = "models_mixed_precision"
+path = "examples/models/mixed_precision.rs"
+required-features = ["xla"]
+
+[[example]]
 name = "models_mlp"
 path = "examples/models/mlp.rs"
 

@@ -13,8 +13,8 @@
 //!     A [`HuggingFaceTokenizer`] reads the `tokenizer.json` file of a release and a [`TekkenTokenizer`] reads
 //!     `tekken.json`.
 //!   - [`renderers`] turns a conversation into the tokens and supervision mask that a chat model expects and parses its
-//!     responses. A [`Renderer`] implements the format of one model family with the tokenizer that you supply. An
-//!     [`AlignedRenderer`] also reports the message, turn and region that each token belongs to.
+//!     responses. A [`Renderer`] implements the format of one model family with the tokenizer that you supply. It can
+//!     also report the message, turn and region that each token belongs to.
 //!   - [`alignments`] relates the positions of a transformed sequence to those of its input. An [`Alignment`] answers
 //!     which bytes a token came from and which tokens a byte ended up in.
 //!   - [`annotations`] attaches labels to spans and points of a sequence. [`Annotations`] finds the labels
@@ -32,14 +32,13 @@ pub use alignments::{Alignment, AlignmentBuilder, AlignmentError, Projection};
 pub use annotations::{AnnotationError, Annotations, ProjectedAnnotations};
 pub use processors::{CompositionError, Processed, Processor};
 pub use renderers::{
-    AlignedRenderer, AnnotatedConversation, ContentPart, Conversation, ConversationProcessor, Gemma4Renderer,
-    Gemma4Template, Inkling2Renderer, JsonError, JsonFormat, JsonValue, Message, Messages, Mistral5Renderer,
-    MuseGlimmer1_5Renderer, ReasoningEffort, Region, RenderedConversation, Renderer, RendererError, Role, Tool,
-    ToolCall, Turn,
+    AnnotatedConversation, ContentPart, Conversation, ConversationProcessor, Gemma4Renderer, Gemma4Template,
+    Inkling2Renderer, JsonError, JsonFormat, JsonValue, Message, Messages, Mistral5Renderer, MuseGlimmer1_5Renderer,
+    ReasoningEffort, Region, RenderedConversation, Renderer, RendererError, Role, Tool, ToolCall, Turn,
 };
 
 // The path starts with `self` because the external `tokenizers` crate has the same name as the module.
 pub use self::tokenizers::{
-    AlignedTokenizer, Bytes, HuggingFaceTokenDecoder, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding,
+    Bytes, HuggingFaceTokenDecoder, HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding,
     TekkenTokenDecoder, TekkenTokenizer, TokenDecoder, TokenEncoder, TokenId, Tokenizer, TokenizerError, Tokens,
 };

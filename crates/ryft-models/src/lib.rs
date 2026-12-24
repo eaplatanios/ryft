@@ -79,7 +79,8 @@ pub use experts::{
     QuantizedExpertProjector,
 };
 pub use gemma::{
-    Gemma4Cache, Gemma4Configuration, Gemma4Decoder, Gemma4Importer, Gemma4Model, Gemma4Variant, export_gemma_4_decoder,
+    Gemma4Cache, Gemma4Configuration, Gemma4Decoder, Gemma4Importer, Gemma4Model, Gemma4Training, Gemma4Variant,
+    export_gemma_4_decoder,
 };
 pub use inkling::{
     Inkling2Cache, Inkling2Configuration, Inkling2Decoder, Inkling2Importer, Inkling2LoopConfiguration, Inkling2Model,

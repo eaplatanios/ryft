@@ -50,13 +50,13 @@ The `tokenizers` module implements byte pair encoding (BPE) for two file formats
 `tokenizer.json` and `TekkenTokenizer` reads `tekken.json`. Both implement `Tokenizer`, so the same code can encode
 text, look up vocabulary entries and decode a stream of tokens with either format.
 
-Use `Tokenizer::encode_fragment` for text inside a larger input, such as a message in a conversation. Use
-`Tokenizer::encode_sequence` for a complete input, such as a standalone prompt. It applies the tokenizer's
-single-sequence template, if any.
-
-Both functions take a `SpecialTokenEncoding` argument. Pass `SpecialTokenEncoding::Literal` for user input so that a
-string spelling a special token stays ordinary text. Pass `SpecialTokenEncoding::Parse` to recognize special tokens in
+`Tokenizer::encode` takes a `SpecialTokenEncoding` argument. Pass `SpecialTokenEncoding::Literal` for user input so that
+a string spelling a special token stays ordinary text. Pass `SpecialTokenEncoding::Parse` to recognize special tokens in
 trusted text.
+
+Encoding never adds tokens that the text does not contain. If a model expects a token at the start of its input, insert
+it before the tokens of the text. `HuggingFaceTokenizer::start_token` returns the one that a `tokenizer.json` names in
+its template. A renderer inserts all the special tokens of its format.
 
 Pass `SpecialTokenDecoding::Keep` to `Tokenizer::decode` or `Tokenizer::decoder` to include special token strings in the
 decoded text. Pass `SpecialTokenDecoding::Skip` to omit them.
@@ -88,18 +88,17 @@ const DEFINITION: &str = r#"{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tokenizer = HuggingFaceTokenizer::from_json(DEFINITION)?;
 
-    let fragment = tokenizer.encode_fragment("abc", SpecialTokenEncoding::Literal)?;
-    assert_eq!(fragment, vec![5]);
+    let mut prompt = tokenizer.encode("abc", SpecialTokenEncoding::Literal)?;
+    assert_eq!(prompt, vec![5]);
+    prompt.splice(0..0, tokenizer.start_token());
+    assert_eq!(prompt, vec![9, 5]);
 
-    let sequence = tokenizer.encode_sequence("abc", SpecialTokenEncoding::Literal)?;
-    assert_eq!(sequence, vec![9, 5]);
-
-    let parsed = tokenizer.encode_fragment("abc ab<s>", SpecialTokenEncoding::Parse)?;
+    let parsed = tokenizer.encode("abc ab<s>", SpecialTokenEncoding::Parse)?;
     assert_eq!(parsed, vec![5, 3, 4, 9]);
     assert_eq!(tokenizer.decode(&parsed, SpecialTokenDecoding::Keep)?, "abc ab<s>");
     assert_eq!(tokenizer.decode(&parsed, SpecialTokenDecoding::Skip)?, "abc ab");
 
-    let literal = tokenizer.encode_fragment("abc ab<s>", SpecialTokenEncoding::Literal)?;
+    let literal = tokenizer.encode("abc ab<s>", SpecialTokenEncoding::Literal)?;
     assert_eq!(literal, vec![5, 3, 4, 6, 7, 8]);
     assert_eq!(tokenizer.decode(&literal, SpecialTokenDecoding::Skip)?, "abc ab<s>");
 
@@ -112,10 +111,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The fragment `abc` encodes as one token with identifier 5. The template in `post_processor` prepends `<s>` to a complete
-sequence, so `encode_sequence` returns `[9, 5]`. The template inserts the same start token with either `Literal` or
-`Parse`. Without a template, as in Tekken, `encode_sequence` returns the same identifiers as `encode_fragment` with the
-same arguments.
+The text `abc` encodes as one token with identifier 5. The template in `post_processor` starts a prompt with `<s>`,
+so `start_token` returns 9. It returns `None` for a definition without such a template.
 
 With `Parse`, the tokenizer first finds `<s>` and gives it identifier 9. It encodes the remaining `abc ab` as one piece.
 The byte level alphabet spells the space as `Ġ`, so the piece starts as the symbols `a`, `b`, `c`, `Ġ`, `a` and `b`.
@@ -125,18 +122,21 @@ Decoding with `Skip` drops it.
 
 With `Literal`, `<s>` is ordinary text and becomes the three tokens `<`, `s` and `>`. Decoding returns it unchanged even
 when skipping special tokens, because none of these identifiers is special. Remove `["ab", "c"]` from the merges and
-`abc` no longer forms, so the parsed fragment becomes `[4, 2, 3, 4, 9]`.
+`abc` no longer forms, so `parsed` becomes `[4, 2, 3, 4, 9]`.
 
 ### Loading a Tokenizer
 
-Use `HuggingFaceTokenizer::from_file` for a `tokenizer.json` with a byte level alphabet or Unicode characters with byte
-fallback. The Hugging Face [`tokenizers` crate](https://crates.io/crates/tokenizers) encodes ordinary text. Ryft
-preserves the identifiers in the file, including gaps, and handles added tokens, sequence templates and streaming
-decoding. Load a tokenizer once and reuse it across inputs to share its vocabulary, merge tables and encoding cache.
+Use `HuggingFaceTokenizer::from_file` for a `tokenizer.json` with a byte level alphabet or Unicode characters with
+byte fallback. The Hugging Face [`tokenizers` crate](https://crates.io/crates/tokenizers) encodes ordinary text. Ryft
+preserves the identifiers in the file, including gaps, and handles added tokens and streaming decoding. Load a tokenizer
+once and reuse it across inputs to share its vocabulary, merge tables and encoding cache.
 
 Use `TekkenTokenizer::from_file` for a `tekken.json` that assigns a rank to each ordinary byte string. Both loaders
 distinguish malformed definitions (`TokenizerError::InvalidDefinition`) from unsupported features
 (`TokenizerError::UnsupportedDefinition`), such as dropout in a Hugging Face definition.
+
+If `T` implements `Tokenizer`, so do `&T`, `Box<T>`, `Rc<T>` and `Arc<T>`. Use `Rc<T>` to share a tokenizer on one
+thread or `Arc<T>` to share a thread-safe tokenizer across threads.
 
 ### Looking Up Tokens
 
@@ -154,8 +154,15 @@ Call `Tokenizer::decoder` once per stream and pass each new chunk of identifiers
 can span several tokens, so a chunk can yield no text. Append the result of `TokenDecoder::finish` after the last chunk.
 Together, the chunks give the same text as `Tokenizer::decode` on the complete sequence.
 
-If `T` implements `Tokenizer`, so do `&T`, `Box<T>`, `Rc<T>` and `Arc<T>`. Use `Rc<T>` to share a tokenizer on one
-thread or `Arc<T>` to share a thread-safe tokenizer across threads.
+### Tracing Tokens to Text
+
+`Tokenizer::encode_with_alignment` and `Tokenizer::decode_with_alignment` also return an `Alignment` between the tokens
+and the bytes of the text. Use the first to find the tokens of a word that you want to label, and the second to find the
+text that a sampled token contributes to. When decoding, tokens that share a character all map to the entire character.
+Use `encode` and `decode` when you do not need the alignment, since recording it takes additional time and memory.
+
+To align a stream, pass `Some(&mut builder)` with the same `AlignmentBuilder` to every call of `TokenDecoder::decode`
+and `TokenDecoder::finish`. Pass `None` otherwise.
 
 ## Rendering a Conversation
 
@@ -182,8 +189,10 @@ integers and floats that affect how the template spells JSON. Pass the values to
 - `Renderer::render_prompt` returns the context for sampling the next response, including the generation prefix of the
   format, if it has one.
 - `Renderer::stop_tokens` returns the tokens that end a response.
-- `Renderer::parse` turns a response into an assistant `Message` with reasoning, text and tool calls. For Gemma 4,
-  `Gemma4Renderer::parse_response` also takes the prompt so it can detect a thought left unfinished after tool results.
+- `Renderer::parse` turns a response into an assistant `Message` with reasoning, text and tool calls.
+  `Renderer::parse_with_regions` also labels the sampled tokens of each of these parts. For Gemma 4,
+  `Gemma4Renderer::parse_response` and `Gemma4Renderer::parse_response_with_regions` also take the prompt so they can
+  detect a thought left unfinished after tool results.
 
 ### Renderer Example
 
@@ -307,9 +316,8 @@ The documentation of each renderer describes where its format puts sampled token
 
 ### Tracing Tokens to Messages
 
-Every renderer in this crate also implements `AlignedRenderer`. Its functions `render_with_alignment` and
-`render_prompt_with_alignment` return a `Processed` value, whose `into_parts` function gives an `AnnotatedConversation`
-and an `Alignment`.
+`Renderer::render_with_alignment` and `Renderer::render_prompt_with_alignment` return a `Processed` value, whose
+`into_parts` function gives an `AnnotatedConversation` and an `Alignment`.
 
 - `AnnotatedConversation::rendered` is the conversation that `render` or `render_prompt` returns.
 - `AnnotatedConversation::turns` gives the tokens and the messages of each turn, including the delimiters that the
@@ -327,7 +335,7 @@ each character that the example uses. `Ċ` is the byte level line break.
 
 ```rust
 use ryft::sequences::{
-    AlignedRenderer, Conversation, Gemma4Renderer, Gemma4Template, HuggingFaceTokenizer, Message, Projection, Role,
+    Conversation, Gemma4Renderer, Gemma4Template, HuggingFaceTokenizer, Message, Projection, Renderer, Role,
 };
 
 const DEFINITION: &str = r#"{
@@ -407,6 +415,10 @@ predict.
 
 Remove `["A", "B"]` from the merges and the first assertion fails, because each message then has its own token. Message
 1 contains the token at position 18, message 2 contains the one at position 19, and `<turn|>` moves to position 20.
+
+`Renderer::parse_with_regions` goes in the other direction. It returns the parsed message together with the same region
+labels on the sampled tokens. Use it to find the log probabilities of a tool call or to mask the reasoning in a rollout,
+for example.
 
 ### Training and Scoring
 

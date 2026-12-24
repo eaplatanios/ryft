@@ -288,16 +288,19 @@ The projection test uses 16 experts, each with 128 tokens, 128 input channels an
 use four-over-six `NVFP4` block scales, with one global scale per activation row and one per expert for weights.
 Mosaic launches 192 threads per block. Each forward block computes 32 output channels for all tokens of one expert.
 
-The `inference` pass uses prepacked inputs. The `packing` pass packs four activation rows per block and assigns one
-block to each expert's weights. The `parallel_packing` pass first finds the maximum absolute weight of each expert,
-then packs four weight rows per block with that maximum. Its timings include the reduction and the selection of one
-outer scale per expert.
+The `inference` pass runs a standalone product on prepacked inputs. The test checks that the output matches the
+model's forward pass bit for bit. Both packing passes return only the operands saved by `Nvfp4ExpertProjector` for
+its backward pass, so lowering drops the unused product. The `packing` pass packs four activation rows per block
+and assigns one block to each expert's weights. The `parallel_packing` pass first finds the maximum absolute weight
+of each expert, then packs four weight rows per block with that maximum. Its timings include the reduction and the
+selection of one outer scale per expert.
 
 All training calls pack the inputs, compute the forward product and accumulate both `BF16` gradient products in `F32`.
-The `training` pass decodes each tile in the gradient kernel that consumes it. The `batched` pass decodes rows in
-parallel before two XLA matrix products batched across experts. The `parallel_batched` pass uses the same products
-with the parallel weight packer. The test checks packed bytes and scales exactly. Relative L2 limits against
-independently reconstructed inputs are 0.001 for the output and 0.0001 for each gradient. Integers must match exactly.
+The `training` pass decodes each tile in the gradient kernel that consumes it. The `batched` pass uses the pullback
+of `MosaicNvfp4ExpertKernel`, which decodes rows in parallel before two XLA matrix products batched across experts.
+The `parallel_batched` pass uses the same products with the parallel weight packer. The test checks packed bytes
+and scales exactly. Relative L2 limits against independently reconstructed inputs are 0.001 for the output and
+0.0001 for each gradient. Integers must match exactly.
 
 Each `grouped` record contains 11 samples after three warmups for each measurement. The original and reloaded programs
 take turns running first. Use `host_ns` for synchronized latency. For every pass, each `batch_ns` sample measures the

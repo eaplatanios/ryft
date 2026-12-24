@@ -293,7 +293,7 @@ fn encode_literal_prompt(
     vocabulary: usize,
     capacity: usize,
 ) -> Result<Vec<i32>, Box<dyn Error>> {
-    let tokens = tokenizer.encode_fragment(text, SpecialTokenEncoding::Literal)?;
+    let tokens = tokenizer.encode(text, SpecialTokenEncoding::Literal)?;
     if tokens.is_empty() || tokens.len() > capacity || capacity > i32::MAX as usize {
         return Err("a prompt must be non-empty and fit in an i32-sized cache".into());
     }

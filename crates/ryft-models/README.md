@@ -85,6 +85,14 @@ parameters from optimizer updates, including weight decay. Every Muse parameter 
 add both scalars returned by `scoring::loss_totals` across batches before dividing. Skip the optimizer update if the
 combined weight is zero. Rebuild cached histories after changing weights.
 
+For mixed precision training of the 31B decoder, create `let training = configuration.nvfp4_training(2..52)?;`
+before differentiating and use `training.bind(&weights, state)?` inside the differentiated function. This example
+keeps the first two and last eight layers in `bf16`. In the other layers, the gate, up and down projections use
+`NVFP4` for both the forward pass and the two gradient products. Attention, normalization and the tied embedding
+retain their usual precision. Pass a fresh `ryft_core::RandomState` for each step and replica as a capture
+alongside the inputs and targets. Reuse that state when recomputing the same step. The activation scale depends on
+all valid tokens in the batch. Use the ordinary binding for causal evaluation and cached decoding.
+
 ## Decoding a Batch with Inkling 2
 
 Two documents share a batch, but only the first has a new token. Give the [decoder][decoder] one position per row. Each
@@ -192,7 +200,8 @@ a Released Model](#using-a-released-model) describes.
 4. Enable the `sequences` feature of `ryft` and use [`ryft::sequences::tokenizers`][tokenizers] to load the release's
    `tokenizer.json` with `HuggingFaceTokenizer::from_file` (Gemma, Inkling and Muse) or the Mistral `tekken.json` with
    `TekkenTokenizer::from_file`. For a plain prompt, import `SpecialTokenEncoding` and `Tokenizer` from that module and
-   call `tokenizer.encode_sequence(text, SpecialTokenEncoding::Literal)`. For chat, use a renderer from
+   call `tokenizer.encode(text, SpecialTokenEncoding::Literal)`. If the model expects a start token, insert it first
+   (e.g., the one that `HuggingFaceTokenizer::start_token` returns). For chat, use a renderer from
    [`ryft::sequences::renderers`][renderers], such as `Gemma4Renderer` for instruction-tuned Gemma weights, which takes
    the `Gemma4Template` that a `Gemma4Variant` converts into. Keep the tokens of each sampled response with
    `Message::with_sampled_tokens`, as parsing a tool call can discard details of its original spelling. The renderer

@@ -1,4 +1,4 @@
-//! Compare prompt-tree attention on resident inputs with command buffers disabled.
+//! Compare prompt-tree attention on resident inputs. Only Mosaic can run with the default command buffers.
 
 use std::env;
 use std::error::Error;
@@ -14,13 +14,22 @@ use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{CompilationOptions, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type, Value};
 use ryft::{ArrayType, ParameterProjection, StagedFunction, Typed};
 
-mod absolute_global;
-mod absolute_local;
+// The fused kernel imports the same reverse mask for both layers.
+use self::mosaic_local as kernels;
+
 mod attention;
-mod cutile_global;
-mod cutile_local;
 mod data;
+
+// The kernel macro generates a separate argument for each matrix, row statistic and visit table.
+#[allow(clippy::too_many_arguments)]
+mod cutile_global;
+#[allow(clippy::too_many_arguments)]
+mod cutile_local;
+#[allow(clippy::too_many_arguments)]
+mod fused;
+#[allow(clippy::too_many_arguments)]
 mod mosaic_global;
+#[allow(clippy::too_many_arguments)]
 mod mosaic_local;
 
 const HEADS: usize = 32;
@@ -29,8 +38,15 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Backend {
     Mosaic,
+    Fused,
     CuTile,
     Absolute,
+}
+
+impl Backend {
+    fn is_mosaic(self) -> bool {
+        matches!(self, Self::Mosaic | Self::Fused)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,28 +72,32 @@ struct Case {
 
 impl Case {
     fn width(&self) -> usize {
-        if self.size == 256 { 64 } else { 32 }
+        if self.size == 256 || self.backend.is_mosaic() { 64 } else { 32 }
     }
 
-    /// The Mosaic tensor core path needs at least 32 columns for the score products.
     fn gradient_width(&self) -> usize {
-        if self.backend == Backend::Mosaic { 32 } else { self.width() / 2 }
+        if self.size == 256 { 32 } else { 16 }
     }
 
     fn binding(&self) -> Result<KernelCompilerBinding> {
         let schedule = KernelSchedule::new();
-        Ok(if self.backend == Backend::Mosaic {
+        if self.backend.is_mosaic() {
             let stages = if self.size == 256 { 3 } else { 2 };
-            KernelCompilerBinding::new(
+            let binding = KernelCompilerBinding::new(
                 gpu::Compiler,
                 gpu::Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?,
                 gpu::Options::default().with_mma(gpu::Mma::Tmem),
                 schedule.with_pipeline_stages(NonZeroUsize::new(stages).unwrap()),
                 MosaicGpuCustomCallAdapter,
                 1024,
-            )?
+            )?;
+            match (self.backend, self.size) {
+                (Backend::Fused, 256) => fused::with_backward::<256, 2>(binding, self.tokens, HEADS),
+                (Backend::Fused, 512) => fused::with_backward::<512, 8>(binding, self.tokens, HEADS),
+                _ => Ok(binding),
+            }
         } else {
-            KernelCompilerBinding::new(
+            Ok(KernelCompilerBinding::new(
                 cutile::Compiler::new(PathBuf::from(env::var("RYFT_CUTILE_TILEIRAS")?)),
                 cutile::Target::new(10, 0)?,
                 cutile::Options::default()
@@ -86,13 +106,18 @@ impl Case {
                 schedule,
                 CuTileCustomCallAdapter,
                 1024,
-            )?
-        })
+            )?)
+        }
     }
 
     fn run(&self, session: &Session, pass: Pass, inputs: &[Value]) -> Result<()> {
         let calls = env::var("TREE_CALLS").unwrap_or_else(|_| "7".into()).parse::<usize>()?;
         let queued = env::var("TREE_QUEUED").unwrap_or_else(|_| "4".into()).parse::<usize>()?;
+        let repeats = if matches!(pass, Pass::Backward | Pass::Joint | Pass::Dq) {
+            env::var("TREE_REPEATS").unwrap_or_else(|_| "1".into()).parse::<NonZeroUsize>()?.get()
+        } else {
+            1
+        };
         if queued == 1 {
             return Err("TREE_QUEUED must be zero or at least two".into());
         }
@@ -127,7 +152,10 @@ impl Case {
             Ok((outputs, start.elapsed().as_secs_f64() * 1000.0 / depth as f64))
         };
 
-        self.check(pass, inputs, &batch(1)?.0[0])?;
+        let mut first_query = Vec::new();
+        for _ in 0..repeats {
+            self.check(pass, inputs, &batch(1)?.0[0], (repeats > 1).then_some(&mut first_query))?;
+        }
         if pass == Pass::Export || calls == 0 {
             return Ok(());
         }
@@ -142,7 +170,7 @@ impl Case {
                 let (outputs, duration) = batch(depth)?;
                 times.push(duration);
                 if sample + 1 == calls {
-                    self.check(pass, inputs, outputs.last().unwrap())?;
+                    self.check(pass, inputs, outputs.last().unwrap(), None)?;
                 }
             }
             times.sort_by(f64::total_cmp);
@@ -153,14 +181,17 @@ impl Case {
 }
 
 fn main() -> Result<()> {
-    if env::var("XLA_FLAGS")? != "--xla_gpu_enable_command_buffer=" {
-        return Err("disable command buffers with XLA_FLAGS=--xla_gpu_enable_command_buffer=".into());
-    }
     let backend = match env::var("TREE_BACKEND")?.as_str() {
         "mosaic" => Backend::Mosaic,
+        "fused" => Backend::Fused,
         "cutile" => Backend::CuTile,
         "absolute" => Backend::Absolute,
         _ => return Err("unknown backend".into()),
+    };
+    let command_buffers = match env::var("XLA_FLAGS")?.as_str() {
+        "--xla_gpu_enable_command_buffer=" => "disabled",
+        "" if backend.is_mosaic() => "default",
+        _ => return Err("disable command buffers with XLA_FLAGS=--xla_gpu_enable_command_buffer=".into()),
     };
     let (size, groups) = match env::var("TREE_LAYER")?.as_str() {
         "local" => (256, 16),
@@ -170,15 +201,19 @@ fn main() -> Result<()> {
     let tokens = if env::var_os("TREE_SMALL").is_some() { 2048 } else { 60032 };
     let directory = PathBuf::from(env::var("TREE_CASE")?);
     let case = Case { backend, tokens, size, groups, directory };
+    let available: &[Pass] = if backend == Backend::Fused { &[Pass::Backward, Pass::Joint] } else { &PASSES };
     let passes = match env::var("TREE_PASS")?.as_str() {
         "export" if backend == Backend::CuTile => vec![Pass::Export],
-        "all" => PASSES.to_vec(),
-        "reverse" => PASSES.into_iter().rev().collect(),
-        name => vec![PASSES.into_iter().find(|p| format!("{p:?}").eq_ignore_ascii_case(name)).ok_or("invalid pass")?],
+        "all" => available.to_vec(),
+        "reverse" => available.iter().copied().rev().collect(),
+        name => {
+            let pass = available.iter().copied().find(|p| format!("{p:?}").eq_ignore_ascii_case(name));
+            vec![pass.ok_or("invalid pass for the selected backend")?]
+        }
     };
 
     let mut builder = Session::builder().platform(Platform::Cuda);
-    if backend != Backend::Mosaic {
+    if !backend.is_mosaic() {
         // SAFETY: Only verified local kernels with their matching buffer ABIs run on this client. Inputs and the
         // CUDA context stay alive through completion of every invocation. Command buffers are disabled above.
         let provider = unsafe { runtime_provider() };
@@ -193,6 +228,7 @@ fn main() -> Result<()> {
         return Err("this benchmark targets a B200".into());
     }
     println!("backend={backend:?} tokens={tokens} size={size} groups={groups} device={:?}", device.kind()?);
+    println!("command_buffers={command_buffers}");
     let inputs = case.inputs(&session, passes[0] == Pass::Export)?;
     for input in &inputs {
         input.as_array().unwrap().block_until_ready()?;

@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Initial release.
+- Added [`Gemma4Configuration::nvfp4_training`](src/gemma/decoder.rs) for training the dense feed-forward projections
+  of selected layers with NVIDIA's `NVFP4` recipe.
 - Added [`Nvfp4ExpertProjector`](src/experts.rs) for grouped expert training with four-over-six `NVFP4` activations and
   weights, `bf16` gradient products, and selectable `bf16` final layers. Use `with_grouped_kernel` to specialize
   supported shapes and keep the portable projection for the others.

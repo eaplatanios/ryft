@@ -9,8 +9,8 @@
 //! result, because the models built from these functions pin where values are rounded to a narrower type.
 
 use ryft_core::{
-    Add, ArrayMemberType, ArrayOperations, DataType, Div, DotDimensionNumbers, Maximum, Mul, ProgramError,
-    ReductionKind, Sub,
+    Add, ArrayMemberType, ArrayOperations, BlockScaledDotResiduals, DataType, Div, Domain, DomainTracer,
+    DotDimensionNumbers, Maximum, Mul, ProgramError, ReductionKind, Sub, SymbolicZeroVjp,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -78,6 +78,19 @@ where
 {
     linear(input, weight, compute_type, DataType::F32)?.convert_element_type(compute_type)
 }
+
+/// Tracers of the inputs of a block-scaled projection, namely the activations, the weights, and the optional global
+/// scales and random generator state of [`ryft_core::BlockScaledDot::call`].
+pub(crate) type ProjectionInputs<C> = (DomainTracer<C>, DomainTracer<C>, [Vec<DomainTracer<C>>; 4]);
+
+/// Differentiation rule of a block-scaled projection. Its residuals include the forward values and scales.
+pub(crate) type ProjectionVjp<C> = SymbolicZeroVjp<
+    <C as Domain>::Constant,
+    <C as Domain>::Operation,
+    ProjectionInputs<C>,
+    DomainTracer<C>,
+    BlockScaledDotResiduals<DomainTracer<C>>,
+>;
 
 /// Normalizes the trailing axis of `input` by its root mean square, computing in `f32` and returning an `f32` array.
 /// For an input `x` with `n` trailing elements, the result is `x / sqrt(mean(x²) + epsilon)`, multiplied elementwise by

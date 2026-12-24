@@ -23,9 +23,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use ryft_sequences::{
-    AlignedRenderer, AlignedTokenizer, AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation,
-    HuggingFaceTokenizer, Inkling2Renderer, JsonValue, Message, Projection, Renderer, Role, SpecialTokenEncoding,
-    Tokenizer, Tokens, Tool, ToolCall,
+    AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation, HuggingFaceTokenizer, Inkling2Renderer, JsonValue,
+    Message, Projection, Renderer, Role, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer, Tokens, Tool, ToolCall,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -208,7 +207,7 @@ fn conversations() -> Vec<(&'static str, Conversation)> {
 
     let response = MULTILINGUAL_TEXT.repeat(8);
     let sampled = format!("<|message_model|><|content_text|>{response}<|end_message|><|content_model_end_sampling|>");
-    let sampled = tokenizer().encode_fragment(&sampled, SpecialTokenEncoding::Parse).unwrap();
+    let sampled = tokenizer().encode(&sampled, SpecialTokenEncoding::Parse).unwrap();
     let sampled = Message::new(Role::Assistant).with_sampled_tokens(sampled);
 
     let arguments = r#"{"city":"Paris","days":[1,2,3],"options":{"units":["temperature","forecast"],"hourly":true}}"#;
@@ -249,10 +248,18 @@ fn main() {
 
     let text = MULTILINGUAL_TEXT.repeat(2_000);
     measure("encode / multilingual", tokenizer, |tokenizer| {
-        tokenizer.encode_fragment(&text, SpecialTokenEncoding::Literal).unwrap()
+        tokenizer.encode(&text, SpecialTokenEncoding::Literal).unwrap()
     });
     measure("encode / multilingual / aligned", tokenizer, |tokenizer| {
-        tokenizer.encode_fragment_with_alignment(&text, SpecialTokenEncoding::Literal).unwrap()
+        tokenizer.encode_with_alignment(&text, SpecialTokenEncoding::Literal).unwrap()
+    });
+
+    let tokens = tokenizer().encode(&text, SpecialTokenEncoding::Literal).unwrap();
+    measure("decode / multilingual", tokenizer, |tokenizer| {
+        tokenizer.decode(&tokens, SpecialTokenDecoding::Keep).unwrap()
+    });
+    measure("decode / multilingual / aligned", tokenizer, |tokenizer| {
+        tokenizer.decode_with_alignment(&tokens, SpecialTokenDecoding::Keep).unwrap()
     });
 
     let conversations = conversations();
@@ -264,7 +271,7 @@ fn main() {
     }
 
     // Build an alignment with the index that its first lookup by source creates, and look up every position.
-    let encoded = tokenizer().encode_fragment_with_alignment(&text, SpecialTokenEncoding::Literal).unwrap();
+    let encoded = tokenizer().encode_with_alignment(&text, SpecialTokenEncoding::Literal).unwrap();
     let alignment = encoded.alignment();
     measure(
         "alignment / build",

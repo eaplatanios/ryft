@@ -5,11 +5,11 @@ use std::slice::from_ref;
 
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::{
-    AlignedRenderer, AnnotatedConversation, ContentPart, Conversation, EncodedFragment, MediaKind, Message, Messages,
-    ReasoningEffort, Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool,
-    ToolCall, describe_token, next_special_token, special_token, tokens_before_stop_token, validate_message_fields,
+    AnnotatedConversation, ContentPart, Conversation, EncodedFragment, MediaKind, Message, Messages, ReasoningEffort,
+    Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
+    describe_token, next_special_token, special_token, tokens_before_stop_token, validate_message_fields,
 };
-use crate::{AlignedTokenizer, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
+use crate::{Annotations, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
 
 // TODO(eaplatanios): Review this module.
 
@@ -363,10 +363,30 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
         rendering.finish()
     }
 
+    fn render_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish_with_alignment()
+    }
+
     fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
         let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
         self.render_turns(&mut rendering, conversation, true)?;
         rendering.finish()
+    }
+
+    fn render_prompt_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish_with_alignment()
     }
 
     #[inline]
@@ -374,10 +394,12 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
         from_ref(&self.special_tokens.content_model_end_sampling)
     }
 
-    fn parse(&self, tokens: &[TokenId]) -> Result<Message, RendererError> {
+    fn parse_with_regions(&self, tokens: &[TokenId]) -> Result<(Message, Annotations<Tokens, Region>), RendererError> {
         let special_tokens = &self.special_tokens;
+        let extent = tokens.len();
         let tokens = tokens_before_stop_token(&self.tokenizer, tokens, self.stop_tokens())?;
         let mut message = Message::new(Role::Assistant);
+        let mut regions = Vec::new();
         let mut reasoning = None::<String>;
         let mut position = 0;
         while position < tokens.len() {
@@ -434,42 +456,24 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
             let payload = self.tokenizer.decode(&tokens[payload_start..position], SpecialTokenDecoding::Keep)?;
             position += 1;
 
-            if content_token == special_tokens.content_thinking {
+            let region = if content_token == special_tokens.content_thinking {
                 reasoning.get_or_insert_default().push_str(&payload);
+                Region::Reasoning { message: 0 }
             } else if content_token == special_tokens.content_invoke_tool_json {
                 message = message.with_tool_call(parse_tool_call(&payload, block_start)?);
+                Region::ToolCall { message: 0, call: message.tool_calls().len() - 1 }
             } else {
                 message = message.with_content_part(ContentPart::Text(payload));
-            }
+                Region::Content { message: 0, part: message.content().len() - 1 }
+            };
+            regions.push((block_start..position, region));
         }
 
         if let Some(reasoning) = reasoning {
             message = message.with_reasoning(reasoning);
         }
 
-        Ok(message.normalize_parsed_content())
-    }
-}
-
-impl<T: AlignedTokenizer> AlignedRenderer for Inkling2Renderer<T> {
-    fn render_with_alignment(
-        &self,
-        conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
-        let capacity = self.maximum_sequence_length();
-        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
-        self.render_turns(&mut rendering, conversation, false)?;
-        rendering.finish_with_alignment()
-    }
-
-    fn render_prompt_with_alignment(
-        &self,
-        conversation: &Conversation,
-    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
-        let capacity = self.maximum_sequence_length();
-        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
-        self.render_turns(&mut rendering, conversation, true)?;
-        rendering.finish_with_alignment()
+        Ok(message.into_parsed(extent, regions))
     }
 }
 
@@ -639,8 +643,8 @@ mod tests {
 
     use crate::renderers::Turn;
     use crate::renderers::tests::{
-        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_sampled_response, object, rendered,
-        supervised_tokens, tokens,
+        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_parsed_regions, assert_response_regions,
+        assert_sampled_response, object, rendered, supervised_tokens, tokens,
     };
     use crate::{HuggingFaceTokenizer, TokenizerError};
 
@@ -1467,65 +1471,6 @@ mod tests {
     }
 
     #[test]
-    fn test_inkling_2_renderer_render_prompt() {
-        // The model samples its own header.
-        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
-        assert_eq!(
-            renderer().render_prompt(&conversation),
-            rendered(
-                renderer().tokenizer(),
-                &[(DEFAULT_EFFORT, false), ("<|message_user|><|content_text|>Hi<|end_message|>", false)],
-                Vec::new(),
-            ),
-        );
-
-        // No prompt can follow a response that sampling left unfinished.
-        let unfinished = tokens(renderer().tokenizer(), "<|message_model|><|content_text|>Hel");
-        let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(unfinished));
-        assert!(matches!(
-            renderer().render_prompt(&conversation),
-            Err(RendererError::InvalidConversation { message })
-                if message == "a prompt cannot follow sampled tokens that do not end with a stop token",
-        ));
-
-        // A malformed message takes precedence over an invalid prompt ending.
-        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi").with_sampled_tokens(vec![65])]);
-        assert!(matches!(
-            renderer().render_prompt(&conversation),
-            Err(RendererError::InvalidConversation { message })
-                if message == "`user` messages cannot have sampled tokens",
-        ));
-    }
-
-    #[test]
-    #[ignore = "requires the Inkling 2 release directory in `RYFT_INKLING_2_RELEASE_DIRECTORY`"]
-    fn test_inkling_2_renderer_render_prompt_sampled_tokens_release_parity() {
-        let renderer = release_renderer();
-        let tokenizer = renderer.tokenizer();
-
-        // The model spells `Hello` in two pieces, which the release tokenizer does not produce for that text.
-        let pieces = [tokens(tokenizer, "Hel"), tokens(tokenizer, "lo")].concat();
-        assert_ne!(pieces, tokens(tokenizer, "Hello"));
-        let sampled = [
-            tokens(tokenizer, "<|message_model|><|content_text|>"),
-            pieces,
-            tokens(tokenizer, "<|end_message|><|content_model_end_sampling|>"),
-        ]
-        .concat();
-        let response = renderer.parse(&sampled).unwrap();
-        assert_eq!(response, Message::text(Role::Assistant, "Hello"));
-
-        // The next prompt keeps the sampled spelling after the first prompt.
-        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
-        let prompt = renderer.render_prompt(&conversation).unwrap();
-        let conversation = conversation
-            .with_message(response.with_sampled_tokens(sampled.clone()))
-            .with_message(Message::text(Role::User, "Bye"));
-        let next_prompt = renderer.render_prompt(&conversation).unwrap();
-        assert_sampled_response(&next_prompt, &prompt, &sampled, 0);
-    }
-
-    #[test]
     fn test_inkling_2_renderer_render_with_alignment() {
         let renderer = renderer();
         let f = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("call");
@@ -1636,6 +1581,65 @@ mod tests {
                 ("<|message_user|><|content_text|>C<|end_message|>", Region::Content { message: 7, part: 0 }),
             ],
         );
+    }
+
+    #[test]
+    fn test_inkling_2_renderer_render_prompt() {
+        // The model samples its own header.
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        assert_eq!(
+            renderer().render_prompt(&conversation),
+            rendered(
+                renderer().tokenizer(),
+                &[(DEFAULT_EFFORT, false), ("<|message_user|><|content_text|>Hi<|end_message|>", false)],
+                Vec::new(),
+            ),
+        );
+
+        // No prompt can follow a response that sampling left unfinished.
+        let unfinished = tokens(renderer().tokenizer(), "<|message_model|><|content_text|>Hel");
+        let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(unfinished));
+        assert!(matches!(
+            renderer().render_prompt(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "a prompt cannot follow sampled tokens that do not end with a stop token",
+        ));
+
+        // A malformed message takes precedence over an invalid prompt ending.
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi").with_sampled_tokens(vec![65])]);
+        assert!(matches!(
+            renderer().render_prompt(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "`user` messages cannot have sampled tokens",
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires the Inkling 2 release directory in `RYFT_INKLING_2_RELEASE_DIRECTORY`"]
+    fn test_inkling_2_renderer_render_prompt_sampled_tokens_release_parity() {
+        let renderer = release_renderer();
+        let tokenizer = renderer.tokenizer();
+
+        // The model spells `Hello` in two pieces, which the release tokenizer does not produce for that text.
+        let pieces = [tokens(tokenizer, "Hel"), tokens(tokenizer, "lo")].concat();
+        assert_ne!(pieces, tokens(tokenizer, "Hello"));
+        let sampled = [
+            tokens(tokenizer, "<|message_model|><|content_text|>"),
+            pieces,
+            tokens(tokenizer, "<|end_message|><|content_model_end_sampling|>"),
+        ]
+        .concat();
+        let response = renderer.parse(&sampled).unwrap();
+        assert_eq!(response, Message::text(Role::Assistant, "Hello"));
+
+        // The next prompt keeps the sampled spelling after the first prompt.
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let prompt = renderer.render_prompt(&conversation).unwrap();
+        let conversation = conversation
+            .with_message(response.with_sampled_tokens(sampled.clone()))
+            .with_message(Message::text(Role::User, "Bye"));
+        let next_prompt = renderer.render_prompt(&conversation).unwrap();
+        assert_sampled_response(&next_prompt, &prompt, &sampled, 0);
     }
 
     #[test]
@@ -1807,5 +1811,25 @@ mod tests {
             Err(RendererError::Tokenizer(TokenizerError::Decoding { message }))
                 if message == "unknown token identifier 999",
         ));
+    }
+
+    #[test]
+    fn test_inkling_2_renderer_parse_with_regions() {
+        let call = ToolCall::new("f", object(vec![("x", JsonValue::Integer(1))])).unwrap();
+        let message = Message::text(Role::Assistant, "Hi").with_reasoning("Hm.").with_tool_call(call);
+        assert_parsed_regions(&renderer(), &message);
+
+        // Several reasoning blocks have separate ranges, and a region includes the author of its block.
+        assert_response_regions(
+            &renderer(),
+            renderer().tokenizer(),
+            "<|content_thinking|>a<|end_message|><|message_model|>f<|content_text|>b<|end_message|>\
+            <|content_thinking|>c<|end_message|><|content_model_end_sampling|>",
+            &[
+                ("<|content_thinking|>a<|end_message|>", Region::Reasoning { message: 0 }),
+                ("<|message_model|>f<|content_text|>b<|end_message|>", Region::Content { message: 0, part: 0 }),
+                ("<|content_thinking|>c<|end_message|>", Region::Reasoning { message: 0 }),
+            ],
+        );
     }
 }

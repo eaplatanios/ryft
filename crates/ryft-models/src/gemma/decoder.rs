@@ -3,10 +3,15 @@
 //! Use [`Gemma4Configuration::bind`] to check a parameterized structure against a configuration. Training and
 //! incremental evaluation use the same layers. Only incremental calls carry a [`Gemma4Cache`].
 
+use std::ops::Range;
+
 use ryft_checkpoints::ArraySpecification;
 use ryft_core::{
-    Add, Array, ArrayMemberType, ArrayOperations, DataType, Div, GatherMode, Mul, Parameter, ParameterPath,
-    ParameterPathSegment, Parameterized, ProgramError, ReductionKind, TopK,
+    Add, Array, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockScaledDot,
+    BlockScaledDotConfiguration, CompositeCallContext, CompositeVjp, CustomRuleDefinition, DataType, Div, Domain,
+    DomainTracer, DomainTracingContext, DotDimensionNumbers, Fill, GatherMode, Iota, ManualVariationAlignment, Mul,
+    Parameter, ParameterPath, ParameterPathSegment, Parameterized, ProgramError, Random, RandomState, ReductionKind,
+    ScaledDotOperation, StagingContext, TopK, Value, block_scaled_dot,
 };
 use ryft_macros::Parameterized as ParameterizedDerive;
 
@@ -14,7 +19,7 @@ use crate::experts::ExpertGroups;
 use crate::gemma::Gemma4Cache;
 use crate::gemma::attention::{Gemma4Attention, Positions};
 use crate::gemma::configuration::Gemma4Configuration;
-use crate::layers::{gelu, project, rms_norm, scale, static_shape};
+use crate::layers::{ProjectionInputs, ProjectionVjp, gelu, project, rms_norm, scale, static_shape};
 use crate::parameters::{random_array, specification, validate_bound_parameters};
 use crate::sequences::{prepare_embeddings, validate_array, validate_indices};
 use crate::{DecoderInputs, DecoderOperations, Targets, scoring};
@@ -163,12 +168,15 @@ impl Gemma4Decoder<Array> {
 
 /// A configuration bound to compatible weights. The binding borrows arrays or tracers without copying parameters. Use
 /// [`Self::logits`] or [`Self::loss`] for full sequences and [`Self::extend`] for a prompt chunk or a decode step.
-pub struct Gemma4Model<'o, V: Parameter> {
+pub struct Gemma4Model<'o, V: Parameter, F = fn(u32, V, V) -> Result<V, ProgramError>> {
     /// Configuration that the decoder was checked against.
     configuration: &'o Gemma4Configuration,
 
     /// Borrowed decoder weights.
     decoder: &'o Gemma4Decoder<V>,
+
+    /// Optional range of dense feed-forward layers and the contraction shared by their three projections.
+    feed_forward: Option<(Range<usize>, F)>,
 }
 
 impl Gemma4Configuration {
@@ -196,11 +204,97 @@ impl Gemma4Configuration {
         V::Type: ArrayMemberType,
     {
         validate_bound_parameters("Gemma 4", &Gemma4Decoder::specification(self), decoder)?;
-        Ok(Gemma4Model { configuration: self, decoder })
+        Ok(Gemma4Model { configuration: self, decoder, feed_forward: None })
+    }
+
+    /// Uses the [`NVFP4` training recipe](BlockScaledDotConfiguration::nvfp4_training) for the gate, up and down
+    /// projections of the specified zero-based range of layers. For example, `2..52` keeps the first two and last
+    /// eight layers of the 31B decoder at the configured precision. Attention, routed experts and the tied output
+    /// projection retain their original precision.
+    ///
+    /// Create the recipe before differentiating to reuse its projection rules. Call [`Gemma4Training::bind`]
+    /// inside the differentiated function. The activation scale depends on all valid tokens in the batch, including
+    /// later tokens. Use [`Self::bind`] for causal evaluation and cached decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for an invalid layer range or if the contraction cannot be constructed.
+    pub fn nvfp4_training<C>(&self, layers: Range<usize>) -> Result<Gemma4Training<'_, C>, ProgramError>
+    where
+        C: Domain<Type = ArrayType>,
+        C::Constant: 'static,
+        C::Operation: 'static + From<ScaledDotOperation>,
+        DomainTracer<C>: ArrayOperations + BlockQuantize + Random + ManualVariationAlignment<ArrayType> + 'static,
+        DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>
+            + Fill<f64, DomainTracer<C>>
+            + Iota<DomainTracer<C>>,
+    {
+        if layers.start > layers.end || layers.end > self.layer_count() {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("invalid Gemma 4 feed-forward layer range {layers:?}"),
+            });
+        }
+
+        let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
+        let configuration =
+            BlockScaledDotConfiguration::nvfp4_training(dimensions).with_accumulation_type(self.compute_type());
+        Ok(Gemma4Training { configuration: self, layers, projection: block_scaled_dot(configuration)? })
     }
 }
 
-impl<V: DecoderOperations> Gemma4Model<'_, V>
+/// A [training recipe](Gemma4Configuration::nvfp4_training) shared by the dense feed-forward projections of
+/// selected Gemma 4 layers. The recipe retains the differentiation rules across steps without retaining weights.
+pub struct Gemma4Training<'o, C: Domain<Type = ArrayType>>
+where
+    DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>,
+{
+    /// Configuration that determines the precision of each projection result.
+    configuration: &'o Gemma4Configuration,
+
+    /// Zero-based range of layers that use the block-scaled projection.
+    layers: Range<usize>,
+
+    /// Contraction shared by the gate, up and down projections.
+    projection: BlockScaledDot<C>,
+}
+
+impl<C: Domain<Type = ArrayType>> Gemma4Training<'_, C>
+where
+    C::Constant: 'static,
+    C::Operation: 'static,
+    DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>,
+{
+    /// Binds the decoder weights and rounding state for one step. Supply a fresh key for each step and replica.
+    /// Each projection derives its own key, so replaying the same step reproduces its stochastic rounding.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if the weights do not match the configuration.
+    pub fn bind<'o, V>(
+        &'o self,
+        decoder: &'o Gemma4Decoder<V>,
+        state: RandomState<V>,
+    ) -> Result<Gemma4Model<'o, V, impl Fn(u32, V, V) -> Result<V, ProgramError> + 'o>, ProgramError>
+    where
+        V: ArrayOperations + Value<Type = ArrayType, Domain = C> + ManualVariationAlignment<ArrayType> + Random,
+        C: CompositeCallContext<Type = ArrayType, Value = V>,
+        CustomRuleDefinition<C::Constant, C::Operation>:
+            CompositeVjp<ProjectionVjp<C>, DomainTracer<C>, ProjectionInputs<C>, DomainTracer<C>>,
+    {
+        self.configuration.bind(decoder)?;
+        let project = move |index, input, weights| {
+            let key = state.clone().fold_in_rng_key(index)?;
+            self.projection.call(input, weights, None, None, None, Some(key))
+        };
+        Ok(Gemma4Model {
+            configuration: self.configuration,
+            decoder,
+            feed_forward: Some((self.layers.clone(), project)),
+        })
+    }
+}
+
+impl<V: DecoderOperations, F: Fn(u32, V, V) -> Result<V, ProgramError>> Gemma4Model<'_, V, F>
 where
     V::Type: ArrayMemberType,
 {
@@ -283,7 +377,12 @@ where
             tile_size,
         )
     }
+}
 
+impl<V: DecoderOperations> Gemma4Model<'_, V>
+where
+    V::Type: ArrayMemberType,
+{
     /// Extends each document by a chunk. Returns only the normalized states selected by flattened `i32` row indices in
     /// `rows` and a replacement cache. An empty selection skips all vocabulary projections. Pass the selected states to
     /// [`Self::project`] or [`Self::score`]. The optional `embeddings` and `visual_groups` are those of
@@ -306,7 +405,12 @@ where
         let (hidden, next) = self.forward(inputs, embeddings, visual_groups, Some(cache))?;
         Ok((scoring::select_rows(&hidden, rows)?, next.unwrap()))
     }
+}
 
+impl<V: DecoderOperations, F: Fn(u32, V, V) -> Result<V, ProgramError>> Gemma4Model<'_, V, F>
+where
+    V::Type: ArrayMemberType,
+{
     /// Both embedding tables use padding index zero, including at valid media positions. Preserve the checkpoint value
     /// there while excluding its lookup from the embedding gradient.
     fn lookup(&self, tokens: &V, table: &V, width: usize) -> Result<V, ProgramError> {
@@ -372,14 +476,14 @@ where
                     Some(Positions::new(configuration, layer, inputs, visual_groups, cache.zip(next.as_ref()))?);
             }
             let per_layer = per_layer_inputs.as_ref().map(|array| array.index_axis(2, layer, false)).transpose()?;
+            let projection = self.feed_forward.as_ref().filter(|(layers, _)| layers.contains(&layer));
             state = weights.forward(
                 configuration,
                 layer,
-                &state,
-                inputs.valid(),
-                per_layer.as_ref(),
+                LayerInputs { state: &state, valid: inputs.valid(), per_layer: per_layer.as_ref() },
                 positions.as_mut().unwrap(),
                 next.as_mut(),
+                projection.map(|(_, project)| project as &FeedForwardProjection<'_, V>),
             )?;
         }
 
@@ -427,6 +531,21 @@ impl Gemma4Layer<ArraySpecification> {
     }
 }
 
+/// Inputs of one decoder or assistant layer.
+pub(super) struct LayerInputs<'o, V> {
+    /// Residual stream of shape `[batch, length, hidden]`.
+    pub(super) state: &'o V,
+
+    /// Query rows that participate in routing and quantization.
+    pub(super) valid: &'o V,
+
+    /// Optional input for the gated residual after the feed-forward block.
+    pub(super) per_layer: Option<&'o V>,
+}
+
+/// Dense projection with an independent rounding stream per layer and matrix.
+type FeedForwardProjection<'o, V> = dyn Fn(u32, V, V) -> Result<V, ProgramError> + 'o;
+
 impl<V: DecoderOperations> Gemma4Layer<V>
 where
     V::Type: ArrayMemberType,
@@ -437,22 +556,19 @@ where
         &self,
         configuration: &Gemma4Configuration,
         layer: usize,
-        input: &V,
-        valid: &V,
-        per_layer: Option<&V>,
+        inputs: LayerInputs<'_, V>,
         positions: &mut Positions<V>,
         cache: Option<&mut Gemma4Cache<V>>,
+        projection: Option<&FeedForwardProjection<'_, V>>,
     ) -> Result<V, ProgramError> {
         let compute = configuration.compute_type();
+        let LayerInputs { state: input, valid, per_layer } = inputs;
         let attention = normalize(configuration, input, &self.input_norm)?;
         let attention = self.attention.forward(configuration, layer, &attention, positions, cache)?;
         let residual = Add::add(input, &normalize(configuration, &attention, &self.attention_norm)?)?;
 
         let hidden = normalize(configuration, &residual, &self.feed_forward_norm)?;
-        let gate = project(&hidden, &self.gate, compute)?;
-        let up = project(&hidden, &self.up, compute)?;
-        let activation = Mul::mul(&gelu(&gate, true)?, &up)?;
-        let dense = project(&activation, &self.down, compute)?;
+        let dense = self.feed_forward(&hidden, valid, compute, layer, projection)?;
         let output = match &self.experts {
             None => dense,
             Some(experts) => {
@@ -469,6 +585,46 @@ where
             state = Add::add(&state, &normalize(configuration, &update, norm)?)?;
         }
         Mul::mul(&state, &self.scalar.stop_gradient()?.convert_element_type(compute)?)
+    }
+
+    /// Combines the token axes for the weight gradient. Only the block-scaled projections require aligned rows.
+    fn feed_forward(
+        &self,
+        hidden: &V,
+        valid: &V,
+        compute: DataType,
+        layer: usize,
+        projection: Option<&FeedForwardProjection<'_, V>>,
+    ) -> Result<V, ProgramError> {
+        let linear = |offset: u32, input: &V, weight: &V| match projection {
+            None => project(input, weight, compute),
+            Some(project) => project(3 * layer as u32 + offset, input.clone(), weight.convert_element_type(compute)?),
+        };
+        let apply = |input: &V| {
+            let gate = linear(0, input, &self.gate)?;
+            let up = linear(1, input, &self.up)?;
+            let activation = Mul::mul(&gelu(&gate, true)?, &up)?;
+            linear(2, &activation, &self.down)
+        };
+        if projection.is_none() {
+            return apply(hidden);
+        }
+
+        // Padding must not contribute to the scale shared by all tokens.
+        let shape = static_shape(hidden)?;
+        let rows = shape[0] * shape[1];
+        let width = shape[2];
+        let hidden = hidden.reshape([rows, width])?;
+        let hidden = valid.reshape([rows, 1])?.select(&hidden, &hidden.zero_like()?)?;
+        let padding = rows.next_multiple_of(16) - rows;
+        let output = if padding == 0 {
+            apply(&hidden)?
+        } else {
+            let zero = hidden.slice(&[0, 0], &[1, 1], &[1, 1])?.reshape([])?.zero_like()?;
+            let padded = hidden.pad(&zero, &[0, 0], &[padding as i64, 0], &[0, 0])?;
+            apply(&padded)?.slice(&[0, 0], &[rows, width], &[1, 1])?
+        };
+        output.reshape(shape.as_slice())
     }
 }
 
@@ -536,7 +692,7 @@ where
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayType, AssertionError, Reduce, Slice, Typed, differentiate_at};
+    use ryft_core::{ArrayType, AssertionError, RandomAlgorithm, Reduce, Slice, Typed, differentiate_at};
 
     use crate::cache::KeyValueCacheLayout;
     use crate::gemma::configuration::Gemma4Variant;
@@ -608,6 +764,47 @@ mod tests {
                     "expected Gemma 4 parameter `{name}` of shape `[32, 16]` in `f32` or `bf16` but got `{actual}`",
                 ),
         ));
+    }
+
+    #[test]
+    fn test_gemma_4_configuration_nvfp4_training() {
+        let configuration =
+            Gemma4Configuration::reduced(Gemma4Variant::Dense31B).with_compute_type(DataType::BF16).unwrap();
+        let decoder = Gemma4Decoder::random(&configuration, 7).unwrap();
+        let inputs = chunk(0, 13);
+        let key = |seed| RandomState::from_seed(RandomAlgorithm::ThreeFry, seed).unwrap();
+        let baseline = configuration.bind(&decoder).unwrap().logits(&inputs).unwrap();
+        let empty = configuration.nvfp4_training(0..0).unwrap();
+        assert_eq!(empty.bind(&decoder, key(0)).unwrap().logits(&inputs).unwrap(), baseline);
+        assert!(configuration.nvfp4_training::<<Array as Value>::Domain>(0..5).is_err());
+
+        let training = configuration.nvfp4_training(1..2).unwrap();
+        // Only the second layer uses stochastic rounding. The forward pass and the subsequent layers' gradients
+        // are independent of the rounding key.
+        let gradients = |seed, inputs: &DecoderInputs<Array>| {
+            differentiate_at(decoder.clone())
+                .with_captures((inputs.clone(), key(seed)))
+                .value_and_gradient(|decoder, (inputs, state)| {
+                    training.bind(&decoder, state)?.logits(&inputs)?.reduce(&[0, 1, 2], ReductionKind::Sum)
+                })
+                .unwrap()
+        };
+        let (value, first) = gradients(1, &inputs);
+        let (other, second) = gradients(2, &inputs);
+        assert_eq!(value, other);
+        assert_ne!(value, baseline.reduce(&[0, 1, 2], ReductionKind::Sum).unwrap());
+        assert_ne!(first.layers[1].down, second.layers[1].down);
+        assert_eq!(first.layers[2..], second.layers[2..]);
+
+        // Replaying the same key with explicit padding must reproduce the internal padding of the token block.
+        let full = chunk(0, 16);
+        let padded = DecoderInputs::new(
+            full.tokens().clone(),
+            full.positions().clone(),
+            full.segments().clone(),
+            Array::matrix(1, 16, (0..16).map(|index| index < 13).collect()).unwrap(),
+        );
+        assert_eq!((value, first), gradients(1, &padded));
     }
 
     #[test]

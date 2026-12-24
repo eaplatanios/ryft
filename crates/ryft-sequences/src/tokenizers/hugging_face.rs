@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter, Result as FormattingResult};
 use std::fs::read_to_string;
-use std::iter::{once, repeat_n};
+use std::iter::once;
 use std::panic::catch_unwind;
 use std::path::Path;
 use std::slice::from_ref;
@@ -16,14 +16,13 @@ use serde_json::{Map, Value, from_str, json};
 use tk_convert::canonicalize_value;
 use tokenizers::{EncodeOptions, Tokenizer as Encoder, from_json as load_encoder};
 
-use crate::Processed;
 use crate::tokenizers::byte_pair_encoding::{
-    OriginCursor, TokenOrigins, align_tokens, literal_token_matcher, push_complete_utf8,
+    OriginCursor, PendingBytes, TokenOrigins, align_tokens, literal_token_matcher,
 };
 use crate::tokenizers::{
-    AlignedTokenizer, Bytes, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenId, Tokenizer,
-    TokenizerError, Tokens,
+    Bytes, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenId, Tokenizer, TokenizerError, Tokens,
 };
+use crate::{AlignmentBuilder, Processed};
 
 // TODO(eaplatanios): Review this module.
 
@@ -32,7 +31,7 @@ use crate::tokenizers::{
 /// The Hugging Face `tokenizers` crate encodes ordinary text. Ryft preserves the identifiers declared in the
 /// definition, even when they have gaps or exceed the range of `u32`.
 ///
-/// [`Tokenizer::encode_fragment`] first matches unnormalized added tokens, then normalized added tokens in the
+/// [`Tokenizer::encode`] first matches unnormalized added tokens, then normalized added tokens in the
 /// remaining spans. Each pass proceeds from left to right, preferring the longest match at a position. The tokenizer
 /// merges the remaining symbols by rank, preferring the leftmost pair on ties. [`SpecialTokenEncoding::Literal`]
 /// excludes special tokens from matching, direct vocabulary lookups and merges.
@@ -49,15 +48,16 @@ use crate::tokenizers::{
 /// [`Tokenizer::token_bytes`] preserves the UTF-8 spelling of each vocabulary entry, including space markers. The
 /// exception is a Unicode BPE fallback token such as `<0xC3>`, which contributes the single byte `0xc3`.
 ///
-/// [`Tokenizer::encode_sequence`] applies the `TemplateProcessing` post-processor, which can prepend one special token
-/// to sequence `A`. Definitions requiring dropout, truncation, padding or context-dependent added tokens are
-/// unsupported. Each ordinary model token must fit in the encoder's limit of 65,535 bytes.
+/// Encoding does not apply the `TemplateProcessing` post-processor, which can only prepend one special token to
+/// sequence `A`. Insert [`Self::start_token`] before a complete input yourself. Definitions requiring dropout,
+/// truncation, padding or context-dependent added tokens are unsupported. Each ordinary model token must fit in the
+/// encoder's limit of 65,535 bytes.
 #[derive(Clone)]
 pub struct HuggingFaceTokenizer {
     /// Alphabet of the initial symbols of each piece.
     alphabet: Alphabet,
 
-    /// Start token of the single-sequence template, if any.
+    /// Start token of the single-sequence template, or [`None`] if there is none.
     start_token: Option<TokenId>,
 
     /// Original identifiers of model and added tokens, keyed by spelling.
@@ -143,6 +143,15 @@ impl HuggingFaceTokenizer {
         Self::from_json(&json)
     }
 
+    /// Returns the special token that the `TemplateProcessing` post-processor of the definition prepends to a complete
+    /// input, such as a standalone prompt, or [`None`] if it prepends none. [`Tokenizer::encode`] never adds this token
+    /// itself. Do not insert it again before text that already spells it if you encode that text with
+    /// [`SpecialTokenEncoding::Parse`].
+    #[inline]
+    pub fn start_token(&self) -> Option<TokenId> {
+        self.start_token
+    }
+
     /// Adapts the canonical vocabulary and the original template, which can contain identifiers larger than `u32`.
     fn from_definition(mut definition: Value, alphabet: Alphabet, processor: &Value) -> Result<Self, TokenizerError> {
         let mut vocabulary = HashMap::new();
@@ -218,27 +227,20 @@ impl HuggingFaceTokenizer {
         })
     }
 
-    /// Encodes `text` after an optional `start_token`, applying both passes for added tokens. If `origins` is present,
-    /// this function also appends the origin of each token to `origins`.
+    /// Encodes `text`, applying both passes for added tokens. If `origins` is present, this function also appends the
+    /// origin of each token to `origins`.
     fn encode_text(
         &self,
         text: &str,
         special_tokens: SpecialTokenEncoding,
-        start_token: Option<TokenId>,
-        mut origins: Option<&mut TokenOrigins>,
+        origins: Option<&mut TokenOrigins>,
     ) -> Result<Vec<TokenId>, TokenizerError> {
         let unnormalized = match special_tokens {
             SpecialTokenEncoding::Parse => self.unnormalized_matcher.as_ref(),
             SpecialTokenEncoding::Literal => self.literal_matcher.as_ref(),
         };
 
-        let mut tokens = start_token.into_iter().collect();
-        if start_token.is_some()
-            && let Some(origins) = origins.as_deref_mut()
-        {
-            origins.push(None);
-        }
-
+        let mut tokens = Vec::new();
         self.encode_added_tokens(text, 0, &[unnormalized, self.normalized_matcher.as_ref()], &mut tokens, origins)?;
 
         Ok(tokens)
@@ -268,7 +270,7 @@ impl HuggingFaceTokenizer {
 
                 tokens.push(self.vocabulary[&text[found.range()]]);
                 if let Some(origins) = origins.as_deref_mut() {
-                    origins.push(Some(offset + found.start()..offset + found.end()));
+                    origins.push(offset + found.start()..offset + found.end());
                 }
 
                 start = found.end();
@@ -392,46 +394,12 @@ impl HuggingFaceTokenizer {
 impl Tokenizer for HuggingFaceTokenizer {
     type Decoder<'o> = HuggingFaceTokenDecoder<'o>;
 
-    fn encode_fragment(
-        &self,
-        text: &str,
-        special_tokens: SpecialTokenEncoding,
-    ) -> Result<Vec<TokenId>, TokenizerError> {
-        self.encode_text(text, special_tokens, None, None)
-    }
-
-    fn encode_sequence(
-        &self,
-        text: &str,
-        special_tokens: SpecialTokenEncoding,
-    ) -> Result<Vec<TokenId>, TokenizerError> {
-        self.encode_text(text, special_tokens, self.start_token, None)
-    }
-
-    fn decoder(&self, special_tokens: SpecialTokenDecoding) -> HuggingFaceTokenDecoder<'_> {
-        HuggingFaceTokenDecoder { tokenizer: self, special_tokens, bytes: Vec::new() }
-    }
-
     fn vocabulary_size(&self) -> usize {
         self.vocabulary_size
     }
 
     fn token_id(&self, token: &str) -> Option<TokenId> {
         self.vocabulary.get(token).copied()
-    }
-
-    fn token(&self, id: TokenId) -> Option<&str> {
-        self.entries.get(&id).map(|entry| entry.content.as_str())
-    }
-
-    fn token_bytes(&self, id: TokenId) -> Option<&[u8]> {
-        let token = self.token(id)?;
-        if matches!(self.alphabet, Alphabet::Unicode(_))
-            && let Some(byte) = fallback_byte(token)
-        {
-            return Some(from_ref(&FALLBACK_BYTES[byte as usize]));
-        }
-        Some(token.as_bytes())
     }
 
     fn token_ids_for_bytes(&self, bytes: &[u8]) -> impl Iterator<Item = TokenId> {
@@ -450,30 +418,36 @@ impl Tokenizer for HuggingFaceTokenizer {
         literal.into_iter().chain(fallbacks)
     }
 
-    fn is_special(&self, id: TokenId) -> bool {
-        self.entries.get(&id).is_some_and(|entry| entry.special)
+    fn token(&self, id: TokenId) -> Option<&str> {
+        self.entries.get(&id).map(|entry| entry.content.as_str())
     }
-}
 
-impl AlignedTokenizer for HuggingFaceTokenizer {
-    fn encode_fragment_with_alignment(
+    fn token_bytes(&self, id: TokenId) -> Option<&[u8]> {
+        let token = self.token(id)?;
+        if matches!(self.alphabet, Alphabet::Unicode(_))
+            && let Some(byte) = fallback_byte(token)
+        {
+            return Some(from_ref(&FALLBACK_BYTES[byte as usize]));
+        }
+        Some(token.as_bytes())
+    }
+
+    fn encode(&self, text: &str, special_tokens: SpecialTokenEncoding) -> Result<Vec<TokenId>, TokenizerError> {
+        self.encode_text(text, special_tokens, None)
+    }
+
+    fn encode_with_alignment(
         &self,
         text: &str,
         special_tokens: SpecialTokenEncoding,
     ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
         let mut origins = Vec::new();
-        let tokens = self.encode_text(text, special_tokens, None, Some(&mut origins))?;
+        let tokens = self.encode_text(text, special_tokens, Some(&mut origins))?;
         Ok(align_tokens(text, tokens, origins))
     }
 
-    fn encode_sequence_with_alignment(
-        &self,
-        text: &str,
-        special_tokens: SpecialTokenEncoding,
-    ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
-        let mut origins = Vec::new();
-        let tokens = self.encode_text(text, special_tokens, self.start_token, Some(&mut origins))?;
-        Ok(align_tokens(text, tokens, origins))
+    fn decoder(&self, special_tokens: SpecialTokenDecoding) -> HuggingFaceTokenDecoder<'_> {
+        HuggingFaceTokenDecoder { tokenizer: self, special_tokens, pending: PendingBytes::default() }
     }
 }
 
@@ -490,25 +464,29 @@ pub struct HuggingFaceTokenDecoder<'o> {
     special_tokens: SpecialTokenDecoding,
 
     /// Pending UTF-8 sequence or contiguous run of byte fallback tokens.
-    bytes: Vec<u8>,
+    pending: PendingBytes,
 }
 
 impl HuggingFaceTokenDecoder<'_> {
-    /// Emits a complete run of bytes according to the decoder's invalid UTF-8 policy.
-    fn flush(&mut self, text: &mut String) {
-        match self.tokenizer.alphabet {
-            Alphabet::ByteLevel(_) => text.push_str(&String::from_utf8_lossy(&self.bytes)),
-            Alphabet::Unicode(_) => match from_utf8(&self.bytes) {
-                Ok(valid) => text.push_str(valid),
-                Err(_) => text.extend(repeat_n(char::REPLACEMENT_CHARACTER, self.bytes.len())),
-            },
+    /// Appends the text of all pending bytes to `text` according to the decoder's invalid UTF-8 policy and adds its
+    /// origins to `alignment`, if present.
+    fn flush(&mut self, text: &mut String, mut alignment: Option<&mut AlignmentBuilder>) {
+        if matches!(self.tokenizer.alphabet, Alphabet::Unicode(_)) && from_utf8(&self.pending.bytes).is_err() {
+            for _ in 0..self.pending.bytes.len() {
+                self.pending.push_text(1, "\u{fffd}", text, alignment.as_deref_mut());
+            }
+            self.pending.bytes.clear();
         }
-        self.bytes.clear();
+        self.pending.decode_utf8(true, text, alignment);
     }
 }
 
 impl TokenDecoder for HuggingFaceTokenDecoder<'_> {
-    fn decode(&mut self, tokens: &[TokenId]) -> Result<String, TokenizerError> {
+    fn decode(
+        &mut self,
+        tokens: &[TokenId],
+        mut alignment: Option<&mut AlignmentBuilder>,
+    ) -> Result<String, TokenizerError> {
         if let Some(id) = tokens.iter().find(|id| !self.tokenizer.entries.contains_key(id)) {
             return Err(TokenizerError::Decoding { message: format!("unknown token identifier {id}") });
         }
@@ -517,6 +495,7 @@ impl TokenDecoder for HuggingFaceTokenDecoder<'_> {
         for id in tokens {
             let entry = &self.tokenizer.entries[id];
             if self.special_tokens == SpecialTokenDecoding::Skip && entry.special {
+                self.pending.end_token(alignment.is_some());
                 continue;
             }
 
@@ -524,43 +503,48 @@ impl TokenDecoder for HuggingFaceTokenDecoder<'_> {
                 Alphabet::ByteLevel(_) => {
                     // Added tokens can share model identifiers. Apply `ByteLevel` to both, falling back to the entire
                     // UTF-8 spelling if any character is outside the byte level alphabet.
-                    let start = self.bytes.len();
+                    let bytes = &mut self.pending.bytes;
+                    let start = bytes.len();
                     for character in entry.content.chars() {
                         if let Some(byte) = CHARACTER_BYTES.get(character as usize).copied().flatten() {
-                            self.bytes.push(byte);
+                            bytes.push(byte);
                         } else {
-                            self.bytes.truncate(start);
-                            self.bytes.extend_from_slice(entry.content.as_bytes());
+                            bytes.truncate(start);
+                            bytes.extend_from_slice(entry.content.as_bytes());
                             break;
                         }
                     }
+                    self.pending.end_token(alignment.is_some());
                 }
                 Alphabet::Unicode(space_marker) => {
                     // `Replace` runs before `ByteFallback`. A marker in `<0xHH>` changes it into ordinary text.
                     if let Some(byte) = fallback_byte(&entry.content)
                         && !entry.content.contains(space_marker)
                     {
-                        self.bytes.push(byte);
+                        self.pending.bytes.push(byte);
+                        self.pending.end_token(alignment.is_some());
                     } else {
-                        self.flush(&mut text);
+                        self.flush(&mut text, alignment.as_deref_mut());
+                        let start = text.len();
                         for character in entry.content.chars() {
                             text.push(if character == space_marker { ' ' } else { character });
                         }
+                        self.pending.add_text_token(&text[start..], alignment.as_deref_mut());
                     }
                 }
             }
         }
 
         if matches!(self.tokenizer.alphabet, Alphabet::ByteLevel(_)) {
-            push_complete_utf8(&mut self.bytes, &mut text);
+            self.pending.decode_utf8(false, &mut text, alignment);
         }
 
         Ok(text)
     }
 
-    fn finish(mut self) -> String {
+    fn finish(mut self, alignment: Option<&mut AlignmentBuilder>) -> String {
         let mut text = String::new();
-        self.flush(&mut text);
+        self.flush(&mut text, alignment);
         text
     }
 }
@@ -1188,40 +1172,59 @@ mod tests {
         HuggingFaceTokenizer::from_json(&definition.to_string())
     }
 
-    /// Returns each token with its range of bytes in the text, or without one if the tokenizer generated it.
+    /// Returns each token with its range of bytes in the text. Checks that recording origins does not change the
+    /// tokens.
     #[allow(clippy::single_range_in_vec_init)]
-    fn token_origins(encoded: Processed<Bytes, Tokens, Vec<TokenId>>) -> Vec<(TokenId, Option<Range<usize>>)> {
-        let (tokens, alignment) = encoded.into_parts();
-        let origins = (0..tokens.len()).map(|position| alignment.sources(&[position..position + 1]).unwrap().pop());
+    fn encode_with_origins(
+        tokenizer: &HuggingFaceTokenizer,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+    ) -> Vec<(TokenId, Range<usize>)> {
+        let (tokens, alignment) = tokenizer.encode_with_alignment(text, special_tokens).unwrap().into_parts();
+        assert_eq!(tokenizer.encode(text, special_tokens), Ok(tokens.clone()));
+        let origins = (0..tokens.len()).map(|position| alignment.sources(&[position..position + 1]).unwrap().remove(0));
         tokens.into_iter().zip(origins).collect()
     }
 
-    /// Returns the tokens of a fragment with their origins. Checks that recording origins does not change the tokens.
-    fn encode_fragment_with_origins(
+    /// Decodes `tokens` with every chunk length and returns each character with the tokens that it comes from. Checks
+    /// that neither chunking the stream nor recording origins changes the result.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn decode_with_origins(
         tokenizer: &HuggingFaceTokenizer,
-        text: &str,
-        special_tokens: SpecialTokenEncoding,
-    ) -> Vec<(TokenId, Option<Range<usize>>)> {
-        let encoded = tokenizer.encode_fragment_with_alignment(text, special_tokens).unwrap();
-        assert_eq!(tokenizer.encode_fragment(text, special_tokens), Ok(encoded.output().clone()));
-        token_origins(encoded)
-    }
+        tokens: &[TokenId],
+        special_tokens: SpecialTokenDecoding,
+    ) -> Vec<(char, Vec<Range<usize>>)> {
+        let (text, alignment) = tokenizer.decode_with_alignment(tokens, special_tokens).unwrap().into_parts();
+        assert_eq!(tokenizer.decode(tokens, special_tokens), Ok(text.clone()));
+        for chunk_length in 1..=tokens.len() {
+            let mut builder = AlignmentBuilder::new();
+            let mut decoder = tokenizer.decoder(special_tokens);
+            let mut streamed = String::new();
+            for chunk in tokens.chunks(chunk_length) {
+                streamed.push_str(&decoder.decode(chunk, Some(&mut builder)).unwrap());
+            }
+            streamed.push_str(&decoder.finish(Some(&mut builder)));
+            assert_eq!(streamed, text);
 
-    /// Returns the tokens of a sequence with their origins. Checks that recording origins does not change the tokens.
-    fn encode_sequence_with_origins(
-        tokenizer: &HuggingFaceTokenizer,
-        text: &str,
-        special_tokens: SpecialTokenEncoding,
-    ) -> Vec<(TokenId, Option<Range<usize>>)> {
-        let encoded = tokenizer.encode_sequence_with_alignment(text, special_tokens).unwrap();
-        assert_eq!(tokenizer.encode_sequence(text, special_tokens), Ok(encoded.output().clone()));
-        token_origins(encoded)
+            let streamed_alignment = builder.build::<Tokens, Bytes>(tokens.len(), text.len()).unwrap();
+            for byte in 0..text.len() {
+                assert_eq!(streamed_alignment.sources(&[byte..byte + 1]), alignment.sources(&[byte..byte + 1]));
+            }
+            for boundary in 0..=tokens.len() {
+                assert_eq!(streamed_alignment.target_boundaries(boundary), alignment.target_boundaries(boundary));
+            }
+        }
+
+        let origins = |start: usize, character: char| alignment.sources(&[start..start + character.len_utf8()]);
+        text.char_indices()
+            .map(|(start, character)| (character, origins(start, character).unwrap()))
+            .collect()
     }
 
     #[test]
     fn test_hugging_face_tokenizer_from_json() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert_eq!(tokenizer.encode_fragment("abc", SpecialTokenEncoding::Parse), Ok(vec![8]));
+        assert_eq!(tokenizer.encode("abc", SpecialTokenEncoding::Parse), Ok(vec![8]));
 
         // Missing optional components and options take their defaults.
         let tokenizer = modified_tokenizer(|definition| {
@@ -1236,7 +1239,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tokenizer.vocabulary_size(), 15);
-        assert_eq!(tokenizer.encode_fragment("<c>", SpecialTokenEncoding::Parse), Ok(vec![5, 2, 6]));
+        assert_eq!(tokenizer.encode("<c>", SpecialTokenEncoding::Parse), Ok(vec![5, 2, 6]));
     }
 
     #[test]
@@ -1529,7 +1532,7 @@ mod tests {
             definition["model"]["fuse_unk"] = json!(false);
         })
         .unwrap();
-        assert_eq!(tokenizer.encode_fragment(" aé", SpecialTokenEncoding::Literal), Ok(vec![261, 257, 0xc3, 0xa9]));
+        assert_eq!(tokenizer.encode(" aé", SpecialTokenEncoding::Literal), Ok(vec![261, 257, 0xc3, 0xa9]));
         assert_eq!(tokenizer.decode(&[261, 257, 0xc3, 0xa9], SpecialTokenDecoding::Keep), Ok(" aé".to_string()));
 
         // Replacement also applies to token strings that would otherwise be fallback bytes.
@@ -1539,7 +1542,7 @@ mod tests {
             definition["model"]["unk_token"] = json!("[UNK]");
         })
         .unwrap();
-        assert_eq!(tokenizer.encode_fragment("é", SpecialTokenEncoding::Literal), Ok(vec![0xc3, 0xa9]));
+        assert_eq!(tokenizer.encode("é", SpecialTokenEncoding::Literal), Ok(vec![0xc3, 0xa9]));
         assert_eq!(tokenizer.decode(&[0xc3, 0xa9], SpecialTokenDecoding::Keep), Ok("\u{fffd}<0x 9>".to_string()));
     }
 
@@ -1663,12 +1666,12 @@ mod tests {
             definition["added_tokens"][1]["content"] = json!("ab");
         })
         .unwrap();
-        assert_eq!(tokenizer.encode_fragment("abc", SpecialTokenEncoding::Parse), Ok(vec![7, 2]));
+        assert_eq!(tokenizer.encode("abc", SpecialTokenEncoding::Parse), Ok(vec![7, 2]));
         assert_eq!(tokenizer.decode(&[7, 2], SpecialTokenDecoding::Skip), Ok("c".to_string()));
 
         // Neither direct vocabulary lookup nor a merge may produce a special identifier in literal mode.
-        assert_eq!(tokenizer.encode_fragment("ab", SpecialTokenEncoding::Literal), Ok(vec![0, 1]));
-        assert_eq!(tokenizer.encode_fragment("aba", SpecialTokenEncoding::Literal), Ok(vec![0, 1, 0]));
+        assert_eq!(tokenizer.encode("ab", SpecialTokenEncoding::Literal), Ok(vec![0, 1]));
+        assert_eq!(tokenizer.encode("aba", SpecialTokenEncoding::Literal), Ok(vec![0, 1, 0]));
 
         let tokenizer = modified_tokenizer(|definition| {
             definition["added_tokens"][1]["id"] = json!(0);
@@ -1676,7 +1679,7 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            tokenizer.encode_fragment("a", SpecialTokenEncoding::Literal),
+            tokenizer.encode("a", SpecialTokenEncoding::Literal),
             Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x61`",
         ));
     }
@@ -1687,7 +1690,7 @@ mod tests {
         let path = directory.path().join("tokenizer.json");
         write(&path, definition().to_string()).unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(&path).unwrap();
-        assert_eq!(tokenizer.encode_fragment(" ab", SpecialTokenEncoding::Parse), Ok(vec![9]));
+        assert_eq!(tokenizer.encode(" ab", SpecialTokenEncoding::Parse), Ok(vec![9]));
         directory.close().unwrap();
 
         let error = read_to_string(&path).unwrap_err();
@@ -1699,56 +1702,183 @@ mod tests {
     }
 
     #[test]
-    fn test_hugging_face_tokenizer_encode_fragment() {
+    fn test_hugging_face_tokenizer_start_token() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert_eq!(tokenizer.encode_fragment("", SpecialTokenEncoding::Parse), Ok(vec![]));
-
-        // Added tokens split the text before pre-tokenization, preferring the longest content at a position.
-        assert_eq!(
-            tokenizer.encode_fragment("abc<c>! ab<b>é", SpecialTokenEncoding::Parse),
-            Ok(vec![8, 16, 9, 17, 12]),
-        );
-        assert_eq!(tokenizer.encode_fragment("<c><c>", SpecialTokenEncoding::Parse), Ok(vec![15, 15]));
-
-        // Pieces in the vocabulary map directly to their tokens, and the others are merged by rank.
-        assert_eq!(tokenizer.encode_fragment("ca", SpecialTokenEncoding::Parse), Ok(vec![13]));
-        assert_eq!(tokenizer.encode_fragment(" abc", SpecialTokenEncoding::Parse), Ok(vec![9, 2]));
-        assert_eq!(tokenizer.encode_fragment("ab  !", SpecialTokenEncoding::Parse), Ok(vec![7, 3, 3, 4]));
-
-        // The Unicode alphabet matches special tokens before it replaces the spaces of the remaining text.
+        assert_eq!(tokenizer.start_token(), None);
         let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
-        assert_eq!(tokenizer.encode_fragment("<bos> a", SpecialTokenEncoding::Parse), Ok(vec![259, 258]));
+        assert_eq!(tokenizer.start_token(), Some(259));
+
+        // Encoding never adds the start token itself.
+        assert_eq!(tokenizer.encode(" aé", SpecialTokenEncoding::Literal), Ok(vec![258, 0xc3, 0xa9]));
+        assert_eq!(tokenizer.encode("<bos>", SpecialTokenEncoding::Parse), Ok(vec![259]));
+
+        // The template can also have no start token.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            definition["post_processor"]["single"] = json!([{"Sequence": {"id": "A", "type_id": 0}}]);
+        })
+        .unwrap();
+        assert_eq!(tokenizer.start_token(), None);
+
+        // A symbolic template key can refer to a token that occurs only in `added_tokens`.
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["added_tokens"][0]["content"] = json!("<s>");
+            definition["post_processor"] = json!({
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "BOS", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+                "special_tokens": {"BOS": {"id": "BOS", "ids": [15], "tokens": ["<s>"]}},
+            });
+        })
+        .unwrap();
+        assert_eq!(tokenizer.start_token(), Some(15));
     }
 
     #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_normalized_added_tokens() {
+    fn test_hugging_face_tokenizer_vocabulary_size() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(tokenizer.vocabulary_size(), 18);
+
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["added_tokens"] = json!([]);
+            definition["model"]["vocab"] = json!({});
+            definition["model"]["merges"] = json!([]);
+        })
+        .unwrap();
+        assert_eq!(tokenizer.vocabulary_size(), 0);
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_vocabulary_size_sparse() {
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["model"]["vocab"]["d"] = json!(TokenId::MAX - 2);
+            definition["added_tokens"][2]["id"] = json!(TokenId::MAX - 1);
+        })
+        .unwrap();
+        assert_eq!(tokenizer.vocabulary_size(), usize::MAX);
+        assert_eq!(tokenizer.token(TokenId::MAX - 2), Some("d"));
+        assert_eq!(tokenizer.token(TokenId::MAX - 1), Some("<b>"));
+        assert_eq!(tokenizer.token(17), None);
+        assert_eq!(
+            tokenizer.encode("d<b>", SpecialTokenEncoding::Literal),
+            Ok(vec![TokenId::MAX - 2, TokenId::MAX - 1]),
+        );
+
+        // The vocabulary size must be one greater than the largest identifier.
+        assert!(matches!(
+            modified_tokenizer(|definition| definition["added_tokens"][2]["id"] = json!(TokenId::MAX)),
+            Err(TokenizerError::InvalidDefinition { message })
+                if message == format!("token identifier `{}` makes the vocabulary size overflow", TokenId::MAX),
+        ));
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_token_id() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(tokenizer.token_id("Ġab"), Some(9));
+        assert_eq!(tokenizer.token_id("<c>"), Some(15));
+        assert_eq!(tokenizer.token_id("<b>"), Some(17));
+        assert_eq!(tokenizer.token_id(" ab"), None);
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_token_ids_for_bytes() {
+        let tokenizer = modified_tokenizer(|definition| definition["model"]["vocab"]["<0xC3>"] = json!(18)).unwrap();
+        assert_eq!(tokenizer.token_ids_for_bytes("Ġab".as_bytes()).collect::<Vec<_>>(), vec![9]);
+        assert_eq!(tokenizer.token_ids_for_bytes(b"<0xC3>").collect::<Vec<_>>(), vec![18]);
+        assert_eq!(tokenizer.token_ids_for_bytes(b" ab").next(), None);
+        assert_eq!(tokenizer.token_ids_for_bytes(&[0xc3]).next(), None);
+
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            definition["model"]["vocab"]["<0xAb>"] = json!(261);
+            definition["model"]["vocab"]["<0xaB>"] = json!(262);
+            definition["model"]["vocab"]["<0xab>"] = json!(263);
+        })
+        .unwrap();
+
+        // The letter and its fallback token have the same bytes. The spelling of the fallback token is a string key.
+        let mut ids = tokenizer.token_ids_for_bytes(b"a").collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![0x61, 257]);
+        assert_eq!(tokenizer.token_ids_for_bytes(b"<0x61>").next(), None);
+        assert_eq!(tokenizer.token_id("<0x61>"), Some(0x61));
+
+        // Every combination of upper and lowercase hexadecimal digits can occur in the same vocabulary.
+        let mut ids = tokenizer.token_ids_for_bytes(&[0xab]).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![0xab, 261, 262, 263]);
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_token() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(tokenizer.token(9), Some("Ġab"));
+        assert_eq!(tokenizer.token(16), Some("<c>!"));
+        assert_eq!(tokenizer.token(18), None);
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_token_bytes() {
+        let tokenizer = modified_tokenizer(|definition| definition["model"]["vocab"]["<0xC3>"] = json!(18)).unwrap();
+        assert_eq!(tokenizer.token_bytes(9), Some("Ġab".as_bytes()));
+        assert_eq!(tokenizer.token_bytes(18), Some(b"<0xC3>".as_slice()));
+        assert_eq!(tokenizer.token_bytes(19), None);
+
+        // Only the Unicode alphabet interprets fallback tokens as single bytes.
+        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
+        assert_eq!(tokenizer.token_bytes(258), Some("▁a".as_bytes()));
+        assert_eq!(tokenizer.token_bytes(259), Some(b"<bos>".as_slice()));
+        for byte in 0..=u8::MAX {
+            assert_eq!(tokenizer.token_bytes(TokenId::from(byte)), Some([byte].as_slice()));
+        }
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(tokenizer.encode("", SpecialTokenEncoding::Parse), Ok(vec![]));
+
+        // Added tokens split the text before pre-tokenization, preferring the longest content at a position.
+        assert_eq!(tokenizer.encode("abc<c>! ab<b>é", SpecialTokenEncoding::Parse), Ok(vec![8, 16, 9, 17, 12]),);
+        assert_eq!(tokenizer.encode("<c><c>", SpecialTokenEncoding::Parse), Ok(vec![15, 15]));
+
+        // Pieces in the vocabulary map directly to their tokens, and the others are merged by rank.
+        assert_eq!(tokenizer.encode("ca", SpecialTokenEncoding::Parse), Ok(vec![13]));
+        assert_eq!(tokenizer.encode(" abc", SpecialTokenEncoding::Parse), Ok(vec![9, 2]));
+        assert_eq!(tokenizer.encode("ab  !", SpecialTokenEncoding::Parse), Ok(vec![7, 3, 3, 4]));
+
+        // The Unicode alphabet matches special tokens before it replaces the spaces of the remaining text.
+        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
+        assert_eq!(tokenizer.encode("<bos> a", SpecialTokenEncoding::Parse), Ok(vec![259, 258]));
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_normalized_added_tokens() {
         let tokenizer =
             modified_tokenizer(|definition| definition["added_tokens"][2]["content"] = json!("<c>!a")).unwrap();
 
         // A longer normalized token cannot cross a match from the first pass.
-        assert_eq!(tokenizer.encode_fragment("<c>!a", SpecialTokenEncoding::Parse), Ok(vec![16, 0]));
-        assert_eq!(tokenizer.encode_fragment("<c>!a", SpecialTokenEncoding::Literal), Ok(vec![17]));
+        assert_eq!(tokenizer.encode("<c>!a", SpecialTokenEncoding::Parse), Ok(vec![16, 0]));
+        assert_eq!(tokenizer.encode("<c>!a", SpecialTokenEncoding::Literal), Ok(vec![17]));
     }
 
     #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_literal_special_tokens() {
+    fn test_hugging_face_tokenizer_encode_literal_special_tokens() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
 
         // Special token contents are tokenized as text, while added tokens that are not special are still matched.
         assert_eq!(
-            tokenizer.encode_fragment("abc<c>! ab<b>é", SpecialTokenEncoding::Literal),
+            tokenizer.encode("abc<c>! ab<b>é", SpecialTokenEncoding::Literal),
             Ok(vec![8, 5, 2, 6, 4, 9, 17, 12]),
         );
     }
 
     #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_without_ignoring_merges() {
+    fn test_hugging_face_tokenizer_encode_without_ignoring_merges() {
         let tokenizer = modified_tokenizer(|definition| definition["model"]["ignore_merges"] = json!(false)).unwrap();
-        assert_eq!(tokenizer.encode_fragment("ca abc", SpecialTokenEncoding::Parse), Ok(vec![2, 0, 9, 2]));
+        assert_eq!(tokenizer.encode("ca abc", SpecialTokenEncoding::Parse), Ok(vec![2, 0, 9, 2]));
     }
 
     #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_legacy_merges() {
+    fn test_hugging_face_tokenizer_encode_legacy_merges() {
         // `#version` inside a JSON merge list is a token, even though it starts a header in a merges file.
         let tokenizer = modified_tokenizer(|definition| {
             definition["pre_tokenizer"] = definition["pre_tokenizer"]["pretokenizers"][1].clone();
@@ -1762,16 +1892,16 @@ mod tests {
                 json!(["# v", "#v e", "#ve r", "#ver s", "#vers i", "#versi o", "#versio n", "#version s"]);
         })
         .unwrap();
-        assert_eq!(tokenizer.encode_fragment("#versions", SpecialTokenEncoding::Literal), Ok(vec![18]));
+        assert_eq!(tokenizer.encode("#versions", SpecialTokenEncoding::Literal), Ok(vec![18]));
     }
 
     #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_byte_level_pre_tokenizer() {
+    fn test_hugging_face_tokenizer_encode_byte_level_pre_tokenizer() {
         let tokenizer = modified_tokenizer(|definition| {
             definition["pre_tokenizer"] = definition["pre_tokenizer"]["pretokenizers"][1].clone();
         })
         .unwrap();
-        assert_eq!(tokenizer.encode_fragment("ab ab", SpecialTokenEncoding::Parse), Ok(vec![7, 9]));
+        assert_eq!(tokenizer.encode("ab ab", SpecialTokenEncoding::Parse), Ok(vec![7, 9]));
 
         // A custom digit limit must survive even when the rest of the pattern matches a built-in splitter.
         let tokenizer = modified_tokenizer(|definition| {
@@ -1782,14 +1912,14 @@ mod tests {
             definition["model"]["vocab"]["111"] = json!(20);
         })
         .unwrap();
-        assert_eq!(tokenizer.encode_fragment("111", SpecialTokenEncoding::Literal), Ok(vec![19, 18]));
+        assert_eq!(tokenizer.encode("111", SpecialTokenEncoding::Literal), Ok(vec![19, 18]));
     }
 
     #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_errors() {
+    fn test_hugging_face_tokenizer_encode_errors() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         assert!(matches!(
-            tokenizer.encode_fragment("abx", SpecialTokenEncoding::Parse),
+            tokenizer.encode("abx", SpecialTokenEncoding::Parse),
             Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x78`",
         ));
 
@@ -1799,7 +1929,7 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            tokenizer.encode_fragment(&"a".repeat(18), SpecialTokenEncoding::Parse),
+            tokenizer.encode(&"a".repeat(18), SpecialTokenEncoding::Parse),
             Err(TokenizerError::Encoding { message })
                 if message == "the `Split` pre-tokenizer pattern failed: Error executing regex: Max limit for \
                     backtracking count exceeded",
@@ -1807,37 +1937,184 @@ mod tests {
     }
 
     #[test]
-    fn test_hugging_face_tokenizer_encode_sequence() {
-        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
-        assert_eq!(tokenizer.encode_sequence(" aé", SpecialTokenEncoding::Literal), Ok(vec![259, 258, 0xc3, 0xa9]));
-        assert_eq!(tokenizer.encode_fragment(" aé", SpecialTokenEncoding::Literal), Ok(vec![258, 0xc3, 0xa9]));
+    fn test_hugging_face_tokenizer_encode_with_alignment_byte_level() {
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(encode_with_origins(&tokenizer, "", SpecialTokenEncoding::Parse), vec![]);
 
-        // The template inserts its own start token even when the input already contains one.
-        assert_eq!(tokenizer.encode_sequence("<bos>", SpecialTokenEncoding::Parse), Ok(vec![259, 259]));
+        // `Ġ` takes two bytes in the vocabulary but one in the text. A repeated piece keeps its own position.
         assert_eq!(
-            tokenizer.encode_sequence("<bos>", SpecialTokenEncoding::Literal),
-            Ok(vec![259, 60, 98, 111, 115, 62]),
+            encode_with_origins(&tokenizer, "ab ab  !é", SpecialTokenEncoding::Parse),
+            vec![(7, 0..2), (9, 2..5), (3, 5..6), (3, 6..7), (4, 7..8), (12, 8..10)],
         );
 
-        // A template without a start token leaves the encoded text unchanged.
-        let tokenizer = modified_unicode_tokenizer(|definition| {
-            definition["post_processor"]["single"] = json!([{"Sequence": {"id": "A", "type_id": 0}}]);
-        })
-        .unwrap();
-        assert_eq!(tokenizer.encode_sequence("a", SpecialTokenEncoding::Literal), Ok(vec![257]));
-
-        // A symbolic template key can refer to a token that occurs only in `added_tokens`.
+        // Without its merge `é` splits into two bytes, and without direct matches `ca` splits into two characters.
         let tokenizer = modified_tokenizer(|definition| {
-            definition["added_tokens"][0]["content"] = json!("<s>");
-            definition["post_processor"] = json!({
-                "type": "TemplateProcessing",
-                "single": [{"SpecialToken": {"id": "BOS", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
-                "special_tokens": {"BOS": {"id": "BOS", "ids": [15], "tokens": ["<s>"]}},
-            });
+            definition["model"]["ignore_merges"] = json!(false);
+            definition["model"]["merges"].as_array_mut().unwrap().pop();
         })
         .unwrap();
-        assert_eq!(tokenizer.encode_sequence("", SpecialTokenEncoding::Literal), Ok(vec![15]));
-        assert_eq!(tokenizer.encode_sequence("a", SpecialTokenEncoding::Literal), Ok(vec![15, 0]));
+        assert_eq!(
+            encode_with_origins(&tokenizer, "ca abcé", SpecialTokenEncoding::Parse),
+            vec![(2, 0..1), (0, 1..2), (9, 2..5), (2, 5..6), (10, 6..7), (11, 7..8)],
+        );
+
+        // The Hugging Face encoder splits the text itself if the pattern is one of its own.
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(CL100K);
+        })
+        .unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, "ab ab!", SpecialTokenEncoding::Parse),
+            vec![(7, 0..2), (9, 2..5), (4, 5..6)],
+        );
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_with_alignment_added_tokens() {
+        // The second pass matches the normalized token `<b>` between the matches of the first.
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, "abc<c>! ab<b>é<c>", SpecialTokenEncoding::Parse),
+            vec![(8, 0..3), (16, 3..7), (9, 7..10), (17, 10..13), (12, 13..15), (15, 15..18)],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "ab<c><b>", SpecialTokenEncoding::Literal),
+            vec![(7, 0..2), (5, 2..3), (2, 3..4), (6, 4..5), (17, 5..8)],
+        );
+
+        // A longer normalized token only matches if the first pass leaves its text alone.
+        let tokenizer =
+            modified_tokenizer(|definition| definition["added_tokens"][2]["content"] = json!("<c>!a")).unwrap();
+        assert_eq!(encode_with_origins(&tokenizer, "<c>!a", SpecialTokenEncoding::Parse), vec![(16, 0..4), (0, 4..5)],);
+        assert_eq!(encode_with_origins(&tokenizer, "<c>!a", SpecialTokenEncoding::Literal), vec![(17, 0..5)],);
+
+        // An added token can share the identifier of a model token that represents text of another length.
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["added_tokens"][2] = json!({"id": 3, "content": "Ġ", "special": false});
+        })
+        .unwrap();
+        assert_eq!(encode_with_origins(&tokenizer, "Ġ ", SpecialTokenEncoding::Parse), vec![(3, 0..2), (3, 2..3)],);
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_with_alignment_sparse_identifiers() {
+        let tokenizer = modified_tokenizer(|definition| {
+            definition["model"]["vocab"]["d"] = json!(TokenId::MAX - 2);
+            definition["added_tokens"][2]["id"] = json!(TokenId::MAX - 1);
+        })
+        .unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, "d<b>", SpecialTokenEncoding::Literal),
+            vec![(TokenId::MAX - 2, 0..1), (TokenId::MAX - 1, 1..4)],
+        );
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_with_alignment_unicode() {
+        // A literal space marker takes three bytes of the text, while a space takes one.
+        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
+        assert_eq!(encode_with_origins(&tokenizer, " a", SpecialTokenEncoding::Literal), vec![(258, 0..2)],);
+        assert_eq!(encode_with_origins(&tokenizer, "▁a", SpecialTokenEncoding::Literal), vec![(258, 0..4)],);
+        assert_eq!(
+            encode_with_origins(&tokenizer, "▁ ", SpecialTokenEncoding::Literal),
+            vec![(256, 0..3), (256, 3..4)],
+        );
+
+        // Fallback tokens keep the positions of their bytes. Text that spells a fallback token is still ordinary text.
+        assert_eq!(
+            encode_with_origins(&tokenizer, " aé", SpecialTokenEncoding::Literal),
+            vec![(258, 0..2), (0xc3, 2..3), (0xa9, 3..4)],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "<0xC3>", SpecialTokenEncoding::Literal),
+            vec![(60, 0..1), (48, 1..2), (120, 2..3), (67, 3..4), (51, 4..5), (62, 5..6)],
+        );
+
+        // With another marker, `▁` is an ordinary character. This marker has no token of its own in the model.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            definition["normalizer"]["content"] = json!("_");
+            definition["decoder"]["decoders"][0]["pattern"]["String"] = json!("_");
+        })
+        .unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, " a▁", SpecialTokenEncoding::Literal),
+            vec![(0x5f, 0..1), (257, 1..2), (256, 2..5)],
+        );
+
+        // Fallback tokens can merge. The encoder never uses the lowercase alias of a fallback token.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            definition["model"]["vocab"]["<0xC3><0xA9>"] = json!(261);
+            definition["model"]["vocab"]["<0xc3>"] = json!(262);
+            definition["model"]["merges"].as_array_mut().unwrap().push(json!(["<0xC3>", "<0xA9>"]));
+        })
+        .unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, "éè", SpecialTokenEncoding::Literal),
+            vec![(261, 0..2), (0xc3, 2..3), (0xa8, 3..4)],
+        );
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_with_alignment_unicode_model_vocabulary() {
+        let remove_space_marker = |definition: &mut Value| {
+            let vocabulary = definition["model"]["vocab"].as_object_mut().unwrap();
+            vocabulary.remove("▁");
+            vocabulary.remove("▁a");
+            definition["model"]["merges"] = json!([]);
+        };
+
+        // The space marker falls back to three bytes that come from the same space, unlike those of a literal marker.
+        let tokenizer = modified_unicode_tokenizer(remove_space_marker).unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, " ▁", SpecialTokenEncoding::Literal),
+            vec![(0xe2, 0..1), (0x96, 0..1), (0x81, 0..1), (0xe2, 1..2), (0x96, 2..3), (0x81, 3..4)],
+        );
+
+        // An added token matches a literal space marker, but the model cannot use it for a space.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            remove_space_marker(definition);
+            let token = json!({"id": 256, "content": "▁", "normalized": false, "special": false});
+            definition["added_tokens"].as_array_mut().unwrap().push(token);
+        })
+        .unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, " ▁", SpecialTokenEncoding::Literal),
+            vec![(0xe2, 0..1), (0x96, 0..1), (0x81, 0..1), (256, 1..4)],
+        );
+
+        // Merging the last byte of the marker with the next character leaves tokens with overlapping origins.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            remove_space_marker(definition);
+            definition["model"]["vocab"]["<0x81>a"] = json!(261);
+            definition["model"]["merges"] = json!([["<0x81>", "a"]]);
+        })
+        .unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, " a", SpecialTokenEncoding::Literal),
+            vec![(0xe2, 0..1), (0x96, 0..1), (261, 0..2)],
+        );
+
+        // The model cannot use a special token either, so the literal `a` falls back to its byte.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            let token = json!({"id": 257, "content": "a", "special": true});
+            definition["added_tokens"].as_array_mut().unwrap().push(token);
+        })
+        .unwrap();
+        assert_eq!(encode_with_origins(&tokenizer, " a", SpecialTokenEncoding::Parse), vec![(256, 0..1), (257, 1..2)],);
+        assert_eq!(
+            encode_with_origins(&tokenizer, " a", SpecialTokenEncoding::Literal),
+            vec![(256, 0..1), (0x61, 1..2)],
+        );
+    }
+
+    #[test]
+    fn test_hugging_face_tokenizer_encode_with_alignment_errors() {
+        // Recording the origins does not hide a missing byte.
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert!(matches!(
+            tokenizer.encode_with_alignment("abx", SpecialTokenEncoding::Parse),
+            Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x78`",
+        ));
     }
 
     #[test]
@@ -1878,379 +2155,8 @@ mod tests {
     #[test]
     fn test_hugging_face_tokenizer_decoder() {
         let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
-        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Keep).decode(&[259, 257]), Ok("<bos>a".to_string()));
-        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Skip).decode(&[259, 257]), Ok("a".to_string()));
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_vocabulary_size() {
-        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert_eq!(tokenizer.vocabulary_size(), 18);
-
-        let tokenizer = modified_tokenizer(|definition| {
-            definition["added_tokens"] = json!([]);
-            definition["model"]["vocab"] = json!({});
-            definition["model"]["merges"] = json!([]);
-        })
-        .unwrap();
-        assert_eq!(tokenizer.vocabulary_size(), 0);
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_vocabulary_size_sparse() {
-        let tokenizer = modified_tokenizer(|definition| {
-            definition["model"]["vocab"]["d"] = json!(TokenId::MAX - 2);
-            definition["added_tokens"][2]["id"] = json!(TokenId::MAX - 1);
-        })
-        .unwrap();
-        assert_eq!(tokenizer.vocabulary_size(), usize::MAX);
-        assert_eq!(tokenizer.token(TokenId::MAX - 2), Some("d"));
-        assert_eq!(tokenizer.token(TokenId::MAX - 1), Some("<b>"));
-        assert_eq!(tokenizer.token(17), None);
-        assert_eq!(
-            tokenizer.encode_fragment("d<b>", SpecialTokenEncoding::Literal),
-            Ok(vec![TokenId::MAX - 2, TokenId::MAX - 1]),
-        );
-
-        // The vocabulary size must be one greater than the largest identifier.
-        assert!(matches!(
-            modified_tokenizer(|definition| definition["added_tokens"][2]["id"] = json!(TokenId::MAX)),
-            Err(TokenizerError::InvalidDefinition { message })
-                if message == format!("token identifier `{}` makes the vocabulary size overflow", TokenId::MAX),
-        ));
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_token_id() {
-        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert_eq!(tokenizer.token_id("Ġab"), Some(9));
-        assert_eq!(tokenizer.token_id("<c>"), Some(15));
-        assert_eq!(tokenizer.token_id("<b>"), Some(17));
-        assert_eq!(tokenizer.token_id(" ab"), None);
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_token() {
-        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert_eq!(tokenizer.token(9), Some("Ġab"));
-        assert_eq!(tokenizer.token(16), Some("<c>!"));
-        assert_eq!(tokenizer.token(18), None);
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_token_bytes() {
-        let tokenizer = modified_tokenizer(|definition| definition["model"]["vocab"]["<0xC3>"] = json!(18)).unwrap();
-        assert_eq!(tokenizer.token_bytes(9), Some("Ġab".as_bytes()));
-        assert_eq!(tokenizer.token_bytes(18), Some(b"<0xC3>".as_slice()));
-        assert_eq!(tokenizer.token_bytes(19), None);
-
-        // Only the Unicode alphabet interprets fallback tokens as single bytes.
-        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
-        assert_eq!(tokenizer.token_bytes(258), Some("▁a".as_bytes()));
-        assert_eq!(tokenizer.token_bytes(259), Some(b"<bos>".as_slice()));
-        for byte in 0..=u8::MAX {
-            assert_eq!(tokenizer.token_bytes(TokenId::from(byte)), Some([byte].as_slice()));
-        }
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_token_ids_for_bytes() {
-        let tokenizer = modified_tokenizer(|definition| definition["model"]["vocab"]["<0xC3>"] = json!(18)).unwrap();
-        assert_eq!(tokenizer.token_ids_for_bytes("Ġab".as_bytes()).collect::<Vec<_>>(), vec![9]);
-        assert_eq!(tokenizer.token_ids_for_bytes(b"<0xC3>").collect::<Vec<_>>(), vec![18]);
-        assert_eq!(tokenizer.token_ids_for_bytes(b" ab").next(), None);
-        assert_eq!(tokenizer.token_ids_for_bytes(&[0xc3]).next(), None);
-
-        let tokenizer = modified_unicode_tokenizer(|definition| {
-            definition["model"]["vocab"]["<0xAb>"] = json!(261);
-            definition["model"]["vocab"]["<0xaB>"] = json!(262);
-            definition["model"]["vocab"]["<0xab>"] = json!(263);
-        })
-        .unwrap();
-
-        // The letter and its fallback token have the same bytes. The spelling of the fallback token is a string key.
-        let mut ids = tokenizer.token_ids_for_bytes(b"a").collect::<Vec<_>>();
-        ids.sort_unstable();
-        assert_eq!(ids, vec![0x61, 257]);
-        assert_eq!(tokenizer.token_ids_for_bytes(b"<0x61>").next(), None);
-        assert_eq!(tokenizer.token_id("<0x61>"), Some(0x61));
-
-        // Every combination of upper and lowercase hexadecimal digits can occur in the same vocabulary.
-        let mut ids = tokenizer.token_ids_for_bytes(&[0xab]).collect::<Vec<_>>();
-        ids.sort_unstable();
-        assert_eq!(ids, vec![0xab, 261, 262, 263]);
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_is_special() {
-        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert!(!tokenizer.is_special(0));
-        assert!(tokenizer.is_special(15));
-        assert!(!tokenizer.is_special(17));
-        assert!(!tokenizer.is_special(18));
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_with_alignment_byte_level() {
-        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert_eq!(encode_fragment_with_origins(&tokenizer, "", SpecialTokenEncoding::Parse), vec![]);
-
-        // `Ġ` takes two bytes in the vocabulary but one in the text. A repeated piece keeps its own position.
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "ab ab  !é", SpecialTokenEncoding::Parse),
-            vec![
-                (7, Some(0..2)),
-                (9, Some(2..5)),
-                (3, Some(5..6)),
-                (3, Some(6..7)),
-                (4, Some(7..8)),
-                (12, Some(8..10)),
-            ],
-        );
-
-        // Without its merge `é` splits into two bytes, and without direct matches `ca` splits into two characters.
-        let tokenizer = modified_tokenizer(|definition| {
-            definition["model"]["ignore_merges"] = json!(false);
-            definition["model"]["merges"].as_array_mut().unwrap().pop();
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "ca abcé", SpecialTokenEncoding::Parse),
-            vec![
-                (2, Some(0..1)),
-                (0, Some(1..2)),
-                (9, Some(2..5)),
-                (2, Some(5..6)),
-                (10, Some(6..7)),
-                (11, Some(7..8)),
-            ],
-        );
-
-        // The Hugging Face encoder splits the text itself if the pattern is one of its own.
-        let tokenizer = modified_tokenizer(|definition| {
-            definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(CL100K);
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "ab ab!", SpecialTokenEncoding::Parse),
-            vec![(7, Some(0..2)), (9, Some(2..5)), (4, Some(5..6))],
-        );
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_with_alignment_added_tokens() {
-        // The second pass matches the normalized token `<b>` between the matches of the first.
-        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "abc<c>! ab<b>é<c>", SpecialTokenEncoding::Parse),
-            vec![
-                (8, Some(0..3)),
-                (16, Some(3..7)),
-                (9, Some(7..10)),
-                (17, Some(10..13)),
-                (12, Some(13..15)),
-                (15, Some(15..18)),
-            ],
-        );
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "ab<c><b>", SpecialTokenEncoding::Literal),
-            vec![(7, Some(0..2)), (5, Some(2..3)), (2, Some(3..4)), (6, Some(4..5)), (17, Some(5..8))],
-        );
-
-        // A longer normalized token only matches if the first pass leaves its text alone.
-        let tokenizer =
-            modified_tokenizer(|definition| definition["added_tokens"][2]["content"] = json!("<c>!a")).unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "<c>!a", SpecialTokenEncoding::Parse),
-            vec![(16, Some(0..4)), (0, Some(4..5))],
-        );
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "<c>!a", SpecialTokenEncoding::Literal),
-            vec![(17, Some(0..5))],
-        );
-
-        // An added token can share the identifier of a model token that represents text of another length.
-        let tokenizer = modified_tokenizer(|definition| {
-            definition["added_tokens"][2] = json!({"id": 3, "content": "Ġ", "special": false});
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "Ġ ", SpecialTokenEncoding::Parse),
-            vec![(3, Some(0..2)), (3, Some(2..3))],
-        );
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_with_alignment_sparse_identifiers() {
-        let tokenizer = modified_tokenizer(|definition| {
-            definition["model"]["vocab"]["d"] = json!(TokenId::MAX - 2);
-            definition["added_tokens"][2]["id"] = json!(TokenId::MAX - 1);
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "d<b>", SpecialTokenEncoding::Literal),
-            vec![(TokenId::MAX - 2, Some(0..1)), (TokenId::MAX - 1, Some(1..4))],
-        );
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_with_alignment_unicode() {
-        // A literal space marker takes three bytes of the text, while a space takes one.
-        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " a", SpecialTokenEncoding::Literal),
-            vec![(258, Some(0..2))],
-        );
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "▁a", SpecialTokenEncoding::Literal),
-            vec![(258, Some(0..4))],
-        );
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "▁ ", SpecialTokenEncoding::Literal),
-            vec![(256, Some(0..3)), (256, Some(3..4))],
-        );
-
-        // Fallback tokens keep the positions of their bytes. Text that spells a fallback token is still ordinary text.
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " aé", SpecialTokenEncoding::Literal),
-            vec![(258, Some(0..2)), (0xc3, Some(2..3)), (0xa9, Some(3..4))],
-        );
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "<0xC3>", SpecialTokenEncoding::Literal),
-            vec![
-                (60, Some(0..1)),
-                (48, Some(1..2)),
-                (120, Some(2..3)),
-                (67, Some(3..4)),
-                (51, Some(4..5)),
-                (62, Some(5..6)),
-            ],
-        );
-
-        // With another marker, `▁` is an ordinary character. This marker has no token of its own in the model.
-        let tokenizer = modified_unicode_tokenizer(|definition| {
-            definition["normalizer"]["content"] = json!("_");
-            definition["decoder"]["decoders"][0]["pattern"]["String"] = json!("_");
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " a▁", SpecialTokenEncoding::Literal),
-            vec![(0x5f, Some(0..1)), (257, Some(1..2)), (256, Some(2..5))],
-        );
-
-        // Fallback tokens can merge. The encoder never uses the lowercase alias of a fallback token.
-        let tokenizer = modified_unicode_tokenizer(|definition| {
-            definition["model"]["vocab"]["<0xC3><0xA9>"] = json!(261);
-            definition["model"]["vocab"]["<0xc3>"] = json!(262);
-            definition["model"]["merges"].as_array_mut().unwrap().push(json!(["<0xC3>", "<0xA9>"]));
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "éè", SpecialTokenEncoding::Literal),
-            vec![(261, Some(0..2)), (0xc3, Some(2..3)), (0xa8, Some(3..4))],
-        );
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_with_alignment_unicode_model_vocabulary() {
-        let remove_space_marker = |definition: &mut Value| {
-            let vocabulary = definition["model"]["vocab"].as_object_mut().unwrap();
-            vocabulary.remove("▁");
-            vocabulary.remove("▁a");
-            definition["model"]["merges"] = json!([]);
-        };
-
-        // The space marker falls back to three bytes that come from the same space, unlike those of a literal marker.
-        let tokenizer = modified_unicode_tokenizer(remove_space_marker).unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " ▁", SpecialTokenEncoding::Literal),
-            vec![
-                (0xe2, Some(0..1)),
-                (0x96, Some(0..1)),
-                (0x81, Some(0..1)),
-                (0xe2, Some(1..2)),
-                (0x96, Some(2..3)),
-                (0x81, Some(3..4)),
-            ],
-        );
-
-        // An added token matches a literal space marker, but the model cannot use it for a space.
-        let tokenizer = modified_unicode_tokenizer(|definition| {
-            remove_space_marker(definition);
-            let token = json!({"id": 256, "content": "▁", "normalized": false, "special": false});
-            definition["added_tokens"].as_array_mut().unwrap().push(token);
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " ▁", SpecialTokenEncoding::Literal),
-            vec![(0xe2, Some(0..1)), (0x96, Some(0..1)), (0x81, Some(0..1)), (256, Some(1..4))],
-        );
-
-        // Merging the last byte of the marker with the next character leaves tokens with overlapping origins.
-        let tokenizer = modified_unicode_tokenizer(|definition| {
-            remove_space_marker(definition);
-            definition["model"]["vocab"]["<0x81>a"] = json!(261);
-            definition["model"]["merges"] = json!([["<0x81>", "a"]]);
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " a", SpecialTokenEncoding::Literal),
-            vec![(0xe2, Some(0..1)), (0x96, Some(0..1)), (261, Some(0..2))],
-        );
-
-        // The model cannot use a special token either, so the literal `a` falls back to its byte.
-        let tokenizer = modified_unicode_tokenizer(|definition| {
-            let token = json!({"id": 257, "content": "a", "special": true});
-            definition["added_tokens"].as_array_mut().unwrap().push(token);
-        })
-        .unwrap();
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " a", SpecialTokenEncoding::Parse),
-            vec![(256, Some(0..1)), (257, Some(1..2))],
-        );
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " a", SpecialTokenEncoding::Literal),
-            vec![(256, Some(0..1)), (0x61, Some(1..2))],
-        );
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_encode_fragment_with_alignment_errors() {
-        // Recording the origins does not hide a missing byte.
-        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
-        assert!(matches!(
-            tokenizer.encode_fragment_with_alignment("abx", SpecialTokenEncoding::Parse),
-            Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x78`",
-        ));
-    }
-
-    #[test]
-    fn test_hugging_face_tokenizer_encode_sequence_with_alignment() {
-        // The template generates its start token, so only the same token in the text has an origin.
-        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
-        assert_eq!(
-            encode_sequence_with_origins(&tokenizer, "<bos>", SpecialTokenEncoding::Parse),
-            vec![(259, None), (259, Some(0..5))],
-        );
-        assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "<bos> a", SpecialTokenEncoding::Parse),
-            vec![(259, Some(0..5)), (258, Some(5..7))],
-        );
-        assert_eq!(
-            encode_sequence_with_origins(&tokenizer, " a", SpecialTokenEncoding::Literal),
-            vec![(259, None), (258, Some(0..2))],
-        );
-        assert_eq!(encode_sequence_with_origins(&tokenizer, "", SpecialTokenEncoding::Literal), vec![(259, None)]);
-
-        // A template without a start token generates nothing.
-        let tokenizer = modified_unicode_tokenizer(|definition| {
-            definition["post_processor"]["single"] = json!([{"Sequence": {"id": "A", "type_id": 0}}]);
-        })
-        .unwrap();
-        assert_eq!(
-            encode_sequence_with_origins(&tokenizer, "a", SpecialTokenEncoding::Literal),
-            vec![(257, Some(0..1))],
-        );
+        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Keep).decode(&[259, 257], None), Ok("<bos>a".to_string()));
+        assert_eq!(tokenizer.decoder(SpecialTokenDecoding::Skip).decode(&[259, 257], None), Ok("a".to_string()));
     }
 
     #[test]
@@ -2348,8 +2254,8 @@ mod tests {
             ),
         ];
         for &(text, ids) in cases {
-            assert_eq!(tokenizer.encode_fragment(text, SpecialTokenEncoding::Parse), Ok(ids.to_vec()), "{text:?}");
-            assert_eq!(tokenizer.encode_fragment(text, SpecialTokenEncoding::Literal), Ok(ids.to_vec()), "{text:?}");
+            assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Parse), Ok(ids.to_vec()), "{text:?}");
+            assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Literal), Ok(ids.to_vec()), "{text:?}");
             assert_eq!(tokenizer.decode(ids, SpecialTokenDecoding::Keep), Ok(text.to_string()), "{text:?}");
         }
 
@@ -2359,8 +2265,8 @@ mod tests {
             27, 91, 406, 62, 65752, 91, 29, 155974, 150183, 149878, 151035, 152996, 196982, 91, 130041, 62, 68058,
             99363, 91, 29,
         ];
-        assert_eq!(tokenizer.encode_fragment(text, SpecialTokenEncoding::Parse), Ok(parsed.to_vec()));
-        assert_eq!(tokenizer.encode_fragment(text, SpecialTokenEncoding::Literal), Ok(literal.to_vec()));
+        assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Parse), Ok(parsed.to_vec()));
+        assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Literal), Ok(literal.to_vec()));
         assert_eq!(tokenizer.decode(&parsed, SpecialTokenDecoding::Keep), Ok(text.to_string()));
     }
 
@@ -2375,14 +2281,14 @@ mod tests {
 
         let prompt = "<bos><|turn>user\nHello, world!<turn|>\n<|turn>model\n";
         let tokens = [2, 105, 2364, 107, 9259, 236764, 1902, 236888, 106, 107, 105, 4368, 107];
-        assert_eq!(tokenizer.encode_fragment(prompt, SpecialTokenEncoding::Parse), Ok(tokens.to_vec()));
+        assert_eq!(tokenizer.encode(prompt, SpecialTokenEncoding::Parse), Ok(tokens.to_vec()));
         assert_eq!(tokenizer.decode(&tokens, SpecialTokenDecoding::Keep), Ok(prompt.to_string()));
         assert_eq!(
             tokenizer.decode(&tokens, SpecialTokenDecoding::Skip),
             Ok("user\nHello, world!\nmodel\n".to_string())
         );
         assert_eq!(
-            tokenizer.encode_sequence(prompt, SpecialTokenEncoding::Literal),
+            tokenizer.encode(prompt, SpecialTokenEncoding::Literal),
             Ok(vec![
                 236820, 46757, 1798, 236909, 887, 236813, 2364, 107, 9259, 236764, 1902, 200322, 887, 111038, 107,
                 236820, 236909, 887, 236813, 4368, 107,
@@ -2391,16 +2297,13 @@ mod tests {
 
         // The literal space and the space marker normalize to the same string.
         let tokens = [9952, 139, 8472, 1492, 255968, 107];
-        assert_eq!(
-            tokenizer.encode_sequence(" spaces   here▁now\t\n", SpecialTokenEncoding::Literal),
-            Ok(tokens.to_vec())
-        );
+        assert_eq!(tokenizer.encode(" spaces   here▁now\t\n", SpecialTokenEncoding::Literal), Ok(tokens.to_vec()));
         assert_eq!(tokenizer.decode(&tokens, SpecialTokenDecoding::Keep), Ok(" spaces   here now\t\n".to_string()));
 
         // U+10FFFF is absent from the vocabulary and expands to four fallback tokens.
         let tokens = [144626, 155818, 33443, 482, 381, 429, 429];
         let text = "你好 👋 café\u{10ffff}";
-        assert_eq!(tokenizer.encode_sequence(text, SpecialTokenEncoding::Literal), Ok(tokens.to_vec()));
+        assert_eq!(tokenizer.encode(text, SpecialTokenEncoding::Literal), Ok(tokens.to_vec()));
         assert_eq!(tokenizer.decode(&tokens, SpecialTokenDecoding::Keep), Ok(text.to_string()));
     }
 
@@ -2408,33 +2311,81 @@ mod tests {
     fn test_hugging_face_token_decoder_decode() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Skip);
-        assert_eq!(decoder.decode(&[0, 10]), Ok("a".to_string()));
+        assert_eq!(decoder.decode(&[0, 10], None), Ok("a".to_string()));
         assert!(matches!(
-            decoder.decode(&[1, 18]),
+            decoder.decode(&[1, 18], None),
             Err(TokenizerError::Decoding { message }) if message == "unknown token identifier 18",
         ));
-        assert_eq!(decoder.decode(&[15, 11, 2]), Ok("éc".to_string()));
+        assert_eq!(decoder.decode(&[15, 11, 2], None), Ok("éc".to_string()));
 
         // The fallback decoder defers even a complete character until it knows the whole run is valid.
         let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[0xc3]), Ok(String::new()));
-        assert_eq!(decoder.decode(&[0xa9]), Ok(String::new()));
-        assert_eq!(decoder.decode(&[256]), Ok("é ".to_string()));
-        assert_eq!(decoder.decode(&[0xc3, 0xa9, 0xff, 256]), Ok("\u{fffd}\u{fffd}\u{fffd} ".to_string()));
+        assert_eq!(decoder.decode(&[0xc3], None), Ok(String::new()));
+        assert_eq!(decoder.decode(&[0xa9], None), Ok(String::new()));
+        assert_eq!(decoder.decode(&[256], None), Ok("é ".to_string()));
+        assert_eq!(decoder.decode(&[0xc3, 0xa9, 0xff, 256], None), Ok("\u{fffd}\u{fffd}\u{fffd} ".to_string()));
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn test_hugging_face_token_decoder_decode_with_alignment() {
+        // A skipped special token inside `é` has no text, and all bytes of the character come from the other tokens.
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(
+            decode_with_origins(&tokenizer, &[0, 10, 15, 11, 2], SpecialTokenDecoding::Skip),
+            vec![('a', vec![0..1]), ('é', vec![1..2, 3..4]), ('c', vec![4..5])],
+        );
+
+        // An error leaves the decoder and the builder unchanged.
+        let mut builder = AlignmentBuilder::new();
+        let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Skip);
+        assert_eq!(decoder.decode(&[0, 10], Some(&mut builder)), Ok("a".to_string()));
+        assert!(decoder.decode(&[11, 18], Some(&mut builder)).is_err());
+        assert_eq!(decoder.decode(&[11], Some(&mut builder)), Ok("é".to_string()));
+        assert_eq!(decoder.finish(Some(&mut builder)), "");
+        let alignment = builder.build::<Tokens, Bytes>(3, 3).unwrap();
+        assert_eq!(alignment.sources(&[0..1]), Ok(vec![0..1]));
+        assert_eq!(alignment.sources(&[1..3]), Ok(vec![1..3]));
+
+        // An incomplete character at the end becomes a replacement character.
+        assert_eq!(
+            decode_with_origins(&tokenizer, &[0, 10], SpecialTokenDecoding::Keep),
+            vec![('a', vec![0..1]), ('\u{fffd}', vec![1..2])],
+        );
+
+        // In a valid run, fallback tokens share their characters. In an invalid run, each has its own replacement.
+        let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
+        assert_eq!(
+            decode_with_origins(&tokenizer, &[259, 258, 0xc3, 0xa9, 256, 0xc3, 0xff], SpecialTokenDecoding::Skip),
+            vec![
+                (' ', vec![1..2]),
+                ('a', vec![1..2]),
+                ('é', vec![2..4]),
+                (' ', vec![4..5]),
+                ('\u{fffd}', vec![5..6]),
+                ('\u{fffd}', vec![6..7]),
+            ],
+        );
+
+        // A skipped special token does not end a run.
+        assert_eq!(
+            decode_with_origins(&tokenizer, &[0xc3, 259, 0xa9], SpecialTokenDecoding::Skip),
+            vec![('é', vec![0..1, 2..3])],
+        );
     }
 
     #[test]
     fn test_hugging_face_token_decoder_finish() {
         let tokenizer = HuggingFaceTokenizer::from_json(&definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[10]), Ok(String::new()));
-        assert_eq!(decoder.finish(), "\u{fffd}");
+        assert_eq!(decoder.decode(&[10], None), Ok(String::new()));
+        assert_eq!(decoder.finish(None), "\u{fffd}");
 
         let tokenizer = HuggingFaceTokenizer::from_json(&unicode_definition().to_string()).unwrap();
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
-        assert_eq!(decoder.decode(&[0xc3, 0xa9]), Ok(String::new()));
-        assert_eq!(decoder.finish(), "é");
+        assert_eq!(decoder.decode(&[0xc3, 0xa9], None), Ok(String::new()));
+        assert_eq!(decoder.finish(None), "é");
     }
 
     #[test]
