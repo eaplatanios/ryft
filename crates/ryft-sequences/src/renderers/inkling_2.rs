@@ -193,6 +193,7 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                 message: "a prompt cannot follow sampled tokens that do not end with a stop token".to_string(),
             });
         }
+
         Ok(())
     }
 
@@ -246,8 +247,8 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         rendering.push_text(name, Some(index));
         if role == Role::Tool && name.is_empty() {
             let calls = message.tool_call_id().and_then(|id| tool_authors.get(id));
-            for &(name, call_index) in calls.into_iter().flatten() {
-                rendering.push_text(name, Some(call_index));
+            for &(name, source) in calls.into_iter().flatten() {
+                rendering.push_text(name, Some(source));
             }
         }
         let author = rendering.encode_fragment()?;
@@ -638,8 +639,8 @@ mod tests {
 
     use crate::renderers::Turn;
     use crate::renderers::tests::{
-        TestTokenizer, assert_labels, assert_origins, assert_sampled_response, object, rendered, supervised_tokens,
-        tokens,
+        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_sampled_response, object, rendered,
+        supervised_tokens, tokens,
     };
     use crate::{HuggingFaceTokenizer, TokenizerError};
 
@@ -667,15 +668,15 @@ mod tests {
     const DEFAULT_EFFORT: &str = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
 
     /// Returns an [`Inkling2Renderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
-    fn renderer() -> Inkling2Renderer<TestTokenizer> {
-        Inkling2Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap()
+    fn renderer() -> CheckedRenderer<Inkling2Renderer<TestTokenizer>> {
+        CheckedRenderer(Inkling2Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap())
     }
 
     /// Loads the tokenizer for the Inkling 2 Mini release parity tests.
-    fn release_renderer() -> Inkling2Renderer<HuggingFaceTokenizer> {
+    fn release_renderer() -> CheckedRenderer<Inkling2Renderer<HuggingFaceTokenizer>> {
         let directory = var("RYFT_INKLING_2_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
-        Inkling2Renderer::new(tokenizer).unwrap()
+        CheckedRenderer(Inkling2Renderer::new(tokenizer).unwrap())
     }
 
     #[test]
@@ -1527,16 +1528,17 @@ mod tests {
     #[test]
     fn test_inkling_2_renderer_render_with_alignment() {
         let renderer = renderer();
-        let call = |name| ToolCall::new(name, JsonValue::Object(Vec::new())).unwrap().with_id("call");
+        let f = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap().with_id("call");
+        let g = ToolCall::new("g", JsonValue::Object(Vec::new())).unwrap().with_id("call");
         let sampled = tokens(renderer.tokenizer(), "<|message_model|><|content_text|>B");
         let conversation = Conversation::new(vec![
             Message::text(Role::System, "S"),
-            Message::text(Role::Assistant, "").with_reasoning("Hm").with_tool_call(call("f")),
+            Message::text(Role::Assistant, "").with_reasoning("Hm").with_tool_call(f),
             Message::text(Role::Tool, "a")
                 .with_content_part(ContentPart::Image { token_count: 1 })
                 .with_tool_call_id("call"),
             Message::new(Role::User),
-            Message::new(Role::Assistant).with_tool_call(call("g")),
+            Message::new(Role::Assistant).with_tool_call(g),
             Message::text(Role::User, "Hi"),
             Message::new(Role::Assistant).with_sampled_tokens(sampled),
             Message::text(Role::User, "C"),

@@ -506,10 +506,10 @@ mod tests {
 
     use crate::renderers::Turn;
     use crate::renderers::tests::{
-        TestTokenizer, assert_labels, assert_origins, assert_sampled_response, object, rendered, supervised_tokens,
-        tokens,
+        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_sampled_response, object, rendered,
+        supervised_tokens, tokens,
     };
-    use crate::{HuggingFaceTokenizer, Processor, TokenizerError};
+    use crate::{HuggingFaceTokenizer, TokenizerError};
 
     use super::*;
 
@@ -537,8 +537,8 @@ mod tests {
     const DEFAULT_SETTINGS: &str = "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
 
     /// Returns a [`Mistral5Renderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
-    fn renderer() -> Mistral5Renderer<TestTokenizer> {
-        Mistral5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap()
+    fn renderer() -> CheckedRenderer<Mistral5Renderer<TestTokenizer>> {
+        CheckedRenderer(Mistral5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap())
     }
 
     #[test]
@@ -618,7 +618,17 @@ mod tests {
             Message::text(Role::System, "h").with_content_part(ContentPart::Text("i".to_string())),
             Message::text(Role::Assistant, "hi"),
         ]);
-        assert_eq!(renderer.render(&conversation).unwrap().tokens(), &[1, 17, 1104, 1105, 18, 4420, 2]);
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+        assert_eq!(processed.output().rendered().tokens(), &[1, 17, 1104, 1105, 18, 4420, 2]);
+        assert_eq!(
+            processed.output().regions().entries(),
+            &[
+                (2..3, Region::Content { message: 0, part: 0 }),
+                (3..4, Region::Content { message: 0, part: 1 }),
+                (5..6, Region::Content { message: 1, part: 0 }),
+            ],
+        );
     }
 
     #[test]
@@ -976,7 +986,7 @@ mod tests {
                 ("<s>[SYSTEM_PROMPT]", &[]),
                 ("ab", &[0]),
                 (
-                    &format!("[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{f}, {g}][/AVAILABLE_TOOLS]{DEFAULT_SETTINGS}[INST]",),
+                    &format!("[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{f}, {g}][/AVAILABLE_TOOLS]{DEFAULT_SETTINGS}[INST]"),
                     &[],
                 ),
                 ("Hi", &[1]),
@@ -1052,19 +1062,6 @@ mod tests {
             Err(RendererError::InvalidConversation { message })
                 if message == "a prompt must end with a `user` or `tool` message",
         ));
-    }
-
-    #[test]
-    fn test_mistral_5_renderer_processors() {
-        // Unlike a conversation, a prompt cannot end with an assistant message, which tells the processors apart.
-        let renderer = renderer();
-        let conversation = Conversation::new(vec![Message::text(Role::Assistant, "Yes")]);
-        let processed = renderer.conversation_processor().process(&conversation).unwrap();
-        assert_eq!(processed.output(), renderer.render_with_alignment(&conversation).unwrap().output());
-        assert_eq!(
-            renderer.prompt_processor().process(&conversation).unwrap_err(),
-            renderer.render_prompt(&conversation).unwrap_err(),
-        );
     }
 
     #[test]

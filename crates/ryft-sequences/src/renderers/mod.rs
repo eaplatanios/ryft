@@ -225,14 +225,15 @@ pub trait Renderer {
 // TODO(eaplatanios): Can we make `Renderer` always keep alignment around?
 /// [`Renderer`] that can report which messages, turns and regions its tokens belong to.
 ///
-/// The conversations and errors are the same as those of the [`Renderer`] functions, which skip the work of recording
-/// this information. The renderers of this crate implement this trait if their tokenizer is an [`AlignedTokenizer`].
+/// The conversations are the same as those of the [`Renderer`] functions, which skip the work of recording this
+/// information. The renderers of this crate implement this trait if their tokenizer is an [`AlignedTokenizer`].
 ///
 /// In the [`Alignment`] that both functions return, a token comes from every message whose text it encodes, so adjacent
 /// messages can share a token. [Sampled tokens](Message::with_sampled_tokens) and media placeholders come from the
-/// message that contains them. If a format repeats the name of a function in a tool result, the name comes from the
-/// message that supplied it. Everything else is generated, including special tokens, tool declarations and settings.
-/// Text that the format omits has no tokens.
+/// message that contains them. The formatted arguments of a tool call come from its message, including their
+/// punctuation and markup but not special tokens. If a format repeats the name of a function in a tool result, the name
+/// comes from the message that supplied it. Everything else is generated, including special tokens, tool declarations
+/// and settings. Text that the format omits has no tokens.
 ///
 /// The alignment has no exact boundaries, because a format can put delimiters between two messages and use a message in
 /// several places. Use [`AnnotatedConversation::turns`] to find where the format starts and ends each turn.
@@ -322,7 +323,8 @@ pub trait AlignedRenderer: Renderer {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Renderer::render`].
+    /// Returns the errors of [`Renderer::render`], or [`RendererError::Alignment`] if the tokenizer reports an
+    /// alignment that does not match the text.
     fn render_with_alignment(
         &self,
         conversation: &Conversation,
@@ -333,7 +335,8 @@ pub trait AlignedRenderer: Renderer {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Renderer::render_prompt`].
+    /// Returns the errors of [`Renderer::render_prompt`], or [`RendererError::Alignment`] if the tokenizer reports an
+    /// alignment that does not match the text.
     fn render_prompt_with_alignment(
         &self,
         conversation: &Conversation,
@@ -1100,16 +1103,16 @@ impl AnnotatedConversation {
 
     /// Returns the turns of the conversation.
     ///
-    /// The range of a turn starts at its role header and ends at its closing delimiter, both included. Text that only
-    /// separates turns, such as the line break after a Gemma 4 turn, belongs to none. The last turn has no closing
-    /// delimiter if it is unfinished or ends with a generation prefix.
+    /// The range of a turn includes its role header and its closing delimiter, if it has them. Text that only separates
+    /// turns, such as the line break after a Gemma 4 turn, belongs to none. If a format continues a turn after such
+    /// text, the turn has several ranges with the same [index](Turn::index).
     #[inline]
     pub fn turns(&self) -> &Annotations<Tokens, Turn> {
         &self.turns
     }
 
     /// Returns the regions of the conversation. Regions can be nested, and adjacent regions can share a token. An item
-    /// that the format omits or that has no text of its own has no region.
+    /// that the format omits or renders without tokens has no region.
     #[inline]
     pub fn regions(&self) -> &Annotations<Tokens, Region> {
         &self.regions
@@ -1137,7 +1140,8 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// Creates a [`Turn`] with the messages at the indices `messages` of [`Conversation::messages`].
+    /// Creates the [`Turn`] at position `index` among the turns of a conversation, with the messages at the indices
+    /// `messages` of [`Conversation::messages`].
     pub fn new(index: usize, messages: Vec<usize>) -> Self {
         Self { index, messages }
     }
@@ -1485,9 +1489,9 @@ impl<'o, T: Tokenizer> RenderedConversationBuilder<'o, T> {
 
         let spans = recording.turn_spans.into_iter().filter(|(span, _)| !span.is_empty());
         let turns = spans.map(|(span, index)| (span, Turn::new(index, recording.turns[index].clone())));
-        let turns = Annotations::new(extent, turns).expect("turns should start and end at tokens");
+        let turns = Annotations::new(extent, turns).unwrap();
         let regions = recording.regions.into_iter().chain(recording.closed_regions);
-        let regions = Annotations::new(extent, regions).expect("regions should start and end at tokens");
+        let regions = Annotations::new(extent, regions).unwrap();
         let conversation = AnnotatedConversation::new(self.output, turns, regions)?;
         Ok(Processed::new(recording.message_count, extent, conversation, alignment)?)
     }
@@ -1660,6 +1664,7 @@ fn validate_message_fields(message: &Message) -> Result<(), RendererError> {
 mod tests {
     use std::fmt::Debug;
     use std::iter::{once, repeat_n};
+    use std::ops::Deref;
     use std::slice::from_ref;
 
     use pretty_assertions::assert_eq;
@@ -1803,6 +1808,109 @@ mod tests {
         }
     }
 
+    /// [`AlignedRenderer`] that ignores its input. Each of its functions returns a different result.
+    struct TestRenderer;
+
+    impl Renderer for TestRenderer {
+        fn maximum_sequence_length(&self) -> usize {
+            8
+        }
+
+        fn render(&self, _conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+            RenderedConversation::new(vec![1], vec![false])
+        }
+
+        fn render_prompt(&self, _conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+            RenderedConversation::new(vec![2], vec![false])
+        }
+
+        fn stop_tokens(&self) -> &[TokenId] {
+            &[3]
+        }
+
+        fn parse(&self, _tokens: &[TokenId]) -> Result<Message, RendererError> {
+            Ok(Message::text(Role::Assistant, "A"))
+        }
+    }
+
+    impl AlignedRenderer for TestRenderer {
+        fn render_with_alignment(
+            &self,
+            conversation: &Conversation,
+        ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+            let tokenizer = TestTokenizer::new(&[]);
+            let mut rendering = RenderedConversationBuilder::with_alignment(&tokenizer, 8, conversation);
+            rendering.push_tokens(&[4])?;
+            rendering.finish_with_alignment()
+        }
+
+        fn render_prompt_with_alignment(
+            &self,
+            conversation: &Conversation,
+        ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+            let tokenizer = TestTokenizer::new(&[]);
+            let mut rendering = RenderedConversationBuilder::with_alignment(&tokenizer, 8, conversation);
+            rendering.push_tokens(&[5])?;
+            rendering.finish_with_alignment()
+        }
+    }
+
+    /// Checks that every function of `renderer` returns the result of a [`TestRenderer`].
+    fn assert_forwarding(renderer: impl AlignedRenderer) {
+        let conversation = Conversation::default();
+        assert_eq!(renderer.maximum_sequence_length(), 8);
+        assert_eq!(renderer.render(&conversation).unwrap().tokens(), &[1]);
+        assert_eq!(renderer.render_prompt(&conversation).unwrap().tokens(), &[2]);
+        assert_eq!(renderer.stop_tokens(), &[3]);
+        assert_eq!(renderer.parse(&[]), Ok(Message::text(Role::Assistant, "A")));
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered().tokens(), &[4]);
+        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered().tokens(), &[5]);
+    }
+
+    /// [`Renderer`] that also renders with an alignment and checks that the conversation or error is the same. The
+    /// tests of every format use it, so their expected results cover both traits.
+    pub(super) struct CheckedRenderer<R>(pub(super) R);
+
+    impl<R> Deref for CheckedRenderer<R> {
+        type Target = R;
+
+        fn deref(&self) -> &R {
+            &self.0
+        }
+    }
+
+    impl<R: AlignedRenderer> Renderer for CheckedRenderer<R> {
+        fn maximum_sequence_length(&self) -> usize {
+            self.0.maximum_sequence_length()
+        }
+
+        #[track_caller]
+        fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+            let rendered = self.0.render(conversation);
+            let aligned = self.0.render_with_alignment(conversation);
+            assert_eq!(aligned.map(|processed| processed.into_parts().0.into_rendered()), rendered);
+            rendered
+        }
+
+        #[track_caller]
+        fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+            let rendered = self.0.render_prompt(conversation);
+            let aligned = self.0.render_prompt_with_alignment(conversation);
+            assert_eq!(aligned.map(|processed| processed.into_parts().0.into_rendered()), rendered);
+            rendered
+        }
+
+        fn stop_tokens(&self) -> &[TokenId] {
+            self.0.stop_tokens()
+        }
+
+        fn parse(&self, tokens: &[TokenId]) -> Result<Message, RendererError> {
+            self.0.parse(tokens)
+        }
+    }
+
     /// Returns the tokens of `text`, in which `tokenizer` parses special token strings.
     pub(super) fn tokens(tokenizer: &impl Tokenizer, text: &str) -> Vec<TokenId> {
         tokenizer.encode_fragment(text, SpecialTokenEncoding::Parse).unwrap()
@@ -1869,8 +1977,12 @@ mod tests {
             }
         }
 
-        let decode = |tokens: &[TokenId]| tokenizer.decode(tokens, SpecialTokenDecoding::Keep).unwrap();
-        let runs = runs.iter().map(|(tokens, messages)| (decode(tokens), messages.as_slice())).collect::<Vec<_>>();
+        let runs = runs
+            .iter()
+            .map(|(tokens, messages)| {
+                (tokenizer.decode(tokens, SpecialTokenDecoding::Keep).unwrap(), messages.as_slice())
+            })
+            .collect::<Vec<_>>();
         let expected = expected.iter().map(|(text, messages)| (text.to_string(), *messages)).collect::<Vec<_>>();
         assert_eq!(runs, expected);
     }
@@ -1884,12 +1996,24 @@ mod tests {
         annotations: &Annotations<Tokens, A>,
         expected: &[(&str, A)],
     ) {
-        let decode =
-            |range: &Range<usize>| tokenizer.decode(&rendered.tokens()[range.clone()], SpecialTokenDecoding::Keep);
-        let entries = annotations.entries().iter();
-        let labels = entries.map(|(range, label)| (decode(range).unwrap(), label.clone())).collect::<Vec<_>>();
+        let labels = annotations
+            .entries()
+            .iter()
+            .map(|(range, label)| {
+                let tokens = &rendered.tokens()[range.clone()];
+                (tokenizer.decode(tokens, SpecialTokenDecoding::Keep).unwrap(), label.clone())
+            })
+            .collect::<Vec<_>>();
         let expected = expected.iter().map(|(text, label)| (text.to_string(), label.clone())).collect::<Vec<_>>();
         assert_eq!(labels, expected);
+    }
+
+    /// Returns a conversation of two tokens, which form a turn. The second token is a region.
+    fn annotated_conversation() -> AnnotatedConversation {
+        let rendered = RenderedConversation::new(vec![1, 2], vec![false, true]).unwrap();
+        let turns = Annotations::new(2, [(0..2, Turn::new(0, vec![0]))]).unwrap();
+        let regions = Annotations::new(2, [(1..2, Region::Content { message: 0, part: 0 })]).unwrap();
+        AnnotatedConversation::new(rendered, turns, regions).unwrap()
     }
 
     /// Returns an object [`JsonValue`] with `entries`.
@@ -1898,21 +2022,30 @@ mod tests {
     }
 
     #[test]
+    fn test_aligned_renderer_conversation_processor() {
+        let processed = TestRenderer.conversation_processor().process(&Conversation::default()).unwrap();
+        assert_eq!(processed.output().rendered().tokens(), &[4]);
+    }
+
+    #[test]
+    fn test_aligned_renderer_prompt_processor() {
+        let processed = TestRenderer.prompt_processor().process(&Conversation::default()).unwrap();
+        assert_eq!(processed.output().rendered().tokens(), &[5]);
+    }
+
+    #[test]
     fn test_renderer_for_pointer() {
         /// Checks that a pointer type satisfies a generic renderer bound.
         fn accepts_renderer<R: Renderer>() {}
-
-        /// Checks that a pointer type satisfies a generic bound on renderers with alignments.
-        fn accepts_aligned_renderer<R: AlignedRenderer>() {}
 
         accepts_renderer::<&dyn Renderer>();
         accepts_renderer::<Box<dyn Renderer>>();
         accepts_renderer::<Rc<dyn Renderer>>();
         accepts_renderer::<Arc<dyn Renderer>>();
-        accepts_aligned_renderer::<&dyn AlignedRenderer>();
-        accepts_aligned_renderer::<Box<dyn AlignedRenderer>>();
-        accepts_aligned_renderer::<Rc<dyn AlignedRenderer>>();
-        accepts_aligned_renderer::<Arc<dyn AlignedRenderer>>();
+        assert_forwarding(&TestRenderer as &dyn AlignedRenderer);
+        assert_forwarding(Box::new(TestRenderer) as Box<dyn AlignedRenderer>);
+        assert_forwarding(Rc::new(TestRenderer) as Rc<dyn AlignedRenderer>);
+        assert_forwarding(Arc::new(TestRenderer) as Arc<dyn AlignedRenderer>);
     }
 
     #[test]
@@ -2299,15 +2432,7 @@ mod tests {
 
     #[test]
     fn test_annotated_conversation_new() {
-        let rendered = RenderedConversation::new(vec![1, 2], vec![false, true]).unwrap();
-        let turns = Annotations::new(2, [(0..2, Turn::new(0, vec![0]))]).unwrap();
-        let regions = Annotations::new(2, [(1..2, Region::Content { message: 0, part: 0 })]).unwrap();
-        let conversation = AnnotatedConversation::new(rendered.clone(), turns.clone(), regions.clone()).unwrap();
-        assert_eq!(conversation.rendered(), &rendered);
-        assert_eq!(conversation.turns(), &turns);
-        assert_eq!(conversation.regions(), &regions);
-        assert_eq!(conversation.into_rendered(), rendered);
-
+        let AnnotatedConversation { rendered, turns, regions } = annotated_conversation();
         assert!(matches!(
             AnnotatedConversation::new(rendered.clone(), Annotations::new(3, []).unwrap(), regions),
             Err(RendererError::InvalidRenderedConversation { message })
@@ -2318,6 +2443,27 @@ mod tests {
             Err(RendererError::InvalidRenderedConversation { message })
                 if message == "the extent `1` of the regions differs from token count `2`",
         ));
+    }
+
+    #[test]
+    fn test_annotated_conversation_rendered() {
+        assert_eq!(annotated_conversation().rendered().tokens(), &[1, 2]);
+    }
+
+    #[test]
+    fn test_annotated_conversation_turns() {
+        assert_eq!(annotated_conversation().turns().entries(), &[(0..2, Turn::new(0, vec![0]))]);
+    }
+
+    #[test]
+    fn test_annotated_conversation_regions() {
+        let region = Region::Content { message: 0, part: 0 };
+        assert_eq!(annotated_conversation().regions().entries(), &[(1..2, region)]);
+    }
+
+    #[test]
+    fn test_annotated_conversation_into_rendered() {
+        assert_eq!(annotated_conversation().into_rendered().supervision(), &[false, true]);
     }
 
     #[test]
@@ -2441,7 +2587,12 @@ mod tests {
         rendering.recording.as_mut().unwrap().encode_fragment =
             |tokenizer, _, special_tokens| tokenizer.encode_fragment_with_alignment("abc", special_tokens);
         rendering.push_text("ab", Some(0));
-        assert!(matches!(rendering.end_fragment(), Err(RendererError::Alignment(_))));
+        let error = rendering.end_fragment().unwrap_err();
+        assert_eq!(error, RendererError::Alignment(AlignmentError::ExtentMismatch { expected: 2, actual: 3 }));
+        assert_eq!(
+            error.to_string(),
+            "the tokenizer reported an invalid alignment: expected an alignment for a sequence of extent 2 but got 3",
+        );
     }
 
     #[test]

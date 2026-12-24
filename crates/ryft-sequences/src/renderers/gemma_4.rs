@@ -326,6 +326,8 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             }
 
             for (call_index, call) in calls.iter().enumerate() {
+                // Earlier text can still be open. Encode it first, so that its errors precede those of the call.
+                rendering.end_fragment()?;
                 validate_name(call.name())?;
                 rendering.begin_region(Region::ToolCall { message: index, call: call_index });
                 rendering.push_tokens(&[special_tokens.tool_call_start])?;
@@ -440,7 +442,8 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         self.render_turn_separator(rendering)
     }
 
-    /// Appends the line break after the delimiter of a turn. It belongs to neither turn and is encoded alone.
+    /// Ends the open turn and appends the line break that separates it from the next one. The line break belongs to
+    /// neither turn, is not supervised and is encoded alone.
     fn render_turn_separator(&self, rendering: &mut RenderedConversationBuilder<'_, T>) -> Result<(), RendererError> {
         rendering.end_turn();
         rendering.set_supervised(false);
@@ -689,6 +692,8 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             };
             texts.push(value.as_str());
         }
+
+        // Adjacent parts are encoded together, so a delimiter can start in one part and end in the next.
         validate_quoted(&texts.concat())?;
 
         rendering.push_text("response:", None);
@@ -1201,7 +1206,8 @@ mod tests {
 
     use crate::renderers::Turn;
     use crate::renderers::tests::{
-        TestTokenizer, assert_labels, assert_origins, assert_sampled_response, rendered, supervised_tokens, tokens,
+        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_sampled_response, rendered,
+        supervised_tokens, tokens,
     };
     use crate::{HuggingFaceTokenizer, Projection};
 
@@ -1233,17 +1239,17 @@ mod tests {
     ];
 
     /// Returns a renderer with one token per ordinary byte and separate control tokens.
-    fn renderer(template: Gemma4Template) -> Gemma4Renderer<TestTokenizer> {
-        Gemma4Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS), template).unwrap()
+    fn renderer(template: Gemma4Template) -> CheckedRenderer<Gemma4Renderer<TestTokenizer>> {
+        CheckedRenderer(Gemma4Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS), template).unwrap())
     }
 
     /// Loads the 31B-IT tokenizer shared by the release parity tests.
-    fn release_renderer() -> Gemma4Renderer<HuggingFaceTokenizer> {
+    fn release_renderer() -> CheckedRenderer<Gemma4Renderer<HuggingFaceTokenizer>> {
         let directory = var("RYFT_GEMMA_4_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
         let renderer = Gemma4Renderer::new(tokenizer, Gemma4Template::Dense31B).unwrap();
         assert_eq!(renderer.stop_tokens(), &[1, 106, 50]);
-        renderer
+        CheckedRenderer(renderer)
     }
 
     /// A single system part followed by a schema with explicit and flattened object properties.
@@ -1313,7 +1319,7 @@ mod tests {
 
     #[test]
     fn test_gemma_4_renderer_with_preserve_reasoning() {
-        let renderer = renderer(Gemma4Template::E2B).with_preserve_reasoning(true);
+        let renderer = CheckedRenderer(renderer(Gemma4Template::E2B).0.with_preserve_reasoning(true));
         let mut history = tool_conversation().messages().to_vec();
         history[3] = history[3].clone().with_reasoning("Answer.");
         history.push(Message::text(Role::User, "Tomorrow?"));
@@ -1353,7 +1359,7 @@ mod tests {
     fn test_gemma_4_renderer_preserve_reasoning() {
         let renderer = renderer(Gemma4Template::E2B);
         assert!(!renderer.preserve_reasoning());
-        assert!(renderer.with_preserve_reasoning(true).preserve_reasoning());
+        assert!(renderer.0.with_preserve_reasoning(true).preserve_reasoning());
     }
 
     #[test]
@@ -1660,6 +1666,30 @@ mod tests {
                 ],
                 Vec::new(),
             ),
+        );
+
+        // Neither dropped reasoning nor an embedded thought channel has tokens that come from the message.
+        let conversation = Conversation::new(vec![
+            Message::text(Role::Assistant, "A<|channel>thought\nR\n<channel|>B").with_reasoning("R"),
+            Message::text(Role::User, "C"),
+        ]);
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        assert_origins(
+            renderer.tokenizer(),
+            &processed,
+            &[
+                ("<bos><|turn>model\n", &[]),
+                ("AB", &[0]),
+                ("<turn|>\n<|turn>user\n", &[]),
+                ("C", &[1]),
+                ("<turn|>\n", &[]),
+            ],
+        );
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().regions(),
+            &[("AB", Region::Content { message: 0, part: 0 }), ("C", Region::Content { message: 1, part: 0 })],
         );
     }
 
@@ -2277,6 +2307,29 @@ mod tests {
             renderer.render(&conversation),
             Err(RendererError::InvalidConversation { message })
                 if message == "the Gemma 4 array element type names must be strings",
+        ));
+
+        // The parts of a tool result are encoded together and can form a delimiter.
+        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
+        let conversation = Conversation::new(vec![
+            Message::new(Role::Assistant).with_tool_call(call),
+            Message::text(Role::Tool, "<|").with_content_part(ContentPart::Text("\"|>".to_string())),
+        ]);
+        assert!(matches!(
+            renderer.render(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == format!("a Gemma 4 tool string cannot contain `{QUOTE}`"),
+        ));
+
+        // Text that exceeds the context is reported before the invalid call after it.
+        let conversation = Conversation::new(vec![
+            Message::text(Role::Assistant, "A".repeat(262_144)),
+            Message::new(Role::Assistant).with_tool_call(ToolCall::new("f:", JsonValue::Object(Vec::new())).unwrap()),
+        ]);
+        assert!(matches!(
+            renderer.render(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "cannot append `262144` tokens at position 8 for capacity `262144`",
         ));
     }
 

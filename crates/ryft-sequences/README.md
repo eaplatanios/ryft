@@ -308,14 +308,16 @@ The documentation of each renderer describes where its format puts sampled token
 ### Tracing Tokens to Messages
 
 Every renderer in this crate also implements `AlignedRenderer`. Its functions `render_with_alignment` and
-`render_prompt_with_alignment` return the same conversation as `render` and `render_prompt`, together with:
+`render_prompt_with_alignment` return a `Processed` value, whose `into_parts` function gives an `AnnotatedConversation`
+and an `Alignment`.
 
-- An `Alignment` from the positions of the messages to those of the tokens. Use it to find the messages that a token
-  comes from, or the tokens that come from a message. Special tokens and other text that the format adds come from none.
-- `AnnotatedConversation::turns`, which gives the tokens and the messages of each turn. Unlike the alignment, a turn
-  includes the delimiters that the format adds.
-- `AnnotatedConversation::regions`, which labels the tokens of each reasoning text, content part, tool call, tool
-  result, tool declaration and setting.
+- `AnnotatedConversation::rendered` is the conversation that `render` or `render_prompt` returns.
+- `AnnotatedConversation::turns` gives the tokens and the messages of each turn, including the delimiters that the
+  format adds.
+- `AnnotatedConversation::regions` labels the tokens of each reasoning text, content part, tool call, tool result,
+  tool declaration, setting and generation prefix.
+- `Alignment::sources` finds the messages that a token comes from and `Alignment::targets` finds the tokens that come
+  from a message. Special tokens and other text that the format adds come from none.
 
 Recording this information takes additional time and memory, so use `render` and `render_prompt` when you do not need
 it. Tokens and messages do not always correspond one to one. Gemma 4 puts consecutive assistant messages in one turn and

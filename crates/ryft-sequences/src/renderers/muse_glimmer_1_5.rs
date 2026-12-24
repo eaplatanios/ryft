@@ -269,6 +269,7 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
             unfinished = false;
             continuing = match message.role() {
                 Role::System => {
+                    validate_text_content(message)?;
                     self.render_block(rendering, "system", message, index)?;
                     false
                 }
@@ -487,14 +488,14 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         for (part_index, part) in message.content().iter().enumerate() {
             match part {
                 ContentPart::Text(text) => rendering.push_content(&escape(text), index, part_index),
-                ContentPart::Image { token_count } if matches!(message.role(), Role::User | Role::Tool) => {
+                ContentPart::Image { token_count } => {
                     rendering.begin_region(Region::Content { message: index, part: part_index });
                     rendering.push_tokens(&[special_tokens.image_start])?;
                     rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count, index)?;
                     rendering.push_tokens(&[special_tokens.image_end])?;
                     rendering.end_region();
                 }
-                _ => return Err(unsupported_media(message, part)),
+                ContentPart::Audio { .. } | ContentPart::Video { .. } => return Err(unsupported_media(message, part)),
             }
         }
         Ok(())
@@ -520,6 +521,8 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         continuing: bool,
         followed_by_assistant: bool,
     ) -> Result<bool, RendererError> {
+        validate_text_content(message)?;
+
         let special_tokens = &self.special_tokens;
         let reasoning = message.reasoning().unwrap_or_default();
         let has_content = message.content().iter().any(|part| *part != ContentPart::Text(String::new()));
@@ -774,6 +777,14 @@ fn reasoning_strength(reasoning_effort: Option<&ReasoningEffort>) -> Result<&'st
     }
 }
 
+/// Validates that `message`, whose role cannot send images, contains only text.
+fn validate_text_content(message: &Message) -> Result<(), RendererError> {
+    match message.content().iter().find(|part| !matches!(part, ContentPart::Text(_))) {
+        Some(part) => Err(unsupported_media(message, part)),
+        None => Ok(()),
+    }
+}
+
 /// Returns the error for `part` of `message`, whose media the format does not accept.
 fn unsupported_media(message: &Message, part: &ContentPart) -> RendererError {
     let message = if matches!(part, ContentPart::Image { .. }) {
@@ -986,7 +997,8 @@ mod tests {
     use crate::renderers::Turn;
     use crate::renderers::json::JsonError;
     use crate::renderers::tests::{
-        TestTokenizer, assert_labels, assert_origins, assert_sampled_response, rendered, supervised_tokens, tokens,
+        CheckedRenderer, TestTokenizer, assert_labels, assert_origins, assert_sampled_response, rendered,
+        supervised_tokens, tokens,
     };
     use crate::{Annotations, HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
 
@@ -1134,8 +1146,8 @@ mod tests {
     ];
 
     /// Returns a [`MuseGlimmer1_5Renderer`] that uses a [`TestTokenizer`] with [`SPECIAL_TOKENS`].
-    fn renderer() -> MuseGlimmer1_5Renderer<TestTokenizer> {
-        MuseGlimmer1_5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap()
+    fn renderer() -> CheckedRenderer<MuseGlimmer1_5Renderer<TestTokenizer>> {
+        CheckedRenderer(MuseGlimmer1_5Renderer::new(TestTokenizer::new(&SPECIAL_TOKENS)).unwrap())
     }
 
     /// Returns the system block of a conversation without tools whose paragraphs after the knowledge cutoff and before
@@ -1180,7 +1192,7 @@ mod tests {
     fn test_muse_glimmer_1_5_renderer_with_current_date() {
         let conversation = Conversation::default();
         assert_eq!(
-            renderer().with_current_date("2026-12-19").render(&conversation),
+            CheckedRenderer(renderer().0.with_current_date("2026-12-19")).render(&conversation),
             rendered(
                 renderer().tokenizer(),
                 &[(&system_block("Current date: 2026-12-19.\n\nReasoning strength: 512."), false)],
@@ -1189,7 +1201,7 @@ mod tests {
         );
 
         // An empty date is omitted like a missing one.
-        let renderer = renderer().with_current_date("2026-12-19").with_current_date("");
+        let renderer = renderer().0.with_current_date("2026-12-19").with_current_date("");
         assert_eq!(renderer.current_date(), None);
         assert_eq!(
             renderer.render(&conversation),
@@ -1205,7 +1217,7 @@ mod tests {
     #[test]
     fn test_muse_glimmer_1_5_renderer_current_date() {
         assert_eq!(renderer().current_date(), None);
-        assert_eq!(renderer().with_current_date("2026-12-19").current_date(), Some("2026-12-19"));
+        assert_eq!(renderer().0.with_current_date("2026-12-19").current_date(), Some("2026-12-19"));
     }
 
     #[test]
@@ -1288,7 +1300,7 @@ mod tests {
     fn test_muse_glimmer_1_5_renderer_render_tools() {
         // Schemas gain `additionalProperties` unless they already have it. The first tool names the example recipient.
         assert_eq!(
-            renderer().with_current_date("2026-12-19").render(&tool_conversation()),
+            CheckedRenderer(renderer().0.with_current_date("2026-12-19")).render(&tool_conversation()),
             rendered(renderer().tokenizer(), TOOL_SEGMENTS, Vec::new()),
         );
     }
@@ -1683,6 +1695,16 @@ mod tests {
                 if message == "images are unsupported in `system` messages",
         ));
 
+        // The image is reported even if the reasoning before it exceeds the context.
+        let message = Message::text(Role::Assistant, "")
+            .with_reasoning("A".repeat(MAXIMUM_SEQUENCE_LENGTH))
+            .with_content_part(ContentPart::Image { token_count: 1 });
+        assert!(matches!(
+            renderer().render(&Conversation::new(vec![message])),
+            Err(RendererError::InvalidConversation { message })
+                if message == "images are unsupported in `assistant` messages",
+        ));
+
         // Both the text and image paths reject audio and video.
         let message = Message::new(Role::User).with_content_part(ContentPart::Audio { token_count: 1 });
         assert!(matches!(
@@ -1730,6 +1752,7 @@ mod tests {
         let directory = var("RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY").unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(Path::new(&directory).join("tokenizer.json")).unwrap();
         let renderer = MuseGlimmer1_5Renderer::new(&tokenizer).unwrap().with_current_date("2026-12-19");
+        let renderer = CheckedRenderer(renderer);
 
         // The release encodes the whole rendered template at once. `tokenizers` 0.23.3 gives 843 tokens here.
         let mut text = TOOL_SEGMENTS.iter().map(|(text, _)| *text).collect::<String>();
@@ -1741,7 +1764,7 @@ mod tests {
 
     #[test]
     fn test_muse_glimmer_1_5_renderer_render_with_alignment() {
-        let renderer = renderer().with_current_date("2026-12-19");
+        let renderer = CheckedRenderer(renderer().0.with_current_date("2026-12-19"));
         let arguments = JsonValue::parse(r#"{"k":"<v>"}"#).unwrap();
         let conversation = Conversation::new(vec![
             Message::text(Role::System, "Reasoning eff").with_content_part(ContentPart::Text("ort: 7".to_string())),

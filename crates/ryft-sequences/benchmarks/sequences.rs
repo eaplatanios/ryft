@@ -3,7 +3,8 @@
 //! The ordinary and aligned cases of a pair process the same input. All inputs are synthetic, so the benchmark
 //! needs no release files. Each row of the report has the following columns:
 //!
-//!   - `cold`: Time of the first call after creating the tokenizer, whose caches are still empty.
+//!   - `cold`: Median time of the first call with a new tokenizer, whose caches are still empty. The cases without a
+//!     tokenizer have no caches to fill.
 //!   - `repeated`: Median time of the calls after that.
 //!   - `allocations`: Number of allocations of a repeated call.
 //!   - `peak`: Most memory that a repeated call holds at once.
@@ -15,6 +16,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::ops::Range;
+use std::slice::from_ref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -97,6 +99,8 @@ fn measure<V, O>(name: &str, prepare: impl Fn() -> V, call: impl Fn(&V) -> O) {
         let start = Instant::now();
         let output = black_box(call(black_box(value)));
         let elapsed = start.elapsed();
+
+        // Release the output after reading the clock, so that the time excludes its deallocation.
         drop(output);
         elapsed
     };
@@ -125,17 +129,16 @@ fn measure<V, O>(name: &str, prepare: impl Fn() -> V, call: impl Fn(&V) -> O) {
     let count = ALLOCATION_COUNT.load(Ordering::Relaxed) - count;
     let peak = PEAK_ALLOCATED_SIZE.load(Ordering::Relaxed) - size;
     let retained = ALLOCATED_SIZE.load(Ordering::Relaxed) - size;
-    drop(output);
 
-    let milliseconds = |time: Duration| time.as_secs_f64() * 1e3;
-    let kibibytes = |size: usize| size as f64 / 1024.0;
+    // The output has to stay alive until its memory is counted.
+    drop(output);
 
     println!(
         "{name:<40} {:>9.3} ms {:>9.3} ms {count:>11} {:>9.1} KiB {:>9.1} KiB",
-        milliseconds(cold),
-        milliseconds(median(times)),
-        kibibytes(peak),
-        kibibytes(retained),
+        cold.as_secs_f64() * 1e3,
+        median(times).as_secs_f64() * 1e3,
+        peak as f64 / 1024.0,
+        retained as f64 / 1024.0,
     );
 }
 
@@ -260,21 +263,19 @@ fn main() {
         });
     }
 
-    // Construct the tables of an alignment and look up every position through them.
+    // Build an alignment with the index that its first lookup by source creates, and look up every position.
     let encoded = tokenizer().encode_fragment_with_alignment(&text, SpecialTokenEncoding::Literal).unwrap();
     let alignment = encoded.alignment();
-    let origins = positions(alignment.target_extent())
-        .map(|token| (token.clone(), alignment.sources(&[token]).unwrap()))
-        .collect::<Vec<_>>();
     measure(
         "alignment / build",
-        || &origins,
-        |origins| {
+        || alignment,
+        |alignment| {
             let mut builder = AlignmentBuilder::new();
-            for (token, bytes) in *origins {
-                bytes.iter().for_each(|bytes| builder.add_shared(bytes.clone(), token.clone()));
-            }
-            builder.build::<Bytes, Tokens>(alignment.source_extent(), alignment.target_extent()).unwrap()
+            builder.add_alignment(alignment, 0, 0);
+            let alignment =
+                builder.build::<Bytes, Tokens>(alignment.source_extent(), alignment.target_extent()).unwrap();
+            alignment.targets(from_ref(&(0..1)), Projection::Overlapping).unwrap();
+            alignment
         },
     );
     measure(
@@ -294,9 +295,11 @@ fn main() {
         },
     );
 
-    // Up to 16 annotations overlap at each byte.
-    let entries = (0..text.len()).step_by(4).map(|start| (start..(start + 64).min(text.len()), start));
-    let entries = entries.collect::<Vec<_>>();
+    // Up to 16 spans overlap at each byte, and every fourth byte follows a point.
+    let entries = (0..text.len())
+        .step_by(4)
+        .flat_map(|start| [(start..(start + 64).min(text.len()), start), (start..start, start)])
+        .collect::<Vec<_>>();
     measure(
         "annotations / new",
         || &entries,
@@ -304,9 +307,14 @@ fn main() {
     );
     let annotations = Annotations::<Bytes, _>::new(text.len(), entries).unwrap();
     measure(
-        "annotations / annotations of each byte",
+        "annotations / spans at each byte",
         || &annotations,
         |annotations| (0..text.len()).map(|byte| annotations.spans_at(byte).unwrap().count()).sum::<usize>(),
+    );
+    measure(
+        "annotations / points at each boundary",
+        || &annotations,
+        |annotations| (0..=text.len()).map(|boundary| annotations.points_at(boundary).unwrap().count()).sum::<usize>(),
     );
     measure(
         "annotations / project to tokens",
