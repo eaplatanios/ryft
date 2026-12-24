@@ -1523,8 +1523,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 let right = matrix_input(1)?;
                 let scales = if inputs.len() == 4 { Some([matrix_input(2)?, matrix_input(3)?]) } else { None };
                 let destination =
-                    if let Some(factors) = plan.matrix.placement.scaled_sum().and_then(|sum| sum.factors(id)) {
-                        ProductOutput::Sum(factors.map(|atom| values[atom.index()].as_ref().unwrap().array()))
+                    if let Some(sum) = plan.matrix.placement.scaled_sum().and_then(|sum| sum.destination(id, values)) {
+                        sum
                     } else {
                         let array = match plan.matrix.direct.get(&output_ids[0]) {
                             Some(input) => values[input.index()].as_ref().unwrap().reference().clone(),

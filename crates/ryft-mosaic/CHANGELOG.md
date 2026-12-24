@@ -38,12 +38,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The compiler now packs contiguous `MXFP8` inputs in 16-byte vectors. A loop can pack an invariant left input once
+  even when its block scales change on each iteration.
 - A loop can pack invariant `NVFP4` elements with their scale signs once, prefetch changing scales and keep a sum of
   products with separate row and column factors in tensor memory.
 - The 192-thread pipeline can now stage rows for a single product, read several index tables and write complete tiles
   in loop order when the writes cannot interfere with other accesses.
 - Loops with native block-scaled products can now defer pointwise arithmetic and reuse a product's storage for its last
-  pointwise consumer before quantization.
+  pointwise consumer before quantization. A wide sum can accumulate directly in a separate tensor memory allocation
+  when the other products and scales leave too little room in the first allocation.
 - Synchronization checks now replay every loop tail through four rotations of the input buffers and check space for both
   projections in each intermediate slot.
 - Portable loops can retain an invariant input and a running sum in tensor memory across products. Independent array

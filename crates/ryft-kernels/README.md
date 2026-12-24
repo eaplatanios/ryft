@@ -1267,6 +1267,9 @@ independent calculation after the launch completes.
   to check the kernels against an independent calculation that follows each token's parent chain. Append `-- --mixed`
   to round queries, keys and values through `NVFP4` before the `BF16` products. The reference uses the same rounded
   inputs. Compare against the original inputs separately to measure the effect of quantization on gradients.
+  On a B200, run `cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention --
+  --cuda --mxfp8` to use native block-scaled products. Replace `--mxfp8` with `--nvfp4` to use four-bit products
+  throughout or with `--nvfp4-fp8` to use four bits for the scores and eight bits for all other products.
 
 [authoring]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs

@@ -59,17 +59,23 @@ struct Product {
     resident_input: Option<(usize, usize)>,
 }
 
-/// An exclusive loop carry updated by a block-scaled product with separate row and column factors.
-/// Each visit rounds the two multiplications in source order before adding to the resident F32 sum.
+/// An exclusive loop carry in a separate tensor memory allocation. A block-scaled product can accumulate
+/// directly or apply row and column factors in order before adding to the resident `F32` sum.
 pub(super) struct ScaledSum {
     /// Entry instruction that initializes all columns, including when the loop is empty.
     seed: InstructionId,
+
+    /// Initial value and row layout of the resident sum.
     initial: Initializer,
 
-    /// Product followed by the two multiplications and the addition into this carry.
+    /// Product followed by optional multiplications and the addition into this carry.
     product: InstructionId,
+
+    /// Position of the sum in the loop inputs and outputs.
     position: usize,
-    factors: [AtomId; 2],
+
+    /// Row and column factors in multiplication order, or `None` for direct accumulation.
+    factors: Option<[AtomId; 2]>,
 
     /// Final conversion and write of the complete sum.
     outputs: Epilogue,
@@ -97,25 +103,46 @@ impl ScaledSum {
         let body = program.region_ref(instruction.regions()[1]).ok()?;
         let predicate = program.region_ref(instruction.regions()[0]).ok()?;
         let uses = atom_use_counts(body);
-        for (index, window) in body.instructions().windows(4).enumerate() {
+
+        // At the minimum issue width the two scale allocations have the same native stride.
+        let available = 512 - 2 * placement.columns[2];
+        for (index, dot) in body.instructions().iter().enumerate() {
             let product = InstructionId::new(body.id(), index);
             let Some(matrix) = placement.products.get(&product) else { continue };
-            let [dot, rows, columns, add] = window else { unreachable!() };
             let width = matrix.channels;
+            if width + 32 > available {
+                continue;
+            }
 
-            // At the minimum issue width the two scale allocations have the same native stride.
-            if width + 32 + 2 * placement.columns[2] > 512
-                || ![rows, columns].iter().all(|op| {
-                    matches!(op.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_))))
-                })
-                || !matches!(
-                    add.operation(),
-                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_)))
-                )
-                || rows.inputs()[0] != dot.outputs()[0]
-                || columns.inputs()[0] != rows.outputs()[0]
-                || add.inputs()[1] != columns.outputs()[0]
-                || window.iter().any(|op| uses[op.outputs()[0].index()] != 1)
+            let (factors, add, value) = match &body.instructions()[index + 1..] {
+                [rows, columns, add, ..]
+                    if [rows, columns].iter().all(|op| {
+                        matches!(
+                            op.operation(),
+                            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_)))
+                        )
+                    }) && rows.inputs()[0] == dot.outputs()[0]
+                        && columns.inputs()[0] == rows.outputs()[0]
+                        && uses[rows.outputs()[0].index()] == 1
+                        && uses[columns.outputs()[0].index()] == 1 =>
+                {
+                    (Some([rows.inputs()[1], columns.inputs()[1]]), add, columns.outputs()[0])
+                }
+                [add, ..]
+                    if (width + 32).next_power_of_two() > available
+                        && placement.products.keys().any(|&other| other.region() == body.id() && other != product) =>
+                {
+                    // Keep ordinary residency unless even the smallest temporary rounds the combined
+                    // allocation up to a power of two that leaves no room for the scales.
+                    (None, add, dot.outputs()[0])
+                }
+                _ => continue,
+            };
+
+            if !matches!(add.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))))
+                || add.inputs()[1] != value
+                || uses[dot.outputs()[0].index()] != 1
+                || uses[add.outputs()[0].index()] != 1
             {
                 continue;
             }
@@ -123,10 +150,12 @@ impl ScaledSum {
             let Some(position) = body.output_ids().iter().position(|&atom| atom == add.outputs()[0]) else {
                 continue;
             };
+            let Some(outputs) = Epilogue::new(kernel, Some(instruction.outputs()[position]), &[]) else { continue };
 
             let carry = body.input_ids()[position];
             if add.inputs()[0] != carry
                 || uses[carry.index()] != 1
+                || (factors.is_none() && body.atoms()[carry.index()].r#type() != body.atoms()[value.index()].r#type())
                 || atom_use_counts(predicate)[predicate.input_ids()[position].index()] != 0
             {
                 return None;
@@ -134,8 +163,7 @@ impl ScaledSum {
 
             // Both factors must be materialized here. A borrowed or deferred expression could read a
             // different view of the storage when the product is split across several issues.
-            let factors = [rows.inputs()[1], columns.inputs()[1]];
-            for (factor, shape) in factors.into_iter().zip([[128, 1], [1, width]]) {
+            for (factor, shape) in factors.into_iter().flatten().zip([[128, 1], [1, width]]) {
                 let ty = body.atoms()[factor.index()].r#type();
                 if ty.as_array_type().ok()? != &ArrayType::new_static(DataType::F32, shape)
                     || !body.instructions()[..index].iter().any(|op| op.outputs().contains(&factor))
@@ -156,8 +184,6 @@ impl ScaledSum {
             }
 
             let seed = InstructionId::new(entry.id(), seed);
-            let outputs = Epilogue::new(kernel, Some(instruction.outputs()[position]), &[])?;
-
             return Some(Self { seed, initial, product, position, factors, outputs });
         }
 
@@ -181,17 +207,30 @@ impl ScaledSum {
             omit(self.seed.index());
             self.outputs.instructions().for_each(omit);
         } else if region.id() == self.product.region() {
-            for factor in self.factors {
+            for factor in self.factors.into_iter().flatten() {
                 depths[factor.index()] = 0;
             }
 
-            (self.product.index()..self.product.index() + 4).for_each(omit);
+            (self.product.index()..=self.addition()).for_each(omit);
         }
     }
 
-    /// Returns the two factors in multiplication order when this product updates the resident sum.
-    pub(super) fn factors(&self, id: InstructionId) -> Option<[AtomId; 2]> {
-        (self.product == id).then_some(self.factors)
+    /// Returns the instruction whose output becomes the next loop carry.
+    fn addition(&self) -> usize {
+        self.product.index() + if self.factors.is_some() { 3 } else { 1 }
+    }
+
+    /// Resolves the factors in multiplication order when this product updates the resident sum.
+    pub(super) fn destination<'a, 'c, 't>(
+        &self,
+        id: InstructionId,
+        values: &'a [Option<Lowered<'c, 't>>],
+    ) -> Option<ProductOutput<'a, 'c, 't>> {
+        (self.product == id).then(|| {
+            let factors =
+                self.factors.map(|factors| factors.map(|atom| values[atom.index()].as_ref().unwrap().array()));
+            ProductOutput::Sum(factors)
+        })
     }
 
     /// Returns whether a carry already contains the result of the last issue.
@@ -212,18 +251,18 @@ struct Scales {
     /// Positions of invariant scale arrays in the loop inputs. These copies precede the loop.
     invariant: [Option<usize>; 2],
 
-    /// A left input whose scale signs can be folded into the packed bytes before the loop.
+    /// A left input that can be packed before the loop.
     packed: Option<PackedInput>,
 }
 
-/// Both inputs must remain unchanged while the loop uses their shared transport.
+/// The packed bytes must remain unchanged while the loop uses their shared transport.
 #[derive(Copy, Clone)]
 struct PackedInput {
     /// Position of the packed elements in the loop inputs.
     values: usize,
 
-    /// Position of the signed block scales in the loop inputs.
-    scales: usize,
+    /// Only `NVFP4` folds the signs of its block scales into the packed elements.
+    signs: Option<usize>,
 
     /// Index of the packed bytes within the transport's buffers.
     slot: usize,
@@ -372,7 +411,7 @@ pub(super) struct Placement {
     /// Products selected by the compiler option.
     products: HashMap<InstructionId, Product>,
 
-    /// Sum accumulated by the computation warps after applying both external factors.
+    /// Sum held in a separate allocation across the loop.
     scaled_sum: Option<ScaledSum>,
 
     /// Largest simultaneous use by explicit allocations, in columns.
@@ -404,9 +443,14 @@ impl Placement {
         Some(self.products.get(&id)?.accumulator?.input)
     }
 
-    /// Returns the resident sum with separate row and column factors, if any.
+    /// Returns the resident sum in the second allocation, if any.
     pub(super) fn scaled_sum(&self) -> Option<&ScaledSum> {
         self.scaled_sum.as_ref()
+    }
+
+    /// Returns the product that writes the second allocation directly, leaving the first for other products.
+    fn direct_sum(&self) -> Option<InstructionId> {
+        self.scaled_sum().filter(|sum| sum.factors.is_none()).map(|sum| sum.product)
     }
 
     /// A private array output can wait for the following product if neither the product nor an intervening transpose
@@ -580,7 +624,9 @@ impl Placement {
     /// Prefers a full result before reserving columns for a packed input. The native allocator requires decreasing
     /// powers of two even across releases, so each reservation must be at least as wide as every explicit allocation.
     pub(super) fn reserve(&mut self, storage: &mut Vec<(ValueId, ArrayType)>) -> Result<(), Error> {
-        let Some(width) = self.products.values().map(|product| product.width).max() else { return Ok(()) };
+        let direct = self.direct_sum();
+        let width = self.products.iter().filter_map(|(&id, product)| (Some(id) != direct).then_some(product.width));
+        let Some(width) = width.max() else { return Ok(()) };
         let sum = self.scaled_sum().map_or(0, |sum| self.products[&sum.product].channels);
         let mut available = 512 - self.peak - sum;
         let minimum = self.minimum.max(32);
@@ -604,9 +650,10 @@ impl Placement {
         if scaled {
             loop {
                 let mut columns = [self.columns[2].max(minimum), minimum];
-                for product in self.products.values() {
+                for (&id, product) in &self.products {
                     let Some(scales) = product.scales else { continue };
-                    columns[1] = columns[1].max(tmem::scale_columns(product.width.min(result), scales.blocks)?);
+                    let width = if Some(id) == direct { product.width } else { product.width.min(result) };
+                    columns[1] = columns[1].max(tmem::scale_columns(width, scales.blocks)?);
                 }
 
                 let required = result + columns[0] + columns[1];
@@ -675,7 +722,7 @@ impl Placement {
         }
     }
 
-    /// Finds invariant `NVFP4` inputs in an exclusive counted loop. Its predicate only compares scalars. A nested
+    /// Finds invariant block-scaled inputs in an exclusive counted loop. Its predicate only compares scalars. A nested
     /// region could reuse the same transport, so keep packing inside the loop in that case.
     pub(super) fn plan_packed_inputs<Extension: KernelExtension>(
         &mut self,
@@ -688,20 +735,25 @@ impl Placement {
         for (index, instruction) in body.instructions().iter().enumerate() {
             let id = InstructionId::new(body.id(), index);
             let Some(product) = self.products.get_mut(&id) else { continue };
-            if product.data_type != DataType::U8 {
-                continue;
-            }
+            let Some(scales) = &mut product.scales else { continue };
 
             let inputs = instruction.inputs();
-            let [Some(values), Some(scales)] = [inputs[0], inputs[2]].map(|atom| {
+            let invariant = |atom| {
                 body.input_ids()
                     .iter()
                     .position(|&input| input == atom)
                     .filter(|&position| body.output_ids()[position] == atom)
-            }) else {
-                continue;
             };
-            product.scales.as_mut().unwrap().packed = Some(PackedInput { values, scales, slot: 0 });
+
+            let Some(values) = invariant(inputs[0]) else { continue };
+            let signs = if product.data_type == DataType::U8 {
+                let Some(position) = invariant(inputs[2]) else { continue };
+                Some(position)
+            } else {
+                None
+            };
+
+            scales.packed = Some(PackedInput { values, signs, slot: 0 });
         }
     }
 
@@ -718,8 +770,13 @@ impl Placement {
             return;
         }
 
+        let direct = self.direct_sum();
         for (index, pair) in region.instructions().windows(2).enumerate() {
-            let Some(product) = self.products.get_mut(&InstructionId::new(region.id(), index)) else { continue };
+            let id = InstructionId::new(region.id(), index);
+            if direct == Some(id) {
+                continue;
+            }
+            let Some(product) = self.products.get_mut(&id) else { continue };
             let output = pair[0].outputs()[0];
             let [sum] = pair[1].outputs() else { continue };
             if uses[output.index()] != 1 || !pair[1].inputs().contains(&output) {
@@ -904,10 +961,13 @@ impl Placement {
 
     /// Each 32-bit input column stores two elements. A lane transfers a full vector of 32 elements at a time.
     fn assign(&mut self, [result, input]: [usize; 2]) {
+        let direct = self.direct_sum();
         self.columns[0] = result;
         self.columns[1] = input;
-        for product in self.products.values_mut() {
-            product.width = product.width.min(result);
+        for (&id, product) in &mut self.products {
+            if Some(id) != direct {
+                product.width = product.width.min(result);
+            }
             product.tensor_input =
                 product.scales.is_none() && product.contraction.is_multiple_of(32) && product.contraction / 2 <= input;
         }
@@ -1195,8 +1255,11 @@ impl Plan {
         };
         let mut description = format!("{instruction}, left in {left} memory, {count} × {channels} output channels");
 
-        if self.matrix.placement.scaled_sum().is_some_and(|sum| sum.product == id) {
-            description.push_str(", resident sum with row and column factors");
+        if let Some(sum) = self.matrix.placement.scaled_sum().filter(|sum| sum.product == id) {
+            description.push_str(", resident sum");
+            if sum.factors.is_some() {
+                description.push_str(" with row and column factors");
+            }
         }
 
         if let Some((groups, _)) = self.channel_groups
@@ -1220,22 +1283,22 @@ impl Plan {
         let products = &mut self.matrix.placement.products;
         let mut owners = HashMap::new();
         let mut users = HashMap::<_, Vec<InstructionId>>::new();
-        for (index, &(id, _)) in self.instruction_scratch.iter().enumerate() {
-            let Some(product) = products.get(&id) else { continue };
-            let width = if self.matrix.tiles.contains_key(&id) { 0 } else { product.width };
+        for (index, (id, buffers)) in self.instruction_scratch.iter().enumerate() {
+            let Some(product) = products.get(id) else { continue };
+            let width = if self.matrix.tiles.contains_key(id) { 0 } else { product.width };
             let layout = (product.data_type, product.contraction, product.tensor_input, width);
             let owner = *owners.entry(layout).or_insert(index);
             if index != owner {
-                self.matrix.transports.insert(id, self.instruction_scratch[owner].0);
+                self.matrix.transports.insert(*id, self.instruction_scratch[owner].0);
             }
-            if product.data_type == DataType::U8 {
-                users.entry((owner, id.region())).or_default().push(id);
+            if product.scales.is_some() {
+                users.entry((owner, buffers.len() - 1, id.region())).or_default().push(*id);
             }
         }
 
         // A varying input would overwrite the packed bytes. Otherwise only distinct pairs of elements and signs
         // need separate slots. Sibling loops still share every transport, including the extra packed inputs.
-        for ((owner, _), ids) in users {
+        for ((owner, right, _), ids) in users {
             let invariant = ids.iter().all(|id| products[id].scales.unwrap().packed.is_some());
             let mut slots = HashMap::new();
             for id in ids {
@@ -1245,15 +1308,15 @@ impl Plan {
                     continue;
                 }
 
-                // Keep the original left input at zero, the scale transport and signs at 1..4 and the right input last.
+                // Insert extra left inputs just before the right input, leaving the scales and any signs in place.
                 let input = packed.as_mut().unwrap();
-                let next = if slots.is_empty() { 0 } else { slots.len() + 3 };
-                input.slot = *slots.entry((input.values, input.scales)).or_insert(next);
+                let next = if slots.is_empty() { 0 } else { right + slots.len() - 1 };
+                input.slot = *slots.entry((input.values, input.signs)).or_insert(next);
             }
 
             let buffers = &mut self.instruction_scratch[owner].1;
-            while buffers.len() < slots.len() + 4 {
-                buffers.insert(4, buffers[0].clone());
+            while buffers.len() < right + slots.len() {
+                buffers.insert(right, buffers[0].clone());
             }
         }
     }
@@ -1262,23 +1325,22 @@ impl Plan {
     /// resume packing their left inputs, including the one that had the original slot.
     pub(super) fn release_packed_inputs(&mut self) -> bool {
         let placement = &mut self.matrix.placement;
-        let mut released = false;
+        let mut packed = placement.products.values().filter_map(|product| product.scales?.packed);
+        if !packed.any(|input| input.slot != 0) {
+            return false;
+        }
 
         for (id, buffers) in &mut self.instruction_scratch {
-            if buffers.len() > 5 && placement.products.get(id).is_some_and(|product| product.data_type == DataType::U8)
-            {
+            if placement.products.get(id).is_some_and(|product| product.scales.is_some()) {
                 *buffers = placement.transports(*id, false);
-                released = true;
             }
         }
 
-        if released {
-            for scales in placement.products.values_mut().filter_map(|product| product.scales.as_mut()) {
-                scales.packed = None;
-            }
+        for scales in placement.products.values_mut().filter_map(|product| product.scales.as_mut()) {
+            scales.packed = None;
         }
 
-        released
+        true
     }
 
     /// If the shared transports do not fit, try moving the left-hand side input into tensor memory by narrowing the
@@ -1495,8 +1557,8 @@ pub(super) enum ProductOutput<'a, 'c, 't> {
     /// A materialized result with optional row factors applied at the store.
     Array(Reference<'c, 't>, Vec<&'a Reference<'c, 't>>),
 
-    /// A resident sum with one F32 factor per row and one per column.
-    Sum([&'a Buffer<'c, 't>; 2]),
+    /// A resident sum updated directly or after applying one `F32` factor per row and one per column.
+    Sum(Option<[&'a Buffer<'c, 't>; 2]>),
 }
 
 /// Native allocations held across grid iterations and a distinct completion identity per issued product.
@@ -1601,13 +1663,17 @@ impl<'c, 't> Lowering<'c, 't> {
                 if let Some(input) = scales.packed
                     && packed.insert((transport, input.slot))
                 {
-                    // A second product can replace the tensor memory scales. Fold the signs into the bytes
+                    // A second product can replace the tensor memory scales. Fold any signs into the bytes
                     // now and finish reading them before another copy reuses their shared slot.
-                    if scales.invariant[0].is_none() {
-                        let source = self.matrix_reference(block, &carries[input.scales])?;
-                        self.copy_product_scales(block, &source, 0, transport)?;
-                    }
-                    let signs = self.products.slots[2].as_ref().unwrap().scale_signs().cloned();
+                    let signs = if let Some(position) = input.signs {
+                        if scales.invariant[0].is_none() {
+                            let source = self.matrix_reference(block, &carries[position])?;
+                            self.copy_product_scales(block, &source, 0, transport)?;
+                        }
+                        self.products.slots[2].as_ref().unwrap().scale_signs().cloned()
+                    } else {
+                        None
+                    };
                     let left = self.matrix_reference(block, &carries[input.values])?;
                     let buffer = self.instruction_scratch[&transport][input.slot];
                     self.tmem_pack(block, &left, buffer, 0, 1, signs.as_ref())?;
@@ -1653,9 +1719,9 @@ impl<'c, 't> Lowering<'c, 't> {
             self.tmem_initialize_sum(block, &sum, &plan.initial, values)?;
             values[instruction.outputs()[0].index()] = Some(Lowered::Tmem(sum));
         } else if id.region() == plan.product.region()
-            && (plan.product.index() + 1..=plan.product.index() + 3).contains(&id.index())
+            && (plan.product.index() + 1..=plan.addition()).contains(&id.index())
         {
-            if id.index() == plan.product.index() + 3 {
+            if id.index() == plan.addition() {
                 values[instruction.outputs()[0].index()] = values[instruction.inputs()[0].index()].clone();
             }
         } else if id.region() == plan.seed.region() && plan.outputs.instructions().any(|index| index == id.index()) {
@@ -1702,9 +1768,9 @@ impl<'c, 't> Lowering<'c, 't> {
             Lowered::Reference(left)
         };
 
-        let channels = match &output {
-            ProductOutput::Array(array, _) => array.shape[1],
-            ProductOutput::Sum(_) => product.channels,
+        let (channels, direct) = match &output {
+            ProductOutput::Array(array, _) => (array.shape[1], false),
+            ProductOutput::Sum(factors) => (product.channels, factors.is_none()),
         };
 
         let mut right = right;
@@ -1738,8 +1804,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 None
             };
 
-            let allocation = self.products.slots[0].as_ref().unwrap();
-            let column = product.resident_sum.map_or(0, |(_, first)| first + start);
+            let allocation = self.products.slots[usize::from(direct)].as_ref().unwrap();
+            let column = if direct { start } else { product.resident_sum.map_or(0, |(_, first)| first + start) };
             let destination = self.tmem_slice(block, allocation, column, product.width)?;
             if product.accumulator.is_some() && product.resident_sum.is_none() {
                 self.tmem_store(block, &interval.as_ref().unwrap().0, &destination)?;
@@ -1774,7 +1840,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 transport,
                 packed_left,
                 tile.map(|layout| layout.with_column_offset(start)),
-                product.accumulator.is_some(),
+                direct || product.accumulator.is_some(),
                 scale_inputs.as_ref(),
             )?;
 
@@ -1793,11 +1859,12 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             self.tmem_wait(block, &token)?;
-            if let ProductOutput::Sum([row, column]) = output {
+            if let ProductOutput::Sum(Some([row, column])) = output {
                 let sum = self.products.slots[1].clone().unwrap();
                 self.tmem_update_sum(block, &destination, &sum, start, row, column)?;
-            } else if product.resident_sum.is_none() {
-                let (array, factors) = interval.unwrap();
+            } else if product.resident_sum.is_none()
+                && let Some((array, factors)) = interval
+            {
                 self.tmem_load(block, &destination, &array, factors)?;
             }
         }
@@ -1927,9 +1994,9 @@ mod tests {
     use crate::kernels::gpu::Compiler;
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, double_projection_definition, integer_constant, loop_id,
+        assert_serializes, double_projection_definition, integer_constant, loop_id, producer,
     };
-    use crate::kernels::gpu::quantization::nvfp4_quantize;
+    use crate::kernels::gpu::quantization::{mxfp8_quantize, nvfp4_quantize};
     use crate::kernels::gpu::tests::{named_operations, operations, projection_definition};
     use crate::kernels::gpu::tmem::TmemOperation;
 
@@ -2093,6 +2160,146 @@ mod tests {
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert!(matches!(&report.settings()["instruction[6]"], KernelSetting::Rejected { reason, .. }
             if reason.contains("the accumulator and both scales require 384 columns but only 352 are available")));
+    }
+
+    #[test]
+    fn test_placement_plan_scaled_sum() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn sum(
+            #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] right_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] values: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] value_scales: &Array,
+            #[output(data_type = F32, shape = [128, values.shape()[1]])] output: &mut Array,
+        ) {
+            let mut total = zeros::<f32>([128, values.shape()[1]]);
+            for index in 0..3 {
+                let product = tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load());
+                let (elements, scales) = mxfp8_quantize(product);
+                total += tmem_scaled_matmul(elements, values.load(), scales, value_scales.load());
+            }
+            output.store(total);
+        }
+
+        let context = Context::new();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+
+        // The 128-column sum fits beside the first product. A 256-column sum needs its own allocation.
+        for (channels, columns) in [(128, [256, 0, 32, 32]), (256, [32, 256, 32, 32])] {
+            let definition = sum::definition(
+                &ArrayType::new_static(DataType::F8E4M3FN, [128, 32]),
+                &ArrayType::new_static(DataType::F8E4M3FN, [32, 32]),
+                &ArrayType::new_static(DataType::F8E8M0FNU, [128, 1]),
+                &ArrayType::new_static(DataType::F8E8M0FNU, [32, 1]),
+                &ArrayType::new_static(DataType::F8E4M3FN, [32, channels]),
+                &ArrayType::new_static(DataType::F8E8M0FNU, [channels, 1]),
+            )
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(plan.matrix.placement.columns, columns);
+
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let [first, update] = named_operations(&module, "llvm.call_intrinsic");
+            assert_eq!(integer_constant(first.operand_value(4).unwrap()), 0);
+            assert_ne!(integer_constant(update.operand_value(4).unwrap()), 0);
+            assert_serializes(&module);
+
+            // A smaller transport splits the update without spilling the sum between its two halves.
+            if channels == 256 {
+                let limited = schedule.with_maximum_scratch_bytes(plan.shared_memory.bytes - 1);
+                let module = Compiler.module(&context, &kernel, &target, &options, &limited).unwrap();
+                let [_, first, second] = named_operations(&module, "llvm.call_intrinsic");
+                assert_ne!(integer_constant(first.operand_value(4).unwrap()), 0);
+                assert_ne!(integer_constant(second.operand_value(4).unwrap()), 0);
+                let pointer = producer(second.operand_value(0).unwrap());
+                let address = producer(pointer.operand_value(0).unwrap());
+                assert_eq!(integer_constant(address.operand_value(1).unwrap()), 128);
+                assert_serializes(&module);
+            }
+        }
+    }
+
+    #[test]
+    fn test_placement_plan_packed_inputs() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn projections(
+            #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] other: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] right_scales: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let first = left.load();
+            let second = other.load();
+            let mut total = zeros::<f32>([128, 32]);
+            for index in 0..3 {
+                let matrix = right.load();
+                let rows = left_scales.load();
+                let columns = right_scales.load();
+                let product = tmem_scaled_matmul(first, matrix, rows, columns);
+                total += product + tmem_scaled_matmul(second, matrix, rows, columns);
+            }
+            for index in 0..3 {
+                let matrix = right.load();
+                let rows = left_scales.load();
+                let columns = right_scales.load();
+                let product = tmem_scaled_matmul(first, matrix, rows, columns);
+                total += product + tmem_scaled_matmul(other.load(), matrix, rows, columns);
+            }
+            output.store(total);
+        }
+
+        let left = ArrayType::new_static(DataType::F8E4M3FN, [128, 32]);
+        let definition = projections::definition(
+            &left,
+            &left,
+            &ArrayType::new_static(DataType::F8E4M3FN, [32, 32]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [128, 1]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [32, 1]),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+
+        // Both loops share a transport. Only the first can retain two packed inputs as the scales change.
+        // The second needs the first slot for a matrix loaded inside the loop.
+        let slots = |plan: &Plan| {
+            let products = plan.matrix.placement.products.values();
+            let mut slots = products.filter_map(|product| Some(product.scales?.packed?.slot)).collect::<Vec<_>>();
+            slots.sort_unstable();
+            slots
+        };
+        assert_eq!(slots(&plan), [0, 2]);
+        let [(_, buffers)] = plan.instruction_scratch.as_slice() else { unreachable!() };
+        assert_eq!(buffers.len(), 4);
+
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let [_, _, _, _, _, _, _, _] = named_operations(&module, "nvvm.tcgen05.cp");
+        assert_serializes(&module);
+
+        let limited = schedule.with_maximum_scratch_bytes(plan.shared_memory.bytes - 1);
+        let plan = Plan::new(&kernel, &target, &options, &limited).unwrap();
+        assert!(slots(&plan).is_empty());
     }
 
     #[test]

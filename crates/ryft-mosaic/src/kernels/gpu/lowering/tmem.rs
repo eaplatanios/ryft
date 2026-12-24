@@ -1143,20 +1143,25 @@ impl<'c, 't> Lowering<'c, 't> {
         let local_major = window.shape[major_axis] / if self.cluster_rank.is_some() { 2 } else { 1 };
         let local_columns = if contraction_minor { contraction } else { local_major };
 
-        // The swizzle preserves each 16-byte sector. A contiguous `NVFP4` block occupies half a sector and shares
-        // one sign. Whole input windows and row partitions preserve the block's alignment.
-        let packed_block = signs.is_some() && window.strides[1] == 1 && window.strides[0].is_multiple_of(8);
-        let alignment =
-            packed_block.then(|| self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(64), 8));
-        let vector_width = if packed_block {
-            8
-        } else if element_bytes == 1 {
-            1
+        // The swizzle preserves each 16-byte sector. Contiguous `MXFP8` rows can move a whole sector at a time.
+        // An `NVFP4` block shares one sign across half a sector. Whole input windows preserve both alignments.
+        let vector_width = if element_bytes == 1 {
+            let width = if signs.is_some() { 8 } else { 16 };
+            if window.strides[1 - major_axis] == 1 && window.strides[major_axis].is_multiple_of(width) {
+                width
+            } else {
+                1
+            }
         } else if contraction_minor {
             8
         } else {
             4
         };
+
+        let alignment = (element_bytes == 1 && vector_width > 1).then(|| {
+            self.mlir_context
+                .integer_attribute(self.mlir_context.signless_integer_type(64), vector_width as i64)
+        });
 
         self.distributed(block, local_major * contraction / vector_width, |lowering, body, index| {
             let index = if vector_width == 1 {
@@ -1195,7 +1200,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let shift = lowering.integer(body, 8, 4)?;
                 let low_sign = append(body, arith::shrui(sign, shift, lowering.location)?)?;
                 let mask = append(body, arith::ori(sign, low_sign, lowering.location)?)?;
-                let mask = if packed_block { lowering.broadcast_vector(body, mask, vector_width)? } else { mask };
+                let mask = if vector_width > 1 { lowering.broadcast_vector(body, mask, vector_width)? } else { mask };
                 append(body, arith::xori(value, mask, lowering.location)?)
             };
 
@@ -2855,6 +2860,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_lowering_tmem_pack_mxfp8() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn multiply(
+            #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] right_scales: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let input = left.load();
+            let tiles = right.tiles([32, 32]).pad(0);
+            let mut total = zeros::<f32>([128, 32]);
+            for index in 0..3 {
+                let matrix = tiles.load([index, 0]);
+                let columns = right_scales.load();
+                let first = tmem_scaled_matmul(input, matrix, left_scales.load(), columns);
+                let second = tmem_scaled_matmul(input, matrix.transpose([1, 0]), left_scales.load(), columns);
+                total += first + second;
+            }
+            output.store(total);
+        }
+
+        let definition = multiply::definition(
+            &ArrayType::new_static(DataType::F8E4M3FN, [128, 32]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [96, 32]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [128, 1]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [32, 1]),
+        )
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(128)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(128 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+
+        // Both products share one packed left input despite the separate scale reads. Only the transposed right
+        // input stores consecutive contraction elements in a sector.
+        let sector = context
+            .vector_type(
+                context.signless_integer_type(8),
+                &[VectorTypeDimension::Fixed(16)],
+                context.unknown_location(),
+            )
+            .unwrap();
+        let mut sources = Vec::new();
+        for store in operations(&module) {
+            if store.name().as_str() == Ok("vector.store")
+                && store.operand_value(0).unwrap().r#type().unwrap() == sector.as_ref()
+            {
+                assert!(is_shared(store.operand_value(1).unwrap()));
+                let load = producer(store.operand_value(0).unwrap());
+                assert_eq!(load.name().as_str(), Ok("vector.load"));
+                assert_eq!(load.integer_attribute("alignment").unwrap().signless_value(), 16);
+                assert_eq!(store.integer_attribute("alignment").unwrap().signless_value(), 16);
+                sources.push(is_shared(load.operand_value(0).unwrap()));
+            }
+        }
+        assert_eq!(sources, [false, true]);
+        assert_serializes(&module);
     }
 
     #[test]
