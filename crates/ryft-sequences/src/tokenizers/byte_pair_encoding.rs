@@ -29,26 +29,29 @@ impl Merge {
     }
 }
 
-/// Bytes of the original text that each token comes from. A token that a template generates has no origin.
+/// Origin of each token, i.e., the range of bytes in the original text that the token comes from, or [`None`] for a
+/// token that a template generates.
 ///
-/// An origin can start or end inside a character. The boundary between two neighboring tokens is exact unless their
-/// origins overlap, which happens when the tokens split the replacement of one space.
+/// An origin can start or end inside a character. If the origins of two neighboring tokens overlap, the tokens split
+/// the replacement of one space, and the boundary between them has no position in the original text. Any other boundary
+/// corresponds to the end of the first origin and to the start of the second. These positions differ if the tokenizer
+/// dropped the text between them.
 pub(super) type TokenOrigins = Vec<Option<Range<usize>>>;
 
-/// Cursor that recovers the origins of the tokens of a piece from the symbols that BPE merged into them.
+/// Cursor that recovers the origins of tokens from the symbols that BPE merged into them.
 ///
-/// Merging only concatenates symbols. The spellings of the tokens therefore consume the initial symbols of the piece
-/// in order, and each token comes from the bytes of its symbols. The cursor reports an error if a token does not
-/// consist of whole symbols, or if the tokens and symbols do not end together.
-pub(super) struct OriginCursor<'o, Spellings> {
-    /// Text that the tokens encode.
-    piece: &'o str,
+/// Merging only concatenates symbols. The spellings of the tokens therefore consume the initial symbols of the text in
+/// order, and each token comes from the bytes of its symbols. The cursor reports an error if a token does not consist
+/// of whole symbols, or if the tokens and symbols do not end together.
+pub(super) struct OriginCursor<'o, I: Iterator<Item = &'o [u8]>> {
+    /// Text that the tokens encode, which can be part of the original text.
+    text: &'o str,
 
-    /// Position of the piece in the original text.
+    /// Position of `text` in the original text.
     offset: usize,
 
     /// Spellings of the tokens after the current one.
-    spellings: Spellings,
+    spellings: I,
 
     /// Part of the current token's spelling that its next symbols must match. It is empty between tokens.
     remaining: &'o [u8],
@@ -60,14 +63,14 @@ pub(super) struct OriginCursor<'o, Spellings> {
     origins: &'o mut TokenOrigins,
 }
 
-impl<'o, Spellings: Iterator<Item = &'o [u8]>> OriginCursor<'o, Spellings> {
-    /// Creates an [`OriginCursor`] that appends the origins of the tokens with the given `spellings` to `origins`.
-    /// The tokens encode `piece`, which starts at byte `offset` of the original text.
-    pub(super) fn new(piece: &'o str, offset: usize, spellings: Spellings, origins: &'o mut TokenOrigins) -> Self {
-        Self { piece, offset, spellings, remaining: &[], start: offset, origins }
+impl<'o, I: Iterator<Item = &'o [u8]>> OriginCursor<'o, I> {
+    /// Creates an [`OriginCursor`] that appends the origins of the tokens with the given `spellings` to `origins`. The
+    /// tokens encode `text`, which starts at byte `offset` of the original text.
+    pub(super) fn new(text: &'o str, offset: usize, spellings: I, origins: &'o mut TokenOrigins) -> Self {
+        Self { text, offset, spellings, remaining: &[], start: offset, origins }
     }
 
-    /// Matches the next initial `symbol`, which comes from the bytes in `range` of the piece. Several symbols can come
+    /// Matches the next initial `symbol`, which comes from the bytes in `range` of the text. Several symbols can come
     /// from the same bytes.
     pub(super) fn advance(&mut self, symbol: &[u8], range: Range<usize>) -> Result<(), TokenizerError> {
         if self.remaining.is_empty() {
@@ -78,7 +81,7 @@ impl<'o, Spellings: Iterator<Item = &'o [u8]>> OriginCursor<'o, Spellings> {
         self.remaining = self.remaining.strip_prefix(symbol).ok_or_else(|| TokenizerError::Encoding {
             message: format!(
                 "the tokens of `{}` do not match the input at byte `{}`",
-                self.piece,
+                self.text,
                 self.offset + range.start,
             ),
         })?;
@@ -90,14 +93,14 @@ impl<'o, Spellings: Iterator<Item = &'o [u8]>> OriginCursor<'o, Spellings> {
         Ok(())
     }
 
-    /// Checks that the tokens end with the last symbol of the piece.
+    /// Checks that the tokens end with the last symbol of the text.
     pub(super) fn finish(mut self) -> Result<(), TokenizerError> {
         if !self.remaining.is_empty() || self.spellings.next().is_some() {
             return Err(TokenizerError::Encoding {
                 message: format!(
                     "the tokens of `{}` continue after its end at byte `{}`",
-                    self.piece,
-                    self.offset + self.piece.len(),
+                    self.text,
+                    self.offset + self.text.len(),
                 ),
             });
         }
@@ -231,7 +234,7 @@ mod tests {
 
     #[test]
     fn test_origin_cursor_advance() {
-        // The piece `éa b` starts at byte 5. Its first token covers part of `é`, and the second the rest and `a`.
+        // The text starts at byte 5. The first token covers one byte of `é`, and the second covers the other and `a`.
         let mut origins = vec![None, Some(0..5)];
         let spellings = [b"\xc3".as_slice(), b"\xa9a", b" b"];
         let mut cursor = OriginCursor::new("éa b", 5, spellings.into_iter(), &mut origins);
@@ -286,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn test_origin_cursor_finish_errors() {
+    fn test_origin_cursor_finish() {
         // The symbols end inside a token.
         let mut origins = Vec::new();
         let mut cursor = OriginCursor::new("a", 3, [b"ab".as_slice()].into_iter(), &mut origins);

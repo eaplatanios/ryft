@@ -277,7 +277,7 @@ impl TekkenTokenizer {
         })
     }
 
-    /// Encodes `text`. If `origins` is present, also appends the origin of each token to it.
+    /// Encodes `text`. If `origins` is present, this function also appends the origin of each token to `origins`.
     fn encode_text(
         &self,
         text: &str,
@@ -308,8 +308,9 @@ impl TekkenTokenizer {
         Ok(tokens)
     }
 
-    /// Appends the ordinary tokens of `segment`, a span of text that contains no parsed special tokens, to `tokens`.
-    /// The segment starts at byte `offset` of the original text, which determines the optional `origins`.
+    /// Appends the ordinary tokens of `segment`, a span of text that contains no parsed special tokens, to `tokens`. If
+    /// `origins` is present, this function also appends the origin of each token to `origins`. The segment starts at
+    /// byte `offset` of the original text.
     fn encode_segment(
         &self,
         segment: &str,
@@ -787,7 +788,7 @@ mod tests {
         let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
         assert_eq!(encode_with_origins(&tokenizer, "", SpecialTokenEncoding::Literal), vec![]);
 
-        // A direct match covers its entire piece. The byte tokens of `è` start and end inside the character.
+        // A direct match covers its entire piece. The boundary between the byte tokens of `è` is inside the character.
         assert_eq!(encode_with_origins(&tokenizer, "é", SpecialTokenEncoding::Literal), vec![(265, Some(0..2))]);
         assert_eq!(
             encode_with_origins(&tokenizer, "è", SpecialTokenEncoding::Literal),
@@ -806,6 +807,8 @@ mod tests {
                 (263, Some(11..13)),
             ],
         );
+
+        // The pattern groups digits in threes from the right and splits runs of spaces before a word.
         assert_eq!(
             encode_with_origins(&tokenizer, "12345", SpecialTokenEncoding::Literal),
             vec![(266, Some(0..2)), (268, Some(2..5))],

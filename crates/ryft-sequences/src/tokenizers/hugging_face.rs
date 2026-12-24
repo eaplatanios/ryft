@@ -213,7 +213,7 @@ impl HuggingFaceTokenizer {
     }
 
     /// Encodes `text` after an optional `start_token`, applying both passes for added tokens. If `origins` is present,
-    /// also appends the origin of each token to it.
+    /// this function also appends the origin of each token to `origins`.
     fn encode_text(
         &self,
         text: &str,
@@ -238,8 +238,9 @@ impl HuggingFaceTokenizer {
         Ok(tokens)
     }
 
-    /// Matches added tokens in pass order. Only unmatched spans reach the next pass or the BPE model. The `text` starts
-    /// at byte `offset` of the original text, which determines the optional `origins`.
+    /// Matches added tokens in pass order. Only unmatched spans reach the next pass or the BPE model. If `origins` is
+    /// present, this function also appends the origin of each token to `origins`. The input `text` starts at byte
+    /// `offset` of the original text.
     fn encode_added_tokens(
         &self,
         text: &str,
@@ -271,8 +272,9 @@ impl HuggingFaceTokenizer {
         self.encode_added_tokens(&text[start..], offset + start, remaining, tokens, origins)
     }
 
-    /// Appends the tokens of `segment`, a span of text that contains no added token matches, to `tokens`. The segment
-    /// starts at byte `offset` of the original text, which determines the optional `origins`.
+    /// Appends the tokens of `segment`, a span of text that contains no added token matches, to `tokens`. If `origins`
+    /// is present, this function also appends the origin of each token to `origins`. The segment starts at byte
+    /// `offset` of the original text.
     fn encode_segment(
         &self,
         segment: &str,
@@ -337,7 +339,7 @@ impl HuggingFaceTokenizer {
     }
 
     /// Appends the origins of `tokens` to `origins`. The tokens encode `segment`, which starts at byte `offset` of the
-    /// original text. The pieces of a segment cover all of it, so a single cursor can pass through all of them.
+    /// original text. Splitting a segment into pieces drops no text, so a single cursor covers all of its pieces.
     fn record_origins(
         &self,
         segment: &str,
@@ -361,13 +363,14 @@ impl HuggingFaceTokenizer {
                     let symbol = symbol.encode_utf8(&mut buffer);
 
                     // The encoder contains only the ordinary tokens of the model. `self.vocabulary` also has special
-                    // and added tokens, which cannot be initial symbols.
+                    // tokens and tokens that occur only in `added_tokens`, which cannot be initial symbols.
                     if self.encoder.token_to_id(symbol).is_some() {
                         cursor.advance(symbol.as_bytes(), position..position + character.len_utf8())?;
                         continue;
                     }
 
-                    // Other characters fall back to their bytes. All bytes of a space marker come from the same space.
+                    // Any other symbol falls back to its UTF-8 bytes, which all come from the same space if the symbol
+                    // replaces one.
                     for (index, byte) in symbol.bytes().enumerate() {
                         let start = if character == ' ' { position } else { position + index };
                         cursor.advance(format!("<0x{byte:02X}>").as_bytes(), start..start + 1)?;
@@ -1799,6 +1802,17 @@ mod tests {
             ],
         );
 
+        // With another marker, `▁` is an ordinary character. This marker has no token of its own in the model.
+        let tokenizer = modified_unicode_tokenizer(|definition| {
+            definition["normalizer"]["content"] = json!("_");
+            definition["decoder"]["decoders"][0]["pattern"]["String"] = json!("_");
+        })
+        .unwrap();
+        assert_eq!(
+            encode_fragment_with_origins(&tokenizer, " a▁", SpecialTokenEncoding::Literal),
+            vec![(0x5f, Some(0..1)), (257, Some(1..2)), (256, Some(2..5))],
+        );
+
         // Fallback tokens can merge. The encoder never uses the lowercase alias of a fallback token.
         let tokenizer = modified_unicode_tokenizer(|definition| {
             definition["model"]["vocab"]["<0xC3><0xA9>"] = json!(261);
@@ -1821,11 +1835,18 @@ mod tests {
             definition["model"]["merges"] = json!([]);
         };
 
-        // The space marker falls back to three bytes, which all come from the same space.
+        // The space marker falls back to three bytes that come from the same space, unlike those of a literal marker.
         let tokenizer = modified_unicode_tokenizer(remove_space_marker).unwrap();
         assert_eq!(
-            encode_fragment_with_origins(&tokenizer, " ", SpecialTokenEncoding::Literal),
-            vec![(0xe2, Some(0..1)), (0x96, Some(0..1)), (0x81, Some(0..1))],
+            encode_fragment_with_origins(&tokenizer, " ▁", SpecialTokenEncoding::Literal),
+            vec![
+                (0xe2, Some(0..1)),
+                (0x96, Some(0..1)),
+                (0x81, Some(0..1)),
+                (0xe2, Some(1..2)),
+                (0x96, Some(2..3)),
+                (0x81, Some(3..4)),
+            ],
         );
 
         // An added token matches a literal space marker, but the model cannot use it for a space.
@@ -1877,8 +1898,8 @@ mod tests {
             vec![(259, None), (259, Some(0..5))],
         );
         assert_eq!(
-            encode_fragment_with_origins(&tokenizer, "<bos>", SpecialTokenEncoding::Parse),
-            vec![(259, Some(0..5))],
+            encode_fragment_with_origins(&tokenizer, "<bos> a", SpecialTokenEncoding::Parse),
+            vec![(259, Some(0..5)), (258, Some(5..7))],
         );
         assert_eq!(
             encode_sequence_with_origins(&tokenizer, " a", SpecialTokenEncoding::Literal),
