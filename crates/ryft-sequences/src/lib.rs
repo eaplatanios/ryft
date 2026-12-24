@@ -24,12 +24,10 @@
 
 pub mod alignments;
 pub mod annotations;
-pub mod errors;
 pub mod processors;
 pub mod renderers;
 pub mod tokenizers;
 
 pub use alignments::{Alignment, AlignmentBuilder, AlignmentError, Projection};
 pub use annotations::{AnnotationError, Annotations, ProjectedAnnotations};
-pub use errors::CompositionError;
-pub use processors::{Bytes, Processed, Processor, Tokens};
+pub use processors::{Bytes, CompositionError, Processed, Processor, Tokens};
