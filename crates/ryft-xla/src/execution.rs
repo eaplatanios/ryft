@@ -1648,7 +1648,7 @@ impl Session {
 
     /// Pads `inputs` with zeros to the static extents that `input_types` declare for them. Calls of a function whose
     /// input extents are bucketed with [static shapes](crate::InputExtentBucketing::with_static_shapes) execute with
-    /// the padded inputs. Each padded input keeps the placement and the commitment of the original one, and an input
+    /// the padded inputs. Each padded input keeps the devices and the commitment of the original one, and an input
     /// with the declared extents is left as it is.
     ///
     /// # Errors
@@ -1685,9 +1685,10 @@ impl Session {
         Ok(())
     }
 
-    /// Pads `input` with zeros after its last element along every axis up to `bound_shape`, keeping its mesh, sharding,
-    /// memory and layout. The returned array may still be pending, and it reports a failure of the padding or of
-    /// `input` to whatever consumes it.
+    /// Pads `input` with zeros after its last element along every axis up to `bound_shape`, keeping its mesh, memory
+    /// and layout. The sharding is kept too, except that padding on the devices replicates an input that is split
+    /// unevenly. The returned array may still be pending, and it reports a failure of the padding or of `input` to
+    /// whatever consumes it.
     ///
     /// An input whose storage at the bound is at most the
     /// [limit of this session](crate::SessionBuilder::host_padding_byte_limit) is padded on the host, which compiles
@@ -1917,7 +1918,7 @@ impl Session {
                 continue;
             }
 
-            executable_inputs[executable_input_index] = self.pad_input(input, physical_shape, position)?;
+            executable_inputs[executable_input_index] = self.pad_input(input, &physical_shape, position)?;
         }
 
         // Placement preserves the global shape, so the logical inputs still hold the extents before padding.
@@ -7026,32 +7027,6 @@ pub(crate) mod tests {
             session.pad_inputs_to_static_bounds(&mut [Value::Array(foreign)], &input_types[..1]),
             Err(Error::Execution(ExecutionError::InputClientMismatch { position: BoundaryPosition::Input(0) })),
         );
-    }
-
-    #[test]
-    fn test_session_pad_inputs_to_static_bounds_with_uneven_splits() {
-        // Three elements over two devices have shards with different shapes. Padding accepts them whether it happens on
-        // the host or on the devices, which would otherwise have to compile that split.
-        let client = cpu_client(2);
-        let mesh = domain_mesh(client, "x", 2);
-        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let input_types = [Type::from(ArrayType::new_static(DataType::F32, [4]))];
-        for limit in [usize::MAX, 0] {
-            let session = Session::builder().client(client).host_padding_byte_limit(limit).build().unwrap();
-            let input = Array::from_host_buffer(
-                &session,
-                ArrayType::new_static(DataType::F32, [3]),
-                mesh.clone(),
-                Some(split.clone()),
-                values_to_bytes::<f32>(&[1.0, 2.0, 3.0]),
-            )
-            .unwrap();
-            let mut inputs = [Value::Array(input)];
-            session.pad_inputs_to_static_bounds(&mut inputs, &input_types).unwrap();
-            let [Value::Array(padded)] = &inputs else { panic!("padding must keep the array input") };
-            let elements = padded.copy_to_host().unwrap().elements::<f32>().unwrap();
-            assert_eq!(elements, vec![1.0, 2.0, 3.0, 0.0], "{limit}");
-        }
     }
 
     #[test]

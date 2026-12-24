@@ -1,28 +1,39 @@
-//! Dense reference for the native NVFP4 products. Follow the parent links directly and round each matrix
+//! Dense reference for the native block-scaled products. Follow the parent links directly and round each matrix
 //! independently along the contracting axis of each product.
 
 use std::error::Error;
 use std::iter::successors;
 
 use ryft::{
-    Array, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, Nvfp4GlobalScaling,
-    ProgramError, Reshape, Typed, bf16,
+    Array, ArrayType, BlockDequantize, BlockQuantize, BlockScaleFormat, BlockScaleRule, ConvertElementType, DataType,
+    Nvfp4GlobalScaling, ProgramError, Reshape, Typed, bf16,
 };
 
-use super::native::{SIZE, WIDTH};
-use super::{GROUPS, HEADS, MEMBERS, TOKENS, check_metrics, parent};
+use super::native::SIZE;
+use super::{GROUPS, HEADS, MEMBERS, Precision, TOKENS, check_metrics, parent};
 
 /// Checks the output and all three gradients using the same rounding points as the native kernels.
-pub(super) fn check(inputs: &[Array], outputs: &[Array]) -> Result<(), Box<dyn Error>> {
-    let tiles = TOKENS / WIDTH;
-    let decode = |input: &Array, heads| {
-        let matrix = input.convert_element_type(DataType::F32)?.reshape([tiles, WIDTH, heads, SIZE])?;
-        orientations(&matrix)
+pub(super) fn check(inputs: &[Array], outputs: &[Array], precision: Precision) -> Result<(), Box<dyn Error>> {
+    let nvfp4 = BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice));
+    let mxfp8 = BlockScaleFormat::mxfp8();
+    let (score_format, format) = match precision {
+        Precision::Nvfp4 => (nvfp4, nvfp4),
+        Precision::Mxfp8 => (mxfp8, mxfp8),
+        Precision::Nvfp4Fp8 => (nvfp4, mxfp8),
+        Precision::Bf16 | Precision::Reconstructed => unreachable!(),
     };
-    let (queries, query_columns) = decode(&inputs[0], HEADS)?;
-    let (keys, key_columns) = decode(&inputs[1], GROUPS)?;
-    let (values, value_columns) = decode(&inputs[2], GROUPS)?;
-    let (cotangents, cotangent_columns) = decode(&inputs[3], HEADS)?;
+
+    // Only the score product contracts the queries and keys along their channels.
+    let width = precision.width();
+    let tiles = TOKENS / width;
+    let decode = |input: &Array, heads, channels| {
+        let matrix = input.convert_element_type(DataType::F32)?.reshape([tiles, width, heads, SIZE])?;
+        orientations(&matrix, channels, format)
+    };
+    let (queries, query_columns) = decode(&inputs[0], HEADS, score_format)?;
+    let (keys, key_columns) = decode(&inputs[1], GROUPS, score_format)?;
+    let (values, value_columns) = decode(&inputs[2], GROUPS, format)?;
+    let (cotangents, cotangent_columns) = decode(&inputs[3], HEADS, format)?;
 
     // Invisible positions stay zero in both orientations.
     let mut probabilities = vec![0f32; TOKENS * HEADS * TOKENS];
@@ -52,10 +63,10 @@ pub(super) fn check(inputs: &[Array], outputs: &[Array]) -> Result<(), Box<dyn E
         }
     }
 
-    // Group keys and queries separately so each outer scale spans one tile.
+    // Group keys and queries separately so each contraction uses its own tile boundaries.
     let decode = |data: &[f32]| {
-        let shape = ArrayType::new_static(DataType::F32, [tiles, WIDTH, HEADS, tiles, WIDTH]);
-        orientations(&Array::from_elements(shape, data)?)
+        let shape = ArrayType::new_static(DataType::F32, [tiles, width, HEADS, tiles, width]);
+        orientations(&Array::from_elements(shape, data)?, format, format)
     };
     let (weights, weight_columns) = decode(&probabilities)?;
     let (derivatives, derivative_columns) = decode(&derivatives)?;
@@ -114,18 +125,22 @@ pub(super) fn check(inputs: &[Array], outputs: &[Array]) -> Result<(), Box<dyn E
 
 /// Decodes the matrix twice in its original order. The last axis holds channels or keys and the second
 /// axis holds the tokens of one tile for products that contract over tokens.
-fn orientations(input: &Array) -> Result<(Vec<f32>, Vec<f32>), ProgramError> {
-    let decode = |axis: i32| {
+fn orientations(
+    input: &Array,
+    rows: BlockScaleFormat,
+    columns: BlockScaleFormat,
+) -> Result<(Vec<f32>, Vec<f32>), ProgramError> {
+    let decode = |axis: i32, format: BlockScaleFormat| {
         let quantized = input.block_quantize_with_options(
-            16,
-            DataType::F4E2M1FN,
-            DataType::F8E4M3FN,
-            BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice),
+            format.block_size(),
+            format.element_type(),
+            format.scale_type(),
+            format.scale_rule(),
             axis,
             None,
             None,
         )?;
         quantized.block_dequantize(axis, DataType::F32)?.elements::<f32>()
     };
-    Ok((decode(-1)?, decode(1)?))
+    Ok((decode(-1, rows)?, decode(1, columns)?))
 }

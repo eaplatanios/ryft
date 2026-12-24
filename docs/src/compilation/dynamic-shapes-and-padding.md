@@ -100,6 +100,22 @@ builder's
 adjust the limit. Lower it to avoid repeated transfers for shapes that recur. Raise it to avoid compiling padding
 programs for shapes that rarely recur.
 
+### Compiling Buckets for Static Shapes
+
+A dynamic dimension limits a function to one device and cannot reach a portable kernel. Call
+[`with_static_shapes`](../api/ryft_xla/compilation/options/struct.InputExtentBucketing.html#method.with_static_shapes)
+on the policy to compile each bucket for the extents at its bounds instead. Ryft still pads the inputs, and calls in one
+bucket still share a version.
+
+The function then sees the bound in place of the runtime extent, as the `padded` dispatcher does. Outputs have the
+shapes that follow from the bound, and nothing distinguishes padding from data. In the example, the mask of ones is
+padded with zeros together with the signal, so its sum is still the length of the signal and `masked_power` returns the
+same results. A function that creates its own mask from the shape of its input would count the padding as data.
+
+Padding follows the last element of the global array. If the bucketed axis is itself split over devices, elements move
+between them, and every bound must be a multiple of the number of parts. For data that belongs to one device each, use
+one axis for the devices and bucket another axis.
+
 ## Declaring a Bounded Dimension
 
 Bucketing creates dimension variables for you. You can also declare one yourself. This program uses a variable named
@@ -140,8 +156,8 @@ is padded to it on every call.
 
 ## Limits
 
-A bucketed or bounded dimension is dynamic inside the compiled function, which limits what the function can compute
-and where it can run:
+Unless a policy selects static shapes, a bucketed or bounded dimension is dynamic inside the compiled function, which
+limits what the function can compute and where it can run:
 
 - **Means over a dynamic dimension.** Change the `bucketed` closure to `|(), (samples, _mask)| Ok(power(samples)?)`. Its
   first call fails while Ryft lowers the function, and the program exits with a `Lowering(UnsupportedOperation { .. })`
@@ -154,10 +170,14 @@ and where it can run:
   so Ryft cannot multiply the samples by the mask. The
   [`every_axis`](../api/ryft_xla/compilation/options/struct.InputExtentBucketing.html#method.every_axis) policy also
   buckets every axis on its own. Group the axes again with one `with_axes` call to restore the shared extent.
-- **One device, array inputs.** Bucketing accepts only array inputs, on a mesh with a single device. A dynamic shape
-  needs the Shardy partitioner to be disabled, and Ryft does not do that implicitly for several devices.
+- **One device.** Bucketing accepts only a mesh with a single device. A dynamic shape needs the Shardy partitioner
+  to be disabled, and Ryft does not do that implicitly for several devices.
+  [Static shapes](#compiling-buckets-for-static-shapes) lift this limit.
 - **Extents computed from data.** Bucketing applies to the extents of inputs that the host sees before the call. An
   extent that the program derives from data inside the function is not bucketed.
+
+Two limits apply to static shapes as well. Bucketing accepts only array inputs, and an input below its bound must have
+all its shards on devices of the calling process.
 
 ## Further Examples
 

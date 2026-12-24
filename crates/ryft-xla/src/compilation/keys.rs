@@ -1708,6 +1708,47 @@ mod tests {
     }
 
     #[test]
+    fn test_dispatch_key_signature_reuses_static_specializations_for_uneven_splits() {
+        // Three elements over two devices have shards with different shapes, which no program can take as an input.
+        // Calls accept them whether the session pads them on the host or on the devices.
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let bucketing = InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo).with_static_shapes();
+        let options = CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(bucketing);
+        for limit in [usize::MAX, 0] {
+            let session = Session::builder()
+                .client(client)
+                .host_padding_byte_limit(limit)
+                .build()
+                .unwrap()
+                .with_device_mesh(mesh.clone());
+            let function: CoreCompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
+                |(), input: CompilationTracer<Session>| {
+                    let context = input.context().clone();
+                    Ok(context.bind(AddOperation::new(), Vec::new(), &[input.clone(), input])?.remove(0))
+                },
+                options.clone(),
+            );
+            let input = |values: &[f32]| {
+                let r#type = ArrayType::new_static(DataType::F32, [values.len()]);
+                let bytes = values_to_bytes(values);
+                Value::Array(
+                    Array::from_host_buffer(&session, r#type, mesh.clone(), Some(split.clone()), bytes).unwrap(),
+                )
+            };
+            let three = function.execute((), input(&[1.0, 2.0, 3.0])).unwrap();
+            assert_eq!(program_array(&three).sharding(), &split, "{limit}");
+            let elements = program_array(&three).copy_to_host().unwrap().elements::<f32>().unwrap();
+            assert_eq!(elements, vec![2.0, 4.0, 6.0, 0.0], "{limit}");
+            let four = function.execute((), input(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+            let elements = program_array(&four).copy_to_host().unwrap().elements::<f32>().unwrap();
+            assert_eq!(elements, vec![2.0, 4.0, 6.0, 8.0], "{limit}");
+            assert_eq!(function.statistics().dispatch_misses, 1, "{limit}");
+        }
+    }
+
+    #[test]
     fn test_dispatch_key_signature_reuses_one_specialization_for_data_derived_extents() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
@@ -2807,16 +2848,18 @@ mod tests {
         assert!(matches!(
             normalize_dispatch_signature(vec![(vector_type.into(), ())], &multi_device_options, bucketing),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "input-extent bucketing with dynamic shapes is unsupported on multi-device meshes because it \
-                              requires disabling the Shardy partitioner; use `InputExtentBucketing::with_static_shapes`",
+                if reason == "input-extent bucketing with dynamic shapes is unsupported on multi-device meshes \
+                              because it requires disabling the Shardy partitioner; use \
+                              `InputExtentBucketing::with_static_shapes`",
         ));
 
         // Multi-device bucketing is rejected before inspecting individual input kinds.
         assert!(matches!(
             normalize_dispatch_signature(vec![(Type::Reference(reference_type), ())], &multi_device_options, bucketing),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "input-extent bucketing with dynamic shapes is unsupported on multi-device meshes because it \
-                              requires disabling the Shardy partitioner; use `InputExtentBucketing::with_static_shapes`",
+                if reason == "input-extent bucketing with dynamic shapes is unsupported on multi-device meshes \
+                              because it requires disabling the Shardy partitioner; use \
+                              `InputExtentBucketing::with_static_shapes`",
         ));
     }
 

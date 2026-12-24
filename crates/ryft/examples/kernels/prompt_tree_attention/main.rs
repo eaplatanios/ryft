@@ -16,19 +16,27 @@
 //! forward pass. The GPU packs and decodes the rows in shared memory. Both passes multiply the same reconstructed
 //! BF16 inputs, accumulate in F32 and keep the output cotangents in BF16.
 //!
-//! Add `--cuda --nvfp4` on a B200 to use native block-scaled tensor core products throughout both passes.
-//! Queries, keys, values and output cotangents are packed along channels and separately along groups of 64
-//! tokens. The kernels compute softmax in F32 and quantize probabilities or score cotangents immediately
-//! before multiplying them. The backward pass treats rounding as the identity and uses the encoding
-//! along each product's contracting axis. To differentiate softmax, it subtracts the probability-weighted
-//! mean of the same packed `dO Vᵀ` products. The two encodings of V can differ, so `dO · O` would give
-//! a different mean.
+//! On a B200, combine `--cuda` with one of these options to use block-scaled tensor core products.
 //!
-//! The host interpreter uses 16 channels per head. Mosaic GPU uses 256 channels with the CUDA 13 PJRT plugin.
-//! Each mode checks every output and gradient by following parent pointers. The BF16 and mixed modes use an
-//! `f64` reference on the original or reconstructed inputs. The NVFP4 reference uses dense F32 arithmetic with
-//! the same quantization axes and BF16 output boundaries. These checks measure implementation error within
-//! each mode. Quantization can change both the output and gradients relative to BF16.
+//! - `--mxfp8` uses E4M3 elements with an E8M0 scale per 32 elements in every product.
+//! - `--nvfp4-fp8` uses NVFP4 for `Q Kᵀ` and its recomputation, and MXFP8 for the remaining products.
+//! - `--nvfp4` uses NVFP4 throughout. Each block of 16 elements has an E4M3 scale chosen by FourOverSix.
+//!
+//! The kernels pack inputs independently along channels and tokens. Token tiles span 32 positions for MXFP8 updates and
+//! 64 for NVFP4. The kernels compute softmax in F32 and quantize probabilities or score cotangents before multiplying
+//! them. The backward pass treats rounding as the identity and uses the encoding along each product's contracting axis.
+//! To differentiate softmax, it subtracts the probability-weighted mean of the same packed `dO Vᵀ` products. The two
+//! encodings of V can differ, so `dO · O` would give a different mean.
+//!
+//! The mask excludes invisible keys from softmax. Packing V along tokens still lets a later token or a sibling in the
+//! same block influence the scale used to round a visible value. Use the BF16 or reconstructed mode when each output
+//! must be independent of all invisible inputs.
+//!
+//! The host interpreter uses 16 channels per head. Mosaic GPU uses 256 channels with the CUDA 13 PJRT plugin. Each
+//! mode checks every output and gradient by following parent pointers. The BF16 and reconstructed modes use an `f64`
+//! reference on the original or reconstructed inputs. The block-scaled reference uses dense F32 arithmetic with the
+//! same quantization axes and BF16 output boundaries. These checks measure implementation error within each mode.
+//! Quantization can change both the output and gradients relative to BF16.
 //!
 //! ```sh
 //! cargo run -p ryft --no-default-features --example kernels_prompt_tree_attention
@@ -36,6 +44,8 @@
 //! cargo test -p ryft --no-default-features --example kernels_prompt_tree_attention
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --mixed
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --mxfp8
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --nvfp4-fp8
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --nvfp4
 //! ```
 
@@ -54,7 +64,7 @@ use self::kernels::{ROWS, WINDOW_TILES, forward, key_gradients, query_gradients,
 #[allow(clippy::too_many_arguments)]
 mod kernels;
 
-// Each packed matrix contributes its elements, block scales and outer factors.
+// Each packed matrix contributes its elements, block scales and, for NVFP4, outer factors.
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "mosaic")]
 mod native;
@@ -79,7 +89,24 @@ const HEADS: usize = GROUPS * MEMBERS;
 enum Precision {
     Bf16,
     Reconstructed,
+    Mxfp8,
+    Nvfp4Fp8,
     Nvfp4,
+}
+
+impl Precision {
+    /// Whether the products consume block scales directly on the tensor cores.
+    fn is_native(self) -> bool {
+        matches!(self, Self::Mxfp8 | Self::Nvfp4Fp8 | Self::Nvfp4)
+    }
+
+    /// Width of one token tile for the output and value gradient.
+    fn width(self) -> usize {
+        match self {
+            Self::Mxfp8 | Self::Nvfp4Fp8 => 32,
+            Self::Bf16 | Self::Reconstructed | Self::Nvfp4 => 64,
+        }
+    }
 }
 
 /// Returns the previous token on the same path, including the jump back to the shared prefix at token 99.
@@ -91,12 +118,12 @@ fn parent(token: usize) -> Option<usize> {
     }
 }
 
-/// Builds a list of visible tiles per output tile. The BF16 pipeline uses one byte per index in windows of
-/// 256 tiles. The NVFP4 kernels visit all tiles in a single loop using absolute indices.
+/// Builds a list of visible tiles per output tile. The BF16 pipeline uses one byte per index in windows of 256 tiles.
+/// The block-scaled kernels visit all tiles in a single loop using absolute indices.
 fn visits(ends: &[u32], width: usize, query_major: bool, precision: Precision) -> Result<[Array; 2], Box<dyn Error>> {
     let rows = ends.len() / ROWS;
     let columns = ends.len() / width;
-    let capacity = if precision == Precision::Nvfp4 { columns } else { WINDOW_TILES };
+    let capacity = if precision.is_native() { columns } else { WINDOW_TILES };
     let windows = columns.div_ceil(capacity);
     let mut slots = vec![0u32; rows * windows * capacity];
     let mut counts = vec![0u32; rows * windows];
@@ -118,7 +145,7 @@ fn visits(ends: &[u32], width: usize, query_major: bool, precision: Precision) -
     }
 
     let tiles = Array::matrix(rows, windows * capacity, slots)?;
-    let tiles = if precision == Precision::Nvfp4 { tiles } else { tiles.convert_element_type(DataType::U8)? };
+    let tiles = if precision.is_native() { tiles } else { tiles.convert_element_type(DataType::U8)? };
     Ok([tiles, Array::matrix(rows, windows, counts)?])
 }
 
@@ -133,8 +160,8 @@ fn matrix<const SIZE: usize>(heads: usize, mut state: u32) -> Result<Array, Box<
     Ok(Array::from_elements(ArrayType::new_static(DataType::BF16, [TOKENS, heads, SIZE]), &data)?)
 }
 
-/// Computes subtree ends from leaves to roots. The BF16 query and key gradients use narrower visits to fit
-/// both score tiles. All NVFP4 kernels visit 64 tokens at a time, so they share one table per direction.
+/// Computes subtree ends from leaves to roots. The BF16 query and key gradients use narrower visits to fit both score
+/// tiles. The block-scaled kernels share one table per direction across all four outputs.
 fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dyn Error>> {
     let mut ends = (1..=TOKENS as u32).collect::<Vec<_>>();
     for token in (0..TOKENS).rev() {
@@ -150,12 +177,12 @@ fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dy
         matrix::<SIZE>(HEADS, 4)?,
         Array::vector(ends.clone())?,
     ];
-    inputs.extend(visits(&ends, 64, true, precision)?);
-    if precision != Precision::Nvfp4 {
+    inputs.extend(visits(&ends, precision.width(), true, precision)?);
+    if !precision.is_native() {
         inputs.extend(visits(&ends, 32, true, precision)?);
         inputs.extend(visits(&ends, 32, false, precision)?);
     }
-    inputs.extend(visits(&ends, 64, false, precision)?);
+    inputs.extend(visits(&ends, precision.width(), false, precision)?);
     Ok(inputs)
 }
 
@@ -360,13 +387,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut precision = Precision::Bf16;
     let mut cuda = false;
     for option in std::env::args().skip(1) {
-        match option.as_str() {
-            "--cuda" => cuda = true,
-            "--mixed" if precision == Precision::Bf16 => precision = Precision::Reconstructed,
-            "--nvfp4" if precision == Precision::Bf16 => precision = Precision::Nvfp4,
-            "--mixed" | "--nvfp4" => return Err("choose at most one precision option".into()),
-            _ => return Err("expected `--cuda`, `--mixed` or `--nvfp4`".into()),
+        if option == "--cuda" {
+            cuda = true;
+            continue;
         }
+
+        let selected = match option.as_str() {
+            "--mixed" => Precision::Reconstructed,
+            "--mxfp8" => Precision::Mxfp8,
+            "--nvfp4-fp8" => Precision::Nvfp4Fp8,
+            "--nvfp4" => Precision::Nvfp4,
+            _ => return Err("expected `--cuda`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` or `--nvfp4`".into()),
+        };
+        if precision != Precision::Bf16 {
+            return Err("choose at most one precision option".into());
+        }
+
+        precision = selected;
     }
 
     if cuda {
@@ -377,8 +414,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("use --features mosaic,cuda-13 for the B200 example".into());
     }
 
-    if precision == Precision::Nvfp4 {
-        return Err("native NVFP4 products require `--cuda`".into());
+    if precision.is_native() {
+        return Err("native block-scaled products require `--cuda`".into());
     }
 
     let mut inputs = example::<16>(precision)?;
@@ -432,7 +469,7 @@ mod cuda {
 
         // Four warps compute one row per lane. Two more issue the copies and tensor core operations.
         let target = Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?;
-        let stages = if precision == Precision::Nvfp4 { 2 } else { 3 };
+        let stages = if precision.is_native() { 2 } else { 3 };
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
             Compiler,
             target,
@@ -456,8 +493,8 @@ mod cuda {
                     }
                 }
 
-                let outputs = if precision == Precision::Nvfp4 {
-                    super::native::attention(&inputs)?
+                let outputs = if precision.is_native() {
+                    super::native::attention(&inputs, precision)?
                 } else {
                     attention::<256, _>(&inputs)?
                 };
@@ -475,8 +512,8 @@ mod cuda {
             host.push(output.as_array().ok_or("expected an array output")?.copy_to_host()?);
         }
 
-        if precision == Precision::Nvfp4 {
-            return super::reference::check(&inputs, &host);
+        if precision.is_native() {
+            return super::reference::check(&inputs, &host, precision);
         }
         if precision == Precision::Reconstructed {
             reconstruct(&mut inputs)?;
@@ -508,9 +545,10 @@ mod tests {
         assert_eq!(&tiles.elements::<u8>()?[255..260], &[255, 0, 1, 2, 3]);
 
         // Absolute indices retain the high bits when a single traversal crosses a window boundary.
-        let [tiles, counts] = visits(&ends, 32, true, Precision::Nvfp4)?;
+        let precision = Precision::Mxfp8;
+        let [tiles, counts] = visits(&ends, precision.width(), true, precision)?;
         assert_eq!(counts.elements::<u32>()?[last], 5);
-        let start = last * (tokens / 32);
+        let start = last * (tokens / precision.width());
         assert_eq!(&tiles.elements::<u32>()?[start..start + 5], &[0, 256, 257, 258, 259]);
         Ok(())
     }
