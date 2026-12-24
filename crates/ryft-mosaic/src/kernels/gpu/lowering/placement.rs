@@ -2156,6 +2156,7 @@ mod tests {
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, double_projection_definition, integer_constant, loop_id, producer,
+        scaled_projection_definition,
     };
     use crate::kernels::gpu::quantization::{mxfp8_quantize, nvfp4_quantize};
     use crate::kernels::gpu::tests::{named_operations, operations, projection_definition};
@@ -2679,87 +2680,20 @@ mod tests {
 
     #[test]
     fn test_matrix_plan_pair_block_scaled() {
-        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
-        fn project(
-            #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
-            #[input(data_type = F8E8M0FNU, rank = 2)] left_scales: &Array,
-            #[input(data_type = F8E4M3FN, rank = 2)] right: &Array,
-            #[input(data_type = F8E8M0FNU, rank = 2)] right_scales: &Array,
-            #[input(data_type = F8E4M3FN, rank = 2)] values: &Array,
-            #[input(data_type = F8E8M0FNU, rank = 2)] value_scales: &Array,
-            #[output(data_type = F32, shape = [128, 256])] output: &mut Array,
-        ) {
-            let matrix = left.load();
-            let scales = left_scales.load();
-            let rows = right.tiles([32, 32]).pad(0);
-            let blocks = right_scales.tiles([32, 1]).pad(1);
-            let weights = values.tiles([256, 32]).pad(0);
-            let factors = value_scales.tiles([256, 1]).pad(1);
-
-            let mut total = zeros::<f32>([128, 256]);
-            for index in 0..3 {
-                let tile = rows.load([index, 0]).transpose([1, 0]);
-                let projection = tmem_scaled_matmul(matrix, tile, scales, blocks.load([index, 0]));
-                let (elements, encoded) = mxfp8_quantize(projection);
-                let cells = weights.load([index, 0]).reshape([32, 2, 8, 16]);
-                let weight = cells.transpose([0, 2, 1, 3]).reshape([256, 32]).transpose([1, 0]);
-                total += tmem_scaled_matmul(elements, weight, encoded, factors.load([index, 0]));
-            }
-            output.store(total);
-        }
-
-        let definition = project::definition(
-            &ArrayType::new_static(DataType::F8E4M3FN, [128, 32]),
-            &ArrayType::new_static(DataType::F8E8M0FNU, [128, 1]),
-            &ArrayType::new_static(DataType::F8E4M3FN, [96, 32]),
-            &ArrayType::new_static(DataType::F8E8M0FNU, [96, 1]),
-            &ArrayType::new_static(DataType::F8E4M3FN, [768, 32]),
-            &ArrayType::new_static(DataType::F8E8M0FNU, [768, 1]),
-        )
-        .unwrap();
+        let definition = scaled_projection_definition();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
-        assert!(plan.pairs_products());
+        let pair = plan.matrix.pair(&kernel, loop_id(&definition)).unwrap();
+        assert_eq!(pair.invariant(), 320);
+        assert_eq!(pair.invariant_columns(), 128);
 
-        // The first product packs ordinary rows. Only the second can address the cells in its copy slot.
-        assert_eq!(plan.matrix.shared_tiles.len(), 1);
-        let layout = plan.matrix.shared_tiles.values().next().unwrap();
+        // Only the update can address the native cells in its copy slot.
+        assert!(plan.matrix.product_tile(pair.first().unwrap()).is_none());
+        let layout = plan.matrix.product_tile(pair.update().unwrap()).unwrap();
         assert_eq!(layout.descriptor(), (1 << 46) | (16 << 32) | (8 << 16));
-
-        // The complete pipeline fits in 40 KiB only if it avoids repacking the 8 KiB matrix in each slot.
-        assert!(plan.shared_memory.bytes <= 40 * 1024);
-
-        // Each lane encodes one row in pairs before the update reads it.
-        let context = Context::new();
-        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
-        let conversions = operations(&module)
-            .into_iter()
-            .filter(|operation| {
-                operation.name().as_str() == Ok("llvm.call_intrinsic")
-                    && operation.string_attribute("intrin").unwrap().string().as_str()
-                        == Ok("llvm.nvvm.ff.to.e4m3x2.rn")
-            })
-            .map(|operation| integer_constant(operation.operand_value(2).unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(conversions, [0; 16]);
-        assert_serializes(&module);
-
-        // If the second slot cannot fit, the ordinary plan must remain available.
-        let mut fallback = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
-        assert!(!fallback.plan_product_pipeline(&kernel, 2, plan.shared_memory.bytes - 1).unwrap());
-        assert!(!fallback.pairs_products());
-        assert_eq!(
-            fallback.product_fallback.map(|(_, reason)| reason),
-            Some("the complete copy ring exceeds the shared memory budget"),
-        );
     }
 
     #[test]

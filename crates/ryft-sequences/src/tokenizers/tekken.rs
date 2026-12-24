@@ -9,7 +9,9 @@ use aho_corasick::AhoCorasick;
 use fancy_regex::Regex;
 use serde_json::{Value, from_str};
 
-use crate::tokenizers::byte_pair_encoding::{Merge, apply_merges, literal_token_matcher, push_complete_utf8};
+use crate::tokenizers::byte_pair_encoding::{
+    Merge, OriginCursor, TokenOrigins, apply_merges, literal_token_matcher, push_complete_utf8,
+};
 use crate::tokenizers::{SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenId, Tokenizer, TokenizerError};
 
 // TODO(eaplatanios): Review this module.
@@ -275,29 +277,75 @@ impl TekkenTokenizer {
         })
     }
 
+    /// Encodes `text`. If `origins` is present, also appends the origin of each token to it.
+    fn encode_text(
+        &self,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+        mut origins: Option<&mut TokenOrigins>,
+    ) -> Result<Vec<TokenId>, TokenizerError> {
+        let mut tokens = Vec::new();
+        let mut start = 0;
+        if special_tokens == SpecialTokenEncoding::Parse
+            && let Some(matcher) = &self.special_token_matcher
+        {
+            for found in matcher.find_iter(text) {
+                self.encode_segment(&text[start..found.start()], start, &mut tokens, origins.as_deref_mut())?;
+
+                // The matcher uses the order of `special_tokens`, which is indexed by token identifier.
+                tokens.push(found.pattern().as_usize());
+
+                if let Some(origins) = origins.as_deref_mut() {
+                    origins.push(Some(found.range()));
+                }
+
+                start = found.end();
+            }
+        }
+
+        self.encode_segment(&text[start..], start, &mut tokens, origins)?;
+
+        Ok(tokens)
+    }
+
     /// Appends the ordinary tokens of `segment`, a span of text that contains no parsed special tokens, to `tokens`.
-    fn encode_segment(&self, segment: &str, tokens: &mut Vec<TokenId>) -> Result<(), TokenizerError> {
+    /// The segment starts at byte `offset` of the original text, which determines the optional `origins`.
+    fn encode_segment(
+        &self,
+        segment: &str,
+        offset: usize,
+        tokens: &mut Vec<TokenId>,
+        mut origins: Option<&mut TokenOrigins>,
+    ) -> Result<(), TokenizerError> {
         let special_token_count = self.special_tokens.len();
         for found in self.pattern.find_iter(segment) {
-            let piece = found
-                .map_err(|error| TokenizerError::Encoding {
-                    message: format!("the `config.pattern` regular expression failed: {error}"),
-                })?
-                .as_str()
-                .as_bytes();
+            let found = found.map_err(|error| TokenizerError::Encoding {
+                message: format!("the `config.pattern` regular expression failed: {error}"),
+            })?;
+            let piece = found.as_str();
 
             // An empty match has no bytes to merge.
             if piece.is_empty() {
                 continue;
             }
 
-            if let Some(&id) = self.token_ids.get(piece) {
+            let start = tokens.len();
+            if let Some(&id) = self.token_ids.get(piece.as_bytes()) {
                 tokens.push(id);
-                continue;
+            } else {
+                let symbols = piece.bytes().map(|byte| special_token_count + TokenId::from(byte)).collect();
+                apply_merges(&self.merges, symbols, tokens);
             }
 
-            let symbols = piece.iter().map(|&byte| special_token_count + TokenId::from(byte)).collect();
-            apply_merges(&self.merges, symbols, tokens);
+            if let Some(origins) = origins.as_deref_mut() {
+                let spellings = tokens[start..].iter().map(|id| self.tokens[id - special_token_count].as_slice());
+                let mut cursor = OriginCursor::new(piece, offset + found.start(), spellings, origins);
+                for (position, byte) in piece.bytes().enumerate() {
+                    cursor.advance(&[byte], position..position + 1)?;
+                }
+
+                cursor.finish()?;
+            }
         }
 
         Ok(())
@@ -312,21 +360,7 @@ impl Tokenizer for TekkenTokenizer {
         text: &str,
         special_tokens: SpecialTokenEncoding,
     ) -> Result<Vec<TokenId>, TokenizerError> {
-        let mut tokens = Vec::new();
-        let mut start = 0;
-        if special_tokens == SpecialTokenEncoding::Parse
-            && let Some(matcher) = &self.special_token_matcher
-        {
-            for found in matcher.find_iter(text) {
-                self.encode_segment(&text[start..found.start()], &mut tokens)?;
-                // The matcher uses the order of `special_tokens`, which is indexed by token identifier.
-                tokens.push(found.pattern().as_usize());
-                start = found.end();
-            }
-        }
-
-        self.encode_segment(&text[start..], &mut tokens)?;
-        Ok(tokens)
+        self.encode_text(text, special_tokens, None)
     }
 
     fn decoder(&self, special_tokens: SpecialTokenDecoding) -> TekkenTokenDecoder<'_> {
@@ -467,6 +501,7 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use std::fs::write;
+    use std::ops::Range;
 
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -532,6 +567,20 @@ mod tests {
         let mut definition = definition();
         modify(&mut definition);
         TekkenTokenizer::from_json(&definition.to_string())
+    }
+
+    /// Returns the tokens of `text` with their origins. Checks that recording origins does not change the tokens.
+    fn encode_with_origins(
+        tokenizer: &TekkenTokenizer,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+    ) -> Vec<(TokenId, Option<Range<usize>>)> {
+        let mut origins = Vec::new();
+        let tokens = tokenizer.encode_text(text, special_tokens, Some(&mut origins)).unwrap();
+        assert_eq!(tokenizer.encode_fragment(text, special_tokens), Ok(tokens.clone()));
+        assert_eq!(tokenizer.encode_sequence(text, special_tokens), Ok(tokens.clone()));
+        assert_eq!(tokens.len(), origins.len());
+        tokens.into_iter().zip(origins).collect()
     }
 
     #[test]
@@ -731,6 +780,68 @@ mod tests {
             Err(TokenizerError::Io { path: error_path, message })
                 if error_path == path.display().to_string() && message == error.to_string(),
         ));
+    }
+
+    #[test]
+    fn test_tekken_tokenizer_encode_text_origins() {
+        let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(encode_with_origins(&tokenizer, "", SpecialTokenEncoding::Literal), vec![]);
+
+        // A direct match covers its entire piece. The byte tokens of `è` start and end inside the character.
+        assert_eq!(encode_with_origins(&tokenizer, "é", SpecialTokenEncoding::Literal), vec![(265, Some(0..2))]);
+        assert_eq!(
+            encode_with_origins(&tokenizer, "è", SpecialTokenEncoding::Literal),
+            vec![(201, Some(0..1)), (174, Some(1..2))],
+        );
+
+        // A merged token covers the bytes of its symbols, and a repeated piece keeps its own position.
+        assert_eq!(
+            encode_with_origins(&tokenizer, "abc abab abab", SpecialTokenEncoding::Literal),
+            vec![
+                (103, Some(0..1)),
+                (262, Some(1..3)),
+                (264, Some(3..6)),
+                (263, Some(6..8)),
+                (264, Some(8..11)),
+                (263, Some(11..13)),
+            ],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "12345", SpecialTokenEncoding::Literal),
+            vec![(266, Some(0..2)), (268, Some(2..5))],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "a  b", SpecialTokenEncoding::Literal),
+            vec![(103, Some(0..1)), (38, Some(1..2)), (38, Some(2..3)), (104, Some(3..4))],
+        );
+    }
+
+    #[test]
+    fn test_tekken_tokenizer_encode_text_origins_special_tokens() {
+        let tokenizer = TekkenTokenizer::from_json(&definition().to_string()).unwrap();
+        assert_eq!(
+            encode_with_origins(&tokenizer, "<s>é<SPECIAL_5>ab</s>", SpecialTokenEncoding::Parse),
+            vec![(1, Some(0..3)), (265, Some(3..5)), (5, Some(5..16)), (263, Some(16..18)), (2, Some(18..22))],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "<s>a", SpecialTokenEncoding::Literal),
+            vec![(66, Some(0..1)), (121, Some(1..2)), (68, Some(2..3)), (103, Some(3..4))],
+        );
+    }
+
+    #[test]
+    fn test_tekken_tokenizer_encode_text_origins_unmatched_text() {
+        // The pattern drops the dashes and also has empty matches next to them.
+        let tokenizer = modified_tokenizer(|definition| definition["config"]["pattern"] = json!("[a-z]*")).unwrap();
+        assert_eq!(encode_with_origins(&tokenizer, "--", SpecialTokenEncoding::Literal), vec![]);
+        assert_eq!(
+            encode_with_origins(&tokenizer, "--ab-bc-", SpecialTokenEncoding::Literal),
+            vec![(263, Some(2..4)), (262, Some(5..7))],
+        );
+        assert_eq!(
+            encode_with_origins(&tokenizer, "-<s>-ab", SpecialTokenEncoding::Parse),
+            vec![(1, Some(1..4)), (263, Some(5..7))],
+        );
     }
 
     #[test]

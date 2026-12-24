@@ -2398,7 +2398,8 @@ mod tests {
     };
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
-    use crate::kernels::gpu::authoring::tmem_matmul;
+    use crate::kernels::gpu::authoring::{tmem_matmul, tmem_scaled_matmul};
+    use crate::kernels::gpu::quantization::mxfp8_quantize;
     use crate::kernels::gpu::tests::{copy_definition, named_operations, operations};
 
     use super::*;
@@ -2470,8 +2471,50 @@ mod tests {
         .unwrap()
     }
 
+    /// Projects ordinary rows and accumulates a second product from native cells using the encoded projection.
+    pub(super) fn scaled_projection_definition() -> KernelDefinition<GpuOperation> {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn project(
+            #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] left_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] right_scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] values: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] value_scales: &Array,
+            #[output(data_type = F32, shape = [128, 256])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let scales = left_scales.load();
+            let rows = right.tiles([32, 32]).pad(0);
+            let blocks = right_scales.tiles([32, 1]).pad(1);
+            let weights = values.tiles([256, 32]).pad(0);
+            let factors = value_scales.tiles([256, 1]).pad(1);
+
+            let mut total = zeros::<f32>([128, 256]);
+            for index in 0..3 {
+                let tile = rows.load([index, 0]).transpose([1, 0]);
+                let projection = tmem_scaled_matmul(matrix, tile, scales, blocks.load([index, 0]));
+                let (elements, encoded) = mxfp8_quantize(projection);
+                let cells = weights.load([index, 0]).reshape([32, 2, 8, 16]);
+                let weight = cells.transpose([0, 2, 1, 3]).reshape([256, 32]).transpose([1, 0]);
+                total += tmem_scaled_matmul(elements, weight, encoded, factors.load([index, 0]));
+            }
+            output.store(total);
+        }
+
+        project::definition(
+            &ArrayType::new_static(DataType::F8E4M3FN, [128, 32]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [128, 1]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [96, 32]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [96, 1]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [768, 32]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [768, 1]),
+        )
+        .unwrap()
+    }
+
     /// Returns the only loop in a test kernel.
-    pub(super) fn loop_id(definition: &KernelDefinition) -> InstructionId {
+    pub(super) fn loop_id<Extension: KernelExtension>(definition: &KernelDefinition<Extension>) -> InstructionId {
         let entry = definition.body().entry_region_ref();
         let (id, _) = entry
             .instructions_in_closure()

@@ -1737,7 +1737,7 @@ mod tests {
             let source = ArrayType::new_static(DataType::F32, [3, 32]);
             let parameter = KernelParameter::whole_array(source, KernelParameterAccess::ReadOnly).unwrap();
             let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
-            let definition = KernelDefinition::trace(call, |(references, _)| {
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 context.for_loop(0..3, None, references.clone(), |index, state| {
                     let body = index.context();
@@ -1778,7 +1778,7 @@ mod tests {
             .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
             .collect();
             let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
-            let definition = KernelDefinition::trace(call, |(references, _)| {
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 context.for_loop(0..2, None, references.clone(), |index, state| {
                     let body = index.context();
@@ -1815,7 +1815,7 @@ mod tests {
                 KernelParameter::whole_array(output, KernelParameterAccess::ReadWrite).unwrap(),
             ];
             let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
-            let definition = KernelDefinition::trace(call, |(references, _)| {
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 context.for_loop(0..2, None, references.clone(), |index, state| {
                     let body = index.context();

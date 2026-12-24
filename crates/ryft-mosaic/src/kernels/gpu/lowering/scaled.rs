@@ -377,3 +377,102 @@ fn scale_barriers(update: bool) -> Range<usize> {
     let first = ProductBarrier::count(2);
     first..first + 1 + usize::from(update)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use pretty_assertions::assert_eq;
+
+    use ryft_kernels::KernelSchedule;
+    use ryft_mlir::{Context, Operation};
+
+    use crate::kernels::gpu::lowering::Plan;
+    use crate::kernels::gpu::lowering::pipeline::{capture_starts, plan_product_loop};
+    use crate::kernels::gpu::lowering::tests::{
+        assert_serializes, integer_constant, loop_id, scaled_projection_definition,
+    };
+    use crate::kernels::gpu::tests::operations;
+    use crate::kernels::gpu::{Compiler, Mma, Options, Target};
+
+    use super::*;
+
+    #[test]
+    fn test_scaled_products_new() {
+        let definition = scaled_projection_definition();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert!(plan.pairs_products());
+
+        let id = loop_id(&definition);
+        let pair = plan.matrix.pair(&kernel, id).unwrap();
+        let entry = definition.body().entry_region_ref();
+        let starts = capture_starts(entry, None);
+        let copies = plan_product_loop(&kernel, id, 2, &starts).unwrap();
+        let scaled = ScaledProducts::new(&kernel, id, pair, &copies, &plan.matrix).unwrap();
+
+        // Only the invariant matrix and its scales replace reads and loop captures.
+        assert_eq!(scaled.reads().collect::<Vec<_>>(), [0, 1]);
+        let inputs = entry.instructions()[id.index()].inputs();
+        let captures = (0..inputs.len()).filter(|&position| scaled.captures(position)).map(|position| inputs[position]);
+        let reads = scaled.reads().map(|read| entry.instructions()[read].outputs()[0]);
+        assert_eq!(captures.collect::<Vec<_>>(), reads.collect::<Vec<_>>());
+
+        // The update reads its 8 KiB matrix from the copy slot. Only its scales need separate storage.
+        let update = scaled.update.as_ref().unwrap();
+        assert_eq!(update.right.data, update.source[0]);
+        assert_eq!(scaled.stride, 32 * 32 + 128 * 32 + (128 + 256 + 128) * 4);
+        assert_eq!(scaled.barriers(), 9..11);
+        assert!(plan.shared_memory.bytes <= 40 * 1024);
+
+        // A third copy slot would allow a packed slot to be overwritten before its previous use finishes.
+        let copies = plan_product_loop(&kernel, id, 3, &starts).unwrap();
+        assert!(ScaledProducts::new(&kernel, id, pair, &copies, &plan.matrix).is_none());
+
+        // If the second slot cannot fit, the ordinary plan must remain available.
+        let mut fallback = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
+        assert!(!fallback.plan_product_pipeline(&kernel, 2, plan.shared_memory.bytes - 1).unwrap());
+        assert!(!fallback.pairs_products());
+        assert_eq!(
+            fallback.product_fallback.map(|(_, reason)| reason),
+            Some("the complete copy ring exceeds the shared memory budget"),
+        );
+    }
+
+    #[test]
+    fn test_lowering_encode_product_row() {
+        let definition = scaled_projection_definition();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+
+        // Each lane encodes one row in pairs before the update reads it.
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let conversions = operations(&module)
+            .into_iter()
+            .filter(|operation| {
+                operation.name().as_str() == Ok("llvm.call_intrinsic")
+                    && operation.string_attribute("intrin").unwrap().string().as_str()
+                        == Ok("llvm.nvvm.ff.to.e4m3x2.rn")
+            })
+            .map(|operation| integer_constant(operation.operand_value(2).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(conversions, [0; 16]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_scale_barriers() {
+        assert_eq!(scale_barriers(false), 9..10);
+    }
+}

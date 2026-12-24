@@ -214,3 +214,121 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use ryft_mlir::dialects::{builtin, func};
+    use ryft_mlir::{Context, Module, Operation, OperationRef, Type, Value, VectorTypeDimension};
+
+    use crate::kernels::gpu::lowering::tests::{integer_constant, lowering, producer};
+    use crate::kernels::gpu::tests::named_operations;
+
+    use super::*;
+
+    /// Fold the addresses for thread 36. It owns row 36 during computation and lane 4 during warp packing.
+    fn packing_module<'c, 't>(
+        context: &'c Context<'t>,
+        pack: impl FnOnce(&Lowering<'c, 't>, &mut DetachedBlock<'c, 't>),
+    ) -> Module<'c, 't> {
+        let location = context.unknown_location();
+        let mut block = context.block_with_no_arguments();
+        let thread = context.integer_attribute(context.index_type(), 36);
+        let thread = append(&mut block, arith::constant(thread, location).unwrap()).unwrap();
+        let lowering = lowering(context, thread, thread);
+        pack(&lowering, &mut block);
+
+        block.append_operation(func::r#return(&[] as &[KernelValue], location).unwrap()).unwrap();
+        let module = context.module(location).unwrap();
+        let function = func::func("pack", Default::default(), block.try_into().unwrap(), location).unwrap();
+        module.body().unwrap().append_operation(function).unwrap();
+        let mut manager = context.pass_manager().unwrap();
+        manager.add_pass(builtin::create_transforms_canonicalizer_pass().unwrap());
+        assert!(manager.run(&module.as_operation().unwrap()).is_success());
+        module
+    }
+
+    fn store_address(store: OperationRef<'_, '_, '_>) -> i64 {
+        let pointer = producer(store.operand_value(1).unwrap());
+        integer_constant(pointer.operand_value(0).unwrap())
+    }
+
+    #[test]
+    fn test_lowering_store_scaled_row() {
+        let context = Context::new();
+        let module = packing_module(&context, |lowering, block| {
+            let pairs = context
+                .vector_type(context.signless_integer_type(16), &[VectorTypeDimension::Fixed(32)], lowering.location)
+                .unwrap();
+            let codes = append(block, llvm::undef(pairs, lowering.location).unwrap()).unwrap();
+            let scale = lowering.integer(block, 32, 0x807f).unwrap();
+            let data = lowering.integer(block, 32, 0).unwrap();
+            let scales = lowering.integer(block, 32, 8192).unwrap();
+            lowering.store_scaled_row(block, codes, scale, data, scales, 64).unwrap();
+        });
+
+        // Both 32-byte chunks swap their sectors. The scale word follows row 4 in the second quarter.
+        let stores = named_operations(&module, "llvm.store");
+        assert_eq!(stores.map(store_address), [2192, 2176, 2448, 2432, 8192 + 68]);
+        assert_eq!(integer_constant(stores[4].operand_value(0).unwrap()), 0x807f);
+    }
+
+    #[test]
+    fn test_lowering_pack_scaled() {
+        let context = Context::new();
+        let module = packing_module(&context, |lowering, block| {
+            let data = Source::Shared(lowering.integer(block, 32, 0).unwrap());
+            let scales = Source::Shared(lowering.integer(block, 32, 2048).unwrap());
+            let destination = lowering.integer(block, 32, 4096).unwrap();
+            lowering.pack_scaled(block, [data, scales], (None, destination), 32, 64, false).unwrap();
+        });
+
+        // Native cells stay in the copy slot. Read exactly two scale bytes and zero the other three quarters.
+        let [load] = named_operations(&module, "llvm.load");
+        assert_eq!(load.result_type(0).unwrap(), context.signless_integer_type(16).as_ref());
+        let stores = named_operations(&module, "llvm.store");
+        assert_eq!(stores.map(store_address), [4096 + 64, 4096 + 68, 4096 + 72, 4096 + 76]);
+        let word = producer(stores[0].operand_value(0).unwrap());
+        assert_eq!(word.name().as_str(), Ok("arith.extui"));
+        assert_eq!(word.operand_value(0).unwrap(), load.result(0).unwrap().as_ref());
+        assert_eq!(
+            stores[1..]
+                .iter()
+                .map(|store| integer_constant(store.operand_value(0).unwrap()))
+                .collect::<Vec<_>>(),
+            [0; 3]
+        );
+    }
+
+    #[test]
+    fn test_lowering_pack_scaled_nvfp4() {
+        let context = Context::new();
+        let module = packing_module(&context, |lowering, block| {
+            let data = Source::Shared(lowering.integer(block, 32, 0).unwrap());
+            let scales = Source::Shared(lowering.integer(block, 32, 1024).unwrap());
+            let destination = lowering.integer(block, 32, 2048).unwrap();
+            let factors = lowering.integer(block, 32, 3072).unwrap();
+            lowering.pack_scaled(block, [data, scales], (Some(destination), factors), 32, 32, true).unwrap();
+        });
+
+        // Move each scale sign to the nibbles of two adjacent words, keeping only the magnitude in the scale tile.
+        let [data, scales] = named_operations(&module, "llvm.load");
+        let [scale, first, second, _, _, _] = named_operations(&module, "llvm.store");
+        let magnitude = producer(scale.operand_value(0).unwrap());
+        assert_eq!(magnitude.name().as_str(), Ok("arith.andi"));
+        assert_eq!(magnitude.operand_value(0).unwrap(), scales.result(0).unwrap().as_ref());
+        assert_eq!(integer_constant(magnitude.operand_value(1).unwrap()), 0x7f7f7f7f);
+
+        let [fold] = named_operations(&module, "arith.xori");
+        assert_eq!(fold.operand_value(0).unwrap(), data.result(0).unwrap().as_ref());
+        for sector in [first, second] {
+            let shuffle = producer(sector.operand_value(0).unwrap());
+            assert_eq!(shuffle.operand_value(0).unwrap(), fold.result(0).unwrap().as_ref());
+        }
+        let shifts = named_operations(&module, "arith.shrui");
+        assert_eq!(shifts.map(|shift| integer_constant(shift.operand_value(1).unwrap())), [7, 15, 23, 31]);
+        let masks = named_operations(&module, "arith.muli");
+        assert_eq!(masks.map(|mask| integer_constant(mask.operand_value(1).unwrap()) as u32), [0x88888888; 4]);
+    }
+}
