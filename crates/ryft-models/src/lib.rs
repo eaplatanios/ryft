@@ -50,6 +50,9 @@
 //! a transformation to differentiate or compile the same [layers] and [scoring] functions. Keep a cache, such as a
 //! [`KeyValueCache`], with the weights that produced it. After an optimizer update, recompute the prefix before
 //! resuming generation.
+//!
+//! Enable the `mosaic` feature to use Mosaic GPU kernels for [grouped `NVFP4` expert
+//! projections](Nvfp4ExpertProjector::with_grouped_kernel) on XLA.
 
 mod attention;
 pub mod cache;
@@ -64,12 +67,16 @@ mod parameters;
 pub mod scoring;
 pub mod sequences;
 
+#[cfg(feature = "mosaic")]
+mod mosaic;
+
 pub use attention::DecoderOperations;
 pub use cache::{KeyValueCache, KeyValueCacheLayout};
 pub use errors::{ConfigurationError, Error};
 pub use experts::{
     BlockScaledBackwardPrecision, BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections,
-    ExpertProjection, ExpertProjector, FloatingExpertProjector, Nvfp4ExpertProjector, QuantizedExpertProjector,
+    ExpertProjection, ExpertProjector, FloatingExpertProjector, Nvfp4ExpertKernel, Nvfp4ExpertProjector,
+    QuantizedExpertProjector,
 };
 pub use gemma::{
     Gemma4Cache, Gemma4Configuration, Gemma4Decoder, Gemma4Importer, Gemma4Model, Gemma4Variant, export_gemma_4_decoder,
@@ -87,6 +94,9 @@ pub use muse::{
     MuseGlimmer1_5Model, export_muse_glimmer_1_5_decoder,
 };
 pub use sequences::{DecoderInputs, Targets};
+
+#[cfg(feature = "mosaic")]
+pub use mosaic::MosaicNvfp4ExpertKernel;
 
 // TODO(eaplatanios): Review this module.
 

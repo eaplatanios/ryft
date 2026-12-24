@@ -327,6 +327,20 @@ while computing those means. A second independent projection can supply values o
 Its invariant matrix occupies shared memory for the duration of the loop chain. Consecutive loops can share the sum if
 each passes it and its row state directly to the next.
 
+For a right-hand side loaded from a two-dimensional `BF16` or `F16` array, the product pipeline can read a strided
+window directly. TMA groups 64 adjacent columns in shared memory. A product can read the tile in either orientation,
+so a second product can use its transpose without another copy. The source must be a complete read-only parameter.
+The window must start on a multiple of eight rows and 64 columns, with extents that are multiples of the same sizes.
+Incompatible strides, shared storage limits or other consumers can prevent this schedule. `Options::with_tma` controls
+explicit asynchronous copies independently.
+
+With two stages, a block-scaled loop can also keep invariant scales in tensor memory, alternate projection buffers
+and encode rows directly for an `MXFP8` update. Use `total = total * factor + tmem_scaled_matmul(...)` to rescale an
+exclusive `F32` carry by one factor per row. The projection may use either `MXFP8` or `NVFP4`. The update must consume
+both outputs of `mxfp8_quantize` exclusively. A product with changing outer factors uses the general schedule so the
+factors apply to each contribution before addition. When a separate sum already limits residency to one block, the
+compiler can use spare tensor memory columns for invariant scales without narrowing any product.
+
 Use `report.require_applied("product_pipeline")?` to check that the compiler selected this schedule. The report
 identifies each product and its tensor memory columns.
 
@@ -407,9 +421,9 @@ and finish before the block waits for its result.
 
 A right-hand side input packed in 8 × 8 cells can use the original shared copy directly. For `rows` and `columns`
 divisible by eight, reshape a loaded row to `[columns / 8, rows / 8, 8, 8]`, transpose with `[1, 2, 0, 3]` and reshape
-to `[rows, columns]`. The product can use that matrix or its transpose. Other layouts and tiles with multiple users keep
-the ordinary packing path. A plain transpose of a loaded matrix can also feed the packer directly without allocating a
-second tile.
+to `[rows, columns]`. The product can use that matrix or its transpose. Outside the product pipeline, other layouts
+and tiles with multiple users keep the ordinary packing path. A plain transpose of a loaded matrix can also feed
+the packer directly without allocating a second tile.
 
 The compiler simulates the recorded transfers, waits, selected scratch reads and barriers. See the [GPU module][gpu] for
 the conditions on TMA, loop copies, atomic accumulation and cluster communication.

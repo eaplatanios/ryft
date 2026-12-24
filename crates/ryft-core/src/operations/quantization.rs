@@ -197,7 +197,8 @@ pub enum BlockScaleRule {
     /// is `max_abs(block) · (e · (1 / t))` clamped to `448` and rounded to `f8e4m3fn`. Each input value is multiplied
     /// by `1 / (scale · d)`. Quotients saturate at the largest finite value of the input type. An all-zero group has
     /// a zero global scale and finite factors. A block whose scale rounds to zero reconstructs as zero even when
-    /// non-zero values saturate to the largest finite element.
+    /// non-zero values saturate to the largest finite element. The portable recipe requires `f64` division to
+    /// round the scale factors accurately even on backends with approximate `f32` division.
     ///
     /// Inputs must be finite. A slice with an infinite or NaN value gets a non-finite global scale, NaN block scales
     /// and saturated elements. Backends that flush subnormal values to zero (e.g., XLA's CPU backend) can give
@@ -526,10 +527,11 @@ where
 
                 let expand_group = |values: &V| values.broadcast_to(scale_value_type.shape().clone());
 
-                // Every halving of a block size dimension sums adjacent pairs of errors, starting with the last one.
-                let block_sum = |errors: &V| {
+                // Sum adjacent pairs starting with the last block axis. Taking magnitudes before every reduction
+                // gives absolute errors and keeps XLA from merging the reductions and changing the sum order.
+                let block_sum = |differences: &V| {
                     let mut dimensions = block_shape.dimensions().to_vec();
-                    let mut sums = errors.reshape(block_shape.clone())?;
+                    let mut sums = differences.reshape(block_shape.clone())?;
 
                     for &axis in reduction_axes.iter().rev() {
                         let mut width = block_size;
@@ -539,10 +541,11 @@ where
                             dimensions.insert(axis + 1, Dimension::Static(2));
                             sums = sums
                                 .reshape(Shape::new(dimensions.clone()))?
+                                .abs()?
                                 .reduce(&[axis + 1], ReductionKind::Sum)?;
                             dimensions.remove(axis + 1);
                         }
-                        sums = sums.reduce(&[axis], ReductionKind::Sum)?;
+                        sums = sums.abs()?.reduce(&[axis], ReductionKind::Sum)?;
                         dimensions.remove(axis);
                     }
 
@@ -836,11 +839,11 @@ where
                     Ok::<_, ProgramError>(ValueProjection::<ArrayType>::into_projected(expanded)?)
                 };
 
-                // Every halving of a block size dimension sums adjacent pairs of errors, starting with the last one.
-                let block_sum = |errors: &<V as ValueProjection<ArrayType>>::Projected| {
+                // Keep the same pairwise order and rounding boundaries as for static shapes.
+                let block_sum = |differences: &<V as ValueProjection<ArrayType>>::Projected| {
                     let mut dimensions = block_dimensions.clone();
                     let mut sums = ValueProjection::<ArrayType>::into_projected(
-                        <V as ValueProjection<ArrayType>>::from_projected(errors.clone())
+                        <V as ValueProjection<ArrayType>>::from_projected(differences.clone())
                             .dynamic_reshape(&dimensions)?,
                     )?;
 
@@ -853,10 +856,11 @@ where
                             let pairs =
                                 <V as ValueProjection<ArrayType>>::from_projected(sums).dynamic_reshape(&dimensions)?;
                             sums = ValueProjection::<ArrayType>::into_projected(pairs)?
+                                .abs()?
                                 .reduce(&[axis + 1], ReductionKind::Sum)?;
                             dimensions.remove(axis + 1);
                         }
-                        sums = sums.reduce(&[axis], ReductionKind::Sum)?;
+                        sums = sums.abs()?.reduce(&[axis], ReductionKind::Sum)?;
                         dimensions.remove(axis);
                     }
 
@@ -1117,7 +1121,7 @@ where
 ///   - `fill_elements`: Function that fills scalars and values with the type of `input`.
 ///   - `expand`: Function that repeats every scale over its block, returning a value with the shape of `input`.
 ///   - `expand_group`: Function that repeats the value of every group over its scales.
-///   - `block_sum`: Function that sums a value with the shape of `input` over every block in adjacent pairs.
+///   - `block_sum`: Function that sums the absolute differences over each block in adjacent pairs.
 #[allow(clippy::too_many_arguments)]
 fn select_nvfp4_scales<V, F, G, E, X, S>(
     input: &V,
@@ -1162,17 +1166,27 @@ where
             (group_max.mul(&fill_scales(&group_type, 1.0 / denominator)?)?, denominator)
         }
         Nvfp4GlobalScaling::PerGroup => {
-            // A zero group has scale zero for any positive divisor. Choosing one keeps the divisor dynamic so XLA
-            // cannot replace division by `2688` with multiplication by its rounded reciprocal, which can change a tie.
             let denominator = 6.0 * 448.0;
-            let zero = group_max.compare(&fill_scales(&group_type, 0.0)?, ComparisonDirection::Equal)?;
-            let divisor = zero.select(&fill_scales(&group_type, 1.0)?, &fill_scales(&group_type, denominator)?)?;
-            (group_max.div(&divisor)?, denominator)
+            let scales = if computation_type == DataType::F32 {
+                // Multiply by the wide reciprocal before rounding to `f32`. A division can become a product
+                // with an `f32` reciprocal when the compiler fuses this scale into a consumer.
+                let maximum = group_max.convert_element_type(DataType::F64)?;
+                maximum
+                    .mul(&fill_scales(&maximum.r#type(), 1.0 / denominator)?)?
+                    .convert_element_type(DataType::F32)?
+            } else {
+                // Keep the divisor dynamic for `f64`. A zero group has scale zero for any positive divisor.
+                let zero = group_max.compare(&fill_scales(&group_type, 0.0)?, ComparisonDirection::Equal)?;
+                let divisor = zero.select(&fill_scales(&group_type, 1.0)?, &fill_scales(&group_type, denominator)?)?;
+                group_max.div(&divisor)?
+            };
+            (scales, denominator)
         }
     };
 
-    let encoders = divide(denominator, group_max, fill_scales)?;
-    let decoders = expand_group(&divide(1.0, &encoders, fill_scales)?)?;
+    // The magnitude keeps XLA from canceling the encoder's rounding when it simplifies consecutive conversions.
+    let encoders = nvfp4_factor(denominator, group_max, fill_scales)?;
+    let decoders = expand_group(&nvfp4_factor(1.0, &encoders.abs()?, fill_scales)?)?;
 
     let candidate = |target: f64| -> Result<(V, V), ProgramError> {
         let factors = expand_group(&encoders.mul(&fill_scales(&group_type, 1.0 / target)?)?)?;
@@ -1181,7 +1195,7 @@ where
             &fill_scales(&ArrayType::scalar(computation_type), 448.0)?,
         )?;
         let scales = round_to_floating_point_grid(&scales, -6, 3, None, &|value| fill_scales(scale_value_type, value))?;
-        let reciprocals = divide(1.0, &scales.mul(&decoders)?, fill_scales)?;
+        let reciprocals = nvfp4_factor(1.0, &scales.mul(&decoders)?, fill_scales)?;
         Ok((scales, reciprocals))
     };
 
@@ -1202,7 +1216,7 @@ where
                 let elements =
                     quantize_block_elements(&input.mul(&expand(&reciprocals)?)?, element_format, None, fill_elements)?;
                 let reconstruction = elements.mul(&expand(&scales)?)?.mul(&expanded_global_scales)?;
-                let errors = block_sum(&reconstruction.abs()?.sub(&magnitudes)?.abs()?)?;
+                let errors = block_sum(&reconstruction.abs()?.sub(&magnitudes)?)?;
                 Ok((scales, reciprocals, errors))
             };
 
@@ -1225,17 +1239,21 @@ where
 ///   - `numerator`: Positive numerator, which is exact at the computation type.
 ///   - `value`: Non-negative value whose element type is the computation type.
 ///   - `fill`: Function that fills scalars and values with the shape of `value`.
-fn divide<V, F>(numerator: f64, value: &V, fill: &F) -> Result<V, ProgramError>
+fn nvfp4_factor<V, F>(numerator: f64, value: &V, fill: &F) -> Result<V, ProgramError>
 where
-    V: Value<Type = ArrayType> + Clamp + Div,
+    V: Value<Type = ArrayType> + Clamp + ConvertElementType + Div,
     F: Fn(&ArrayType, f64) -> Result<V, ProgramError>,
 {
-    let r#type = value.r#type();
-    let maximum = if r#type.data_type() == DataType::F64 { f64::MAX } else { f64::from(f32::MAX) };
-    let scalar_type = ArrayType::scalar(r#type.data_type());
-    fill(&r#type, numerator)?
-        .div(value)?
-        .clamp(&fill(&scalar_type, 0.0)?, &fill(&scalar_type, maximum)?)
+    // An error of one unit in the last place can move an element off a midpoint. Clamp before narrowing so
+    // the compiler cannot fold the division back into an approximate `f32` division.
+    let computation_type = value.r#type().data_type();
+    let maximum = if computation_type == DataType::F64 { f64::MAX } else { f64::from(f32::MAX) };
+    let scalar_type = ArrayType::scalar(DataType::F64);
+    let value = value.convert_element_type(DataType::F64)?;
+    fill(&value.r#type(), numerator)?
+        .div(&value)?
+        .clamp(&fill(&scalar_type, 0.0)?, &fill(&scalar_type, maximum)?)?
+        .convert_element_type(computation_type)
 }
 
 /// Saturates and rounds the scaled elements using the same arithmetic for static and runtime shapes.
@@ -6172,210 +6190,221 @@ mod tests {
                     %12:dimension<1> = constant [value=1]
                     %13:f32[rows, 1] = broadcast [output_axes=[]] %11 %2 %12
                     %14:f32[rows, 1] = mul %10 %13
-                    %15:f32[] = constant [value=1536.0]
-                    %16:dimension<1> = constant [value=1]
-                    %17:f32[rows, 1] = broadcast [output_axes=[]] %15 %2 %16
-                    %18:f32[rows, 1] = div %17 %10
-                    %19:f32[] = constant [value=0.0]
-                    %20:f32[] = constant [value=3.4028235e38]
-                    %21:f32[rows, 1] = clamp %19 %18 %20
-                    %22:f32[] = constant [value=1.0]
-                    %23:dimension<1> = constant [value=1]
-                    %24:f32[rows, 1] = broadcast [output_axes=[]] %22 %2 %23
-                    %25:f32[rows, 1] = div %24 %21
-                    %26:f32[] = constant [value=0.0]
-                    %27:f32[] = constant [value=3.4028235e38]
-                    %28:f32[rows, 1] = clamp %26 %25 %27
-                    %29:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %14 %2 %4 %1
-                    %30:f32[rows, 4] = reshape [requires_runtime_assertion=false] %29 %2 %3
-                    %31:f32[rows, 4] = abs %0
-                    %32:f32[] = constant [value=0.16666667]
-                    %33:dimension<1> = constant [value=1]
-                    %34:f32[rows, 1] = broadcast [output_axes=[]] %32 %2 %33
-                    %35:f32[rows, 1] = mul %21 %34
-                    %36:f32[rows, 1] = mul %7 %35
-                    %37:f32[] = constant [value=0.0]
-                    %38:f32[] = constant [value=448.0]
-                    %39:f32[rows, 1] = clamp %37 %36 %38
-                    %40:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %39
-                    %41:f32[] = constant [value=inf]
-                    %42:dimension<1> = constant [value=1]
-                    %43:f32[rows, 1] = broadcast [output_axes=[]] %41 %2 %42
-                    %44:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %43
-                    %45:u32[rows, 1] = and %40 %44
-                    %46:f32[rows, 1] = convert_element_type [data_type=f32, bitcast=true] %45
-                    %47:f32[] = constant [value=0.015625]
-                    %48:dimension<1> = constant [value=1]
-                    %49:f32[rows, 1] = broadcast [output_axes=[]] %47 %2 %48
-                    %50:f32[] = constant [value=inf]
-                    %51:dimension<1> = constant [value=1]
-                    %52:f32[rows, 1] = broadcast [output_axes=[]] %50 %2 %51
-                    %53:f32[rows, 1] = clamp %49 %46 %52
-                    %54:f32[] = constant [value=0.125]
-                    %55:dimension<1> = constant [value=1]
-                    %56:f32[rows, 1] = broadcast [output_axes=[]] %54 %2 %55
-                    %57:f32[rows, 1] = mul %53 %56
-                    %58:f32[rows, 1] = div %39 %57
-                    %59:f32[rows, 1] = round %58
-                    %60:f32[rows, 1] = mul %59 %57
-                    %61:f32[rows, 1] = mul %60 %28
-                    %62:f32[] = constant [value=1.0]
-                    %63:dimension<1> = constant [value=1]
-                    %64:f32[rows, 1] = broadcast [output_axes=[]] %62 %2 %63
-                    %65:f32[rows, 1] = div %64 %61
-                    %66:f32[] = constant [value=0.0]
-                    %67:f32[] = constant [value=3.4028235e38]
-                    %68:f32[rows, 1] = clamp %66 %65 %67
-                    %69:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %68 %2 %4 %1
-                    %70:f32[rows, 4] = reshape [requires_runtime_assertion=false] %69 %2 %3
-                    %71:f32[rows, 4] = mul %0 %70
-                    %72:f32[] = constant [value=-6.0]
-                    %73:f32[] = constant [value=6.0]
-                    %74:f32[rows, 4] = clamp %72 %71 %73
-                    %75:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %74
-                    %76:f32[] = constant [value=inf]
-                    %77:dimension<4> = constant [value=4]
-                    %78:f32[rows, 4] = broadcast [output_axes=[]] %76 %2 %77
-                    %79:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %78
-                    %80:u32[rows, 4] = and %75 %79
-                    %81:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %80
-                    %82:f32[] = constant [value=1.0]
-                    %83:dimension<4> = constant [value=4]
-                    %84:f32[rows, 4] = broadcast [output_axes=[]] %82 %2 %83
-                    %85:f32[] = constant [value=inf]
-                    %86:dimension<4> = constant [value=4]
-                    %87:f32[rows, 4] = broadcast [output_axes=[]] %85 %2 %86
-                    %88:f32[rows, 4] = clamp %84 %81 %87
-                    %89:f32[] = constant [value=0.5]
+                    %15:f64[rows, 1] = convert_element_type [data_type=f64] %10
+                    %16:f64[] = constant [value=1536.0]
+                    %17:dimension<1> = constant [value=1]
+                    %18:f64[rows, 1] = broadcast [output_axes=[]] %16 %2 %17
+                    %19:f64[rows, 1] = div %18 %15
+                    %20:f64[] = constant [value=0.0]
+                    %21:f64[] = constant [value=3.4028234663852886e38]
+                    %22:f64[rows, 1] = clamp %20 %19 %21
+                    %23:f32[rows, 1] = convert_element_type [data_type=f32] %22
+                    %24:f32[rows, 1] = abs %23
+                    %25:f64[rows, 1] = convert_element_type [data_type=f64] %24
+                    %26:f64[] = constant [value=1.0]
+                    %27:dimension<1> = constant [value=1]
+                    %28:f64[rows, 1] = broadcast [output_axes=[]] %26 %2 %27
+                    %29:f64[rows, 1] = div %28 %25
+                    %30:f64[] = constant [value=0.0]
+                    %31:f64[] = constant [value=3.4028234663852886e38]
+                    %32:f64[rows, 1] = clamp %30 %29 %31
+                    %33:f32[rows, 1] = convert_element_type [data_type=f32] %32
+                    %34:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %14 %2 %4 %1
+                    %35:f32[rows, 4] = reshape [requires_runtime_assertion=false] %34 %2 %3
+                    %36:f32[rows, 4] = abs %0
+                    %37:f32[] = constant [value=0.16666667]
+                    %38:dimension<1> = constant [value=1]
+                    %39:f32[rows, 1] = broadcast [output_axes=[]] %37 %2 %38
+                    %40:f32[rows, 1] = mul %23 %39
+                    %41:f32[rows, 1] = mul %7 %40
+                    %42:f32[] = constant [value=0.0]
+                    %43:f32[] = constant [value=448.0]
+                    %44:f32[rows, 1] = clamp %42 %41 %43
+                    %45:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %44
+                    %46:f32[] = constant [value=inf]
+                    %47:dimension<1> = constant [value=1]
+                    %48:f32[rows, 1] = broadcast [output_axes=[]] %46 %2 %47
+                    %49:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %48
+                    %50:u32[rows, 1] = and %45 %49
+                    %51:f32[rows, 1] = convert_element_type [data_type=f32, bitcast=true] %50
+                    %52:f32[] = constant [value=0.015625]
+                    %53:dimension<1> = constant [value=1]
+                    %54:f32[rows, 1] = broadcast [output_axes=[]] %52 %2 %53
+                    %55:f32[] = constant [value=inf]
+                    %56:dimension<1> = constant [value=1]
+                    %57:f32[rows, 1] = broadcast [output_axes=[]] %55 %2 %56
+                    %58:f32[rows, 1] = clamp %54 %51 %57
+                    %59:f32[] = constant [value=0.125]
+                    %60:dimension<1> = constant [value=1]
+                    %61:f32[rows, 1] = broadcast [output_axes=[]] %59 %2 %60
+                    %62:f32[rows, 1] = mul %58 %61
+                    %63:f32[rows, 1] = div %44 %62
+                    %64:f32[rows, 1] = round %63
+                    %65:f32[rows, 1] = mul %64 %62
+                    %66:f32[rows, 1] = mul %65 %33
+                    %67:f64[rows, 1] = convert_element_type [data_type=f64] %66
+                    %68:f64[] = constant [value=1.0]
+                    %69:dimension<1> = constant [value=1]
+                    %70:f64[rows, 1] = broadcast [output_axes=[]] %68 %2 %69
+                    %71:f64[rows, 1] = div %70 %67
+                    %72:f64[] = constant [value=0.0]
+                    %73:f64[] = constant [value=3.4028234663852886e38]
+                    %74:f64[rows, 1] = clamp %72 %71 %73
+                    %75:f32[rows, 1] = convert_element_type [data_type=f32] %74
+                    %76:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %75 %2 %4 %1
+                    %77:f32[rows, 4] = reshape [requires_runtime_assertion=false] %76 %2 %3
+                    %78:f32[rows, 4] = mul %0 %77
+                    %79:f32[] = constant [value=-6.0]
+                    %80:f32[] = constant [value=6.0]
+                    %81:f32[rows, 4] = clamp %79 %78 %80
+                    %82:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %81
+                    %83:f32[] = constant [value=inf]
+                    %84:dimension<4> = constant [value=4]
+                    %85:f32[rows, 4] = broadcast [output_axes=[]] %83 %2 %84
+                    %86:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %85
+                    %87:u32[rows, 4] = and %82 %86
+                    %88:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %87
+                    %89:f32[] = constant [value=1.0]
                     %90:dimension<4> = constant [value=4]
                     %91:f32[rows, 4] = broadcast [output_axes=[]] %89 %2 %90
-                    %92:f32[rows, 4] = mul %88 %91
-                    %93:f32[rows, 4] = div %74 %92
-                    %94:f32[rows, 4] = round %93
-                    %95:f32[rows, 4] = mul %94 %92
-                    %96:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %60 %2 %4 %1
-                    %97:f32[rows, 4] = reshape [requires_runtime_assertion=false] %96 %2 %3
-                    %98:f32[rows, 4] = mul %95 %97
-                    %99:f32[rows, 4] = mul %98 %30
-                    %100:f32[rows, 4] = abs %99
-                    %101:f32[rows, 4] = sub %100 %31
-                    %102:f32[rows, 4] = abs %101
-                    %103:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %102 %2 %4 %1
-                    %104:dimension<2> = constant [value=2]
-                    %105:dimension<2> = constant [value=2]
-                    %106:f32[rows, 1, 2, 2] = reshape [requires_runtime_assertion=false] %103 %2 %4 %104 %105
-                    %107:f32[rows, 1, 2] = reduce [kind=sum, axes=[3]] %106
-                    %108:f32[rows, 1] = reduce [kind=sum, axes=[2]] %107
-                    %109:f32[] = constant [value=0.25]
-                    %110:dimension<1> = constant [value=1]
-                    %111:f32[rows, 1] = broadcast [output_axes=[]] %109 %2 %110
-                    %112:f32[rows, 1] = mul %21 %111
-                    %113:f32[rows, 1] = mul %7 %112
-                    %114:f32[] = constant [value=0.0]
-                    %115:f32[] = constant [value=448.0]
-                    %116:f32[rows, 1] = clamp %114 %113 %115
-                    %117:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %116
-                    %118:f32[] = constant [value=inf]
-                    %119:dimension<1> = constant [value=1]
-                    %120:f32[rows, 1] = broadcast [output_axes=[]] %118 %2 %119
-                    %121:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %120
-                    %122:u32[rows, 1] = and %117 %121
-                    %123:f32[rows, 1] = convert_element_type [data_type=f32, bitcast=true] %122
-                    %124:f32[] = constant [value=0.015625]
-                    %125:dimension<1> = constant [value=1]
-                    %126:f32[rows, 1] = broadcast [output_axes=[]] %124 %2 %125
-                    %127:f32[] = constant [value=inf]
-                    %128:dimension<1> = constant [value=1]
-                    %129:f32[rows, 1] = broadcast [output_axes=[]] %127 %2 %128
-                    %130:f32[rows, 1] = clamp %126 %123 %129
-                    %131:f32[] = constant [value=0.125]
-                    %132:dimension<1> = constant [value=1]
-                    %133:f32[rows, 1] = broadcast [output_axes=[]] %131 %2 %132
-                    %134:f32[rows, 1] = mul %130 %133
-                    %135:f32[rows, 1] = div %116 %134
-                    %136:f32[rows, 1] = round %135
-                    %137:f32[rows, 1] = mul %136 %134
-                    %138:f32[rows, 1] = mul %137 %28
-                    %139:f32[] = constant [value=1.0]
+                    %92:f32[] = constant [value=inf]
+                    %93:dimension<4> = constant [value=4]
+                    %94:f32[rows, 4] = broadcast [output_axes=[]] %92 %2 %93
+                    %95:f32[rows, 4] = clamp %91 %88 %94
+                    %96:f32[] = constant [value=0.5]
+                    %97:dimension<4> = constant [value=4]
+                    %98:f32[rows, 4] = broadcast [output_axes=[]] %96 %2 %97
+                    %99:f32[rows, 4] = mul %95 %98
+                    %100:f32[rows, 4] = div %81 %99
+                    %101:f32[rows, 4] = round %100
+                    %102:f32[rows, 4] = mul %101 %99
+                    %103:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %65 %2 %4 %1
+                    %104:f32[rows, 4] = reshape [requires_runtime_assertion=false] %103 %2 %3
+                    %105:f32[rows, 4] = mul %102 %104
+                    %106:f32[rows, 4] = mul %105 %35
+                    %107:f32[rows, 4] = abs %106
+                    %108:f32[rows, 4] = sub %107 %36
+                    %109:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %108 %2 %4 %1
+                    %110:dimension<2> = constant [value=2]
+                    %111:dimension<2> = constant [value=2]
+                    %112:f32[rows, 1, 2, 2] = reshape [requires_runtime_assertion=false] %109 %2 %4 %110 %111
+                    %113:f32[rows, 1, 2, 2] = abs %112
+                    %114:f32[rows, 1, 2] = reduce [kind=sum, axes=[3]] %113
+                    %115:f32[rows, 1, 2] = abs %114
+                    %116:f32[rows, 1] = reduce [kind=sum, axes=[2]] %115
+                    %117:f32[] = constant [value=0.25]
+                    %118:dimension<1> = constant [value=1]
+                    %119:f32[rows, 1] = broadcast [output_axes=[]] %117 %2 %118
+                    %120:f32[rows, 1] = mul %23 %119
+                    %121:f32[rows, 1] = mul %7 %120
+                    %122:f32[] = constant [value=0.0]
+                    %123:f32[] = constant [value=448.0]
+                    %124:f32[rows, 1] = clamp %122 %121 %123
+                    %125:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %124
+                    %126:f32[] = constant [value=inf]
+                    %127:dimension<1> = constant [value=1]
+                    %128:f32[rows, 1] = broadcast [output_axes=[]] %126 %2 %127
+                    %129:u32[rows, 1] = convert_element_type [data_type=u32, bitcast=true] %128
+                    %130:u32[rows, 1] = and %125 %129
+                    %131:f32[rows, 1] = convert_element_type [data_type=f32, bitcast=true] %130
+                    %132:f32[] = constant [value=0.015625]
+                    %133:dimension<1> = constant [value=1]
+                    %134:f32[rows, 1] = broadcast [output_axes=[]] %132 %2 %133
+                    %135:f32[] = constant [value=inf]
+                    %136:dimension<1> = constant [value=1]
+                    %137:f32[rows, 1] = broadcast [output_axes=[]] %135 %2 %136
+                    %138:f32[rows, 1] = clamp %134 %131 %137
+                    %139:f32[] = constant [value=0.125]
                     %140:dimension<1> = constant [value=1]
                     %141:f32[rows, 1] = broadcast [output_axes=[]] %139 %2 %140
-                    %142:f32[rows, 1] = div %141 %138
-                    %143:f32[] = constant [value=0.0]
-                    %144:f32[] = constant [value=3.4028235e38]
-                    %145:f32[rows, 1] = clamp %143 %142 %144
-                    %146:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %145 %2 %4 %1
-                    %147:f32[rows, 4] = reshape [requires_runtime_assertion=false] %146 %2 %3
-                    %148:f32[rows, 4] = mul %0 %147
-                    %149:f32[] = constant [value=-6.0]
-                    %150:f32[] = constant [value=6.0]
-                    %151:f32[rows, 4] = clamp %149 %148 %150
-                    %152:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %151
-                    %153:f32[] = constant [value=inf]
-                    %154:dimension<4> = constant [value=4]
-                    %155:f32[rows, 4] = broadcast [output_axes=[]] %153 %2 %154
-                    %156:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %155
-                    %157:u32[rows, 4] = and %152 %156
-                    %158:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %157
-                    %159:f32[] = constant [value=1.0]
-                    %160:dimension<4> = constant [value=4]
-                    %161:f32[rows, 4] = broadcast [output_axes=[]] %159 %2 %160
-                    %162:f32[] = constant [value=inf]
-                    %163:dimension<4> = constant [value=4]
-                    %164:f32[rows, 4] = broadcast [output_axes=[]] %162 %2 %163
-                    %165:f32[rows, 4] = clamp %161 %158 %164
-                    %166:f32[] = constant [value=0.5]
-                    %167:dimension<4> = constant [value=4]
-                    %168:f32[rows, 4] = broadcast [output_axes=[]] %166 %2 %167
-                    %169:f32[rows, 4] = mul %165 %168
-                    %170:f32[rows, 4] = div %151 %169
-                    %171:f32[rows, 4] = round %170
-                    %172:f32[rows, 4] = mul %171 %169
-                    %173:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %137 %2 %4 %1
-                    %174:f32[rows, 4] = reshape [requires_runtime_assertion=false] %173 %2 %3
-                    %175:f32[rows, 4] = mul %172 %174
-                    %176:f32[rows, 4] = mul %175 %30
-                    %177:f32[rows, 4] = abs %176
-                    %178:f32[rows, 4] = sub %177 %31
-                    %179:f32[rows, 4] = abs %178
-                    %180:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %179 %2 %4 %1
-                    %181:dimension<2> = constant [value=2]
-                    %182:dimension<2> = constant [value=2]
-                    %183:f32[rows, 1, 2, 2] = reshape [requires_runtime_assertion=false] %180 %2 %4 %181 %182
-                    %184:f32[rows, 1, 2] = reduce [kind=sum, axes=[3]] %183
-                    %185:f32[rows, 1] = reduce [kind=sum, axes=[2]] %184
-                    %186:bool[rows, 1] = compare [direction=LessThan] %185 %108
-                    %187:f32[rows, 1] = select %186 %137 %60
-                    %188:f32[rows, 1] = select %186 %145 %68
-                    %189:f8e4m3fn[rows, 1] = convert_element_type [data_type=f8e4m3fn] %187
-                    %190:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %188 %2 %4 %1
-                    %191:f32[rows, 4] = reshape [requires_runtime_assertion=false] %190 %2 %3
-                    %192:f32[rows, 4] = mul %0 %191
-                    %193:f32[] = constant [value=-6.0]
-                    %194:f32[] = constant [value=6.0]
-                    %195:f32[rows, 4] = clamp %193 %192 %194
-                    %196:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %195
-                    %197:f32[] = constant [value=inf]
-                    %198:dimension<4> = constant [value=4]
-                    %199:f32[rows, 4] = broadcast [output_axes=[]] %197 %2 %198
-                    %200:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %199
-                    %201:u32[rows, 4] = and %196 %200
-                    %202:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %201
-                    %203:f32[] = constant [value=1.0]
-                    %204:dimension<4> = constant [value=4]
-                    %205:f32[rows, 4] = broadcast [output_axes=[]] %203 %2 %204
-                    %206:f32[] = constant [value=inf]
-                    %207:dimension<4> = constant [value=4]
-                    %208:f32[rows, 4] = broadcast [output_axes=[]] %206 %2 %207
-                    %209:f32[rows, 4] = clamp %205 %202 %208
-                    %210:f32[] = constant [value=0.5]
-                    %211:dimension<4> = constant [value=4]
-                    %212:f32[rows, 4] = broadcast [output_axes=[]] %210 %2 %211
-                    %213:f32[rows, 4] = mul %209 %212
-                    %214:f32[rows, 4] = div %195 %213
-                    %215:f32[rows, 4] = round %214
-                    %216:f32[rows, 4] = mul %215 %213
-                    %217:f4e2m1fn[rows, 4] = convert_element_type [data_type=f4e2m1fn] %216
-                in (%217, %189)
+                    %142:f32[rows, 1] = mul %138 %141
+                    %143:f32[rows, 1] = div %124 %142
+                    %144:f32[rows, 1] = round %143
+                    %145:f32[rows, 1] = mul %144 %142
+                    %146:f32[rows, 1] = mul %145 %33
+                    %147:f64[rows, 1] = convert_element_type [data_type=f64] %146
+                    %148:f64[] = constant [value=1.0]
+                    %149:dimension<1> = constant [value=1]
+                    %150:f64[rows, 1] = broadcast [output_axes=[]] %148 %2 %149
+                    %151:f64[rows, 1] = div %150 %147
+                    %152:f64[] = constant [value=0.0]
+                    %153:f64[] = constant [value=3.4028234663852886e38]
+                    %154:f64[rows, 1] = clamp %152 %151 %153
+                    %155:f32[rows, 1] = convert_element_type [data_type=f32] %154
+                    %156:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %155 %2 %4 %1
+                    %157:f32[rows, 4] = reshape [requires_runtime_assertion=false] %156 %2 %3
+                    %158:f32[rows, 4] = mul %0 %157
+                    %159:f32[] = constant [value=-6.0]
+                    %160:f32[] = constant [value=6.0]
+                    %161:f32[rows, 4] = clamp %159 %158 %160
+                    %162:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %161
+                    %163:f32[] = constant [value=inf]
+                    %164:dimension<4> = constant [value=4]
+                    %165:f32[rows, 4] = broadcast [output_axes=[]] %163 %2 %164
+                    %166:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %165
+                    %167:u32[rows, 4] = and %162 %166
+                    %168:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %167
+                    %169:f32[] = constant [value=1.0]
+                    %170:dimension<4> = constant [value=4]
+                    %171:f32[rows, 4] = broadcast [output_axes=[]] %169 %2 %170
+                    %172:f32[] = constant [value=inf]
+                    %173:dimension<4> = constant [value=4]
+                    %174:f32[rows, 4] = broadcast [output_axes=[]] %172 %2 %173
+                    %175:f32[rows, 4] = clamp %171 %168 %174
+                    %176:f32[] = constant [value=0.5]
+                    %177:dimension<4> = constant [value=4]
+                    %178:f32[rows, 4] = broadcast [output_axes=[]] %176 %2 %177
+                    %179:f32[rows, 4] = mul %175 %178
+                    %180:f32[rows, 4] = div %161 %179
+                    %181:f32[rows, 4] = round %180
+                    %182:f32[rows, 4] = mul %181 %179
+                    %183:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %145 %2 %4 %1
+                    %184:f32[rows, 4] = reshape [requires_runtime_assertion=false] %183 %2 %3
+                    %185:f32[rows, 4] = mul %182 %184
+                    %186:f32[rows, 4] = mul %185 %35
+                    %187:f32[rows, 4] = abs %186
+                    %188:f32[rows, 4] = sub %187 %36
+                    %189:f32[rows, 1, 4] = reshape [requires_runtime_assertion=false] %188 %2 %4 %1
+                    %190:dimension<2> = constant [value=2]
+                    %191:dimension<2> = constant [value=2]
+                    %192:f32[rows, 1, 2, 2] = reshape [requires_runtime_assertion=false] %189 %2 %4 %190 %191
+                    %193:f32[rows, 1, 2, 2] = abs %192
+                    %194:f32[rows, 1, 2] = reduce [kind=sum, axes=[3]] %193
+                    %195:f32[rows, 1, 2] = abs %194
+                    %196:f32[rows, 1] = reduce [kind=sum, axes=[2]] %195
+                    %197:bool[rows, 1] = compare [direction=LessThan] %196 %116
+                    %198:f32[rows, 1] = select %197 %145 %65
+                    %199:f32[rows, 1] = select %197 %155 %75
+                    %200:f8e4m3fn[rows, 1] = convert_element_type [data_type=f8e4m3fn] %198
+                    %201:f32[rows, 1, 4] = broadcast [output_axes=[0, 1]] %199 %2 %4 %1
+                    %202:f32[rows, 4] = reshape [requires_runtime_assertion=false] %201 %2 %3
+                    %203:f32[rows, 4] = mul %0 %202
+                    %204:f32[] = constant [value=-6.0]
+                    %205:f32[] = constant [value=6.0]
+                    %206:f32[rows, 4] = clamp %204 %203 %205
+                    %207:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %206
+                    %208:f32[] = constant [value=inf]
+                    %209:dimension<4> = constant [value=4]
+                    %210:f32[rows, 4] = broadcast [output_axes=[]] %208 %2 %209
+                    %211:u32[rows, 4] = convert_element_type [data_type=u32, bitcast=true] %210
+                    %212:u32[rows, 4] = and %207 %211
+                    %213:f32[rows, 4] = convert_element_type [data_type=f32, bitcast=true] %212
+                    %214:f32[] = constant [value=1.0]
+                    %215:dimension<4> = constant [value=4]
+                    %216:f32[rows, 4] = broadcast [output_axes=[]] %214 %2 %215
+                    %217:f32[] = constant [value=inf]
+                    %218:dimension<4> = constant [value=4]
+                    %219:f32[rows, 4] = broadcast [output_axes=[]] %217 %2 %218
+                    %220:f32[rows, 4] = clamp %216 %213 %219
+                    %221:f32[] = constant [value=0.5]
+                    %222:dimension<4> = constant [value=4]
+                    %223:f32[rows, 4] = broadcast [output_axes=[]] %221 %2 %222
+                    %224:f32[rows, 4] = mul %220 %223
+                    %225:f32[rows, 4] = div %206 %224
+                    %226:f32[rows, 4] = round %225
+                    %227:f32[rows, 4] = mul %226 %224
+                    %228:f4e2m1fn[rows, 4] = convert_element_type [data_type=f4e2m1fn] %227
+                in (%228, %200)
             "}
             .trim_end(),
         );

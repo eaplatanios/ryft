@@ -29,7 +29,7 @@ use crate::kernels::gpu::lowering::memory::{
     validate_source_window,
 };
 use crate::kernels::gpu::lowering::{
-    LoopLoad, MatrixPlan, Plan, SharedMemory, arrays, copy_depth, mma, pipeline, shape, tiles, tmem,
+    LoopLoad, MatrixPlan, Plan, SharedMemory, arrays, copy_depth, mma, pipeline, quantization, shape, tiles, tmem,
 };
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::quantization::QuantizationOperation;
@@ -365,7 +365,9 @@ impl Plan {
 
     /// Returns the decision for a loop tile load when the caller requested lookahead.
     pub(crate) fn pipelines_load(&self, id: InstructionId) -> Option<bool> {
-        self.pipeline_loads.get(&id).map(|load| matches!(load, LoopLoad::Index | LoopLoad::Prefetched))
+        self.pipeline_loads
+            .get(&id)
+            .map(|load| matches!(load, LoopLoad::Index | LoopLoad::Prefetched | LoopLoad::Matrix))
     }
 
     /// Returns the failed copy requirement for a load kept in its own iteration.
@@ -380,6 +382,8 @@ impl Plan {
     pub(crate) fn pipeline_copy(&self, id: InstructionId, target: &Target) -> &'static str {
         if self.pipeline_loads[&id] == LoopLoad::Index {
             "index table"
+        } else if self.pipeline_loads[&id] == LoopLoad::Matrix {
+            "cp.async.bulk.tensor"
         } else if self.paired.is_some()
             || self.pipeline_barriers.is_some()
                 && self.pipelines[&id.region()].bulk_bytes(target.threads_per_block()).is_some()
@@ -870,13 +874,13 @@ impl SharedMemory {
     /// Each range owns the local buffers of a drained loop. Keep separate typed views at the same base
     /// so even loops with different tile shapes and element types can share the largest allocation.
     fn with_reuse(buffers: Vec<(ArrayType, usize)>, maximum: usize, regions: &[RegionStorage]) -> Result<Self, Error> {
-        const ALIGNMENTS: [usize; 3] = [256, 128, 16];
+        const ALIGNMENTS: [usize; 4] = [pipeline::MATRIX_ALIGNMENT, 256, 128, 16];
 
         let mut alignment = 16;
         for &(_, requested) in &buffers {
             if !ALIGNMENTS.contains(&requested) {
                 return Err(Error::Invalid {
-                    message: "shared memory alignment must be 16, 128, or 256 bytes".to_owned(),
+                    message: "shared memory alignment must be 16, 128, 256, or 1024 bytes".to_owned(),
                 });
             }
             alignment = alignment.max(requested);
@@ -2175,12 +2179,21 @@ fn deferred_depths<Extension: KernelExtension + Into<GpuOperation>>(
     let mut uses = vec![0u8; depth.len()];
     for instruction in region.instructions() {
         let output = match instruction.operation() {
-            // Native products and quantization read physical inputs. They leave unrelated views valid.
+            // Native products read physical inputs. They leave unrelated views valid.
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) if tmem => None,
             KernelOperation::Extension(extension) => {
                 let operation = extension.clone().into();
                 defer_views &= matches!(operation, GpuOperation::BlockScaledMatmul | GpuOperation::Quantization(_));
-                None
+
+                // The paired encoder reads each element once, so its input can remain a pointwise expression.
+                if let GpuOperation::Quantization(QuantizationOperation::Nvfp4Quantize { global_scaling, .. }) =
+                    operation
+                    && quantization::pairs_nvfp4(&array_type(region, instruction.inputs()[0]), global_scaling)
+                {
+                    instruction.inputs().first()
+                } else {
+                    None
+                }
             }
             KernelOperation::Portable(ArrayIrOperation::Array(_)) => instruction.outputs().first(),
             KernelOperation::TileLoad(_)
@@ -2282,9 +2295,9 @@ mod tests {
         ConditionOperation, ConstantOperation, Context, Dimension, DimensionBounds, DimensionFromScalarOperation,
         DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, EffectClasses, ExpOperation,
         FillLikeOperation, GuardOperation, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType,
-        NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ProvenanceScope, ReduceOperation,
-        ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, ReferenceWriteOperation, Reshape,
-        ReshapeOperation, SelectOperation, Shape, Sharding, TiledLayout,
+        NestedTracingContext, Nvfp4GlobalScaling, Nvfp4ScaleSelection, Placeholder, ProgramBuilder, ProgramError,
+        ProvenanceScope, ReduceOperation, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
+        ReferenceWriteOperation, Reshape, ReshapeOperation, SelectOperation, Shape, Sharding, TiledLayout,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
@@ -2299,6 +2312,7 @@ mod tests {
         dimension_loop, rejection, render_module, scalar_extent_definition, tile_load_definition, tma_definition,
     };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
+    use crate::kernels::gpu::quantization::nvfp4_quantize;
     use crate::kernels::gpu::tests::{copy_definition, product_loops};
 
     use super::*;
@@ -3239,7 +3253,7 @@ mod tests {
         let buffers = vec![(ArrayType::scalar(DataType::F32), 32)];
         assert!(matches!(
             SharedMemory::new(buffers, DEFAULT_SHARED_MEMORY_BYTES),
-            Err(Error::Invalid { message }) if message == "shared memory alignment must be 16, 128, or 256 bytes",
+            Err(Error::Invalid { message }) if message == "shared memory alignment must be 16, 128, 256, or 1024 bytes",
         ));
     }
 
@@ -3895,6 +3909,35 @@ mod tests {
         assert_eq!(depths(1, false), [0, 0, 0, 0, 1, 2, 0]);
         assert_eq!(depths(3, false), [0; 7]);
         assert_eq!(depths(1, true), [0; 7]);
+    }
+
+    #[test]
+    fn test_deferred_depths_nvfp4() {
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn pack(
+            #[input(data_type = F32, rank = 2)] input: &Array,
+            #[output(data_type = U8, shape = [2, input.shape()[1] / 2])] output: &mut Array,
+        ) {
+            let tiles = input.tiles([2, input.shape()[1]]).pad(0.0);
+            let mut bytes = zeros::<u8>([2, input.shape()[1] / 2]);
+            for index in 0..2 {
+                let values = tiles.load([index, 0]).reshape([2, input.shape()[1]]);
+                let (packed, _, _) = nvfp4_quantize(values, Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::Six);
+                bytes += packed;
+            }
+            output.store(bytes);
+        }
+
+        // Only the paired encoder can read the view once across both the maximum and encoding steps.
+        for (width, deferred) in [(64, true), (128, false)] {
+            let definition = pack::definition(&ArrayType::new_static(DataType::F32, [4, width])).unwrap();
+            let entry = definition.body().entry_region_ref();
+            let body = entry.instructions().iter().find(|op| !op.regions().is_empty()).unwrap().regions()[1];
+            let body = entry.with_id(body).unwrap();
+            let depths = deferred_depths(body, &Options::default());
+            let encode = body.instructions().iter().find(|op| matches!(op.operation(), Extension(_))).unwrap();
+            assert_eq!(depths[encode.inputs()[0].index()] > 0, deferred);
+        }
     }
 
     #[test]

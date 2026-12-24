@@ -36,19 +36,13 @@ pub(super) fn reverse_mask<const QUERIES: usize, const KEYS: usize>(
     select(key <= query, query, 4294967295u32) < ends.broadcast([KEYS, QUERIES], [0])
 }
 
-/// Restores a matrix from one row of cells, each containing eight channels of eight consecutive tokens.
-#[kernel(inline)]
-fn token_tile<const WIDTH: usize, const SIZE: usize>(row: &Array) -> Array {
-    row.reshape([SIZE / 8, WIDTH / 8, 8, 8]).transpose([1, 2, 0, 3]).reshape([WIDTH, SIZE])
-}
-
 /// Computes the online softmax and saves each row's maximum and normalizer for the backward pass.
 #[kernel(
-    inline_helpers(tree_mask, token_tile),
+    inline_helpers(tree_mask),
     grid(tile = queries.shape()[0] / ROWS, group = queries.shape()[1] / (MEMBERS * SIZE), member = MEMBERS),
     requires = queries.shape()[0] % ROWS == 0 && queries.shape()[1] % (MEMBERS * SIZE) == 0
-        && keys.shape()[0] * WIDTH * MEMBERS * SIZE == queries.shape()[0] * queries.shape()[1]
-        && keys.shape()[1] == WIDTH * SIZE && values.shape()[0] == keys.shape()[0] && values.shape()[1] == WIDTH * SIZE
+        && keys.shape()[0] == queries.shape()[0] && keys.shape()[1] * MEMBERS == queries.shape()[1]
+        && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
         && subtree_ends.shape()[0] == 1 && subtree_ends.shape()[1] == queries.shape()[0]
         && tiles.shape()[0] * ROWS == queries.shape()[0]
         && tiles.shape()[1] == tile_counts.shape()[1] * WINDOW_TILES && tile_counts.shape()[0] == tiles.shape()[0],
@@ -87,10 +81,9 @@ pub(super) fn forward<const WIDTH: usize, const SIZE: usize>(
     let slots = tiles.tiles([1, 1]).pad(0);
     let counts = tile_counts.tiles([1, 1]).pad(0);
     let end_tiles = subtree_ends.tiles([1, WIDTH]).pad(0);
-    let key_tiles = keys.tiles([1, WIDTH * SIZE]).pad(0.0);
-    let value_tiles = values.tiles([1, WIDTH * SIZE]).pad(0.0);
+    let key_tiles = keys.tiles([WIDTH, SIZE]).pad(0.0);
+    let value_tiles = values.tiles([WIDTH, SIZE]).pad(0.0);
     let query_tile = tile as u32;
-    let first_row = (group as u32) * scalar::<u32>(queries.shape()[0] / WIDTH);
 
     // A finite minimum keeps the rescaling well-defined when the first tile has no visible keys for this row.
     // Mask the weights explicitly too, since subtracting equal minima would give an exponential of one.
@@ -108,8 +101,8 @@ pub(super) fn forward<const WIDTH: usize, const SIZE: usize>(
         while slot < count {
             let row = slots.load([query_tile, first + slot]).reshape([]);
             let key_tile = first + (row as u32);
-            let key = token_tile::<WIDTH, SIZE>(key_tiles.load([first_row + key_tile, 0u32]));
-            let value = token_tile::<WIDTH, SIZE>(value_tiles.load([first_row + key_tile, 0u32]));
+            let key = key_tiles.load([key_tile, group as u32]);
+            let value = value_tiles.load([key_tile, group as u32]);
             let ends = end_tiles.load([0u32, key_tile]).reshape([WIDTH]);
             let allowed = tree_mask::<ROWS, WIDTH>(query_tile, key_tile, ends);
 
@@ -131,11 +124,11 @@ pub(super) fn forward<const WIDTH: usize, const SIZE: usize>(
 
 /// Multiplies each score cotangent by its key and sums over the visible keys.
 #[kernel(
-    inline_helpers(tree_mask, token_tile),
+    inline_helpers(tree_mask),
     grid(tile = queries.shape()[0] / ROWS, group = queries.shape()[1] / (MEMBERS * SIZE), member = MEMBERS),
     requires = queries.shape()[0] % ROWS == 0 && queries.shape()[1] % (MEMBERS * SIZE) == 0
-        && keys.shape()[0] * WIDTH * MEMBERS * SIZE == queries.shape()[0] * queries.shape()[1]
-        && keys.shape()[1] == WIDTH * SIZE && values.shape()[0] == keys.shape()[0] && values.shape()[1] == WIDTH * SIZE
+        && keys.shape()[0] == queries.shape()[0] && keys.shape()[1] * MEMBERS == queries.shape()[1]
+        && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
         && subtree_ends.shape()[0] == 1 && subtree_ends.shape()[1] == queries.shape()[0]
         && tiles.shape()[0] * ROWS == queries.shape()[0]
         && tiles.shape()[1] == tile_counts.shape()[1] * WINDOW_TILES && tile_counts.shape()[0] == tiles.shape()[0],
@@ -147,10 +140,10 @@ pub(super) fn query_gradients<const WIDTH: usize, const SIZE: usize>(
     #[input(data_type = BF16, rank = 2)] values: &Array,
     #[input(data_type = BF16, rank = 2, block = [ROWS, SIZE], index = [tile, group * MEMBERS + member])]
     cotangents: &Array,
-    #[input(data_type = F32, rank = 2, block = [ROWS, 1], index = [tile, group * MEMBERS + member])] maxima: &Array,
-    #[input(data_type = F32, rank = 2, block = [ROWS, 1], index = [tile, group * MEMBERS + member])]
+    #[input(data_type = F32, rank = 2, block = [1, ROWS], index = [group * MEMBERS + member, tile])] maxima: &Array,
+    #[input(data_type = F32, rank = 2, block = [1, ROWS], index = [group * MEMBERS + member, tile])]
     normalizers: &Array,
-    #[input(data_type = F32, rank = 2, block = [ROWS, 1], index = [tile, group * MEMBERS + member])]
+    #[input(data_type = F32, rank = 2, block = [1, ROWS], index = [group * MEMBERS + member, tile])]
     projections: &Array,
     #[input(data_type = U32, rank = 2)] subtree_ends: &Array,
     #[input(data_type = U8, rank = 2)] tiles: &Array,
@@ -165,16 +158,15 @@ pub(super) fn query_gradients<const WIDTH: usize, const SIZE: usize>(
 ) {
     let query = queries.load();
     let cotangent = cotangents.load();
-    let maximum = maxima.load();
-    let normalizer = normalizers.load();
-    let projection = projections.load();
+    let maximum = maxima.load().reshape([ROWS, 1]);
+    let normalizer = normalizers.load().reshape([ROWS, 1]);
+    let projection = projections.load().reshape([ROWS, 1]);
     let slots = tiles.tiles([1, 1]).pad(0);
     let counts = tile_counts.tiles([1, 1]).pad(0);
     let end_tiles = subtree_ends.tiles([1, WIDTH]).pad(0);
-    let key_tiles = keys.tiles([1, WIDTH * SIZE]).pad(0.0);
-    let value_tiles = values.tiles([1, WIDTH * SIZE]).pad(0.0);
+    let key_tiles = keys.tiles([WIDTH, SIZE]).pad(0.0);
+    let value_tiles = values.tiles([WIDTH, SIZE]).pad(0.0);
     let query_tile = tile as u32;
-    let first_row = (group as u32) * scalar::<u32>(queries.shape()[0] / WIDTH);
 
     let mut gradient = zeros::<f32>([ROWS, SIZE]);
 
@@ -189,8 +181,8 @@ pub(super) fn query_gradients<const WIDTH: usize, const SIZE: usize>(
         while slot < count {
             let row = slots.load([query_tile, first + slot]).reshape([]);
             let key_tile = first + (row as u32);
-            let key = token_tile::<WIDTH, SIZE>(key_tiles.load([first_row + key_tile, 0u32]));
-            let value = token_tile::<WIDTH, SIZE>(value_tiles.load([first_row + key_tile, 0u32]));
+            let key = key_tiles.load([key_tile, group as u32]);
+            let value = value_tiles.load([key_tile, group as u32]);
             let ends = end_tiles.load([0u32, key_tile]).reshape([WIDTH]);
             let allowed = tree_mask::<ROWS, WIDTH>(query_tile, key_tile, ends);
 
@@ -207,12 +199,11 @@ pub(super) fn query_gradients<const WIDTH: usize, const SIZE: usize>(
 
 /// Accumulates each key's score cotangents times the corresponding queries, with one partial sum per head.
 #[kernel(
-    inline_helpers(reverse_mask, token_tile),
+    inline_helpers(reverse_mask),
     grid(tile = keys.shape()[0] / ROWS, group = keys.shape()[1] / SIZE, member = MEMBERS),
     requires = keys.shape()[0] % ROWS == 0 && keys.shape()[1] % SIZE == 0
-        && queries.shape()[0] * WIDTH * SIZE == keys.shape()[0] * keys.shape()[1] * MEMBERS
-        && queries.shape()[1] == WIDTH * SIZE && cotangents.shape()[0] == queries.shape()[0]
-        && cotangents.shape()[1] == queries.shape()[1]
+        && queries.shape()[0] == keys.shape()[0] && queries.shape()[1] == keys.shape()[1] * MEMBERS
+        && cotangents.shape()[0] == queries.shape()[0] && cotangents.shape()[1] == queries.shape()[1]
         && maxima.shape()[0] * SIZE == keys.shape()[1] * MEMBERS && maxima.shape()[1] == keys.shape()[0]
         && normalizers.shape()[0] == maxima.shape()[0] && normalizers.shape()[1] == maxima.shape()[1]
         && projections.shape()[0] == maxima.shape()[0] && projections.shape()[1] == maxima.shape()[1]
@@ -243,14 +234,13 @@ pub(super) fn key_gradients<const WIDTH: usize, const SIZE: usize>(
     let ends = subtree_ends.load();
     let slots = tiles.tiles([1, 1]).pad(0);
     let counts = tile_counts.tiles([1, 1]).pad(0);
-    let query_tiles = queries.tiles([1, WIDTH * SIZE]).pad(0.0);
-    let cotangent_tiles = cotangents.tiles([1, WIDTH * SIZE]).pad(0.0);
+    let query_tiles = queries.tiles([WIDTH, SIZE]).pad(0.0);
+    let cotangent_tiles = cotangents.tiles([WIDTH, SIZE]).pad(0.0);
     let maximum_tiles = maxima.tiles([1, WIDTH]).pad(0.0);
     let normalizer_tiles = normalizers.tiles([1, WIDTH]).pad(1.0);
     let projection_tiles = projections.tiles([1, WIDTH]).pad(0.0);
     let key_tile = tile as u32;
     let head = (group as u32) * scalar::<u32>(MEMBERS) + (member as u32);
-    let first_row = head * scalar::<u32>(keys.shape()[0] / WIDTH);
 
     let mut key_gradient = zeros::<f32>([ROWS, SIZE]);
 
@@ -265,8 +255,8 @@ pub(super) fn key_gradients<const WIDTH: usize, const SIZE: usize>(
         while slot < count {
             let row = slots.load([key_tile, first + slot]).reshape([]);
             let query_tile = first + (row as u32);
-            let query = token_tile::<WIDTH, SIZE>(query_tiles.load([first_row + query_tile, 0u32]));
-            let cotangent = token_tile::<WIDTH, SIZE>(cotangent_tiles.load([first_row + query_tile, 0u32]));
+            let query = query_tiles.load([query_tile, head]);
+            let cotangent = cotangent_tiles.load([query_tile, head]);
             let maximum = maximum_tiles.load([head, query_tile]);
             let normalizer = normalizer_tiles.load([head, query_tile]);
             let projection = projection_tiles.load([head, query_tile]);
@@ -285,12 +275,11 @@ pub(super) fn key_gradients<const WIDTH: usize, const SIZE: usize>(
 
 /// Accumulates output cotangents weighted by the normalized probabilities, with one partial sum per head.
 #[kernel(
-    inline_helpers(reverse_mask, token_tile),
+    inline_helpers(reverse_mask),
     grid(tile = keys.shape()[0] / ROWS, group = keys.shape()[1] / SIZE, member = MEMBERS),
     requires = keys.shape()[0] % ROWS == 0 && keys.shape()[1] % SIZE == 0
-        && queries.shape()[0] * WIDTH * SIZE == keys.shape()[0] * keys.shape()[1] * MEMBERS
-        && queries.shape()[1] == WIDTH * SIZE && cotangents.shape()[0] == queries.shape()[0]
-        && cotangents.shape()[1] == queries.shape()[1]
+        && queries.shape()[0] == keys.shape()[0] && queries.shape()[1] == keys.shape()[1] * MEMBERS
+        && cotangents.shape()[0] == queries.shape()[0] && cotangents.shape()[1] == queries.shape()[1]
         && maxima.shape()[0] * SIZE == keys.shape()[1] * MEMBERS && maxima.shape()[1] == keys.shape()[0]
         && normalizers.shape()[0] == maxima.shape()[0] && normalizers.shape()[1] == maxima.shape()[1]
         && tiles.shape()[0] * ROWS == keys.shape()[0]
@@ -317,13 +306,12 @@ pub(super) fn value_gradients<const WIDTH: usize, const SIZE: usize>(
     let ends = subtree_ends.load();
     let slots = tiles.tiles([1, 1]).pad(0);
     let counts = tile_counts.tiles([1, 1]).pad(0);
-    let query_tiles = queries.tiles([1, WIDTH * SIZE]).pad(0.0);
-    let cotangent_tiles = cotangents.tiles([1, WIDTH * SIZE]).pad(0.0);
+    let query_tiles = queries.tiles([WIDTH, SIZE]).pad(0.0);
+    let cotangent_tiles = cotangents.tiles([WIDTH, SIZE]).pad(0.0);
     let maximum_tiles = maxima.tiles([1, WIDTH]).pad(0.0);
     let normalizer_tiles = normalizers.tiles([1, WIDTH]).pad(1.0);
     let key_tile = tile as u32;
     let head = (group as u32) * scalar::<u32>(MEMBERS) + (member as u32);
-    let first_row = head * scalar::<u32>(keys.shape()[0] / WIDTH);
 
     let mut value_gradient = zeros::<f32>([ROWS, SIZE]);
 
@@ -337,8 +325,8 @@ pub(super) fn value_gradients<const WIDTH: usize, const SIZE: usize>(
         while slot < count {
             let row = slots.load([key_tile, first + slot]).reshape([]);
             let query_tile = first + (row as u32);
-            let query = token_tile::<WIDTH, SIZE>(query_tiles.load([first_row + query_tile, 0u32]));
-            let cotangent = token_tile::<WIDTH, SIZE>(cotangent_tiles.load([first_row + query_tile, 0u32]));
+            let query = query_tiles.load([query_tile, head]);
+            let cotangent = cotangent_tiles.load([query_tile, head]);
             let maximum = maximum_tiles.load([head, query_tile]);
             let normalizer = normalizer_tiles.load([head, query_tile]);
             let allowed = reverse_mask::<WIDTH, ROWS>(query_tile, key_tile, ends);

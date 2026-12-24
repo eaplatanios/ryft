@@ -6,10 +6,11 @@ path = "tools/benchmarks/main.rs"
 [features]
 benchmark-cuda = ["ryft/cuda-13"]
 benchmark-rocm = ["ryft/rocm-10"]
-benchmark-tensor-memory = []
+benchmark-tensor-memory = ["ryft/models"]
 
 [dev-dependencies]
 ryft = { path = "../ryft", default-features = false, features = ["cutile", "mosaic", "triton"] }
 ryft-checkpoints.workspace = true
+ryft-mosaic.workspace = true
 hex.workspace = true
 sha2.workspace = true

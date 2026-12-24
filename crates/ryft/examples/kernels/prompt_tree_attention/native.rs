@@ -7,8 +7,8 @@ use ryft::kernels::{KernelCallContext, KernelDefinition, KernelError};
 use ryft::mosaic::kernels::gpu::{GpuOperation, mxfp8_quantize, nvfp4_quantize, tmem_scaled_matmul};
 use ryft::xla::ArrayCompilationTracer;
 use ryft::{
-    ArrayElement, ArrayType, DataType, Nvfp4GlobalScaling, Nvfp4ScaleSelection, ProgramError, Reshape, Transpose,
-    Typed, f8e4m3fn, f8e8m0fnu, kernel,
+    Add, ArrayElement, ArrayType, ConvertElementType, DataType, Mul, Nvfp4GlobalScaling, Nvfp4ScaleSelection,
+    ProgramError, Reduce, ReductionKind, Reshape, Transpose, Typed, f8e4m3fn, f8e8m0fnu, kernel,
 };
 
 use super::kernels::{ROWS, reverse_mask, tree_mask};
@@ -289,6 +289,109 @@ fn statistics<
     } else {
         projections.store(projection.reshape([1, ROWS]));
     }
+}
+
+/// Accumulate a numerator in the units of the running maximum. Each change of maximum rescales the previous
+/// numerator and denominator together. Encoding before the final division changes the rounding of the weights.
+#[kernel(
+    extension = GpuOperation,
+    inline_helpers(tree_mask),
+    grid(tile = ROW_TILES, head = HEADS),
+)]
+fn online<Score: ArrayElement, Scale: ArrayElement, Outer: ArrayElement, const PACKING: usize, const WIDTH: usize>(
+    #[input(data_type = Score, rank = 2, block = [ROWS, queries.shape()[1]], index = [head * ROW_TILES + tile, 0])]
+    queries: &Array,
+    #[input(
+        data_type = Scale, rank = 2,
+        block = [ROWS, query_scales.shape()[1]], index = [head * ROW_TILES + tile, 0],
+    )]
+    query_scales: &Array,
+    #[input(data_type = Outer, rank = 2, block = [ROWS, 1], index = [head * ROW_TILES + tile, 0])] query_outer: &Array,
+    #[input(data_type = Score, rank = 2)] keys: &Array,
+    #[input(data_type = Scale, rank = 2)] key_scales: &Array,
+    #[input(data_type = Outer, rank = 2)] key_outer: &Array,
+    #[input(data_type = F8E4M3FN, rank = 2)] values: &Array,
+    #[input(data_type = F8E8M0FNU, rank = 2)] value_scales: &Array,
+    #[input(data_type = U32, rank = 2)] subtree_ends: &Array,
+    #[input(data_type = U32, rank = 2)] tiles: &Array,
+    #[input(data_type = U32, rank = 2, block = [1, 1], index = [tile, 0])] counts: &Array,
+    #[output(
+        data_type = BF16, shape = [HEADS * TOKENS, SIZE],
+        block = [ROWS, SIZE], index = [head * ROW_TILES + tile, 0],
+    )]
+    output: &mut Array,
+    #[output(data_type = F32, shape = [HEADS, TOKENS], block = [1, ROWS], index = [head, tile])] maxima: &mut Array,
+    #[output(data_type = F32, shape = [HEADS, TOKENS], block = [1, ROWS], index = [head, tile])]
+    normalizers: &mut Array,
+) {
+    let query = queries.load();
+    let scales = query_scales.load();
+
+    #[specialize]
+    let outer = if PACKING == 2 { query_outer.load() } else { scales };
+
+    let key_tiles = keys.tiles([WIDTH, keys.shape()[1]]).pad(0);
+    let blocks = key_scales.tiles([WIDTH, key_scales.shape()[1]]).pad(1);
+    let factors = key_outer.tiles([WIDTH, 1]).pad(1.0);
+    let value_tiles = values.tiles([SIZE, WIDTH]).pad(0);
+    let value_blocks = value_scales.tiles([SIZE, WIDTH / 32]).pad(1);
+    let slots = tiles.tiles([1, 1]).pad(0);
+    let ends = subtree_ends.tiles([1, WIDTH]).pad(0);
+    let count = counts.load().reshape([]);
+    let query_tile = tile as u32;
+    let first = ((head / MEMBERS) as u64) * scalar::<u64>(TOKENS / WIDTH);
+
+    let mut maximum = full::<f32>([ROWS, 1], -3.4028235e38);
+    let mut normalizer = zeros::<f32>([ROWS, 1]);
+    let mut sum = zeros::<f32>([ROWS, SIZE]);
+    let mut slot = 0u32;
+
+    #[bound(TOKENS / WIDTH)]
+    while slot < count {
+        let key_tile = slots.load([query_tile, slot]).reshape([]);
+        let row = first + (key_tile as u64);
+
+        #[specialize]
+        let scores = if PACKING == 2 {
+            product::<1, _>(
+                query,
+                scales,
+                outer,
+                key_tiles.load([row, 0u64]),
+                blocks.load([row, 0u64]),
+                factors.load([row, 0u64]),
+            )
+        } else {
+            tmem_scaled_matmul(
+                query,
+                matrix_tile::<WIDTH, SIZE, _>(key_tiles.load([row, 0u64])),
+                scales,
+                blocks.load([row, 0u64]),
+            )
+        };
+
+        let allowed = tree_mask::<ROWS, WIDTH>(query_tile, key_tile, ends.load([0u32, key_tile]).reshape([WIDTH]));
+        let masked = select(allowed, scores, -3.4028235e38);
+        let next = maximum.maximum(masked.max_keep_dims([1]));
+        let weights = select(allowed, (masked - next).exp(), 0.0);
+        let decay = (maximum - next).exp();
+        normalizer = normalizer * decay + weights.sum_keep_dims([1]);
+
+        let (packed, encoded) = mxfp8_quantize(weights);
+        sum = sum * decay
+            + tmem_scaled_matmul(
+                packed,
+                matrix_tile::<SIZE, WIDTH, _>(value_tiles.load([row, 0u64])),
+                encoded,
+                value_blocks.load([row, 0u64]),
+            );
+        maximum = next;
+        slot += 1u32;
+    }
+
+    output.store((sum / normalizer) as bf16);
+    maxima.store(maximum.reshape([1, ROWS]));
+    normalizers.store(normalizer.reshape([1, ROWS]));
 }
 
 /// Multiply probabilities by V, score cotangents by K or Q, or transposed probabilities by the output cotangents. In
@@ -592,6 +695,31 @@ fn statistics_definition<const BACKWARD: usize>(
     )
 }
 
+/// Both online formats encode the numerator in MXFP8 across a 64-token visit.
+fn online_definition(precision: Precision) -> Result<KernelDefinition<GpuOperation>, KernelError> {
+    let definition = match precision {
+        Precision::Mxfp8 => online::definition::<f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 1, 64>,
+        Precision::Nvfp4Fp8 => online::definition::<u8, f8e4m3fn, f32, 2, 64>,
+        Precision::Bf16 | Precision::Reconstructed | Precision::Nvfp4 => unreachable!(),
+    };
+    let [query, query_scales, query_outer] = packed_types(HEADS * TOKENS, SIZE, precision != Precision::Mxfp8);
+    let [key, key_scales, key_outer] = packed_types(GROUPS * TOKENS, SIZE, precision != Precision::Mxfp8);
+    let [value, value_scales, _] = packed_types(GROUPS * TOKENS / 64 * SIZE, 64, false);
+    definition(
+        &query,
+        &query_scales,
+        &query_outer,
+        &key,
+        &key_scales,
+        &key_outer,
+        &value,
+        &value_scales,
+        &ArrayType::new_static(DataType::U32, [1, TOKENS]),
+        &ArrayType::new_static(DataType::U32, [ROW_TILES, TOKENS / 64]),
+        &ArrayType::new_static(DataType::U32, [ROW_TILES, 1]),
+    )
+}
+
 /// Each program computes every channel of its output rows from the same quantized coefficients.
 fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
     precision: Precision,
@@ -753,23 +881,32 @@ fn project(
     ends.value().context().call_projected_kernel(&definition, &arguments)
 }
 
-/// Stage the forward pass without an output cotangent. Return the output followed by the channel encodings
-/// of Q and K, omitting the unused scale aliases of MXFP8.
+/// Stage the forward pass without a cotangent. Both schedules retain the channel encodings of Q and K.
+/// The online schedule also saves the output and row statistics for the softmax derivative.
 pub(super) fn forward(
     inputs: &[ArrayCompilationTracer],
     precision: Precision,
+    online: bool,
 ) -> Result<Vec<ArrayCompilationTracer>, ProgramError> {
     let query = encode(&inputs[0], SIZE, precision != Precision::Mxfp8)?;
     let key = encode(&inputs[1], SIZE, precision != Precision::Mxfp8)?;
-    let value_columns = encode(&inputs[2], 64, precision == Precision::Nvfp4)?;
-
+    let value = encode(&inputs[2], 64, precision == Precision::Nvfp4)?;
     let ends = inputs[3].reshape([1, TOKENS])?;
-    let forward = &inputs[4..6];
-    let statistics = project(&query, &key, None, &ends, &inputs[inputs.len() - 2..], precision)?;
-    let output = apply::<1>(precision, &query, &key, &value_columns, None, &statistics, &ends, forward)?;
+    let visits = &inputs[4..6];
+
+    let mut outputs = if online {
+        let right = projection_input(&key)?;
+        let arguments = [&query[..], &right[..], &value[..2], std::slice::from_ref(&ends), visits].concat();
+        let definition = online_definition(precision).map_err(ProgramError::custom)?;
+        let mut outputs = ends.value().context().call_projected_kernel(&definition, &arguments)?;
+        outputs[0] = outputs[0].reshape([HEADS, TOKENS, SIZE])?.transpose([1, 0, 2])?;
+        outputs
+    } else {
+        let statistics = project(&query, &key, None, &ends, &inputs[inputs.len() - 2..], precision)?;
+        vec![apply::<1>(precision, &query, &key, &value, None, &statistics, &ends, visits)?]
+    };
 
     let count = if precision == Precision::Mxfp8 { 2 } else { 3 };
-    let mut outputs = vec![output];
     outputs.extend_from_slice(&query[..count]);
     outputs.extend_from_slice(&key[..count]);
     Ok(outputs)
@@ -780,7 +917,11 @@ pub(super) fn attention(
     inputs: &[ArrayCompilationTracer],
     precision: Precision,
     saved: &[ArrayCompilationTracer],
+    online: bool,
 ) -> Result<Vec<ArrayCompilationTracer>, ProgramError> {
+    // Online backward takes the root mask after the visit tables and three saved arrays before Q and K.
+    let (inputs, roots) = inputs.split_at(inputs.len() - usize::from(online));
+    let (state, saved) = saved.split_at(if online { 3 } else { 0 });
     let (query, key) = if saved.is_empty() {
         let query = encode(&inputs[0], SIZE, precision != Precision::Mxfp8)?;
         let key = encode(&inputs[1], SIZE, precision != Precision::Mxfp8)?;
@@ -804,7 +945,19 @@ pub(super) fn attention(
     // keep their sum and both projections in tensor memory.
     let gradients = if precision == Precision::Nvfp4 { &inputs[5..9] } else { &inputs[7..11] };
     let (forward, reverse) = gradients.split_at(2);
-    let statistics = project(&query, &key, Some((&cotangent, &value)), &ends, forward, precision)?;
+
+    let mut statistics = if let [output, maxima, normalizers] = state {
+        // The rounded output gives an approximate correction. At a root the score derivative is exactly
+        // zero. Mask that row in both contractions, even when its encoded value differs from the output.
+        let projection = inputs[3]
+            .convert_element_type(DataType::F32)?
+            .mul(&output.convert_element_type(DataType::F32)?)?
+            .reduce(&[2], ReductionKind::Sum)?
+            .transpose([1, 0])?;
+        vec![maxima.add(&roots[0])?, normalizers.clone(), projection]
+    } else {
+        project(&query, &key, Some((&cotangent, &value)), &ends, forward, precision)?
+    };
 
     let mut outputs = Vec::new();
     if saved.is_empty() {
@@ -824,16 +977,15 @@ pub(super) fn attention(
         &ends,
         reverse,
     )?;
-    let value_gradient = apply::<MEMBERS>(
-        precision,
-        &key,
-        &query,
-        &cotangent_columns,
-        None,
-        &statistics,
-        &ends,
-        &inputs[inputs.len() - 2..],
-    )?;
+
+    // The value gradient still needs the root's unit probability.
+    if online {
+        statistics[0] = state[1].clone();
+    }
+
+    let visits = &inputs[inputs.len() - 2..];
+    let value_gradient =
+        apply::<MEMBERS>(precision, &key, &query, &cotangent_columns, None, &statistics, &ends, visits)?;
 
     outputs.extend([query_gradient, sum_heads::<SIZE, _>(&key_gradient)?, sum_heads::<SIZE, _>(&value_gradient)?]);
     Ok(outputs)
@@ -870,19 +1022,24 @@ mod tests {
         // Long prompts exceed the enumeration limit. Require a static proof of tile coverage for each
         // traversal and check that its live tiles fit in one B200 block.
         for precision in [Precision::Mxfp8, Precision::Nvfp4Fp8, Precision::Nvfp4] {
-            for definition in [
+            let mut definitions = vec![
                 statistics_definition::<0>(precision)?,
                 statistics_definition::<1>(precision)?,
                 weighted_sum_definition::<1, 0>(precision)?,
                 weighted_sum_definition::<1, 1>(precision)?,
                 weighted_sum_definition::<MEMBERS, 1>(precision)?,
                 weighted_sum_definition::<MEMBERS, 0>(precision)?,
-            ] {
+            ];
+            if precision != Precision::Nvfp4 {
+                definitions.push(online_definition(precision)?);
+            }
+
+            for definition in definitions {
                 let kernel = definition.verify_with_limit(0)?;
                 let report = Compiler.report(&kernel, &target, &options, &schedule);
                 let compiled = kernel.compile(&Compiler, &target, &options, &schedule)?;
                 if precision != Precision::Nvfp4 {
-                    assert!(report.settings().contains_key("product_pipeline"));
+                    report.require_applied("product_pipeline")?;
                 }
                 assert_eq!(report.effective_schedule().pipeline_stages(), schedule.pipeline_stages());
                 assert!(compiled.shared_memory_bytes() <= target.maximum_shared_memory_bytes());

@@ -1658,7 +1658,7 @@ pub struct KernelCompilerBinding {
     /// Host verifier work limit, which affects admission work but not compiled kernel semantics.
     maximum_programs: usize,
 
-    /// Checks a portable definition without producing a custom call. The same captured components serve compilation.
+    /// Checks a definition without producing a custom call. The same captured components serve compilation.
     inspect: Arc<InspectKernel>,
 
     /// Computes the compiler and adapter key from a report without inspecting a kernel body.
@@ -1782,14 +1782,10 @@ impl KernelCompilerBinding {
         let inspect = {
             let checked = checked.clone();
             let code_generation_key = Arc::clone(&code_generation_key);
-            Arc::new(move |definition: &KernelDefinition, action: Inspection<'_>| {
+            Arc::new(move |source: KernelSource<'_>, action: Inspection<'_>| {
                 let components = checked()?;
                 let (compiler, target, options, ..) = components.as_ref();
-                let body = definition
-                    .body()
-                    .map_operations(|operation| Ok(operation.clone().with_extension::<Extension>()))
-                    .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
-                let definition = KernelDefinition::new(definition.operation().clone(), body)?;
+                let definition = source.into_definition::<Extension>()?;
                 let verified = definition.verify_with_limit(maximum_programs)?;
                 let report = || compiler.report(&verified, target, options, &schedule);
                 let admit = |facts: &KernelExecutionFacts| {
@@ -1821,11 +1817,7 @@ impl KernelCompilerBinding {
             let (compiler, target, options, adapter, compiler_configuration, adapter_configuration) =
                 components.as_ref();
             target.admit_execution(facts)?;
-            let body = definition
-                .body()
-                .map_operations(|operation| operation.clone().map_extension(Extension::try_from))
-                .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
-            let definition = KernelDefinition::new(definition.operation().clone(), body)?;
+            let definition = KernelSource::Staged(definition).into_definition::<Extension>()?;
             let verified = definition.verify_with_limit(maximum_programs)?;
 
             // A hit still requires live admission, including resource limits and cancellation. On a miss without disk
@@ -1993,7 +1985,7 @@ impl KernelCompilerBinding {
     /// Returns [`KernelCallError`] if verification, target compatibility, compiler admission or either configuration
     /// check fails.
     pub fn admit(&self, definition: &KernelDefinition, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
-        (self.for_kernel(definition).inspect)(definition, Inspection::Admit(facts))
+        (self.for_kernel(definition).inspect)(KernelSource::Portable(definition), Inspection::Admit(facts))
     }
 
     /// Describes compiler decisions for a portable definition. Call [`Self::admit`] to check the installation
@@ -2004,7 +1996,7 @@ impl KernelCompilerBinding {
     /// Returns [`KernelCallError`] if verification or a configuration check fails.
     pub fn report(&self, definition: &KernelDefinition) -> Result<KernelCompilerReport, KernelCallError> {
         let mut report = KernelCompilerReport::default();
-        (self.for_kernel(definition).inspect)(definition, Inspection::Report(&mut report))?;
+        (self.for_kernel(definition).inspect)(KernelSource::Portable(definition), Inspection::Report(&mut report))?;
         Ok(report)
     }
 
@@ -2016,7 +2008,7 @@ impl KernelCompilerBinding {
         }
     }
 
-    /// Verifies the portable body once and uses the same report for diagnostics and the code generation key. The report
+    /// Verifies the staged body once and uses the same report for diagnostics and the code generation key. The report
     /// is retained even if admission or key construction fails. Compilation independently verifies the body attached to
     /// the staged call.
     ///
@@ -2026,12 +2018,12 @@ impl KernelCompilerBinding {
     /// call adapter configuration changes during inspection.
     pub(super) fn inspect_candidate(
         &self,
-        definition: &KernelDefinition,
+        definition: &KernelDefinition<KernelExtension>,
         facts: &KernelExecutionFacts,
         reports: &mut Vec<KernelCompilerReport>,
     ) -> Result<Vec<u8>, KernelCallError> {
         let mut key = Vec::new();
-        (self.inspect)(definition, Inspection::Candidate { facts, reports, key: &mut key })?;
+        (self.inspect)(KernelSource::Staged(definition), Inspection::Candidate { facts, reports, key: &mut key })?;
         Ok(key)
     }
 
@@ -2147,8 +2139,39 @@ struct KernelAssignments {
     configuration: Vec<u8>,
 }
 
-/// Inspects a portable kernel using the same compiler and adapter as the bound compilation callback.
-type InspectKernel = dyn Fn(&KernelDefinition, Inspection<'_>) -> Result<(), KernelCallError> + Send + Sync;
+/// A caller can inspect a portable definition directly. Staged calls retain their extension operations until inspection
+/// or compilation selects a compiler.
+enum KernelSource<'o> {
+    /// A portable definition supplied directly by the caller.
+    Portable(&'o KernelDefinition),
+
+    /// A staged definition whose extension operations must belong to the selected compiler's family.
+    Staged(&'o KernelDefinition<KernelExtension>),
+}
+
+impl KernelSource<'_> {
+    /// Converts the body to the selected compiler's family, rejecting extensions from any other family.
+    fn into_definition<Extension>(self) -> Result<KernelDefinition<Extension>, KernelCallError>
+    where
+        Extension: PortableKernelExtension + TryFrom<KernelExtension, Error = ProgramError>,
+    {
+        let (operation, body) = match self {
+            Self::Portable(definition) => (
+                definition.operation(),
+                definition.body().map_operations(|operation| Ok(operation.clone().with_extension::<Extension>())),
+            ),
+            Self::Staged(definition) => (
+                definition.operation(),
+                definition.body().map_operations(|operation| operation.clone().map_extension(Extension::try_from)),
+            ),
+        };
+        let body = body.map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
+        Ok(KernelDefinition::new(operation.clone(), body)?)
+    }
+}
+
+/// Inspects a kernel using the same compiler and adapter as the bound compilation callback.
+type InspectKernel = dyn Fn(KernelSource<'_>, Inspection<'_>) -> Result<(), KernelCallError> + Send + Sync;
 
 /// Derives the combined code generation key from the binding and an existing compiler report.
 type ComputeCodeGenerationKey = dyn Fn(&KernelCompilerReport) -> Result<Vec<u8>, KernelCallError> + Send + Sync;
@@ -2163,7 +2186,7 @@ type CompileKernel = dyn Send
         Option<(&DiskCache, &CacheKey, &str)>,
     ) -> Result<Cow<'o, CustomCallOperation>, KernelCallError>;
 
-/// Operations on a verified portable body that need access to the typed compiler behind a binding.
+/// Operations on a verified body that need access to the typed compiler behind a binding.
 enum Inspection<'a> {
     /// Checks live target support, compiler availability and body admission.
     Admit(&'a KernelExecutionFacts),
@@ -2930,7 +2953,7 @@ fn append_length_prefixed_pair(bytes: &mut Vec<u8>, first: &[u8], second: &[u8])
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::error::Error as _;
     use std::io;
     use std::sync::OnceLock;
@@ -2997,7 +3020,7 @@ mod tests {
     type KernelBuilder = ProgramBuilder<ArrayIrValue<CoreArray>, PortableKernelOperation>;
 
     impl KernelCompilerBinding {
-        /// Counts entries into the binding's portable body verifier, independently of the compilation callback.
+        /// Counts entries into the binding's body verifier, independently of the compilation callback.
         pub(in crate::kernels) fn with_inspection_count(mut self, count: Arc<AtomicUsize>) -> Self {
             let inspect = self.inspect;
             self.inspect = Arc::new(move |definition, action| {
@@ -3030,7 +3053,7 @@ mod tests {
     /// `FAMILY` distinguishes otherwise identical families, so that tests can stage the operations of one family and
     /// select a compiler for another.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    struct FixtureExtension<const FAMILY: usize> {
+    pub(in crate::kernels) struct FixtureExtension<const FAMILY: usize> {
         key: u32,
     }
 
@@ -3162,7 +3185,7 @@ mod tests {
 
     /// Traces a scalar identity through a typed operation of the fixture compiler. A zero key models an extension
     /// without a semantic encoding.
-    fn extended_definition(key: u32) -> KernelDefinition<FixtureExtension<0>> {
+    pub(in crate::kernels) fn extended_definition(key: u32) -> KernelDefinition<FixtureExtension<0>> {
         KernelDefinition::trace(scalar_call(), |(references, _)| {
             let input = references[0].read()?;
             let output = references[0].context().bind(
@@ -3597,7 +3620,7 @@ mod tests {
     }
 
     /// Admits only extensions from `FAMILY` while keeping all other compiler inputs fixed.
-    fn extension_binding<const FAMILY: usize>(target: &'static str) -> KernelCompilerBinding {
+    pub(in crate::kernels) fn extension_binding<const FAMILY: usize>(target: &'static str) -> KernelCompilerBinding {
         KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<FAMILY>>(
             Compiler,
             FixtureTarget::Available,
@@ -8117,10 +8140,16 @@ mod tests {
             },
         );
 
-        let binding = extension_binding::<0>("fixture");
         // Identical compiler configuration never bypasses the current body's family admission.
+        let binding = extension_binding::<0>("fixture");
         assert_eq!(portable.configuration(), binding.configuration());
         let binding = portable.with_kernel(&definition, binding).unwrap();
+        let compiler = binding.for_kernel(&restored);
+        let mut reports = Vec::new();
+        let key = compiler.inspect_candidate(&restored, &facts().unwrap(), &mut reports).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(compiler.code_generation_key(&reports[0]), Ok(key));
+
         let selected =
             select_kernels(&program, Some(&binding), &["fixture".to_owned()], LoweringRules::builtin(), None, facts)
                 .unwrap()
@@ -8320,11 +8349,11 @@ mod tests {
 
     #[test]
     fn test_kernel_compiler_binding_inspect_candidate() {
-        let definition = definition();
         let facts = facts().unwrap();
         let compiler = binding(u32::MAX);
         let mut reports = Vec::new();
-        let report = compiler.report(&definition).unwrap();
+        let report = compiler.report(&definition()).unwrap();
+        let definition = restored_definition();
         assert_eq!(
             compiler.inspect_candidate(&definition, &facts, &mut reports),
             compiler.code_generation_key(&report),

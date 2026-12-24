@@ -1,11 +1,12 @@
-//! Runs grouped-query attention and its backward pass on two prompts that share a prefix, followed by an
-//! unrelated prompt. Each query attends to itself and its ancestors. The queries already include any desired
+//! Runs grouped-query attention and its backward pass on two prompts that share a prefix, an unrelated prompt
+//! and a single token. Each query attends to itself and its ancestors. The queries already include any desired
 //! scaling, so the attention formula is `softmax(Q Kᵀ) V` over the visible keys.
 //!
 //! ```text
 //!  0 ── … ── 15 ─┬─ 16 ── … ── 98
 //!                └─ 99 ── … ── 191
-//!  192 ── … ── 255
+//!  192 ── … ── 254
+//!  255
 //! ```
 //!
 //! Numbering tokens in depth-first order puts each subtree in a contiguous interval. For instance, token 99 can
@@ -33,6 +34,11 @@
 //! passes. Add `--split` to run forward without the cotangent and keep the channel encodings of Q and K on the
 //! GPU. Backward recomputes the row statistics while accumulating the correction for the softmax derivative.
 //!
+//! With `--online`, MXFP8 and mixed NVFP4/FP8 run split calls and accumulate the numerator while computing row
+//! statistics. Backward uses the inner product of the BF16 output and cotangent as an approximate correction.
+//! Compared with `--split`, this saves one traversal in each pass. It changes the rounding of the output and
+//! the query and key gradients.
+//!
 //! The mask excludes invisible keys from softmax. Packing V along tokens still lets a later token or a sibling in the
 //! same block influence the scale used to round a visible value. Use the BF16 or reconstructed mode when each output
 //! must be independent of all invisible inputs.
@@ -54,6 +60,8 @@
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --nvfp4
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention \
 //!   -- --cuda --mxfp8 --split
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention \
+//!   -- --cuda --nvfp4-fp8 --online
 //! ```
 
 use std::error::Error;
@@ -79,7 +87,7 @@ mod native;
 #[cfg(feature = "mosaic")]
 mod reference;
 
-/// Number of tokens in the two trees together, a multiple of the output tile size.
+/// Number of tokens across all trees, a multiple of the output tile size.
 const TOKENS: usize = 256;
 
 /// Number of key/value heads.
@@ -116,7 +124,7 @@ impl Precision {
 /// Returns the previous token on the same path, including the jump back to the shared prefix at token 99.
 fn parent(token: usize) -> Option<usize> {
     match token {
-        0 | 192 => None,
+        0 | 192 | 255 => None,
         99 => Some(15),
         _ => Some(token - 1),
     }
@@ -214,16 +222,6 @@ fn reconstruct(inputs: &mut [Array]) -> Result<(), ProgramError> {
     Ok(())
 }
 
-/// Stores each tile in a single row, grouped into cells of eight tokens by eight channels. The tensor cores can
-/// read these cells in either orientation, so the two products that use a tile can share its transfer.
-fn packed<const SIZE: usize, V: Reshape + Transpose>(input: &V, heads: usize, width: usize) -> Result<V, ProgramError> {
-    let tiles = TOKENS / width;
-    input
-        .reshape([tiles, width / 8, 8, heads, SIZE / 8, 8])?
-        .transpose([3, 0, 4, 1, 2, 5])?
-        .reshape([heads * tiles, width * SIZE])
-}
-
 /// Sums the partial gradients from the query heads that share a key/value head.
 fn sum_heads<const SIZE: usize, V: Reshape + ConvertElementType + Reduce>(input: &V) -> Result<V, ProgramError> {
     input
@@ -260,53 +258,50 @@ where
         });
     };
 
-    let query = queries.reshape([TOKENS, HEADS * SIZE])?;
-    let key = keys.reshape([TOKENS, GROUPS * SIZE])?;
+    // Flatten the heads into the channel axis so that every pass can read the same token-major matrices.
+    let queries = queries.reshape([TOKENS, HEADS * SIZE])?;
+    let keys = keys.reshape([TOKENS, GROUPS * SIZE])?;
+    let values = values.reshape([TOKENS, GROUPS * SIZE])?;
     let end_rows = ends.reshape([1, TOKENS])?;
-    let (output, maxima, normalizers) = forward::<64, SIZE, _>(
-        &query,
-        &packed::<SIZE, _>(keys, GROUPS, 64)?,
-        &packed::<SIZE, _>(values, GROUPS, 64)?,
-        &end_rows,
-        tiles,
-        counts,
-    )?;
+    let (output, maxima, normalizers) = forward::<64, SIZE, _>(&queries, &keys, &values, &end_rows, tiles, counts)?;
 
     // Subtracting this inner product from every weight cotangent gives the softmax derivative after
-    // multiplication by the normalized probability. The key gradient reads these inner products by head.
+    // multiplication by the normalized probability. Both score gradients read these inner products by head.
     let output = output.reshape([TOKENS, HEADS, SIZE])?;
     let projections = cotangents
         .convert_element_type(DataType::F32)?
         .mul(&output.convert_element_type(DataType::F32)?)?
-        .reduce(&[2], ReductionKind::Sum)?;
+        .reduce(&[2], ReductionKind::Sum)?
+        .transpose([1, 0])?;
+    let cotangents = cotangents.reshape([TOKENS, HEADS * SIZE])?;
     let query_gradient = query_gradients::<32, SIZE, _>(
-        &query,
-        &packed::<SIZE, _>(keys, GROUPS, 32)?,
-        &packed::<SIZE, _>(values, GROUPS, 32)?,
-        &cotangents.reshape([TOKENS, HEADS * SIZE])?,
-        &maxima.transpose([1, 0])?,
-        &normalizers.transpose([1, 0])?,
+        &queries,
+        &keys,
+        &values,
+        &cotangents,
+        &maxima,
+        &normalizers,
         &projections,
         &end_rows,
         query_tiles,
         query_counts,
     )?;
     let key_gradient = key_gradients::<32, SIZE, _>(
-        &packed::<SIZE, _>(queries, HEADS, 32)?,
-        &key,
-        &values.reshape([TOKENS, GROUPS * SIZE])?,
-        &packed::<SIZE, _>(cotangents, HEADS, 32)?,
+        &queries,
+        &keys,
+        &values,
+        &cotangents,
         &maxima,
         &normalizers,
-        &projections.transpose([1, 0])?,
+        &projections,
         ends,
         key_tiles,
         key_counts,
     )?;
     let value_gradient = value_gradients::<64, SIZE, _>(
-        &packed::<SIZE, _>(queries, HEADS, 64)?,
-        &key,
-        &packed::<SIZE, _>(cotangents, HEADS, 64)?,
+        &queries,
+        &keys,
+        &cotangents,
         &maxima,
         &normalizers,
         ends,
@@ -393,6 +388,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut precision = Precision::Bf16;
     let mut cuda = false;
     let mut split = false;
+    let mut online = false;
     for option in std::env::args().skip(1) {
         let selected = match option.as_str() {
             "--cuda" => {
@@ -403,11 +399,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 split = true;
                 continue;
             }
+            "--online" => {
+                online = true;
+                continue;
+            }
             "--mixed" => Precision::Reconstructed,
             "--mxfp8" => Precision::Mxfp8,
             "--nvfp4-fp8" => Precision::Nvfp4Fp8,
             "--nvfp4" => Precision::Nvfp4,
-            _ => return Err("expected `--cuda`, `--split`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` or `--nvfp4`".into()),
+            _ => {
+                return Err(
+                    "expected `--cuda`, `--split`, `--online`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` or `--nvfp4`".into(),
+                );
+            }
         };
         if precision != Precision::Bf16 {
             return Err("choose at most one precision option".into());
@@ -416,13 +420,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         precision = selected;
     }
 
+    if online && !matches!(precision, Precision::Mxfp8 | Precision::Nvfp4Fp8) {
+        return Err("`--online` requires `--mxfp8` or `--nvfp4-fp8`".into());
+    }
     if split && !precision.is_native() {
         return Err("`--split` requires a block-scaled precision".into());
     }
 
     if cuda {
         #[cfg(feature = "mosaic")]
-        return cuda::run(precision, split);
+        return cuda::run(precision, split, online);
 
         #[cfg(not(feature = "mosaic"))]
         return Err("use --features mosaic,cuda-13 for the B200 example".into());
@@ -473,8 +480,22 @@ mod cuda {
         output.store(nvfp4_dequantize(elements, scales, outer));
     }
 
+    /// A root sees only itself. Adding infinity to its row maximum masks the whole row when computing
+    /// score derivatives. Each tree occupies the interval from its root to its exclusive subtree end.
+    fn root_mask(ends: &[u32]) -> Vec<f32> {
+        let mut mask = vec![0.0; ends.len()];
+        let mut root = 0;
+        for (token, &end) in ends.iter().enumerate() {
+            if token == root {
+                mask[token] = f32::INFINITY;
+                root = end as usize;
+            }
+        }
+        mask
+    }
+
     /// Compiles for a single B200 and copies only the four final results back to the host.
-    pub(super) fn run(precision: Precision, split: bool) -> Result<(), Box<dyn Error>> {
+    pub(super) fn run(precision: Precision, split: bool, online: bool) -> Result<(), Box<dyn Error>> {
         let session = Session::builder().platform(Platform::Cuda).build()?;
         let device = session.client().addressable_devices()?.into_iter().next().ok_or("no CUDA device")?;
         if !matches!(device.attribute("compute_capability")?, PjrtValue::String(value) if value == "10.0") {
@@ -494,6 +515,9 @@ mod cuda {
         )?;
 
         let mut inputs = example::<256>(precision)?;
+        if online {
+            inputs.push(ryft::Array::vector(root_mask(&inputs[4].elements::<u32>()?))?);
+        }
         let options = CompilationOptions::new(session.mesh([])?).with_kernel_compiler_binding(binding);
         let mut arguments = session
             .place(inputs.clone(), PlacementOptions::default())?
@@ -517,10 +541,10 @@ mod cuda {
                     }
 
                     let outputs = if forward {
-                        super::native::forward(&inputs, precision)?
+                        super::native::forward(&inputs, precision, online)?
                     } else if precision.is_native() {
                         let (inputs, saved) = inputs.split_at(count);
-                        super::native::attention(inputs, precision, saved)?
+                        super::native::attention(inputs, precision, saved, online)?
                     } else {
                         Vec::from(attention::<256, _>(&inputs)?)
                     };
@@ -535,12 +559,12 @@ mod cuda {
         };
 
         let mut outputs = Vec::new();
-        if split {
-            // Forward takes Q, K, V, subtree ends and the query-major tables. Only the channel encodings
-            // of Q and K join the original inputs in the backward call.
-            let end = if precision == Precision::Nvfp4 { 7 } else { 9 };
+        if split || online {
+            // Only the separate statistics traversal needs the second query-major table. Online backward
+            // reuses the output and both row statistics in addition to the channel encodings of Q and K.
+            let end = if online || precision == Precision::Nvfp4 { 7 } else { 9 };
             let mut state = execute([&arguments[..3], &arguments[4..end]].concat(), true)?;
-            outputs.push(state.remove(0));
+            outputs.push(if online { state[0].clone() } else { state.remove(0) });
             arguments.extend(state);
         }
         outputs.extend(execute(arguments, false)?);
@@ -551,7 +575,7 @@ mod cuda {
         }
 
         if precision.is_native() {
-            return super::reference::check(&inputs, &host, precision);
+            return super::reference::check(&inputs, &host, precision, online);
         }
         if precision == Precision::Reconstructed {
             reconstruct(&mut inputs)?;

@@ -26,8 +26,8 @@ license.workspace = true
 
 [package.metadata.docs.rs]
 features = [
-    "checkpoints", "datasets", "optimizers", "sequences", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
-    "metal", "mps",
+    "checkpoints", "datasets", "models", "optimizers", "sequences", "cutile", "mosaic", "cuda-12", "cuda-13",
+    "rocm-10", "tpu", "neuron", "metal", "mps",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
@@ -48,6 +48,7 @@ ryft-datasets = { workspace = true, optional = true, features = ["compression", 
 ryft-kernels.workspace = true
 ryft-macros.workspace = true
 ryft-mlir = { workspace = true, optional = true }
+ryft-models = { workspace = true, optional = true }
 ryft-mosaic = { workspace = true, optional = true, features = ["xla"] }
 ryft-optimizers = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
@@ -82,6 +83,7 @@ object-store = ["ryft-core/object-store", "ryft-checkpoints?/object-store", "ryf
 zarr = ["checkpoints", "ryft-checkpoints/zarr"]
 zstd = ["zarr", "ryft-checkpoints/zstd"]
 datasets = ["dep:ryft-datasets"]
+models = ["dep:ryft-models"]
 optimizers = ["dep:ryft-optimizers"]
 sequences = ["dep:ryft-sequences"]
 
@@ -98,7 +100,7 @@ metal = ["xla", "ryft-xla/metal"]
 mps = ["xla", "ryft-xla/mps"]
 
 cutile = ["cuda", "xla", "ryft-cuda/cutile"]
-mosaic = ["xla", "dep:ryft-mosaic"]
+mosaic = ["xla", "dep:ryft-mosaic", "ryft-models?/mosaic"]
 triton = ["dep:ryft-triton"]
 
 [[example]]
@@ -149,6 +151,11 @@ required-features = ["checkpoints", "datasets"]
 name = "kernels_cutile"
 path = "examples/kernels/cutile.rs"
 required-features = ["cutile"]
+
+[[example]]
+name = "kernels_grouped"
+path = "examples/kernels/grouped.rs"
+required-features = ["models", "mosaic"]
 
 [[example]]
 name = "kernels_loops"

@@ -254,7 +254,8 @@ CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --no
 
 Each `tensor_memory_attention` record gives the shape, thread count, stage count and 32 synchronized `host_ns` timings
 for seven iterations after four warmups. Timings include dispatch and exclude compilation, reload and input transfer.
-These measurements cover individual products and do not measure an attention layer.
+For the complete forward and backward passes on local and global layers, see the
+[prompt tree attention benchmark](prompt_tree/USAGE.md).
 
 On one GPU, the [two-block products](kernels/tensor_memory.rs) use `MXFP8` at K=64 and `NVFP4` at K=128. The first input
 set doubles the left scale at row 128. The second varies both operands and scales, including signed `NVFP4` scales. Each

@@ -172,6 +172,9 @@ enum LoopLoad {
 
     /// The load reads a prefetched slot of the ring.
     Prefetched,
+
+    /// The copy issuer transfers a matrix directly into a swizzled slot for the tensor cores.
+    Matrix,
 }
 
 /// The shared memory layout admitted for a launch.
@@ -218,13 +221,25 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         .map(|(index, r#type)| (index + usize::from(has_assertions && index >= input_count), r#type.clone()))
         .collect::<Vec<_>>();
 
+    // Explicit transfers own their descriptors through copy tokens. Product loops reuse one descriptor per input.
+    let copies = plan
+        .tma_copies
+        .iter()
+        .map(|copy| (copy.token(), (plan.buffer_indices[copy.source_parameter()], None)));
+    let matrices = plan
+        .paired
+        .iter()
+        .flat_map(|pipeline| pipeline.matrices())
+        .map(|matrix| (matrix.input(), (plan.buffer_indices[matrix.parameter()], Some(matrix.shape()))));
+    let (owners, sources): (Vec<_>, Vec<_>) = copies.chain(matrices).unzip();
+
     let module = module::build(
         mlir_context,
         target,
         "ryft_kernel",
         &buffer_layout,
         &plan.shared_memory,
-        &plan.tma_copies.iter().map(|copy| plan.buffer_indices[copy.source_parameter()]).collect::<Vec<_>>(),
+        &sources,
         [parallel_count.max(1) * target.blocks_per_cluster() as usize, 1, 1],
         |block, globals, shared, descriptors| {
             if parallel_count == 0 {
@@ -277,12 +292,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                 specialized,
                 cluster_rank: None,
                 first_channel: None,
-                tma_descriptors: plan
-                    .tma_copies
-                    .iter()
-                    .zip(descriptors)
-                    .map(|(copy, descriptor)| (copy.token(), *descriptor))
-                    .collect(),
+                tma_descriptors: owners.into_iter().zip(descriptors.iter().copied()).collect(),
                 instruction_scratch: {
                     let mut offset = plan.storage.len();
                     plan.instruction_scratch
@@ -407,7 +417,7 @@ struct MatrixPlan {
     /// Products whose right input can use the original shared tile without rearranging its elements.
     tiles: HashMap<InstructionId, TileLayout>,
 
-    /// Products sharing a tile with other readers. Only the product pipeline guarantees a complete copy for all uses.
+    /// Products that need the product pipeline to share a tile across readers or swizzle it during the copy.
     shared_tiles: HashMap<InstructionId, TileLayout>,
 
     /// Physical owner of a matrix operand, result or completion barrier reused after its previous lifetime.
@@ -2472,9 +2482,9 @@ mod tests {
     }
 
     /// Projects ordinary rows and accumulates a second product from native cells using the encoded projection.
-    pub(super) fn scaled_projection_definition() -> KernelDefinition<GpuOperation> {
+    pub(super) fn scaled_projection_definition<const RESCALE: usize>() -> KernelDefinition<GpuOperation> {
         #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
-        fn project(
+        fn project<const RESCALE: usize>(
             #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
             #[input(data_type = F8E8M0FNU, rank = 2)] left_scales: &Array,
             #[input(data_type = F8E4M3FN, rank = 2)] right: &Array,
@@ -2497,12 +2507,20 @@ mod tests {
                 let (elements, encoded) = mxfp8_quantize(projection);
                 let cells = weights.load([index, 0]).reshape([32, 2, 8, 16]);
                 let weight = cells.transpose([0, 2, 1, 3]).reshape([256, 32]).transpose([1, 0]);
-                total += tmem_scaled_matmul(elements, weight, encoded, factors.load([index, 0]));
+
+                #[specialize]
+                if RESCALE == 1 {
+                    total = total * projection.max_keep_dims([1])
+                        + tmem_scaled_matmul(elements, weight, encoded, factors.load([index, 0]));
+                } else {
+                    total += tmem_scaled_matmul(elements, weight, encoded, factors.load([index, 0]));
+                }
             }
+
             output.store(total);
         }
 
-        project::definition(
+        project::definition::<RESCALE>(
             &ArrayType::new_static(DataType::F8E4M3FN, [128, 32]),
             &ArrayType::new_static(DataType::F8E8M0FNU, [128, 1]),
             &ArrayType::new_static(DataType::F8E4M3FN, [96, 32]),

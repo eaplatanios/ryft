@@ -609,8 +609,9 @@ mod tests {
         // The compiled four-over-six rule reproduces the bytes of the `NVFP4` checkpoint codec, like the reference
         // backend does. The first row ties with adjacent pairs but favors four with a left fold, and it has a subnormal
         // scale. Encoders derived from rounded global scales would change an element in the second and fourth rows and
-        // the scale of the second block in the third row.
-        let mut values = [0f32; 128];
+        // the scale of the second block in the third row. In the last row, an approximate division can move the scaled
+        // value of `31.875` just below the midpoint `0.75`, changing its code from 2 to 1.
+        let mut values = [0f32; 160];
         values[..8].copy_from_slice(&[8.0, 5.0, 6.0, 7.0, 1.0, 2.0, 5.0, 3.0]);
         values[16] = -0.000_1;
         [(32, -1456.0), (37, 182.0), (44, 912.0)]
@@ -622,8 +623,9 @@ mod tests {
         [(119, -1792.0), (123, 10240.0), (124, -1280.0)]
             .into_iter()
             .for_each(|(index, value)| values[index] = value);
+        values[128..131].copy_from_slice(&[255.0, 31.875, 42.5]);
         let (elements, scales, global_scale) =
-            compile_nvfp4(&values, [4, 32], BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice))?;
+            compile_nvfp4(&values, [5, 32], BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice))?;
 
         let global_scales = values
             .as_chunks::<32>()
@@ -632,13 +634,14 @@ mod tests {
             .map(|row| row.iter().copied().map(f32::abs).fold(0.0, f32::max) * (1.0f32 / 1536.0))
             .collect::<Vec<_>>();
         assert_eq!(values_from_bytes::<f32>(&global_scale.copy_to_host_bytes()?), global_scales);
-        assert_eq!(scales.copy_to_host_bytes()?, vec![120, 2, 120, 0, 120, 118, 0, 120]);
-        let mut codes = vec![0u8; 128];
+        assert_eq!(scales.copy_to_host_bytes()?, vec![120, 2, 120, 0, 120, 118, 0, 120, 120, 0]);
+        let mut codes = vec![0u8; 160];
         codes[..8].copy_from_slice(&[7, 6, 6, 7, 2, 3, 6, 4]);
         codes[16] = 14;
         [(32, 15), (37, 2), (44, 6)].into_iter().for_each(|(index, code)| codes[index] = code);
         [(69, 15), (83, 9), (85, 14)].into_iter().for_each(|(index, code)| codes[index] = code);
         [(119, 10), (123, 7), (124, 10)].into_iter().for_each(|(index, code)| codes[index] = code);
+        codes[128..131].copy_from_slice(&[7, 2, 2]);
         assert_eq!(elements.copy_to_host_bytes()?, codes);
         Ok(())
     }

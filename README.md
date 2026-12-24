@@ -195,6 +195,8 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
 - **`datasets`** exposes [`ryft::datasets`][ryft-datasets] for shuffling, packing and loading training examples from
   JSON Lines, Parquet and Arrow files. With `xla`, it also places batches on devices. Enable `checkpoints` as well to
   save and restore the position of a loader.
+- **`models`** exposes [`ryft::models`][ryft-models] for training and running language models. Enable `mosaic` as well
+  to select the Mosaic GPU kernels for grouped `NVFP4` expert projections.
 - **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
 - **`sequences`** exposes [`ryft::sequences`][ryft-sequences] for encoding and decoding text with the tokenizer of a
   language model and for rendering conversations in the format that a model expects.

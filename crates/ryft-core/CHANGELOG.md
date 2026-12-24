@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `BlockScaleRule::Nvfp4` to choose global scaling and block scale selection independently. Use
   `Nvfp4ScaleSelection::Six` to skip the comparison with four. With `Nvfp4GlobalScaling::PerGroup`, pass each group's
   largest magnitude to `BlockQuantize` or `BlockScaledDot::call` to round its encoder and scale independently.
+  The portable recipe requires `f64` division to match the checkpoint codec's rounding of `f32` scale factors.
 
 ### Changed
 

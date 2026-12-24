@@ -1,6 +1,5 @@
-//! Block quantization. Each lane owns one element of a distributed tile or a complete register row. An XOR reduction
-//! pairs adjacent errors first and keeps the two halves of an `NVFP4` warp independent. Reconstruction needs no
-//! collective.
+//! Block quantization. A lane encodes one or two values of a distributed tile or a complete register row.
+//! Each `NVFP4` block reduces adjacent errors first. Reconstruction needs no collective.
 
 use ryft_core::{ArrayType, DataType, Nvfp4GlobalScaling, Nvfp4ScaleSelection};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
@@ -14,6 +13,11 @@ use crate::kernels::gpu::lowering::{
     Buffer, KernelValue, Lowered, Lowering, Participants, Storage, append, element_count, shape,
 };
 use crate::kernels::gpu::quantization::QuantizationOperation;
+
+/// Each lane retains two consecutive values while the warp reduces a 64-element row.
+pub(super) fn pairs_nvfp4(input: &ArrayType, scaling: Nvfp4GlobalScaling) -> bool {
+    scaling == Nvfp4GlobalScaling::PerSlice && matches!(input.static_dimensions().as_deref(), Some([_, 64]))
+}
 
 impl<'c, 't> Lowering<'c, 't> {
     /// Emits the complete tile operation and publishes its outputs to the next consumer in the kernel.
@@ -164,7 +168,7 @@ impl<'c, 't> Lowering<'c, 't> {
             lowering.reduce_lanes(body, maximum, 32, false)
         };
 
-        let encode = |lowering: &mut Self, body: &mut DetachedBlock<'c, 't>, group, start, first, maximum| {
+        let factors = |lowering: &Self, body: &mut DetachedBlock<'c, 't>, group, first, maximum| {
             // Taking the reciprocal of the stored outer scale changes the winning target near rounding boundaries.
             let shared = global_scaling == Nvfp4GlobalScaling::PerGroup;
             let denominator = lowering.float32(body, if shared { 2688.0 } else { 1536.0 })?;
@@ -180,51 +184,37 @@ impl<'c, 't> Lowering<'c, 't> {
             let leader = append(body, arith::cmpi(first, zero, IntegerComparisonPredicate::Equal, location)?)?;
             lowering.when(body, leader, |body| lowering.store(body, outer, group, scale))?;
 
+            Ok::<_, Error>([scale, encoder, decoder])
+        };
+
+        if pairs_nvfp4(&input.r#type, global_scaling) {
+            return self.distributed(block, groups * 32, |lowering, body, thread| {
+                let group = append(body, arith::divui(thread, warp, location)?)?;
+                let lane = append(body, arith::remui(thread, warp, location)?)?;
+                let low = append(body, arith::addi(thread, thread, location)?)?;
+                let one = lowering.index(body, 1)?;
+                let high = append(body, arith::addi(low, one, location)?)?;
+                let low = lowering.quantization_input(body, input, low)?;
+                let high = lowering.quantization_input(body, input, high)?;
+                let a = append(body, math::absf(low, location)?)?;
+                let b = append(body, math::absf(high, location)?)?;
+                let maximum = append(body, arith::maximumf(a, b, location)?)?;
+                let maximum = lowering.reduce_lanes(body, maximum, 32, false)?;
+                let factors = factors(lowering, body, group, lane, maximum)?;
+                let (bits, packed) = lowering.nvfp4_codes(body, &[low, high], factors, scale_selection)?;
+                let byte =
+                    append(body, arith::trunci(packed, lowering.mlir_context.signless_integer_type(8), location)?)?;
+                lowering.store(body, elements, thread, byte)?;
+                lowering.store_group(body, scales, thread, bits, 8)
+            });
+        }
+
+        let encode = |lowering: &mut Self, body: &mut DetachedBlock<'c, 't>, group, start, first, maximum| {
+            let factors = factors(lowering, body, group, first, maximum)?;
             lowering.strided(body, first, count.next_multiple_of(32), stride, |lowering, body, offset| {
                 let index = position(body, start, offset)?;
                 let value = lowering.quantization_input(body, input, index)?;
-                let magnitude = append(body, math::absf(value, location)?)?;
-                let maximum = lowering.reduce_lanes(body, magnitude, 16, false)?;
-                let candidate = |body: &mut DetachedBlock<'c, 't>, reciprocal| {
-                    let reciprocal = lowering.float32(body, reciprocal)?;
-                    let factor = append(body, arith::mulf(encoder, reciprocal, location)?)?;
-                    let scaled = append(body, arith::mulf(maximum, factor, location)?)?;
-                    let bits = lowering.encode(body, scaled, DataType::F8E4M3FN)?;
-                    let block_scale = lowering.decode(body, bits, DataType::F8E4M3FN)?;
-                    let divisor = append(body, arith::mulf(block_scale, decoder, location)?)?;
-                    let inverse = lowering.saturated_divide(body, one, divisor)?;
-                    let scaled = append(body, arith::mulf(value, inverse, location)?)?;
-                    let code = lowering.encode(body, scaled, DataType::F4E2M1FN)?;
-                    Ok::<_, Error>((bits, code, block_scale))
-                };
-
-                let (six_bits, six_code, six_scale) = candidate(body, 1.0 / 6.0)?;
-                let (bits, code) = match scale_selection {
-                    Nvfp4ScaleSelection::Six => (six_bits, six_code),
-                    Nvfp4ScaleSelection::FourOverSix => {
-                        // Computing the error from magnitudes keeps the final multiply separate from subtraction.
-                        let error = |body: &mut DetachedBlock<'c, 't>, code, block_scale| {
-                            let restored = lowering.decode(body, code, DataType::F4E2M1FN)?;
-                            let restored = append(body, arith::mulf(restored, block_scale, location)?)?;
-                            let restored = append(body, arith::mulf(restored, scale, location)?)?;
-                            let restored = append(body, math::absf(restored, location)?)?;
-                            let error = append(body, arith::subf(restored, magnitude, location)?)?;
-                            let error = append(body, math::absf(error, location)?)?;
-                            lowering.reduce_lanes(body, error, 16, true)
-                        };
-                        let six = error(body, six_code, six_scale)?;
-                        let (four_bits, four_code, four_scale) = candidate(body, 0.25)?;
-                        let four = error(body, four_code, four_scale)?;
-                        let better = append(
-                            body,
-                            arith::cmpf(four, six, FloatingPointComparisonPredicate::LessThan, location)?,
-                        )?;
-                        let bits = append(body, arith::select(better, four_bits, six_bits, location)?)?;
-                        let code = append(body, arith::select(better, four_code, six_code, location)?)?;
-                        (bits, code)
-                    }
-                };
-
+                let (bits, code) = lowering.nvfp4_codes(body, &[value], factors, scale_selection)?;
                 let high = lowering.shuffle(body, code, 1)?;
                 let shift = lowering.integer(body, 32, 4)?;
                 let high = append(body, arith::shli(high, shift, location)?)?;
@@ -282,6 +272,81 @@ impl<'c, 't> Lowering<'c, 't> {
                 encode(lowering, body, group, start, lane, maximum)
             })
         }
+    }
+
+    /// Chooses the scale for a 16-element block. A lane contributes either one value or a pair of consecutive values.
+    /// In the latter case it performs the first step of each reduction locally, in the same order.
+    fn nvfp4_codes(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        values: &[KernelValue<'c, 't>],
+        [scale, encoder, decoder]: [KernelValue<'c, 't>; 3],
+        selection: Nvfp4ScaleSelection,
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+        debug_assert!(matches!(values.len(), 1 | 2));
+
+        let location = self.location;
+        let lanes = 16 / values.len();
+
+        let mut maximum = append(block, math::absf(values[0], location)?)?;
+        if let [_, high] = values {
+            let high = append(block, math::absf(*high, location)?)?;
+            maximum = append(block, arith::maximumf(maximum, high, location)?)?;
+        }
+
+        let maximum = self.reduce_lanes(block, maximum, lanes, false)?;
+        let one = self.float32(block, 1.0)?;
+        let candidate = |body: &mut DetachedBlock<'c, 't>, reciprocal| {
+            let reciprocal = self.float32(body, reciprocal)?;
+            let factor = append(body, arith::mulf(encoder, reciprocal, location)?)?;
+            let scaled = append(body, arith::mulf(maximum, factor, location)?)?;
+            let bits = self.encode(body, scaled, DataType::F8E4M3FN)?;
+            let block_scale = self.decode(body, bits, DataType::F8E4M3FN)?;
+            let divisor = append(body, arith::mulf(block_scale, decoder, location)?)?;
+            let inverse = self.saturated_divide(body, one, divisor)?;
+
+            let mut packed = None;
+            let mut error = None;
+            for &value in values {
+                let scaled = append(body, arith::mulf(value, inverse, location)?)?;
+                let code = self.encode(body, scaled, DataType::F4E2M1FN)?;
+                packed = Some(if let Some(low) = packed {
+                    let shift = self.integer(body, 32, 4)?;
+                    let high = append(body, arith::shli(code, shift, location)?)?;
+                    append(body, arith::ori(low, high, location)?)?
+                } else {
+                    code
+                });
+
+                if selection == Nvfp4ScaleSelection::FourOverSix {
+                    // Comparing magnitudes keeps the final multiply separate from subtraction.
+                    let restored = self.decode(body, code, DataType::F4E2M1FN)?;
+                    let restored = append(body, arith::mulf(restored, block_scale, location)?)?;
+                    let restored = append(body, arith::mulf(restored, scale, location)?)?;
+                    let restored = append(body, math::absf(restored, location)?)?;
+                    let magnitude = append(body, math::absf(value, location)?)?;
+                    let difference = append(body, arith::subf(restored, magnitude, location)?)?;
+                    let difference = append(body, math::absf(difference, location)?)?;
+                    error = Some(if let Some(previous) = error {
+                        append(body, arith::addf(previous, difference, location)?)?
+                    } else {
+                        difference
+                    });
+                }
+            }
+
+            let error = error.map(|error| self.reduce_lanes(body, error, lanes, true)).transpose()?;
+            Ok::<_, Error>((bits, packed.unwrap(), error))
+        };
+
+        let (bits, code, error) = candidate(block, 1.0 / 6.0)?;
+        let Some(six) = error else { return Ok((bits, code)) };
+        let (four_bits, four_code, four) = candidate(block, 0.25)?;
+        let better =
+            append(block, arith::cmpf(four.unwrap(), six, FloatingPointComparisonPredicate::LessThan, location)?)?;
+        let bits = append(block, arith::select(better, four_bits, bits, location)?)?;
+        let code = append(block, arith::select(better, four_code, code, location)?)?;
+        Ok((bits, code))
     }
 
     /// Encodes one distributed `MXFP8` block per warp.
@@ -699,6 +764,34 @@ mod tests {
 
         // The two rules produce identical outer scale shapes for one row, but their rounding and range still differ.
         assert_eq!(factors, [i64::from((1.0f32 / 1536.0).to_bits()), i64::from(2688.0f32.to_bits())]);
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_quantization_nvfp4_pairs() {
+        let context = Context::new();
+        let definition = nvfp4::definition(&ArrayType::new_static(DataType::F32, [2, 64])).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(32).unwrap();
+        let module = Compiler
+            .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+            .unwrap();
+
+        assert_eq!(module.verify(), Ok(true));
+
+        // Each per-row candidate packs two local nibbles before selection. The shared maximum still
+        // uses one element per lane and obtains the high nibble from its neighbor after selection.
+        let sources = operations(&module)
+            .into_iter()
+            .filter(|op| op.name().as_str() == Ok("arith.ori"))
+            .map(|op| producer(op.operand_value(1).unwrap()))
+            .filter(|op| op.name().as_str() == Ok("arith.shli"))
+            .map(|op| {
+                assert_eq!(integer_constant(op.operand_value(1).unwrap()), 4);
+                producer(op.operand_value(0).unwrap()).name().as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sources, ["arith.ori", "arith.ori", "gpu.shuffle"]);
         assert_serializes(&module);
     }
 

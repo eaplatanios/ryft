@@ -68,9 +68,9 @@
 //!
 //! # Asynchronous Copies
 //!
-//! [`Options::with_tma`] selects the tensor memory accelerator (TMA) for whole boxes transferred from global to shared
-//! memory with checked descriptor geometry. Up to two TMA copies to distinct scratch allocations may overlap. Wait on
-//! their tokens in either order. Each wait publishes only its own transfer.
+//! [`Options::with_tma`] selects the tensor memory accelerator (TMA) for explicit copies of whole boxes from global
+//! to shared memory with checked descriptor geometry. Up to two TMA copies to distinct scratch allocations may
+//! overlap. Wait on their tokens in either order. Each wait publishes only its own transfer.
 //!
 //! With explicit global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each thread to one
 //! through eight committed groups. The default is one. Issue two copies to distinct scratch allocations before the
@@ -409,7 +409,7 @@ pub struct Options {
     /// Maximum number of instructions and individual literal elements admitted before native IR construction.
     maximum_instructions: usize,
 
-    /// Whether eligible global-to-shared copies use the tensor memory accelerator.
+    /// Whether explicit asynchronous global-to-shared copies use the tensor memory accelerator.
     tma: bool,
 
     /// Explicit native matrix multiplication selection, absent for the scalar baseline.
@@ -426,9 +426,10 @@ impl Options {
         self
     }
 
-    /// Selects TMA for asynchronous global-to-shared copies. The compiler checks descriptor geometry, alignment
-    /// and target support. Each copy has its own transaction barrier. At most two may be pending, independent of
-    /// the [buffering depth](KernelSchedule::buffering_depth) for ordinary copy groups.
+    /// Selects TMA for explicit asynchronous global-to-shared copies. The compiler checks descriptor geometry,
+    /// alignment and target support. Each copy has its own transaction barrier. At most two may be pending,
+    /// independent of the [buffering depth](KernelSchedule::buffering_depth) for ordinary copy groups. Product
+    /// pipelines can use TMA for strided matrix tiles independently of this option.
     #[inline]
     pub fn with_tma(mut self, tma: bool) -> Self {
         self.tma = tma;
@@ -451,7 +452,7 @@ impl Options {
         self.maximum_instructions
     }
 
-    /// Returns whether asynchronous copies require the tensor memory accelerator.
+    /// Returns whether explicit asynchronous copies require the tensor memory accelerator.
     #[inline]
     pub fn tma(&self) -> bool {
         self.tma

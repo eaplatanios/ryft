@@ -20,9 +20,10 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, TypeRef, UnknownLoca
 
 use crate::kernels::gpu::lowering::arrays::one_bits;
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
+use crate::kernels::gpu::lowering::memory::descriptor_capacity;
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::pipeline::{
-    Pipeline, PipelineStore, capture_starts, plan_product_loop, source_parameter,
+    MATRIX_ALIGNMENT, MatrixCopy, Pipeline, PipelineStore, capture_starts, plan_product_loop, source_parameter,
 };
 use crate::kernels::gpu::lowering::placement::{Pair, slot};
 use crate::kernels::gpu::lowering::rows::Rows;
@@ -55,6 +56,9 @@ pub(super) struct ProductPipeline {
 
     /// Loops in execution order. Each loop drains before the next one reuses its shared storage.
     loops: Vec<ProductLoop>,
+
+    /// One tensor map for each strided matrix parameter, shared across all iterations and loops.
+    matrices: Vec<MatrixCopy>,
 
     /// Stores that consume the final sum, row scalars and induction variable.
     epilogue: Epilogue,
@@ -93,6 +97,7 @@ impl ProductPipeline {
         };
 
         let mut loops = Vec::<ProductLoop>::new();
+        let mut matrices = Vec::<MatrixCopy>::new();
         let mut invariant = None;
         let mut sum = None;
         let mut initial_sum = None;
@@ -134,9 +139,28 @@ impl ProductPipeline {
                 return None;
             }
 
-            plan.product_fallback = Some((leader, "requires a bounded loop with aligned, contiguous tiles"));
+            plan.product_fallback =
+                Some((leader, "requires a bounded loop with aligned bulk copies or complete matrix windows"));
+
             let stages = operation.pipeline_stages().map_or(requested, |stages| stages.get());
-            let copies = plan_product_loop(kernel, id, stages, &starts)?;
+            let operands = [pair.first(), pair.additional(), pair.update()];
+            let swizzled = operands
+                .into_iter()
+                .flatten()
+                .filter_map(|id| plan.matrix.product_tile(id))
+                .filter(|tile| tile.swizzled())
+                .map(|tile| tile.source())
+                .collect::<Vec<_>>();
+            let copies = plan_product_loop(kernel, id, stages, &starts, &swizzled)?;
+            for matrix in copies.loads().iter().filter_map(|load| load.matrix()) {
+                if let Some(existing) = matrices.iter().find(|copy| copy.input() == matrix.input()) {
+                    if *existing != matrix {
+                        return None;
+                    }
+                } else {
+                    matrices.push(matrix);
+                }
+            }
 
             // The matrix issuer can take two extra steps to release the last slots of a signed loop.
             if copies.range().len() > i32::MAX as usize - 2 {
@@ -146,7 +170,7 @@ impl ProductPipeline {
             let scaled = if pair.scaled() {
                 Some(ScaledProducts::new(kernel, id, pair, &copies, &plan.matrix)?)
             } else {
-                for id in [pair.first(), pair.additional(), pair.update()].into_iter().flatten() {
+                for id in operands.into_iter().flatten() {
                     copies.load_offset(plan.matrix.product_tile(id)?.source())?;
                 }
                 None
@@ -213,9 +237,11 @@ impl ProductPipeline {
                 left = Some(body.instructions()[quantize.index()].inputs()[0]);
             }
 
+            // Only the matrix issuer can read a swizzled input. Row computations need ordinary element order.
             let staged = copies
                 .loads()
                 .iter()
+                .filter(|load| load.matrix().is_none())
                 .map(|load| load.output().atom())
                 .chain(copies.tables().map(|(_, entry)| entry))
                 .chain(row_inputs.iter().map(|(position, _)| body.input_ids()[*position]))
@@ -310,12 +336,17 @@ impl ProductPipeline {
             }
         }
 
-        Some(Self { setup, input, additional, sum: sum_initial, initial, loops, epilogue })
+        Some(Self { setup, input, additional, sum: sum_initial, initial, loops, matrices, epilogue })
     }
 
     /// Returns whether the ordinary lowering must emit the entry instruction at `index` before the first loop.
     pub(super) fn setup(&self, index: usize) -> bool {
         self.setup[index]
+    }
+
+    /// Returns all matrix descriptors shared by the loops.
+    pub(super) fn matrices(&self) -> &[MatrixCopy] {
+        &self.matrices
     }
 
     /// Returns the largest number of copy slots used by any loop in the chain.
@@ -398,6 +429,12 @@ impl Plan {
         maximum: usize,
     ) -> Result<bool, Error> {
         let Some(products) = ProductPipeline::new(self, kernel, stages) else { return Ok(false) };
+        if self.tma_copies.len() + products.matrices.len() > descriptor_capacity(self.buffer_types.len()) {
+            let first = products.loops[0].pair.leader();
+            self.product_fallback = Some((first, "the matrix descriptors exceed the kernel parameter limit"));
+            return Ok(false);
+        }
+
         let entry = kernel.definition().body().entry_region_ref();
         let mut storage = Vec::new();
         for (index, instruction) in entry.instructions().iter().enumerate() {
@@ -423,7 +460,14 @@ impl Plan {
             buffers.push((array, 256));
         }
 
-        let alignment = if products.loops[0].scaled.is_some() { 256 } else { 16 };
+        let alignment = if !products.matrices.is_empty() {
+            MATRIX_ALIGNMENT
+        } else if products.loops[0].scaled.is_some() {
+            256
+        } else {
+            16
+        };
+
         buffers.push((ArrayType::new_static(DataType::U8, [bytes]), alignment));
 
         let layout = match SharedMemory::new(buffers, maximum) {
@@ -447,8 +491,10 @@ impl Plan {
             for (table, _) in step.copies.tables() {
                 self.pipeline_loads.insert(table, LoopLoad::Index);
             }
+
             for load in step.copies.loads() {
-                self.pipeline_loads.insert(load.instruction(), LoopLoad::Prefetched);
+                let kind = if load.matrix().is_some() { LoopLoad::Matrix } else { LoopLoad::Prefetched };
+                self.pipeline_loads.insert(load.instruction(), kind);
             }
         }
 

@@ -19,6 +19,7 @@ use ryft_mlir::{
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
 use crate::kernels::gpu::lowering::memory::validate_tma_type;
+use crate::kernels::gpu::lowering::pipeline::MATRIX_COLUMNS;
 use crate::kernels::gpu::lowering::validation::validate_array;
 use crate::kernels::gpu::lowering::{KernelValue, SharedMemory, append};
 use crate::kernels::gpu::{Error, Target};
@@ -29,8 +30,9 @@ pub(super) const TMA_DESCRIPTOR_BYTES: usize = 128;
 /// Builds a Mosaic GPU module using the native runtime's host buffer ABI.
 ///
 /// `body` receives the launch block, global buffer memrefs, shared memory memrefs, and TMA descriptor pointers in
-/// declaration order. Each `tma_sources` entry indexes `buffer_layout`. The host captures the descriptor for each
-/// complete window by value through the pinned native Mosaic ABI. This function terminates the launch block.
+/// declaration order. Each `tma_sources` entry pairs an index into `buffer_layout` with an optional matrix window.
+/// The host captures each descriptor by value through the pinned native Mosaic ABI. This function terminates
+/// the launch block.
 ///
 /// Block arguments 0–11 are `block_id.{x,y,z}`, `thread_id.{x,y,z}`, `grid_dim.{x,y,z}`, and `block_dim.{x,y,z}`.
 /// Clustered launches append cluster IDs and grid dimensions in clusters. Arguments 15–17 lower to PTX `%nclusterid`,
@@ -47,7 +49,7 @@ pub(super) fn build<'c, 't, B>(
     kernel_name: &str,
     buffer_layout: &[(usize, ArrayType)],
     shared_memory: &SharedMemory,
-    tma_sources: &[usize],
+    tma_sources: &[(usize, Option<[usize; 2]>)],
     grid: [usize; 3],
     body: B,
 ) -> Result<Module<'c, 't>, Error>
@@ -366,7 +368,7 @@ fn tma_descriptors<'c, 't>(
     launch: &mut DetachedBlock<'c, 't>,
     buffers: KernelValue<'c, 't>,
     buffer_layout: &[(usize, ArrayType)],
-    sources: &[usize],
+    sources: &[(usize, Option<[usize; 2]>)],
     location: UnknownLocationRef<'c, 't>,
 ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
     if sources.is_empty() {
@@ -402,12 +404,10 @@ fn tma_descriptors<'c, 't>(
 
     let one = constant(block, 1)?;
     let storage = append(block, llvm::alloca(one, storage_type, pointer_type, Some(64), false, location)?)?;
-    for (index, &source) in sources.iter().enumerate() {
+    for (index, &(source, matrix)) in sources.iter().enumerate() {
         let (slot, r#type) = buffer_layout
             .get(source)
             .ok_or_else(|| Error::Invalid { message: "the TMA source buffer index is out of bounds".to_owned() })?;
-        validate_tma_type(r#type)?;
-
         let shape = r#type.static_shape().unwrap();
         let shape = shape.dimensions();
         let descriptor = address(block, storage, byte, TMA_DESCRIPTOR_BYTES * index)?;
@@ -415,19 +415,34 @@ fn tma_descriptors<'c, 't>(
         let source_slot = address(block, buffers, pointer_type, *slot)?;
         let source_pointer = append(block, llvm::load(source_slot, pointer_type, None, false, location)?)?;
 
-        // The host initializer takes strides in elements and converts to byte strides for CUDA. These dense
-        // descriptors cover the entire source, so the window and global size vectors are identical.
-        let count = constant(block, shape.len())?;
-        let sizes = append(block, llvm::alloca(count, integer_type, pointer_type, Some(8), false, location)?)?;
-        let strides = append(block, llvm::alloca(count, integer_type, pointer_type, Some(8), false, location)?)?;
-        for (axis, &extent) in shape.iter().enumerate() {
-            let size = constant(block, extent)?;
-            let size_pointer = address(block, sizes, integer_type.as_ref(), axis)?;
-            block.append_operation(llvm::store(size, size_pointer, None, false, location)?)?;
-            let stride = constant(block, shape[axis + 1..].iter().product())?;
-            let stride_pointer = address(block, strides, integer_type.as_ref(), axis)?;
-            block.append_operation(llvm::store(stride, stride_pointer, None, false, location)?)?;
-        }
+        // The host initializer converts element strides to byte strides. A matrix window visits 64 columns
+        // across all selected rows before moving to the next group, so each row of a group spans one swizzle.
+        let mut vector = |values: &[usize]| -> Result<_, Error> {
+            let count = constant(block, values.len())?;
+            let array = append(block, llvm::alloca(count, integer_type, pointer_type, Some(8), false, location)?)?;
+            for (axis, &value) in values.iter().enumerate() {
+                let value = constant(block, value)?;
+                let pointer = address(block, array, integer_type.as_ref(), axis)?;
+                block.append_operation(llvm::store(value, pointer, None, false, location)?)?;
+            }
+            Ok(array)
+        };
+
+        let (rank, sizes, strides, window, swizzle) = if let Some([rows, columns]) = matrix {
+            let pitch = shape[1];
+            let group = MATRIX_COLUMNS;
+            let sizes = vector(&[pitch / group, shape[0], group])?;
+            let strides = vector(&[group, pitch, 1])?;
+            let window = vector(&[columns / group, rows, group])?;
+            (3, sizes, strides, window, 128)
+        } else {
+            validate_tma_type(r#type)?;
+            let sizes = vector(shape)?;
+            let strides = (0..shape.len()).map(|axis| shape[axis + 1..].iter().product()).collect::<Vec<_>>();
+            (shape.len(), sizes, vector(&strides)?, sizes, 16)
+        };
+
+        let count = constant(block, rank)?;
 
         // These are the runtime element codes. A 64-bit float uses the same raw transport as an unsigned integer.
         let element = constant(
@@ -445,11 +460,11 @@ fn tma_descriptors<'c, 't>(
         )?;
 
         // The initializer maps 16 to CU_TENSOR_MAP_SWIZZLE_NONE.
-        let swizzle = constant(block, 16)?;
+        let swizzle = constant(block, swizzle)?;
         block.append_operation(func::call(
             "mosaic_gpu_init_tma_desc",
             func::CallProperties {
-                arguments: [descriptor, source_pointer, element, count, sizes, strides, swizzle, sizes]
+                arguments: [descriptor, source_pointer, element, count, sizes, strides, swizzle, window]
                     .into_iter()
                     .map(Into::into)
                     .collect(),
@@ -850,7 +865,7 @@ mod tests {
             "descriptors",
             &[(2, ArrayType::new_static(DataType::I64, [4])), (5, ArrayType::new_static(DataType::BF16, [2, 8]))],
             &SharedMemory::default(),
-            &[1, 0],
+            &[(1, None), (0, None)],
             [1, 1, 1],
             |_, _, _, descriptors| {
                 assert_eq!(descriptors.len(), 2);

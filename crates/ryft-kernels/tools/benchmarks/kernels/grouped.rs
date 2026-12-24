@@ -4,28 +4,26 @@
 use serde_json::json;
 
 use ryft::kernels::{KernelCallContext, KernelSchedule};
+use ryft::models::{ExpertProjector, MosaicNvfp4ExpertKernel, Nvfp4ExpertProjector};
 use ryft::mosaic::kernels::gpu::{
-    Compiler, GpuOperation, Mma, Options, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize, nvfp4_quantize,
-    nvfp4_quantize_with_maximum, tmem_scaled_matmul,
+    Compiler, GpuOperation, Mma, Options, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
-use ryft::xla::{ArrayCompilationTracer, KernelCompilerBinding};
+use ryft::xla::{ArrayCompilationTracer, KernelCompilerBinding, Session};
 use ryft::{
-    Abs, Array, ArrayType, BlockQuantize, ConvertElementType, DataType, Dot, DotDimensionNumbers, Nvfp4GlobalScaling,
-    Nvfp4ScaleSelection, ParameterProjection, ProgramError, Reduce, Reshape, Slice, Transpose, Typed, bf16, kernel,
+    Array, ArrayType, BlockQuantize, ConvertElementType, DataType, Nvfp4ScaleSelection, ParameterProjection,
+    ProgramError, ProjectedContext, Reshape, Transpose, Typed, bf16, differentiate_in_parent_at, kernel,
 };
 use ryft_checkpoints::Nvfp4OuterScale;
 use ryft_checkpoints::codecs::{decode_mxfp8, decode_nvfp4, encode_nvfp4};
 
+use crate::kernels::grouped_forward::{SIZE, pack, project};
+
 use super::execution::{DeviceRunner, Program, run_grouped};
 
 const EXPERTS: usize = 16;
-const SIZE: usize = 128;
 const ROWS: usize = EXPERTS * SIZE;
-const ROWS_PER_BLOCK: usize = 4;
-const ROW_TILES: usize = SIZE / ROWS_PER_BLOCK;
 const COLUMNS_PER_BLOCK: usize = 32;
-const COLUMN_TILES: usize = SIZE / COLUMNS_PER_BLOCK;
 const THREADS: u32 = 192;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -46,76 +44,28 @@ impl Pass {
             return context.call_projected_kernel(&definition, inputs);
         }
 
-        let packed = if self == Self::Inference {
-            inputs.to_vec()
-        } else {
-            let left = inputs[0].transpose([1, 0, 2])?.reshape([ROWS, SIZE])?;
-            let right = inputs[1].reshape([ROWS, SIZE])?;
-            let activations = pack_activations::definition(&left.r#type()).unwrap();
-            let mut packed = context.call_projected_kernel(&activations, &[left])?;
-
-            if matches!(self, Self::Packing { parallel: true } | Self::Batched { parallel: true }) {
-                let maxima = inputs[1].abs()?.reduce_max(&[1, 2])?.reshape([EXPERTS, 1])?;
-                let weights = pack_weight_tiles::definition(&right.r#type(), &maxima.r#type()).unwrap();
-                let mut encoded = context.call_projected_kernel(&weights, &[right, maxima])?;
-
-                // Each tile rounds the same outer scale. Keep the first copy for each expert.
-                let outer = encoded.last_mut().unwrap();
-                *outer = outer.slice_axis(0, 0, ROWS / ROWS_PER_BLOCK, ROW_TILES)?;
-                packed.extend(encoded);
-            } else {
-                let weights = pack_weights::definition(&right.r#type()).unwrap();
-                packed.extend(context.call_projected_kernel(&weights, &[right])?);
-            }
-
-            packed
-        };
-        if let Self::Packing { .. } = self {
-            return Ok(packed);
-        }
-
-        let [input, input_scales, tokens, weights, weight_scales, experts] = packed.as_slice() else { unreachable!() };
-        let forward = project::definition(
-            &input.r#type(),
-            &input_scales.r#type(),
-            &tokens.r#type(),
-            &weights.r#type(),
-            &weight_scales.r#type(),
-            &experts.r#type(),
-        )
-        .unwrap();
-        let output = context.call_projected_kernel(&forward, &packed)?.remove(0);
-        let output = output.reshape([EXPERTS, SIZE, SIZE])?.transpose([1, 0, 2])?;
         if self == Self::Inference {
-            return Ok(vec![output]);
+            return Ok(vec![project::<COLUMNS_PER_BLOCK, _>(inputs.try_into().unwrap())?]);
         }
 
+        if let Self::Packing { parallel } = self {
+            return Ok(pack(&inputs[0], &inputs[1], parallel)?.into());
+        }
+
+        if let Self::Batched { parallel } = self {
+            let projector = Nvfp4ExpertProjector::<ProjectedContext<Session, ArrayType>>::new(1, DataType::F32)?
+                .with_grouped_kernel(MosaicNvfp4ExpertKernel::<COLUMNS_PER_BLOCK>::new(parallel));
+            let (output, pullback) = differentiate_in_parent_at((inputs[0].clone(), inputs[1].clone()))
+                .vjp(|(input, weights)| projector.project_grouped(0, &input, &weights))?;
+            let (input_gradient, weight_gradient) = pullback.apply_materialized(inputs[2].clone())?;
+            return Ok(vec![output, input_gradient, weight_gradient]);
+        }
+
+        // The fused gradient control decodes the inputs inside each contraction.
+        let packed = pack(&inputs[0], &inputs[1], false)?;
+        let output = project::<COLUMNS_PER_BLOCK, _>(&packed)?;
+        let [input, input_scales, tokens, weights, weight_scales, experts] = packed;
         let cotangent = inputs[2].convert_element_type(DataType::BF16)?.transpose([1, 0, 2])?;
-        if let Self::Batched { .. } = self {
-            let decoder = decode::definition(
-                &input.r#type(),
-                &input_scales.r#type(),
-                &tokens.r#type(),
-                &weights.r#type(),
-                &weight_scales.r#type(),
-                &experts.r#type(),
-            )
-            .unwrap();
-            let decoded = context.call_projected_kernel(&decoder, &packed)?;
-            let [input, weights] = decoded.as_slice() else { unreachable!() };
-            let input_gradient = cotangent.dot_with_accumulation_type(
-                &weights.reshape([EXPERTS, SIZE, SIZE])?,
-                &DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]),
-                DataType::F32,
-            )?;
-            let weight_gradient = cotangent.dot_with_accumulation_type(
-                &input.reshape([EXPERTS, SIZE, SIZE])?,
-                &DotDimensionNumbers::new(vec![1], vec![1], vec![0], vec![0]),
-                DataType::F32,
-            )?;
-            return Ok(vec![output, input_gradient.transpose([1, 0, 2])?, weight_gradient]);
-        }
-
         let left = cotangent.reshape([ROWS, SIZE])?;
         let right = cotangent.transpose([0, 2, 1])?.reshape([ROWS, SIZE])?;
         let input_gradient =
@@ -124,8 +74,8 @@ impl Pass {
         let weight_gradient =
             gradient::definition::<SIZE>(&right.r#type(), &input.r#type(), &input_scales.r#type(), &tokens.r#type())
                 .unwrap();
-        let left = [left, weights.clone(), weight_scales.clone(), experts.clone()];
-        let right = [right, input.clone(), input_scales.clone(), tokens.clone()];
+        let left = [left, weights, weight_scales, experts];
+        let right = [right, input, input_scales, tokens];
         let input_gradient = context.call_projected_kernel(&input_gradient, &left)?.remove(0);
         let weight_gradient = context.call_projected_kernel(&weight_gradient, &right)?.remove(0);
         Ok(vec![
@@ -233,82 +183,6 @@ impl Projection {
     }
 }
 
-/// Each warp packs one token with its own outer scale.
-#[kernel(extension = GpuOperation, grid(tile = ROWS / ROWS_PER_BLOCK))]
-fn pack_activations(
-    #[input(data_type = F32, rank = 2, block = [ROWS_PER_BLOCK, SIZE], index = [tile, 0])] input: &Array,
-    #[output(data_type = U8, shape = [ROWS, SIZE / 2], block = [ROWS_PER_BLOCK, SIZE / 2], index = [tile, 0])]
-    elements: &mut Array,
-    #[output(data_type = F8E4M3FN, shape = [ROWS, SIZE / 16], block = [ROWS_PER_BLOCK, SIZE / 16], index = [tile, 0])]
-    scales: &mut Array,
-    #[output(data_type = F32, shape = [ROWS, 1], block = [ROWS_PER_BLOCK, 1], index = [tile, 0])] outer: &mut Array,
-) {
-    let (packed, blocks, tokens) =
-        nvfp4_quantize(input.load(), Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
-    elements.store(packed);
-    scales.store(blocks);
-    outer.store(tokens);
-}
-
-/// An expert's weights share an outer scale across all rows.
-#[kernel(extension = GpuOperation, grid(expert = EXPERTS))]
-fn pack_weights(
-    #[input(data_type = F32, rank = 2, block = [SIZE, SIZE], index = [expert, 0])] weights: &Array,
-    #[output(data_type = U8, shape = [ROWS, SIZE / 2], block = [SIZE, SIZE / 2], index = [expert, 0])]
-    elements: &mut Array,
-    #[output(data_type = F8E4M3FN, shape = [ROWS, SIZE / 16], block = [SIZE, SIZE / 16], index = [expert, 0])]
-    scales: &mut Array,
-    #[output(data_type = F32, shape = [EXPERTS, 1], block = [1, 1], index = [expert, 0])] outer: &mut Array,
-) {
-    let (packed, blocks, global) =
-        nvfp4_quantize(weights.load(), Nvfp4GlobalScaling::PerGroup, Nvfp4ScaleSelection::FourOverSix);
-    elements.store(packed);
-    scales.store(blocks);
-    outer.store(global);
-}
-
-/// All tiles of an expert use its maximum absolute weight, including tiles that do not contain it.
-#[kernel(extension = GpuOperation, grid(tile = ROWS / ROWS_PER_BLOCK))]
-fn pack_weight_tiles(
-    #[input(data_type = F32, rank = 2, block = [ROWS_PER_BLOCK, SIZE], index = [tile, 0])] weights: &Array,
-    #[input(data_type = F32, rank = 2, block = [1, 1], index = [tile / ROW_TILES, 0])] maxima: &Array,
-    #[output(data_type = U8, shape = [ROWS, SIZE / 2], block = [ROWS_PER_BLOCK, SIZE / 2], index = [tile, 0])]
-    elements: &mut Array,
-    #[output(data_type = F8E4M3FN, shape = [ROWS, SIZE / 16], block = [ROWS_PER_BLOCK, SIZE / 16], index = [tile, 0])]
-    scales: &mut Array,
-    #[output(data_type = F32, shape = [ROWS / ROWS_PER_BLOCK, 1], block = [1, 1], index = [tile, 0])] outer: &mut Array,
-) {
-    let (packed, blocks, global) =
-        nvfp4_quantize_with_maximum(weights.load(), maxima.load(), Nvfp4ScaleSelection::FourOverSix);
-    elements.store(packed);
-    scales.store(blocks);
-    outer.store(global);
-}
-
-/// Apply the outer factors in the same order as the model, after the complete contraction.
-#[kernel(extension = GpuOperation, grid(expert = EXPERTS, column = COLUMN_TILES))]
-fn project(
-    #[input(data_type = U8, rank = 2, block = [SIZE, SIZE / 2], index = [expert, 0])] left: &Array,
-    #[input(data_type = F8E4M3FN, rank = 2, block = [SIZE, SIZE / 16], index = [expert, 0])] left_scales: &Array,
-    #[input(data_type = F32, rank = 2, block = [SIZE, 1], index = [expert, 0])] left_outer: &Array,
-    #[input(
-        data_type = U8, rank = 2, block = [COLUMNS_PER_BLOCK, SIZE / 2],
-        index = [expert * COLUMN_TILES + column, 0],
-    )]
-    right: &Array,
-    #[input(
-        data_type = F8E4M3FN, rank = 2, block = [COLUMNS_PER_BLOCK, SIZE / 16],
-        index = [expert * COLUMN_TILES + column, 0],
-    )]
-    right_scales: &Array,
-    #[input(data_type = F32, rank = 2, block = [1, 1], index = [expert, 0])] right_outer: &Array,
-    #[output(data_type = F32, shape = [ROWS, SIZE], block = [SIZE, COLUMNS_PER_BLOCK], index = [expert, column])]
-    output: &mut Array,
-) {
-    let product = tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load());
-    output.store(product * left_outer.load() * right_outer.load());
-}
-
 /// Decode the saved weights for `dX = G · W` and the saved activations for `dW = Gᵀ · X` inside the consuming block.
 #[kernel(extension = GpuOperation, grid(expert = EXPERTS))]
 fn gradient<const SCALES: usize>(
@@ -320,22 +194,6 @@ fn gradient<const SCALES: usize>(
 ) {
     let decoded = nvfp4_dequantize(elements.load(), scales.load(), outer.load());
     output.store(cotangent.load().dot::<f32>(decoded));
-}
-
-/// Give each lane one activation and one weight. Only the outer scale of the weights is shared across rows.
-#[kernel(extension = GpuOperation, grid(row = ROWS))]
-fn decode(
-    #[input(data_type = U8, rank = 2, block = [1, SIZE / 2], index = [row, 0])] left: &Array,
-    #[input(data_type = F8E4M3FN, rank = 2, block = [1, SIZE / 16], index = [row, 0])] left_scales: &Array,
-    #[input(data_type = F32, rank = 2, block = [1, 1], index = [row, 0])] left_outer: &Array,
-    #[input(data_type = U8, rank = 2, block = [1, SIZE / 2], index = [row, 0])] right: &Array,
-    #[input(data_type = F8E4M3FN, rank = 2, block = [1, SIZE / 16], index = [row, 0])] right_scales: &Array,
-    #[input(data_type = F32, rank = 2, block = [1, 1], index = [row / SIZE, 0])] right_outer: &Array,
-    #[output(data_type = BF16, shape = [ROWS, SIZE], block = [1, SIZE], index = [row, 0])] activations: &mut Array,
-    #[output(data_type = BF16, shape = [ROWS, SIZE], block = [1, SIZE], index = [row, 0])] weights: &mut Array,
-) {
-    activations.store(nvfp4_dequantize(left.load(), left_scales.load(), left_outer.load()));
-    weights.store(nvfp4_dequantize(right.load(), right_scales.load(), right_outer.load()));
 }
 
 /// Expose both the native codes and their reconstruction to check the power-of-two scales independently.

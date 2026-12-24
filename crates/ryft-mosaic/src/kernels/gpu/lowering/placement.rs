@@ -966,7 +966,7 @@ impl Placement {
     }
 
     /// Keep the left scales of invariant inputs in disjoint intervals. All varying inputs reuse the same leading
-    /// columns. Never grow the allocation or narrow a product to retain its scales.
+    /// columns. Only use spare columns when a separate sum already limits residency to one block.
     fn plan_scales<Extension: KernelExtension>(
         &mut self,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -1003,8 +1003,14 @@ impl Placement {
             }
         }
 
-        if column + retained.iter().map(|&(_, _, width)| width).sum::<usize>() > self.columns[2] {
-            return;
+        let required = column + retained.iter().map(|&(_, _, width)| width).sum::<usize>();
+        if required > self.columns[2] {
+            let width = required.next_power_of_two();
+            let reserved = self.reserved_columns();
+            if self.scaled_sum.is_none() || reserved <= 256 || reserved - self.columns[2] + width > 512 {
+                return;
+            }
+            self.columns[2] = width;
         }
 
         for (id, position, width) in retained {
@@ -1086,20 +1092,28 @@ impl MatrixPlan {
             Some(self.placement.loop_sum(condition, body)?)
         } else if let Some(encoding) = encoding {
             // The row code sends both encoded outputs directly to the update. Neither has ordinary array storage.
-            let update = self.placement.direct_sum()?;
-            let position = self.placement.scaled_sum()?.position;
-            let inputs = program.instruction(update).ok()?.inputs();
+            let (update, sum) = if let Some(resident) = self.placement.scaled_sum() {
+                let update = self.placement.direct_sum()?;
+                let position = resident.position;
+                let input = *body.input_ids().get(position)?;
+                (update, Accumulator { input, position, scale: None })
+            } else {
+                // Row-rescaled carries use the same exclusive update as ordinary products.
+                self.placement.loop_sum(condition, body)?
+            };
+
+            let [elements, _, scales, _] = program.instruction(update).ok()?.inputs() else { return None };
             let coefficients = body.atoms()[encoding.inputs()[0].index()].r#type();
             let uses = atom_use_counts(body);
             if update.region() != body.id()
-                || encoding.outputs() != [inputs[0], inputs[2]]
+                || encoding.outputs() != [*elements, *scales]
                 || encoding.outputs().iter().any(|output| uses[output.index()] != 1)
                 || coefficients.as_array_type().ok()?.data_type() != DataType::F32
             {
                 return None;
             }
 
-            Some((update, Accumulator { input: body.input_ids()[position], position, scale: None }))
+            Some((update, sum))
         } else if self.placement.scaled_sum().is_none() {
             None
         } else {
@@ -2576,11 +2590,11 @@ mod tests {
             #[input(data_type = F8E4M3FN, rank = 2)] right_scales: &Array,
             #[input(data_type = F8E4M3FN, rank = 2)] values: &Array,
             #[input(data_type = F8E8M0FNU, rank = 2)] value_scales: &Array,
-            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+            #[output(data_type = F32, shape = [128, values.shape()[1]])] output: &mut Array,
         ) {
             let matrix = left.load();
             let factors = left_scales.load();
-            let mut total = zeros::<f32>([128, 32]);
+            let mut total = zeros::<f32>([128, values.shape()[1]]);
             for index in 0..3 {
                 let product = tmem_scaled_matmul(matrix, right.load(), factors, right_scales.load());
                 let (elements, scales) = mxfp8_quantize(product);
@@ -2599,22 +2613,22 @@ mod tests {
         let options = Options::default().with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
 
-        // The changing `MXFP8` scales need four columns. Keep the `NVFP4` magnitudes beside them only
-        // when both fit in the same allocation. The signed input remains packed in either case.
-        for (blocks, column) in [(4, 4), (32, 0)] {
+        // The changing `MXFP8` scales need four columns. Only the separate 256-column sum leaves
+        // room to grow the allocation for 32 invariant `NVFP4` magnitudes without reducing occupancy.
+        for (blocks, channels, width, column) in [(4, 32, 32, 4), (32, 32, 32, 0), (32, 256, 64, 4)] {
             let definition = sum::definition(
                 &ArrayType::new_static(DataType::U8, [128, blocks * 8]),
                 &ArrayType::new_static(DataType::U8, [32, blocks * 8]),
                 &ArrayType::new_static(DataType::F8E4M3FN, [128, blocks]),
                 &ArrayType::new_static(DataType::F8E4M3FN, [32, blocks]),
-                &ArrayType::new_static(DataType::F8E4M3FN, [32, 32]),
-                &ArrayType::new_static(DataType::F8E8M0FNU, [32, 1]),
+                &ArrayType::new_static(DataType::F8E4M3FN, [32, channels]),
+                &ArrayType::new_static(DataType::F8E8M0FNU, [channels, 1]),
             )
             .unwrap();
             let kernel = definition.verify().unwrap();
             let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
             let placement = &plan.matrix.placement;
-            assert_eq!(placement.columns[2], 32);
+            assert_eq!(placement.columns[2], width);
             let first = placement.products.values().find(|product| product.data_type == DataType::U8).unwrap();
             let scales = first.scales.unwrap();
             assert!(scales.packed.is_some());
@@ -2680,7 +2694,7 @@ mod tests {
 
     #[test]
     fn test_matrix_plan_pair_block_scaled() {
-        let definition = scaled_projection_definition();
+        let definition = scaled_projection_definition::<0>();
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);

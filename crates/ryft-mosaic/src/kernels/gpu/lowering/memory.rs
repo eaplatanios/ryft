@@ -5,8 +5,9 @@
 //! publishes a completed prefix of those groups to the block. Each explicit TMA transfer has its own descriptor
 //! and transaction barrier.
 //!
-//! Contiguous loop tiles can share one transaction barrier per stage without a descriptor.
-//! A bulk store drains its group before the block can reuse the source or observe the destination.
+//! Contiguous loop tiles can share one transaction barrier per stage without a descriptor. A product pipeline can also
+//! use this barrier for strided matrices, reusing a descriptor for each source across iterations. A bulk store drains
+//! its group before the block can reuse the source or observe the destination.
 //!
 //! The compiler tracks the destination's storage owner to check reads through aliases. The portable verifier separately
 //! enforces reservations through each token's lexical wait.
@@ -27,7 +28,7 @@ use ryft_mlir::dialects::{arith, llvm, memref, nvgpu, nvvm, scf};
 use ryft_mlir::{Attribute, Block, DetachedBlock, TypeRef, UnknownLocationRef};
 
 use crate::kernels::gpu::lowering::module::{TMA_DESCRIPTOR_BYTES, memref_type};
-use crate::kernels::gpu::lowering::pipeline::{Pipeline, PipelineLoad};
+use crate::kernels::gpu::lowering::pipeline::{MATRIX_COLUMNS, MatrixCopy, Pipeline, PipelineLoad};
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, validate_array};
 use crate::kernels::gpu::lowering::{
     Buffer, KernelValue, Lowered, Lowering, MatrixPlan, Participants, Reference, Storage, append, element_count,
@@ -790,10 +791,6 @@ impl<'c, 't> Lowering<'c, 't> {
         let bytes = ArrayAddressing::new(source.buffer.r#type.clone())?.storage_byte_len();
         let barrier = self.shared_pointer(block, self.storage[&owner].memref())?;
         let destination_pointer = self.shared_pointer(block, destination.buffer.memref())?;
-        let destination_pointer = append(
-            block,
-            llvm::addrspacecast(destination_pointer, self.mlir_context.llvm_pointer_type(7)?, self.location)?,
-        )?;
 
         self.record_synchronization(
             None,
@@ -816,24 +813,57 @@ impl<'c, 't> Lowering<'c, 't> {
             let bytes = lowering.integer(body, 32, bytes as u64)?;
             lowering.expect_transfer(body, barrier, bytes)?;
             let zero = lowering.integer(body, 32, 0)?;
-            let mut operands = vec![destination_pointer, descriptor];
-            operands.extend(std::iter::repeat_n(zero, source.shape.len()));
-            operands.push(barrier);
-            let segments =
-                lowering.mlir_context.dense_i32_array_attribute(&[1, 1, source.shape.len() as i32, 1, 0, 0, 0, 0])?;
-
-            body.append_operation(nvvm::cp_async_bulk_tensor_shared_cluster_global(
-                &operands,
-                &[],
-                &[("operandSegmentSizes", segments.as_ref())],
-                false,
-                lowering.location,
-            )?)?;
-
-            Ok(())
+            let coordinates = vec![zero; source.shape.len()];
+            lowering.issue_tma(body, descriptor, &coordinates, destination_pointer, barrier)
         })?;
 
         Ok(CopyToken::Tma { barrier, owner })
+    }
+
+    /// Issues a matrix window against the product pipeline's existing barrier. TMA coordinates start with the
+    /// innermost dimension. Every window begins on the first element of a 64-column group.
+    pub(super) fn copy_matrix(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        matrix: MatrixCopy,
+        starts: &[KernelValue<'c, 't>],
+        destination: KernelValue<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let width = self.index(block, MATRIX_COLUMNS)?;
+        let group = append(block, arith::divui(starts[1], width, self.location)?)?;
+        let word = self.mlir_context.signless_integer_type(32);
+        let coordinates = [
+            self.integer(block, 32, 0)?,
+            append(block, arith::index_castui(starts[0], word, self.location)?)?,
+            append(block, arith::index_castui(group, word, self.location)?)?,
+        ];
+        self.issue_tma(block, self.tma_descriptors[&matrix.input()], &coordinates, destination, barrier)
+    }
+
+    /// Transfers one tensor map window after its issuer has charged the expected bytes to the barrier.
+    fn issue_tma(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        descriptor: KernelValue<'c, 't>,
+        coordinates: &[KernelValue<'c, 't>],
+        destination: KernelValue<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let destination =
+            append(block, llvm::addrspacecast(destination, self.mlir_context.llvm_pointer_type(7)?, self.location)?)?;
+        let mut operands = vec![destination, descriptor];
+        operands.extend_from_slice(coordinates);
+        operands.push(barrier);
+        let segments = self.mlir_context.dense_i32_array_attribute(&[1, 1, coordinates.len() as i32, 1, 0, 0, 0, 0])?;
+        block.append_operation(nvvm::cp_async_bulk_tensor_shared_cluster_global(
+            &operands,
+            &[],
+            &[("operandSegmentSizes", segments.as_ref())],
+            false,
+            self.location,
+        )?)?;
+        Ok(())
     }
 
     /// Acquires only the selected TMA completion, publishes its writes, and retires its auxiliary barrier.
@@ -981,6 +1011,12 @@ pub(super) fn plan_bulk_stores<Extension: KernelExtension>(
     stores
 }
 
+/// Each flat memref contains two pointers, an offset, a size and a stride. Subtracting whole descriptors from
+/// the argument budget leaves a multiple of 64 bytes, so it also covers padding up to the descriptor alignment.
+pub(super) fn descriptor_capacity(buffer_count: usize) -> usize {
+    4096usize.saturating_sub(buffer_count.saturating_mul(40)) / TMA_DESCRIPTOR_BYTES
+}
+
 /// Plans one descriptor per admitted TMA transfer, in issue order. [`validate_copy`] has already established that
 /// each copy directly names a read-only entry parameter and an entire scratch allocation.
 pub(super) fn plan_tma_copies<Extension: KernelExtension>(
@@ -991,9 +1027,7 @@ pub(super) fn plan_tma_copies<Extension: KernelExtension>(
     let entry = definition.body().entry_region_ref();
     let analysis = definition.references().analysis().analysis();
 
-    // Each flat memref contains two pointers, an offset, a size and a stride. Subtracting whole descriptors from
-    // the argument budget leaves a multiple of 64 bytes, so it also covers padding up to the descriptor alignment.
-    let capacity = 4096usize.saturating_sub(buffer_count.saturating_mul(40)) / TMA_DESCRIPTOR_BYTES;
+    let capacity = descriptor_capacity(buffer_count);
     let mut copies = Vec::new();
     for (index, instruction) in entry.instructions().iter().enumerate() {
         if !matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
@@ -1353,7 +1387,7 @@ mod tests {
             "copy",
             &[(0, r#type.clone())],
             &SharedMemory::new(buffers, DEFAULT_SHARED_MEMORY_BYTES)?,
-            if tma { &[0] } else { &[] },
+            if tma { &[(0, None)] } else { &[] },
             [1, 1, 1],
             |block, globals, shared, descriptors| {
                 let source_id = ValueId::new(RegionId::new(0), AtomId::new(0));

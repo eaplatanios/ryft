@@ -737,6 +737,26 @@ where
     }
 }
 
+/// Optional implementation of the [grouped `NVFP4` projection](Nvfp4ExpertProjector::with_grouped_kernel).
+/// The kernel receives `f32` activations of shape `[tokens, experts, inputs]` and `f32` weights of shape
+/// `[experts, outputs, inputs]`. It must preserve the projector's scale rules and backward precision.
+pub trait Nvfp4ExpertKernel<V> {
+    /// Returns the `f32` result of shape `[tokens, experts, outputs]` or `None` to use the portable projection.
+    /// The projector checks the ranks and rejects empty inputs. Implementations must decline or reject mismatched
+    /// expert counts or input widths, including widths that are not multiples of 16.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if the selected kernel fails to stage or execute.
+    fn project(&self, input: &V, weights: &V) -> Result<Option<V>, ProgramError>;
+}
+
+impl<V> Nvfp4ExpertKernel<V> for () {
+    fn project(&self, _: &V, _: &V) -> Result<Option<V>, ProgramError> {
+        Ok(None)
+    }
+}
+
 /// [Expert projector](ExpertProjector) that uses `NVFP4` for grouped inputs in the leading layers. Shared inputs and
 /// all projections in the remaining layers use [ordinary `bf16` contractions](FloatingExpertProjector). Pass this
 /// projector to [`Inkling2Decoder::bind`](crate::inkling::Inkling2Decoder::bind) with floating-point master weights.
@@ -750,12 +770,15 @@ where
 /// The backward pass reconstructs both inputs from [quantized residuals](BlockScaledDotResidualPolicy::Quantized). It
 /// rounds them and the output cotangent to `bf16` and accumulates both gradient products in `f32`. Replaying the
 /// forward pass requires no random state.
-pub struct Nvfp4ExpertProjector<C: Domain<Type = ArrayType>>
+pub struct Nvfp4ExpertProjector<C: Domain<Type = ArrayType>, K = ()>
 where
     DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>,
 {
     /// Projection that batches the inputs and weights over experts.
     grouped: BlockScaledDot<C>,
+
+    /// Optional implementation for supported grouped inputs.
+    kernel: K,
 
     /// Number of leading layers whose grouped projections use `NVFP4`.
     nvfp4_layer_count: usize,
@@ -803,11 +826,22 @@ where
         let configuration = BlockScaledFormat::Nvfp4
             .configuration(dimensions, BlockScaledBackwardPrecision::Bf16)
             .with_rhs_format(BlockScaleFormat::nvfp4().with_scale_rule(weight_rule));
-        Ok(Self { grouped: block_scaled_dot(configuration)?, nvfp4_layer_count, output_type })
+        Ok(Self { grouped: block_scaled_dot(configuration)?, kernel: (), nvfp4_layer_count, output_type })
+    }
+
+    /// Tries `kernel` for each grouped `NVFP4` projection. The [portable projection](BlockScaledDot) handles inputs
+    /// that [`Nvfp4ExpertKernel::project`] declines. Shared projections and later layers still use `bf16`.
+    pub fn with_grouped_kernel<K>(self, kernel: K) -> Nvfp4ExpertProjector<C, K> {
+        Nvfp4ExpertProjector {
+            grouped: self.grouped,
+            kernel,
+            nvfp4_layer_count: self.nvfp4_layer_count,
+            output_type: self.output_type,
+        }
     }
 }
 
-impl<C, V, Call> ExpertProjector<V> for Nvfp4ExpertProjector<C>
+impl<C, V, Call, K: Nvfp4ExpertKernel<V>> ExpertProjector<V> for Nvfp4ExpertProjector<C, K>
 where
     C: Domain<Type = ArrayType>,
     C::Constant: 'static,
@@ -835,6 +869,9 @@ where
         let experts = validate_projection(layer, true, input, weights)?;
         let input = input.convert_element_type(DataType::F32)?;
         let weights = weights.convert_element_type(DataType::F32)?;
+        if let Some(output) = self.kernel.project(&input, &weights)? {
+            return output.convert_element_type(self.output_type);
+        }
 
         // The scales are constant in the backward rule. Avoid saving the master weights to differentiate the maximum.
         let maximum = weights.stop_gradient()?.abs()?.reduce(&[1, 2], ReductionKind::Max)?.reshape([experts, 1, 1])?;
@@ -2152,6 +2189,32 @@ mod tests {
         assert_eq!(configuration.residual_policy(), BlockScaledDotResidualPolicy::Quantized);
         assert!(!configuration.quantized_backward());
         assert_eq!(configuration.accumulation_type(), DataType::F32);
+    }
+
+    #[test]
+    fn test_nvfp4_expert_projector_with_grouped_kernel() {
+        struct Kernel;
+
+        impl Nvfp4ExpertKernel<Array> for Kernel {
+            fn project(&self, input: &Array, weights: &Array) -> Result<Option<Array>, ProgramError> {
+                assert_eq!(input.r#type().data_type(), DataType::F32);
+                assert_eq!(weights.r#type().data_type(), DataType::F32);
+                Ok((weights.r#type().static_dimensions().unwrap()[1] == 16).then(|| input.clone()))
+            }
+        }
+
+        let portable = Nvfp4ExpertProjector::<TestDomain>::new(1, DataType::BF16).unwrap();
+        let projector = Nvfp4ExpertProjector::<TestDomain>::new(1, DataType::BF16).unwrap().with_grouped_kernel(Kernel);
+        let input = random_array(&[3, 2, 16], 1).convert_element_type(DataType::BF16).unwrap();
+        let weights = random_array(&[2, 16, 16], 2).convert_element_type(DataType::BF16).unwrap();
+        assert_eq!(projector.project_grouped(0, &input, &weights), Ok(input.clone()));
+
+        // The layer policy takes precedence over kernel support. A declined shape retains the portable rule.
+        let expected = portable.project_grouped(1, &input, &weights).unwrap();
+        assert_eq!(projector.project_grouped(1, &input, &weights), Ok(expected));
+        let weights = random_array(&[2, 8, 16], 3);
+        let expected = portable.project_grouped(0, &input, &weights).unwrap();
+        assert_eq!(projector.project_grouped(0, &input, &weights), Ok(expected));
     }
 
     #[test]

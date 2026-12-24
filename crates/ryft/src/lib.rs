@@ -21,12 +21,15 @@
 //! feature exposes `ryft::HuggingFaceFileSystem`, which reads and writes models and datasets on the Hugging Face Hub.
 //! Neither of them enables `checkpoints`.
 //!
-//! The `sequences` feature exposes `ryft::sequences`, which encodes and decodes text with the tokenizer of a language
-//! model and renders conversations in the format that a chat model expects. It needs no native library.
-//!
 //! The `datasets` feature exposes `ryft::datasets`, which shuffles, packs and loads training examples. It reads JSON
 //! Lines, Parquet and Arrow files. With `hugging-face`, it also opens datasets on the Hugging Face Hub by their names.
 //! With `xla`, it places batches on devices, and with `checkpoints`, it saves the position of a loader.
+//!
+//! The `sequences` feature exposes `ryft::sequences`, which encodes and decodes text with the tokenizer of a language
+//! model and renders conversations in the format that a chat model expects. It needs no native library.
+//!
+//! The `models` feature exposes `ryft::models` for training and running language models. Enable `mosaic` as well
+//! to select the Mosaic GPU kernels for grouped `NVFP4` projections.
 //!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
@@ -59,6 +62,9 @@ pub use ryft_datasets as datasets;
 
 #[cfg(feature = "sequences")]
 pub use ryft_sequences as sequences;
+
+#[cfg(feature = "models")]
+pub use ryft_models as models;
 
 #[cfg(feature = "optimizers")]
 pub use ryft_optimizers as optimizers;

@@ -183,7 +183,10 @@ a Released Model](#using-a-released-model) describes.
    For four-over-six `NVFP4` quantization of both activations and weights in grouped projections, bind
    `Nvfp4ExpertProjector::<C>::new(nvfp4_layer_count, configuration.compute_type())?` for your backend domain `C`. This
    keeps shared-input projections and layers from `nvfp4_layer_count` onwards in `bf16`. The grouped `NVFP4` backward
-   pass reconstructs the saved inputs and accumulates both `bf16` gradient products in `f32`.
+   pass reconstructs the saved inputs and accumulates both `bf16` gradient products in `f32`. Use
+   `with_grouped_kernel` to select a specialized implementation. The [Mosaic GPU example][grouped] supports 64 or
+   128 input channels, 128 output channels and 128 or 256 tokens. This includes the down projection in the reduced
+   Inkling 2 model. Other shapes, including the wider Mini and Small projections, use the portable projection.
 4. Enable the `sequences` feature of `ryft` and use [`ryft::sequences::tokenizers`][tokenizers] to load the release's
    `tokenizer.json` with `HuggingFaceTokenizer::from_file` (Gemma, Inkling and Muse) or the Mistral `tekken.json` with
    `TekkenTokenizer::from_file`. For a plain prompt, import `SpecialTokenEncoding` and `Tokenizer` from that module and
@@ -227,6 +230,7 @@ loops.
 [experiments]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md#profiling-a-resident-inkling-2-step
 [gemma]: https://huggingface.co/collections/google/gemma-4
+[grouped]: https://docs.rs/crate/ryft/latest/source/examples/kernels/grouped.rs
 [import]: https://docs.rs/crate/ryft/latest/source/examples/models/inkling_2_import.rs
 [inkling]: https://huggingface.co/thinkingmachines/Inkling-2-Mini
 [mistral]: https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview

@@ -3,26 +3,30 @@
 import jax.numpy as jnp
 import numpy as np
 
+from case import visit_width
 
-def inputs():
-    """Match the two prompts with a shared prefix and the independent prompt in the Rust CUDA example."""
+
+def inputs(channels=256):
+    """Match the shared prefix, independent prompt and single-token prompt in the Rust CUDA example."""
     ends = np.empty(256, dtype=np.uint32)
     ends[:16] = 192
     ends[16:99] = 99
     ends[99:192] = 192
-    ends[192:] = 256
+    ends[192:255] = 255
+    ends[255] = 256
 
     def matrix(heads, state):
-        values = np.empty(len(ends) * heads * 256, dtype=np.float32)
+        values = np.empty(len(ends) * heads * channels, dtype=np.float32)
         for index in range(values.size):
             state = (state * 1664525 + 1013904223) % (1 << 32)
             values[index] = (state >> 16) / 262144.0 - 0.125
-        return jnp.asarray(values.reshape(len(ends), heads, 256), dtype=jnp.bfloat16)
+        return jnp.asarray(values.reshape(len(ends), heads, channels), dtype=jnp.bfloat16)
 
     data = dict(q=matrix(2, 1), k=matrix(1, 2), v=matrix(1, 3), dy=matrix(2, 4), ends=jnp.asarray(ends))
     tokens = np.arange(len(ends))
     allowed = (tokens[:, None] >= tokens) & (tokens[:, None] < ends)
-    for name, width in (("forward", 64), ("dq", 32), ("dk", 32), ("dv", 64)):
+    for name in ("forward", "dq", "dk", "dv"):
+        width = visit_width(name, channels)
         mask = allowed.T if name in ("dk", "dv") else allowed
         active = mask.reshape(len(ends) // 128, 128, -1, width).any(axis=(1, 3))
 

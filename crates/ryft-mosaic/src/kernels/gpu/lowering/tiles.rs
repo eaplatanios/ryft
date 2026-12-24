@@ -1,8 +1,9 @@
-//! Direct tensor core reads of contiguous cells with eight rows of 16 bytes each.
+//! Direct tensor core reads of packed cells and strided matrix windows.
 //!
-//! Ordinary products can read 8 by 8 cells in either orientation. Block-scaled products can read an `MXFP8`
-//! operand in 8 by 16 cells with the contraction varying fastest. In either case, the matrix descriptor
-//! addresses the original shared copy. Other consumers still need their ordinary array layout.
+//! Ordinary products can read 8 by 8 cells in either orientation. A product pipeline can also transfer 16-bit
+//! matrices directly into swizzled column groups. Block-scaled products can read an `MXFP8` operand in 8 by 16
+//! cells with the contraction varying fastest. In each case, the matrix descriptor addresses the original shared
+//! copy. Other consumers still need their ordinary array layout.
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, RegionRef,
@@ -12,6 +13,7 @@ use ryft_kernels::{KernelExtension, KernelOperation};
 
 use crate::kernels::gpu::lowering::MatrixPlan;
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
+use crate::kernels::gpu::lowering::pipeline::MATRIX_COLUMNS;
 use crate::kernels::gpu::lowering::validation::tmem_operation;
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
@@ -22,8 +24,8 @@ pub(super) struct TileLayout {
     /// Physical shared copy before the shape changes.
     source: ValueId,
 
-    /// Strides between cells along the output and contracting axes, in 16-byte units.
-    strides: [usize; 2],
+    /// Physical layout of the shared copy.
+    storage: TileStorage,
 
     /// Logical size of the contracting axis.
     contraction: usize,
@@ -48,6 +50,11 @@ impl TileLayout {
         self.source
     }
 
+    /// Whether the producer must swizzle the source while copying it to shared memory.
+    pub(super) fn swizzled(self) -> bool {
+        matches!(self.storage, TileStorage::Swizzled(_))
+    }
+
     /// Returns the logical size of the contracting axis.
     pub(super) fn contraction(self) -> usize {
         self.contraction
@@ -58,17 +65,35 @@ impl TileLayout {
         self.contiguous_columns
     }
 
-    /// Encodes the two cell strides and version one with no swizzle. The caller supplies the shared address.
+    /// Encodes the two strides and version one. The caller supplies the shared address.
     pub(super) fn descriptor(self) -> u64 {
-        let [columns, contraction] = self.strides;
-        (1 << 46) | ((columns as u64) << 32) | ((contraction as u64) << 16)
+        let [stride, leading, swizzle] = match self.storage {
+            TileStorage::Cells([columns, contraction]) => [columns, contraction, 0],
+            // Eight rows span 64 units of 16 bytes. Only the transposed instruction advances between
+            // groups using the leading dimension. Its counterpart selects the group in the base address.
+            TileStorage::Swizzled(rows) => [64, if self.contiguous_columns { rows * 8 } else { 0 }, 2],
+        };
+        (1 << 46) | ((stride as u64) << 32) | ((leading as u64) << 16) | ((swizzle as u64) << 61)
     }
 
-    /// Returns the address increment in 16-byte units for an issue contracting two cells.
+    /// Returns the address increment in 16-byte units for an issue contracting 32 bytes.
     pub(super) fn offset(self, group: usize) -> usize {
-        let [columns, contraction] = self.strides;
-        self.column_offset / 8 * columns + group * 2 * contraction
+        match self.storage {
+            TileStorage::Cells([columns, contraction]) => self.column_offset / 8 * columns + group * 2 * contraction,
+            TileStorage::Swizzled(_) if self.contiguous_columns => group * 16 * 8,
+            TileStorage::Swizzled(rows) => group / 4 * rows * 8 + group % 4 * 2,
+        }
     }
+}
+
+/// Layouts that support direct tensor core reads from a copy slot.
+#[derive(Copy, Clone)]
+enum TileStorage {
+    /// Strides between cells along the output and contracting axes, in 16-byte units.
+    Cells([usize; 2]),
+
+    /// Number of rows in each 64-column group produced by a 128-byte-swizzled TMA transfer.
+    Swizzled(usize),
 }
 
 impl MatrixPlan {
@@ -130,6 +155,29 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
             right
         };
 
+        // Only a product pipeline can transfer a plain matrix directly into swizzled groups. Its copy planner
+        // checks the source strides, alignment and boundary policy before accepting the whole chain.
+        if let Some(load) = producers[restored.index()]
+            && let KernelOperation::TileLoad(load) = load.operation()
+            && let &[rows, columns] = load.block_shape()
+            && rows.is_multiple_of(8)
+            && columns.is_multiple_of(MATRIX_COLUMNS)
+            && matches!(
+                region.atoms()[restored.index()].r#type().as_array_type().unwrap().data_type(),
+                DataType::BF16 | DataType::F16
+            )
+        {
+            let contiguous_columns = right == restored;
+            let layout = TileLayout {
+                source: ValueId::new(region.id(), restored),
+                storage: TileStorage::Swizzled(rows),
+                contraction: if contiguous_columns { rows } else { columns },
+                contiguous_columns,
+                column_offset: 0,
+            };
+            matrix.shared_tiles.insert(id, layout);
+        }
+
         // A plain transpose can pack directly from the original rows. Other users can still read the source tile
         // because only the single-use transpose becomes a view.
         if restored != right
@@ -168,7 +216,7 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
             {
                 let layout = TileLayout {
                     source: ValueId::new(region.id(), source),
-                    strides: [columns / 2, 8],
+                    storage: TileStorage::Cells([columns / 2, 8]),
                     contraction: columns,
                     contiguous_columns: false,
                     column_offset: 0,
@@ -192,7 +240,7 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
         let contiguous_columns = right == restored;
         let layout = TileLayout {
             source: ValueId::new(region.id(), source),
-            strides: if contiguous_columns { [rows, 8] } else { [8, rows] },
+            storage: TileStorage::Cells(if contiguous_columns { [rows, 8] } else { [8, rows] }),
             contraction: if contiguous_columns { rows } else { columns },
             contiguous_columns,
             column_offset: 0,

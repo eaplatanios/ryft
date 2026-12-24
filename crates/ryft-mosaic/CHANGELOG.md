@@ -53,6 +53,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   calculations can overlap a product, and uniform scalars can stay in registers.
 - Reduced shared memory use for row reductions and final stores that scale or normalize rows or convert the element
   type. Multiple warps can now reduce a shared `NVFP4` maximum before encoding a tile.
+- A product pipeline can now use TMA to load strided `BF16` and `F16` windows directly for either orientation of a
+  right-hand side input.
+- The block-scaled product pipeline can now rescale an exclusive sum by row before adding an `MXFP8` product. Loops with
+  a separate sum can retain more invariant scales in spare tensor memory columns.
+- A warp encoding a 64-element `NVFP4` row with its own outer scale now computes each input once and packs two
+  consecutive values per lane.
 
 ## [0.0.1] - 2026-12-21
 

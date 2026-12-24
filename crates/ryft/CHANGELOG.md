@@ -16,9 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `hugging-face`, `object-store`, and `xla` features extend it if they are enabled as well.
 - Added the `sequences` feature, which exposes the new `ryft-sequences` crate through `ryft::sequences`. The crate
   contains tokenizers and conversation renderers for language models.
+- Added the `models` feature, which exposes `ryft-models` through `ryft::models`. With `mosaic`, the `kernels_grouped`
+  example shows how to select `MosaicNvfp4ExpertKernel` for grouped projections and their gradients.
 - Added the `kernels_prompt_tree_attention` example for grouped-query attention over shared prompt prefixes. It checks
   the output and all three gradients with `BF16` products or reconstructed `NVFP4` inputs. On a B200 it also supports
   native `MXFP8` and `NVFP4` products and a mixed mode that uses `NVFP4` for scores and `MXFP8` for the other products.
+  The optional `--online` schedule combines normalization with the output and approximates the backward correction.
 
 ### Changed
 

@@ -19,11 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `KernelCompilerBinding::with_kernel` to assign a compiler to one kernel definition. Calls with the same semantic
   key use the same binding. Each selected binding can reuse its own disk cache entries, and bindings with the same
   runtime identifier share one private runtime.
+- Added support for kernel extensions in `KernelTuner::prepare_contract`. Stage the calls with `KernelRegion::new`
+  and provide a compiler binding for each extension family.
 - Added the lowering of `SingularValueDecompositionOperation` to a loop of one-sided Jacobi rotations, with outputs of
   `NaN` for matrices whose decomposition does not converge.
 - Added `DistributedRuntime::reserve_key_prefix` for libraries that coordinate processes through the key-value store.
-- Added `InputExtentBucketing::with_static_shapes` to compile each bucket for the static extents at its bounds, so that
-  input-extent bucketing supports several devices and functions that call portable kernels.
+- Added `InputExtentBucketing::with_static_shapes` to compile each bucket for the static extents at its bounds.
+  Buckets support functions that call portable kernels and inputs split unevenly across several devices.
 
 ### Changed
 

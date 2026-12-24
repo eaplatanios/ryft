@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn test_scaled_products_new() {
-        let definition = scaled_projection_definition();
+        let definition = scaled_projection_definition::<0>();
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0)
             .unwrap()
@@ -416,7 +416,7 @@ mod tests {
         let pair = plan.matrix.pair(&kernel, id).unwrap();
         let entry = definition.body().entry_region_ref();
         let starts = capture_starts(entry, None);
-        let copies = plan_product_loop(&kernel, id, 2, &starts).unwrap();
+        let copies = plan_product_loop(&kernel, id, 2, &starts, &[]).unwrap();
         let scaled = ScaledProducts::new(&kernel, id, pair, &copies, &plan.matrix).unwrap();
 
         // Only the invariant matrix and its scales replace reads and loop captures.
@@ -434,7 +434,7 @@ mod tests {
         assert!(plan.shared_memory.bytes <= 40 * 1024);
 
         // A third copy slot would allow a packed slot to be overwritten before its previous use finishes.
-        let copies = plan_product_loop(&kernel, id, 3, &starts).unwrap();
+        let copies = plan_product_loop(&kernel, id, 3, &starts, &[]).unwrap();
         assert!(ScaledProducts::new(&kernel, id, pair, &copies, &plan.matrix).is_none());
 
         // If the second slot cannot fit, the ordinary plan must remain available.
@@ -449,13 +449,16 @@ mod tests {
 
     #[test]
     fn test_lowering_encode_product_row() {
-        let definition = scaled_projection_definition();
+        let definition = scaled_projection_definition::<1>();
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
         let options = Options::default().with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
-        // Each lane encodes one row in pairs before the update reads it.
+        // Each lane encodes one row in pairs. The update must retain its row scale across encoding.
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        let pair = plan.matrix.pair(&kernel, loop_id(&definition)).unwrap();
+        assert!(pair.scale().is_some());
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
         let conversions = operations(&module)
