@@ -793,7 +793,7 @@ mod tests {
     use ryft_core::{
         Array, ArrayOperation, ArrayType, Einsum, OneLike, Softmax, TracingContext, Typed, bf16, differentiate_at,
     };
-    use ryft_renderers::RenderedConversation;
+    use ryft_sequences::renderers::RenderedConversation;
 
     use crate::tests::assert_close;
 

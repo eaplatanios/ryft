@@ -24,8 +24,7 @@ pre-release-replacements = [
 ryft-checkpoints.workspace = true
 ryft-core.workspace = true
 ryft-macros.workspace = true
-ryft-renderers.workspace = true
-ryft-tokenizers.workspace = true
+ryft-sequences.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true

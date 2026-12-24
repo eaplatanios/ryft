@@ -1,17 +1,22 @@
 [package]
-name = "ryft-tokenizers"
+name = "ryft-sequences"
 version = "0.0.1"
 readme = "README.md"
-description = "Tokenizers for language models in Ryft."
-keywords = ["ryft", "tokenizers", "bpe", "language-models", "machine-learning"]
+documentation = "https://docs.rs/ryft-sequences"
+description = "Sequence processors like tokenizers and renderers for Ryft."
+keywords = ["ryft", "tokenizers", "chat-templates", "language-models", "machine-learning"]
 categories = ["text-processing", "science"]
 
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 license.workspace = true
 include.workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.release]
 pre-release-replacements = [
@@ -30,6 +35,7 @@ tk-convert.workspace = true
 tokenizers.workspace = true
 
 [dev-dependencies]
+indoc.workspace = true
 pretty_assertions.workspace = true
 tempfile.workspace = true
 

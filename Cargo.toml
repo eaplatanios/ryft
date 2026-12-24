@@ -17,9 +17,8 @@ members = [
     "crates/ryft-mosaic",
     "crates/ryft-optimizers",
     "crates/ryft-pjrt",
-    "crates/ryft-renderers",
     "crates/ryft-rocm",
-    "crates/ryft-tokenizers",
+    "crates/ryft-sequences",
     "crates/ryft-triton",
     "crates/ryft-xla",
     "crates/ryft-xla-sys",
@@ -58,9 +57,8 @@ ryft-models = { path = "crates/ryft-models", version = "0.0.1", default-features
 ryft-mosaic = { path = "crates/ryft-mosaic", version = "0.0.1", default-features = false }
 ryft-optimizers = { path = "crates/ryft-optimizers", version = "0.0.1", default-features = false }
 ryft-pjrt = { path = "crates/ryft-pjrt", version = "0.0.4", default-features = false }
-ryft-renderers = { path = "crates/ryft-renderers", version = "0.0.1", default-features = false }
 ryft-rocm = { path = "crates/ryft-rocm", version = "0.0.1", default-features = false }
-ryft-tokenizers = { path = "crates/ryft-tokenizers", version = "0.0.1", default-features = false }
+ryft-sequences = { path = "crates/ryft-sequences", version = "0.0.1", default-features = false }
 ryft-triton = { path = "crates/ryft-triton", version = "0.0.1", default-features = false }
 ryft-xla = { path = "crates/ryft-xla", version = "0.0.2", default-features = false }
 ryft-xla-sys = { path = "crates/ryft-xla-sys", version = "0.0.4", default-features = false }

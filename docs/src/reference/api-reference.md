@@ -38,8 +38,8 @@ were built. Read that list before you conclude that an item does not exist.
   the size that GitHub Pages serves. The pages of the other crates still show the items that use it, and a link from
   one of them to a `ryft_mlir` item leads nowhere. The entry page links to the source of `ryft-mlir` at the documented
   commit.
-- `ryft-models`, `ryft-tokenizers` and `ryft-renderers` have no pages on this site either. They are not ready for
-  release, and this guide does not cover them yet.
+- `ryft-models` and `ryft-sequences` have no pages on this site either. They are not ready for release, and this guide
+  does not cover them yet.
 
 ## The Complete Reference
 

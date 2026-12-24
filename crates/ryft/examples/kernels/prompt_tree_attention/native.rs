@@ -21,28 +21,41 @@ pub(super) const SIZE: usize = 256;
 /// is complete, so an invariant matrix operand can borrow its original storage.
 const ROW_TILES: usize = TOKENS / ROWS;
 
-/// Each row has one F32 outer factor and one E4M3 scale per block of 16 elements.
+/// Each cell of a staged MXFP8 input contains eight rows of sixteen consecutive bytes.
+const CELL_ROWS: usize = 8;
+
+/// Read one head in token order and write consecutive rows for the tensor cores. A channel contraction uses each
+/// token's channels as a row. A token contraction uses one row per channel, transposed within the current tile.
 #[kernel(
     extension = GpuOperation,
-    grid(tile = input.shape()[0] / 4),
-    requires = input.shape()[0] % 4 == 0,
+    grid(tile = TILES, head = input.shape()[1] / SIZE, chunk = CHUNKS),
 )]
-fn pack_nvfp4(
-    #[input(data_type = BF16, rank = 2, block = [4, input.shape()[1]], index = [tile, 0])] input: &Array,
+fn pack_nvfp4<const TILES: usize, const HEIGHT: usize, const WIDTH: usize, const CHUNKS: usize>(
+    #[input(data_type = BF16, rank = 2, block = [TOKENS / TILES, SIZE / CHUNKS], index = [tile, head * CHUNKS + chunk])]
+    input: &Array,
     #[output(
-        data_type = U8, shape = [input.shape()[0], input.shape()[1] / 2],
-        block = [4, input.shape()[1] / 2], index = [tile, 0],
+        data_type = U8, shape = [input.shape()[1] / SIZE * TILES * CHUNKS * HEIGHT, WIDTH / 2],
+        block = [HEIGHT, WIDTH / 2], index = [(head * TILES + tile) * CHUNKS + chunk, 0],
     )]
     elements: &mut Array,
     #[output(
-        data_type = F8E4M3FN, shape = [input.shape()[0], input.shape()[1] / 16],
-        block = [4, input.shape()[1] / 16], index = [tile, 0],
+        data_type = F8E4M3FN, shape = [input.shape()[1] / SIZE * TILES * CHUNKS * HEIGHT, WIDTH / 16],
+        block = [HEIGHT, WIDTH / 16], index = [(head * TILES + tile) * CHUNKS + chunk, 0],
     )]
     scales: &mut Array,
-    #[output(data_type = F32, shape = [input.shape()[0], 1], block = [4, 1], index = [tile, 0])] outer: &mut Array,
+    #[output(
+        data_type = F32, shape = [input.shape()[1] / SIZE * TILES * CHUNKS * HEIGHT, 1],
+        block = [HEIGHT, 1], index = [(head * TILES + tile) * CHUNKS + chunk, 0],
+    )]
+    outer: &mut Array,
 ) {
+    let tile_rows = input.load();
+
+    #[specialize]
+    let rows = if WIDTH == SIZE { tile_rows } else { tile_rows.transpose([1, 0]) };
+
     let (packed, blocks, factors) =
-        nvfp4_quantize(input.load(), Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
+        nvfp4_quantize(rows, Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
     elements.store(packed);
     scales.store(blocks);
     outer.store(factors);
@@ -51,25 +64,49 @@ fn pack_nvfp4(
 /// Each warp encodes one block of 32 elements with a shared exponent.
 #[kernel(
     extension = GpuOperation,
-    grid(tile = input.shape()[0] / 4),
-    requires = input.shape()[0] % 4 == 0,
+    grid(tile = TILES, head = input.shape()[1] / SIZE, chunk = CHUNKS),
 )]
-fn pack_mxfp8(
-    #[input(data_type = BF16, rank = 2, block = [4, input.shape()[1]], index = [tile, 0])] input: &Array,
+fn pack_mxfp8<const TILES: usize, const HEIGHT: usize, const WIDTH: usize, const CHUNKS: usize>(
+    #[input(data_type = BF16, rank = 2, block = [TOKENS / TILES, SIZE / CHUNKS], index = [tile, head * CHUNKS + chunk])]
+    input: &Array,
     #[output(
-        data_type = F8E4M3FN, shape = [input.shape()[0], input.shape()[1]],
-        block = [4, input.shape()[1]], index = [tile, 0],
+        data_type = F8E4M3FN, shape = [input.shape()[1] / SIZE * TILES * CHUNKS * HEIGHT, WIDTH],
+        block = [HEIGHT, WIDTH], index = [(head * TILES + tile) * CHUNKS + chunk, 0],
     )]
     elements: &mut Array,
     #[output(
-        data_type = F8E8M0FNU, shape = [input.shape()[0], input.shape()[1] / 32],
-        block = [4, input.shape()[1] / 32], index = [tile, 0],
+        data_type = F8E8M0FNU, shape = [input.shape()[1] / SIZE * TILES * CHUNKS * HEIGHT, WIDTH / 32],
+        block = [HEIGHT, WIDTH / 32], index = [(head * TILES + tile) * CHUNKS + chunk, 0],
     )]
     scales: &mut Array,
 ) {
-    let (packed, blocks) = mxfp8_quantize(input.load());
-    elements.store(packed);
+    let tile_rows = input.load();
+
+    #[specialize]
+    let rows = if WIDTH == SIZE { tile_rows } else { tile_rows.transpose([1, 0]) };
+
+    let (packed, blocks) = mxfp8_quantize(rows);
+
+    // Each 16-channel chunk holds two complete groups of eight rows. The scales stay in logical row order.
+    #[specialize]
+    let data = if WIDTH == SIZE {
+        packed
+    } else {
+        packed
+            .reshape([HEIGHT / CELL_ROWS, CELL_ROWS, WIDTH / 16, 16])
+            .transpose([0, 2, 1, 3])
+            .reshape([HEIGHT, WIDTH])
+    };
+
+    elements.store(data);
     scales.store(blocks);
+}
+
+/// Restore an MXFP8 matrix from eight-row cells. The tensor core descriptor can read the cells directly.
+#[kernel(inline, extension = GpuOperation)]
+fn matrix_tile<const HEIGHT: usize, const WIDTH: usize>(input: &Array) -> Array {
+    let cells = input.reshape([HEIGHT / CELL_ROWS, WIDTH / 16, CELL_ROWS, 16]);
+    cells.transpose([0, 2, 1, 3]).reshape([HEIGHT, WIDTH]).transpose([1, 0])
 }
 
 /// NVFP4 applies the block scales during accumulation. Keep the query-side factor first even when recomputing
@@ -92,16 +129,17 @@ fn product<const SHARING: usize>(
     scaled
 }
 
-/// Compute the softmax statistics and the probability-weighted mean of each row of `dO Vᵀ`. The backward pass must
-/// subtract the mean of the same products it uses for the derivative. Taking the inner product of `dO` with the stored
-/// output would use a different encoding of V and rounded probabilities, giving a spurious derivative even for a query
-/// with just one visible key.
+/// Compute the softmax statistics and, for the backward pass, the probability-weighted mean of each row of
+/// `dO Vᵀ`. The derivative must subtract the mean of the same products. Taking the inner product of `dO` with the
+/// stored output would use a different encoding of V and rounded probabilities, giving a spurious derivative even
+/// for a query with just one visible key.
 #[kernel(
     extension = GpuOperation,
     inline_helpers(tree_mask),
     grid(tile = ROW_TILES, head = HEADS),
 )]
 fn statistics<
+    const CORRECTION: usize,
     Score: ArrayElement,
     ScoreScale: ArrayElement,
     ScoreOuter: ArrayElement,
@@ -151,11 +189,14 @@ fn statistics<
     #[specialize]
     let outer = if SCORE_PACKING == 2 { query_outer.load() } else { scales };
 
-    let cotangent = cotangents.load();
-    let cotangent_blocks = cotangent_scales.load();
+    #[specialize]
+    let cotangent = if CORRECTION == 1 { cotangents.load() } else { query };
 
     #[specialize]
-    let cotangent_factor = if VALUE_PACKING == 2 { cotangent_outer.load() } else { cotangent_blocks };
+    let cotangent_blocks = if CORRECTION == 1 { cotangent_scales.load() } else { scales };
+
+    #[specialize]
+    let cotangent_factor = if CORRECTION == 1 && VALUE_PACKING == 2 { cotangent_outer.load() } else { outer };
 
     let key_tiles = keys.tiles([WIDTH, keys.shape()[1]]).pad(0);
     let blocks = key_scales.tiles([WIDTH, key_scales.shape()[1]]).pad(1);
@@ -191,11 +232,18 @@ fn statistics<
                 factors.load([row, 0u64]),
             )
         } else {
-            tmem_scaled_matmul(query, key_tiles.load([row, 0u64]).transpose([1, 0]), scales, blocks.load([row, 0u64]))
+            tmem_scaled_matmul(
+                query,
+                matrix_tile::<WIDTH, SIZE, _>(key_tiles.load([row, 0u64])),
+                scales,
+                blocks.load([row, 0u64]),
+            )
         };
 
         #[specialize]
-        let gradient = if VALUE_PACKING == 2 {
+        let gradient = if CORRECTION == 0 {
+            scores
+        } else if VALUE_PACKING == 2 {
             product::<1, _>(
                 cotangent,
                 cotangent_blocks,
@@ -207,7 +255,7 @@ fn statistics<
         } else {
             tmem_scaled_matmul(
                 cotangent,
-                value_tiles.load([row, 0u64]).transpose([1, 0]),
+                matrix_tile::<WIDTH, SIZE, _>(value_tiles.load([row, 0u64])),
                 cotangent_blocks,
                 value_blocks.load([row, 0u64]),
             )
@@ -219,14 +267,28 @@ fn statistics<
         let weights = select(allowed, (masked - next).exp(), 0.0);
         let decay = (maximum - next).exp();
         normalizer = normalizer * decay + weights.sum_keep_dims([1]);
-        projection = projection * decay + (weights * gradient).sum_keep_dims([1]);
+
+        #[specialize]
+        if CORRECTION == 1 {
+            projection = projection * decay + (weights * gradient).sum_keep_dims([1]);
+        } else {
+            // Forward ignores the third output. Reuse a live row so the loop has no unchanged array carry.
+            projection = normalizer;
+        }
+
         maximum = next;
         slot += 1u32;
     }
 
     maxima.store(maximum.reshape([1, ROWS]));
     normalizers.store(normalizer.reshape([1, ROWS]));
-    projections.store((projection / normalizer).reshape([1, ROWS]));
+
+    #[specialize]
+    if CORRECTION == 1 {
+        projections.store((projection / normalizer).reshape([1, ROWS]));
+    } else {
+        projections.store(projection.reshape([1, ROWS]));
+    }
 }
 
 /// Multiply probabilities by V, score cotangents by K or Q, or transposed probabilities by the output cotangents. In
@@ -335,7 +397,12 @@ fn weighted_sum<
                 factors.load([row, 0u64]),
             )
         } else {
-            tmem_scaled_matmul(matrix, rows.load([row, 0u64]).transpose([1, 0]), scales, blocks.load([row, 0u64]))
+            tmem_scaled_matmul(
+                matrix,
+                matrix_tile::<WIDTH, SIZE, _>(rows.load([row, 0u64])),
+                scales,
+                blocks.load([row, 0u64]),
+            )
         };
 
         #[specialize]
@@ -384,7 +451,7 @@ fn weighted_sum<
             } else {
                 tmem_scaled_matmul(
                     second,
-                    partners.load([row, 0u64]).transpose([1, 0]),
+                    matrix_tile::<WIDTH, SIZE, _>(partners.load([row, 0u64])),
                     second_scales,
                     partner_blocks.load([row, 0u64]),
                 )
@@ -420,7 +487,7 @@ fn weighted_sum<
             let (packed, block_scales) = mxfp8_quantize(coefficients);
             sum += tmem_scaled_matmul(
                 packed,
-                sources.load([row, 0u64]).transpose([1, 0]),
+                matrix_tile::<SIZE, WIDTH, _>(sources.load([row, 0u64])),
                 block_scales,
                 source_blocks.load([row, 0u64]),
             );
@@ -436,31 +503,37 @@ fn weighted_sum<
 /// Specialization removes all reads of it.
 type Packed = [ArrayCompilationTracer; 3];
 
-fn encode(input: ArrayCompilationTracer, nvfp4: bool) -> Result<Packed, ProgramError> {
-    let definition = if nvfp4 { pack_nvfp4::definition } else { pack_mxfp8::definition };
-    let definition = definition(&input.r#type()).map_err(ProgramError::custom)?;
-    let context = input.value().context();
-    let mut packed = context.call_projected_kernel(&definition, std::slice::from_ref(&input))?;
-    if !nvfp4 {
-        packed.push(packed[1].clone());
-    }
-    Ok(packed.try_into().unwrap())
+/// Pack four complete tokens or sixteen channels of a token tile. The static tile count lets verification
+/// prove that each output row has a single writer.
+fn packing_definition(
+    input: &ArrayType,
+    width: usize,
+    nvfp4: bool,
+) -> Result<KernelDefinition<GpuOperation>, KernelError> {
+    let definition = match (width, nvfp4) {
+        (SIZE, false) => pack_mxfp8::definition::<{ TOKENS / 4 }, 4, SIZE, 1>,
+        (SIZE, true) => pack_nvfp4::definition::<{ TOKENS / 4 }, 4, SIZE, 1>,
+        (32, false) => pack_mxfp8::definition::<{ TOKENS / 32 }, { SIZE / 16 }, 32, 16>,
+        (64, false) => pack_mxfp8::definition::<{ TOKENS / 64 }, { SIZE / 16 }, 64, 16>,
+        (64, true) => pack_nvfp4::definition::<{ TOKENS / 64 }, { SIZE / 16 }, 64, 16>,
+        _ => unreachable!(),
+    };
+    definition(input)
 }
 
-/// Pack channel rows once for the projections, and one row per channel of each token tile for the updates.
-fn orientations(
-    input: &ArrayCompilationTracer,
-    heads: usize,
-    nvfp4_rows: bool,
-    precision: Precision,
-) -> Result<(Packed, Packed), ProgramError> {
-    let width = precision.width();
-    let rows = input.transpose([1, 0, 2])?.reshape([heads * TOKENS, SIZE])?;
-    let columns = input
-        .reshape([TOKENS / width, width, heads, SIZE])?
-        .transpose([2, 0, 3, 1])?
-        .reshape([heads * (TOKENS / width) * SIZE, width])?;
-    Ok((encode(rows, nvfp4_rows)?, encode(columns, precision == Precision::Nvfp4)?))
+fn encode(input: &ArrayCompilationTracer, width: usize, nvfp4: bool) -> Result<Packed, ProgramError> {
+    let heads = input.r#type().static_dimensions().unwrap()[1];
+    let input = input.reshape([TOKENS, heads * SIZE])?;
+    let definition = packing_definition(&input.r#type(), width, nvfp4).map_err(ProgramError::custom)?;
+    let context = input.value().context();
+    let packed = context.call_projected_kernel(&definition, std::slice::from_ref(&input))?;
+    Ok(operands(&packed))
+}
+
+/// Restore the unused outer factor of an MXFP8 operand without storing another array.
+fn operands(values: &[ArrayCompilationTracer]) -> Packed {
+    let outer = values.get(2).unwrap_or(&values[1]);
+    [values[0].clone(), values[1].clone(), outer.clone()]
 }
 
 /// Builds the input types of a matrix in the same order as the outputs of `encode`.
@@ -478,21 +551,28 @@ fn packed_types(rows: usize, width: usize, nvfp4: bool) -> [ArrayType; 3] {
 }
 
 /// The output cotangents have the query layout and the values have the key layout.
-fn statistics_definition(precision: Precision) -> Result<KernelDefinition<GpuOperation>, KernelError> {
+fn statistics_definition<const CORRECTION: usize>(
+    precision: Precision,
+) -> Result<KernelDefinition<GpuOperation>, KernelError> {
     let definition = match precision {
         Precision::Mxfp8 => {
-            statistics::definition::<f8e4m3fn, f8e8m0fnu, f8e8m0fnu, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 1, 1, 32>
+            statistics::definition::<CORRECTION, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 1, 1, 32>
         }
-        Precision::Nvfp4Fp8 => statistics::definition::<u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 32>,
-        Precision::Nvfp4 => statistics::definition::<u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 64>,
+        Precision::Nvfp4Fp8 if CORRECTION == 0 => {
+            statistics::definition::<CORRECTION, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 32>
+        }
+        Precision::Nvfp4Fp8 => {
+            statistics::definition::<CORRECTION, u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 32>
+        }
+        Precision::Nvfp4 => statistics::definition::<CORRECTION, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 64>,
         Precision::Bf16 | Precision::Reconstructed => unreachable!(),
     };
 
     let [query, query_scales, query_outer] = packed_types(HEADS * TOKENS, SIZE, precision != Precision::Mxfp8);
     let [key, key_scales, key_outer] = packed_types(GROUPS * TOKENS, SIZE, precision != Precision::Mxfp8);
-    let [cotangent, cotangent_scales, cotangent_outer] =
-        packed_types(HEADS * TOKENS, SIZE, precision == Precision::Nvfp4);
-    let [value, value_scales, value_outer] = packed_types(GROUPS * TOKENS, SIZE, precision == Precision::Nvfp4);
+    let nvfp4 = precision == Precision::Nvfp4 || CORRECTION == 0 && precision == Precision::Nvfp4Fp8;
+    let [cotangent, cotangent_scales, cotangent_outer] = packed_types(HEADS * TOKENS, SIZE, nvfp4);
+    let [value, value_scales, value_outer] = packed_types(GROUPS * TOKENS, SIZE, nvfp4);
     definition(
         &query,
         &query_scales,
@@ -516,11 +596,27 @@ fn statistics_definition(precision: Precision) -> Result<KernelDefinition<GpuOpe
 fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
     precision: Precision,
 ) -> Result<KernelDefinition<GpuOperation>, KernelError> {
+    let width = if DERIVATIVE == 0 { 64 } else { precision.width() };
     let definition = match precision {
+        Precision::Mxfp8 if DERIVATIVE == 0 => {
+            weighted_sum::definition::<
+                SHARING,
+                0,
+                f8e4m3fn,
+                f8e8m0fnu,
+                f8e8m0fnu,
+                f8e4m3fn,
+                f8e8m0fnu,
+                f8e8m0fnu,
+                1,
+                1,
+                64,
+            >
+        }
         Precision::Mxfp8 => {
             weighted_sum::definition::<
                 SHARING,
-                DERIVATIVE,
+                1,
                 f8e4m3fn,
                 f8e8m0fnu,
                 f8e8m0fnu,
@@ -532,8 +628,11 @@ fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
                 32,
             >
         }
+        Precision::Nvfp4Fp8 if DERIVATIVE == 0 => {
+            weighted_sum::definition::<SHARING, 0, u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 64>
+        }
         Precision::Nvfp4Fp8 => {
-            weighted_sum::definition::<SHARING, DERIVATIVE, u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 32>
+            weighted_sum::definition::<SHARING, 1, u8, f8e4m3fn, f32, f8e4m3fn, f8e8m0fnu, f8e8m0fnu, 2, 1, 32>
         }
         Precision::Nvfp4 => {
             weighted_sum::definition::<SHARING, DERIVATIVE, u8, f8e4m3fn, f32, u8, f8e4m3fn, f32, 2, 2, 64>
@@ -541,7 +640,6 @@ fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
         Precision::Bf16 | Precision::Reconstructed => unreachable!(),
     };
 
-    let width = precision.width();
     let left_rows = HEADS / SHARING * TOKENS;
     let right_rows = GROUPS * SHARING * TOKENS;
     let [left, left_scales, left_outer] = packed_types(left_rows, SIZE, precision != Precision::Mxfp8);
@@ -578,6 +676,19 @@ fn weighted_sum_definition<const SHARING: usize, const DERIVATIVE: usize>(
     )
 }
 
+/// Pack only the elements of a staged MXFP8 projection. Invariant inputs and saved encodings keep their row layout.
+fn projection_input(input: &Packed) -> Result<Packed, ProgramError> {
+    let mut packed = input.clone();
+    if input[0].r#type().data_type() == DataType::F8E4M3FN {
+        let rows = input[0].r#type().static_dimensions().unwrap()[0];
+        packed[0] = input[0]
+            .reshape([rows / CELL_ROWS, CELL_ROWS, SIZE / 16, 16])?
+            .transpose([0, 2, 1, 3])?
+            .reshape([rows, SIZE])?;
+    }
+    Ok(packed)
+}
+
 /// Stage one traversal. The signature is fixed, so reuse existing arguments for inputs that specialization removes from
 /// the loop. These aliases require no extra packing or reads.
 fn apply<const SHARING: usize>(
@@ -597,8 +708,13 @@ fn apply<const SHARING: usize>(
     };
     let definition = definition(precision).map_err(ProgramError::custom)?;
 
-    let (other, partner) = derivative.unwrap_or((source, source));
-    let mut arguments = [left, right, other, partner, source].into_iter().flatten().cloned().collect::<Vec<_>>();
+    let right = projection_input(right)?;
+    let (other, partner) = if let Some((other, partner)) = derivative {
+        (other, projection_input(partner)?)
+    } else {
+        (source, source.clone())
+    };
+    let mut arguments = [left, &right, other, &partner, source].into_iter().flatten().cloned().collect::<Vec<_>>();
     arguments.extend_from_slice(statistics);
     arguments.push(ends.clone());
     arguments.extend_from_slice(visits);
@@ -610,25 +726,87 @@ fn apply<const SHARING: usize>(
         .reshape([TOKENS, HEADS, SIZE])
 }
 
-/// Reuse the input encodings and row statistics across the four weighted sums.
+/// The forward pass needs only row maxima and normalizers. Reuse the query and key inputs for the two matrices
+/// that specialization removes. The backward pass recomputes the same recurrence with the output cotangents.
+fn project(
+    query: &Packed,
+    key: &Packed,
+    correction: Option<(&Packed, &Packed)>,
+    ends: &ArrayCompilationTracer,
+    visits: &[ArrayCompilationTracer],
+    precision: Precision,
+) -> Result<Vec<ArrayCompilationTracer>, ProgramError> {
+    let definition = if correction.is_some() { statistics_definition::<1> } else { statistics_definition::<0> };
+    let definition = definition(precision).map_err(ProgramError::custom)?;
+    let key = projection_input(key)?;
+    let (cotangent, value) = if let Some((cotangent, value)) = correction {
+        (cotangent, projection_input(value)?)
+    } else {
+        (query, key.clone())
+    };
+    let arguments = [&query[..], &key[..], &cotangent[..], &value[..], std::slice::from_ref(ends), visits].concat();
+    ends.value().context().call_projected_kernel(&definition, &arguments)
+}
+
+/// Stage the forward pass without an output cotangent. Return the output followed by the channel encodings
+/// of Q and K, omitting the unused scale aliases of MXFP8.
+pub(super) fn forward(
+    inputs: &[ArrayCompilationTracer],
+    precision: Precision,
+) -> Result<Vec<ArrayCompilationTracer>, ProgramError> {
+    let query = encode(&inputs[0], SIZE, precision != Precision::Mxfp8)?;
+    let key = encode(&inputs[1], SIZE, precision != Precision::Mxfp8)?;
+    let value_columns = encode(&inputs[2], 64, precision == Precision::Nvfp4)?;
+
+    let ends = inputs[3].reshape([1, TOKENS])?;
+    let forward = &inputs[4..6];
+    let statistics = project(&query, &key, None, &ends, &inputs[inputs.len() - 2..], precision)?;
+    let output = apply::<1>(precision, &query, &key, &value_columns, None, &statistics, &ends, forward)?;
+
+    let count = if precision == Precision::Mxfp8 { 2 } else { 3 };
+    let mut outputs = vec![output];
+    outputs.extend_from_slice(&query[..count]);
+    outputs.extend_from_slice(&key[..count]);
+    Ok(outputs)
+}
+
+/// Compute the gradients. Without saved encodings, also produce the forward output from the same row statistics.
 pub(super) fn attention(
     inputs: &[ArrayCompilationTracer],
     precision: Precision,
-) -> Result<[ArrayCompilationTracer; 4], ProgramError> {
-    let (query, query_columns) = orientations(&inputs[0], HEADS, precision != Precision::Mxfp8, precision)?;
-    let (key, key_columns) = orientations(&inputs[1], GROUPS, precision != Precision::Mxfp8, precision)?;
-    let (value, value_columns) = orientations(&inputs[2], GROUPS, precision == Precision::Nvfp4, precision)?;
-    let (cotangent, cotangent_columns) = orientations(&inputs[3], HEADS, precision == Precision::Nvfp4, precision)?;
+    saved: &[ArrayCompilationTracer],
+) -> Result<Vec<ArrayCompilationTracer>, ProgramError> {
+    let (query, key) = if saved.is_empty() {
+        let query = encode(&inputs[0], SIZE, precision != Precision::Mxfp8)?;
+        let key = encode(&inputs[1], SIZE, precision != Precision::Mxfp8)?;
+        (query, key)
+    } else {
+        let count = if precision == Precision::Mxfp8 { 2 } else { 3 };
+        assert_eq!(saved.len(), 2 * count);
+        let (query, key) = saved.split_at(count);
+        (operands(query), operands(key))
+    };
+
+    let value = encode(&inputs[2], SIZE, precision == Precision::Nvfp4)?;
+    let cotangent = encode(&inputs[3], SIZE, precision == Precision::Nvfp4)?;
+    let query_columns = encode(&inputs[0], precision.width(), precision == Precision::Nvfp4)?;
+    let key_columns = encode(&inputs[1], precision.width(), precision == Precision::Nvfp4)?;
+    let cotangent_columns = encode(&inputs[3], 64, precision == Precision::Nvfp4)?;
 
     let ends = inputs[4].reshape([1, TOKENS])?;
-    let forward = &inputs[5..7];
-    let reverse = &inputs[7..9];
 
-    let definition = statistics_definition(precision).map_err(ProgramError::custom)?;
-    let arguments = [&query[..], &key[..], &cotangent[..], &value[..], std::slice::from_ref(&ends), forward].concat();
-    let statistics = ends.value().context().call_projected_kernel(&definition, &arguments)?;
+    // Only NVFP4 uses the same visit width throughout. MXFP8 updates for dQ and dK need narrower tiles to
+    // keep their sum and both projections in tensor memory.
+    let gradients = if precision == Precision::Nvfp4 { &inputs[5..9] } else { &inputs[7..11] };
+    let (forward, reverse) = gradients.split_at(2);
+    let statistics = project(&query, &key, Some((&cotangent, &value)), &ends, forward, precision)?;
 
-    let output = apply::<1>(precision, &query, &key, &value_columns, None, &statistics, &ends, forward)?;
+    let mut outputs = Vec::new();
+    if saved.is_empty() {
+        let value_columns = encode(&inputs[2], 64, precision == Precision::Nvfp4)?;
+        outputs.push(apply::<1>(precision, &query, &key, &value_columns, None, &statistics, &ends, &inputs[5..7])?);
+    }
+
     let query_gradient =
         apply::<1>(precision, &query, &key, &key_columns, Some((&cotangent, &value)), &statistics, &ends, forward)?;
     let key_gradient = apply::<MEMBERS>(
@@ -641,10 +819,19 @@ pub(super) fn attention(
         &ends,
         reverse,
     )?;
-    let value_gradient =
-        apply::<MEMBERS>(precision, &key, &query, &cotangent_columns, None, &statistics, &ends, reverse)?;
+    let value_gradient = apply::<MEMBERS>(
+        precision,
+        &key,
+        &query,
+        &cotangent_columns,
+        None,
+        &statistics,
+        &ends,
+        &inputs[inputs.len() - 2..],
+    )?;
 
-    Ok([output, query_gradient, sum_heads::<SIZE, _>(&key_gradient)?, sum_heads::<SIZE, _>(&value_gradient)?])
+    outputs.extend([query_gradient, sum_heads::<SIZE, _>(&key_gradient)?, sum_heads::<SIZE, _>(&value_gradient)?]);
+    Ok(outputs)
 }
 
 #[cfg(test)]
@@ -664,20 +851,23 @@ mod tests {
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // Match the packer outputs to the parameters used by both traversals. MXFP8 has no outer factor.
-        for (width, nvfp4) in [(32, false), (SIZE, false), (64, true), (SIZE, true)] {
-            let input = ArrayType::new_static(DataType::BF16, [ROWS, width]);
-            let definition = if nvfp4 { pack_nvfp4::definition } else { pack_mxfp8::definition };
-            let definition = definition(&input)?;
+        for (width, nvfp4) in [(32, false), (64, false), (SIZE, false), (64, true), (SIZE, true)] {
+            let input = ArrayType::new_static(DataType::BF16, [TOKENS, HEADS * SIZE]);
+            let definition = packing_definition(&input, width, nvfp4)?;
             let compiled = definition.verify_with_limit(0)?.compile(&Compiler, &target, &options, &schedule)?;
             let count = if nvfp4 { 3 } else { 2 };
-            assert_eq!(&compiled.buffer_types()[1..], &packed_types(ROWS, width, nvfp4)[..count]);
+            assert_eq!(
+                &compiled.buffer_types()[1..],
+                &packed_types(HEADS * TOKENS * SIZE / width, width, nvfp4)[..count]
+            );
         }
 
         // Long prompts exceed the enumeration limit. Require a static proof of tile coverage for each
         // traversal and check that its live tiles fit in one B200 block.
         for precision in [Precision::Mxfp8, Precision::Nvfp4Fp8, Precision::Nvfp4] {
             for definition in [
-                statistics_definition(precision)?,
+                statistics_definition::<0>(precision)?,
+                statistics_definition::<1>(precision)?,
                 weighted_sum_definition::<1, 0>(precision)?,
                 weighted_sum_definition::<1, 1>(precision)?,
                 weighted_sum_definition::<MEMBERS, 1>(precision)?,
@@ -686,6 +876,9 @@ mod tests {
                 let kernel = definition.verify_with_limit(0)?;
                 let report = Compiler.report(&kernel, &target, &options, &schedule);
                 let compiled = kernel.compile(&Compiler, &target, &options, &schedule)?;
+                if precision != Precision::Nvfp4 {
+                    assert!(report.settings().contains_key("product_pipeline"));
+                }
                 assert_eq!(report.effective_schedule().pipeline_stages(), schedule.pipeline_stages());
                 assert!(compiled.shared_memory_bytes() <= target.maximum_shared_memory_bytes());
             }

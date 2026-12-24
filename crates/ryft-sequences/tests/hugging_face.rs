@@ -1,13 +1,15 @@
 //! Compare the public [`HuggingFaceTokenizer`] API with reference token sequences from published vocabularies.
 //!
 //! Set `RYFT_INKLING_2_RELEASE_DIRECTORY` and `RYFT_GEMMA_4_RELEASE_DIRECTORY` to the directories containing each
-//! `tokenizer.json` and run `cargo test -p ryft-tokenizers --test hugging_face -- --ignored`.
+//! `tokenizer.json` and run `cargo test -p ryft-sequences --test hugging_face -- --ignored`.
 
 use std::env::var;
 use std::path::Path;
 
 use pretty_assertions::assert_eq;
-use ryft_tokenizers::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer};
+use ryft_sequences::tokenizers::{
+    HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer,
+};
 
 #[test]
 #[ignore = "requires the Inkling 2 release directory in `RYFT_INKLING_2_RELEASE_DIRECTORY`"]

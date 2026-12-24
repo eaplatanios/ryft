@@ -55,7 +55,7 @@ jobs:
               "Core": ["ryft-core"],
               "Host": [
                   "ryft-checkpoints", "ryft-datasets", "ryft-kernels", "ryft-macros", "ryft-optimizers",
-                  "ryft-cuda", "ryft-rocm", "ryft-docs", "ryft-models", "ryft-tokenizers", "ryft-renderers",
+                  "ryft-cuda", "ryft-rocm", "ryft-docs", "ryft-models", "ryft-sequences",
               ],
               "Native Bindings": ["ryft-xla-sys", "ryft-mlir", "ryft-pjrt"],
               "Backends": ["ryft-xla", "ryft-mosaic", "ryft-triton", "ryft-experimental"],
@@ -107,7 +107,7 @@ jobs:
           fi
           if [[ "$GROUP" == Facade ]]; then
             # The facade enables XLA by default. Adding `checkpoints` makes the checkpoint tests run with XLA as well.
-            args+=(--features=ryft/checkpoints,ryft/datasets,ryft/hugging-face,ryft/optimizers)
+            args+=(--features=ryft/checkpoints,ryft/datasets,ryft/hugging-face,ryft/optimizers,ryft/sequences)
 
             # Linking the entire native library into each example can exhaust the runner's disk.
             /usr/bin/time -v cargo test "${args[@]}" --tests

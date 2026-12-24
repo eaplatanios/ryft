@@ -2,14 +2,15 @@
 
 use std::slice::from_ref;
 
-use ryft_tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
-
-use crate::json::write_string;
-use crate::{
-    ContentPart, Conversation, JsonError, JsonFormat, JsonValue, Message, ReasoningEffort, RenderedConversation,
-    RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token,
-    special_token, tokens_before_stop_token, validate_message_fields,
+use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
+use crate::renderers::{
+    ContentPart, Conversation, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder, Renderer,
+    RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token, tokens_before_stop_token,
+    validate_message_fields,
 };
+use crate::tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
+
+// TODO(eaplatanios): Review this module.
 
 /// Context length of Mistral 5 Nano in tokens, which bounds the conversations that a [`Mistral5Renderer`] renders.
 pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
@@ -22,7 +23,7 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// # Format
 ///
 /// The renderer emits `<s>` followed by the messages in order. It encodes each text part separately with
-/// [`SpecialTokenEncoding::Literal`](ryft_tokenizers::SpecialTokenEncoding::Literal), so text that spells a special
+/// [`SpecialTokenEncoding::Literal`](crate::tokenizers::SpecialTokenEncoding::Literal), so text that spells a special
 /// token cannot inject that token.
 ///
 ///   - A system message is `[SYSTEM_PROMPT]` text `[/SYSTEM_PROMPT]`.
@@ -441,10 +442,12 @@ fn format_tools(tools: &[Tool]) -> Result<String, JsonError> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_tokenizers::{HuggingFaceTokenizer, TokenizerError};
     use serde_json::json;
 
-    use crate::tests::{TestTokenizer, assert_sampled_response, object, rendered, supervised_tokens, tokens};
+    use crate::renderers::tests::{
+        TestTokenizer, assert_sampled_response, object, rendered, supervised_tokens, tokens,
+    };
+    use crate::tokenizers::{HuggingFaceTokenizer, TokenizerError};
 
     use super::*;
 

@@ -5,7 +5,7 @@
 //! layer schedule, projection sizes, normalization, rotary embeddings and output scaling before any weights are read.
 
 use ryft_core::DataType;
-use ryft_renderers::muse_glimmer_1_5::MAXIMUM_SEQUENCE_LENGTH;
+use ryft_sequences::renderers::muse_glimmer_1_5::MAXIMUM_SEQUENCE_LENGTH;
 use serde::Deserialize;
 
 use crate::ConfigurationError;

@@ -4,8 +4,8 @@
 )]
 
 //! Train and run [Inkling 2](inkling), [Gemma 4](gemma), [Mistral 5](mistral) and [Muse Glimmer 1.5](muse) with the
-//! same parameterized structures and array operations. Use a [tokenizer](ryft_tokenizers::Tokenizer) and a
-//! [renderer](ryft_renderers::Renderer) to turn a conversation into tokens and a supervision mask.
+//! same parameterized structures and array operations. Use a [tokenizer](ryft_sequences::tokenizers::Tokenizer) and a
+//! [renderer](ryft_sequences::renderers::Renderer) to turn a conversation into tokens and a supervision mask.
 //! [Pack](DecoderInputs::pack) documents into a padded row to align each supervised token with the state that predicts
 //! it. A new document starts a new attention and convolution history.
 //!
@@ -17,7 +17,7 @@
 //! ```
 //! use ryft_core::Array;
 //! use ryft_models::{DecoderInputs, Gemma4Cache, Gemma4Configuration, Gemma4Decoder, Gemma4Variant};
-//! use ryft_renderers::RenderedConversation;
+//! use ryft_sequences::renderers::RenderedConversation;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let configuration = Gemma4Configuration::reduced(Gemma4Variant::Dense31B);

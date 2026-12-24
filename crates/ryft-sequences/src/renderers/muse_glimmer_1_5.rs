@@ -6,14 +6,15 @@ use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use ryft_tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
-
-use crate::json::write_string;
-use crate::{
-    ContentPart, Conversation, JsonFormat, JsonValue, MediaKind, Message, ReasoningEffort, RenderedConversation,
-    RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token,
-    special_token, tokens_before_stop_token, validate_message_fields,
+use crate::renderers::json::{JsonFormat, JsonValue, write_string};
+use crate::renderers::{
+    ContentPart, Conversation, MediaKind, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder,
+    Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token,
+    tokens_before_stop_token, validate_message_fields,
 };
+use crate::tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
+
+// TODO(eaplatanios): Review this module.
 
 /// Context length of the Muse Glimmer 1.5 release in tokens, which bounds the conversations that a
 /// [`MuseGlimmer1_5Renderer`] renders.
@@ -72,8 +73,8 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 /// end token is `<|eot|>` at the end of a turn or `<|eom|>` when the assistant continues. The template escapes each
 /// part before joining them. It writes `<|` as `< |`, `<image>` as `< image>`, and `<video>` as `< video>`. A sequence
 /// split across parts stays intact. Headers also replace line breaks with spaces. The renderer encodes headers and
-/// bodies with [`SpecialTokenEncoding::Literal`](ryft_tokenizers::SpecialTokenEncoding::Literal) so text cannot produce
-/// control tokens.
+/// bodies with [`SpecialTokenEncoding::Literal`](crate::tokenizers::SpecialTokenEncoding::Literal) so text cannot
+/// produce control tokens.
 ///
 ///   - The first block has the header `system`. Blank lines separate its paragraphs. It starts with `You are an open
 ///     source large language model trained by Meta Superintelligence Labs` and `Knowledge cutoff: 2026-02-28.`. If
@@ -862,10 +863,10 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_tokenizers::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
 
-    use crate::JsonError;
-    use crate::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
+    use crate::renderers::json::JsonError;
+    use crate::renderers::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
+    use crate::tokenizers::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
 
     use super::*;
 

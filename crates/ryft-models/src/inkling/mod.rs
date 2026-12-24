@@ -13,9 +13,9 @@
 //!     [decode them](ryft_checkpoints::Importer::import) into `F32` master parameters for training.
 //!     [`export_inkling_2_decoder`] writes the master parameters under the original array names.
 //!
-//! [`Inkling2Renderer`](ryft_renderers::Inkling2Renderer) converts conversations to tokens for either release. The
-//! decoder importer leaves vision parameters for [`Inkling2VisionEncoder`]. The speculative [`Inkling2Drafter`] has
-//! its own checkpoint.
+//! [`Inkling2Renderer`](ryft_sequences::renderers::Inkling2Renderer) converts conversations to tokens for either
+//! release. The decoder importer leaves vision parameters for [`Inkling2VisionEncoder`]. The speculative
+//! [`Inkling2Drafter`] has its own checkpoint.
 
 pub mod configuration;
 pub mod decoder;

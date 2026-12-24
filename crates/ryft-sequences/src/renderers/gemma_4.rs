@@ -4,14 +4,16 @@
 use std::collections::HashMap;
 use std::mem::take;
 
-use ryft_tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
 use serde_json::to_string;
 
-use crate::{
-    ContentPart, Conversation, JsonFormat, JsonValue, MediaKind, Message, ReasoningEffort, RenderedConversation,
-    RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, special_token,
-    tokens_before_stop_token, validate_message_fields,
+use crate::renderers::json::{JsonFormat, JsonValue};
+use crate::renderers::{
+    ContentPart, Conversation, MediaKind, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder,
+    Renderer, RendererError, Role, Tool, ToolCall, special_token, tokens_before_stop_token, validate_message_fields,
 };
+use crate::tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
+
+// TODO(eaplatanios): Review this module.
 
 /// String delimiter in tool declarations, calls and results.
 const QUOTE: &str = "<|\"|>";
@@ -1102,10 +1104,10 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_tokenizers::HuggingFaceTokenizer;
     use serde_json::json;
 
-    use crate::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
+    use crate::renderers::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
+    use crate::tokenizers::HuggingFaceTokenizer;
 
     use super::*;
 

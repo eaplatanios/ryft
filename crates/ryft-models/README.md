@@ -40,7 +40,7 @@ For pretrained weights, [open a release](#using-a-released-model) and choose whe
 
 The examples use [`ryft-core`][ryft-core] host arrays. They require no checkpoint or accelerator. Add the two
 dependencies with `cargo add ryft-core ryft-models --no-default-features`. The first example also names
-`RenderedConversation`, so run `cargo add ryft-renderers` for it. Put either example in `src/main.rs` and run
+`RenderedConversation`, so run `cargo add ryft-sequences` for it. Put either example in `src/main.rs` and run
 `cargo run`. `ryft-models` always depends on [`ryft-checkpoints`][ryft-checkpoints], and its default `safetensors`
 feature only turns on the Safetensors support in that crate. To open Safetensors files, keep the default features and
 add `ryft-checkpoints` to your own dependencies so that you can name types such as `IndexedSafetensorsCheckpoint`.
@@ -53,7 +53,7 @@ position. In this example, token 7 predicts token 5, so position 1 gets the only
 ```rust
 use ryft_core::Array;
 use ryft_models::{DecoderInputs, Gemma4Cache, Gemma4Configuration, Gemma4Decoder, Gemma4Variant};
-use ryft_renderers::RenderedConversation;
+use ryft_sequences::renderers::RenderedConversation;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let configuration = Gemma4Configuration::reduced(Gemma4Variant::Dense31B);
@@ -184,12 +184,12 @@ a Released Model](#using-a-released-model) describes.
    `Nvfp4ExpertProjector::<C>::new(nvfp4_layer_count, configuration.compute_type())?` for your backend domain `C`. This
    keeps shared-input projections and layers from `nvfp4_layer_count` onwards in `bf16`. The grouped `NVFP4` backward
    pass reconstructs the saved inputs and accumulates both `bf16` gradient products in `f32`.
-4. Use [`ryft::tokenizers`][ryft-tokenizers] to load the release's `tokenizer.json` with
-   `HuggingFaceTokenizer::from_file` (Gemma, Inkling and Muse) or the Mistral `tekken.json` with
-   `TekkenTokenizer::from_file`. For a plain prompt, import `ryft::tokenizers::{SpecialTokenEncoding, Tokenizer}` and
+4. Enable the `sequences` feature of `ryft` and use [`ryft::sequences::tokenizers`][tokenizers] to load the release's
+   `tokenizer.json` with `HuggingFaceTokenizer::from_file` (Gemma, Inkling and Muse) or the Mistral `tekken.json` with
+   `TekkenTokenizer::from_file`. For a plain prompt, import `SpecialTokenEncoding` and `Tokenizer` from that module and
    call `tokenizer.encode_sequence(text, SpecialTokenEncoding::Literal)`. For chat, use a renderer from
-   [`ryft::renderers`][ryft-renderers], such as `Gemma4Renderer` for instruction-tuned Gemma weights, which takes the
-   `Gemma4Template` that a `Gemma4Variant` converts into. Keep the tokens of each sampled response with
+   [`ryft::sequences::renderers`][renderers], such as `Gemma4Renderer` for instruction-tuned Gemma weights, which takes
+   the `Gemma4Template` that a `Gemma4Variant` converts into. Keep the tokens of each sampled response with
    `Message::with_sampled_tokens`, as parsing a tool call can discard details of its original spelling. The renderer
    then puts those tokens into later prompts and training examples unchanged.
 
@@ -231,10 +231,10 @@ loops.
 [inkling]: https://huggingface.co/thinkingmachines/Inkling-2-Mini
 [mistral]: https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
 [muse]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B
+[renderers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#rendering-a-conversation
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
-[ryft-renderers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-renderers/README.md
-[ryft-tokenizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-tokenizers/README.md
+[tokenizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#encoding-and-decoding-text
 
 #### License
 

@@ -1,11 +1,11 @@
 //! Inkling 2 maps a still image to one decoder input per 40 × 40 pixel tile. Prepare the image with
 //! [`Inkling2Image::from_pixels`] and use [`Inkling2Image::token_count`] for its
-//! [`ContentPart::Image`](ryft_renderers::ContentPart::Image). Load the vision weights separately from the text decoder
-//! with [`Inkling2VisionConfiguration`]'s [`Importer`] implementation.
+//! [`ContentPart::Image`](ryft_sequences::renderers::ContentPart::Image). Load the vision weights separately from the
+//! text decoder with [`Inkling2VisionConfiguration`]'s [`Importer`] implementation.
 //!
 //! [`Inkling2VisionEncoder::encode`] processes one image at a time so that patches in different images never attend to
 //! each other. Pass its output to [`insert_features`](crate::sequences::insert_features) with the corresponding
-//! [image span](ryft_renderers::RenderedConversation::image_spans) of the
+//! [image span](ryft_sequences::renderers::RenderedConversation::image_spans) of the
 //! [text embeddings](crate::Inkling2Model::embed). Keeping the features as ordinary arrays lets a trainer either reuse
 //! frozen features or differentiate through the encoder. Use the combined embeddings with
 //! [full sequences](crate::inkling::Inkling2Model::hidden_states) or

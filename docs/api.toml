@@ -54,7 +54,8 @@ denied-lints = [
 [[packages]]
 name = "ryft"
 features = [
-  "checkpoints", "datasets", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps",
+  "checkpoints", "datasets", "optimizers", "sequences", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
+  "metal", "mps",
 ]
 pages = true
 gated-texts = [{ page = "ryft/index.html", text = "../ryft_cuda/index.html" }]
@@ -115,8 +116,8 @@ reason = """
   Its pages are the largest part of the complete reference, and with them the site would exceed the size that GitHub \
   Pages serves."""
 
-# `ryft-models`, `ryft-renderers` and `ryft-tokenizers` are not ready for release. The guide does not cover them, so the
-# Pages artifact leaves out their pages as well. Give them pages again when they are released.
+# `ryft-models` and `ryft-sequences` are not ready for release. The guide does not cover them, so the Pages artifact
+# leaves out their pages as well. Give them pages again when they are released.
 [[packages]]
 name = "ryft-models"
 pages = false
@@ -148,18 +149,13 @@ gated-pages = [
 ]
 
 [[packages]]
-name = "ryft-renderers"
-pages = false
-reason = "It is not ready for release, and the guide does not cover it yet."
-
-[[packages]]
 name = "ryft-rocm"
 features = ["xla", "rocm-10"]
 pages = true
 gated-pages = ["ryft_rocm/xla/index.html"]
 
 [[packages]]
-name = "ryft-tokenizers"
+name = "ryft-sequences"
 pages = false
 reason = "It is not ready for release, and the guide does not cover it yet."
 

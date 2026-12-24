@@ -16,8 +16,8 @@ use serde_json::{Map, Value, from_str, json};
 use tk_convert::canonicalize_value;
 use tokenizers::{EncodeOptions, Tokenizer as Encoder, from_json as load_encoder};
 
-use crate::byte_pair_encoding::{literal_token_matcher, push_complete_utf8};
-use crate::{SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenId, Tokenizer, TokenizerError};
+use crate::tokenizers::byte_pair_encoding::{literal_token_matcher, push_complete_utf8};
+use crate::tokenizers::{SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenId, Tokenizer, TokenizerError};
 
 // TODO(eaplatanios): Review this module.
 

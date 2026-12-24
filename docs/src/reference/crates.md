@@ -1,10 +1,10 @@
 # Crates
 
-The Ryft workspace contains 18 libraries and four unpublished crates that run from a checkout of the
-[repository](https://github.com/eaplatanios/ryft). Three libraries, `ryft-models`, `ryft-tokenizers` and
-`ryft-renderers`, are not ready for release, and this guide does not cover them yet. This page lists each remaining
-crate with its purpose, Cargo features, README, the chapters that use it and its [API reference](api-reference.md). The
-details come from the manifests and READMEs at the commit that this guide documents.
+The Ryft workspace contains 17 libraries and four unpublished crates that run from a checkout of the
+[repository](https://github.com/eaplatanios/ryft). Two libraries, `ryft-models` and `ryft-sequences`, are not ready for
+release, and this guide does not cover them yet. This page lists each remaining crate with its purpose, Cargo features,
+README, the chapters that use it and its [API reference](api-reference.md). The details come from the manifests and
+READMEs at the commit that this guide documents.
 
 ## Start with `ryft`
 
@@ -132,7 +132,7 @@ enabled by the feature in parentheses. The dependencies point from the integrati
 | `ryft-rocm` | None | `ryft-core`, `ryft-kernels`, `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-mosaic` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-xla-sys` | `ryft-pjrt`, `ryft-xla` (`xla`) |
 | `ryft-triton` | `ryft-core`, `ryft-kernels`, `ryft-macros`, `ryft-mlir`, `ryft-xla-sys` | `ryft-cuda` (`cuda`), `ryft-rocm` (`rocm`), `ryft-pjrt`, `ryft-xla` (`xla`) |
-| `ryft` | `ryft-core`, `ryft-kernels`, `ryft-macros` | The others except `ryft-xla-sys`, as well as `ryft-tokenizers` and `ryft-renderers`, through the features above |
+| `ryft` | `ryft-core`, `ryft-kernels`, `ryft-macros` | The others except `ryft-xla-sys` through the features above, as well as `ryft-sequences` (`sequences`) |
 
 Two consequences follow for a project. First, `ryft` with `default-features = false` builds without any native code,
 because none of its three required crates depends on `ryft-xla-sys`. Second, a build that includes `ryft-triton` or

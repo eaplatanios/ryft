@@ -9,8 +9,10 @@ use aho_corasick::AhoCorasick;
 use fancy_regex::Regex;
 use serde_json::{Value, from_str};
 
-use crate::byte_pair_encoding::{Merge, apply_merges, literal_token_matcher, push_complete_utf8};
-use crate::{SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenId, Tokenizer, TokenizerError};
+use crate::tokenizers::byte_pair_encoding::{Merge, apply_merges, literal_token_matcher, push_complete_utf8};
+use crate::tokenizers::{SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, TokenId, Tokenizer, TokenizerError};
+
+// TODO(eaplatanios): Review this module.
 
 /// [`Tokenizer`] for byte pair encoding (BPE) with a Tekken vocabulary of ranked byte strings.
 ///

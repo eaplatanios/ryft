@@ -106,8 +106,8 @@ element type on the same device can [reuse the compiled code][xla-example].
 
 Start with the <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mark.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft`](#feature-flags) crate for array operations,
-transformations and macros. It enables XLA by default. Other features add datasets, checkpointing, optimizers and kernel
-compilers. You can also depend directly on the crates below.
+transformations and macros. It enables XLA by default. Other features add tokenizers and conversation renderers,
+datasets, checkpointing, optimizers, and kernel compilers. You can also depend directly on the crates below.
 
 ### Transform a Function
 
@@ -130,10 +130,8 @@ checkpoint][checkpoint-recovery].
 
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-models`][ryft-models] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-tokenizers.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-tokenizers`][ryft-tokenizers] ·
-<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-renderers.svg"
-  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-renderers`][ryft-renderers] ·
+<img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-sequences.svg"
+  alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-sequences`][ryft-sequences] ·
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
   alt="" width="20" height="20" align="absmiddle">&nbsp;[`ryft-optimizers`][ryft-optimizers] ·
 <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-datasets.svg"
@@ -198,6 +196,8 @@ save its state, run `cargo add ryft --features checkpoints,optimizers`.
   JSON Lines, Parquet and Arrow files. With `xla`, it also places batches on devices. Enable `checkpoints` as well to
   save and restore the position of a loader.
 - **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
+- **`sequences`** exposes [`ryft::sequences`][ryft-sequences] for encoding and decoding text with the tokenizer of a
+  language model and for rendering conversations in the format that a model expects.
 - **`zarr`** enables `checkpoints` and adds Zarr support. **`zstd`** enables `zarr` and adds optional Zstandard
   compression for individual chunks.
 - **`object-store`** exposes `ryft::ObjectStoreFileSystem` for S3, GCS, Azure Blob Storage and other object stores.
@@ -308,7 +308,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [optimizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md#example
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
-[renderer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-renderers/README.md#example
+[renderer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#renderer-example
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-cuda]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md
@@ -320,15 +320,14 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [ryft-mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
 [ryft-optimizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md
 [ryft-pjrt]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md
-[ryft-renderers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-renderers/README.md
 [ryft-rocm]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md
-[ryft-tokenizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-tokenizers/README.md
+[ryft-sequences]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md
 [ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
 [stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/mlir/stable_hlo_matmul.rs
 [tile-sizes]: https://docs.rs/crate/ryft/latest/source/examples/kernels/tile_sizes.rs
-[tokenizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-tokenizers/README.md#example
+[tokenizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#tokenizer-example
 [transformer-benchmark]: https://docs.rs/crate/ryft/latest/source/examples/models/transformer_benchmark.rs
 [xla-accelerators]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#running-on-an-accelerator
 [xla-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#example

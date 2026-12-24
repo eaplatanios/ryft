@@ -1,8 +1,3 @@
-#![doc(
-    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-renderers.svg",
-    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-renderers.svg"
-)]
-
 //! A [`Renderer`] turns a structured conversation into the tokens that a chat model expects and parses the tokens that
 //! the model samples into an assistant message.
 //!
@@ -50,8 +45,8 @@
 //! prompt retains those two tokens only when the assistant message carries its sampled tokens.
 //!
 //! ```rust
-//! use ryft_renderers::{ContentPart, Conversation, Message, Mistral5Renderer, Renderer, Role};
-//! use ryft_tokenizers::{HuggingFaceTokenizer, SpecialTokenDecoding, Tokenizer};
+//! use ryft_sequences::renderers::{ContentPart, Conversation, Message, Mistral5Renderer, Renderer, Role};
+//! use ryft_sequences::tokenizers::{HuggingFaceTokenizer, SpecialTokenDecoding, Tokenizer};
 //!
 //! const DEFINITION: &str = r#"{
 //!     "added_tokens": [
@@ -121,7 +116,7 @@
 //! The default tests use small synthetic tokenizers. For the release tests, set `RYFT_GEMMA_4_RELEASE_DIRECTORY`,
 //! `RYFT_INKLING_2_RELEASE_DIRECTORY` and `RYFT_MUSE_GLIMMER_1_5_RELEASE_DIRECTORY` to the directories containing
 //! `tokenizer.json` for Gemma 4 31B-IT, Inkling 2 Mini and Muse Glimmer 1.5 30B, respectively. Run the release tests
-//! with `cargo test -p ryft-renderers --lib -- --ignored`.
+//! with `cargo test -p ryft-sequences --lib -- --ignored`.
 
 pub mod gemma_4;
 pub mod inkling_2;
@@ -140,8 +135,9 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ryft_tokenizers::{SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError};
 use thiserror::Error;
+
+use crate::tokenizers::{SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError};
 
 // TODO(eaplatanios): Review this module.
 
@@ -168,7 +164,7 @@ pub enum RendererError {
 }
 
 /// Converts a [`Conversation`] into the tokens of one model format and parses the responses that the model samples.
-/// Implementations must preserve [sampled tokens](crate#sampled-tokens) and their supervision.
+/// Implementations must preserve [sampled tokens](crate::renderers#sampled-tokens) and their supervision.
 pub trait Renderer {
     /// Returns the number of tokens that fit in the context, including media placeholders and the generation prefix.
     fn maximum_sequence_length(&self) -> usize;
@@ -532,7 +528,7 @@ impl Message {
     /// one. A [`Renderer`] then renders exactly these tokens for this message in place of its reasoning, content and
     /// tool calls. Only assistant messages can have sampled tokens. Rendering checks that the tokens are non-empty,
     /// belong to the renderer's vocabulary and end at the first stop token if present. It does not require successful
-    /// parsing. See the [crate documentation](crate#sampled-tokens) for the guarantee that this gives.
+    /// parsing. See the [module documentation](crate::renderers#sampled-tokens) for the guarantee that this gives.
     #[inline]
     pub fn with_sampled_tokens(mut self, sampled_tokens: Vec<TokenId>) -> Self {
         self.sampled_tokens = Some(sampled_tokens);
@@ -1054,7 +1050,8 @@ mod tests {
     use std::slice::from_ref;
 
     use pretty_assertions::assert_eq;
-    use ryft_tokenizers::{SpecialTokenDecoding, TokenDecoder};
+
+    use crate::tokenizers::{SpecialTokenDecoding, TokenDecoder};
 
     use super::*;
 

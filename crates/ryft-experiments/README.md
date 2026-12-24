@@ -217,7 +217,7 @@ device. The candidate downloads only token IDs and model log probabilities durin
 bytes separately from the final cache snapshot.
 
 For literal prompts, put the release `tokenizer.json` in the [Mini directory](#loading-weights-and-estimating-memory).
-Supply one `--prompt` per row in place of the synthetic prefix options. [`ryft-tokenizers`][ryft-tokenizers] loads the
+Supply one `--prompt` per row in place of the synthetic prefix options. [`ryft-sequences`][ryft-sequences] loads the
 release tokenizer, which must reproduce the text without interpreting special tokens. The decoder reads each prompt
 without applying a chat template. Use public test inputs because the JSON includes each prompt's token IDs for
 independent replay.
@@ -340,7 +340,7 @@ disabled in both processes. A failed equality check disqualifies that profile.
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-models]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-models/README.md
 [ryft-optimizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md
-[ryft-tokenizers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-tokenizers/README.md
+[ryft-sequences]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 
 #### License

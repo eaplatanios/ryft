@@ -7,7 +7,9 @@ use std::str::from_utf8;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
-use crate::{TokenId, TokenizerError};
+use crate::tokenizers::{TokenId, TokenizerError};
+
+// TODO(eaplatanios): Review this module.
 
 /// BPE merge of a pair of adjacent tokens.
 #[derive(Copy, Clone, Debug)]

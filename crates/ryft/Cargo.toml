@@ -26,7 +26,8 @@ license.workspace = true
 
 [package.metadata.docs.rs]
 features = [
-    "checkpoints", "datasets", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps",
+    "checkpoints", "datasets", "optimizers", "sequences", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron",
+    "metal", "mps",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
@@ -50,9 +51,8 @@ ryft-mlir = { workspace = true, optional = true }
 ryft-mosaic = { workspace = true, optional = true, features = ["xla"] }
 ryft-optimizers = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
-ryft-renderers = { workspace = true, optional = true }
 ryft-rocm = { workspace = true, optional = true }
-ryft-tokenizers = { workspace = true, optional = true }
+ryft-sequences = { workspace = true, optional = true }
 ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
@@ -83,8 +83,7 @@ zarr = ["checkpoints", "ryft-checkpoints/zarr"]
 zstd = ["zarr", "ryft-checkpoints/zstd"]
 datasets = ["dep:ryft-datasets"]
 optimizers = ["dep:ryft-optimizers"]
-tokenizers = ["dep:ryft-tokenizers"]
-renderers = ["tokenizers", "dep:ryft-renderers"]
+sequences = ["dep:ryft-sequences"]
 
 cuda = ["dep:ryft-cuda", "ryft-triton?/cuda"]
 rocm = ["dep:ryft-rocm", "ryft-triton?/rocm"]

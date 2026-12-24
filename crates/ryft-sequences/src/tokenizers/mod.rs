@@ -1,8 +1,3 @@
-#![doc(
-    html_logo_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-tokenizers.svg",
-    html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-tokenizers.svg"
-)]
-
 //! Encode text as a sequence of [token identifiers](TokenId) and decode it one chunk at a time or all at once. Load a
 //! byte pair encoding (BPE) vocabulary and its rules from `tokenizer.json` with [`HuggingFaceTokenizer::from_file`] or
 //! from `tekken.json` with [`TekkenTokenizer::from_file`]. Both implement [`Tokenizer`].
@@ -27,9 +22,11 @@
 //! byte before it emits any text.
 //!
 //! ```rust
-//! use ryft_tokenizers::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, Tokenizer};
+//! use ryft_sequences::tokenizers::{
+//!     HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, Tokenizer,
+//! };
 //!
-//! # fn main() -> Result<(), ryft_tokenizers::TokenizerError> {
+//! # fn main() -> Result<(), ryft_sequences::tokenizers::TokenizerError> {
 //! let tokenizer = HuggingFaceTokenizer::from_json(r#"{
 //!     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
 //!     "decoder": {"type": "ByteLevel"},
@@ -50,6 +47,8 @@
 //!
 //! After the last chunk, append the text that [`TokenDecoder::finish`] returns. The result matches
 //! [`Tokenizer::decode`] on the entire sequence. Normalization can make the decoded text differ from the input.
+
+// TODO(eaplatanios): Review this module.
 
 pub mod hugging_face;
 pub mod tekken;

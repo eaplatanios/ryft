@@ -5,7 +5,7 @@
 //! rejects the features that this implementation does not support before any weights are read.
 
 use ryft_core::DataType;
-use ryft_renderers::mistral_5::MAXIMUM_SEQUENCE_LENGTH;
+use ryft_sequences::renderers::mistral_5::MAXIMUM_SEQUENCE_LENGTH;
 use serde::Deserialize;
 
 use crate::ConfigurationError;

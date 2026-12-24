@@ -3052,9 +3052,8 @@ dependencies = [
  "ryft-mosaic",
  "ryft-optimizers",
  "ryft-pjrt",
- "ryft-renderers",
  "ryft-rocm",
- "ryft-tokenizers",
+ "ryft-sequences",
  "ryft-triton",
  "ryft-xla",
  "serde_json",
@@ -3217,8 +3216,7 @@ dependencies = [
  "ryft-models",
  "ryft-optimizers",
  "ryft-pjrt",
- "ryft-renderers",
- "ryft-tokenizers",
+ "ryft-sequences",
  "ryft-xla",
  "serde_json",
  "tempfile",
@@ -3286,8 +3284,7 @@ dependencies = [
  "ryft-checkpoints",
  "ryft-core",
  "ryft-macros",
- "ryft-renderers",
- "ryft-tokenizers",
+ "ryft-sequences",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3338,17 +3335,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryft-renderers"
-version = "0.0.1"
-dependencies = [
- "indoc",
- "pretty_assertions",
- "ryft-tokenizers",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "ryft-rocm"
 version = "0.0.1"
 dependencies = [
@@ -3367,12 +3353,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryft-tokenizers"
+name = "ryft-sequences"
 version = "0.0.1"
 dependencies = [
  "aho-corasick",
  "bitcannon",
  "fancy-regex",
+ "indoc",
  "pretty_assertions",
  "serde_json",
  "tempfile",

@@ -7,8 +7,8 @@ use ryft_core::{
 };
 use ryft_models::{DecoderInputs, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, scoring};
 use ryft_optimizers::Optimizable;
-use ryft_renderers::{Conversation, Inkling2Renderer, Message, RenderedConversation, Renderer, Role};
-use ryft_tokenizers::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenId, Tokenizer};
+use ryft_sequences::renderers::{Conversation, Inkling2Renderer, Message, RenderedConversation, Renderer, Role};
+use ryft_sequences::tokenizers::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenId, Tokenizer};
 
 /// Definition of a `tokenizer.json` with one token for each character of the rollout, the merged token `ll` and the
 /// special tokens of Inkling 2.

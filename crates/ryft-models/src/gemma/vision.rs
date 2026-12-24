@@ -565,7 +565,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{Parameterized, Reduce, ReductionKind, Typed, differentiate_at};
-    use ryft_renderers::RenderedConversation;
+    use ryft_sequences::renderers::RenderedConversation;
 
     use crate::gemma::decoder::Gemma4Decoder;
     use crate::gemma::media::Gemma4Media;

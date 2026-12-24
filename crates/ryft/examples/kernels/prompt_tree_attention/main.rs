@@ -22,11 +22,16 @@
 //! - `--nvfp4-fp8` uses NVFP4 for `Q Kᵀ` and its recomputation, and MXFP8 for the remaining products.
 //! - `--nvfp4` uses NVFP4 throughout. Each block of 16 elements has an E4M3 scale chosen by FourOverSix.
 //!
-//! The kernels pack inputs independently along channels and tokens. Token tiles span 32 positions for MXFP8 updates and
-//! 64 for NVFP4. The kernels compute softmax in F32 and quantize probabilities or score cotangents before multiplying
-//! them. The backward pass treats rounding as the identity and uses the encoding along each product's contracting axis.
-//! To differentiate softmax, it subtracts the probability-weighted mean of the same packed `dO Vᵀ` products. The two
-//! encodings of V can differ, so `dO · O` would give a different mean.
+//! The kernels pack inputs independently along channels and tokens. The output and value gradient visit 64 tokens
+//! at a time, preserving separate MXFP8 scales for each half. The kernels compute softmax in F32 and quantize the
+//! probabilities or score cotangents before multiplying them. The backward pass treats rounding as the identity
+//! and uses the encoding along each product's contracting axis. To differentiate softmax, it subtracts the
+//! probability-weighted mean of the same packed `dO Vᵀ` products. The two encodings of V can differ,
+//! so `dO · O` would give a different mean.
+//!
+//! By default, the block-scaled kernels take the output cotangent up front and reuse row statistics across both
+//! passes. Add `--split` to run forward without the cotangent and keep the channel encodings of Q and K on the
+//! GPU. Backward recomputes the row statistics while accumulating the correction for the softmax derivative.
 //!
 //! The mask excludes invisible keys from softmax. Packing V along tokens still lets a later token or a sibling in the
 //! same block influence the scale used to round a visible value. Use the BF16 or reconstructed mode when each output
@@ -47,6 +52,8 @@
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --mxfp8
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --nvfp4-fp8
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --nvfp4
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention \
+//!   -- --cuda --mxfp8 --split
 //! ```
 
 use std::error::Error;
@@ -100,7 +107,7 @@ impl Precision {
         matches!(self, Self::Mxfp8 | Self::Nvfp4Fp8 | Self::Nvfp4)
     }
 
-    /// Width of one token tile for the output and value gradient.
+    /// Width of a token tile for the row statistics.
     fn width(self) -> usize {
         match self {
             Self::Mxfp8 | Self::Nvfp4Fp8 => 32,
@@ -160,8 +167,8 @@ fn matrix<const SIZE: usize>(heads: usize, mut state: u32) -> Result<Array, Box<
     Ok(Array::from_elements(ArrayType::new_static(DataType::BF16, [TOKENS, heads, SIZE]), &data)?)
 }
 
-/// Computes subtree ends from leaves to roots. The BF16 query and key gradients use narrower visits to fit both score
-/// tiles. The block-scaled kernels share one table per direction across all four outputs.
+/// Computes subtree ends from leaves to roots. Only the fully NVFP4 kernels share the same visit tables
+/// across all four outputs. The other modes use narrower visits for the query and key gradients.
 fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dyn Error>> {
     let mut ends = (1..=TOKENS as u32).collect::<Vec<_>>();
     for token in (0..TOKENS).rev() {
@@ -177,12 +184,13 @@ fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dy
         matrix::<SIZE>(HEADS, 4)?,
         Array::vector(ends.clone())?,
     ];
-    inputs.extend(visits(&ends, precision.width(), true, precision)?);
-    if !precision.is_native() {
+    inputs.extend(visits(&ends, 64, true, precision)?);
+    if precision != Precision::Nvfp4 {
         inputs.extend(visits(&ends, 32, true, precision)?);
         inputs.extend(visits(&ends, 32, false, precision)?);
     }
-    inputs.extend(visits(&ends, precision.width(), false, precision)?);
+    inputs.extend(visits(&ends, 64, false, precision)?);
+
     Ok(inputs)
 }
 
@@ -386,18 +394,22 @@ fn check_metrics(actual: &Array, expected: &[f64], name: &str) -> Result<(), Box
 fn main() -> Result<(), Box<dyn Error>> {
     let mut precision = Precision::Bf16;
     let mut cuda = false;
+    let mut split = false;
     for option in std::env::args().skip(1) {
-        if option == "--cuda" {
-            cuda = true;
-            continue;
-        }
-
         let selected = match option.as_str() {
+            "--cuda" => {
+                cuda = true;
+                continue;
+            }
+            "--split" => {
+                split = true;
+                continue;
+            }
             "--mixed" => Precision::Reconstructed,
             "--mxfp8" => Precision::Mxfp8,
             "--nvfp4-fp8" => Precision::Nvfp4Fp8,
             "--nvfp4" => Precision::Nvfp4,
-            _ => return Err("expected `--cuda`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` or `--nvfp4`".into()),
+            _ => return Err("expected `--cuda`, `--split`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` or `--nvfp4`".into()),
         };
         if precision != Precision::Bf16 {
             return Err("choose at most one precision option".into());
@@ -406,9 +418,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         precision = selected;
     }
 
+    if split && !precision.is_native() {
+        return Err("`--split` requires a block-scaled precision".into());
+    }
+
     if cuda {
         #[cfg(feature = "mosaic")]
-        return cuda::run(precision);
+        return cuda::run(precision, split);
 
         #[cfg(not(feature = "mosaic"))]
         return Err("use --features mosaic,cuda-13 for the B200 example".into());
@@ -425,7 +441,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     check::<16>(&inputs, &attention::<16, _>(&inputs)?)
 }
 
-/// Stages the forward pass, its three gradients and all layout changes in one XLA program.
+/// Runs the attention kernels, including layout changes and any saved encodings, on the GPU.
 #[cfg(feature = "mosaic")]
 mod cuda {
     use std::error::Error;
@@ -460,7 +476,7 @@ mod cuda {
     }
 
     /// Compiles for a single B200 and copies only the four final results back to the host.
-    pub(super) fn run(precision: Precision) -> Result<(), Box<dyn Error>> {
+    pub(super) fn run(precision: Precision, split: bool) -> Result<(), Box<dyn Error>> {
         let session = Session::builder().platform(Platform::Cuda).build()?;
         let device = session.client().addressable_devices()?.into_iter().next().ok_or("no CUDA device")?;
         if !matches!(device.attribute("compute_capability")?, PjrtValue::String(value) if value == "10.0") {
@@ -480,33 +496,57 @@ mod cuda {
         )?;
 
         let mut inputs = example::<256>(precision)?;
-        let types = inputs.iter().map(|input| Type::Array(input.r#type().into_owned())).collect();
-        let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
-            |_, _, inputs| {
-                let mut inputs = inputs.project_parameters::<ArrayType>()?;
-                if precision == Precision::Reconstructed {
-                    for (input, heads) in inputs.iter_mut().zip([HEADS, GROUPS, GROUPS]) {
-                        let rows = input.reshape([TOKENS * heads, 256])?;
-                        let definition = reconstruct_rows::definition(&rows.r#type()).map_err(ProgramError::custom)?;
-                        let rounded = input.value().context().call_projected_kernel(&definition, &[rows])?;
-                        *input = rounded[0].reshape([TOKENS, heads, 256])?;
+        let options = CompilationOptions::new(session.mesh([])?).with_kernel_compiler_binding(binding);
+        let mut arguments = session
+            .place(inputs.clone(), PlacementOptions::default())?
+            .into_iter()
+            .map(Value::Array)
+            .collect::<Vec<_>>();
+        let count = arguments.len();
+        let execute = |arguments: Vec<Value>, forward: bool| -> Result<Vec<Value>, Box<dyn Error>> {
+            let types = arguments.iter().map(|value| value.r#type().into_owned()).collect();
+            let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+                |_, _, inputs| {
+                    let mut inputs = inputs.project_parameters::<ArrayType>()?;
+                    if precision == Precision::Reconstructed {
+                        for (input, heads) in inputs.iter_mut().zip([HEADS, GROUPS, GROUPS]) {
+                            let rows = input.reshape([TOKENS * heads, 256])?;
+                            let definition =
+                                reconstruct_rows::definition(&rows.r#type()).map_err(ProgramError::custom)?;
+                            let rounded = input.value().context().call_projected_kernel(&definition, &[rows])?;
+                            *input = rounded[0].reshape([TOKENS, heads, 256])?;
+                        }
                     }
-                }
 
-                let outputs = if precision.is_native() {
-                    super::native::attention(&inputs, precision)?
-                } else {
-                    attention::<256, _>(&inputs)?
-                };
-                Ok(outputs.into_iter().map(|output| output.into_value()).collect())
-            },
-            vec![],
-            types,
-            CompilationOptions::new(session.mesh([])?).with_kernel_compiler_binding(binding),
-        )?;
-        let compiled = staged.lower(&session)?.compile(&session)?;
-        let arrays = session.place(inputs.clone(), PlacementOptions::default())?;
-        let outputs = compiled.into_executable().execute(&session, arrays.into_iter().map(Value::Array).collect())?;
+                    let outputs = if forward {
+                        super::native::forward(&inputs, precision)?
+                    } else if precision.is_native() {
+                        let (inputs, saved) = inputs.split_at(count);
+                        super::native::attention(inputs, precision, saved)?
+                    } else {
+                        Vec::from(attention::<256, _>(&inputs)?)
+                    };
+                    Ok(outputs.into_iter().map(|output| output.into_value()).collect())
+                },
+                vec![],
+                types,
+                options.clone(),
+            )?;
+            let compiled = staged.lower(&session)?.compile(&session)?;
+            Ok(compiled.into_executable().execute(&session, arguments)?)
+        };
+
+        let mut outputs = Vec::new();
+        if split {
+            // Forward takes Q, K, V, subtree ends and the query-major tables. Only the channel encodings
+            // of Q and K join the original inputs in the backward call.
+            let end = if precision == Precision::Nvfp4 { 7 } else { 9 };
+            let mut state = execute([&arguments[..3], &arguments[4..end]].concat(), true)?;
+            outputs.push(state.remove(0));
+            arguments.extend(state);
+        }
+        outputs.extend(execute(arguments, false)?);
+
         let mut host = Vec::new();
         for output in outputs {
             host.push(output.as_array().ok_or("expected an array output")?.copy_to_host()?);

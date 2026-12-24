@@ -21,6 +21,9 @@
 //! feature exposes `ryft::HuggingFaceFileSystem`, which reads and writes models and datasets on the Hugging Face Hub.
 //! Neither of them enables `checkpoints`.
 //!
+//! The `sequences` feature exposes `ryft::sequences`, which encodes and decodes text with the tokenizer of a language
+//! model and renders conversations in the format that a chat model expects. It needs no native library.
+//!
 //! The `datasets` feature exposes `ryft::datasets`, which shuffles, packs and loads training examples. It reads JSON
 //! Lines, Parquet and Arrow files. With `hugging-face`, it also opens datasets on the Hugging Face Hub by their names.
 //! With `xla`, it places batches on devices, and with `checkpoints`, it saves the position of a loader.
@@ -53,6 +56,9 @@ pub use ryft_checkpoints::{self as checkpoints, Checkpointable};
 
 #[cfg(feature = "datasets")]
 pub use ryft_datasets as datasets;
+
+#[cfg(feature = "sequences")]
+pub use ryft_sequences as sequences;
 
 #[cfg(feature = "optimizers")]
 pub use ryft_optimizers as optimizers;

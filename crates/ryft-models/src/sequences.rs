@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use ryft_core::{Add, And, Array, ArrayMemberType, ArrayOperations, DataType, Or, Parameter, ProgramError};
 use ryft_macros::Parameterized;
-use ryft_renderers::RenderedConversation;
+use ryft_sequences::renderers::RenderedConversation;
 
 use crate::layers::{delay, static_shape};
 

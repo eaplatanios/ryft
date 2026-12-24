@@ -4,14 +4,13 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::slice::from_ref;
 
-use ryft_tokenizers::{SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer};
-
-use crate::json::write_string;
-use crate::{
-    ContentPart, Conversation, JsonError, JsonFormat, JsonValue, MediaKind, Message, ReasoningEffort,
-    RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, describe_token,
-    next_special_token, special_token, tokens_before_stop_token, validate_message_fields,
+use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
+use crate::renderers::{
+    ContentPart, Conversation, MediaKind, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder,
+    Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token,
+    tokens_before_stop_token, validate_message_fields,
 };
+use crate::tokenizers::{SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer};
 
 // TODO(eaplatanios): Review this module.
 
@@ -557,9 +556,11 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_tokenizers::{HuggingFaceTokenizer, TokenizerError};
 
-    use crate::tests::{TestTokenizer, assert_sampled_response, object, rendered, supervised_tokens, tokens};
+    use crate::renderers::tests::{
+        TestTokenizer, assert_sampled_response, object, rendered, supervised_tokens, tokens,
+    };
+    use crate::tokenizers::{HuggingFaceTokenizer, TokenizerError};
 
     use super::*;
 

@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use ryft_core::{Array, ArrayMemberType, ArrayOperations, ProgramError};
-use ryft_renderers::RenderedConversation;
+use ryft_sequences::renderers::RenderedConversation;
 
 use crate::layers::static_shape;
 use crate::sequences::validate_array;

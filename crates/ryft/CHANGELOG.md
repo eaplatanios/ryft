@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Hugging Face Hub. Enable `checkpoints` as well to load Safetensors files from a model repository.
 - Added the `datasets` feature, which exposes the new `ryft-datasets` crate through `ryft::datasets`. The `checkpoints`,
   `hugging-face`, `object-store`, and `xla` features extend it if they are enabled as well.
+- Added the `sequences` feature, which exposes the new `ryft-sequences` crate through `ryft::sequences`. The crate
+  contains tokenizers and conversation renderers for language models.
 - Added the `kernels_prompt_tree_attention` example for grouped-query attention over shared prompt prefixes. It checks
   the output and all three gradients with `BF16` products or reconstructed `NVFP4` inputs. On a B200 it also supports
   native `MXFP8` and `NVFP4` products and a mixed mode that uses `NVFP4` for scores and `MXFP8` for the other products.
@@ -35,9 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `ryft::cuda`, which re-exports the new `ryft-cuda` crate.
 - Added `ryft::rocm`, which re-exports the new `ryft-rocm` crate.
 - Added the default `checkpoints` feature to expose the checkpointing API through `ryft::checkpoints`.
-- Added the default `tokenizers` feature to expose `ryft-tokenizers` through `ryft::tokenizers`.
-- Added the default `renderers` feature to expose `ryft-renderers` through `ryft::renderers`. It also enables
-  `tokenizers`.
 - Added the `cuda` and `rocm` features to expose the launchers through `ryft::cuda` and `ryft::rocm` without requiring
   XLA. The `cuda` feature includes `ryft::cuda::collectives`. Enabling `xla` also exposes the custom call adapters.
 - Added the optional `mosaic` and `triton` features to expose the kernel compilers through `ryft::mosaic` and

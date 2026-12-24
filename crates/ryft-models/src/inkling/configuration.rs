@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use ryft_core::DataType;
-use ryft_renderers::inkling_2::MAXIMUM_SEQUENCE_LENGTH;
+use ryft_sequences::renderers::inkling_2::MAXIMUM_SEQUENCE_LENGTH;
 use serde::Deserialize;
 
 use crate::attention::DEFAULT_ATTENTION_SCORE_BUDGET;
