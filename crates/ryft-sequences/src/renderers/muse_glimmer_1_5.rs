@@ -12,7 +12,7 @@ use crate::renderers::{
     Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token,
     tokens_before_stop_token, validate_message_fields,
 };
-use crate::tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
+use crate::{SpecialTokenDecoding, TokenId, Tokenizer};
 
 // TODO(eaplatanios): Review this module.
 
@@ -73,7 +73,7 @@ const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
 /// end token is `<|eot|>` at the end of a turn or `<|eom|>` when the assistant continues. The template escapes each
 /// part before joining them. It writes `<|` as `< |`, `<image>` as `< image>`, and `<video>` as `< video>`. A sequence
 /// split across parts stays intact. Headers also replace line breaks with spaces. The renderer encodes headers and
-/// bodies with [`SpecialTokenEncoding::Literal`](crate::tokenizers::SpecialTokenEncoding::Literal) so text cannot
+/// bodies with [`SpecialTokenEncoding::Literal`](crate::SpecialTokenEncoding::Literal) so text cannot
 /// produce control tokens.
 ///
 ///   - The first block has the header `system`. Blank lines separate its paragraphs. It starts with `You are an open
@@ -866,7 +866,7 @@ mod tests {
 
     use crate::renderers::json::JsonError;
     use crate::renderers::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
-    use crate::tokenizers::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
+    use crate::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
 
     use super::*;
 

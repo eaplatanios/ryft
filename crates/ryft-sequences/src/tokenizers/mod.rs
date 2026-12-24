@@ -22,11 +22,9 @@
 //! byte before it emits any text.
 //!
 //! ```rust
-//! use ryft_sequences::tokenizers::{
-//!     HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, Tokenizer,
-//! };
+//! use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, Tokenizer};
 //!
-//! # fn main() -> Result<(), ryft_sequences::tokenizers::TokenizerError> {
+//! # fn main() -> Result<(), ryft_sequences::TokenizerError> {
 //! let tokenizer = HuggingFaceTokenizer::from_json(r#"{
 //!     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
 //!     "decoder": {"type": "ByteLevel"},
@@ -47,6 +45,41 @@
 //!
 //! After the last chunk, append the text that [`TokenDecoder::finish`] returns. The result matches
 //! [`Tokenizer::decode`] on the entire sequence. Normalization can make the decoded text differ from the input.
+//!
+//! # Tracing Tokens to Text
+//!
+//! Some tokenizers also implement [`AlignedTokenizer`], which returns the same tokens with an
+//! [`Alignment`](crate::Alignment) to the bytes of the text. The following example encodes a complete input
+//! with a tokenizer whose template prepends a start token. That token has no source in the text.
+//!
+//! ```rust
+//! use ryft_sequences::{AlignedTokenizer, HuggingFaceTokenizer, Projection, SpecialTokenEncoding};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let tokenizer = HuggingFaceTokenizer::from_json(r#"{
+//!     "added_tokens": [{"id": 3, "content": "<s>", "special": true}],
+//!     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+//!     "post_processor": {
+//!         "type": "TemplateProcessing",
+//!         "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+//!         "special_tokens": {"<s>": {"id": "<s>", "ids": [3], "tokens": ["<s>"]}}
+//!     },
+//!     "decoder": {"type": "ByteLevel"},
+//!     "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]}
+//! }"#)?;
+//! let encoded = tokenizer.encode_sequence_with_alignment("aba", SpecialTokenEncoding::Literal)?;
+//! assert_eq!(encoded.output(), &[3, 2, 0]);
+//!
+//! let alignment = encoded.alignment();
+//! assert!(alignment.has_generated_part(0)?);
+//! assert_eq!(alignment.sources(&[1..2])?, [0..2]);
+//! assert_eq!(alignment.targets(&[1..3], Projection::Overlapping)?, [1..3]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Use [`AlignedTokenizer::fragment_encoder`] and [`AlignedTokenizer::sequence_encoder`] to encode the output of
+//! another [`Processor`].
 
 // TODO(eaplatanios): Review this module.
 
@@ -63,6 +96,8 @@ use std::str::from_utf8;
 use std::sync::Arc;
 
 use thiserror::Error;
+
+use crate::{Processed, Processor};
 
 /// Error produced when loading a tokenizer definition, encoding text, or decoding tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -82,6 +117,14 @@ pub enum TokenizerError {
     #[error("failed to decode tokens: {message}")]
     Decoding { message: String },
 }
+
+/// Axis whose positions count the UTF-8 bytes of a text. A position can be inside a character.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Bytes;
+
+/// Axis whose positions count the tokens of a sequence, no matter which identifiers they have.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Tokens;
 
 /// Index of a token in a vocabulary. Indices may have gaps and are always less than [`Tokenizer::vocabulary_size`].
 pub type TokenId = usize;
@@ -239,7 +282,100 @@ pub trait TokenDecoder {
     fn finish(self) -> String;
 }
 
-/// Implements [`Tokenizer`] for a pointer to a tokenizer `T` by forwarding every function to that tokenizer.
+/// [`Tokenizer`] that can report which bytes of the text each token comes from.
+///
+/// The tokens and errors are the same as those of the [`Tokenizer`] functions, which skip the work of finding the
+/// origins. Encode the entire text once, because encoding the parts around a position of interest separately can change
+/// the tokens.
+///
+/// In the [`Alignment`](crate::Alignment) that both functions return, a token comes from the bytes that it encodes in
+/// the original text. These bytes can start or end inside a character. Text that the tokenizer drops has no tokens. A
+/// boundary between two tokens corresponds to the end of the bytes of the first token and to the start of the bytes of
+/// the second. It has no counterpart if both tokens encode parts of the same space, which happens when a Unicode
+/// vocabulary replaces spaces with `▁` but only has tokens for the individual bytes of that marker. The start and the
+/// end of the text correspond to the boundaries around its tokens, which exclude a generated start token.
+///
+/// Every pointer that forwards [`Tokenizer`] also forwards this trait.
+pub trait AlignedTokenizer: Tokenizer {
+    /// Encodes `text` like [`Tokenizer::encode_fragment`] and aligns the tokens with the bytes of `text`.
+    ///
+    /// # Parameters
+    ///
+    ///   - `text`: Text of the fragment.
+    ///   - `special_tokens`: Whether occurrences of special token strings in `text` become special tokens (i.e.,
+    ///     [`SpecialTokenEncoding::Parse`]) or are encoded as ordinary text (i.e., [`SpecialTokenEncoding::Literal`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Encoding`] if the tokenizer cannot represent `text`.
+    fn encode_fragment_with_alignment(
+        &self,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+    ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError>;
+
+    /// Encodes `text` like [`Tokenizer::encode_sequence`] and aligns the tokens with the bytes of `text`. A token that
+    /// the template inserts has a generated origin.
+    ///
+    /// # Parameters
+    ///
+    ///   - `text`: Text of the complete sequence.
+    ///   - `special_tokens`: Whether occurrences of special token strings in `text` become special tokens (i.e.,
+    ///     [`SpecialTokenEncoding::Parse`]) or are encoded as ordinary text (i.e., [`SpecialTokenEncoding::Literal`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Encoding`] if the tokenizer cannot represent `text`.
+    fn encode_sequence_with_alignment(
+        &self,
+        text: &str,
+        special_tokens: SpecialTokenEncoding,
+    ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError>;
+
+    /// Returns a [`Processor`] that calls [`Self::encode_fragment_with_alignment`] with `special_tokens`.
+    #[inline]
+    fn fragment_encoder(&self, special_tokens: SpecialTokenEncoding) -> TokenEncoder<'_, Self> {
+        TokenEncoder { tokenizer: self, special_tokens, applies_template: false }
+    }
+
+    /// Returns a [`Processor`] that calls [`Self::encode_sequence_with_alignment`] with `special_tokens`.
+    #[inline]
+    fn sequence_encoder(&self, special_tokens: SpecialTokenEncoding) -> TokenEncoder<'_, Self> {
+        TokenEncoder { tokenizer: self, special_tokens, applies_template: true }
+    }
+}
+
+/// [`Processor`] that encodes text with an [`AlignedTokenizer`]. Create one with [`AlignedTokenizer::fragment_encoder`]
+/// or [`AlignedTokenizer::sequence_encoder`]. It accepts a [`str`] and any type that refers to one, such as [`String`].
+#[derive(Clone, Debug)]
+pub struct TokenEncoder<'o, T: ?Sized> {
+    /// Tokenizer that encodes the text.
+    tokenizer: &'o T,
+
+    /// Interpretation of special token strings in the text.
+    special_tokens: SpecialTokenEncoding,
+
+    /// Whether the text is a complete sequence, to which the tokenizer applies its template.
+    applies_template: bool,
+}
+
+impl<Text: AsRef<str> + ?Sized, T: AlignedTokenizer + ?Sized> Processor<Text> for TokenEncoder<'_, T> {
+    type Source = Bytes;
+    type Target = Tokens;
+    type Output = Vec<TokenId>;
+    type Error = TokenizerError;
+
+    fn process(&self, text: &Text) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+        if self.applies_template {
+            self.tokenizer.encode_sequence_with_alignment(text.as_ref(), self.special_tokens)
+        } else {
+            self.tokenizer.encode_fragment_with_alignment(text.as_ref(), self.special_tokens)
+        }
+    }
+}
+
+/// Implements [`Tokenizer`] and [`AlignedTokenizer`] for a pointer to a tokenizer `T` by forwarding every function to
+/// that tokenizer. The pointer only implements the traits that `T` implements.
 macro_rules! impl_tokenizer_for_pointer {
     // Accepts the pointer type, which must dereference to `T`.
     ($pointer:ty) => {
@@ -311,6 +447,26 @@ macro_rules! impl_tokenizer_for_pointer {
                 (**self).is_special(id)
             }
         }
+
+        impl<T: AlignedTokenizer + ?Sized> AlignedTokenizer for $pointer {
+            #[inline]
+            fn encode_fragment_with_alignment(
+                &self,
+                text: &str,
+                special_tokens: SpecialTokenEncoding,
+            ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+                (**self).encode_fragment_with_alignment(text, special_tokens)
+            }
+
+            #[inline]
+            fn encode_sequence_with_alignment(
+                &self,
+                text: &str,
+                special_tokens: SpecialTokenEncoding,
+            ) -> Result<Processed<Bytes, Tokens, Vec<TokenId>>, TokenizerError> {
+                (**self).encode_sequence_with_alignment(text, special_tokens)
+            }
+        }
     };
 }
 
@@ -319,6 +475,7 @@ impl_tokenizer_for_pointer!(Box<T>);
 impl_tokenizer_for_pointer!(Rc<T>);
 impl_tokenizer_for_pointer!(Arc<T>);
 
+#[allow(clippy::single_range_in_vec_init)]
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -342,8 +499,8 @@ mod tests {
         HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap()
     }
 
-    /// Checks that a pointer to the test tokenizer forwards the complete [`Tokenizer`] API.
-    fn assert_forwarding(tokenizer: impl Tokenizer) {
+    /// Checks that a pointer to the test tokenizer forwards the complete [`Tokenizer`] and [`AlignedTokenizer`] APIs.
+    fn assert_forwarding(tokenizer: impl AlignedTokenizer) {
         assert_eq!(tokenizer.encode_fragment("ab<s>", SpecialTokenEncoding::Parse), Ok(vec![0, 1, 3]));
         assert_eq!(tokenizer.encode_sequence("ab<s>", SpecialTokenEncoding::Parse), Ok(vec![3, 0, 1, 3]));
         assert_eq!(tokenizer.encode_sequence("ab", SpecialTokenEncoding::Literal), Ok(vec![3, 0, 1]));
@@ -358,10 +515,17 @@ mod tests {
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
         assert_eq!(decoder.decode(&[3, 0, 2]), Ok("<s>a".to_string()));
         assert_eq!(decoder.finish(), "\u{fffd}");
+
+        let fragment = tokenizer.encode_fragment_with_alignment("a<s>", SpecialTokenEncoding::Parse).unwrap();
+        assert_eq!(fragment.output(), &[0, 3]);
+        assert_eq!(fragment.alignment().sources(&[1..2]), Ok(vec![1..4]));
+        let sequence = tokenizer.encode_sequence_with_alignment("a<s>", SpecialTokenEncoding::Parse).unwrap();
+        assert_eq!(sequence.output(), &[3, 0, 3]);
+        assert_eq!(sequence.alignment().sources(&[2..3]), Ok(vec![1..4]));
     }
 
     /// Checks all four pointer implementations without assuming that `T` is sized.
-    fn assert_pointer_forwarding<T: Tokenizer + ?Sized>(boxed: Box<T>, local: Rc<T>, shared: Arc<T>) {
+    fn assert_pointer_forwarding<T: AlignedTokenizer + ?Sized>(boxed: Box<T>, local: Rc<T>, shared: Arc<T>) {
         assert_forwarding(boxed.as_ref());
         assert_forwarding(boxed);
         assert_forwarding(local);
@@ -401,5 +565,34 @@ mod tests {
     #[test]
     fn test_tokenizer_forwarding() {
         assert_pointer_forwarding(Box::new(tokenizer()), Rc::new(tokenizer()), Arc::new(tokenizer()));
+    }
+
+    #[test]
+    fn test_aligned_tokenizer_fragment_encoder() {
+        let tokenizer = tokenizer();
+        let encoder = tokenizer.fragment_encoder(SpecialTokenEncoding::Parse);
+        let encoded = encoder.process("ab<s>").unwrap();
+        assert_eq!(encoded.output(), &[0, 1, 3]);
+        assert_eq!(encoded.alignment().sources(&[2..3]), Ok(vec![2..5]));
+
+        // The encoder also accepts a `String`, and it returns the error of the tokenizer.
+        assert_eq!(encoder.process(&"ab".to_string()).unwrap().output(), &[0, 1]);
+        assert!(matches!(
+            tokenizer.fragment_encoder(SpecialTokenEncoding::Literal).process("<s>"),
+            Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x3c`",
+        ));
+    }
+
+    #[test]
+    fn test_aligned_tokenizer_sequence_encoder() {
+        let tokenizer = tokenizer();
+        let encoded = tokenizer.sequence_encoder(SpecialTokenEncoding::Parse).process("ab<s>").unwrap();
+        assert_eq!(encoded.output(), &[3, 0, 1, 3]);
+        assert_eq!(encoded.alignment().sources(&[0..1]), Ok(vec![]));
+        assert_eq!(encoded.alignment().sources(&[3..4]), Ok(vec![2..5]));
+        assert!(matches!(
+            tokenizer.sequence_encoder(SpecialTokenEncoding::Literal).process("<s>"),
+            Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x3c`",
+        ));
     }
 }

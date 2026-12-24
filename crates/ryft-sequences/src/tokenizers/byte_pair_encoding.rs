@@ -8,7 +8,8 @@ use std::str::from_utf8;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
-use crate::tokenizers::{TokenId, TokenizerError};
+use crate::tokenizers::{Bytes, TokenId, TokenizerError, Tokens};
+use crate::{AlignmentBuilder, Processed};
 
 // TODO(eaplatanios): Review this module.
 
@@ -106,6 +107,43 @@ impl<'o, I: Iterator<Item = &'o [u8]>> OriginCursor<'o, I> {
         }
         Ok(())
     }
+}
+
+/// Aligns `tokens` with the bytes of `text` according to the `origins` of the tokens. Generated tokens must precede all
+/// others, so the start of the text corresponds to the boundary after the last generated token.
+pub(super) fn align_tokens(
+    text: &str,
+    tokens: Vec<TokenId>,
+    origins: TokenOrigins,
+) -> Processed<Bytes, Tokens, Vec<TokenId>> {
+    let mut builder = AlignmentBuilder::new();
+    let mut end = 0;
+    for (position, origin) in origins.into_iter().enumerate() {
+        let target = position..position + 1;
+        let Some(source) = origin else {
+            builder.add_generated(target);
+            continue;
+        };
+
+        // Overlapping origins split the replacement of one space, and the text has no boundary there. If the tokenizer
+        // dropped the text between two origins, both ends of that text correspond to the boundary between the tokens.
+        if end <= source.start {
+            builder.add_boundary(end, position);
+        }
+        if end < source.start {
+            builder.add_boundary(source.start, position);
+        }
+
+        end = source.end;
+        builder.add_shared(source, target);
+    }
+
+    builder.add_boundary(end, tokens.len());
+    builder.add_boundary(text.len(), tokens.len());
+
+    // The encoder records one entry per token, which is either generated or a non-empty range of `text`.
+    let alignment = builder.build(text.len(), tokens.len()).unwrap();
+    Processed::new(text.len(), tokens.len(), tokens, alignment).unwrap()
 }
 
 /// Applies `merges`, keyed by the pair of token identifiers that they merge, to the symbols of a piece and appends its
@@ -226,6 +264,7 @@ pub(super) fn literal_token_matcher(
         })
 }
 
+#[allow(clippy::single_range_in_vec_init)]
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -309,6 +348,32 @@ mod tests {
             Err(TokenizerError::Encoding { message })
                 if message == "the tokens of `a` continue after its end at byte `4`",
         ));
+    }
+
+    #[test]
+    fn test_align_tokens() {
+        // The text consists of a dropped byte, a token, two dropped bytes, two tokens that split the replacement of a
+        // space, and a dropped byte. A template generates the first token.
+        let origins = vec![None, Some(1..3), Some(5..6), Some(5..7)];
+        let (tokens, alignment) = align_tokens("-ab-- c-", vec![9, 4, 5, 6], origins).into_parts();
+        assert_eq!(tokens, vec![9, 4, 5, 6]);
+        assert_eq!((alignment.source_extent(), alignment.target_extent()), (8, 4));
+        assert_eq!(alignment.has_generated_part(0), Ok(true));
+        assert_eq!(alignment.sources(&[0..1]), Ok(vec![]));
+        assert_eq!(alignment.sources(&[1..2]), Ok(vec![1..3]));
+        assert_eq!(alignment.sources(&[2..3]), Ok(vec![5..6]));
+        assert_eq!(alignment.sources(&[3..4]), Ok(vec![5..7]));
+
+        // The boundaries inside a token or inside dropped text have no position between the tokens. Neither does the
+        // boundary between the tokens that split the space.
+        let boundaries = (0..=8).map(|boundary| alignment.target_boundaries(boundary).unwrap()).collect::<Vec<_>>();
+        assert_eq!(boundaries, vec![vec![1], vec![1], vec![], vec![2], vec![], vec![2], vec![], vec![4], vec![4]]);
+
+        // Without tokens, both ends of the text correspond to the end of the output.
+        let (tokens, alignment) = align_tokens("--", vec![9], vec![None]).into_parts();
+        assert_eq!(tokens, vec![9]);
+        assert_eq!(alignment.target_boundaries(0), Ok(vec![1]));
+        assert_eq!(alignment.target_boundaries(2), Ok(vec![1]));
     }
 
     #[test]

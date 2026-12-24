@@ -24,7 +24,7 @@
 </p>
 
 `ryft-sequences` prepares the token sequences that language models read and interprets the tokens that they sample.
-It has two modules:
+Its two main modules are:
 
 - [`tokenizers`](#encoding-and-decoding-text) encodes text as a sequence of token identifiers (i.e., `TokenId`, an alias
   for `usize`) and decodes the identifiers back into text.
@@ -32,9 +32,15 @@ It has two modules:
   and turns the tokens that a model samples back into a message. Each renderer uses a tokenizer for the text in its
   format.
 
+The crate also defines `Processor`, a transformation that returns its output with an `Alignment` between the positions
+of the output and the input. `Processor::then` joins several transformations, such as your own text formatting and
+normalization followed by a tokenizer. The result tells you which of your values each token came from. `Annotations`
+attaches labels to parts of a sequence and finds the corresponding parts of the output. The
+[API documentation](https://docs.rs/ryft-sequences) has an example.
+
 The crate runs on the host and depends on no other Ryft crate. Add it on its own with `cargo add ryft-sequences` and
-import `ryft_sequences::tokenizers` and `ryft_sequences::renderers`, or enable the `sequences` feature of `ryft` and use
-the same modules through `ryft::sequences`. The examples below use `ryft`. Its default features include XLA, which
+import its types from `ryft_sequences`, or enable the `sequences` feature of `ryft` and import the same types from
+`ryft::sequences`. The examples below use `ryft`. Its default features include XLA, which
 neither example needs, so run `cargo add ryft --no-default-features --features sequences` in a Cargo project, put either
 example in `src/main.rs` and run `cargo run`.
 
@@ -61,7 +67,7 @@ This example defines a small `tokenizer.json` in memory. Its vocabulary has the 
 `>`, the byte level space `Ġ`, and the merged tokens `ab` and `abc`. The special token `<s>` has identifier 9.
 
 ```rust
-use ryft::sequences::tokenizers::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer};
+use ryft::sequences::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer};
 
 const DEFINITION: &str = r#"{
     "added_tokens": [{"id": 9, "content": "<s>", "special": true}],
@@ -186,8 +192,10 @@ for each character that the example uses, with `Ġ` as the byte level space, and
 renders a prompt, parses the response that a model sampled from it and renders the next prompt.
 
 ```rust
-use ryft::sequences::renderers::{ContentPart, Conversation, Message, Mistral5Renderer, Renderer, Role};
-use ryft::sequences::tokenizers::{HuggingFaceTokenizer, SpecialTokenDecoding, Tokenizer};
+use ryft::sequences::{
+    ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, Role, SpecialTokenDecoding,
+    Tokenizer,
+};
 
 const DEFINITION: &str = r#"{
     "added_tokens": [

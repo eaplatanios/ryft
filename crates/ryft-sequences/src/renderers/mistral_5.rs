@@ -8,7 +8,7 @@ use crate::renderers::{
     RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token, tokens_before_stop_token,
     validate_message_fields,
 };
-use crate::tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
+use crate::{SpecialTokenDecoding, TokenId, Tokenizer};
 
 // TODO(eaplatanios): Review this module.
 
@@ -23,7 +23,7 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 /// # Format
 ///
 /// The renderer emits `<s>` followed by the messages in order. It encodes each text part separately with
-/// [`SpecialTokenEncoding::Literal`](crate::tokenizers::SpecialTokenEncoding::Literal), so text that spells a special
+/// [`SpecialTokenEncoding::Literal`](crate::SpecialTokenEncoding::Literal), so text that spells a special
 /// token cannot inject that token.
 ///
 ///   - A system message is `[SYSTEM_PROMPT]` text `[/SYSTEM_PROMPT]`.
@@ -447,7 +447,7 @@ mod tests {
     use crate::renderers::tests::{
         TestTokenizer, assert_sampled_response, object, rendered, supervised_tokens, tokens,
     };
-    use crate::tokenizers::{HuggingFaceTokenizer, TokenizerError};
+    use crate::{HuggingFaceTokenizer, TokenizerError};
 
     use super::*;
 

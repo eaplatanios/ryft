@@ -29,6 +29,7 @@ pre-release-replacements = [
 aho-corasick.workspace = true
 bitcannon.workspace = true
 fancy-regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tk-convert.workspace = true

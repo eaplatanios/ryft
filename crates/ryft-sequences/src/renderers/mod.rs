@@ -45,8 +45,10 @@
 //! prompt retains those two tokens only when the assistant message carries its sampled tokens.
 //!
 //! ```rust
-//! use ryft_sequences::renderers::{ContentPart, Conversation, Message, Mistral5Renderer, Renderer, Role};
-//! use ryft_sequences::tokenizers::{HuggingFaceTokenizer, SpecialTokenDecoding, Tokenizer};
+//! use ryft_sequences::{
+//!     ContentPart, Conversation, HuggingFaceTokenizer, Message, Mistral5Renderer, Renderer, Role,
+//!     SpecialTokenDecoding, Tokenizer,
+//! };
 //!
 //! const DEFINITION: &str = r#"{
 //!     "added_tokens": [
@@ -137,7 +139,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::tokenizers::{SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError};
+use crate::{SpecialTokenEncoding, TokenId, Tokenizer, TokenizerError};
 
 // TODO(eaplatanios): Review this module.
 
@@ -1051,7 +1053,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use crate::tokenizers::{SpecialTokenDecoding, TokenDecoder};
+    use crate::{SpecialTokenDecoding, TokenDecoder};
 
     use super::*;
 

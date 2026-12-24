@@ -78,6 +78,7 @@ use std::ops::Range;
 use std::slice::from_ref;
 use std::sync::OnceLock;
 
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::annotations::IntervalIndex;
@@ -242,59 +243,20 @@ impl AlignmentBuilder {
         source_extent: usize,
         target_extent: usize,
     ) -> Result<Alignment<Source, Target>, AlignmentError> {
-        // A sequence has one more boundary than elements, and that number must also fit in a `usize`.
-        for extent in [source_extent, target_extent] {
-            if extent == usize::MAX {
-                return Err(AlignmentError::Overflow { start: 0, length: extent });
-            }
-        }
-
         let mut boundaries = Vec::new();
-        for (target, origin) in &self.origins {
-            validate_range(target, target_extent)?;
-            match origin {
-                Origin::Consecutive(start) => {
-                    let length = target.len();
-                    let end = start.checked_add(length).ok_or(AlignmentError::Overflow { start: *start, length })?;
-                    validate_range(&(*start..end), source_extent)?;
-                    boundaries.push((target.start..target.end + 1, origin.clone()));
-                }
-                Origin::Shared(source) => {
-                    if source.is_empty() {
-                        return Err(AlignmentError::InvalidRange { range: source.clone(), extent: source_extent });
-                    }
-                    validate_range(source, source_extent)?;
-                }
-                Origin::Generated => {}
-            }
-        }
-
         for (source, target) in self.boundaries {
             validate_boundary(source, source_extent)?;
             validate_boundary(target, target_extent)?;
-            boundaries.push((target..target + 1, Origin::Consecutive(source)));
+            boundaries.push((target..target.saturating_add(1), Origin::Consecutive(source)));
         }
 
-        let origins = Relation::new(self.origins);
-        let mut covered = 0;
-        for (target, _) in origins.rows.entries() {
-            if target.start > covered {
-                return Err(AlignmentError::MissingOrigin { range: covered..target.start });
+        for (target, origin) in &self.origins {
+            if matches!(origin, Origin::Consecutive(_)) {
+                boundaries.push((target.start..target.end.saturating_add(1), origin.clone()));
             }
-            covered = covered.max(target.end);
         }
 
-        if covered < target_extent {
-            return Err(AlignmentError::MissingOrigin { range: covered..target_extent });
-        }
-
-        Ok(Alignment {
-            source_extent,
-            target_extent,
-            origins,
-            boundaries: Relation::new(boundaries),
-            marker: PhantomData,
-        })
+        Alignment::new(source_extent, target_extent, self.origins, boundaries)
     }
 }
 
@@ -305,7 +267,9 @@ impl AlignmentBuilder {
 /// derive [`Clone`] and [`Debug`] for it if you need them for the alignment. The alignment stores copied runs as
 /// ranges, so its size depends on the number of recorded origins and boundaries instead of the number of elements.
 ///
-/// Create an alignment with an [`AlignmentBuilder`] or with [`Self::identity`].
+/// Create an alignment with an [`AlignmentBuilder`] or with [`Self::identity`]. An alignment can always be serialized,
+/// without requirements on `Source` and `Target`. The serialized form does not record these axes. Deserialization
+/// makes the same checks as [`AlignmentBuilder::build`].
 ///
 /// # Example
 ///
@@ -342,7 +306,7 @@ impl AlignmentBuilder {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Alignment<Source, Target> {
     /// Number of elements in the input. This is `7` in the example of the [`Alignment`] documentation.
     source_extent: usize,
@@ -377,6 +341,7 @@ pub struct Alignment<Source, Target> {
     boundaries: Relation,
 
     /// [`PhantomData`] marker tying this alignment to the axes of its input and output.
+    #[serde(skip)]
     marker: PhantomData<fn() -> (Source, Target)>,
 }
 
@@ -395,6 +360,40 @@ impl<Axis> Alignment<Axis, Axis> {
 }
 
 impl<Source, Target> Alignment<Source, Target> {
+    /// Creates an [`Alignment`] after checking that all rows are in bounds and that every output position has an
+    /// origin. The rows in `boundaries` relate boundaries instead of elements.
+    fn new(
+        source_extent: usize,
+        target_extent: usize,
+        origins: Vec<(Range<usize>, Origin)>,
+        boundaries: Vec<(Range<usize>, Origin)>,
+    ) -> Result<Self, AlignmentError> {
+        // A sequence has one more boundary than elements, and that number must also fit in a `usize`.
+        for extent in [source_extent, target_extent] {
+            if extent == usize::MAX {
+                return Err(AlignmentError::Overflow { start: 0, length: extent });
+            }
+        }
+
+        validate_rows(&origins, source_extent, target_extent)?;
+        validate_rows(&boundaries, source_extent + 1, target_extent + 1)?;
+
+        let origins = Relation::new(origins);
+        let mut covered = 0;
+        for (target, _) in origins.rows.entries() {
+            if target.start > covered {
+                return Err(AlignmentError::MissingOrigin { range: covered..target.start });
+            }
+            covered = covered.max(target.end);
+        }
+
+        if covered < target_extent {
+            return Err(AlignmentError::MissingOrigin { range: covered..target_extent });
+        }
+
+        Ok(Self { source_extent, target_extent, origins, boundaries: Relation::new(boundaries), marker: PhantomData })
+    }
+
     /// Returns the number of elements in the input.
     #[inline]
     pub fn source_extent(&self) -> usize {
@@ -517,8 +516,24 @@ impl<Source, Target> Alignment<Source, Target> {
     }
 }
 
+impl<'de, Source, Target> Deserialize<'de> for Alignment<Source, Target> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "Alignment")]
+        struct Fields {
+            source_extent: usize,
+            target_extent: usize,
+            origins: Vec<(Range<usize>, Origin)>,
+            boundaries: Vec<(Range<usize>, Origin)>,
+        }
+
+        let Fields { source_extent, target_extent, origins, boundaries } = Fields::deserialize(deserializer)?;
+        Self::new(source_extent, target_extent, origins, boundaries).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Origin of a range of output positions.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Origin {
     /// The first output position comes from this input position, and each further one from the next input position.
     Consecutive(usize),
@@ -553,12 +568,14 @@ impl Origin {
 }
 
 /// Many-to-many relation between input and output positions, stored as [`Origin`]s of ranges of output positions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
 struct Relation {
     /// Origins of non-empty ranges of output positions. The ranges can overlap and leave gaps.
     rows: IntervalIndex<Origin>,
 
     /// Index of each row by the input positions that it comes from, built when a projection first needs it.
+    #[serde(skip)]
     rows_by_source: OnceLock<IntervalIndex<usize>>,
 }
 
@@ -709,6 +726,32 @@ fn validate_range(range: &Range<usize>, extent: usize) -> Result<(), AlignmentEr
     Ok(())
 }
 
+/// Checks that `rows` relate positions of sequences with the given extents and that shared origins are not empty.
+fn validate_rows(
+    rows: &[(Range<usize>, Origin)],
+    source_extent: usize,
+    target_extent: usize,
+) -> Result<(), AlignmentError> {
+    for (target, origin) in rows {
+        validate_range(target, target_extent)?;
+        match origin {
+            Origin::Consecutive(start) => {
+                let length = target.len();
+                let end = start.checked_add(length).ok_or(AlignmentError::Overflow { start: *start, length })?;
+                validate_range(&(*start..end), source_extent)?;
+            }
+            Origin::Shared(source) => {
+                if source.is_empty() {
+                    return Err(AlignmentError::InvalidRange { range: source.clone(), extent: source_extent });
+                }
+                validate_range(source, source_extent)?;
+            }
+            Origin::Generated => {}
+        }
+    }
+    Ok(())
+}
+
 /// Checks that `boundary` belongs to a sequence of `extent` elements.
 fn validate_boundary(boundary: usize, extent: usize) -> Result<(), AlignmentError> {
     if boundary > extent {
@@ -766,6 +809,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use pretty_assertions::assert_eq;
+    use serde_json::{from_value, json, to_value};
 
     use crate::Bytes;
 
@@ -1239,6 +1283,52 @@ mod tests {
             Alignment::<Bytes, Bytes>::identity(4).then(&Alignment::<Bytes, Bytes>::identity(3)).unwrap_err(),
             AlignmentError::ExtentMismatch { expected: 4, actual: 3 },
         );
+    }
+
+    #[test]
+    fn test_alignment_serialization() {
+        let mut builder = AlignmentBuilder::new();
+        builder.add_generated(0..1);
+        builder.add_shared(0..3, 1..2);
+        builder.add_consecutive(3, 2..4);
+        let alignment = builder.build::<Bytes, Bytes>(5, 4).unwrap();
+        let serialized = json!({
+            "source_extent": 5,
+            "target_extent": 4,
+            "origins": [
+                [{"start": 0, "end": 1}, "Generated"],
+                [{"start": 1, "end": 2}, {"Shared": {"start": 0, "end": 3}}],
+                [{"start": 2, "end": 4}, {"Consecutive": 3}],
+            ],
+            "boundaries": [[{"start": 2, "end": 5}, {"Consecutive": 3}]],
+        });
+        assert_eq!(to_value(&alignment).unwrap(), serialized);
+
+        // Every query gives the same result after a roundtrip, also for joined alignments.
+        for first in builders() {
+            for second in builders() {
+                let expected = Contributors::new(&first, 4, 4).then(&Contributors::new(&second, 4, 4));
+                let first = first.clone().build::<Bytes, Bytes>(4, 4).unwrap();
+                let alignment = first.then(&second.build::<Bytes, Bytes>(4, 4).unwrap()).unwrap();
+                expected.assert_matches(&from_value(to_value(&alignment).unwrap()).unwrap());
+            }
+        }
+
+        // Deserialization makes the same checks as the builder.
+        for (field, value, message) in [
+            ("source_extent", json!(4), "range `3..5` is invalid for a sequence of extent 4"),
+            ("target_extent", json!(5), "output positions `4..5` have no origin"),
+            ("origins", json!([]), "output positions `0..4` have no origin"),
+            (
+                "boundaries",
+                json!([[{"start": 4, "end": 6}, {"Consecutive": 0}]]),
+                "range `4..6` is invalid for a sequence of extent 5",
+            ),
+        ] {
+            let mut serialized = serialized.clone();
+            serialized[field] = value;
+            assert_eq!(from_value::<Alignment<Bytes, Bytes>>(serialized).unwrap_err().to_string(), message);
+        }
     }
 
     #[test]

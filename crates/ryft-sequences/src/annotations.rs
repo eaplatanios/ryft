@@ -66,6 +66,7 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::slice::from_ref;
 
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::{Alignment, Projection};
@@ -94,7 +95,10 @@ pub enum AnnotationError {
 /// logarithmic in the number of entries for each result, even if long spans enclose many short ones.
 ///
 /// If `Axis` is your own type, derive [`Clone`], [`Debug`] and [`PartialEq`] for it to use them for the annotations.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The annotations can be serialized if their labels can, without requirements on `Axis`. The serialized form does not
+/// record the axis. Deserialization checks the ranges like [`Self::new`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Annotations<Axis, A> {
     /// Number of elements in the annotated sequence.
     extent: usize,
@@ -103,6 +107,7 @@ pub struct Annotations<Axis, A> {
     entries: IntervalIndex<A>,
 
     /// [`PhantomData`] marker tying this collection to the axis of the annotated sequence.
+    #[serde(skip)]
     marker: PhantomData<fn() -> Axis>,
 }
 
@@ -207,8 +212,22 @@ impl<Axis, A> Annotations<Axis, A> {
     }
 }
 
+impl<'de, Axis, A: Deserialize<'de>> Deserialize<'de> for Annotations<Axis, A> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "Annotations")]
+        struct Fields<A> {
+            extent: usize,
+            entries: Vec<(Range<usize>, A)>,
+        }
+
+        let Fields { extent, entries } = Fields::deserialize(deserializer)?;
+        Self::new(extent, entries).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Result of [`Annotations::project`], which pairs each original entry with its ranges in the transformed sequence.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ProjectedAnnotations<'o, Axis, A> {
     /// Number of elements in the transformed sequence.
     extent: usize,
@@ -217,6 +236,7 @@ pub struct ProjectedAnnotations<'o, Axis, A> {
     groups: Vec<(&'o (Range<usize>, A), Vec<Range<usize>>)>,
 
     /// [`PhantomData`] marker tying the ranges to the axis of the transformed sequence.
+    #[serde(skip)]
     marker: PhantomData<fn() -> Axis>,
 }
 
@@ -248,12 +268,14 @@ impl<'o, Axis, A> ProjectedAnnotations<'o, Axis, A> {
 /// The entries form a balanced binary tree. The middle entry of a slice is the root of its tree, and the entries before
 /// and after it form the two subtrees. Storing the largest end in every subtree lets a query skip all subtrees that end
 /// too early, while still finding a long range that starts far before the query.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
 pub(crate) struct IntervalIndex<T> {
     /// Ranges with their values.
     entries: Vec<(Range<usize>, T)>,
 
     /// Largest end of the non-empty ranges in the subtree of each entry, or zero if there are none.
+    #[serde(skip)]
     maximum_ends: Vec<usize>,
 }
 
@@ -332,6 +354,7 @@ fn validate_range(range: &Range<usize>, extent: usize) -> Result<(), AnnotationE
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use serde_json::{from_value, json, to_value};
 
     use crate::{AlignmentBuilder, Bytes, Tokens};
 
@@ -525,6 +548,38 @@ mod tests {
         assert_eq!(
             annotations().project(&Alignment::identity(7), Projection::Overlapping),
             Err(AnnotationError::ExtentMismatch { expected: 8, actual: 7 }),
+        );
+    }
+
+    #[test]
+    fn test_annotations_serialization() {
+        let annotations = Annotations::<Bytes, _>::new(4, [(2..4, "span".to_string()), (4..4, "end".to_string())]);
+        let annotations = annotations.unwrap();
+        let serialized = json!({
+            "extent": 4,
+            "entries": [[{"start": 2, "end": 4}, "span"], [{"start": 4, "end": 4}, "end"]],
+        });
+        assert_eq!(to_value(&annotations).unwrap(), serialized);
+        assert_eq!(from_value::<Annotations<Bytes, String>>(serialized).unwrap(), annotations);
+
+        // Deserialization sorts the entries and rejects invalid ranges.
+        let unordered = json!({"extent": 4, "entries": [[{"start": 2, "end": 4}, 1], [{"start": 0, "end": 1}, 0]]});
+        let annotations = from_value::<Annotations<Bytes, usize>>(unordered).unwrap();
+        assert_eq!(annotations, Annotations::new(4, [(0..1, 0), (2..4, 1)]).unwrap());
+        let invalid = json!({"extent": 4, "entries": [[{"start": 2, "end": 5}, 0]]});
+        assert_eq!(
+            from_value::<Annotations<Bytes, usize>>(invalid).unwrap_err().to_string(),
+            "range `2..5` is invalid for a sequence of extent 4",
+        );
+    }
+
+    #[test]
+    fn test_projected_annotations_serialization() {
+        let annotations = Annotations::new(2, [(1..2, "span")]).unwrap();
+        let projected = annotations.project(&Alignment::<Bytes, Bytes>::identity(2), Projection::Overlapping).unwrap();
+        assert_eq!(
+            to_value(&projected).unwrap(),
+            json!({"extent": 2, "groups": [[[{"start": 1, "end": 2}, "span"], [{"start": 1, "end": 2}]]]}),
         );
     }
 

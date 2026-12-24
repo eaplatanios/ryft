@@ -11,7 +11,7 @@ use crate::renderers::{
     ContentPart, Conversation, MediaKind, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder,
     Renderer, RendererError, Role, Tool, ToolCall, special_token, tokens_before_stop_token, validate_message_fields,
 };
-use crate::tokenizers::{SpecialTokenDecoding, TokenId, Tokenizer};
+use crate::{SpecialTokenDecoding, TokenId, Tokenizer};
 
 // TODO(eaplatanios): Review this module.
 
@@ -1106,8 +1106,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
+    use crate::HuggingFaceTokenizer;
     use crate::renderers::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
-    use crate::tokenizers::HuggingFaceTokenizer;
 
     use super::*;
 

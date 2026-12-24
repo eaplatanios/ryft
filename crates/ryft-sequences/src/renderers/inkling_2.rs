@@ -10,7 +10,7 @@ use crate::renderers::{
     Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token,
     tokens_before_stop_token, validate_message_fields,
 };
-use crate::tokenizers::{SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer};
+use crate::{SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer};
 
 // TODO(eaplatanios): Review this module.
 
@@ -560,7 +560,7 @@ mod tests {
     use crate::renderers::tests::{
         TestTokenizer, assert_sampled_response, object, rendered, supervised_tokens, tokens,
     };
-    use crate::tokenizers::{HuggingFaceTokenizer, TokenizerError};
+    use crate::{HuggingFaceTokenizer, TokenizerError};
 
     use super::*;
 
