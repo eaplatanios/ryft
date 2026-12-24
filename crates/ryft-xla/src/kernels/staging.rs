@@ -2982,9 +2982,10 @@ mod tests {
         ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, execution_client, hash_of,
     };
     use crate::{
-        Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, CompositeReplacement, FromPjrt,
-        LoweringOptions, LoweringRule, LoweringRuleContext, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringExtension,
-        Reference, SessionCompilationOptions, Value, compile, ordered_io_runtime_provider, trace_with_context,
+        Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, CompositeReplacement,
+        ExtentBucketing, FromPjrt, InputExtentBucketing, LoweringOptions, LoweringRule, LoweringRuleContext,
+        ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringExtension, Reference, SessionCompilationOptions, Value, compile,
+        jit, ordered_io_runtime_provider, trace_with_context,
     };
 
     use super::*;
@@ -6288,6 +6289,24 @@ mod tests {
         let outputs = Array::call_kernel(&definition, &[add_one_input(&session)]).unwrap();
         let [output] = outputs.as_slice() else { panic!("expected one output") };
         assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
+    }
+
+    #[test]
+    fn test_array_call_kernel_with_static_input_extent_bucketing() {
+        // The kernel accepts only two elements. Bucketing pads the single element of the call to that static extent.
+        let (session, mesh) = add_one_session();
+        let bucketing = InputExtentBucketing::every_axis(ExtentBucketing::Boundaries([2].into())).with_static_shapes();
+        let function = jit::<_, ArrayType, ArrayType, _>(
+            |(), input: ArrayCompilationTracer| {
+                Ok(ArrayCompilationTracer::call_kernel(&add_one_definition(), &[input])?.remove(0))
+            },
+            &session,
+            CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(bucketing),
+        );
+        let input_type = ArrayType::new_static(DataType::F32, [1]);
+        let input = Array::from_host_buffer(&session, input_type, mesh, None, 1.5f32.to_ne_bytes()).unwrap();
+        let output = function.execute((), input).unwrap();
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 1.0]);
     }
 
     #[test]

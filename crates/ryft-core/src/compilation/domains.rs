@@ -193,6 +193,26 @@ pub trait CompilationDomain: Domain<Constant: CaptureConstant> + Clone {
         Ok(None)
     }
 
+    /// Adapts the flat public `inputs` of one [`CompiledFunctionDispatcher`] call to `input_types`, which are the
+    /// effective types that [`Self::dispatch_signature`] derived for its specialization. The dispatcher calls this
+    /// function before every execution, on hits and misses alike. A backend overrides it when it stages types that
+    /// the inputs of a call do not refine (e.g., static shapes at the bounds of their buckets, to which it then pads
+    /// the inputs). The default returns `inputs` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an input cannot be adapted to its staged type.
+    #[inline]
+    fn prepare_dispatch_inputs(
+        &self,
+        inputs: Vec<Self::Value>,
+        input_types: &[Self::Type],
+        options: &Self::Options,
+    ) -> Result<Vec<Self::Value>, Self::Error> {
+        let _ = (input_types, options);
+        Ok(inputs)
+    }
+
     /// Returns the operation that calls a staged function whose lifted program is `callee` and whose options are
     /// `options`, given `operation`, which is the call that [`CallOperation::new`] constructs for the capture prefix of
     /// `callee`. A backend uses it to record facts about the boundary of the called function that its options hold or

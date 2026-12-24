@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the lowering of `SingularValueDecompositionOperation` to a loop of one-sided Jacobi rotations, with outputs of
   `NaN` for matrices whose decomposition does not converge.
 - Added `DistributedRuntime::reserve_key_prefix` for libraries that coordinate processes through the key-value store.
+- Added `InputExtentBucketing::with_static_shapes` to compile each bucket for the static extents at its bounds, so that
+  input-extent bucketing supports several devices and functions that call portable kernels.
 
 ### Changed
 

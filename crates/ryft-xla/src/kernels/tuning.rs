@@ -1085,6 +1085,7 @@ impl Session {
                         .iter()
                         .map(|(axes, bucketing)| (axes, extent_bucketing(bucketing)))
                         .collect::<Vec<_>>(),
+                    bucketing.has_static_shapes(),
                 )
             }),
             compilation_options.feedback_directed_profile().map(FeedbackDirectedProfile::version),
@@ -2988,6 +2989,15 @@ pub(super) mod tests {
                 CompilationOptions::new(mesh.clone())
                     .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
             ),
+        );
+        assert_ne!(
+            identity(
+                CompilationOptions::new(mesh.clone())
+                    .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
+            ),
+            identity(CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(
+                InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo).with_static_shapes(),
+            )),
         );
         assert_ne!(
             baseline,
