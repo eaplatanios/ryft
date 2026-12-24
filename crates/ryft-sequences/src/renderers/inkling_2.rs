@@ -1,16 +1,15 @@
 //! [`Inkling2Renderer`] implements [`Renderer`] for Inkling 2 with a limit of [`MAXIMUM_SEQUENCE_LENGTH`] tokens.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::slice::from_ref;
 
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::{
-    ContentPart, Conversation, MediaKind, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder,
-    Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token,
-    tokens_before_stop_token, validate_message_fields,
+    AlignedRenderer, AnnotatedConversation, ContentPart, Conversation, EncodedFragment, MediaKind, Message, Messages,
+    ReasoningEffort, Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool,
+    ToolCall, describe_token, next_special_token, special_token, tokens_before_stop_token, validate_message_fields,
 };
-use crate::{SpecialTokenDecoding, SpecialTokenEncoding, TokenId, Tokenizer};
+use crate::{AlignedTokenizer, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
 
 // TODO(eaplatanios): Review this module.
 
@@ -25,8 +24,9 @@ pub const MAXIMUM_SEQUENCE_LENGTH: usize = 1_048_576;
 ///
 /// A rendered conversation is a sequence of blocks. Each block consists of a role token (e.g., `<|message_user|>`),
 /// optional author name text, a content token (e.g., `<|content_text|>`), payload text, and `<|end_message|>`. Author
-/// names and payloads are encoded separately with [`SpecialTokenEncoding::Literal`], so text that spells a special
-/// token cannot inject that token. A conversation is rendered as follows.
+/// names and payloads are encoded separately with
+/// [`SpecialTokenEncoding::Literal`](crate::SpecialTokenEncoding::Literal), so text that spells a special token cannot
+/// inject that token. A conversation is rendered as follows.
 ///
 ///   - If the conversation declares tools, it starts with the block `<|message_system|>tool_declare<|content_xml|>`
 ///     whose payload is the JSON array of the tool specifications (i.e., objects with the keys `description`, `name`,
@@ -114,62 +114,168 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
         &self.tokenizer
     }
 
-    /// Appends the block `header content_token payload <|end_message|>` to `rendering`.
-    fn render_block(
+    /// Appends the blocks of `conversation` to `rendering`. The format has no generation prefix, so a prompt only
+    /// differs in the messages that can end it.
+    fn render_turns(
         &self,
-        rendering: &mut RenderedConversationBuilder,
-        header: &[TokenId],
-        content_token: TokenId,
-        payload: &str,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        conversation: &Conversation,
+        prompt: bool,
     ) -> Result<(), RendererError> {
-        rendering.push_tokens(header)?;
-        rendering.push_tokens(&[content_token])?;
-        rendering.push_text(&self.tokenizer, payload)?;
-        rendering.push_tokens(&[self.special_tokens.end_message])
+        let special_tokens = &self.special_tokens;
+        let effort = format_thinking_effort(conversation.reasoning_effort())?;
+
+        if !conversation.tools().is_empty() {
+            rendering.push_text("tool_declare", None);
+            let author = rendering.encode_fragment()?;
+            self.render_header(rendering, special_tokens.message_system, &author, special_tokens.content_xml)?;
+            rendering.push_text("[", None);
+            for (tool_index, tool) in conversation.tools().iter().enumerate() {
+                if tool_index > 0 {
+                    rendering.push_text(",", None);
+                }
+                rendering.begin_region(Region::ToolDeclaration { tool: tool_index });
+                rendering.push_text(&format_tool(tool)?, None);
+                rendering.end_region();
+            }
+            rendering.push_text("]", None);
+            rendering.push_tokens(&[special_tokens.end_message])?;
+        }
+
+        let mut effort_rendered = false;
+        let messages = conversation.messages();
+        let tool_authors = tool_authors(messages);
+        for (index, message) in messages.iter().enumerate() {
+            validate_message_fields(message)?;
+
+            if !effort_rendered && message.role() != Role::System {
+                self.render_effort(rendering, &effort)?;
+                effort_rendered = true;
+            }
+
+            rendering.begin_turn();
+            rendering.add_message(index);
+            match message.sampled_tokens() {
+                Some(tokens) => {
+                    // An unfinished response needs another authored message before the model can sample again.
+                    let stop_token = special_tokens.content_model_end_sampling;
+                    let previous = index.checked_sub(1).and_then(|previous| messages[previous].sampled_tokens());
+                    if previous.is_some_and(|tokens| tokens.last() != Some(&stop_token)) {
+                        return Err(RendererError::InvalidConversation {
+                            message: format!(
+                                "the sampled tokens of the `assistant` message at index {index} follow sampled tokens \
+                                that do not end with a stop token",
+                            ),
+                        });
+                    }
+
+                    // A response that sampling left unfinished gets its end as context before a later message.
+                    let stop = rendering.push_sampled_tokens(tokens, self.stop_tokens(), index)?;
+                    if stop.is_none() && index + 1 < messages.len() {
+                        if tokens.last() != Some(&special_tokens.end_message) {
+                            rendering.push_tokens(&[special_tokens.end_message])?;
+                        }
+                        rendering.push_tokens(&[special_tokens.content_model_end_sampling])?;
+                    }
+                }
+                None => self.render_message(rendering, message, index, &tool_authors)?,
+            }
+            rendering.end_turn();
+        }
+
+        if !effort_rendered {
+            self.render_effort(rendering, &effort)?;
+        }
+
+        let last = messages.last().and_then(Message::sampled_tokens);
+        if prompt && last.is_some_and(|tokens| tokens.last() != Some(&special_tokens.content_model_end_sampling)) {
+            return Err(RendererError::InvalidConversation {
+                message: "a prompt cannot follow sampled tokens that do not end with a stop token".to_string(),
+            });
+        }
+        Ok(())
     }
 
-    /// Appends the blocks of `message`, using `tool_authors` to resolve unnamed tool results by call identifier.
+    /// Appends the block with the text `effort`, which states the thinking effort, to `rendering`.
+    fn render_effort(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        effort: &str,
+    ) -> Result<(), RendererError> {
+        let special_tokens = &self.special_tokens;
+        rendering.begin_region(Region::Setting);
+        rendering.push_tokens(&[special_tokens.message_system, special_tokens.content_text])?;
+        rendering.push_text(effort, None);
+        rendering.push_tokens(&[special_tokens.end_message])?;
+        rendering.end_region();
+        Ok(())
+    }
+
+    /// Appends the start `role_token author content_token` of a block to `rendering`.
+    fn render_header(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        role_token: TokenId,
+        author: &EncodedFragment,
+        content_token: TokenId,
+    ) -> Result<(), RendererError> {
+        rendering.push_tokens(&[role_token])?;
+        rendering.push_fragment(author)?;
+        rendering.push_tokens(&[content_token])
+    }
+
+    /// Appends the blocks of `message`, whose index is `index`, using `tool_authors` to resolve unnamed tool results by
+    /// call identifier.
     fn render_message(
         &self,
-        rendering: &mut RenderedConversationBuilder,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
         message: &Message,
-        tool_authors: &HashMap<&str, Cow<'_, str>>,
+        index: usize,
+        tool_authors: &HashMap<&str, Vec<(&str, usize)>>,
     ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
         let role = message.role();
-        let (role_token, author) = match role {
+        let (role_token, name) = match role {
             Role::System => (special_tokens.message_system, ""),
             Role::User => (special_tokens.message_user, ""),
             Role::Assistant => (special_tokens.message_model, message.name().unwrap_or_default()),
-            Role::Tool => {
-                let author = message
-                    .name()
-                    .filter(|name| !name.is_empty())
-                    .or_else(|| message.tool_call_id().and_then(|id| tool_authors.get(id)).map(Cow::as_ref))
-                    .unwrap_or_default();
-                (special_tokens.message_tool, author)
-            }
+            Role::Tool => (special_tokens.message_tool, message.name().unwrap_or_default()),
         };
 
-        let mut header = vec![role_token];
-        if !author.is_empty() {
-            header.extend(self.tokenizer.encode_fragment(author, SpecialTokenEncoding::Literal)?);
+        // Every block of the message repeats its author, which is therefore encoded only once.
+        rendering.push_text(name, Some(index));
+        if role == Role::Tool && name.is_empty() {
+            let calls = message.tool_call_id().and_then(|id| tool_authors.get(id));
+            for &(name, call_index) in calls.into_iter().flatten() {
+                rendering.push_text(name, Some(call_index));
+            }
         }
+        let author = rendering.encode_fragment()?;
 
         rendering.set_supervised(role == Role::Assistant);
         let reasoning = message.reasoning().unwrap_or_default();
         if !reasoning.is_empty() {
-            self.render_block(rendering, &header, special_tokens.content_thinking, reasoning)?;
+            rendering.begin_region(Region::Reasoning { message: index });
+            self.render_header(rendering, role_token, &author, special_tokens.content_thinking)?;
+            rendering.push_text(reasoning, Some(index));
+            rendering.push_tokens(&[special_tokens.end_message])?;
+            rendering.end_region();
+        }
+
+        if role == Role::Tool {
+            rendering.begin_region(Region::ToolResult { message: index });
         }
 
         let omit_content = message.string_content() == Some("")
             && role == Role::Assistant
             && (!message.tool_calls().is_empty() || !reasoning.is_empty());
         if !omit_content {
-            for part in message.content() {
+            for (part_index, part) in message.content().iter().enumerate() {
+                rendering.begin_region(Region::Content { message: index, part: part_index });
                 match part {
                     ContentPart::Text(text) => {
-                        self.render_block(rendering, &header, special_tokens.content_text, text)?;
+                        self.render_header(rendering, role_token, &author, special_tokens.content_text)?;
+                        rendering.push_text(text, Some(index));
                     }
                     ContentPart::Image { token_count } => {
                         if !matches!(role, Role::User | Role::Tool) {
@@ -180,10 +286,13 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                             });
                         }
 
-                        rendering.push_tokens(&header)?;
-                        rendering.push_tokens(&[special_tokens.content_image])?;
-                        rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count)?;
-                        rendering.push_tokens(&[special_tokens.end_message])?;
+                        self.render_header(rendering, role_token, &author, special_tokens.content_image)?;
+                        rendering.push_media(
+                            MediaKind::Image,
+                            special_tokens.image_placeholder,
+                            *token_count,
+                            index,
+                        )?;
                     }
                     ContentPart::Audio { .. } | ContentPart::Video { .. } => {
                         return Err(RendererError::InvalidConversation {
@@ -191,14 +300,20 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
                         });
                     }
                 }
+                rendering.push_tokens(&[special_tokens.end_message])?;
+                rendering.end_region();
             }
         }
 
-        for tool_call in message.tool_calls() {
-            if !author.is_empty() && author != tool_call.name() {
+        if role == Role::Tool {
+            rendering.end_region();
+        }
+
+        for (call_index, tool_call) in message.tool_calls().iter().enumerate() {
+            if !name.is_empty() && name != tool_call.name() {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
-                        "assistant name `{author}` does not match the function name `{}` of its tool call",
+                        "assistant name `{name}` does not match the function name `{}` of its tool call",
                         tool_call.name(),
                     ),
                 });
@@ -209,18 +324,22 @@ impl<T: Tokenizer> Inkling2Renderer<T> {
             let mut arguments = arguments.iter().collect::<Vec<_>>();
             arguments.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
 
-            let mut payload = String::from(r#"{"name":"#);
-            write_string(tool_call.name(), &mut payload);
-            payload.push_str(r#","args":"#);
+            let mut quoted_name = String::new();
+            write_string(tool_call.name(), &mut quoted_name);
+            let mut payload = String::new();
             JsonValue::write_object(arguments, JsonFormat::Compact, &mut payload)?;
-            payload.push('}');
 
-            let mut tool_call_header = vec![special_tokens.message_model];
-            if !tool_call.name().is_empty() {
-                tool_call_header
-                    .extend(self.tokenizer.encode_fragment(tool_call.name(), SpecialTokenEncoding::Literal)?);
-            }
-            self.render_block(rendering, &tool_call_header, special_tokens.content_invoke_tool_json, &payload)?;
+            rendering.begin_region(Region::ToolCall { message: index, call: call_index });
+            rendering.push_text(tool_call.name(), Some(index));
+            let author = rendering.encode_fragment()?;
+            self.render_header(rendering, role_token, &author, special_tokens.content_invoke_tool_json)?;
+            rendering.push_text(r#"{"name":"#, None);
+            rendering.push_text(&quoted_name, Some(index));
+            rendering.push_text(r#","args":"#, None);
+            rendering.push_text(&payload, Some(index));
+            rendering.push_text("}", None);
+            rendering.push_tokens(&[special_tokens.end_message])?;
+            rendering.end_region();
         }
 
         if role == Role::Assistant {
@@ -238,73 +357,15 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
     }
 
     fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        let special_tokens = &self.special_tokens;
-        let effort = format_thinking_effort(conversation.reasoning_effort())?;
-        let mut rendering = RenderedConversationBuilder::new(self.maximum_sequence_length());
-
-        if !conversation.tools().is_empty() {
-            let mut header = vec![special_tokens.message_system];
-            header.extend(self.tokenizer.encode_fragment("tool_declare", SpecialTokenEncoding::Literal)?);
-            let payload = format_tool_declarations(conversation.tools())?;
-            self.render_block(&mut rendering, &header, special_tokens.content_xml, &payload)?;
-        }
-
-        let effort_header = [special_tokens.message_system];
-        let mut effort_rendered = false;
-        let messages = conversation.messages();
-        let authors = tool_authors(messages);
-        for (index, message) in messages.iter().enumerate() {
-            validate_message_fields(message)?;
-
-            if !effort_rendered && message.role() != Role::System {
-                self.render_block(&mut rendering, &effort_header, special_tokens.content_text, &effort)?;
-                effort_rendered = true;
-            }
-
-            match message.sampled_tokens() {
-                Some(tokens) => {
-                    // An unfinished response needs another authored message before the model can sample again.
-                    let stop_token = special_tokens.content_model_end_sampling;
-                    let previous = index.checked_sub(1).and_then(|previous| messages[previous].sampled_tokens());
-                    if previous.is_some_and(|tokens| tokens.last() != Some(&stop_token)) {
-                        return Err(RendererError::InvalidConversation {
-                            message: format!(
-                                "the sampled tokens of the `assistant` message at index {index} follow sampled tokens \
-                                that do not end with a stop token",
-                            ),
-                        });
-                    }
-
-                    // A response that sampling left unfinished gets its end as context before a later message.
-                    let stop = rendering.push_sampled_tokens(&self.tokenizer, tokens, self.stop_tokens(), index)?;
-                    if stop.is_none() && index + 1 < messages.len() {
-                        if tokens.last() != Some(&special_tokens.end_message) {
-                            rendering.push_tokens(&[special_tokens.end_message])?;
-                        }
-                        rendering.push_tokens(&[special_tokens.content_model_end_sampling])?;
-                    }
-                }
-                None => self.render_message(&mut rendering, message, &authors)?,
-            }
-        }
-
-        if !effort_rendered {
-            self.render_block(&mut rendering, &effort_header, special_tokens.content_text, &effort)?;
-        }
-
-        Ok(rendering.finish())
+        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish()
     }
 
     fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        let rendered_conversation = self.render(conversation)?;
-        let last = conversation.messages().last().and_then(Message::sampled_tokens);
-        if last.is_some_and(|tokens| tokens.last() != Some(&self.special_tokens.content_model_end_sampling)) {
-            return Err(RendererError::InvalidConversation {
-                message: "a prompt cannot follow sampled tokens that do not end with a stop token".to_string(),
-            });
-        }
-
-        Ok(rendered_conversation)
+        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish()
     }
 
     #[inline]
@@ -389,6 +450,28 @@ impl<T: Tokenizer> Renderer for Inkling2Renderer<T> {
     }
 }
 
+impl<T: AlignedTokenizer> AlignedRenderer for Inkling2Renderer<T> {
+    fn render_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish_with_alignment()
+    }
+
+    fn render_prompt_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish_with_alignment()
+    }
+}
+
 /// Identifiers of the special tokens of the Inkling 2 format.
 #[derive(Copy, Clone, Debug)]
 struct Inkling2SpecialTokens {
@@ -435,54 +518,50 @@ struct Inkling2SpecialTokens {
     image_placeholder: TokenId,
 }
 
-/// Resolves unnamed tool results by identifier. The template concatenates matching names from the entire conversation,
-/// so a later call with the same identifier also contributes to the author of an earlier result.
-fn tool_authors(messages: &[Message]) -> HashMap<&str, Cow<'_, str>> {
+/// Returns the names of the calls that unnamed tool results refer to, each with the index of its message, by call
+/// identifier. The template concatenates matching names from the entire conversation, so a later call with the same
+/// identifier also contributes to the author of an earlier result.
+fn tool_authors(messages: &[Message]) -> HashMap<&str, Vec<(&str, usize)>> {
     let mut authors = HashMap::new();
     for message in messages {
         if message.role() == Role::Tool
             && message.name().is_none_or(str::is_empty)
             && let Some(id) = message.tool_call_id().filter(|id| !id.is_empty())
         {
-            authors.insert(id, Cow::Borrowed(""));
+            authors.insert(id, Vec::new());
         }
     }
 
     if !authors.is_empty() {
-        for call in messages.iter().flat_map(Message::tool_calls) {
-            if let Some(author) = call.id().and_then(|id| authors.get_mut(id)) {
-                *author += call.name();
+        for (index, message) in messages.iter().enumerate() {
+            for call in message.tool_calls() {
+                if let Some(author) = call.id().and_then(|id| authors.get_mut(id)) {
+                    author.push((call.name(), index));
+                }
             }
         }
     }
     authors
 }
 
-/// Formats the compact JSON array of tool declarations with all keys in sorted order, including nested schema keys.
-fn format_tool_declarations(tools: &[Tool]) -> Result<String, JsonError> {
-    let mut payload = String::from("[");
-    for (index, tool) in tools.iter().enumerate() {
-        if index > 0 {
-            payload.push(',');
-        }
-
-        payload.push_str(r#"{"description":"#);
-        write_string(tool.description(), &mut payload);
-        payload.push_str(r#","name":"#);
-        write_string(tool.name(), &mut payload);
-        payload.push_str(r#","parameters":"#);
-        if tool.parameters().is_truthy() {
-            tool.parameters().write_json(JsonFormat::SortedCompact, &mut payload)?;
-        } else {
-            payload.push_str("{}");
-        }
-
-        payload.push_str(r#","type":"#);
-        write_string(if tool.r#type().is_empty() { "function" } else { tool.r#type() }, &mut payload);
-        payload.push('}');
+/// Formats the declaration of `tool` as a compact JSON object with all keys in sorted order, including nested schema
+/// keys.
+fn format_tool(tool: &Tool) -> Result<String, JsonError> {
+    let mut json = String::from(r#"{"description":"#);
+    write_string(tool.description(), &mut json);
+    json.push_str(r#","name":"#);
+    write_string(tool.name(), &mut json);
+    json.push_str(r#","parameters":"#);
+    if tool.parameters().is_truthy() {
+        tool.parameters().write_json(JsonFormat::SortedCompact, &mut json)?;
+    } else {
+        json.push_str("{}");
     }
-    payload.push(']');
-    Ok(payload)
+
+    json.push_str(r#","type":"#);
+    write_string(if tool.r#type().is_empty() { "function" } else { tool.r#type() }, &mut json);
+    json.push('}');
+    Ok(json)
 }
 
 /// Returns the text of the thinking effort block for `reasoning_effort`, where [`None`] selects the default effort.
@@ -557,8 +636,10 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
+    use crate::renderers::Turn;
     use crate::renderers::tests::{
-        TestTokenizer, assert_sampled_response, object, rendered, supervised_tokens, tokens,
+        TestTokenizer, assert_labels, assert_origins, assert_sampled_response, object, rendered, supervised_tokens,
+        tokens,
     };
     use crate::{HuggingFaceTokenizer, TokenizerError};
 
@@ -1441,6 +1522,143 @@ mod tests {
             .with_message(Message::text(Role::User, "Bye"));
         let next_prompt = renderer.render_prompt(&conversation).unwrap();
         assert_sampled_response(&next_prompt, &prompt, &sampled, 0);
+    }
+
+    #[test]
+    fn test_inkling_2_renderer_render_with_alignment() {
+        let renderer = renderer();
+        let call = |name| ToolCall::new(name, JsonValue::Object(Vec::new())).unwrap().with_id("call");
+        let sampled = tokens(renderer.tokenizer(), "<|message_model|><|content_text|>B");
+        let conversation = Conversation::new(vec![
+            Message::text(Role::System, "S"),
+            Message::text(Role::Assistant, "").with_reasoning("Hm").with_tool_call(call("f")),
+            Message::text(Role::Tool, "a")
+                .with_content_part(ContentPart::Image { token_count: 1 })
+                .with_tool_call_id("call"),
+            Message::new(Role::User),
+            Message::new(Role::Assistant).with_tool_call(call("g")),
+            Message::text(Role::User, "Hi"),
+            Message::new(Role::Assistant).with_sampled_tokens(sampled),
+            Message::text(Role::User, "C"),
+        ])
+        .with_tool(Tool::new("f"));
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+
+        // Both calls with the identifier of the tool result supply its author, which every block of the result repeats.
+        let declaration = r#"{"description":"","name":"f","parameters":{},"type":"function"}"#;
+        assert_origins(
+            renderer.tokenizer(),
+            &processed,
+            &[
+                (
+                    &format!(
+                        "<|message_system|>tool_declare<|content_xml|>[{declaration}]<|end_message|>\
+                        <|message_system|><|content_text|>",
+                    ),
+                    &[],
+                ),
+                ("S", &[0]),
+                (&format!("<|end_message|>{DEFAULT_EFFORT}<|message_model|><|content_thinking|>"), &[]),
+                ("Hm", &[1]),
+                ("<|end_message|><|message_model|>", &[]),
+                ("f", &[1]),
+                (r#"<|content_invoke_tool_json|>{"name":"#, &[]),
+                (r#""f""#, &[1]),
+                (r#","args":"#, &[]),
+                ("{}", &[1]),
+                ("}<|end_message|><|content_model_end_sampling|><|message_tool|>", &[]),
+                ("f", &[1]),
+                ("g", &[4]),
+                ("<|content_text|>", &[]),
+                ("a", &[2]),
+                ("<|end_message|><|message_tool|>", &[]),
+                ("f", &[1]),
+                ("g", &[4]),
+                ("<|content_image|>", &[]),
+                ("<|unused_200054|>", &[2]),
+                ("<|end_message|><|message_model|>", &[]),
+                ("g", &[4]),
+                (r#"<|content_invoke_tool_json|>{"name":"#, &[]),
+                (r#""g""#, &[4]),
+                (r#","args":"#, &[]),
+                ("{}", &[4]),
+                ("}<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>", &[]),
+                ("Hi", &[5]),
+                ("<|end_message|>", &[]),
+                ("<|message_model|><|content_text|>B", &[6]),
+                ("<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>", &[]),
+                ("C", &[7]),
+                ("<|end_message|>", &[]),
+            ],
+        );
+
+        // Every message is a turn. The user message without content has no tokens, so there is no range for turn 3.
+        let reasoning = "<|message_model|><|content_thinking|>Hm<|end_message|>";
+        let first_call = r#"<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{}}<|end_message|>"#;
+        let second_call = r#"<|message_model|>g<|content_invoke_tool_json|>{"name":"g","args":{}}<|end_message|>"#;
+        let text = "<|message_tool|>fg<|content_text|>a<|end_message|>";
+        let image = "<|message_tool|>fg<|content_image|><|unused_200054|><|end_message|>";
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().turns(),
+            &[
+                ("<|message_system|><|content_text|>S<|end_message|>", Turn::new(0, vec![0])),
+                (&format!("{reasoning}{first_call}<|content_model_end_sampling|>"), Turn::new(1, vec![1])),
+                (&format!("{text}{image}"), Turn::new(2, vec![2])),
+                (&format!("{second_call}<|content_model_end_sampling|>"), Turn::new(4, vec![4])),
+                ("<|message_user|><|content_text|>Hi<|end_message|>", Turn::new(5, vec![5])),
+                (
+                    "<|message_model|><|content_text|>B<|end_message|><|content_model_end_sampling|>",
+                    Turn::new(6, vec![6]),
+                ),
+                ("<|message_user|><|content_text|>C<|end_message|>", Turn::new(7, vec![7])),
+            ],
+        );
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().regions(),
+            &[
+                (declaration, Region::ToolDeclaration { tool: 0 }),
+                ("<|message_system|><|content_text|>S<|end_message|>", Region::Content { message: 0, part: 0 }),
+                (DEFAULT_EFFORT, Region::Setting),
+                (reasoning, Region::Reasoning { message: 1 }),
+                (first_call, Region::ToolCall { message: 1, call: 0 }),
+                (text, Region::Content { message: 2, part: 0 }),
+                (&format!("{text}{image}"), Region::ToolResult { message: 2 }),
+                (image, Region::Content { message: 2, part: 1 }),
+                (second_call, Region::ToolCall { message: 4, call: 0 }),
+                ("<|message_user|><|content_text|>Hi<|end_message|>", Region::Content { message: 5, part: 0 }),
+                ("<|message_user|><|content_text|>C<|end_message|>", Region::Content { message: 7, part: 0 }),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_inkling_2_renderer_render_prompt_with_alignment() {
+        // The format has no generation prefix, so a valid prompt has the same tokens and labels as the conversation.
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output(), renderer.render_with_alignment(&conversation).unwrap().output());
+        assert_origins(
+            renderer.tokenizer(),
+            &processed,
+            &[
+                (&format!("{DEFAULT_EFFORT}<|message_user|><|content_text|>"), &[]),
+                ("Hi", &[0]),
+                ("<|end_message|>", &[]),
+            ],
+        );
+
+        let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(vec![1]));
+        assert!(matches!(
+            renderer.render_prompt_with_alignment(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "a prompt cannot follow sampled tokens that do not end with a stop token",
+        ));
     }
 
     #[test]

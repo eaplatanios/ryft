@@ -40,9 +40,9 @@ attaches labels to parts of a sequence and finds the corresponding parts of the 
 
 The crate runs on the host and depends on no other Ryft crate. Add it on its own with `cargo add ryft-sequences` and
 import its types from `ryft_sequences`, or enable the `sequences` feature of `ryft` and import the same types from
-`ryft::sequences`. The examples below use `ryft`. Its default features include XLA, which
-neither example needs, so run `cargo add ryft --no-default-features --features sequences` in a Cargo project, put either
-example in `src/main.rs` and run `cargo run`.
+`ryft::sequences`. The examples below use `ryft`. Its default features include XLA, which they do not need, so run
+`cargo add ryft --no-default-features --features sequences` in a Cargo project, put one of the examples in `src/main.rs`
+and run `cargo run`.
 
 ## Encoding and Decoding Text
 
@@ -304,6 +304,107 @@ every sampled response and give every tool result a non-empty name.
   sampled tokens that end the conversation (e.g., `<eos>` in Gemma 4).
 
 The documentation of each renderer describes where its format puts sampled tokens.
+
+### Tracing Tokens to Messages
+
+Every renderer in this crate also implements `AlignedRenderer`. Its functions `render_with_alignment` and
+`render_prompt_with_alignment` return the same conversation as `render` and `render_prompt`, together with:
+
+- An `Alignment` from the positions of the messages to those of the tokens. Use it to find the messages that a token
+  comes from, or the tokens that come from a message. Special tokens and other text that the format adds come from none.
+- `AnnotatedConversation::turns`, which gives the tokens and the messages of each turn. Unlike the alignment, a turn
+  includes the delimiters that the format adds.
+- `AnnotatedConversation::regions`, which labels the tokens of each reasoning text, content part, tool call, tool
+  result, tool declaration and setting.
+
+Recording this information takes additional time and memory, so use `render` and `render_prompt` when you do not need
+it. Tokens and messages do not always correspond one to one. Gemma 4 puts consecutive assistant messages in one turn and
+encodes their text together, so a token can come from both. In this example the tokenizer merges the messages `A` and
+`B` into one token. As before, the `tokenizer.json` in memory has the special tokens of the format and one token for
+each character that the example uses. `Ċ` is the byte level line break.
+
+```rust
+use ryft::sequences::{
+    AlignedRenderer, Conversation, Gemma4Renderer, Gemma4Template, HuggingFaceTokenizer, Message, Projection, Role,
+};
+
+const DEFINITION: &str = r#"{
+    "added_tokens": [
+        {"id": 14, "content": "<bos>", "special": true},
+        {"id": 15, "content": "<eos>", "special": true},
+        {"id": 16, "content": "<|turn>", "special": true},
+        {"id": 17, "content": "<turn|>", "special": true},
+        {"id": 18, "content": "<|think|>", "special": true},
+        {"id": 19, "content": "<|channel>", "special": true},
+        {"id": 20, "content": "<channel|>", "special": true},
+        {"id": 21, "content": "<|tool>", "special": true},
+        {"id": 22, "content": "<tool|>", "special": true},
+        {"id": 23, "content": "<|tool_call>", "special": true},
+        {"id": 24, "content": "<tool_call|>", "special": true},
+        {"id": 25, "content": "<|tool_response>", "special": true},
+        {"id": 26, "content": "<tool_response|>", "special": true},
+        {"id": 27, "content": "<|\"|>", "special": true},
+        {"id": 28, "content": "<|image>", "special": true},
+        {"id": 29, "content": "<|image|>", "special": true},
+        {"id": 30, "content": "<image|>", "special": true},
+        {"id": 31, "content": "<|video|>", "special": true},
+        {"id": 32, "content": "<|audio>", "special": true},
+        {"id": 33, "content": "<|audio|>", "special": true},
+        {"id": 34, "content": "<audio|>", "special": true}
+    ],
+    "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+    "decoder": {"type": "ByteLevel"},
+    "model": {
+        "type": "BPE",
+        "vocab": {
+            "A": 0, "B": 1, "AB": 2, "H": 3, "d": 4, "e": 5, "i": 6, "l": 7, "m": 8, "o": 9, "r": 10, "s": 11, "u": 12,
+            "Ċ": 13
+        },
+        "merges": [["A", "B"]]
+    }
+}"#;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let tokenizer = HuggingFaceTokenizer::from_json(DEFINITION)?;
+    let renderer = Gemma4Renderer::new(tokenizer, Gemma4Template::Unified12B)?;
+    let conversation = Conversation::new(vec![
+        Message::text(Role::User, "Hi"),
+        Message::text(Role::Assistant, "A"),
+        Message::text(Role::Assistant, "B"),
+    ]);
+    let (conversation, alignment) = renderer.render_with_alignment(&conversation)?.into_parts();
+
+    // The token `AB` at position 18 comes from messages 1 and 2.
+    assert_eq!(alignment.sources(&[18..19])?, [1..3]);
+
+    // Message 2 overlaps that token, but it takes both messages to contain it.
+    assert_eq!(alignment.targets(&[2..3], Projection::Overlapping)?, [18..19]);
+    assert!(alignment.targets(&[2..3], Projection::Contained)?.is_empty());
+    assert_eq!(alignment.targets(&[1..3], Projection::Contained)?, [18..19]);
+
+    // The format generates `<turn|>` at position 19 to close the turn that both messages share.
+    assert!(alignment.sources(&[19..20])?.is_empty());
+    let (range, turn) = conversation.turns().spans_at(19)?.next().unwrap();
+    assert_eq!(range, &(11..20));
+    assert_eq!(turn.messages(), [1, 2]);
+
+    // The model learns to predict the tokens after the header of the turn, including `<turn|>`.
+    let supervision = conversation.rendered().supervision();
+    let targets = range.clone().filter(|position| supervision[*position]).collect::<Vec<_>>();
+    assert_eq!(targets, [18, 19]);
+
+    Ok(())
+}
+```
+
+`Projection::Overlapping` selects every token that a message contributes to. `Projection::Contained` selects only the
+tokens that come from nothing else. Message 2 alone contains no token, because message 1 supplies the first half of
+`AB`. To train on message 2 only, you have to decide whether to include the shared token. The turn avoids that question.
+It covers both messages and the delimiter `<turn|>`, which comes from neither message but which the model has to
+predict.
+
+Remove `["A", "B"]` from the merges and the first assertion fails, because each message then has its own token. Message
+1 contains the token at position 18, message 2 contains the one at position 19, and `<turn|>` moves to position 20.
 
 ### Training and Scoring
 

@@ -42,3 +42,8 @@ tempfile.workspace = true
 
 [features]
 default = []
+
+[[bench]]
+name = "sequences"
+path = "benchmarks/sequences.rs"
+harness = false

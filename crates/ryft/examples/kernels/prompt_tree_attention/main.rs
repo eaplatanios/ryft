@@ -43,10 +43,13 @@
 //! same block influence the scale used to round a visible value. Use the BF16 or reconstructed mode when each output
 //! must be independent of all invisible inputs.
 //!
-//! The host interpreter uses 16 channels per head. Mosaic GPU uses 256 channels with the CUDA 13 PJRT plugin. Each
-//! mode checks every output and gradient by following parent pointers. The BF16 and reconstructed modes use an `f64`
-//! reference on the original or reconstructed inputs. The block-scaled reference uses dense F32 arithmetic with the
-//! same quantization axes and BF16 output boundaries. These checks measure implementation error within each mode.
+//! The host interpreter uses 16 channels per head. With the CUDA 13 PJRT plugin, `--cuda` uses 256 channels. Add
+//! `--global` to try the 512-channel BF16 schedule on the same tree with the same two query heads. The output and value
+//! gradient visit 64 tokens at a time. The query and key gradients visit 16 to fit both score products.
+//!
+//! Each mode checks every output and gradient by following parent pointers. The BF16 and reconstructed modes use an
+//! `f64` reference on the original or reconstructed inputs. The block-scaled reference uses dense F32 arithmetic with
+//! the same quantization axes and BF16 output boundaries. These checks measure implementation error within each mode.
 //! Quantization can change both the output and gradients relative to BF16.
 //!
 //! ```sh
@@ -54,6 +57,7 @@
 //! cargo run -p ryft --no-default-features --example kernels_prompt_tree_attention -- --mixed
 //! cargo test -p ryft --no-default-features --example kernels_prompt_tree_attention
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda
+//! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --global
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --mixed
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --mxfp8
 //! cargo run -p ryft --release --features mosaic,cuda-13 --example kernels_prompt_tree_attention -- --cuda --nvfp4-fp8
@@ -69,11 +73,11 @@ use std::iter::successors;
 
 use ryft::kernels::KernelCall;
 use ryft::{
-    Array, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, Mul,
+    Array, ArrayElement, ArrayType, BlockDequantize, BlockQuantize, BlockScaleRule, ConvertElementType, DataType, Mul,
     Nvfp4GlobalScaling, ProgramError, Reduce, ReductionKind, Reshape, Transpose, Typed, bf16,
 };
 
-use self::kernels::{ROWS, WINDOW_TILES, forward, key_gradients, query_gradients, value_gradients};
+use self::kernels::{ROWS, forward, key_gradients, query_gradients, value_gradients};
 
 // The macro generates a separate input for each matrix, statistic and visit table.
 #[allow(clippy::too_many_arguments)]
@@ -98,6 +102,9 @@ const MEMBERS: usize = 2;
 
 /// Number of query heads.
 const HEADS: usize = GROUPS * MEMBERS;
+
+/// Number of tiles that an unsigned byte can address in one window.
+const WINDOW_TILES: usize = 256;
 
 /// Arithmetic used for the matrix products in both traversals.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -130,12 +137,12 @@ fn parent(token: usize) -> Option<usize> {
     }
 }
 
-/// Builds a list of visible tiles per output tile. The BF16 pipeline uses one byte per index in windows of 256 tiles.
-/// The block-scaled kernels visit all tiles in a single loop using absolute indices.
-fn visits(ends: &[u32], width: usize, query_major: bool, precision: Precision) -> Result<[Array; 2], Box<dyn Error>> {
+/// Builds a list of visible tiles per output tile. Absolute indices use one counted loop. Byte indices restart at zero
+/// every 256 tiles, with a separate count for each window.
+fn visits(ends: &[u32], width: usize, query_major: bool, index_type: DataType) -> Result<[Array; 2], Box<dyn Error>> {
     let rows = ends.len() / ROWS;
     let columns = ends.len() / width;
-    let capacity = if precision.is_native() { columns } else { WINDOW_TILES };
+    let capacity = if index_type == DataType::U8 { WINDOW_TILES } else { columns };
     let windows = columns.div_ceil(capacity);
     let mut slots = vec![0u32; rows * windows * capacity];
     let mut counts = vec![0u32; rows * windows];
@@ -156,8 +163,7 @@ fn visits(ends: &[u32], width: usize, query_major: bool, precision: Precision) -
         }
     }
 
-    let tiles = Array::matrix(rows, windows * capacity, slots)?;
-    let tiles = if precision.is_native() { tiles } else { tiles.convert_element_type(DataType::U8)? };
+    let tiles = Array::matrix(rows, windows * capacity, slots)?.convert_element_type(index_type)?;
     Ok([tiles, Array::matrix(rows, windows, counts)?])
 }
 
@@ -189,13 +195,16 @@ fn example<const SIZE: usize>(precision: Precision) -> Result<Vec<Array>, Box<dy
         matrix::<SIZE>(HEADS, 4)?,
         Array::vector(ends.clone())?,
     ];
-    let width = precision.gradient_width();
-    inputs.extend(visits(&ends, 64, true, precision)?);
+
+    // A single loop avoids unrolling every 256-tile window of a long global sequence.
+    let index_type = if SIZE == 512 || precision.is_native() { DataType::U32 } else { DataType::U8 };
+    let width = if SIZE == 512 { 16 } else { precision.gradient_width() };
+    inputs.extend(visits(&ends, 64, true, index_type)?);
     if width != 64 {
-        inputs.extend(visits(&ends, width, true, precision)?);
-        inputs.extend(visits(&ends, width, false, precision)?);
+        inputs.extend(visits(&ends, width, true, index_type)?);
+        inputs.extend(visits(&ends, width, false, index_type)?);
     }
-    inputs.extend(visits(&ends, 64, false, precision)?);
+    inputs.extend(visits(&ends, 64, false, index_type)?);
 
     Ok(inputs)
 }
@@ -233,7 +242,9 @@ fn sum_heads<const SIZE: usize, V: Reshape + ConvertElementType + Reduce>(input:
 
 /// Computes attention and the cotangents of the three inputs. The backward pass reconstructs probabilities
 /// from the saved row maxima and normalizers, so the full matrix of attention weights never leaves a kernel.
-fn attention<const SIZE: usize, V>(inputs: &[V]) -> Result<[V; 4], ProgramError>
+fn attention<Index: ArrayElement, const SIZE: usize, const WIDTH: usize, const STAGES: usize, V>(
+    inputs: &[V],
+) -> Result<[V; 4], ProgramError>
 where
     V: KernelCall + ConvertElementType + Reshape + Transpose + Mul + Reduce,
 {
@@ -263,7 +274,8 @@ where
     let keys = keys.reshape([TOKENS, GROUPS * SIZE])?;
     let values = values.reshape([TOKENS, GROUPS * SIZE])?;
     let end_rows = ends.reshape([1, TOKENS])?;
-    let (output, maxima, normalizers) = forward::<64, SIZE, _>(&queries, &keys, &values, &end_rows, tiles, counts)?;
+    let (output, maxima, normalizers) =
+        forward::<Index, 64, SIZE, _>(&queries, &keys, &values, &end_rows, tiles, counts)?;
 
     // Subtracting this inner product from every weight cotangent gives the softmax derivative after
     // multiplication by the normalized probability. Both score gradients read these inner products by head.
@@ -274,7 +286,7 @@ where
         .reduce(&[2], ReductionKind::Sum)?
         .transpose([1, 0])?;
     let cotangents = cotangents.reshape([TOKENS, HEADS * SIZE])?;
-    let query_gradient = query_gradients::<32, SIZE, _>(
+    let query_gradient = query_gradients::<Index, WIDTH, SIZE, STAGES, _>(
         &queries,
         &keys,
         &values,
@@ -286,7 +298,7 @@ where
         query_tiles,
         query_counts,
     )?;
-    let key_gradient = key_gradients::<32, SIZE, _>(
+    let key_gradient = key_gradients::<Index, WIDTH, SIZE, STAGES, _>(
         &queries,
         &keys,
         &values,
@@ -298,7 +310,7 @@ where
         key_tiles,
         key_counts,
     )?;
-    let value_gradient = value_gradients::<64, SIZE, _>(
+    let value_gradient = value_gradients::<Index, 64, SIZE, _>(
         &queries,
         &keys,
         &cotangents,
@@ -387,12 +399,17 @@ fn check_metrics(actual: &Array, expected: &[f64], name: &str) -> Result<(), Box
 fn main() -> Result<(), Box<dyn Error>> {
     let mut precision = Precision::Bf16;
     let mut cuda = false;
+    let mut global = false;
     let mut split = false;
     let mut online = false;
     for option in std::env::args().skip(1) {
         let selected = match option.as_str() {
             "--cuda" => {
                 cuda = true;
+                continue;
+            }
+            "--global" => {
+                global = true;
                 continue;
             }
             "--split" => {
@@ -409,10 +426,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--nvfp4" => Precision::Nvfp4,
             _ => {
                 return Err(
-                    "expected `--cuda`, `--split`, `--online`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` or `--nvfp4`".into(),
+                    "expected `--cuda`, `--global`, `--split`, `--online`, `--mixed`, `--mxfp8`, `--nvfp4-fp8` \
+                     or `--nvfp4`"
+                        .into(),
                 );
             }
         };
+
         if precision != Precision::Bf16 {
             return Err("choose at most one precision option".into());
         }
@@ -420,16 +440,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         precision = selected;
     }
 
+    if global && (!cuda || precision != Precision::Bf16) {
+        return Err("`--global` requires `--cuda` without a precision option".into());
+    }
+
     if online && !matches!(precision, Precision::Mxfp8 | Precision::Nvfp4Fp8) {
         return Err("`--online` requires `--mxfp8` or `--nvfp4-fp8`".into());
     }
+
     if split && !precision.is_native() {
         return Err("`--split` requires a block-scaled precision".into());
     }
 
     if cuda {
         #[cfg(feature = "mosaic")]
-        return cuda::run(precision, split, online);
+        return if global {
+            cuda::run::<512>(precision, split, online)
+        } else {
+            cuda::run::<256>(precision, split, online)
+        };
 
         #[cfg(not(feature = "mosaic"))]
         return Err("use --features mosaic,cuda-13 for the B200 example".into());
@@ -443,7 +472,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if precision == Precision::Reconstructed {
         reconstruct(&mut inputs)?;
     }
-    check::<16>(&inputs, &attention::<16, _>(&inputs)?)
+
+    check::<16>(&inputs, &attention::<u8, 16, 32, 4, _>(&inputs)?)
 }
 
 /// Runs the attention kernels, including layout changes and any saved encodings, on the GPU.
@@ -495,7 +525,11 @@ mod cuda {
     }
 
     /// Compiles for a single B200 and copies only the four final results back to the host.
-    pub(super) fn run(precision: Precision, split: bool, online: bool) -> Result<(), Box<dyn Error>> {
+    pub(super) fn run<const SIZE: usize>(
+        precision: Precision,
+        split: bool,
+        online: bool,
+    ) -> Result<(), Box<dyn Error>> {
         let session = Session::builder().platform(Platform::Cuda).build()?;
         let device = session.client().addressable_devices()?.into_iter().next().ok_or("no CUDA device")?;
         if !matches!(device.attribute("compute_capability")?, PjrtValue::String(value) if value == "10.0") {
@@ -504,7 +538,7 @@ mod cuda {
 
         // Four warps compute one row per lane. Two more issue the copies and tensor core operations.
         let target = Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?;
-        let stages = if precision.is_native() { 2 } else { 3 };
+        let stages = if SIZE == 512 || precision.is_native() { 2 } else { 3 };
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
             Compiler,
             target,
@@ -514,7 +548,7 @@ mod cuda {
             DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
         )?;
 
-        let mut inputs = example::<256>(precision)?;
+        let mut inputs = example::<SIZE>(precision)?;
         if online {
             inputs.push(ryft::Array::vector(root_mask(&inputs[4].elements::<u32>()?))?);
         }
@@ -545,8 +579,10 @@ mod cuda {
                     } else if precision.is_native() {
                         let (inputs, saved) = inputs.split_at(count);
                         super::native::attention(inputs, precision, saved, online)?
+                    } else if SIZE == 512 {
+                        Vec::from(attention::<u32, SIZE, 16, 2, _>(&inputs)?)
                     } else {
-                        Vec::from(attention::<256, _>(&inputs)?)
+                        Vec::from(attention::<u8, SIZE, 32, 4, _>(&inputs)?)
                     };
                     Ok(outputs.into_iter().map(|output| output.into_value()).collect())
                 },
@@ -580,7 +616,7 @@ mod cuda {
         if precision == Precision::Reconstructed {
             reconstruct(&mut inputs)?;
         }
-        check::<256>(&inputs, &host)
+        check::<SIZE>(&inputs, &host)
     }
 }
 
@@ -595,23 +631,22 @@ mod tests {
         let tokens = WINDOW_TILES * 32 + ROWS;
         let mut ends = (1..=tokens as u32).collect::<Vec<_>>();
         ends[0] = tokens as u32;
-        let [tiles, counts] = visits(&ends, 32, true, Precision::Bf16)?;
+        let [tiles, counts] = visits(&ends, 32, true, DataType::U8)?;
         let last = tokens / ROWS - 1;
         assert_eq!(&counts.elements::<u32>()?[last * 2..], &[1, 4]);
         let tiles = tiles.elements::<u8>()?;
         assert_eq!(tiles[last * 2 * WINDOW_TILES], 0);
         assert_eq!(&tiles[(last * 2 + 1) * WINDOW_TILES..][..4], &[0, 1, 2, 3]);
 
-        let [tiles, counts] = visits(&ends, 32, false, Precision::Bf16)?;
+        let [tiles, counts] = visits(&ends, 32, false, DataType::U8)?;
         assert_eq!(&counts.elements::<u32>()?[..4], &[256, 4, 4, 0]);
         assert_eq!(&tiles.elements::<u8>()?[255..260], &[255, 0, 1, 2, 3]);
 
         // Absolute indices retain the high bits when a single traversal crosses a window boundary.
-        let precision = Precision::Mxfp8;
-        let [tiles, counts] = visits(&ends, precision.gradient_width(), true, precision)?;
-        assert_eq!(counts.elements::<u32>()?[last], 5);
-        let start = last * (tokens / precision.gradient_width());
-        assert_eq!(&tiles.elements::<u32>()?[start..start + 5], &[0, 256, 257, 258, 259]);
+        let [tiles, counts] = visits(&ends, 16, true, DataType::U32)?;
+        assert_eq!(counts.elements::<u32>()?[last], 9);
+        let start = last * (tokens / 16);
+        assert_eq!(&tiles.elements::<u32>()?[start..start + 9], &[0, 512, 513, 514, 515, 516, 517, 518, 519]);
         Ok(())
     }
 

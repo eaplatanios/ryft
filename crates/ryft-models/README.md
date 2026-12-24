@@ -53,7 +53,7 @@ position. In this example, token 7 predicts token 5, so position 1 gets the only
 ```rust
 use ryft_core::Array;
 use ryft_models::{DecoderInputs, Gemma4Cache, Gemma4Configuration, Gemma4Decoder, Gemma4Variant};
-use ryft_sequences::renderers::RenderedConversation;
+use ryft_sequences::RenderedConversation;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let configuration = Gemma4Configuration::reduced(Gemma4Variant::Dense31B);
@@ -183,10 +183,12 @@ a Released Model](#using-a-released-model) describes.
    For four-over-six `NVFP4` quantization of both activations and weights in grouped projections, bind
    `Nvfp4ExpertProjector::<C>::new(nvfp4_layer_count, configuration.compute_type())?` for your backend domain `C`. This
    keeps shared-input projections and layers from `nvfp4_layer_count` onwards in `bf16`. The grouped `NVFP4` backward
-   pass reconstructs the saved inputs and accumulates both `bf16` gradient products in `f32`. Use
-   `with_grouped_kernel` to select a specialized implementation. The [Mosaic GPU example][grouped] supports 64 or
-   128 input channels, 128 output channels and 128 or 256 tokens. This includes the down projection in the reduced
-   Inkling 2 model. Other shapes, including the wider Mini and Small projections, use the portable projection.
+   pass reconstructs the saved inputs and accumulates both `bf16` gradient products in `f32`.
+
+   For Mosaic GPU, enable `mosaic` on `ryft-models` or both `models` and `mosaic` on `ryft`. The
+   [grouped projection example][grouped] selects `MosaicNvfp4ExpertKernel` with `with_grouped_kernel`. It supports
+   64 or 128 input channels, 128 output channels and 128 or 256 tokens. This includes the down projection in the
+   reduced Inkling 2 model. Other shapes, including the wider Mini and Small projections, use the portable projection.
 4. Enable the `sequences` feature of `ryft` and use [`ryft::sequences::tokenizers`][tokenizers] to load the release's
    `tokenizer.json` with `HuggingFaceTokenizer::from_file` (Gemma, Inkling and Muse) or the Mistral `tekken.json` with
    `TekkenTokenizer::from_file`. For a plain prompt, import `SpecialTokenEncoding` and `Tokenizer` from that module and

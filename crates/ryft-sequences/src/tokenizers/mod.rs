@@ -282,6 +282,7 @@ pub trait TokenDecoder {
     fn finish(self) -> String;
 }
 
+// TODO(eaplatanios): Can we make `Tokenizer` always keep alignment around?
 /// [`Tokenizer`] that can report which bytes of the text each token comes from.
 ///
 /// The tokens and errors are the same as those of the [`Tokenizer`] functions, which skip the work of finding the

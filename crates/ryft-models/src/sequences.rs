@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use ryft_core::{Add, And, Array, ArrayMemberType, ArrayOperations, DataType, Or, Parameter, ProgramError};
 use ryft_macros::Parameterized;
-use ryft_sequences::renderers::RenderedConversation;
+use ryft_sequences::RenderedConversation;
 
 use crate::layers::{delay, static_shape};
 
@@ -349,8 +349,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use pretty_assertions::assert_eq;
     use ryft_core::{AssertionError, Reduce, ReductionKind, Reshape, Typed, differentiate_at};
+    use ryft_sequences::{Alignment, AlignmentBuilder, Messages, Projection, Tokens};
 
     use super::*;
 
@@ -387,6 +390,54 @@ mod tests {
             Err(ProgramError::InvalidArgument { message })
                 if message == "expected non-empty documents fitting a row of length `6` in `1..=i32::MAX`",
         ));
+    }
+
+    #[test]
+    fn test_decoder_inputs_pack_message_origins() {
+        // Messages 1 and 2 share a token in both documents. The format generates the last token of the first document
+        // and the second token of the second one.
+        let mut builder = AlignmentBuilder::new();
+        builder.add_shared(0..1, 0..1);
+        builder.add_shared(1..3, 1..2);
+        builder.add_generated(2..3);
+        let first: Alignment<Messages, Tokens> = builder.build(3, 3).unwrap();
+        let mut builder = AlignmentBuilder::new();
+        builder.add_shared(0..1, 0..1);
+        builder.add_generated(1..2);
+        builder.add_shared(1..3, 2..3);
+        builder.add_shared(2..3, 3..4);
+        let second: Alignment<Messages, Tokens> = builder.build(3, 4).unwrap();
+        let alignments = [first, second];
+        let documents = [
+            RenderedConversation::new(vec![1, 2, 3], vec![false, true, true]).unwrap(),
+            RenderedConversation::new(vec![4, 5, 6, 7], vec![true, false, true, true]).unwrap(),
+        ];
+        let (inputs, targets) = DecoderInputs::pack(&documents, 8).unwrap();
+
+        // An index identifies a message only within its document, whose start moves the positions of its tokens. The
+        // token at position `i` of a document is the target of the input before it.
+        let targets_of = |document: usize, messages: Range<usize>| {
+            let start = documents[..document].iter().map(|document| document.tokens().len()).sum::<usize>();
+            let positions = alignments[document].targets(from_ref(&messages), Projection::Overlapping).unwrap();
+            let positions = positions.into_iter().flatten();
+            positions
+                .filter(|&position| position > 0 && documents[document].supervision()[position])
+                .map(|position| start + position - 1)
+                .collect::<Vec<_>>()
+        };
+        assert!(targets_of(0, 0..1).is_empty());
+        assert_eq!(targets_of(0, 1..2), [0]);
+        assert_eq!(targets_of(0, 2..3), [0]);
+        assert_eq!(targets_of(0, 1..3), [0]);
+        assert!(targets_of(1, 0..1).is_empty());
+        assert_eq!(targets_of(1, 1..2), [4]);
+        assert_eq!(targets_of(1, 2..3), [4, 5]);
+
+        // Input 1 predicts the generated token. Input 2 is the last one of its document and predicts nothing, although
+        // the next document starts with a supervised token. The padding belongs to neither document.
+        assert_eq!(targets.weights().elements::<f32>().unwrap(), [1., 1., 0., 0., 1., 1., 0., 0.]);
+        assert_eq!(targets.validate_labels(&inputs, 8).unwrap().elements::<i32>().unwrap(), [2, 3, 0, 0, 6, 7, 0, 0]);
+        assert_eq!(inputs.segments().elements::<i32>().unwrap(), [0, 0, 0, 1, 1, 1, 1, 2]);
     }
 
     #[test]

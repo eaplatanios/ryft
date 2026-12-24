@@ -10,7 +10,7 @@
 //! native runtime.
 //!
 //!   - [`tokenizers`] encodes text as token identifiers and decodes them all at once or as they arrive.
-//!     A [`HuggingFaceTokenizer`] reads the `tokenizer.json` file of a release and  a [`TekkenTokenizer`] reads
+//!     A [`HuggingFaceTokenizer`] reads the `tokenizer.json` file of a release and a [`TekkenTokenizer`] reads
 //!     `tekken.json`.
 //!   - [`renderers`] turns a conversation into the tokens and supervision mask that a chat model expects and parses its
 //!     responses. A [`Renderer`] implements the format of one model family with the tokenizer that you supply. An

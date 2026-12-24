@@ -2,8 +2,7 @@
 
 use ryft_checkpoints::CheckpointError;
 use ryft_core::{DataType, ProgramError};
-use ryft_sequences::renderers::{JsonError, RendererError};
-use ryft_sequences::tokenizers::TokenizerError;
+use ryft_sequences::{JsonError, RendererError, TokenizerError};
 use thiserror::Error;
 
 // TODO(eaplatanios): Review this module.

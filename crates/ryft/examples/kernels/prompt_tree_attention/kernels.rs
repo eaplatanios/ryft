@@ -1,16 +1,14 @@
-//! The forward and query gradient kernels visit key tiles. The key and value gradient kernels visit query tiles.
-//! Each program owns 128 output rows of one head. Tile indices select a subset of the rows to visit, and the
-//! subtree mask handles branch boundaries inside those tiles.
+//! Each program owns 128 output rows of one head. The forward and query gradient kernels visit key tiles. The key and
+//! value gradient kernels visit query tiles. Tile indices select a subset of the rows to visit, and the subtree mask
+//! handles branch boundaries inside those tiles. Each count covers one fixed-capacity window. U8 indices are relative
+//! to each window. U32 indices cover the whole sequence in one window.
 
-use ryft::kernel;
+use ryft::{ArrayElement, kernel};
 
 use super::MEMBERS;
 
 /// Number of output rows per program.
 pub(super) const ROWS: usize = 128;
-
-/// Number of tiles that an unsigned byte can address in one window.
-pub(super) const WINDOW_TILES: usize = 256;
 
 /// A key can contribute from its own position up to the exclusive end of its subtree.
 #[kernel(inline)]
@@ -45,15 +43,16 @@ pub(super) fn reverse_mask<const QUERIES: usize, const KEYS: usize>(
         && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
         && subtree_ends.shape()[0] == 1 && subtree_ends.shape()[1] == queries.shape()[0]
         && tiles.shape()[0] * ROWS == queries.shape()[0]
-        && tiles.shape()[1] == tile_counts.shape()[1] * WINDOW_TILES && tile_counts.shape()[0] == tiles.shape()[0],
+        && tile_counts.shape()[0] == tiles.shape()[0] && tile_counts.shape()[1] > 0
+        && tiles.shape()[1] % tile_counts.shape()[1] == 0,
 )]
-pub(super) fn forward<const WIDTH: usize, const SIZE: usize>(
+pub(super) fn forward<Index: ArrayElement, const WIDTH: usize, const SIZE: usize>(
     #[input(data_type = BF16, rank = 2, block = [ROWS, SIZE], index = [tile, group * MEMBERS + member])]
     queries: &Array,
     #[input(data_type = BF16, rank = 2)] keys: &Array,
     #[input(data_type = BF16, rank = 2)] values: &Array,
     #[input(data_type = U32, rank = 2)] subtree_ends: &Array,
-    #[input(data_type = U8, rank = 2)] tiles: &Array,
+    #[input(data_type = Index, rank = 2)] tiles: &Array,
     #[input(data_type = U32, rank = 2)] tile_counts: &Array,
     #[output(
         data_type = BF16,
@@ -93,11 +92,11 @@ pub(super) fn forward<const WIDTH: usize, const SIZE: usize>(
 
     #[unroll]
     for window in 0..tile_counts.shape()[1] {
-        let first = scalar::<u32>(window) * scalar::<u32>(WINDOW_TILES);
+        let first = scalar::<u32>(window * (tiles.shape()[1] / tile_counts.shape()[1]));
         let count = counts.load([query_tile, scalar::<u32>(window)]).reshape([]);
         let mut slot = 0u32;
 
-        #[bound(WINDOW_TILES)]
+        #[bound(tiles.shape()[1] / tile_counts.shape()[1])]
         while slot < count {
             let row = slots.load([query_tile, first + slot]).reshape([]);
             let key_tile = first + (row as u32);
@@ -131,9 +130,10 @@ pub(super) fn forward<const WIDTH: usize, const SIZE: usize>(
         && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
         && subtree_ends.shape()[0] == 1 && subtree_ends.shape()[1] == queries.shape()[0]
         && tiles.shape()[0] * ROWS == queries.shape()[0]
-        && tiles.shape()[1] == tile_counts.shape()[1] * WINDOW_TILES && tile_counts.shape()[0] == tiles.shape()[0],
+        && tile_counts.shape()[0] == tiles.shape()[0] && tile_counts.shape()[1] > 0
+        && tiles.shape()[1] % tile_counts.shape()[1] == 0,
 )]
-pub(super) fn query_gradients<const WIDTH: usize, const SIZE: usize>(
+pub(super) fn query_gradients<Index: ArrayElement, const WIDTH: usize, const SIZE: usize, const STAGES: usize>(
     #[input(data_type = BF16, rank = 2, block = [ROWS, SIZE], index = [tile, group * MEMBERS + member])]
     queries: &Array,
     #[input(data_type = BF16, rank = 2)] keys: &Array,
@@ -146,7 +146,7 @@ pub(super) fn query_gradients<const WIDTH: usize, const SIZE: usize>(
     #[input(data_type = F32, rank = 2, block = [1, ROWS], index = [group * MEMBERS + member, tile])]
     projections: &Array,
     #[input(data_type = U32, rank = 2)] subtree_ends: &Array,
-    #[input(data_type = U8, rank = 2)] tiles: &Array,
+    #[input(data_type = Index, rank = 2)] tiles: &Array,
     #[input(data_type = U32, rank = 2)] tile_counts: &Array,
     #[output(
         data_type = BF16,
@@ -172,12 +172,12 @@ pub(super) fn query_gradients<const WIDTH: usize, const SIZE: usize>(
 
     #[unroll]
     for window in 0..tile_counts.shape()[1] {
-        let first = scalar::<u32>(window) * scalar::<u32>(WINDOW_TILES);
+        let first = scalar::<u32>(window * (tiles.shape()[1] / tile_counts.shape()[1]));
         let count = counts.load([query_tile, scalar::<u32>(window)]).reshape([]);
         let mut slot = 0u32;
 
-        #[bound(WINDOW_TILES)]
-        #[pipeline(stages = 4)]
+        #[bound(tiles.shape()[1] / tile_counts.shape()[1])]
+        #[pipeline(stages = STAGES)]
         while slot < count {
             let row = slots.load([query_tile, first + slot]).reshape([]);
             let key_tile = first + (row as u32);
@@ -208,9 +208,10 @@ pub(super) fn query_gradients<const WIDTH: usize, const SIZE: usize>(
         && normalizers.shape()[0] == maxima.shape()[0] && normalizers.shape()[1] == maxima.shape()[1]
         && projections.shape()[0] == maxima.shape()[0] && projections.shape()[1] == maxima.shape()[1]
         && tiles.shape()[0] * ROWS == keys.shape()[0]
-        && tiles.shape()[1] == tile_counts.shape()[1] * WINDOW_TILES && tile_counts.shape()[0] == tiles.shape()[0],
+        && tile_counts.shape()[0] == tiles.shape()[0] && tile_counts.shape()[1] > 0
+        && tiles.shape()[1] % tile_counts.shape()[1] == 0,
 )]
-pub(super) fn key_gradients<const WIDTH: usize, const SIZE: usize>(
+pub(super) fn key_gradients<Index: ArrayElement, const WIDTH: usize, const SIZE: usize, const STAGES: usize>(
     #[input(data_type = BF16, rank = 2)] queries: &Array,
     #[input(data_type = BF16, rank = 2, block = [ROWS, SIZE], index = [tile, group])] keys: &Array,
     #[input(data_type = BF16, rank = 2, block = [ROWS, SIZE], index = [tile, group])] values: &Array,
@@ -219,7 +220,7 @@ pub(super) fn key_gradients<const WIDTH: usize, const SIZE: usize>(
     #[input(data_type = F32, rank = 2)] normalizers: &Array,
     #[input(data_type = F32, rank = 2)] projections: &Array,
     #[input(data_type = U32, rank = 1, block = [ROWS], index = [tile])] subtree_ends: &Array,
-    #[input(data_type = U8, rank = 2)] tiles: &Array,
+    #[input(data_type = Index, rank = 2)] tiles: &Array,
     #[input(data_type = U32, rank = 2)] tile_counts: &Array,
     #[output(
         data_type = BF16,
@@ -246,12 +247,12 @@ pub(super) fn key_gradients<const WIDTH: usize, const SIZE: usize>(
 
     #[unroll]
     for window in 0..tile_counts.shape()[1] {
-        let first = scalar::<u32>(window) * scalar::<u32>(WINDOW_TILES);
+        let first = scalar::<u32>(window * (tiles.shape()[1] / tile_counts.shape()[1]));
         let count = counts.load([key_tile, scalar::<u32>(window)]).reshape([]);
         let mut slot = 0u32;
 
-        #[bound(WINDOW_TILES)]
-        #[pipeline(stages = 4)]
+        #[bound(tiles.shape()[1] / tile_counts.shape()[1])]
+        #[pipeline(stages = STAGES)]
         while slot < count {
             let row = slots.load([key_tile, first + slot]).reshape([]);
             let query_tile = first + (row as u32);
@@ -283,16 +284,17 @@ pub(super) fn key_gradients<const WIDTH: usize, const SIZE: usize>(
         && maxima.shape()[0] * SIZE == keys.shape()[1] * MEMBERS && maxima.shape()[1] == keys.shape()[0]
         && normalizers.shape()[0] == maxima.shape()[0] && normalizers.shape()[1] == maxima.shape()[1]
         && tiles.shape()[0] * ROWS == keys.shape()[0]
-        && tiles.shape()[1] == tile_counts.shape()[1] * WINDOW_TILES && tile_counts.shape()[0] == tiles.shape()[0],
+        && tile_counts.shape()[0] == tiles.shape()[0] && tile_counts.shape()[1] > 0
+        && tiles.shape()[1] % tile_counts.shape()[1] == 0,
 )]
-pub(super) fn value_gradients<const WIDTH: usize, const SIZE: usize>(
+pub(super) fn value_gradients<Index: ArrayElement, const WIDTH: usize, const SIZE: usize>(
     #[input(data_type = BF16, rank = 2)] queries: &Array,
     #[input(data_type = BF16, rank = 2, block = [ROWS, SIZE], index = [tile, group])] keys: &Array,
     #[input(data_type = BF16, rank = 2)] cotangents: &Array,
     #[input(data_type = F32, rank = 2)] maxima: &Array,
     #[input(data_type = F32, rank = 2)] normalizers: &Array,
     #[input(data_type = U32, rank = 1, block = [ROWS], index = [tile])] subtree_ends: &Array,
-    #[input(data_type = U8, rank = 2)] tiles: &Array,
+    #[input(data_type = Index, rank = 2)] tiles: &Array,
     #[input(data_type = U32, rank = 2)] tile_counts: &Array,
     #[output(
         data_type = BF16,
@@ -317,11 +319,11 @@ pub(super) fn value_gradients<const WIDTH: usize, const SIZE: usize>(
 
     #[unroll]
     for window in 0..tile_counts.shape()[1] {
-        let first = scalar::<u32>(window) * scalar::<u32>(WINDOW_TILES);
+        let first = scalar::<u32>(window * (tiles.shape()[1] / tile_counts.shape()[1]));
         let count = counts.load([key_tile, scalar::<u32>(window)]).reshape([]);
         let mut slot = 0u32;
 
-        #[bound(WINDOW_TILES)]
+        #[bound(tiles.shape()[1] / tile_counts.shape()[1])]
         while slot < count {
             let row = slots.load([key_tile, first + slot]).reshape([]);
             let query_tile = first + (row as u32);

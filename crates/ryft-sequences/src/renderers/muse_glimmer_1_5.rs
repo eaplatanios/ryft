@@ -8,11 +8,11 @@ use std::fmt::Write;
 
 use crate::renderers::json::{JsonFormat, JsonValue, write_string};
 use crate::renderers::{
-    ContentPart, Conversation, MediaKind, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder,
-    Renderer, RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token,
-    tokens_before_stop_token, validate_message_fields,
+    AlignedRenderer, AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, Messages, ReasoningEffort,
+    Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
+    describe_token, next_special_token, special_token, tokens_before_stop_token, validate_message_fields,
 };
-use crate::{SpecialTokenDecoding, TokenId, Tokenizer};
+use crate::{AlignedTokenizer, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
 
 // TODO(eaplatanios): Review this module.
 
@@ -40,6 +40,7 @@ const TOOL_DEFINITIONS_PREFIX: &str = concat!(
     "Note that spaces for string values are not stripped. ",
     "The output is not expected to be valid XML and is parsed with regular expressions.\n",
     "Here are the functions available in JSONSchema format:\n",
+    "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n",
 );
 
 /// Examples and constraints that follow the JSON lines of the tool definitions.
@@ -200,48 +201,22 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         self.current_date.as_deref()
     }
 
-    /// Renders the blocks of `conversation`, followed by the generation prompt `<|start|>assistant` if `prompt` is
-    /// `true`. A prompt cannot follow sampled tokens that end the conversation or that end inside a block.
-    fn render_turns(&self, conversation: &Conversation, prompt: bool) -> Result<RenderedConversation, RendererError> {
+    /// Appends the blocks of `conversation` to `rendering`, followed by the generation prompt `<|start|>assistant` if
+    /// `prompt` is `true`. A prompt cannot follow sampled tokens that end the conversation or that end inside a block.
+    fn render_turns(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        conversation: &Conversation,
+        prompt: bool,
+    ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
         let strength = reasoning_strength(conversation.reasoning_effort())?;
-        let mut rendering = RenderedConversationBuilder::new(self.maximum_sequence_length());
         rendering.push_tokens(&[special_tokens.begin_of_text])?;
 
-        // A leading system message joins the system block, and only there does the template rename reasoning effort.
-        let mut messages = conversation.messages();
-        let mut instructions = String::new();
-        if let Some(system) = messages.first().filter(|message| message.role() == Role::System) {
-            validate_message_fields(system)?;
-            instructions = text_content(system)?
-                .replace("Reasoning effort", "Reasoning strength")
-                .replace("Reasoning Effort", "Reasoning Strength")
-                .replace("reasoning effort", "reasoning strength")
-                .replace("REASONING EFFORT", "REASONING STRENGTH");
-            messages = &messages[1..];
-        }
-
-        let states_strength = instructions.to_lowercase().contains("reasoning strength:");
-        let mut paragraphs = vec![IDENTITY.to_string(), format!("Knowledge cutoff: {KNOWLEDGE_CUTOFF}.")];
-        if let Some(current_date) = self.current_date() {
-            paragraphs.push(format!("Current date: {current_date}."));
-        }
-        if !instructions.is_empty() {
-            paragraphs.push(instructions);
-        }
-
-        if !conversation.tools().is_empty() {
-            paragraphs.push(format_tool_definitions(conversation.tools())?);
-        }
-        if !states_strength {
-            paragraphs.push(format!("Reasoning strength: {strength}."));
-        }
-
-        paragraphs.push(format_valid_recipients(conversation.tools()));
-        self.render_block(&mut rendering, "system", &paragraphs.join("\n\n"))?;
-
-        // Diagnostics count positions in the whole conversation, including a leading system message consumed above.
-        let offset = conversation.messages().len() - messages.len();
+        // A leading system message joins the system block.
+        let messages = conversation.messages();
+        let system = messages.first().filter(|message| message.role() == Role::System);
+        self.render_system_block(rendering, system, conversation.tools(), strength)?;
 
         // The model samples the opener of an assistant message only when the previous message ended with `<|eom|>`.
         let mut continuing = false;
@@ -254,24 +229,25 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         // Resolve unnamed results only when needed. The last matching call wins, even if it follows the result.
         let tool_names = LazyCell::new(|| {
             let mut names = HashMap::new();
-            for call in messages.iter().flat_map(Message::tool_calls) {
-                if let Some(id) = call.id() {
-                    names.insert(id, call.name());
+            for (index, message) in messages.iter().enumerate() {
+                for call in message.tool_calls() {
+                    if let Some(id) = call.id() {
+                        names.insert(id, (call.name(), index));
+                    }
                 }
             }
             names
         });
 
-        for (index, message) in messages.iter().enumerate() {
+        for (index, message) in messages.iter().enumerate().skip(usize::from(system.is_some())) {
             validate_message_fields(message)?;
 
             if ended {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
-                        "the `{}` message at index {} follows sampled tokens that end the conversation with \
+                        "the `{}` message at index {index} follows sampled tokens that end the conversation with \
                         `<|end_of_text|>`",
                         message.role(),
-                        index + offset,
                     ),
                 });
             }
@@ -280,57 +256,49 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
             if unfinished && message.sampled_tokens().is_some() {
                 return Err(RendererError::InvalidConversation {
                     message: format!(
-                        "the sampled tokens of the `assistant` message at index {} follow sampled tokens that end \
+                        "the sampled tokens of the `assistant` message at index {index} follow sampled tokens that end \
                         inside a block",
-                        index + offset,
                     ),
                 });
             }
 
+            if !continuing || message.role() != Role::Assistant {
+                rendering.begin_turn();
+            }
+            rendering.add_message(index);
             unfinished = false;
             continuing = match message.role() {
                 Role::System => {
-                    self.render_block(&mut rendering, "system", &text_content(message)?)?;
+                    self.render_block(rendering, "system", message, index)?;
                     false
                 }
                 Role::User => {
-                    self.render_content_block(&mut rendering, "user", message, "", "")?;
+                    self.render_block(rendering, "user", message, index)?;
                     false
                 }
                 Role::Tool => {
-                    let name = match (message.name(), message.tool_call_id()) {
-                        (Some(name), _) if !name.is_empty() => name,
-                        (_, Some(id)) => tool_names.get(id).copied().unwrap_or(id),
-                        (_, None) => "",
+                    let (name, source) = match (message.name(), message.tool_call_id()) {
+                        (Some(name), _) if !name.is_empty() => (name, index),
+                        (_, Some(id)) => tool_names.get(id).copied().unwrap_or((id, index)),
+                        (_, None) => ("", index),
                     };
 
                     if name.is_empty() {
                         return Err(RendererError::InvalidConversation {
                             message: format!(
-                                "the `tool` message at index {} has no name and no tool call identifier that gives one",
-                                index + offset,
+                                "the `tool` message at index {index} has no name and no tool call identifier that \
+                                gives one",
                             ),
                         });
                     }
 
-                    self.render_content_block(
-                        &mut rendering,
-                        &format!("tool {}", escape_header(name)),
-                        message,
-                        &format!("<tool_output name=\"{}\">\n", escape_attribute(name)),
-                        "\n</tool_output>",
-                    )?;
+                    self.render_tool_block(rendering, name, source, message, index)?;
                     false
                 }
                 Role::Assistant => match message.sampled_tokens() {
                     Some(tokens) => {
-                        self.render_generation_prompt(&mut rendering)?;
-                        let stop_token = rendering.push_sampled_tokens(
-                            &self.tokenizer,
-                            tokens,
-                            &self.stop_tokens,
-                            index + offset,
-                        )?;
+                        self.render_generation_prompt(rendering)?;
+                        let stop_token = rendering.push_sampled_tokens(tokens, &self.stop_tokens, index)?;
                         let ends_with_message = tokens.last() == Some(&special_tokens.end_of_message);
                         ended = stop_token == Some(special_tokens.end_of_text);
                         unfinished = stop_token.is_none() && !ends_with_message;
@@ -346,7 +314,7 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
                         let followed_by_assistant = messages
                             .get(index + 1)
                             .is_some_and(|next| next.role() == Role::Assistant && next.sampled_tokens().is_none());
-                        self.render_assistant_message(&mut rendering, message, continuing, followed_by_assistant)?
+                        self.render_assistant_message(rendering, message, index, continuing, followed_by_assistant)?
                     }
                 },
             };
@@ -364,69 +332,172 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
                 });
             }
 
-            self.render_generation_prompt(&mut rendering)?;
+            if !continuing {
+                rendering.begin_turn();
+            }
+            rendering.begin_region(Region::GenerationPrefix);
+            self.render_generation_prompt(rendering)?;
+            rendering.end_region();
         }
 
-        Ok(rendering.finish())
+        Ok(())
     }
 
-    /// Appends the generation prompt `<|start|>assistant` to `rendering`.
-    fn render_generation_prompt(&self, rendering: &mut RenderedConversationBuilder) -> Result<(), RendererError> {
-        rendering.push_tokens(&[self.special_tokens.start])?;
-        rendering.push_text(&self.tokenizer, "assistant")
-    }
-
-    /// Appends the block `<|start|>{header}<|message|>{body}<|eot|>` to `rendering`.
-    fn render_block(
+    /// Appends the first block of the conversation to `rendering`, whose paragraphs are encoded together.
+    ///
+    /// # Parameters
+    ///
+    ///   - `rendering`: Conversation under construction.
+    ///   - `system`: System message at the start of the conversation, if there is one.
+    ///   - `tools`: Tools that the block defines.
+    ///   - `strength`: Reasoning strength, which the block states unless `system` does.
+    fn render_system_block(
         &self,
-        rendering: &mut RenderedConversationBuilder,
-        header: &str,
-        body: &str,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        system: Option<&Message>,
+        tools: &[Tool],
+        strength: &str,
     ) -> Result<(), RendererError> {
+        let mut instructions = String::new();
+        let mut instruction_ends = Vec::new();
+        if let Some(system) = system {
+            validate_message_fields(system)?;
+            (instructions, instruction_ends) = format_instructions(system)?;
+        }
+
+        rendering.begin_turn();
         rendering.push_tokens(&[self.special_tokens.start])?;
-        rendering.push_text(&self.tokenizer, header)?;
+        rendering.push_text("system", None);
         rendering.push_tokens(&[self.special_tokens.message])?;
-        rendering.push_text(&self.tokenizer, body)?;
-        rendering.push_tokens(&[self.special_tokens.end_of_turn])
-    }
 
-    /// Appends a block with `header` whose body is `prefix`, the content of `message`, which may contain images, and
-    /// `suffix` to `rendering`. Adjacent text is encoded together so that merges can cross content part boundaries.
-    fn render_content_block(
-        &self,
-        rendering: &mut RenderedConversationBuilder,
-        header: &str,
-        message: &Message,
-        prefix: &str,
-        suffix: &str,
-    ) -> Result<(), RendererError> {
-        let special_tokens = &self.special_tokens;
-        rendering.push_tokens(&[special_tokens.start])?;
-        rendering.push_text(&self.tokenizer, header)?;
-        rendering.push_tokens(&[special_tokens.message])?;
+        rendering.push_text(IDENTITY, None);
+        rendering.push_text(&format!("\n\nKnowledge cutoff: {KNOWLEDGE_CUTOFF}."), None);
+        if let Some(current_date) = self.current_date() {
+            rendering.push_text("\n\n", None);
+            rendering.begin_region(Region::Setting);
+            rendering.push_text(&format!("Current date: {current_date}."), None);
+            rendering.end_region();
+        }
 
-        let mut text = prefix.to_string();
-        for part in message.content() {
-            match part {
-                ContentPart::Text(value) => text.push_str(&escape(value)),
-                ContentPart::Image { token_count } => {
-                    rendering.push_text(&self.tokenizer, &text)?;
-                    text.clear();
-                    rendering.push_tokens(&[special_tokens.image_start])?;
-                    rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count)?;
-                    rendering.push_tokens(&[special_tokens.image_end])?;
-                }
-                ContentPart::Audio { .. } | ContentPart::Video { .. } => {
-                    return Err(RendererError::InvalidConversation {
-                        message: "the Muse Glimmer 1.5 renderer accepts only text and images".to_string(),
-                    });
-                }
+        if system.is_some() {
+            rendering.add_message(0);
+        }
+        if !instructions.is_empty() {
+            rendering.push_text("\n\n", None);
+            let mut start = 0;
+            for (part, end) in instruction_ends.into_iter().enumerate() {
+                rendering.push_content(&instructions[start..end], 0, part);
+                start = end;
             }
         }
 
-        text.push_str(suffix);
-        rendering.push_text(&self.tokenizer, &text)?;
-        rendering.push_tokens(&[special_tokens.end_of_turn])
+        if !tools.is_empty() {
+            rendering.push_text("\n\n", None);
+            rendering.push_text(TOOL_DEFINITIONS_PREFIX, None);
+            for (index, tool) in tools.iter().enumerate() {
+                rendering.begin_region(Region::ToolDeclaration { tool: index });
+                rendering.push_text(&format_tool(tool)?, None);
+                rendering.end_region();
+                rendering.push_text("\n", None);
+            }
+            rendering.push_text("\n", None);
+            rendering.push_text(TOOL_DEFINITIONS_SUFFIX, None);
+        }
+
+        if !instructions.to_lowercase().contains("reasoning strength:") {
+            rendering.push_text("\n\n", None);
+            rendering.begin_region(Region::Setting);
+            rendering.push_text(&format!("Reasoning strength: {strength}."), None);
+            rendering.end_region();
+        }
+
+        rendering.push_text("\n\n", None);
+        rendering.push_text(&format_valid_recipients(tools), None);
+        rendering.push_tokens(&[self.special_tokens.end_of_turn])
+    }
+
+    /// Appends the generation prompt `<|start|>assistant` to `rendering`. The model samples the text after it, so it is
+    /// encoded alone.
+    fn render_generation_prompt(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+    ) -> Result<(), RendererError> {
+        rendering.push_tokens(&[self.special_tokens.start])?;
+        rendering.push_text("assistant", None);
+        rendering.end_fragment()
+    }
+
+    /// Appends the block `<|start|>{header}<|message|>{content}<|eot|>` with the content of `message`, whose index is
+    /// `index`, to `rendering`.
+    fn render_block(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        header: &str,
+        message: &Message,
+        index: usize,
+    ) -> Result<(), RendererError> {
+        rendering.push_tokens(&[self.special_tokens.start])?;
+        rendering.push_text(header, None);
+        rendering.push_tokens(&[self.special_tokens.message])?;
+        self.render_content(rendering, message, index)?;
+        rendering.push_tokens(&[self.special_tokens.end_of_turn])
+    }
+
+    /// Appends the block of the tool `message` to `rendering`.
+    ///
+    /// # Parameters
+    ///
+    ///   - `rendering`: Conversation under construction.
+    ///   - `name`: Name of the function that returned the result.
+    ///   - `source`: Index of the message that supplied `name`.
+    ///   - `message`: Tool message with the result.
+    ///   - `index`: Index of `message`.
+    fn render_tool_block(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        name: &str,
+        source: usize,
+        message: &Message,
+        index: usize,
+    ) -> Result<(), RendererError> {
+        rendering.begin_region(Region::ToolResult { message: index });
+        rendering.push_tokens(&[self.special_tokens.start])?;
+        rendering.push_text("tool ", None);
+        rendering.push_text(&escape_header(name), Some(source));
+        rendering.push_tokens(&[self.special_tokens.message])?;
+        rendering.push_text("<tool_output name=\"", None);
+        rendering.push_text(&escape_attribute(name), Some(source));
+        rendering.push_text("\">\n", None);
+        self.render_content(rendering, message, index)?;
+        rendering.push_text("\n</tool_output>", None);
+        rendering.push_tokens(&[self.special_tokens.end_of_turn])?;
+        rendering.end_region();
+        Ok(())
+    }
+
+    /// Appends the content of `message`, whose index is `index`, to `rendering`. Adjacent text is encoded together so
+    /// that merges can cross content part boundaries. Only user and tool messages can contain images.
+    fn render_content(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        message: &Message,
+        index: usize,
+    ) -> Result<(), RendererError> {
+        let special_tokens = &self.special_tokens;
+        for (part_index, part) in message.content().iter().enumerate() {
+            match part {
+                ContentPart::Text(text) => rendering.push_content(&escape(text), index, part_index),
+                ContentPart::Image { token_count } if matches!(message.role(), Role::User | Role::Tool) => {
+                    rendering.begin_region(Region::Content { message: index, part: part_index });
+                    rendering.push_tokens(&[special_tokens.image_start])?;
+                    rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count, index)?;
+                    rendering.push_tokens(&[special_tokens.image_end])?;
+                    rendering.end_region();
+                }
+                _ => return Err(unsupported_media(message, part)),
+            }
+        }
+        Ok(())
     }
 
     /// Appends the blocks of the assistant `message` to `rendering` and returns whether they end with `<|eom|>`, after
@@ -434,43 +505,65 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
     ///
     /// # Parameters
     ///
+    ///   - `rendering`: Conversation under construction.
+    ///   - `message`: Assistant message.
+    ///   - `index`: Index of `message`.
     ///   - `continuing`: Whether the previous message ended with `<|eom|>`, which makes the opener of this message
     ///     supervised.
     ///   - `followed_by_assistant`: Whether an assistant message follows this one, in which case its last tool call
     ///     ends with `<|eom|>` instead of `<|eot|>`.
     fn render_assistant_message(
         &self,
-        rendering: &mut RenderedConversationBuilder,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
         message: &Message,
+        index: usize,
         continuing: bool,
         followed_by_assistant: bool,
     ) -> Result<bool, RendererError> {
         let special_tokens = &self.special_tokens;
         let reasoning = message.reasoning().unwrap_or_default();
-        let content = text_content(message)?;
+        let has_content = message.content().iter().any(|part| *part != ContentPart::Text(String::new()));
         let tool_calls = message.tool_calls();
 
         rendering.set_supervised(continuing);
         if !reasoning.is_empty() {
-            self.render_assistant_block(rendering, "self", &escape(reasoning), special_tokens.end_of_message)?;
+            rendering.begin_region(Region::Reasoning { message: index });
+            self.render_assistant_header(rendering, "self", None)?;
+            rendering.push_text(&escape(reasoning), Some(index));
+            rendering.push_tokens(&[special_tokens.end_of_message])?;
+            rendering.end_region();
         }
 
         let ends_with_message = if !tool_calls.is_empty() {
-            if !content.is_empty() {
-                self.render_assistant_block(rendering, "commentary", &content, special_tokens.end_of_message)?;
+            if has_content {
+                self.render_assistant_header(rendering, "commentary", None)?;
+                self.render_content(rendering, message, index)?;
+                rendering.push_tokens(&[special_tokens.end_of_message])?;
             }
 
             let final_end_token =
                 if followed_by_assistant { special_tokens.end_of_message } else { special_tokens.end_of_turn };
-            for (index, tool_call) in tool_calls.iter().enumerate() {
+            for (call_index, tool_call) in tool_calls.iter().enumerate() {
+                validate_tool_name(tool_call.name())?;
+                let arguments = format_arguments(tool_call)?;
                 let end_token =
-                    if index + 1 == tool_calls.len() { final_end_token } else { special_tokens.end_of_message };
-                let recipient = escape_header(tool_call.name());
-                self.render_assistant_block(rendering, &recipient, &format_tool_call(tool_call)?, end_token)?;
+                    if call_index + 1 == tool_calls.len() { final_end_token } else { special_tokens.end_of_message };
+
+                rendering.begin_region(Region::ToolCall { message: index, call: call_index });
+                self.render_assistant_header(rendering, &escape_header(tool_call.name()), Some(index))?;
+                rendering.push_text("<atem:function_calls>\n<atem:invoke name=\"", None);
+                rendering.push_text(&escape_attribute(tool_call.name()), Some(index));
+                rendering.push_text("\">\n", None);
+                rendering.push_text(&arguments, Some(index));
+                rendering.push_text("</atem:invoke>\n</atem:function_calls>", None);
+                rendering.push_tokens(&[end_token])?;
+                rendering.end_region();
             }
             followed_by_assistant
-        } else if !content.is_empty() || reasoning.is_empty() {
-            self.render_assistant_block(rendering, "user", &content, special_tokens.end_of_turn)?;
+        } else if has_content || reasoning.is_empty() {
+            self.render_assistant_header(rendering, "user", None)?;
+            self.render_content(rendering, message, index)?;
+            rendering.push_tokens(&[special_tokens.end_of_turn])?;
             false
         } else {
             true
@@ -480,21 +573,20 @@ impl<T: Tokenizer> MuseGlimmer1_5Renderer<T> {
         Ok(ends_with_message)
     }
 
-    /// Appends the block `<|start|>assistant to={recipient}<|message|>{body}{end_token}` to `rendering`. Every token
-    /// after `<|start|>assistant` is supervised, and the opener keeps the current supervision.
-    fn render_assistant_block(
+    /// Appends the start `<|start|>assistant to={recipient}<|message|>` of an assistant block to `rendering`. Every
+    /// token after `<|start|>assistant` is supervised, and the opener keeps the current supervision. `source` is the
+    /// index of the message that supplied `recipient`, or [`None`] if the format defines it.
+    fn render_assistant_header(
         &self,
-        rendering: &mut RenderedConversationBuilder,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
         recipient: &str,
-        body: &str,
-        end_token: TokenId,
+        source: Option<usize>,
     ) -> Result<(), RendererError> {
         self.render_generation_prompt(rendering)?;
         rendering.set_supervised(true);
-        rendering.push_text(&self.tokenizer, &format!(" to={recipient}"))?;
-        rendering.push_tokens(&[self.special_tokens.message])?;
-        rendering.push_text(&self.tokenizer, body)?;
-        rendering.push_tokens(&[end_token])
+        rendering.push_text(" to=", None);
+        rendering.push_text(recipient, source);
+        rendering.push_tokens(&[self.special_tokens.message])
     }
 }
 
@@ -504,14 +596,16 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
         MAXIMUM_SEQUENCE_LENGTH
     }
 
-    #[inline]
     fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        self.render_turns(conversation, false)
+        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish()
     }
 
-    #[inline]
     fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        self.render_turns(conversation, true)
+        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish()
     }
 
     #[inline]
@@ -608,6 +702,28 @@ impl<T: Tokenizer> Renderer for MuseGlimmer1_5Renderer<T> {
     }
 }
 
+impl<T: AlignedTokenizer> AlignedRenderer for MuseGlimmer1_5Renderer<T> {
+    fn render_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish_with_alignment()
+    }
+
+    fn render_prompt_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish_with_alignment()
+    }
+}
+
 /// Identifiers of the special tokens of the Muse Glimmer 1.5 format.
 #[derive(Copy, Clone, Debug)]
 struct MuseGlimmer1_5SpecialTokens {
@@ -658,25 +774,39 @@ fn reasoning_strength(reasoning_effort: Option<&ReasoningEffort>) -> Result<&'st
     }
 }
 
-/// Returns the escaped text of `message`, whose content must consist of text parts.
-fn text_content(message: &Message) -> Result<String, RendererError> {
+/// Returns the error for `part` of `message`, whose media the format does not accept.
+fn unsupported_media(message: &Message, part: &ContentPart) -> RendererError {
+    let message = if matches!(part, ContentPart::Image { .. }) {
+        format!("images are unsupported in `{}` messages", message.role())
+    } else {
+        "the Muse Glimmer 1.5 renderer accepts only text and images".to_string()
+    };
+    RendererError::InvalidConversation { message }
+}
+
+/// Returns the escaped text of `system`, the leading system message, and the position at which each of its content
+/// parts ends. Only in this message does the template rename reasoning effort to strength.
+fn format_instructions(system: &Message) -> Result<(String, Vec<usize>), RendererError> {
     let mut text = String::new();
-    for part in message.content() {
-        match part {
-            ContentPart::Text(value) => text.push_str(&escape(value)),
-            ContentPart::Image { .. } => {
-                return Err(RendererError::InvalidConversation {
-                    message: format!("images are unsupported in `{}` messages", message.role()),
-                });
-            }
-            ContentPart::Audio { .. } | ContentPart::Video { .. } => {
-                return Err(RendererError::InvalidConversation {
-                    message: "the Muse Glimmer 1.5 renderer accepts only text and images".to_string(),
-                });
-            }
-        }
+    let mut ends = Vec::new();
+    for part in system.content() {
+        let ContentPart::Text(value) = part else {
+            return Err(unsupported_media(system, part));
+        };
+
+        // The template renames the phrase in the joined text, so its first bytes can be in earlier parts.
+        let start = text.floor_char_boundary((text.len() + 1).saturating_sub("reasoning effort".len()));
+        text.push_str(&escape(value));
+        let renamed = text
+            .split_off(start)
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH");
+        text.push_str(&renamed);
+        ends.push(text.len());
     }
-    Ok(text)
+    Ok((text, ends))
 }
 
 /// Rejects tool names that the template reserves for reasoning and visible assistant text.
@@ -689,45 +819,38 @@ fn validate_tool_name(name: &str) -> Result<(), RendererError> {
     Ok(())
 }
 
-/// Returns the tool definitions paragraph of the system block for `tools`, which must be non-empty.
-fn format_tool_definitions(tools: &[Tool]) -> Result<String, RendererError> {
-    let mut text = String::from(TOOL_DEFINITIONS_PREFIX);
-    text.push_str("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n");
-    for tool in tools {
-        validate_tool_name(tool.name())?;
-        if tool.r#type() == "namespace" {
-            return Err(RendererError::InvalidConversation {
-                message: format!(
-                    "tool `{}` has the type `namespace`, whose member functions a `Tool` cannot declare",
-                    tool.name(),
-                ),
-            });
-        }
-
-        text.push_str(r#"{"name": "#);
-        write_string(&escape(tool.name()), &mut text);
-        text.push_str(r#", "description": "#);
-        write_string(&escape(tool.description()), &mut text);
-        text.push_str(r#", "parameters": "#);
-
-        // The template supplies a schema for empty parameters and closes non-empty object schemas by default.
-        let parameters = tool.parameters();
-        if parameters.is_truthy() {
-            let mut schema = parameters.to_json(JsonFormat::Spaced)?;
-            if matches!(parameters, JsonValue::Object(_)) && parameters.get("additionalProperties").is_none() {
-                schema.pop();
-                schema.push_str(", \"additionalProperties\": false}");
-            }
-            text.push_str(&escape(&schema));
-        } else {
-            text.push_str(EMPTY_PARAMETERS);
-        }
-        text.push_str("}\n");
+/// Returns the JSON object that defines `tool` in the system block.
+fn format_tool(tool: &Tool) -> Result<String, RendererError> {
+    validate_tool_name(tool.name())?;
+    if tool.r#type() == "namespace" {
+        return Err(RendererError::InvalidConversation {
+            message: format!(
+                "tool `{}` has the type `namespace`, whose member functions a `Tool` cannot declare",
+                tool.name(),
+            ),
+        });
     }
 
-    text.push('\n');
-    text.push_str(TOOL_DEFINITIONS_SUFFIX);
-    Ok(text)
+    let mut json = String::from(r#"{"name": "#);
+    write_string(&escape(tool.name()), &mut json);
+    json.push_str(r#", "description": "#);
+    write_string(&escape(tool.description()), &mut json);
+    json.push_str(r#", "parameters": "#);
+
+    // The template supplies a schema for empty parameters and closes non-empty object schemas by default.
+    let parameters = tool.parameters();
+    if parameters.is_truthy() {
+        let mut schema = parameters.to_json(JsonFormat::Spaced)?;
+        if matches!(parameters, JsonValue::Object(_)) && parameters.get("additionalProperties").is_none() {
+            schema.pop();
+            schema.push_str(", \"additionalProperties\": false}");
+        }
+        json.push_str(&escape(&schema));
+    } else {
+        json.push_str(EMPTY_PARAMETERS);
+    }
+    json.push('}');
+    Ok(json)
 }
 
 /// Returns the valid recipients paragraph of the system block, which names the first of `tools` as an example.
@@ -751,13 +874,11 @@ fn format_valid_recipients(tools: &[Tool]) -> String {
     text
 }
 
-/// Returns the `<atem:function_calls>` markup of `tool_call`.
-fn format_tool_call(tool_call: &ToolCall) -> Result<String, RendererError> {
-    validate_tool_name(tool_call.name())?;
-
+/// Returns the `<atem:parameter>` markup of the arguments of `tool_call`.
+fn format_arguments(tool_call: &ToolCall) -> Result<String, RendererError> {
     // `ToolCall::new` validates that the arguments form an object.
     let JsonValue::Object(arguments) = tool_call.arguments() else { unreachable!() };
-    let mut markup = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", escape_attribute(tool_call.name()));
+    let mut markup = String::new();
     for (key, value) in arguments {
         let value = if let JsonValue::String(text) = value {
             Cow::Borrowed(text.as_str())
@@ -774,8 +895,6 @@ fn format_tool_call(tool_call: &ToolCall) -> Result<String, RendererError> {
         writeln!(markup, "<atem:parameter name=\"{}\">{}</atem:parameter>", escape_attribute(key), escape(&value))
             .unwrap();
     }
-
-    markup.push_str("</atem:invoke>\n</atem:function_calls>");
     Ok(markup)
 }
 
@@ -864,9 +983,12 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
+    use crate::renderers::Turn;
     use crate::renderers::json::JsonError;
-    use crate::renderers::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
-    use crate::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
+    use crate::renderers::tests::{
+        TestTokenizer, assert_labels, assert_origins, assert_sampled_response, rendered, supervised_tokens, tokens,
+    };
+    use crate::{Annotations, HuggingFaceTokenizer, SpecialTokenEncoding, TokenizerError};
 
     use super::*;
 
@@ -1615,6 +1737,189 @@ mod tests {
         let expected = tokenizer.encode_fragment(&text, SpecialTokenEncoding::Parse).unwrap();
         assert_eq!(expected.len(), 843);
         assert_eq!(renderer.render_prompt(&tool_conversation()).unwrap().tokens(), expected);
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_with_alignment() {
+        let renderer = renderer().with_current_date("2026-12-19");
+        let arguments = JsonValue::parse(r#"{"k":"<v>"}"#).unwrap();
+        let conversation = Conversation::new(vec![
+            Message::text(Role::System, "Reasoning eff").with_content_part(ContentPart::Text("ort: 7".to_string())),
+            Message::text(Role::User, "a <|b").with_content_part(ContentPart::Image { token_count: 2 }),
+            Message::text(Role::Assistant, "C")
+                .with_reasoning("Hm")
+                .with_tool_call(ToolCall::new("f", arguments).unwrap().with_id("call")),
+            Message::text(Role::Assistant, "D"),
+            Message::text(Role::Tool, "x").with_tool_call_id("call"),
+        ]);
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+
+        // The renamed phrase crosses content parts, and the first of them ends inside the new word.
+        assert_origins(
+            renderer.tokenizer(),
+            &processed,
+            &[
+                (&format!("{PREAMBLE}\n\nCurrent date: 2026-12-19.\n\n"), &[]),
+                ("Reasoning strength: 7", &[0]),
+                (&format!("\n\n{RECIPIENTS}<|start|>user<|message|>"), &[]),
+                ("a < |b", &[1]),
+                ("<|image_start|>", &[]),
+                ("<|patch|><|patch|>", &[1]),
+                ("<|image_end|><|eot|><|start|>assistant to=self<|message|>", &[]),
+                ("Hm", &[2]),
+                ("<|eom|><|start|>assistant to=commentary<|message|>", &[]),
+                ("C", &[2]),
+                ("<|eom|><|start|>assistant to=", &[]),
+                ("f", &[2]),
+                ("<|message|><atem:function_calls>\n<atem:invoke name=\"", &[]),
+                ("f", &[2]),
+                ("\">\n", &[]),
+                ("<atem:parameter name=\"k\"><v></atem:parameter>\n", &[2]),
+                ("</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=user<|message|>", &[]),
+                ("D", &[3]),
+                ("<|eot|><|start|>tool ", &[]),
+                ("f", &[2]),
+                ("<|message|><tool_output name=\"", &[]),
+                ("f", &[2]),
+                ("\">\n", &[]),
+                ("x", &[4]),
+                ("\n</tool_output><|eot|>", &[]),
+            ],
+        );
+
+        // The assistant messages share a turn because the call at the end of the first one ends with `<|eom|>`.
+        let system = format!("{PREAMBLE}\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 7\n\n{RECIPIENTS}");
+        let reasoning = "<|start|>assistant to=self<|message|>Hm<|eom|>";
+        let call = "<|start|>assistant to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\">\n\
+            <atem:parameter name=\"k\"><v></atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>";
+        let result = "<|start|>tool f<|message|><tool_output name=\"f\">\nx\n</tool_output><|eot|>";
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().turns(),
+            &[
+                (system.strip_prefix("<|begin_of_text|>").unwrap(), Turn::new(0, vec![0])),
+                (
+                    "<|start|>user<|message|>a < |b<|image_start|><|patch|><|patch|><|image_end|><|eot|>",
+                    Turn::new(1, vec![1]),
+                ),
+                (
+                    &format!(
+                        "{reasoning}<|start|>assistant to=commentary<|message|>C<|eom|>{call}<|start|>assistant \
+                        to=user<|message|>D<|eot|>",
+                    ),
+                    Turn::new(2, vec![2, 3]),
+                ),
+                (result, Turn::new(3, vec![4])),
+            ],
+        );
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().regions(),
+            &[
+                ("Current date: 2026-12-19.", Region::Setting),
+                ("Reasoning str", Region::Content { message: 0, part: 0 }),
+                ("ength: 7", Region::Content { message: 0, part: 1 }),
+                ("a < |b", Region::Content { message: 1, part: 0 }),
+                ("<|image_start|><|patch|><|patch|><|image_end|>", Region::Content { message: 1, part: 1 }),
+                (reasoning, Region::Reasoning { message: 2 }),
+                ("C", Region::Content { message: 2, part: 0 }),
+                (call, Region::ToolCall { message: 2, call: 0 }),
+                ("D", Region::Content { message: 3, part: 0 }),
+                (result, Region::ToolResult { message: 4 }),
+                ("x", Region::Content { message: 4, part: 0 }),
+            ],
+        );
+
+        // The regions of the tool declarations contain only their JSON objects.
+        let conversation = tool_conversation();
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        let conversation = processed.output();
+        let entries = conversation.regions().entries().iter();
+        let entries = entries.filter(|(_, region)| matches!(region, Region::ToolDeclaration { .. })).cloned();
+        assert_labels(
+            renderer.tokenizer(),
+            conversation.rendered(),
+            &Annotations::new(conversation.regions().extent(), entries).unwrap(),
+            &[
+                (
+                    "{\"name\": \"get_weather\", \"description\": \"Weather < |now|>.\", \"parameters\": {\"type\": \
+                    \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"additionalProperties\": false}}",
+                    Region::ToolDeclaration { tool: 0 },
+                ),
+                (
+                    "{\"name\": \"get_time\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \
+                    \"properties\": {}, \"additionalProperties\": false}}",
+                    Region::ToolDeclaration { tool: 1 },
+                ),
+                (
+                    "{\"name\": \"search\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \
+                    \"additionalProperties\": true}}",
+                    Region::ToolDeclaration { tool: 2 },
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_muse_glimmer_1_5_renderer_render_prompt_with_alignment() {
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered(), &renderer.render_prompt(&conversation).unwrap());
+
+        // The prompt starts a turn that has no message yet.
+        let system = system_block("Reasoning strength: 512.");
+        let system_turn = system.strip_prefix("<|begin_of_text|>").unwrap();
+        let user_turn = "<|start|>user<|message|>Hi<|eot|>";
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().turns(),
+            &[
+                (system_turn, Turn::new(0, vec![])),
+                (user_turn, Turn::new(1, vec![0])),
+                ("<|start|>assistant", Turn::new(2, vec![])),
+            ],
+        );
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().regions(),
+            &[
+                ("Reasoning strength: 512.", Region::Setting),
+                ("Hi", Region::Content { message: 0, part: 0 }),
+                ("<|start|>assistant", Region::GenerationPrefix),
+            ],
+        );
+
+        // After `<|eom|>` the prompt continues the turn of the sampled response, whose own opener is generated.
+        let sampled = tokens(renderer.tokenizer(), " to=self<|message|>Hm<|eom|>");
+        let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(sampled));
+        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_origins(
+            renderer.tokenizer(),
+            &processed,
+            &[
+                (&format!("{system}<|start|>user<|message|>"), &[]),
+                ("Hi", &[0]),
+                ("<|eot|><|start|>assistant", &[]),
+                (" to=self<|message|>Hm<|eom|>", &[1]),
+                ("<|start|>assistant", &[]),
+            ],
+        );
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().turns(),
+            &[
+                (system_turn, Turn::new(0, vec![])),
+                (user_turn, Turn::new(1, vec![0])),
+                ("<|start|>assistant to=self<|message|>Hm<|eom|><|start|>assistant", Turn::new(2, vec![1])),
+            ],
+        );
     }
 
     #[test]

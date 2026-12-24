@@ -28,7 +28,7 @@ use ryft_models::{
     DecoderInputs, ExpertProjector, FloatingExpertProjector, Inkling2Cache, Inkling2Configuration, Inkling2Decoder,
     Inkling2Importer, QuantizedExpertProjector,
 };
-use ryft_sequences::tokenizers::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer};
+use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer};
 use ryft_xla::{
     Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, ExecutableFunction, Platform, Session,
     SessionCompilationOptions,

@@ -1,18 +1,27 @@
 //! A grouped `NVFP4` projection and its reverse mode rule for Mosaic GPU.
 
 use ryft_core::{
-    ArrayType, CompositeCallContext, ConvertElementType, DataType, DefaultJvp, Dot, DotDimensionNumbers, ExplicitVjp, ProgramError, ProjectedComposite,
-    ProjectedValue, Reshape, Transpose, Typed, Value, ValueProjection, composite,
+    Abs, ArrayType, CompositeCallContext, ConvertElementType, DataType, DefaultJvp, Dot, DotDimensionNumbers,
+    ExplicitVjp, Nvfp4GlobalScaling, Nvfp4ScaleSelection, ProgramError, ProjectedComposite, ProjectedValue, Reduce,
+    Reshape, Slice, Transpose, Typed, Value, ValueProjection, composite,
 };
 use ryft_kernels::KernelCallContext;
 use ryft_macros::kernel;
-use ryft_mosaic::kernels::gpu::{GpuOperation, nvfp4_dequantize};
+use ryft_mosaic::kernels::gpu::{
+    GpuOperation, nvfp4_dequantize, nvfp4_quantize, nvfp4_quantize_with_maximum, tmem_scaled_matmul,
+};
 use ryft_xla::{ArrayTracer, Constant, Operation, Tracer, Type};
 
-use crate::experts::Nvfp4ExpertKernel;
-use crate::mosaic::forward::{SIZE, pack, project};
+use crate::Nvfp4ExpertKernel;
 
-mod forward;
+/// Number of output channels and activation rows in a complete output tile.
+const SIZE: usize = 128;
+
+/// Number of rows packed by the four computation warps.
+const ROWS_PER_BLOCK: usize = 4;
+
+/// Number of weight tiles sharing the same expert maximum.
+const ROW_TILES: usize = SIZE / ROWS_PER_BLOCK;
 
 type Inputs = (Tracer, Tracer);
 type Backward = ExplicitVjp<Inputs, Tracer, [Tracer; 6]>;
@@ -49,10 +58,7 @@ impl<const COLUMNS: usize> MosaicNvfp4ExpertKernel<COLUMNS> {
     /// With `parallel_weight_packing`, multiple blocks pack each expert's weights after a reduction computes its
     /// maximum. Otherwise one block packs the whole matrix.
     pub fn new(parallel_weight_packing: bool) -> Self {
-        let forward = move |(input, weights): (ArrayTracer, ArrayTracer)| {
-            let packed = pack(&input, &weights, parallel_weight_packing)?;
-            Ok((project::<COLUMNS, _>(&packed)?, packed))
-        };
+        let forward = move |inputs| project::<COLUMNS>(inputs, parallel_weight_packing);
         let function = composite(move |inputs| Ok(forward(inputs)?.0)).with_vjp(forward, backward);
         Self { function }
     }
@@ -86,11 +92,52 @@ where
     }
 }
 
+/// Packs the operands in expert order and returns the token-major projection alongside the saved operands.
+fn project<const COLUMNS: usize>(
+    (input, weights): (ArrayTracer, ArrayTracer),
+    parallel_weight_packing: bool,
+) -> Result<(ArrayTracer, [ArrayTracer; 6]), ProgramError> {
+    let shape = input.r#type().static_dimensions().unwrap();
+    let (tokens, experts, width) = (shape[0], shape[1], shape[2]);
+    let context = input.value().domain();
+
+    let left = input.transpose([1, 0, 2])?.reshape([experts * tokens, width])?;
+    let right = weights.reshape([experts * SIZE, width])?;
+    let activations = pack_activations::definition(&left.r#type()).map_err(ProgramError::custom)?;
+    let mut packed = context.call_projected_kernel(&activations, &[left])?;
+
+    if parallel_weight_packing {
+        let maxima = weights.abs()?.reduce_max(&[1, 2])?.reshape([experts, 1])?;
+        let definition =
+            pack_weight_tiles::definition(&right.r#type(), &maxima.r#type()).map_err(ProgramError::custom)?;
+        let mut encoded = context.call_projected_kernel(&definition, &[right, maxima])?;
+
+        // Every tile of an expert computes the same outer scale. Keep just the first copy.
+        let outer = encoded.last_mut().unwrap();
+        *outer = outer.slice_axis(0, 0, experts * ROW_TILES, ROW_TILES)?;
+        packed.extend(encoded);
+    } else {
+        let definition = pack_weights::definition(&right.r#type()).map_err(ProgramError::custom)?;
+        packed.extend(context.call_projected_kernel(&definition, &[right])?);
+    }
+
+    let packed: [_; 6] = packed.try_into().unwrap();
+    let [input, blocks, rows, weights, scales, factors] = &packed;
+    let definition = project_tile::definition::<COLUMNS>(
+        &input.r#type(),
+        &blocks.r#type(),
+        &rows.r#type(),
+        &weights.r#type(),
+        &scales.r#type(),
+        &factors.r#type(),
+    )
+    .map_err(ProgramError::custom)?;
+    let output = context.call_projected_kernel(&definition, &packed)?.remove(0);
+    Ok((output.reshape([experts, tokens, SIZE])?.transpose([1, 0, 2])?, packed))
+}
+
 /// Decodes the saved inputs once and computes `dX = G · W` and `dW = Gᵀ · X` batched over experts.
-fn backward(
-    packed: [ArrayTracer; 6],
-    cotangent: ArrayTracer,
-) -> Result<(ArrayTracer, ArrayTracer), ProgramError> {
+fn backward(packed: [ArrayTracer; 6], cotangent: ArrayTracer) -> Result<(ArrayTracer, ArrayTracer), ProgramError> {
     let shape = cotangent.r#type().static_dimensions().unwrap();
     let (tokens, experts) = (shape[0], shape[1]);
     let [input, blocks, rows, weights, scales, factors] = &packed;
@@ -119,6 +166,112 @@ fn backward(
         DataType::F32,
     )?;
     Ok((input_gradient.transpose([1, 0, 2])?, weight_gradient))
+}
+
+/// Each warp packs one token with its own outer scale.
+#[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(tile = input.shape()[0] / ROWS_PER_BLOCK))]
+fn pack_activations(
+    #[input(data_type = F32, rank = 2, block = [ROWS_PER_BLOCK, input.shape()[1]], index = [tile, 0])] input: &Array,
+    #[output(
+        data_type = U8, shape = [input.shape()[0], input.shape()[1] / 2],
+        block = [ROWS_PER_BLOCK, input.shape()[1] / 2], index = [tile, 0],
+    )]
+    elements: &mut Array,
+    #[output(
+        data_type = F8E4M3FN, shape = [input.shape()[0], input.shape()[1] / 16],
+        block = [ROWS_PER_BLOCK, input.shape()[1] / 16], index = [tile, 0],
+    )]
+    scales: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0], 1], block = [ROWS_PER_BLOCK, 1], index = [tile, 0])]
+    outer: &mut Array,
+) {
+    let (packed, blocks, tokens) =
+        nvfp4_quantize(input.load(), Nvfp4GlobalScaling::PerSlice, Nvfp4ScaleSelection::FourOverSix);
+    elements.store(packed);
+    scales.store(blocks);
+    outer.store(tokens);
+}
+
+/// An expert's weights share an outer scale across all rows.
+#[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(expert = weights.shape()[0] / SIZE))]
+fn pack_weights(
+    #[input(data_type = F32, rank = 2, block = [SIZE, weights.shape()[1]], index = [expert, 0])] weights: &Array,
+    #[output(
+        data_type = U8, shape = [weights.shape()[0], weights.shape()[1] / 2],
+        block = [SIZE, weights.shape()[1] / 2], index = [expert, 0],
+    )]
+    elements: &mut Array,
+    #[output(
+        data_type = F8E4M3FN, shape = [weights.shape()[0], weights.shape()[1] / 16],
+        block = [SIZE, weights.shape()[1] / 16], index = [expert, 0],
+    )]
+    scales: &mut Array,
+    #[output(data_type = F32, shape = [weights.shape()[0] / SIZE, 1], block = [1, 1], index = [expert, 0])]
+    outer: &mut Array,
+) {
+    let (packed, blocks, global) =
+        nvfp4_quantize(weights.load(), Nvfp4GlobalScaling::PerGroup, Nvfp4ScaleSelection::FourOverSix);
+    elements.store(packed);
+    scales.store(blocks);
+    outer.store(global);
+}
+
+/// All tiles of an expert use its maximum absolute weight, including tiles that do not contain it.
+#[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(tile = weights.shape()[0] / ROWS_PER_BLOCK))]
+fn pack_weight_tiles(
+    #[input(data_type = F32, rank = 2, block = [ROWS_PER_BLOCK, weights.shape()[1]], index = [tile, 0])]
+    weights: &Array,
+    #[input(data_type = F32, rank = 2, block = [1, 1], index = [tile / ROW_TILES, 0])] maxima: &Array,
+    #[output(
+        data_type = U8, shape = [weights.shape()[0], weights.shape()[1] / 2],
+        block = [ROWS_PER_BLOCK, weights.shape()[1] / 2], index = [tile, 0],
+    )]
+    elements: &mut Array,
+    #[output(
+        data_type = F8E4M3FN, shape = [weights.shape()[0], weights.shape()[1] / 16],
+        block = [ROWS_PER_BLOCK, weights.shape()[1] / 16], index = [tile, 0],
+    )]
+    scales: &mut Array,
+    #[output(data_type = F32, shape = [weights.shape()[0] / ROWS_PER_BLOCK, 1], block = [1, 1], index = [tile, 0])]
+    outer: &mut Array,
+) {
+    let (packed, blocks, global) =
+        nvfp4_quantize_with_maximum(weights.load(), maxima.load(), Nvfp4ScaleSelection::FourOverSix);
+    elements.store(packed);
+    scales.store(blocks);
+    outer.store(global);
+}
+
+/// Each expert contributes one weight tile per column and one or two activation tiles. The ratio of activation
+/// rows to weight rows identifies the number of activation tiles sharing each expert's weights. Apply the outer
+/// factors in the same order as the model, after the complete contraction.
+#[kernel(
+    crate = "ryft_kernels",
+    extension = GpuOperation,
+    grid(tile = left.shape()[0] / SIZE, column = SIZE / COLUMNS),
+)]
+fn project_tile<const COLUMNS: usize>(
+    #[input(data_type = U8, rank = 2, block = [SIZE, left.shape()[1]], index = [tile, 0])] left: &Array,
+    #[input(data_type = F8E4M3FN, rank = 2, block = [SIZE, left_scales.shape()[1]], index = [tile, 0])]
+    left_scales: &Array,
+    #[input(data_type = F32, rank = 2, block = [SIZE, 1], index = [tile, 0])] left_outer: &Array,
+    #[input(
+        data_type = U8, rank = 2, block = [COLUMNS, right.shape()[1]],
+        index = [(tile / (left.shape()[0] / right.shape()[0])) * (SIZE / COLUMNS) + column, 0],
+    )]
+    right: &Array,
+    #[input(
+        data_type = F8E4M3FN, rank = 2, block = [COLUMNS, right_scales.shape()[1]],
+        index = [(tile / (left.shape()[0] / right.shape()[0])) * (SIZE / COLUMNS) + column, 0],
+    )]
+    right_scales: &Array,
+    #[input(data_type = F32, rank = 2, block = [1, 1], index = [tile / (left.shape()[0] / right.shape()[0]), 0])]
+    right_outer: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], SIZE], block = [SIZE, COLUMNS], index = [tile, column])]
+    output: &mut Array,
+) {
+    let product = tmem_scaled_matmul(left.load(), right.load(), left_scales.load(), right_scales.load());
+    output.store(product * left_outer.load() * right_outer.load());
 }
 
 /// Decode one weight row and its share of activation rows. Each set of `SIZE` blocks decodes one expert.
@@ -159,7 +312,7 @@ mod tests {
     use ryft_core::{ProjectedContext, differentiate_in_parent_at};
     use ryft_xla::{Session, trace_with_context};
 
-    use crate::experts::{ExpertProjector, Nvfp4ExpertProjector};
+    use crate::{ExpertProjector, Nvfp4ExpertProjector};
 
     use super::*;
 

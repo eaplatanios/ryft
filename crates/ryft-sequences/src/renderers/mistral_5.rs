@@ -4,11 +4,11 @@ use std::slice::from_ref;
 
 use crate::renderers::json::{JsonError, JsonFormat, JsonValue, write_string};
 use crate::renderers::{
-    ContentPart, Conversation, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder, Renderer,
-    RendererError, Role, Tool, ToolCall, describe_token, next_special_token, special_token, tokens_before_stop_token,
-    validate_message_fields,
+    AlignedRenderer, AnnotatedConversation, ContentPart, Conversation, Message, Messages, ReasoningEffort, Region,
+    RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall, describe_token,
+    next_special_token, special_token, tokens_before_stop_token, validate_message_fields,
 };
-use crate::{SpecialTokenDecoding, TokenId, Tokenizer};
+use crate::{AlignedTokenizer, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
 
 // TODO(eaplatanios): Review this module.
 
@@ -106,82 +106,14 @@ impl<T: Tokenizer> Mistral5Renderer<T> {
         &self.tokenizer
     }
 
-    /// Appends `start`, the text parts of `message`, and `end` to `rendering`.
-    fn render_block(
+    /// Appends the blocks of `conversation` to `rendering`. The format has no generation prefix, so a prompt only
+    /// differs in the messages that can end it.
+    fn render_turns(
         &self,
-        rendering: &mut RenderedConversationBuilder,
-        start: TokenId,
-        message: &Message,
-        end: TokenId,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        conversation: &Conversation,
+        prompt: bool,
     ) -> Result<(), RendererError> {
-        rendering.push_tokens(&[start])?;
-        self.render_content(rendering, message)?;
-        rendering.push_tokens(&[end])
-    }
-
-    /// Appends the text parts of `message` to `rendering`, encoding each part on its own.
-    fn render_content(
-        &self,
-        rendering: &mut RenderedConversationBuilder,
-        message: &Message,
-    ) -> Result<(), RendererError> {
-        for part in message.content() {
-            match part {
-                ContentPart::Text(text) => rendering.push_text(&self.tokenizer, text)?,
-                ContentPart::Image { .. } | ContentPart::Audio { .. } | ContentPart::Video { .. } => {
-                    return Err(RendererError::InvalidConversation {
-                        message: "the Mistral 5 renderer accepts only text".to_string(),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Appends the tokens of `message`, an assistant message, to `rendering`, supervising all of them.
-    fn render_assistant_message(
-        &self,
-        rendering: &mut RenderedConversationBuilder,
-        message: &Message,
-    ) -> Result<(), RendererError> {
-        let special_tokens = &self.special_tokens;
-        let reasoning = message.reasoning().unwrap_or_default();
-        let empty_content = message.content().is_empty() || message.string_content() == Some("");
-        if reasoning.is_empty() && empty_content && message.tool_calls().is_empty() {
-            return Err(RendererError::InvalidConversation {
-                message: "`assistant` messages must have reasoning, content or tool calls".to_string(),
-            });
-        }
-
-        rendering.set_supervised(true);
-        if !reasoning.is_empty() {
-            rendering.push_tokens(&[special_tokens.think_start])?;
-            rendering.push_text(&self.tokenizer, reasoning)?;
-            rendering.push_tokens(&[special_tokens.think_end])?;
-        }
-
-        self.render_content(rendering, message)?;
-
-        for tool_call in message.tool_calls() {
-            rendering.push_tokens(&[special_tokens.tool_calls])?;
-            rendering.push_text(&self.tokenizer, tool_call.name())?;
-            rendering.push_tokens(&[special_tokens.arguments])?;
-            rendering.push_text(&self.tokenizer, &tool_call.arguments().to_json(JsonFormat::Spaced)?)?;
-        }
-
-        rendering.push_tokens(&[special_tokens.sequence_end])?;
-        rendering.set_supervised(false);
-        Ok(())
-    }
-}
-
-impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
-    #[inline]
-    fn maximum_sequence_length(&self) -> usize {
-        MAXIMUM_SEQUENCE_LENGTH
-    }
-
-    fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
         let special_tokens = &self.special_tokens;
         let effort = match conversation.reasoning_effort() {
             None => "high",
@@ -198,40 +130,56 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
             }
         };
 
-        let mut rendering = RenderedConversationBuilder::new(self.maximum_sequence_length());
         rendering.push_tokens(&[special_tokens.sequence_start])?;
 
         let messages = conversation.messages();
         let mut settings_pending = true;
         for (index, message) in messages.iter().enumerate() {
             validate_message_fields(message)?;
+
+            // The tool declarations and the settings are blocks of their own before the first user turn.
+            if settings_pending && message.role() == Role::User {
+                if !conversation.tools().is_empty() {
+                    rendering.push_tokens(&[special_tokens.available_tools_start])?;
+                    rendering.push_text("[", None);
+                    for (tool_index, tool) in conversation.tools().iter().enumerate() {
+                        if tool_index > 0 {
+                            rendering.push_text(", ", None);
+                        }
+                        rendering.begin_region(Region::ToolDeclaration { tool: tool_index });
+                        rendering.push_text(&format_tool(tool)?, None);
+                        rendering.end_region();
+                    }
+                    rendering.push_text("]", None);
+                    rendering.push_tokens(&[special_tokens.available_tools_end])?;
+                }
+
+                rendering.begin_region(Region::Setting);
+                rendering.push_tokens(&[special_tokens.model_settings_start])?;
+                rendering.push_text(&format!("{{\"reasoning_effort\": \"{effort}\"}}"), None);
+                rendering.push_tokens(&[special_tokens.model_settings_end])?;
+                rendering.end_region();
+                settings_pending = false;
+            }
+
+            rendering.begin_turn();
+            rendering.add_message(index);
             match message.role() {
                 Role::System => {
                     self.render_block(
-                        &mut rendering,
+                        rendering,
                         special_tokens.system_prompt_start,
                         message,
+                        index,
                         special_tokens.system_prompt_end,
                     )?;
                 }
                 Role::User => {
-                    if settings_pending {
-                        if !conversation.tools().is_empty() {
-                            rendering.push_tokens(&[special_tokens.available_tools_start])?;
-                            rendering.push_text(&self.tokenizer, &format_tools(conversation.tools())?)?;
-                            rendering.push_tokens(&[special_tokens.available_tools_end])?;
-                        }
-
-                        rendering.push_tokens(&[special_tokens.model_settings_start])?;
-                        rendering.push_text(&self.tokenizer, &format!("{{\"reasoning_effort\": \"{effort}\"}}"))?;
-                        rendering.push_tokens(&[special_tokens.model_settings_end])?;
-                        settings_pending = false;
-                    }
-
                     self.render_block(
-                        &mut rendering,
+                        rendering,
                         special_tokens.instruction_start,
                         message,
+                        index,
                         special_tokens.instruction_end,
                     )?;
                 }
@@ -249,36 +197,132 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
                         }
 
                         // A response that sampling left unfinished gets its end as context before a later message.
-                        let stop_token =
-                            rendering.push_sampled_tokens(&self.tokenizer, tokens, self.stop_tokens(), index)?;
+                        let stop_token = rendering.push_sampled_tokens(tokens, self.stop_tokens(), index)?;
                         if stop_token.is_none() && index + 1 < messages.len() {
                             rendering.push_tokens(&[special_tokens.sequence_end])?;
                         }
                     }
-                    None => self.render_assistant_message(&mut rendering, message)?,
+                    None => self.render_assistant_message(rendering, message, index)?,
                 },
                 Role::Tool => {
+                    rendering.begin_region(Region::ToolResult { message: index });
                     self.render_block(
-                        &mut rendering,
+                        rendering,
                         special_tokens.tool_results_start,
                         message,
+                        index,
                         special_tokens.tool_results_end,
                     )?;
+                    rendering.end_region();
                 }
             }
+            rendering.end_turn();
         }
 
-        Ok(rendering.finish())
-    }
-
-    fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        let rendered = self.render(conversation)?;
-        if !matches!(conversation.messages().last().map(Message::role), Some(Role::User | Role::Tool)) {
+        if prompt && !matches!(messages.last().map(Message::role), Some(Role::User | Role::Tool)) {
             return Err(RendererError::InvalidConversation {
                 message: "a prompt must end with a `user` or `tool` message".to_string(),
             });
         }
-        Ok(rendered)
+        Ok(())
+    }
+
+    /// Appends `start`, the text parts of `message`, whose index is `index`, and `end` to `rendering`.
+    fn render_block(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        start: TokenId,
+        message: &Message,
+        index: usize,
+        end: TokenId,
+    ) -> Result<(), RendererError> {
+        rendering.push_tokens(&[start])?;
+        self.render_content(rendering, message, index)?;
+        rendering.push_tokens(&[end])
+    }
+
+    /// Appends the text parts of `message`, whose index is `index`, to `rendering`, encoding each part on its own.
+    fn render_content(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        message: &Message,
+        index: usize,
+    ) -> Result<(), RendererError> {
+        for (part_index, part) in message.content().iter().enumerate() {
+            match part {
+                ContentPart::Text(text) => {
+                    rendering.push_content(text, index, part_index);
+                    rendering.end_fragment()?;
+                }
+                ContentPart::Image { .. } | ContentPart::Audio { .. } | ContentPart::Video { .. } => {
+                    return Err(RendererError::InvalidConversation {
+                        message: "the Mistral 5 renderer accepts only text".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends the tokens of `message`, an assistant message whose index is `index`, to `rendering`, supervising all of
+    /// them.
+    fn render_assistant_message(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        message: &Message,
+        index: usize,
+    ) -> Result<(), RendererError> {
+        let special_tokens = &self.special_tokens;
+        let reasoning = message.reasoning().unwrap_or_default();
+        let empty_content = message.content().is_empty() || message.string_content() == Some("");
+        if reasoning.is_empty() && empty_content && message.tool_calls().is_empty() {
+            return Err(RendererError::InvalidConversation {
+                message: "`assistant` messages must have reasoning, content or tool calls".to_string(),
+            });
+        }
+
+        rendering.set_supervised(true);
+        if !reasoning.is_empty() {
+            rendering.begin_region(Region::Reasoning { message: index });
+            rendering.push_tokens(&[special_tokens.think_start])?;
+            rendering.push_text(reasoning, Some(index));
+            rendering.push_tokens(&[special_tokens.think_end])?;
+            rendering.end_region();
+        }
+
+        self.render_content(rendering, message, index)?;
+
+        for (call_index, tool_call) in message.tool_calls().iter().enumerate() {
+            rendering.begin_region(Region::ToolCall { message: index, call: call_index });
+            rendering.push_tokens(&[special_tokens.tool_calls])?;
+            rendering.push_text(tool_call.name(), Some(index));
+            rendering.push_tokens(&[special_tokens.arguments])?;
+            rendering.push_text(&tool_call.arguments().to_json(JsonFormat::Spaced)?, Some(index));
+            rendering.end_region();
+        }
+
+        rendering.push_tokens(&[special_tokens.sequence_end])?;
+        rendering.set_supervised(false);
+        Ok(())
+    }
+}
+
+impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
+    #[inline]
+    fn maximum_sequence_length(&self) -> usize {
+        MAXIMUM_SEQUENCE_LENGTH
+    }
+
+    fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish()
+    }
+
+    fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
+        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish()
     }
 
     #[inline]
@@ -366,6 +410,28 @@ impl<T: Tokenizer> Renderer for Mistral5Renderer<T> {
     }
 }
 
+impl<T: AlignedTokenizer> AlignedRenderer for Mistral5Renderer<T> {
+    fn render_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish_with_alignment()
+    }
+
+    fn render_prompt_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish_with_alignment()
+    }
+}
+
 /// Identifiers of the special tokens of the Mistral 5 format.
 #[derive(Copy, Clone, Debug)]
 struct Mistral5SpecialTokens {
@@ -418,24 +484,18 @@ struct Mistral5SpecialTokens {
     model_settings_end: TokenId,
 }
 
-/// Formats the declarations in the order of the V15 tool schema, preserving the key order in each parameter schema.
-fn format_tools(tools: &[Tool]) -> Result<String, JsonError> {
-    let mut json = String::from("[");
-    for (index, tool) in tools.iter().enumerate() {
-        if index > 0 {
-            json.push_str(", ");
-        }
-        json.push_str(r#"{"type": "#);
-        write_string(tool.r#type(), &mut json);
-        json.push_str(r#", "function": {"name": "#);
-        write_string(tool.name(), &mut json);
-        json.push_str(r#", "description": "#);
-        write_string(tool.description(), &mut json);
-        json.push_str(r#", "parameters": "#);
-        tool.parameters().write_json(JsonFormat::Spaced, &mut json)?;
-        json.push_str("}}");
-    }
-    json.push(']');
+/// Formats the declaration of `tool` in the order of the V15 tool schema, preserving the key order in the parameter
+/// schema.
+fn format_tool(tool: &Tool) -> Result<String, JsonError> {
+    let mut json = String::from(r#"{"type": "#);
+    write_string(tool.r#type(), &mut json);
+    json.push_str(r#", "function": {"name": "#);
+    write_string(tool.name(), &mut json);
+    json.push_str(r#", "description": "#);
+    write_string(tool.description(), &mut json);
+    json.push_str(r#", "parameters": "#);
+    tool.parameters().write_json(JsonFormat::Spaced, &mut json)?;
+    json.push_str("}}");
     Ok(json)
 }
 
@@ -444,10 +504,12 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
+    use crate::renderers::Turn;
     use crate::renderers::tests::{
-        TestTokenizer, assert_sampled_response, object, rendered, supervised_tokens, tokens,
+        TestTokenizer, assert_labels, assert_origins, assert_sampled_response, object, rendered, supervised_tokens,
+        tokens,
     };
-    use crate::{HuggingFaceTokenizer, TokenizerError};
+    use crate::{HuggingFaceTokenizer, Processor, TokenizerError};
 
     use super::*;
 
@@ -886,6 +948,123 @@ mod tests {
             renderer.render_prompt(&conversation),
             Err(RendererError::InvalidConversation { message }) if message == "`user` messages cannot have reasoning",
         ));
+    }
+
+    #[test]
+    fn test_mistral_5_renderer_render_with_alignment() {
+        let renderer = renderer();
+        let call = ToolCall::new("f", object(vec![("k", JsonValue::Integer(1))])).unwrap();
+        let conversation = Conversation::new(vec![
+            Message::text(Role::System, "a").with_content_part(ContentPart::Text("b".to_string())),
+            Message::text(Role::User, "Hi"),
+            Message::text(Role::Assistant, "C").with_reasoning("Hm").with_tool_call(call),
+            Message::text(Role::Tool, "x"),
+            Message::new(Role::Assistant).with_sampled_tokens(tokens(renderer.tokenizer(), "D")),
+            Message::text(Role::User, "E"),
+        ])
+        .with_tool(Tool::new("f"))
+        .with_tool(Tool::new("g"));
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+
+        let f = r#"{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}"#;
+        let g = r#"{"type": "function", "function": {"name": "g", "description": "", "parameters": {}}}"#;
+        assert_origins(
+            renderer.tokenizer(),
+            &processed,
+            &[
+                ("<s>[SYSTEM_PROMPT]", &[]),
+                ("ab", &[0]),
+                (
+                    &format!("[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{f}, {g}][/AVAILABLE_TOOLS]{DEFAULT_SETTINGS}[INST]",),
+                    &[],
+                ),
+                ("Hi", &[1]),
+                ("[/INST][THINK]", &[]),
+                ("Hm", &[2]),
+                ("[/THINK]", &[]),
+                ("C", &[2]),
+                ("[TOOL_CALLS]", &[]),
+                ("f", &[2]),
+                ("[ARGS]", &[]),
+                (r#"{"k": 1}"#, &[2]),
+                ("</s>[TOOL_RESULTS]", &[]),
+                ("x", &[3]),
+                ("[/TOOL_RESULTS]", &[]),
+                ("D", &[4]),
+                ("</s>[INST]", &[]),
+                ("E", &[5]),
+                ("[/INST]", &[]),
+            ],
+        );
+
+        // Every message is a turn. The turn of the sampled response includes the end that the format supplies.
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().turns(),
+            &[
+                ("[SYSTEM_PROMPT]ab[/SYSTEM_PROMPT]", Turn::new(0, vec![0])),
+                ("[INST]Hi[/INST]", Turn::new(1, vec![1])),
+                (r#"[THINK]Hm[/THINK]C[TOOL_CALLS]f[ARGS]{"k": 1}</s>"#, Turn::new(2, vec![2])),
+                ("[TOOL_RESULTS]x[/TOOL_RESULTS]", Turn::new(3, vec![3])),
+                ("D</s>", Turn::new(4, vec![4])),
+                ("[INST]E[/INST]", Turn::new(5, vec![5])),
+            ],
+        );
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().regions(),
+            &[
+                ("a", Region::Content { message: 0, part: 0 }),
+                ("b", Region::Content { message: 0, part: 1 }),
+                (f, Region::ToolDeclaration { tool: 0 }),
+                (g, Region::ToolDeclaration { tool: 1 }),
+                (DEFAULT_SETTINGS, Region::Setting),
+                ("Hi", Region::Content { message: 1, part: 0 }),
+                ("[THINK]Hm[/THINK]", Region::Reasoning { message: 2 }),
+                ("C", Region::Content { message: 2, part: 0 }),
+                (r#"[TOOL_CALLS]f[ARGS]{"k": 1}"#, Region::ToolCall { message: 2, call: 0 }),
+                ("[TOOL_RESULTS]x[/TOOL_RESULTS]", Region::ToolResult { message: 3 }),
+                ("x", Region::Content { message: 3, part: 0 }),
+                ("E", Region::Content { message: 5, part: 0 }),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_mistral_5_renderer_render_prompt_with_alignment() {
+        // The format has no generation prefix, so a valid prompt has the same tokens and labels as the conversation.
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::User, "Hi")]);
+        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output(), renderer.render_with_alignment(&conversation).unwrap().output());
+        assert_origins(
+            renderer.tokenizer(),
+            &processed,
+            &[(&format!("<s>{DEFAULT_SETTINGS}[INST]"), &[]), ("Hi", &[0]), ("[/INST]", &[])],
+        );
+
+        let conversation = conversation.with_message(Message::text(Role::Assistant, "Yes"));
+        assert!(matches!(
+            renderer.render_prompt_with_alignment(&conversation),
+            Err(RendererError::InvalidConversation { message })
+                if message == "a prompt must end with a `user` or `tool` message",
+        ));
+    }
+
+    #[test]
+    fn test_mistral_5_renderer_processors() {
+        // Unlike a conversation, a prompt cannot end with an assistant message, which tells the processors apart.
+        let renderer = renderer();
+        let conversation = Conversation::new(vec![Message::text(Role::Assistant, "Yes")]);
+        let processed = renderer.conversation_processor().process(&conversation).unwrap();
+        assert_eq!(processed.output(), renderer.render_with_alignment(&conversation).unwrap().output());
+        assert_eq!(
+            renderer.prompt_processor().process(&conversation).unwrap_err(),
+            renderer.render_prompt(&conversation).unwrap_err(),
+        );
     }
 
     #[test]

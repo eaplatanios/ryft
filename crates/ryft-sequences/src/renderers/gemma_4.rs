@@ -1,17 +1,18 @@
 //! [`Gemma4Renderer`] renders conversations for instruction-tuned Gemma 4 models. Select the [`Gemma4Template`] of the
 //! checkpoint when constructing the renderer. Base checkpoints consume plain prompts.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::mem::take;
 
 use serde_json::to_string;
 
 use crate::renderers::json::{JsonFormat, JsonValue};
 use crate::renderers::{
-    ContentPart, Conversation, MediaKind, Message, ReasoningEffort, RenderedConversation, RenderedConversationBuilder,
-    Renderer, RendererError, Role, Tool, ToolCall, special_token, tokens_before_stop_token, validate_message_fields,
+    AlignedRenderer, AnnotatedConversation, ContentPart, Conversation, MediaKind, Message, Messages, ReasoningEffort,
+    Region, RenderedConversation, RenderedConversationBuilder, Renderer, RendererError, Role, Tool, ToolCall,
+    special_token, tokens_before_stop_token, validate_message_fields,
 };
-use crate::{SpecialTokenDecoding, TokenId, Tokenizer};
+use crate::{AlignedTokenizer, Processed, SpecialTokenDecoding, TokenId, Tokenizer, Tokens};
 
 // TODO(eaplatanios): Review this module.
 
@@ -196,9 +197,14 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         self.parse_message(tokens, last_control == Some(&self.special_tokens.channel_start))
     }
 
-    /// Builds the common turn history and optionally appends the generation prefix. A prompt cannot follow sampled
-    /// tokens that end the conversation or that end without a stop token.
-    fn render_turns(&self, conversation: &Conversation, prompt: bool) -> Result<RenderedConversation, RendererError> {
+    /// Appends the turns of `conversation` to `rendering`, followed by the generation prefix if `prompt` is `true`. A
+    /// prompt cannot follow sampled tokens that end the conversation or that end without a stop token.
+    fn render_turns(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        conversation: &Conversation,
+        prompt: bool,
+    ) -> Result<(), RendererError> {
         let special_tokens = &self.special_tokens;
         let thinking = match conversation.reasoning_effort() {
             None => false,
@@ -211,47 +217,47 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             }
         };
 
-        let mut rendering = RenderedConversationBuilder::new(self.maximum_sequence_length());
         rendering.push_tokens(&[special_tokens.sequence_start])?;
 
         let messages = conversation.messages();
         let mut index = 0;
         let system = messages.first().filter(|message| message.role() == Role::System);
         if thinking || system.is_some() || !conversation.tools().is_empty() {
+            rendering.begin_turn();
             rendering.push_tokens(&[special_tokens.turn_start])?;
-            let mut text = String::from("system\n");
+            rendering.push_text("system\n", None);
             if thinking {
-                rendering.push_text(&self.tokenizer, &text)?;
+                rendering.begin_region(Region::Setting);
                 rendering.push_tokens(&[special_tokens.think])?;
-                text = String::from("\n");
+                rendering.end_region();
+                rendering.push_text("\n", None);
             }
 
             if let Some(system) = system {
                 validate_message_fields(system)?;
+                rendering.add_message(index);
+                self.render_content(rendering, system, index)?;
                 index += 1;
-                self.render_content(&mut rendering, system, &mut text)?;
             }
-            rendering.push_text(&self.tokenizer, &text)?;
 
-            for tool in conversation.tools() {
+            for (tool_index, tool) in conversation.tools().iter().enumerate() {
+                rendering.begin_region(Region::ToolDeclaration { tool: tool_index });
                 rendering.push_tokens(&[special_tokens.tool_start])?;
-                self.render_payload(&mut rendering, &format_tool_declaration(tool)?)?;
+                self.render_payload(rendering, &format_tool_declaration(tool)?, None)?;
                 rendering.push_tokens(&[special_tokens.tool_end])?;
+                rendering.end_region();
             }
-
-            rendering.push_tokens(&[special_tokens.turn_end])?;
-            rendering.push_text(&self.tokenizer, "\n")?;
+            self.render_turn_end(rendering)?;
         }
 
         // A tool call, its results and the model continuation share a single turn header.
         let last_user = messages.iter().rposition(|message| message.role() == Role::User);
         let mut state = TurnState::Closed;
 
-        // The template output is encoded as a whole, so text is buffered until a special token follows it, which lets
-        // merges cross message boundaries. No buffer mixes context and supervised text, so each token has a single
-        // supervision value. A user turn is all context, the text of consecutive assistant messages is all supervised,
-        // and a model header is encoded alone, which also lets it end the prompt before sampling.
-        let mut text = String::new();
+        // The template output is encoded as a whole, so a fragment stays open until a special token follows it, which
+        // lets merges cross message boundaries. No fragment mixes context and supervised text, so each token has a
+        // single supervision value. A user turn is all context, the text of consecutive assistant messages is all
+        // supervised, and a model header is encoded alone, which also lets it end the prompt before sampling.
         while let Some(message) = messages.get(index) {
             if state == TurnState::Ended {
                 return Err(RendererError::InvalidConversation {
@@ -275,8 +281,8 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                 }
 
                 // Sampled tokens always start at the end of the prompt for the preceding messages.
-                let channel_open = self.render_generation_prefix(&mut rendering, state, thinking)?;
-                (index, state) = self.render_sampled_turn(&mut rendering, messages, index, tokens, channel_open)?;
+                let channel_open = self.render_generation_prefix(rendering, state, thinking)?;
+                (index, state) = self.render_sampled_turn(rendering, messages, index, tokens, channel_open)?;
                 continue;
             }
 
@@ -292,62 +298,64 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
 
             let continuing = matches!(state, TurnState::Continuing | TurnState::ToolCall | TurnState::ToolResponse);
             if !is_assistant || !continuing {
+                rendering.begin_turn();
                 rendering.push_tokens(&[special_tokens.turn_start])?;
                 if is_assistant {
-                    rendering.push_text(&self.tokenizer, "model\n")?;
+                    rendering.push_text("model\n", None);
+                    rendering.end_fragment()?;
                 } else {
-                    text.push_str("user\n");
+                    rendering.push_text("user\n", None);
                 }
             }
 
+            rendering.add_message(index);
             rendering.set_supervised(is_assistant);
             let calls = message.tool_calls();
             let reasoning = message.reasoning().filter(|reasoning| {
                 !reasoning.is_empty()
                     && (last_user.is_none_or(|last| index > last) || (self.preserve_reasoning && !calls.is_empty()))
             });
-            if reasoning.is_some() || !calls.is_empty() {
-                rendering.push_text(&self.tokenizer, &take(&mut text))?;
-            }
-
             if let Some(reasoning) = reasoning {
+                rendering.begin_region(Region::Reasoning { message: index });
                 rendering.push_tokens(&[special_tokens.channel_start])?;
-                rendering.push_text(&self.tokenizer, &format!("thought\n{reasoning}\n"))?;
+                rendering.push_text("thought\n", None);
+                rendering.push_text(reasoning, Some(index));
+                rendering.push_text("\n", None);
                 rendering.push_tokens(&[special_tokens.channel_end])?;
+                rendering.end_region();
             }
 
-            for call in calls {
+            for (call_index, call) in calls.iter().enumerate() {
                 validate_name(call.name())?;
+                rendering.begin_region(Region::ToolCall { message: index, call: call_index });
                 rendering.push_tokens(&[special_tokens.tool_call_start])?;
-                let mut payload = format!("call:{}", call.name());
-                write_argument(call.arguments(), false, &mut payload)?;
-                self.render_payload(&mut rendering, &payload)?;
+                let mut arguments = String::new();
+                write_argument(call.arguments(), false, &mut arguments)?;
+                rendering.push_text("call:", None);
+                rendering.push_text(call.name(), Some(index));
+                self.render_payload(rendering, &arguments, Some(index))?;
                 rendering.push_tokens(&[special_tokens.tool_call_end])?;
+                rendering.end_region();
             }
 
             let next_index =
-                if calls.is_empty() { index + 1 } else { self.render_tool_results(&mut rendering, messages, index)? };
+                if calls.is_empty() { index + 1 } else { self.render_tool_results(rendering, messages, index)? };
+            rendering.set_supervised(is_assistant);
+            let has_content = self.render_content(rendering, message, index)?;
             let has_tool_responses = next_index > index + 1;
             index = next_index;
-
-            rendering.set_supervised(is_assistant);
-            let has_content = self.render_content(&mut rendering, message, &mut text)?;
 
             // Consecutive authored assistant messages share a turn. A sampled response instead requires the exact
             // prefix of a prompt ending here, so ignore it when deciding whether to close the current turn.
             let next_role = messages.get(index).filter(|next| next.sampled_tokens().is_none()).map(Message::role);
             if !calls.is_empty() && !has_tool_responses {
-                rendering.push_text(&self.tokenizer, &take(&mut text))?;
                 rendering.push_tokens(&[special_tokens.tool_response_start])?;
                 state = TurnState::ToolCall;
             } else if is_assistant && next_role == Some(Role::Assistant) {
                 state = TurnState::Continuing;
             } else {
-                rendering.push_text(&self.tokenizer, &take(&mut text))?;
                 if !has_tool_responses || has_content || next_role.is_some() {
-                    rendering.push_tokens(&[special_tokens.turn_end])?;
-                    rendering.set_supervised(false);
-                    rendering.push_text(&self.tokenizer, "\n")?;
+                    self.render_turn_end(rendering)?;
                 }
 
                 // The release selects the generation prefix from the last block type even if assistant text after the
@@ -368,30 +376,33 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     message: "a prompt cannot follow sampled tokens that do not end with a stop token".to_string(),
                 });
             }
-            self.render_generation_prefix(&mut rendering, state, thinking)?;
+            rendering.begin_region(Region::GenerationPrefix);
+            self.render_generation_prefix(rendering, state, thinking)?;
+            rendering.end_region();
         }
 
-        Ok(rendering.finish())
+        Ok(())
     }
 
     /// Renders the response sampled at `index` and its tool results, returning the index of the next message and the
     /// state of the turn. The generation prefix may already have opened the thought channel.
     fn render_sampled_turn(
         &self,
-        rendering: &mut RenderedConversationBuilder,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
         messages: &[Message],
         index: usize,
         tokens: &[TokenId],
         channel_open: bool,
     ) -> Result<(usize, TurnState), RendererError> {
         let special_tokens = &self.special_tokens;
-        let stop = rendering.push_sampled_tokens(&self.tokenizer, tokens, &self.stop_tokens, index)?;
+        rendering.add_message(index);
+        let stop = rendering.push_sampled_tokens(tokens, &self.stop_tokens, index)?;
         let next = index + 1;
         if stop == Some(special_tokens.sequence_end) {
             return Ok((next, TurnState::Ended));
         }
         if stop == Some(special_tokens.turn_end) {
-            rendering.push_text(&self.tokenizer, "\n")?;
+            self.render_turn_separator(rendering)?;
             return Ok((next, TurnState::Closed));
         }
 
@@ -403,8 +414,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
 
             // A user turn after the results ends the turn that the sampled response left open.
             if messages.get(after_results).is_some_and(|message| message.role() == Role::User) {
-                rendering.push_tokens(&[special_tokens.turn_end])?;
-                rendering.push_text(&self.tokenizer, "\n")?;
+                self.render_turn_end(rendering)?;
             }
             return Ok((after_results, TurnState::ToolResponse));
         }
@@ -419,72 +429,88 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
             if channel_open {
                 rendering.push_tokens(&[special_tokens.channel_end])?;
             }
-            rendering.push_tokens(&[special_tokens.turn_end])?;
-            rendering.push_text(&self.tokenizer, "\n")?;
+            self.render_turn_end(rendering)?;
         }
         Ok((next, TurnState::Unfinished))
+    }
+
+    /// Ends the open turn with its delimiter and separates it from the next one.
+    fn render_turn_end(&self, rendering: &mut RenderedConversationBuilder<'_, T>) -> Result<(), RendererError> {
+        rendering.push_tokens(&[self.special_tokens.turn_end])?;
+        self.render_turn_separator(rendering)
+    }
+
+    /// Appends the line break after the delimiter of a turn. It belongs to neither turn and is encoded alone.
+    fn render_turn_separator(&self, rendering: &mut RenderedConversationBuilder<'_, T>) -> Result<(), RendererError> {
+        rendering.end_turn();
+        rendering.set_supervised(false);
+        rendering.push_text("\n", None);
+        rendering.end_fragment()
     }
 
     /// Appends the generation prefix for `state` and returns whether the prompt opens the thought channel.
     fn render_generation_prefix(
         &self,
-        rendering: &mut RenderedConversationBuilder,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
         state: TurnState,
         thinking: bool,
     ) -> Result<bool, RendererError> {
         let special_tokens = &self.special_tokens;
         if state == TurnState::Closed {
+            rendering.begin_turn();
             rendering.push_tokens(&[special_tokens.turn_start])?;
-            rendering.push_text(&self.tokenizer, "model\n")?;
+            rendering.push_text("model\n", None);
             if !thinking && !matches!(self.template, Gemma4Template::E2B | Gemma4Template::E4B) {
                 rendering.push_tokens(&[special_tokens.channel_start])?;
-                rendering.push_text(&self.tokenizer, "thought\n")?;
+                rendering.push_text("thought\n", None);
                 rendering.push_tokens(&[special_tokens.channel_end])?;
             }
-            Ok(false)
-        } else if state == TurnState::ToolResponse && thinking {
+            return Ok(false);
+        }
+
+        // Without a new header, the response belongs to the last turn, even if text after tool results ended it.
+        rendering.resume_turn();
+        if state == TurnState::ToolResponse && thinking {
             // The model continues the turn after tool results, so the template opens only its thought channel.
             rendering.push_tokens(&[special_tokens.channel_start])?;
-            rendering.push_text(&self.tokenizer, "thought\n")?;
-            Ok(true)
-        } else {
-            Ok(false)
+            rendering.push_text("thought\n", None);
+            return Ok(true);
         }
+        Ok(false)
     }
 
-    /// Appends the content of `message` to `rendering` after the buffered `text`, encoding adjacent text together so
-    /// that merges can cross content part and message boundaries. The text after the last media part stays in `text`
-    /// for the caller to encode with any text that follows it. Returns whether `message` has any content, since the
-    /// template treats text that is empty after trimming and removing channels as no content.
+    /// Appends the content of `message`, whose index is `index`, to `rendering`. Adjacent text is encoded together so
+    /// that merges can cross content part and message boundaries. The text after the last media part stays in the open
+    /// fragment, which the caller can extend. Returns whether `message` has any content, since the template treats text
+    /// that is empty after trimming and removing channels as no content.
     fn render_content(
         &self,
-        rendering: &mut RenderedConversationBuilder,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
         message: &Message,
-        text: &mut String,
+        index: usize,
     ) -> Result<bool, RendererError> {
         let special_tokens = &self.special_tokens;
         let mut has_content = false;
-        for part in message.content() {
+        for (part_index, part) in message.content().iter().enumerate() {
+            let region = Region::Content { message: index, part: part_index };
             match part {
                 ContentPart::Text(value) => {
-                    let start = text.len();
+                    let mut value = Cow::Borrowed(value.as_str());
                     if message.role() == Role::Assistant
                         && (value.contains("<|channel>") || value.contains("<channel|>"))
                     {
                         // Authored text can include an embedded thought channel. Only the visible text is supervised.
-                        let visible = value
-                            .split("<channel|>")
-                            .map(|part| part.split("<|channel>").next().unwrap())
-                            .collect::<String>();
-                        text.push_str(visible.trim());
-                    } else {
-                        text.push_str(value.trim());
+                        let visible = value.split("<channel|>").map(|part| part.split("<|channel>").next().unwrap());
+                        value = Cow::Owned(visible.collect());
                     }
-                    has_content |= text.len() > start;
+
+                    let text = value.trim();
+                    rendering.push_content(text, index, part_index);
+                    has_content |= !text.is_empty();
 
                     // System text in a list gets a trailing space even if the list has only one part.
                     if message.role() == Role::System && message.string_content().is_none() {
-                        text.push(' ');
+                        rendering.push_text(" ", None);
                     }
                     continue;
                 }
@@ -496,10 +522,11 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     });
                 }
                 ContentPart::Image { token_count } => {
-                    rendering.push_text(&self.tokenizer, text)?;
+                    rendering.begin_region(region);
                     rendering.push_tokens(&[special_tokens.image_start])?;
-                    rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count)?;
+                    rendering.push_media(MediaKind::Image, special_tokens.image_placeholder, *token_count, index)?;
                     rendering.push_tokens(&[special_tokens.image_end])?;
+                    rendering.end_region();
                 }
                 ContentPart::Audio { token_count } => {
                     if matches!(self.template, Gemma4Template::Dense31B | Gemma4Template::Moe26BA4B) {
@@ -508,10 +535,11 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                         });
                     }
 
-                    rendering.push_text(&self.tokenizer, text)?;
+                    rendering.begin_region(region);
                     rendering.push_tokens(&[special_tokens.audio_start])?;
-                    rendering.push_media(MediaKind::Audio, special_tokens.audio_placeholder, *token_count)?;
+                    rendering.push_media(MediaKind::Audio, special_tokens.audio_placeholder, *token_count, index)?;
                     rendering.push_tokens(&[special_tokens.audio_end])?;
+                    rendering.end_region();
                 }
                 ContentPart::Video { token_count, timestamps } => {
                     if timestamps.is_empty() || !timestamps.is_sorted() {
@@ -520,30 +548,41 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                         });
                     }
 
-                    for (index, &seconds) in timestamps.iter().enumerate() {
-                        let prefix = if index == 0 { text.as_str() } else { " " };
-                        let label = format!("{prefix}{:02}:{:02} ", seconds / 60, seconds % 60);
-                        rendering.push_text(&self.tokenizer, &label)?;
+                    rendering.begin_region(region);
+                    for (frame, &seconds) in timestamps.iter().enumerate() {
+                        let separator = if frame == 0 { "" } else { " " };
+                        rendering.push_text(&format!("{separator}{:02}:{:02} ", seconds / 60, seconds % 60), None);
                         rendering.push_tokens(&[special_tokens.image_start])?;
-                        rendering.push_media(MediaKind::Video, special_tokens.video_placeholder, *token_count)?;
+                        rendering.push_media(
+                            MediaKind::Video,
+                            special_tokens.video_placeholder,
+                            *token_count,
+                            index,
+                        )?;
                         rendering.push_tokens(&[special_tokens.image_end])?;
                     }
+                    rendering.end_region();
                 }
             }
             has_content = true;
-            text.clear();
         }
 
         Ok(has_content)
     }
 
     /// Appends a tool payload to `rendering`, interpreting only format-controlled quotation marks as special tokens.
-    fn render_payload(&self, rendering: &mut RenderedConversationBuilder, payload: &str) -> Result<(), RendererError> {
+    /// `message` is the index of the message that supplied the payload, or [`None`] for a tool declaration.
+    fn render_payload(
+        &self,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
+        payload: &str,
+        message: Option<usize>,
+    ) -> Result<(), RendererError> {
         for (index, text) in payload.split(QUOTE).enumerate() {
             if index != 0 {
                 rendering.push_tokens(&[self.special_tokens.quote])?;
             }
-            rendering.push_text(&self.tokenizer, text)?;
+            rendering.push_text(text, message);
         }
         Ok(())
     }
@@ -551,7 +590,7 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
     /// Renders the consecutive tool results of the assistant message at `index` and returns the index after them.
     fn render_tool_results(
         &self,
-        rendering: &mut RenderedConversationBuilder,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
         messages: &[Message],
         index: usize,
     ) -> Result<usize, RendererError> {
@@ -574,16 +613,23 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
         let mut names = None;
         for (position, result) in results.iter().enumerate() {
             validate_message_fields(result)?;
+            let result_index = start + position;
             let name = result.name().filter(|name| !name.is_empty());
             let id = result.tool_call_id();
-            let function = if positional {
-                calls[position].name()
+
+            // The name of the function comes from the message with the call or from the result itself.
+            let (function, source) = if positional {
+                (calls[position].name(), Some(index))
             } else if !sampled && let [call] = calls {
                 // The template falls back to the supplied name if the single call's identifier differs.
-                if call.id() == id { call.name() } else { name.unwrap_or("unknown") }
+                if call.id() == id {
+                    (call.name(), Some(index))
+                } else {
+                    name.map_or(("unknown", None), |name| (name, Some(result_index)))
+                }
             } else if sampled && let Some(name) = name {
                 // An explicit name permits replay even when the sampled response could not be parsed.
-                name
+                (name, Some(result_index))
             } else {
                 // Build the index only when a result uses an identifier. Duplicate identifiers are ambiguous, and
                 // removing a match prevents two results from claiming the same call.
@@ -596,46 +642,64 @@ impl<T: Tokenizer> Gemma4Renderer<T> {
                     }
                     by_id
                 });
-                id.and_then(|id| names.remove(id)).flatten().ok_or_else(|| RendererError::InvalidConversation {
-                    message: format!(
-                        "the `tool` message at index {} does not identify a unique call",
-                        start + position,
-                    ),
-                })?
+                let function = id.and_then(|id| names.remove(id)).flatten();
+                let function = function.ok_or_else(|| RendererError::InvalidConversation {
+                    message: format!("the `tool` message at index {result_index} does not identify a unique call"),
+                })?;
+                (function, Some(index))
             };
 
             // Sampling stops at the first marker. Only authored calls still need that marker, and later markers belong
             // to the observations.
+            rendering.add_message(result_index);
+            rendering.begin_region(Region::ToolResult { message: result_index });
             if !sampled || position != 0 {
                 rendering.push_tokens(&[self.special_tokens.tool_response_start])?;
             }
             rendering.set_supervised(false);
-            self.render_named_response(rendering, function, result)?;
+            self.render_named_response(rendering, function, source, result, result_index)?;
+            rendering.end_region();
         }
 
         Ok(start + count)
     }
 
     /// Appends `response`, which holds the result of a call of the function `name`, to `rendering`.
+    ///
+    /// # Parameters
+    ///
+    ///   - `rendering`: Conversation under construction.
+    ///   - `name`: Name of the function.
+    ///   - `source`: Index of the message that supplied `name`, or [`None`] if the format generated it.
+    ///   - `response`: Tool message with the result.
+    ///   - `index`: Index of `response`.
     fn render_named_response(
         &self,
-        rendering: &mut RenderedConversationBuilder,
+        rendering: &mut RenderedConversationBuilder<'_, T>,
         name: &str,
+        source: Option<usize>,
         response: &Message,
+        index: usize,
     ) -> Result<(), RendererError> {
         validate_name(name)?;
-        let mut text = String::new();
+        let mut texts = Vec::new();
         for part in response.content() {
             let ContentPart::Text(value) = part else {
                 return Err(RendererError::InvalidConversation { message: "tool results require text".to_string() });
             };
-            text.push_str(value);
+            texts.push(value.as_str());
         }
+        validate_quoted(&texts.concat())?;
 
-        let mut payload = format!("response:{name}{{value:");
-        write_quoted(&text, &mut payload)?;
-        payload.push('}');
-        self.render_payload(rendering, &payload)?;
+        rendering.push_text("response:", None);
+        rendering.push_text(name, source);
+        rendering.push_text("{value:", None);
+        rendering.push_tokens(&[self.special_tokens.quote])?;
+        for (part, text) in texts.into_iter().enumerate() {
+            rendering.push_content(text, index, part);
+        }
+        rendering.push_tokens(&[self.special_tokens.quote])?;
+        rendering.push_text("}", None);
         rendering.push_tokens(&[self.special_tokens.tool_response_end])
     }
 
@@ -752,14 +816,16 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
         self.template.maximum_sequence_length()
     }
 
-    #[inline]
     fn render(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        self.render_turns(conversation, false)
+        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish()
     }
 
-    #[inline]
     fn render_prompt(&self, conversation: &Conversation) -> Result<RenderedConversation, RendererError> {
-        self.render_turns(conversation, true)
+        let mut rendering = RenderedConversationBuilder::new(&self.tokenizer, self.maximum_sequence_length());
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish()
     }
 
     #[inline]
@@ -772,6 +838,28 @@ impl<T: Tokenizer> Renderer for Gemma4Renderer<T> {
         let starts_inside = !tokens.starts_with(&[self.special_tokens.channel_start])
             && tokens.contains(&self.special_tokens.channel_end);
         self.parse_message(tokens, starts_inside)
+    }
+}
+
+impl<T: AlignedTokenizer> AlignedRenderer for Gemma4Renderer<T> {
+    fn render_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, false)?;
+        rendering.finish_with_alignment()
+    }
+
+    fn render_prompt_with_alignment(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Processed<Messages, Tokens, AnnotatedConversation>, RendererError> {
+        let capacity = self.maximum_sequence_length();
+        let mut rendering = RenderedConversationBuilder::with_alignment(&self.tokenizer, capacity, conversation);
+        self.render_turns(&mut rendering, conversation, true)?;
+        rendering.finish_with_alignment()
     }
 }
 
@@ -1069,14 +1157,19 @@ fn write_argument(value: &JsonValue, quote_keys: bool, text: &mut String) -> Res
     Ok(())
 }
 
-/// Writes a quoted tool string. A literal delimiter inside the value has no escape in the template.
-fn write_quoted(value: &str, text: &mut String) -> Result<(), RendererError> {
+/// Checks that a tool string does not contain a literal delimiter, which has no escape in the template.
+fn validate_quoted(value: &str) -> Result<(), RendererError> {
     if value.contains(QUOTE) {
         return Err(RendererError::InvalidConversation {
             message: format!("a Gemma 4 tool string cannot contain `{QUOTE}`"),
         });
     }
+    Ok(())
+}
 
+/// Writes a quoted tool string.
+fn write_quoted(value: &str, text: &mut String) -> Result<(), RendererError> {
+    validate_quoted(value)?;
     text.push_str(QUOTE);
     text.push_str(value);
     text.push_str(QUOTE);
@@ -1106,8 +1199,11 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    use crate::HuggingFaceTokenizer;
-    use crate::renderers::tests::{TestTokenizer, assert_sampled_response, rendered, supervised_tokens, tokens};
+    use crate::renderers::Turn;
+    use crate::renderers::tests::{
+        TestTokenizer, assert_labels, assert_origins, assert_sampled_response, rendered, supervised_tokens, tokens,
+    };
+    use crate::{HuggingFaceTokenizer, Projection};
 
     use super::*;
 
@@ -1327,6 +1423,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::single_range_in_vec_init)]
     #[test]
     fn test_gemma_4_renderer_render_consecutive_assistant_messages() {
         // Consecutive assistant messages continue one turn, which only the last of them ends. Their text is encoded
@@ -1363,6 +1460,31 @@ mod tests {
                 Vec::new(),
             ),
         );
+
+        // Both messages contribute to the shared token, which belongs to the content of both.
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        let (conversation, alignment) = processed.into_parts();
+        assert_eq!(alignment.sources(&[18..19]), Ok(vec![1..3]));
+        assert_eq!(alignment.targets(&[1..2], Projection::Overlapping), Ok(vec![18..19]));
+        assert_eq!(alignment.targets(&[2..3], Projection::Overlapping), Ok(vec![18..19]));
+        assert_eq!(alignment.targets(&[2..3], Projection::Contained), Ok(vec![]));
+        assert_eq!(alignment.targets(&[1..3], Projection::Contained), Ok(vec![18..19]));
+        assert_labels(
+            renderer.tokenizer(),
+            conversation.rendered(),
+            conversation.regions(),
+            &[
+                ("Hi", Region::Content { message: 0, part: 0 }),
+                ("AB", Region::Content { message: 1, part: 0 }),
+                ("AB", Region::Content { message: 2, part: 0 }),
+            ],
+        );
+
+        // The model samples the shared token and the delimiter of the turn but not its header.
+        let turn = conversation.turns().spans_at(19).unwrap().next().unwrap();
+        assert_eq!(turn, &(11..20, Turn::new(1, vec![1, 2])));
+        let supervision = &conversation.rendered().supervision()[turn.0.clone()];
+        assert_eq!(supervision, &[false, false, false, false, false, false, false, true, true]);
     }
 
     #[test]
@@ -2278,6 +2400,160 @@ mod tests {
             .with_message(Message::text(Role::User, "Bye"));
         let next_prompt = renderer.render_prompt(&conversation).unwrap();
         assert_sampled_response(&next_prompt, &prompt, &sampled, 0);
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_with_alignment() {
+        let renderer = renderer(Gemma4Template::E4B);
+        let arguments = JsonValue::parse(r#"{"a":"b"}"#).unwrap();
+        let conversation = Conversation::new(vec![
+            Message::new(Role::System).with_content_part(ContentPart::Text(" Hi ".to_string())),
+            Message::text(Role::User, "See ")
+                .with_content_part(ContentPart::Text(" ".to_string()))
+                .with_content_part(ContentPart::Image { token_count: 2 })
+                .with_content_part(ContentPart::Video { token_count: 1, timestamps: vec![1, 65] }),
+            Message::text(Role::Assistant, "Done")
+                .with_reasoning("Hm")
+                .with_tool_call(ToolCall::new("f", arguments).unwrap().with_id("call")),
+            Message::text(Role::Tool, "x")
+                .with_content_part(ContentPart::Text("y".to_string()))
+                .with_tool_call_id("call"),
+            Message::text(Role::Assistant, "Bye"),
+        ])
+        .with_tool(Tool::new("f"))
+        .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered(), &renderer.render(&conversation).unwrap());
+
+        // The tool result repeats the name of the call, so the name comes from the message with the call.
+        assert_origins(
+            renderer.tokenizer(),
+            &processed,
+            &[
+                ("<bos><|turn>system\n<|think|>\n", &[]),
+                ("Hi", &[0]),
+                (" <|tool>declaration:f{description:<|\"|><|\"|>}<tool|><turn|>\n<|turn>user\n", &[]),
+                ("See", &[1]),
+                ("<|image>", &[]),
+                ("<|image|><|image|>", &[1]),
+                ("<image|>00:01 <|image>", &[]),
+                ("<|video|>", &[1]),
+                ("<image|> 01:05 <|image>", &[]),
+                ("<|video|>", &[1]),
+                ("<image|><turn|>\n<|turn>model\n<|channel>thought\n", &[]),
+                ("Hm", &[2]),
+                ("\n<channel|><|tool_call>call:", &[]),
+                ("f{a:", &[2]),
+                ("<|\"|>", &[]),
+                ("b", &[2]),
+                ("<|\"|>", &[]),
+                ("}", &[2]),
+                ("<tool_call|><|tool_response>response:", &[]),
+                ("f", &[2]),
+                ("{value:<|\"|>", &[]),
+                ("xy", &[3]),
+                ("<|\"|>}<tool_response|>", &[]),
+                ("Done", &[2]),
+                ("Bye", &[4]),
+                ("<turn|>\n", &[]),
+            ],
+        );
+
+        // A call, its results and the next response share a turn. The line breaks between turns belong to none.
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().turns(),
+            &[
+                (
+                    "<|turn>system\n<|think|>\nHi <|tool>declaration:f{description:<|\"|><|\"|>}<tool|><turn|>",
+                    Turn::new(0, vec![0]),
+                ),
+                (
+                    "<|turn>user\nSee<|image><|image|><|image|><image|>00:01 <|image><|video|><image|> 01:05 \
+                    <|image><|video|><image|><turn|>",
+                    Turn::new(1, vec![1]),
+                ),
+                (
+                    "<|turn>model\n<|channel>thought\nHm\n<channel|><|tool_call>call:f{a:<|\"|>b<|\"|>}<tool_call|>\
+                    <|tool_response>response:f{value:<|\"|>xy<|\"|>}<tool_response|>DoneBye<turn|>",
+                    Turn::new(2, vec![2, 3, 4]),
+                ),
+            ],
+        );
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().regions(),
+            &[
+                ("<|think|>", Region::Setting),
+                ("Hi", Region::Content { message: 0, part: 0 }),
+                ("<|tool>declaration:f{description:<|\"|><|\"|>}<tool|>", Region::ToolDeclaration { tool: 0 }),
+                ("See", Region::Content { message: 1, part: 0 }),
+                ("<|image><|image|><|image|><image|>", Region::Content { message: 1, part: 2 }),
+                (
+                    "00:01 <|image><|video|><image|> 01:05 <|image><|video|><image|>",
+                    Region::Content { message: 1, part: 3 },
+                ),
+                ("<|channel>thought\nHm\n<channel|>", Region::Reasoning { message: 2 }),
+                ("<|tool_call>call:f{a:<|\"|>b<|\"|>}<tool_call|>", Region::ToolCall { message: 2, call: 0 }),
+                ("<|tool_response>response:f{value:<|\"|>xy<|\"|>}<tool_response|>", Region::ToolResult { message: 3 }),
+                ("x", Region::Content { message: 3, part: 0 }),
+                ("y", Region::Content { message: 3, part: 1 }),
+                ("Done", Region::Content { message: 2, part: 0 }),
+                ("Bye", Region::Content { message: 4, part: 0 }),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_gemma_4_renderer_render_prompt_with_alignment() {
+        // The text after the result ends the turn, but the response to it has no header and continues the turn.
+        let renderer = renderer(Gemma4Template::Dense31B);
+        let call = ToolCall::new("f", JsonValue::Object(Vec::new())).unwrap();
+        let conversation = Conversation::new(vec![
+            Message::text(Role::Assistant, "answer").with_tool_call(call),
+            Message::text(Role::Tool, "A"),
+        ])
+        .with_reasoning_effort(ReasoningEffort::Named("enabled".to_string()));
+        let processed = renderer.render_prompt_with_alignment(&conversation).unwrap();
+        assert_eq!(processed.output().rendered(), &renderer.render_prompt(&conversation).unwrap());
+
+        let answer = "<|turn>model\n<|tool_call>call:f{}<tool_call|><|tool_response>response:f{value:<|\"|>A<|\"|>}\
+            <tool_response|>answer<turn|>";
+        assert_labels(
+            renderer.tokenizer(),
+            processed.output().rendered(),
+            processed.output().turns(),
+            &[
+                ("<|turn>system\n<|think|>\n<turn|>", Turn::new(0, vec![])),
+                (answer, Turn::new(1, vec![0, 1])),
+                ("<|channel>thought\n", Turn::new(1, vec![0, 1])),
+            ],
+        );
+        let (range, region) = processed.output().regions().entries().last().unwrap();
+        assert_eq!(*region, Region::GenerationPrefix);
+        assert_eq!(processed.output().turns().entries().last().unwrap().0, *range);
+
+        // The prefix belongs to the turn of a sampled response but does not come from its message.
+        let sampled = tokens(renderer.tokenizer(), "Hm\n<channel|>B<turn|>");
+        let conversation = conversation.with_message(Message::new(Role::Assistant).with_sampled_tokens(sampled));
+        let processed = renderer.render_with_alignment(&conversation).unwrap();
+        let conversation = processed.output();
+        assert_eq!(
+            processed.alignment().targets(from_ref(&(2..3)), Projection::Contained).as_deref(),
+            Ok(conversation.rendered().sampled_spans()),
+        );
+        assert_labels(
+            renderer.tokenizer(),
+            conversation.rendered(),
+            conversation.turns(),
+            &[
+                ("<|turn>system\n<|think|>\n<turn|>", Turn::new(0, vec![])),
+                (answer, Turn::new(1, vec![0, 1, 2])),
+                ("<|channel>thought\nHm\n<channel|>B<turn|>", Turn::new(1, vec![0, 1, 2])),
+            ],
+        );
     }
 
     #[test]

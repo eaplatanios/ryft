@@ -1,14 +1,18 @@
 //! Compare incremental behavior scores, action replay and a learner update on the same two histories, and score a
 //! rollout through a renderer from its sampled tokens.
 
+use std::slice::from_ref;
+
 use pretty_assertions::assert_eq;
 use ryft_core::{
     Array, DataType, Exp, FillLike, Mul, Neg, Parameterized, Reduce, ReductionKind, Softmax, Sub, differentiate_at,
 };
 use ryft_models::{DecoderInputs, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, scoring};
 use ryft_optimizers::Optimizable;
-use ryft_sequences::renderers::{Conversation, Inkling2Renderer, Message, RenderedConversation, Renderer, Role};
-use ryft_sequences::tokenizers::{HuggingFaceTokenizer, SpecialTokenEncoding, TokenId, Tokenizer};
+use ryft_sequences::{
+    AlignedRenderer, Conversation, HuggingFaceTokenizer, Inkling2Renderer, Message, Projection, RenderedConversation,
+    Renderer, Role, SpecialTokenEncoding, TokenId, Tokenizer,
+};
 
 /// Definition of a `tokenizer.json` with one token for each character of the rollout, the merged token `ll` and the
 /// special tokens of Inkling 2.
@@ -255,10 +259,18 @@ fn test_inkling_2_sampled_token_rollout() {
 
     // The episode is one sequence that holds exactly the tokens that the policy read and sampled. Rendering the parsed
     // responses instead merges the two `l` tokens, which gives the learner a context that the policy never had.
-    let episode = renderer.render(&conversation).unwrap();
+    let (episode, alignment) = renderer.render_with_alignment(&conversation).unwrap().into_parts();
+    let episode = episode.into_rendered();
+    assert_eq!(episode, renderer.render(&conversation).unwrap());
     assert_eq!(episode.tokens(), context);
     assert_eq!(episode.sampled_spans(), &[34..43, 50..58]);
     assert_eq!(renderer.render(&respelled).unwrap().tokens().len(), context.len() - 1);
+
+    // The alignment leads from each sampled message to its span.
+    for (message, span) in [1, 3].into_iter().zip(episode.sampled_spans()) {
+        let ranges = alignment.targets(from_ref(&(message..message + 1)), Projection::Contained);
+        assert_eq!(ranges.as_deref(), Ok(from_ref(span)));
+    }
 
     // The sampled spans are the actions. The learner scores each one from the state of the token before it and gets
     // the scores that the policy recorded.

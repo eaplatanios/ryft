@@ -5,7 +5,7 @@
 //! schedule, projection sizes, normalization, rotary embeddings and weight sharing before any weights are read.
 
 use ryft_core::DataType;
-use ryft_sequences::renderers::Gemma4Template;
+use ryft_sequences::Gemma4Template;
 use serde::Deserialize;
 
 use crate::ConfigurationError;
