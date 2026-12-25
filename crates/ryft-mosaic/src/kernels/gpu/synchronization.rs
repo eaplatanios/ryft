@@ -2833,27 +2833,34 @@ impl ProductSynchronization {
         // A pipeline can omit either product. The computation warps then read only staged inputs or only store tiles.
         let input = ProductAction::WaitForInput;
         let rows = ProductAction::WaitForRows;
-        let (initial, project, accumulate) = match self.products[..] {
+        let (initial, project, accumulate, update_first) = match self.products[..] {
             [
                 initial @ ProductAction::WaitForInitial,
                 ProductAction::WaitForInput,
                 project @ ProductAction::Project,
                 ProductAction::WaitForRows,
                 accumulate @ ProductAction::Accumulate,
-            ] => (initial, Some(project), Some(accumulate)),
+            ] => (initial, Some(project), Some(accumulate), false),
+            [
+                initial @ ProductAction::WaitForInitial,
+                ProductAction::WaitForRows,
+                accumulate @ ProductAction::Accumulate,
+                ProductAction::WaitForInput,
+                project @ ProductAction::Project,
+            ] if self.stages == 2 => (initial, Some(project), Some(accumulate), true),
             [
                 initial @ ProductAction::WaitForInitial,
                 ProductAction::WaitForInput,
                 ProductAction::WaitForRows,
                 accumulate @ ProductAction::Accumulate,
-            ] => (initial, None, Some(accumulate)),
+            ] => (initial, None, Some(accumulate), false),
             [
                 initial @ ProductAction::WaitForInitial,
                 ProductAction::WaitForRows,
                 ProductAction::Release,
                 ProductAction::WaitForInput,
                 project @ ProductAction::Project,
-            ] => (initial, Some(project), None),
+            ] => (initial, Some(project), None, false),
             _ => {
                 return Err(SynchronizationError::Barrier {
                     instruction,
@@ -2863,37 +2870,28 @@ impl ProductSynchronization {
         };
 
         let data = ProductAction::WaitForData;
-        let sites = match (project, &self.rows[..]) {
-            (
-                Some(_),
-                &[
-                    initialize @ ProductAction::Initialize { warps: initial_warps },
-                    ProductAction::WaitForProjection,
-                    ProductAction::WaitForData,
-                    ref rest @ ..,
-                ],
-            )
-            | (
-                None,
-                &[
-                    initialize @ ProductAction::Initialize { warps: initial_warps },
-                    ProductAction::WaitForData,
-                    ref rest @ ..,
-                ],
-            ) => match (accumulate, rest) {
-                (
-                    Some(_),
-                    &[
-                        ProductAction::WaitForPrevious { distance: distance @ (1 | 2) },
-                        publish @ ProductAction::Publish { warps },
-                        ProductAction::Drain,
-                    ],
-                ) => Some((initialize, initial_warps, publish, warps, distance)),
-                (None, &[publish @ ProductAction::Publish { warps }]) => {
-                    Some((initialize, initial_warps, publish, warps, 0))
+        let projection = ProductAction::WaitForProjection;
+        let waits = if update_first { [data, projection] } else { [projection, data] };
+        let waits = if project.is_some() { &waits[..] } else { &waits[1..] };
+        let sites = match self.rows.as_slice() {
+            &[initialize @ ProductAction::Initialize { warps: initial_warps }, ref rest @ ..]
+                if rest.starts_with(waits) =>
+            {
+                match (accumulate, &rest[waits.len()..]) {
+                    (
+                        Some(_),
+                        &[
+                            ProductAction::WaitForPrevious { distance: distance @ (1 | 2) },
+                            publish @ ProductAction::Publish { warps },
+                            ProductAction::Drain,
+                        ],
+                    ) => Some((initialize, initial_warps, publish, warps, distance)),
+                    (None, &[publish @ ProductAction::Publish { warps }]) => {
+                        Some((initialize, initial_warps, publish, warps, 0))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             _ => None,
         };
 
@@ -2964,11 +2962,12 @@ impl ProductSynchronization {
                 continue;
             };
 
-            // The issuer reads the converted rows before its next projection reuses their columns. Issue the following
-            // projection first, except at the tail where only the last accumulation remains.
+            // The first step only projects and the last only accumulates. Replay the recorded order in between. An
+            // update can release an input slot before the issuer waits on the next projection.
             for step in 0..=count {
                 if let Some(project) = project
                     && step < count
+                    && (!update_first || step == 0)
                 {
                     apply(input, step)?;
                     apply(project, step)?;
@@ -2980,12 +2979,13 @@ impl ProductSynchronization {
 
                 let iteration = step - 1;
 
-                if project.is_some() {
-                    apply(ProductAction::WaitForProjection, iteration)?;
-                } else {
+                if project.is_none() {
                     apply(input, iteration)?;
                 }
-                apply(data, iteration)?;
+
+                for &wait in waits {
+                    apply(wait, iteration)?;
+                }
 
                 if iteration >= distance {
                     apply(ProductAction::WaitForPrevious { distance }, iteration)?;
@@ -2999,6 +2999,11 @@ impl ProductSynchronization {
                 if next < count {
                     apply(reuse, next)?;
                     apply(copy, next)?;
+                }
+
+                if update_first && step < count {
+                    apply(input, step)?;
+                    apply(project.unwrap(), step)?;
                 }
             }
 
@@ -6048,6 +6053,13 @@ mod tests {
         // The smallest ring must have room for the next projection before issuing the current accumulation.
         pipeline.stages = 2;
         assert_eq!(pipeline.simulate(), Ok(()));
+
+        // Issuing the update before waiting for the next input must still prime and drain both slots.
+        pipeline.products[1..].rotate_left(2);
+        pipeline.rows.swap(1, 2);
+        assert_eq!(pipeline.simulate(), Ok(()));
+        pipeline.rows.swap(1, 2);
+        pipeline.products[1..].rotate_right(2);
 
         pipeline.copies[1] = ProductAction::Copy { expected: 128, transferred: 112 };
         assert_eq!(

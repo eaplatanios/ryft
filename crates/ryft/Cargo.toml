@@ -92,6 +92,7 @@ rocm = ["dep:ryft-rocm", "ryft-triton?/rocm"]
 
 cuda-12 = ["cuda", "xla", "ryft-cuda/cuda-12", "ryft-triton?/cuda-12"]
 cuda-13 = ["cuda", "xla", "ryft-cuda/cuda-13", "ryft-triton?/cuda-13"]
+transformer-engine = ["cuda", "xla", "ryft-cuda/transformer-engine"]
 rocm-10 = ["rocm", "xla", "ryft-rocm/rocm-10", "ryft-triton?/rocm-10"]
 
 tpu = ["xla", "ryft-xla/tpu"]

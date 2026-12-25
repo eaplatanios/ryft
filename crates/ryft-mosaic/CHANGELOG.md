@@ -35,6 +35,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added tile quantization and reconstruction for both formats. Pass `Nvfp4GlobalScaling` and `Nvfp4ScaleSelection`
   to `nvfp4_quantize` to choose how rows share an outer scale and whether to compare two targets per block. Use
   `nvfp4_quantize_with_maximum` to share an outer scale across weight tiles.
+- Added `Options::with_approximate_exp` to opt into hardware approximation for default-accuracy `F32` exponentials.
+- Added atomic `F32` and `U32` tile additions to global arrays, including runtime destinations in bounded loops.
+  A single addition to an entire `U32` parameter can use an asynchronous bulk reduction.
+- Added bulk `F32` tile reductions with `reduce_sum` and a relaxed element-wise fallback for partial tiles.
+  Two-block schedules share projections between two tensor memory accumulators and a reduction, including collective
+  products with up to 512 channels. The collective schedule accepts `BF16` products, `BF16` or `F8E4M3FN` projections
+  with `F8E4M3FN` updates, and `MXFP8` or `NVFP4` projections with `MXFP8` updates.
+- Added ordinary `F8E4M3FN` updates after a block-scaled projection. Collective projections and sums also support an
+  `F8E4M3FN` left-hand side input with an `F8E5M2` right-hand side input.
+- Added `Target::with_ptx_version` to enable native `F32` atomic addition with subnormal support on compatible targets.
+- Added `Mma::Warp` to multiply `BF16` matrices with `F32` accumulation in 16 × 8 warp fragments.
 
 ### Changed
 
@@ -55,10 +66,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   type. Multiple warps can now reduce a shared `NVFP4` maximum before encoding a tile.
 - A product pipeline can now use TMA to load strided `BF16` and `F16` windows directly for either orientation of a
   right-hand side input.
+- A `BF16` product pipeline can now divide a wide sum across blocks and keep part of an invariant input in shared
+  memory. Two projections feeding the same update can each produce 16 columns.
 - The block-scaled product pipeline can now rescale an exclusive sum by row before adding an `MXFP8` product. Loops with
   a separate sum can retain more invariant scales in spare tensor memory columns.
 - A warp encoding a 64-element `NVFP4` row with its own outer scale now computes each input once and packs two
-  consecutive values per lane.
+  consecutive values per lane. For wider `BF16` rows with a multiple of 64 elements and their own outer scale, each
+  lane packs a pair after the row maximum is known.
 
 ## [0.0.1] - 2026-12-21
 

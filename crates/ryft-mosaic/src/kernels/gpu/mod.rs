@@ -20,9 +20,10 @@
 //! barriers. Clusters replicate local arrays and synchronize with cluster barriers. One block performs ordinary global
 //! writes. For a direct tensor memory store, each block writes its own rows.
 //!
-//! Portable dot products use scalar accumulation by default. Compiler options or GPU extensions select native tensor
-//! core instructions. Exponential and reciprocal square root accept default and highest accuracy. Admission rejects
-//! explicit tolerances that the compiler cannot guarantee.
+//! Portable dot products use scalar accumulation by default. Compiler options or GPU extensions select
+//! native tensor core instructions. Exponential and reciprocal square root accept default and highest accuracy.
+//! [`Options::with_approximate_exp`] selects a hardware approximation for default-accuracy `F32` exponentials.
+//! Admission rejects explicit tolerances that the compiler cannot guarantee.
 //!
 //! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and compiler
 //! selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper calls. Use
@@ -30,15 +31,20 @@
 //! Native tensor memory operations can run in the entry region and in bounded loop bodies with a single caller. The
 //! compiler rejects them in loop predicates and conditional branches.
 //!
-//! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an `F32` scalar to a naturally
-//! aligned global `F32` scalar. Declare `total` as an in-bounds read-write parameter and access it only through
-//! whole-scalar atomic additions. Each logical program issues each addition once, including in a two-block cluster.
-//! The order of additions across programs can change floating-point rounding.
+//! For parallel reductions, `total.atomic_accumulate(value)` in the entry region adds to a whole global `F32` scalar.
+//! A tile view also accepts `tiles.atomic_accumulate(indices, values)` on `F32` and `U32` parameters, including runtime
+//! indices in bounded loops. Declare the destination as a read-write parameter and access it only through atomic
+//! additions. Each program adds each valid element once, including in a two-block cluster. Competing additions
+//! can round differently across executions.
+//!
+//! Use `tiles.reduce_sum(indices, values)` when a read-write `F32` parameter is only updated by reductions and the
+//! caller observes the sum after kernel completion. The compiler can defer additions, reorder contributions and
+//! flush subnormals to signed zero. Eligible aligned matrices use asynchronous bulk reductions.
 //!
 //! # Native Instruction Selection
 //!
-//! [`Options::with_mma`] selects [`Mma::Tmem`] for portable matrix products on Blackwell or [`Mma::Wgmma`] for
-//! compatible portable dot and scaled dot operations on Hopper. A portable scaled dot selected for WGMMA requires
+//! [`Options::with_mma`] selects [`Mma::Warp`] for smaller `BF16` products, [`Mma::Tmem`] for matrix products on
+//! Blackwell or [`Mma::Wgmma`] for compatible dot and scaled dot operations on Hopper. Scaled dot on WGMMA requires
 //! `BF16` matrices and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
 //! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
 //! In particular, packed `NVFP4` inputs require their own extension, separate from portable scaled dot operations.
@@ -53,8 +59,8 @@
 //!   | Family            | Compute Capability | Threads per Block | Requirements                      |
 //!   | ----------------- | ------------------ | ----------------- | --------------------------------- |
 //!   | WGMMA             | 9.0                | 128               | `F16`/`BF16`, `F32` accumulation  |
-//!   | `NVFP4` warp MMA  | 12.0, 12.1         | 32                | Packed `E2M1`, `E4M3` scales      |
-//!   | Tensor memory     | 10.0, 10.1, 11.0   | 128 or 192        | Two CTAs require 128 threads each |
+//!   | `NVFP4` Warp MMA  | 12.0, 12.1         | 32                | Packed `E2M1`, `E4M3` scales      |
+//!   | Tensor Memory     | 10.0, 10.1, 11.0   | 128, 192 or 448   | Depends on the product schedule   |
 //!
 //! Matrix shapes, layouts, and compiler support impose further checks documented on each operation. Family names
 //! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits compute
@@ -64,7 +70,9 @@
 //! With 128 threads all four warps compute and thread zero issues tensor memory products. A single block can use 192
 //! threads to keep the four computation warps separate from the warp issuing matrix instructions and the warp issuing
 //! asynchronous copies. Select this layout with [`Target::with_threads_per_block`]. The whole block still participates
-//! in barriers. Two-block clusters require 128 threads per block.
+//! in barriers. Two-block clusters use 128 threads per block for explicit tensor memory operations. A loop with two
+//! projections, two sums and one tile reduction can use 448 threads per block to split each product across the cluster
+//! and give the reduction its own four warps.
 //!
 //! # Asynchronous Copies
 //!
@@ -126,6 +134,12 @@
 //! padding. A single product can also consume staged rows or produce rows for a reduction or a complete tile store.
 //! Partial tiles, unproven ordered checks and dependencies between rows require ordinary lowering.
 //!
+//! Two 128-thread blocks can share two projections when a loop updates two sums and reduces a third product into a
+//! global tile. One block computes both projections and publishes their transformed rows to its peer. It can stream the
+//! third product through two reduction buffers while the peer updates both sums in tensor memory. With 448 threads per
+//! block, both blocks contribute 64 rows to each product. Each cluster owns 256 output channels. For 512 channels each
+//! cluster repeats the projections over two panels before transforming the rows.
+//!
 //! With two stages, block-scaled projections can keep their invariant matrices in shared memory and their scales
 //! in tensor memory. Each projection can use either `MXFP8` or packed `NVFP4`. The matrix warp packs the changing
 //! inputs in alternating slots. The computation warps can carry row statistics or quantize each transformed row
@@ -159,7 +173,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, DataType, Dimension, InstructionId,
+    Accuracy, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, DataType, Dimension, InstructionId,
     Operation as CoreOperation, ProgramError, Provenance, TypeError, Typed, ValueId,
 };
 use ryft_kernels::{
@@ -262,6 +276,9 @@ pub struct Target {
     /// Exact CUDA compute capability.
     compute_capability: (u32, u32),
 
+    /// PTX ISA version guaranteed by the compilation toolchain, when known.
+    ptx_version: Option<(u32, u32)>,
+
     /// Number of threads participating in every block barrier.
     threads_per_block: u32,
 
@@ -288,10 +305,22 @@ impl Target {
 
         Ok(Self {
             compute_capability: (major, minor),
+            ptx_version: None,
             threads_per_block: 32,
             blocks_per_cluster: 1,
             maximum_shared_memory_bytes: DEFAULT_SHARED_MEMORY_BYTES,
         })
+    }
+
+    /// Declares the PTX ISA version supported by both the code generator and the assembler. This declaration enables
+    /// instruction selection without changing the version emitted by the toolchain. Leave it unset if the version is
+    /// unknown.
+    ///
+    /// PTX 9.4 and newer support native global `F32` atomic addition that preserves subnormal inputs and results.
+    /// Otherwise, the compiler uses compare-and-swap to preserve the same arithmetic.
+    pub fn with_ptx_version(mut self, major: u32, minor: u32) -> Self {
+        self.ptx_version = Some((major, minor));
+        self
     }
 
     /// Sets the number of threads in each block.
@@ -350,6 +379,12 @@ impl Target {
         self.compute_capability
     }
 
+    /// Returns the declared PTX ISA version, if known.
+    #[inline]
+    pub fn ptx_version(&self) -> Option<(u32, u32)> {
+        self.ptx_version
+    }
+
     /// Returns the number of threads in each CUDA block.
     #[inline]
     pub fn threads_per_block(&self) -> u32 {
@@ -390,13 +425,20 @@ impl Target {
 /// Native matrix instructions selected for kernel products.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Mma {
+    /// Warp matrix multiplication of ordinary `BF16` matrices with default precision and explicit `F32` accumulation.
+    /// Each warp computes 16 rows and 8 columns at a time. Both the row count and the contraction must be multiples of
+    /// 16, the column count a multiple of 8 and the block a whole number of warps.
+    Warp,
+
     /// Hopper warpgroup matrix multiplication with explicit `F32` accumulation.
     Wgmma,
 
     /// Blackwell tensor memory for ordinary `F16` or `BF16` matrix multiplication with default precision and explicit
     /// `F32` accumulation. Each block computes 128 rows. The contraction must be a positive multiple of 16 below 16,384
-    /// and the output width a power of two from 32 through 512. The compiler can split the output across products. This
-    /// setting also enables [`tmem_scaled_matmul`] with its own packing and rounding requirements.
+    /// and the output width a power of two from 32 through 512. Two `BF16` projections can each produce 16 columns if
+    /// the compiler can pipeline them with a product that updates a resident sum. The compiler can split a wide output
+    /// across products or blocks. This setting also enables [`tmem_scaled_matmul`] with its own packing and rounding
+    /// requirements.
     Tmem,
 }
 
@@ -414,6 +456,9 @@ pub struct Options {
 
     /// Explicit native matrix multiplication selection, absent for the scalar baseline.
     mma: Option<Mma>,
+
+    /// Whether default-accuracy `F32` exponentials can use a hardware approximation.
+    approximate_exp: bool,
 }
 
 impl Options {
@@ -436,13 +481,23 @@ impl Options {
         self
     }
 
-    /// Selects a native matrix implementation for portable dot operations. Both [`Mma::Wgmma`] and [`Mma::Tmem`] use
-    /// native accumulation order and rounding. A tensor memory product can accumulate directly into an exclusive loop
-    /// sum. Only WGMMA supports portable scaled dot operations. Explicit [`GpuOperation`] instructions retain their
-    /// own contracts.
+    /// Selects a native matrix implementation for portable dot operations. The selected instructions use native
+    /// accumulation order and rounding. A tensor memory product can accumulate directly into an exclusive loop sum.
+    /// Only WGMMA supports portable scaled dot operations. Explicit [`GpuOperation`] instructions retain their own
+    /// contracts.
     #[inline]
     pub fn with_mma(mut self, mma: Mma) -> Self {
         self.mma = Some(mma);
+        self
+    }
+
+    /// Uses `ex2.approx.ftz.f32` on the input multiplied by `log₂(e)` for [default-accuracy](Accuracy::Default) `F32`
+    /// exponentials. Rounding the scaled input can increase error, especially at large magnitudes. The instruction
+    /// flushes subnormal inputs and results to signed zero. This option is disabled by default.
+    /// [Highest accuracy](Accuracy::Highest) and other element types retain their usual lowering.
+    #[inline]
+    pub fn with_approximate_exp(mut self, approximate_exp: bool) -> Self {
+        self.approximate_exp = approximate_exp;
         self
     }
 
@@ -464,6 +519,12 @@ impl Options {
         self.mma
     }
 
+    /// Returns whether default-accuracy `F32` exponentials use the hardware approximation.
+    #[inline]
+    pub fn approximate_exp(&self) -> bool {
+        self.approximate_exp
+    }
+
     /// Returns whether this operation uses WGMMA, either by contract or by the compiler's instruction selection.
     fn uses_wgmma<Extension: KernelExtension + Into<GpuOperation>>(
         &self,
@@ -482,7 +543,7 @@ impl Options {
 impl Default for Options {
     #[inline]
     fn default() -> Self {
-        Self { maximum_instructions: 16_384, tma: false, mma: None }
+        Self { maximum_instructions: 16_384, tma: false, mma: None, approximate_exp: false }
     }
 }
 
@@ -653,6 +714,10 @@ impl KernelCompilerConfiguration for Compiler {
             options.tma = false;
         }
 
+        if matches!(report.settings().get("approximate_exp"), Some(KernelSetting::Ignored(_))) {
+            options.approximate_exp = false;
+        }
+
         // Tensor memory products can split their output channels to fit the scratch budget.
         options.maximum_instructions = Options::default().maximum_instructions;
 
@@ -752,6 +817,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
 
         let mut uses_mma = false;
         let mut uses_tma = false;
+        let mut uses_approximate_exp = false;
         let mut overrides = Vec::new();
         let mut report = KernelCompilerReport::new(*schedule, effective).with_dense_body(kernel, |id, operation| {
             if let Some(Error::Instruction { location, source }) = failure
@@ -810,9 +876,22 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                     uses_mma = true;
                     Some(KernelSetting::Applied(match options.mma() {
                         None => "scalar dot".into(),
+                        Some(Mma::Warp) => "mma.sync".into(),
                         Some(Mma::Wgmma) => "WGMMA".into(),
                         Some(Mma::Tmem) => plan.as_ref().ok()?.product_description(id),
                     }))
+                }
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Exp(exp)))
+                    if options.approximate_exp() && exp.accuracy() == Accuracy::Default =>
+                {
+                    let output = body.instruction(id).ok()?.outputs()[0];
+                    let r#type = body.region(id.region()).ok()?.atoms()[output.index()].r#type();
+                    if !matches!(r#type.as_ref(), ArrayIrType::Array(array) if array.data_type() == DataType::F32) {
+                        return None;
+                    }
+
+                    uses_approximate_exp = true;
+                    Some(KernelSetting::Applied("ex2.approx.ftz.f32".into()))
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
                     if prefetches.is_some_and(|reads| {
@@ -897,6 +976,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
 
         if let Some(mma) = options.mma() {
             let (name, error) = match mma {
+                Mma::Warp => ("mma.sync", failure),
                 Mma::Wgmma => ("WGMMA", wgmma_failure),
                 Mma::Tmem => ("tcgen05", failure),
             };
@@ -932,6 +1012,12 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 _ => KernelSetting::Ignored("TMA".into()),
             };
             report = report.with_setting("tma", choice);
+        }
+
+        if options.approximate_exp() {
+            let name = "ex2.approx.ftz.f32".into();
+            let choice = if uses_approximate_exp { KernelSetting::Applied(name) } else { KernelSetting::Ignored(name) };
+            report = report.with_setting("approximate_exp", choice);
         }
 
         report
@@ -1025,6 +1111,10 @@ const LOWERING_SHA256: &str = sources_sha256!(
     include_str!("lowering/mod.rs"),
     include_str!("lowering/arrays.rs"),
     include_str!("lowering/dimensions.rs"),
+    include_str!("lowering/dual/mod.rs"),
+    include_str!("lowering/dual/collective/mod.rs"),
+    include_str!("lowering/dual/collective/barriers.rs"),
+    include_str!("lowering/dual/scaled.rs"),
     include_str!("lowering/epilogue.rs"),
     include_str!("lowering/memory.rs"),
     include_str!("lowering/mma.rs"),
@@ -1154,7 +1244,7 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
     }
 
     let mut effective = schedule.without_pipeline_stages().without_buffering_depth().without_persistent_workers();
-    if plan.is_ok_and(|plan| plan.specialized(target) && (maximum_groups > 0 || plan.pipeline_stages() > 0)) {
+    if plan.is_ok_and(|plan| plan.has_copy_warp(target, maximum_groups)) {
         effective = effective.with_producer_warps(NonZeroUsize::MIN);
     } else if !prefetch {
         effective = effective.without_producer_warps();
@@ -1501,6 +1591,7 @@ pub(crate) mod tests {
     fn test_target_new() {
         let target = Target::new(9, 0).unwrap();
         assert_eq!(target.compute_capability(), (9, 0));
+        assert_eq!(target.ptx_version(), None);
         assert_eq!(target.threads_per_block(), 32);
         assert_eq!(target.blocks_per_cluster(), 1);
         assert_eq!(target.maximum_shared_memory_bytes(), 48 * 1024);
@@ -1511,6 +1602,12 @@ pub(crate) mod tests {
             Err(Error::Invalid { message })
                 if message == "unsupported compute capability `8.0`, expected Hopper or Blackwell",
         ));
+    }
+
+    #[test]
+    fn test_target_with_ptx_version() {
+        let target = Target::new(10, 0).unwrap().with_ptx_version(9, 4);
+        assert_eq!(target.ptx_version(), Some((9, 4)));
     }
 
     #[test]
@@ -1591,6 +1688,11 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_options_approximate_exp() {
+        assert!(!Options::default().approximate_exp());
+    }
+
+    #[test]
     fn test_compiler_module() {
         let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
@@ -1619,12 +1721,20 @@ pub(crate) mod tests {
         assert_ne!(key, Compiler.configuration_key(&Target::new(12, 1).unwrap(), &options, &schedule).unwrap());
         assert_ne!(
             key,
+            Compiler.configuration_key(&target.clone().with_ptx_version(9, 4), &options, &schedule).unwrap(),
+        );
+        assert_ne!(
+            key,
             Compiler
                 .configuration_key(&target.clone().with_blocks_per_cluster(2).unwrap(), &options, &schedule)
                 .unwrap(),
         );
         assert_ne!(key, Compiler.configuration_key(&target, &options.clone().with_tma(true), &schedule).unwrap());
         assert_ne!(key, Compiler.configuration_key(&target, &options.clone().with_mma(Mma::Wgmma), &schedule).unwrap());
+        assert_ne!(
+            key,
+            Compiler.configuration_key(&target, &options.clone().with_approximate_exp(true), &schedule).unwrap(),
+        );
         assert_ne!(
             key,
             Compiler
@@ -1666,9 +1776,10 @@ pub(crate) mod tests {
             format!(
                 "Mosaic GPU 1; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; xla {XLA_COMMIT}; \
                  jax {JAX_COMMIT}; serde {MOSAIC_GPU_SERDE_VERSION}; resource {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; \
-                 Target {{ compute_capability: (9, 0), threads_per_block: 32, blocks_per_cluster: 1, \
-                 maximum_shared_memory_bytes: 49152 }}; Options {{ maximum_instructions: 16384, tma: false, \
-                 mma: None }}; pipeline_stages=None; copy_depth=1; producer_warps=None; maximum_scratch_bytes=None",
+                 Target {{ compute_capability: (9, 0), ptx_version: None, threads_per_block: 32, \
+                 blocks_per_cluster: 1, maximum_shared_memory_bytes: 49152 }}; Options {{ maximum_instructions: 16384, \
+                 tma: false, mma: None, approximate_exp: false }}; pipeline_stages=None; copy_depth=1; \
+                 producer_warps=None; maximum_scratch_bytes=None",
             ),
         );
     }
@@ -1691,10 +1802,10 @@ pub(crate) mod tests {
         assert_eq!(limited_key, key);
         assert_ne!(limited.tuning_key(limited_key).unwrap(), default.tuning_key(key.clone()).unwrap());
 
-        // The scalar kernel uses neither the requested pipeline nor TMA. The reports identify both as inactive.
-        let tma = options.with_tma(true);
-        let hints = Compiler.report(&kernel, &target, &tma, &schedule.without_maximum_scratch_bytes());
-        let hints_key = Compiler.code_generation_key(&target, &tma, &hints).unwrap();
+        // The scalar copy uses none of the requested optimizations.
+        let options = options.with_tma(true).with_approximate_exp(true);
+        let hints = Compiler.report(&kernel, &target, &options, &schedule.without_maximum_scratch_bytes());
+        let hints_key = Compiler.code_generation_key(&target, &options, &hints).unwrap();
         assert_eq!(hints_key, key);
         assert_eq!(hints.tuning_key(hints_key).unwrap(), default.tuning_key(key).unwrap());
     }

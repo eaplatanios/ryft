@@ -204,8 +204,8 @@ abort the trace. A failed accumulation still invalidates the result if the callb
 Each product takes two `F16` matrices or two `BF16` matrices of shapes `[M, K]` and `[K, N]`. Products can use different
 element types and values of `K`, but must produce the same `F32` shape `[M, N]`. The row count is 128 or 256, `K` is a
 positive multiple of 16 and `N` is a power of two from 32 through 256. Native lowering requires compute capability 10.0,
-10.1 or 11.0 and one block per 128 rows in the cluster. Two-block clusters require 128 threads per block. The GB10 at
-compute capability 12.1 rejects this protocol.
+10.1 or 11.0 and one block per 128 rows in the cluster. For these explicit operations a two-block cluster uses 128
+threads per block. The GB10 at compute capability 12.1 rejects this protocol.
 
 A call to `tmem_matmul` inside a loop creates a fresh accumulator each iteration. To keep one sum across iterations, use
 `KernelDefinition::trace` and pass the initialized accumulator reference to `KernelContextExtension::while_loop`. Return
@@ -303,11 +303,44 @@ The GPU compiler normally maps each parallel logical grid point to one CUDA thre
 traverses sequential grid axes within it. Threads share the work for each array result and synchronize before consuming
 one another's values.
 
+### Accumulating Into Global Tiles
+
+For an initialized `F32` or `U32` read-write parameter, use `output.tiles([ROWS, COLUMNS])` and call
+`tiles.atomic_accumulate([row, column], update)` on the resulting view. The tile indices can vary on each iteration of
+a bounded loop. The parameter must have only atomic accesses in the kernel. Different programs can update overlapping
+tiles. Each valid element receives one addition per call, and the additions to different elements of a tile can
+interleave. Use separate partial sums and a fixed reduction order when floating-point reproducibility matters.
+
+Mosaic can use an asynchronous bulk reduction when each program issues a single atomic addition to an entire `U32`
+parameter of at least 8 KiB. The grid must be parallel with one block per program. The update must occupy an aligned
+shared buffer, and the destination must support a TMA transfer with zero tile indices. The kernel cannot observe
+intermediate sums, and wrapping integer addition gives the same result in any order. Mosaic waits for completion before
+reusing the buffer. Other `atomic_accumulate` updates preserve device-scoped sequential consistency for each element.
+Mosaic can omit the fences for an `F32` update when it is the only atomic operation, the entry region executes it
+directly and the grid is fully parallel. On compute capability 9.0 or newer, set `Target::with_ptx_version(9, 4)` when
+both the compiler and the assembler support it. Mosaic can then use a native `F32` addition that preserves subnormals.
+The default uses compare-and-swap.
+
+Use `tiles.reduce_sum([row, column], update)` for an initialized `F32` parameter whose sum is only needed after the
+kernel completes. Every access to that parameter must be a reduction. The additions can occur in any order, carry no
+ordering guarantees for other addresses and may flush subnormals to signed zero. Mosaic can transfer complete, aligned
+matrices with a bulk reduction. Other tiles use relaxed element-wise additions, including at clipped edges.
+
+### Selecting Warp Matrix Products
+
+Use `Options::default().with_mma(Mma::Warp)` for an ordinary `BF16` matrix product with `F32` accumulation. Choose
+a whole number of warps per block, positive multiples of 16 for the row and contraction dimensions, and a positive
+multiple of 8 for the column count. Each warp reads its operands into registers without reserving shared packing
+buffers. A product consumed only by an adjacent addition can write the sum directly after the contraction.
+
 ### Selecting Tensor Memory for Portable Products
 
 For matrices of shapes `[128, K]` and `[K, N]`, pass `Options::default().with_mma(Mma::Tmem)` to compile a portable
-`left.dot::<f32>(right)`. Both inputs must use the same type, either `BF16` or `F16`, and the product must use default
-precision. Choose a positive multiple of 16 below 16,384 for `K` and a power of two from 32 through 512 for `N`.
+`left.dot::<f32>(right)`. Use default precision and a positive `K` below 16,384. For two `BF16` or two `F16` inputs,
+choose a multiple of 16 for `K`. The schedules below also support `F8E4M3FN` products with `K` a multiple of 32. Choose
+a power of two from 32 through 512 for `N`. Two `BF16` projections feeding the same accumulating product can each use
+`N = 16` if the compiler can pipeline them together. They share a 32-column tensor memory load. Compilation fails if the
+schedule cannot fit.
 
 The compiler fits the result and the left-hand side input into 512 tensor memory columns alongside explicit allocations.
 It can pack the input in shared memory or split the result by output channel. For example, a product with `K = N = 512`
@@ -334,6 +367,16 @@ The window must start on a multiple of eight rows and 64 columns, with extents t
 Incompatible strides, shared storage limits or other consumers can prevent this schedule. `Options::with_tma` controls
 explicit asynchronous copies independently.
 
+For a wide, zero-initialized `F32` sum of `BF16` products, the compiler can assign disjoint groups of output columns
+to different blocks. Each block repeats the projections and loads just its own columns of the update operand. If a
+projection uses the same operand, the block loads the whole tile once and reads its columns from shared memory.
+Only the block that owns the first column writes the row statistics and final counter.
+
+With two projections the compiler can keep the end of each row of the first invariant input in shared memory alongside
+the second input. This leaves more tensor memory for the sum and can reduce repeated projections. Increasing the
+pipeline depth may use that space for input tiles instead. Check the number of channel groups in `Compiler::report`
+when comparing schedules.
+
 With two stages, a block-scaled loop can also keep invariant scales in tensor memory, alternate projection buffers
 and encode rows directly for an `MXFP8` update. Use `total = total * factor + tmem_scaled_matmul(...)` to rescale an
 exclusive `F32` carry by one factor per row. The projection may use either `MXFP8` or `NVFP4`. The update must consume
@@ -341,10 +384,48 @@ both outputs of `mxfp8_quantize` exclusively. A product with changing outer fact
 factors apply to each contribution before addition. When a separate sum already limits residency to one block, the
 compiler can use spare tensor memory columns for invariant scales without narrowing any product.
 
+A block-scaled projection with 64 output columns can also feed an ordinary `F8E4M3FN` update. Clamp the transformed
+`F32` tile with `tile.maximum(-448.0).minimum(448.0) as f8e4m3fn`. Supply a separate `[64, N]` tile for the right-hand
+side input with `N` equal to 128, 256 or 512. The compiler packs the left-hand side input directly in tensor memory. The
+final store can divide the sum by one value per row and then multiply by a scalar constant before conversion to `BF16`.
+
 Use `report.require_applied("product_pipeline")?` to check that the compiler selected this schedule. The report
 identifies each product and its tensor memory columns.
 
-If several selections use the same unsigned comparison, each warp can first check bounds for all its columns.
+Two blocks can share a pair of projections when a loop accumulates two sums and sends a third product to `reduce_sum`.
+Use two stages and a parallel grid. With `BF16` inputs, each projection multiplies an invariant `[128, N]` matrix by
+the transpose of a loaded `[128, N]` tile. Element-wise operations on the projections produce two `[128, 128]` tiles.
+Multiplying each tile by its corresponding loaded input updates an `F32` sum in tensor memory. The transpose of the
+first tile times the first invariant matrix supplies the reduction.
+
+- With 128 threads per block and `N` equal to 128 or 256, one block computes both projections and the reduction.
+  Its peer retains both sums until their final stores.
+- With 448 threads per block and `N` equal to 128, 256 or 512, both blocks contribute to every product. Each owns
+  64 rows. Separate warps issue transfers, issue matrix instructions, evaluate the row expressions and stream the
+  reduction. Both sums must start at zero. For `N = 256`, the invariant operands stay in shared memory. Each block
+  keeps the quadrant shared by a projection and its update, so the update only needs to load the other 64 rows. The next
+  projection can start as soon as the first half of its input is ready. For `N = 512`, two clusters compute disjoint
+  groups of 256 output channels. Each repeats both projections over the full contracting dimension before evaluating
+  the rows.
+
+With 448 threads, the sums and reduction can also multiply pairs of `F8E4M3FN` matrices. Each projection can use `BF16`
+or `F8E4M3FN`. One projection can instead use `NVFP4` or `MXFP8` with complete rows of elements and block scales. In
+ordinary `F8E4M3FN` projections and sums the right-hand side input can also use `F8E5M2`.
+
+Supply the right-hand side inputs of the updates in their actual precision, even when they represent the same values as
+a projection input. The copy warp can stage them while the projections run. Clamp each transformed `F32` tile explicitly
+with `tile.maximum(-448.0).minimum(448.0) as f8e4m3fn`. Both blocks share the rounded bytes, including when the
+reduction reads them transposed. Each final sum can be multiplied by its own scalar `F32` constant before conversion
+to `BF16`.
+
+For `N` equal to 256 or 512, both projections can use `MXFP8` or `NVFP4` with `MXFP8` updates. Supply complete rows of
+elements and scales for each contraction axis. The row warps encode both transformed `F32` tiles and the transpose of
+the first tile. Call `mxfp8_quantize` on the transpose itself so each block of 32 values has the right scale. Each
+product must consume the elements and scales from the same encoding. The compiler packs the invariant operands once and
+reuses the changing projection buffers for the updates. In tensor memory, the projection scales occupy the released
+reduction columns and the update scales occupy the released projection columns.
+
+When an unsigned comparison guards a stored tile or several selections, each warp can check bounds for its columns.
 For example, if the largest column index is below every row's limit, the warp can use the selected values directly.
 When the bounds are inconclusive, the warp evaluates the original comparison and selections for each element.
 
@@ -364,12 +445,19 @@ accumulation. The scalar path widens each input before multiplying. Native instr
 accumulation and rounding. Scalar `U8` indices support integer conversions, addition and multiplication.
 Packed arrays and scales support only operations that preserve their bits.
 
-Reductions visit each slice in row-major order. An empty list of axes preserves the input bits. A zero-length reduction
-with a non-empty result returns the operation's identity, except that floating-point mean gives NaN, integer mean gives
-zero and log-sum-exp gives negative infinity. For `F32`, `argmax` selects the first NaN if present and otherwise the
-first maximum, treating positive and negative zero as equal. Ordinary integer subtraction wraps. Use `saturating_sub` to
-clamp the result. Exponential and reciprocal square root accept default and highest accuracy. Explicit error tolerances
-are unsupported.
+Reductions normally visit each slice in row-major order. For the minimum or maximum of a `U32` vector of 32, 64, 96,
+or 128 elements, each full warp can compute the same scalar in registers without a block-wide barrier.
+
+An empty list of axes preserves the input bits. A zero-length reduction with a non-empty result returns the operation's
+identity, except that floating-point mean gives NaN, integer mean gives zero and log-sum-exp gives negative infinity.
+For `F32`, `argmax` selects the first NaN if present and otherwise the first maximum, treating positive and negative
+zero as equal. Ordinary integer subtraction wraps. Use `saturating_sub` to clamp the result.
+
+Exponential and reciprocal square root accept default and highest accuracy. Explicit error tolerances are unsupported.
+For default-accuracy `F32` exponentials, `Options::with_approximate_exp(true)` multiplies the input by `log₂(e)` in
+`F32` and uses the hardware `ex2.approx.ftz.f32` instruction. It flushes subnormal inputs and results to signed zero.
+Rounding the scaled input can increase the error for large magnitudes. The option leaves highest accuracy, other element
+types and log-sum-exp reductions unchanged.
 
 Floating-point minimum and maximum propagate NaNs, but the result can have a different NaN payload. A bitcast after
 either operation can expose this difference. Use `select` to preserve the chosen input's bits when a predicate already

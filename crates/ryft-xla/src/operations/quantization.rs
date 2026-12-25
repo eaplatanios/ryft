@@ -631,6 +631,51 @@ mod tests {
     }
 
     #[test]
+    fn test_compile_block_quantize_nvfp4_global_scale() -> Result<(), Error> {
+        // With separate `f32` divisions, the scaled magnitude of 3.5 lies just below the halfway point. Combining the
+        // denominators gives exactly 3.5, which rounds to 4 instead of 3. In the second block, multiplying by the
+        // rounded reciprocal of six rounds the scale up instead of down.
+        let client = execution_client();
+        let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
+        let session = Session::builder().client(client).build()?;
+        let mut values = [0.0f32; 32];
+        values[..4].copy_from_slice(&[6.0, 3.5, -3.5, -6.0]);
+        values[16] = 7.125f32.next_down();
+        let input = replicated_array(&session, &mesh, DataType::F32, &[1, 2, 16], &values_to_bytes(&values));
+        let scales = [6.0f32 / 2688.0, 1.0];
+        let scale = replicated_array(&session, &mesh, DataType::F32, &[1, 2, 1], &values_to_bytes(&scales));
+        let compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
+            // The traced function cannot return errors, so it panics on the errors of the operations it stages.
+            |(input, scale)| {
+                let BlockQuantizedValue { elements, scales, .. } = input
+                    .block_quantize_with_options(
+                        16,
+                        DataType::F4E2M1FN,
+                        DataType::F8E4M3FN,
+                        BlockScaleRule::Standard,
+                        -1,
+                        Some(&scale),
+                        None,
+                    )
+                    .unwrap();
+                (elements, scales)
+            },
+            (input.r#type().into_owned(), scale.r#type().into_owned()),
+            &session,
+            CompilationOptions::new(mesh),
+        )?;
+
+        let (elements, scales) = compiled.executable().execute(&session, (input, scale))?;
+        assert_eq!(scales.copy_to_host_bytes()?, vec![126, 57]);
+        let mut codes = vec![0u8; 32];
+        codes[..4].copy_from_slice(&[7, 5, 13, 15]);
+        codes[16] = 7;
+        assert_eq!(elements.copy_to_host_bytes()?, codes);
+        Ok(())
+    }
+
+    #[test]
     fn test_compile_block_quantize_four_over_six_per_slice_matches_codec() -> Result<(), Error> {
         // The compiled four-over-six rule reproduces the bytes of the `NVFP4` checkpoint codec, like the reference
         // backend does. The first row ties with adjacent pairs but favors four with a left fold, and it has a subnormal
