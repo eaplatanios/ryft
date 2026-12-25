@@ -23,6 +23,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The CUDA guide now shows how to check compiled kernels against the interpreter and how to check the tuner's reference
   against independent results.
 - cuTile now supports `atomic_accumulate` and `reduce_sum` on tile views, including overlapping and clipped windows.
+- Added `xla::Nvfp4Quantizer` for fused block scaling, ThreeFry stochastic rounding and packing on `sm_100a`. Training
+  can pack rows and Hadamard-transformed columns directly from `bf16` and write both orientations of local weight tiles
+  in one pass.
+- Added `xla::Nvfp4Recipe` and `Nvfp4Quantizer::with_recipe`. `Nvfp4Recipe::Native` rounds the output cotangent with the
+  stochastic conversion instruction of `sm_100a`, one ThreeFry word per four elements and reciprocal scales. Its codes
+  differ from those of the portable implementation.
 
 ### Changed
 

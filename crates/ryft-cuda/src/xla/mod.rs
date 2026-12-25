@@ -64,7 +64,19 @@ use crate::{
 
 pub mod pjrt;
 
+mod cublaslt;
+mod nvfp4;
+
+#[cfg(feature = "transformer-engine")]
+mod transformer_engine;
+
+pub use nvfp4::{Nvfp4Quantizer, Nvfp4Recipe};
 pub use pjrt::{ClientExtension, DeviceExtension, FfiBufferExtension, FfiExecutionContextExtension};
+
+#[cfg(feature = "transformer-engine")]
+pub use transformer_engine::{
+    TRANSFORMER_ENGINE_RUNTIME_IDENTIFIER, TransformerEngineQuantizer, transformer_engine_runtime_provider,
+};
 
 #[cfg(feature = "cutile")]
 pub use crate::kernels::cutile::{CuTileBinding, CuTileCustomCallAdapter, CuTileSubmission};
@@ -1049,9 +1061,22 @@ impl CudaCallSite {
     /// stateless FFI execution callbacks when the plugin does not support staged GPU custom calls.
     fn register(client: &'static Client<'static>) -> Result<(), PjrtError> {
         client.register_ffi_type(CUDA_RUNTIME_TYPE_NAME, CUDA_RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
+        client.register_ffi_type(
+            cublaslt::CUBLASLT_RUNTIME_TYPE_NAME,
+            cublaslt::CUBLASLT_RUNTIME_TYPE_ID,
+            FfiTypeInformation::new(None),
+        )?;
+        client.register_ffi_handler(
+            cublaslt::SCALED_MATMUL_CUSTOM_CALL_TARGET,
+            "CUDA",
+            FfiHandler::from(cublaslt::scaled_matmul_handler as XLA_FFI_Handler),
+            FfiHandlerTraits::NONE,
+        )?;
+
         if Self::register_staged(client, CUDA_KERNEL_CUSTOM_CALL_TARGET, cuda_kernel_handler::<true>)? {
             return Ok(());
         }
+
         client.register_ffi_handler(
             CUDA_KERNEL_CUSTOM_CALL_TARGET,
             "CUDA",
@@ -1204,14 +1229,18 @@ struct CudaKernelRuntime {
 
     /// Stable allocation borrowed by native handlers through [`CUDA_RUNTIME_TYPE_ID`].
     launcher: Arc<CudaKernelLauncher>,
+
+    /// Stable allocation through which the cuBLASLt product handler loads its library on first use.
+    products: Arc<cublaslt::CublasLtRuntime>,
 }
 
 impl CudaKernelRuntime {
     /// Loads the driver with `limits` and idempotently registers the shared handler for this CUDA plugin.
     fn new(client: &'static Client<'static>, limits: CudaKernelCacheLimits) -> Result<Self, XlaError> {
         let launcher = Arc::new(client.cuda_kernel_launcher_with_cache_limits(limits)?);
+        let products = Arc::new(cublaslt::CublasLtRuntime::new(client.cuda_version()?));
         CudaCallSite::register(client)?;
-        Ok(Self { client, launcher })
+        Ok(Self { client, launcher, products })
     }
 }
 
@@ -1232,9 +1261,16 @@ impl RuntimeExtension for CudaKernelRuntime {
         let data = Arc::as_ptr(&self.launcher).cast_mut().cast();
         resources.retain(Arc::clone(&self.launcher));
 
-        // SAFETY: The invocation owns a strong reference through completion. Handlers borrow the shared launcher under
-        // `CUDA_RUNTIME_TYPE_ID` and its cache synchronizes concurrent submissions.
-        unsafe { resources.add_ffi_user_data(FfiUserData::new(CUDA_RUNTIME_TYPE_ID, data)) }
+        let products = Arc::as_ptr(&self.products).cast_mut().cast();
+        resources.retain(Arc::clone(&self.products));
+
+        // SAFETY: The invocation owns strong references through completion. Handlers borrow the shared launcher under
+        // `CUDA_RUNTIME_TYPE_ID`, whose cache synchronizes concurrent submissions, and the immutable product state
+        // under its own type ID.
+        unsafe {
+            resources.add_ffi_user_data(FfiUserData::new(CUDA_RUNTIME_TYPE_ID, data))?;
+            resources.add_ffi_user_data(FfiUserData::new(cublaslt::CUBLASLT_RUNTIME_TYPE_ID, products))
+        }
     }
 }
 
@@ -3329,7 +3365,8 @@ pub(crate) mod tests {
         let client = cpu_client(1)?;
         let session = Session::builder().client(client).build()?;
         let launcher = Arc::new(test_launcher_for_version(CudaVersion::CUDA_12_0));
-        let runtime = CudaKernelRuntime { client, launcher };
+        let products = Arc::new(cublaslt::CublasLtRuntime::new(CudaVersion::CUDA_12_0));
+        let runtime = CudaKernelRuntime { client, launcher, products };
         assert_eq!(runtime.validate(&session.mesh([])?), Ok(()));
 
         let foreign_device = Device::from_pjrt(&cpu_client(2)?.addressable_devices()?[1])?;
@@ -3358,7 +3395,8 @@ pub(crate) mod tests {
             fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), XlaError> {
                 let launcher = Arc::new(test_launcher_for_version(CudaVersion::CUDA_12_0));
                 let observer = Arc::downgrade(&launcher);
-                CudaKernelRuntime { client: self.client, launcher }.prepare(resources)?;
+                let products = Arc::new(cublaslt::CublasLtRuntime::new(CudaVersion::CUDA_12_0));
+                CudaKernelRuntime { client: self.client, launcher, products }.prepare(resources)?;
                 assert_eq!(observer.strong_count(), 1);
                 self.launcher.set(observer).unwrap();
                 Ok(())
@@ -3391,6 +3429,11 @@ pub(crate) mod tests {
         let provider_id = "ryft.test.cuda.forwarding_runtime";
         for client in [client_a, client_b] {
             client.register_ffi_type(CUDA_RUNTIME_TYPE_NAME, CUDA_RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
+            client.register_ffi_type(
+                cublaslt::CUBLASLT_RUNTIME_TYPE_NAME,
+                cublaslt::CUBLASLT_RUNTIME_TYPE_ID,
+                FfiTypeInformation::new(None),
+            )?;
             client.register_ffi_handler(
                 target,
                 "CPU",
@@ -3538,6 +3581,11 @@ pub(crate) mod tests {
         let target = "ryft.test.cuda.unaliased_read_write";
         let provider_id = "ryft.test.cuda.real_runtime";
         client.register_ffi_type(CUDA_RUNTIME_TYPE_NAME, CUDA_RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
+        client.register_ffi_type(
+            cublaslt::CUBLASLT_RUNTIME_TYPE_NAME,
+            cublaslt::CUBLASLT_RUNTIME_TYPE_ID,
+            FfiTypeInformation::new(None),
+        )?;
         client.register_ffi_handler(
             target,
             "CPU",
@@ -3546,7 +3594,8 @@ pub(crate) mod tests {
         )?;
 
         let launcher = Arc::new(test_launcher_for_version(CudaVersion::CUDA_12_0));
-        let runtime = Arc::new(CudaKernelRuntime { client, launcher });
+        let products = Arc::new(cublaslt::CublasLtRuntime::new(CudaVersion::CUDA_12_0));
+        let runtime = Arc::new(CudaKernelRuntime { client, launcher, products });
         let provider = Arc::new(ForwardingProvider { identifier: provider_id, extension: runtime });
         let session = Session::builder()
             .client(client)

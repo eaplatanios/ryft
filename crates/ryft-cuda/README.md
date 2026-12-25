@@ -31,6 +31,7 @@ or newer driver on 64-bit Linux or Windows.
 - [Launch a kernel](#introduction) from cubin, fatbin or PTX bytes with typed arguments on an existing stream.
 - [Record a CUDA graph](#direct-cuda-graphs) to replay a fixed sequence of launches with the same bindings.
 - [Gather and multiply](#two-gpu-collectives) `BF16` shards on two local devices with `collectives`.
+- [Pack NVFP4 inputs](#fused-nvfp4-quantization) for forward and backward matrix products with `xla`.
 - [Compile a portable kernel](#cutile-compilation) into a cubin and its argument bindings with `cutile`.
 - [Embed an artifact in XLA](#xla-integration) with `xla` to run it as part of a Ryft program.
 
@@ -348,6 +349,61 @@ The handler validates and caches each call site's metadata, image and digest at 
 staged GPU custom calls. Otherwise it validates them on each invocation. Each execution keeps its launcher alive through
 completion. The session waits on its execution fences before teardown. Inspect `Error::take_cleanup_errors()` for
 destructor failures.
+
+### Fused NVFP4 Quantization
+
+On `sm_100a`, [`Nvfp4Quantizer`][nvfp4] computes block scales, draws ThreeFry samples for stochastic rounding and packs
+pairs of elements in one launch after reducing the global maximum. Compile the [CUDA source][nvfp4-source] (also
+available as `Nvfp4Quantizer::SOURCE`) without fast math. Enable the `cuda` and `xla` features of `ryft` and use the
+resulting PTX with the trusted runtime provider above. Recompile the image when updating the source so it includes every
+entry point.
+
+```sh
+nvcc -std=c++17 --ptx -arch=sm_100a nvfp4.cu -o nvfp4.ptx
+```
+
+```rust
+use ryft::cuda::xla::Nvfp4Quantizer;
+use ryft::xla::Session;
+use ryft::{ArrayType, BlockScaledDotConfiguration, DotDimensionNumbers, ProjectedContext, block_scaled_dot};
+
+let ptx = std::fs::read("nvfp4.ptx")?;
+let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
+let options = BlockScaledDotConfiguration::nvfp4_training(dimensions)
+    .with_quantizer(Nvfp4Quantizer::new(ptx));
+let projection = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(options)?;
+assert!(projection.configuration().stochastic_gradient_rounding());
+```
+
+When differentiating this projection, the quantizer reads each `bf16` activation matrix twice. The first pass reduces
+the maxima of the original rows and the Hadamard-transformed columns together. The second recomputes the transform in
+registers and packs both matrices, with the contracting dimension last for each product. The pullback retains only the
+packed transformed activations and their scales. The same two passes prepare the output cotangent, with a separate
+rounding draw for each orientation.
+
+The quantizer reproduces the codes, scales and draws of the portable implementation. To round the output cotangent
+faster, select [`Nvfp4Recipe::Native`][nvfp4] with `Nvfp4Quantizer::with_recipe`. It rounds four elements with one
+ThreeFry word and the stochastic conversion instruction of `sm_100a`, and multiplies by reciprocal scales. The codes
+differ from the portable ones, while the block scales, the forward product and replay from the same state do not change.
+Record the recipe with the run and keep it when restarting from a checkpoint. The quantizer returns an error when it
+cannot round with the selected recipe.
+
+The local weight encoder writes both orientations of each square tile and keeps a single scale per tile. With
+`block_scaled_dot_with_gathered_rhs`, devices agree on the global maximum before packing their local tiles. They gather
+just one orientation and transpose it locally for the input gradient.
+
+Use finite inputs and positive finite global scales. The kernels accept complete local matrices whose dimensions are
+multiples of 16. Other geometries, formats and random algorithms can use the portable composition.
+
+For repeatable gradients across recompilations, keep the device order, sharding, inputs and rounding keys fixed. Set the
+following XLA flags before initializing PJRT. The first two request deterministic GPU operations. The third preserves
+intermediate rounding through `bf16`. The last disables command buffers for the CUDA runtime provider. These settings do
+not guarantee bitwise agreement across GPU or compiler versions.
+
+```sh
+export XLA_FLAGS="--xla_gpu_deterministic_ops=true --xla_gpu_exclude_nondeterministic_ops=true \
+--xla_allow_excess_precision=false --xla_gpu_enable_command_buffer="
+```
 
 ## cuTile Compilation
 
@@ -754,6 +810,8 @@ RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [guide]: https://platanios.ai/ryft/
 [guide-cuda]: https://platanios.ai/ryft/kernels/cuda.html
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
+[nvfp4]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.rs
+[nvfp4-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.cu
 [capture]: https://docs.rs/ryft-cuda/latest/ryft_cuda/struct.CudaKernelGraph.html#method.capture
 [compatibility]: https://docs.nvidia.com/cuda/archive/13.0.0/blackwell-compatibility-guide/index.html
 [cutile-ir]: https://crates.io/crates/cutile-ir
