@@ -163,6 +163,9 @@ struct CublasLt {
     /// `cuCtxPopCurrent`.
     context_pop_current: unsafe extern "C" fn(*mut *mut CUctx_st) -> i32,
 
+    /// `cuStreamGetCtx`.
+    stream_get_context: unsafe extern "C" fn(*mut CUstream_st, *mut *mut CUctx_st) -> i32,
+
     /// Creates a handle in the current CUDA context.
     create: unsafe extern "C" fn(*mut *mut CublasLtContext) -> i32,
 
@@ -265,6 +268,7 @@ impl CublasLt {
             context_get_current: symbol!(driver, "cuCtxGetCurrent"),
             context_push_current: symbol!(driver, "cuCtxPushCurrent_v2"),
             context_pop_current: symbol!(driver, "cuCtxPopCurrent_v2"),
+            stream_get_context: symbol!(driver, "cuStreamGetCtx"),
             _driver: driver,
             create: symbol!("cublasLtCreate"),
             destroy: symbol!("cublasLtDestroy"),
@@ -335,8 +339,9 @@ impl CublasLtRuntime {
     }
 
     /// Returns the library handle of the CUDA context that is current on the calling thread, creating it on the
-    /// first call for that context.
-    fn handle(&self) -> Result<Arc<Mutex<Handle>>, FfiError> {
+    /// first call for that context. `stream` is the live stream of the invocation, which must belong to that
+    /// context.
+    fn handle(&self, stream: *mut CUstream_st) -> Result<Arc<Mutex<Handle>>, FfiError> {
         let api = self.api()?;
         let mut context = ptr::null_mut();
 
@@ -346,10 +351,21 @@ impl CublasLtRuntime {
             return Err(FfiError::failed_precondition("cuBLASLt product requires a current CUDA context"));
         }
 
+        let mut stream_context = ptr::null_mut();
+
+        // SAFETY: The stream of the invocation is live and the output slot is valid.
+        let status = unsafe { (api.stream_get_context)(stream, &mut stream_context) };
+        if status != 0 || stream_context != context {
+            return Err(FfiError::failed_precondition(
+                "cuBLASLt product requires a stream of the current CUDA context",
+            ));
+        }
+
         let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(handle) = handles.get(&(context as usize)) {
             return Ok(Arc::clone(handle));
         }
+
         let mut handle = ptr::null_mut();
 
         // SAFETY: The output slot is live and the context of the handle is current.
@@ -482,9 +498,9 @@ pub(super) fn is_whole_device_array(ty: &ArrayType) -> bool {
 /// in `f32`, multiplies by both global scales and writes the result at `data_type`. The rounding equals that of
 /// an `f32` result that is scaled and then converted.
 ///
-/// Returns `Ok(None)` when cuBLASLt cannot compute the contraction, which requires unsharded or replicated device
-/// arrays, `f4e2m1fn` elements with one `f8e4m3fn` scale per 16 contracted elements, a contracted extent that is a
-/// multiple of 64, scalar `f32` global scales, accumulation in `f32` and a `bf16` or `f32` result.
+/// Returns `Ok(None)` for a contraction that this call does not accept. It requires unsharded or replicated device
+/// arrays that are not empty, `f4e2m1fn` elements with one `f8e4m3fn` scale per 16 contracted elements, a contracted
+/// extent that is a multiple of 64, scalar `f32` global scales, accumulation in `f32` and a `bf16` or `f32` result.
 pub(super) fn scaled_matmul(
     lhs: &BlockQuantizedValue<Tracer>,
     rhs: &BlockQuantizedValue<Tracer>,
@@ -518,7 +534,9 @@ pub(super) fn scaled_matmul(
                 .as_ref()
                 .is_some_and(|scale| scale.r#type().rank() == 0 && scale.r#type().data_type() == DataType::F32)
     };
-    if k != rhs_k || k == 0 || !k.is_multiple_of(TILE_COLUMNS) || !quantized(lhs, m) || !quantized(rhs, n) {
+
+    let empty = m == 0 || n == 0 || k == 0;
+    if k != rhs_k || empty || !k.is_multiple_of(TILE_COLUMNS) || !quantized(lhs, m) || !quantized(rhs, n) {
         return Ok(None);
     }
 
@@ -603,7 +621,7 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     }
 
     // The invocation's CUDA context is current. Holding its handle serializes the products of the context.
-    let shared = runtime.handle()?;
+    let shared = runtime.handle(stream)?;
     let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
     let handle = guard.0;
     let mut product =
@@ -819,6 +837,8 @@ mod tests {
             ArrayType::new_static(DataType::F8E4M3FN, [1, 256, 4]),
             ArrayType::new_static(DataType::F4E2M1FN, [1, 130, 32]),
             ArrayType::new_static(DataType::F8E4M3FN, [1, 130, 2]),
+            ArrayType::new_static(DataType::F4E2M1FN, [1, 0, 64]),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 0, 4]),
             ArrayType::scalar(DataType::F32),
             ArrayType::scalar(DataType::BF16),
         ];
@@ -826,8 +846,18 @@ mod tests {
             |_, _, arguments| {
                 let arguments = arguments.project_parameters::<ArrayType>()?;
                 let function = composite(|arguments: Vec<Tracer>| {
-                    let [lhs, lhs_scales, rhs, rhs_scales, narrow, narrow_scales, scale, wide_scale]: [Tracer; 8] =
-                        arguments.try_into().unwrap();
+                    let [
+                        lhs,
+                        lhs_scales,
+                        rhs,
+                        rhs_scales,
+                        narrow,
+                        narrow_scales,
+                        empty,
+                        empty_scales,
+                        scale,
+                        wide_scale,
+                    ]: [Tracer; 10] = arguments.try_into().unwrap();
                     let quantized = |elements: &Tracer, scales: &Tracer, scale: &Tracer| {
                         BlockQuantizedValue::new(elements.clone(), scales.clone()).with_global_scale(scale.clone())
                     };
@@ -840,6 +870,7 @@ mod tests {
                     // cuBLASLt serves contractions of whole rows whose extent is a multiple of 64.
                     let narrow = quantized(&narrow, &narrow_scales, &scale);
                     assert!(product(&narrow, &narrow)?.is_none());
+                    assert!(product(&quantized(&empty, &empty_scales, &scale), &rhs)?.is_none());
                     let other = DotDimensionNumbers::new(vec![1], vec![1], vec![0], vec![0]);
                     assert!(scaled_matmul(&lhs, &rhs, &other, DataType::F32, DataType::BF16)?.is_none());
                     assert!(scaled_matmul(&lhs, &rhs, &dimensions, DataType::BF16, DataType::BF16)?.is_none());

@@ -336,28 +336,28 @@ pub enum Artifact {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InstructionCounts {
     /// Matrix products that accumulate in tensor memory (`tcgen05.mma`).
-    pub tensor_memory_products: usize,
+    tensor_memory_products: usize,
 
     /// Matrix products of warp groups (`wgmma.mma_async`).
-    pub warp_group_products: usize,
+    warp_group_products: usize,
 
     /// Matrix products of single warps (`mma.sync`).
-    pub warp_products: usize,
+    warp_products: usize,
 
     /// Copies from global to shared memory that do not block the thread (`cp.async`).
-    pub asynchronous_copies: usize,
+    asynchronous_copies: usize,
 
     /// Loads of two or four elements from global memory.
-    pub vector_global_loads: usize,
+    vector_global_loads: usize,
 
     /// Loads of one element from global memory.
-    pub scalar_global_loads: usize,
+    scalar_global_loads: usize,
 
     /// Stores of two or four elements to global memory.
-    pub vector_global_stores: usize,
+    vector_global_stores: usize,
 
     /// Stores of one element to global memory.
-    pub scalar_global_stores: usize,
+    scalar_global_stores: usize,
 }
 
 impl InstructionCounts {
@@ -390,6 +390,54 @@ impl InstructionCounts {
         }
 
         counts
+    }
+
+    /// Returns the number of matrix products that accumulate in tensor memory (`tcgen05.mma`).
+    #[inline]
+    pub fn tensor_memory_products(&self) -> usize {
+        self.tensor_memory_products
+    }
+
+    /// Returns the number of matrix products of warp groups (`wgmma.mma_async`).
+    #[inline]
+    pub fn warp_group_products(&self) -> usize {
+        self.warp_group_products
+    }
+
+    /// Returns the number of matrix products of single warps (`mma.sync`).
+    #[inline]
+    pub fn warp_products(&self) -> usize {
+        self.warp_products
+    }
+
+    /// Returns the number of copies from global to shared memory that do not block the thread (`cp.async`).
+    #[inline]
+    pub fn asynchronous_copies(&self) -> usize {
+        self.asynchronous_copies
+    }
+
+    /// Returns the number of loads of two or four elements from global memory.
+    #[inline]
+    pub fn vector_global_loads(&self) -> usize {
+        self.vector_global_loads
+    }
+
+    /// Returns the number of loads of one element from global memory.
+    #[inline]
+    pub fn scalar_global_loads(&self) -> usize {
+        self.scalar_global_loads
+    }
+
+    /// Returns the number of stores of two or four elements to global memory.
+    #[inline]
+    pub fn vector_global_stores(&self) -> usize {
+        self.vector_global_stores
+    }
+
+    /// Returns the number of stores of one element to global memory.
+    #[inline]
+    pub fn scalar_global_stores(&self) -> usize {
+        self.scalar_global_stores
     }
 }
 
@@ -653,7 +701,7 @@ pub(crate) mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_compiled_kernel_instruction_counts() {
-        assert_eq!(output().instruction_counts().unwrap().tensor_memory_products, 2);
+        assert_eq!(output().instruction_counts().unwrap().tensor_memory_products(), 2);
     }
 
     #[test]

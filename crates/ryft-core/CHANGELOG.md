@@ -45,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Nvfp4ScaleSelection::Six` to skip the comparison with four. With `Nvfp4GlobalScaling::PerGroup`, pass each group's
   largest magnitude to `BlockQuantize` or `BlockScaledDot::call` to round its encoder and scale independently.
   The portable recipe requires `f64` division to match the checkpoint codec's rounding of `f32` scale factors.
+- Added `parallel_block_scaled_dot` for row-sharded `NVFP4` weights. Each device packs complete tiles with a shared
+  maximum before gathering their elements and scales. The backward pass sums and scatters weight gradients at the
+  precision of the original weight cotangents.
+- Added `BlockScaledDotConfiguration::with_quantizer` for specializing block scaling, stochastic rounding
+  and packing. A quantizer can prepare the forward and backward orientations together using the same
+  `BlockScaledDotConfiguration::apply_hadamard_transform` and `BlockScaleFormat::current_scale` as the
+  portable implementation. `BlockQuantizer::scaled_dot` lets it also contract the quantized operands of the
+  forward product and of both gradients.
 
 ### Changed
 
@@ -57,6 +65,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the selected elements, and partial writes copy the root once. Dense slices copy contiguous ranges in bulk. Whole
   slices and complete replacements share storage when their types match.
 - Use `BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice)` for the original four-over-six rule.
+- With `BlockScaledDotResidualPolicy::Inputs`, tiled block-scaled products reuse the quantized right input for
+  the input gradient and retain one scale per tile.
+- `BlockQuantize` now packs pairs of `NVFP4` elements directly for batched `f32` matrices with an even number
+  of unsharded columns. Both nearest-even and stochastic rounding keep the same element grid.
+- With linear `f8e4m3fn` block scales, the portable `f32` recipe now uses `f64` division to preserve rounding
+  at the global and block scales. Combining both divisors could change the packed elements at a midpoint.
 
 ### Changed
 

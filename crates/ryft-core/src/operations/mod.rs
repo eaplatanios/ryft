@@ -186,10 +186,10 @@ pub use manipulation::{
     UPDATE_SLICE_OPERATION_NAME, UpdateSlice, UpdateSliceOperation,
 };
 pub use quantization::{
-    BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockScaleFormat, BlockScaleRule, BlockScaledDot,
-    BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledDotResiduals, BlockScaledGlobalScaling,
-    Nvfp4GlobalScaling, Nvfp4ScaleSelection, SCALED_DOT_OPERATION_NAME, ScaledDot, ScaledDotOperation,
-    block_scaled_dot,
+    BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat, BlockScaleRule,
+    BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotOptions, BlockScaledDotResidualPolicy,
+    BlockScaledDotResiduals, BlockScaledGlobalScaling, Nvfp4GlobalScaling, Nvfp4ScaleSelection,
+    SCALED_DOT_OPERATION_NAME, ScaledDot, ScaledDotOperation, block_scaled_dot, parallel_block_scaled_dot,
 };
 pub use random::{
     CategoricalSamplingMode, DROPOUT_OPERATION_NAME, Dropout, DropoutOperation, DynamicRngBitGenerator,

@@ -7,6 +7,9 @@
 //! input of the call. The library reports errors by throwing C++ exceptions. A small C++ guard that this crate
 //! compiles for the `transformer-engine` feature converts them to errors before they reach Rust. The products of
 //! the quantized matrices use the [cuBLASLt calls](super::cublaslt) of the CUDA kernel runtime.
+//!
+//! An exception unwinds through the Rust frames between the entry point and the guard. That is only defined when
+//! panics unwind, so this module does not compile with `panic = "abort"`.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::marker::{PhantomData, PhantomPinned};
@@ -34,6 +37,9 @@ use ryft_xla::{
 
 use crate::ffi::CUstream_st;
 use crate::xla::cublaslt::{TILE_ROWS, Tracer, is_whole_device_array, scaled_matmul, tiled_scale_count, untile_scales};
+
+#[cfg(panic = "abort")]
+compile_error!("the `transformer-engine` feature of `ryft-cuda` requires `panic = \"unwind\"`");
 
 /// Identifier of the Transformer Engine runtime, which [`transformer_engine_runtime_provider`] implements.
 /// Programs that an [`TransformerEngineQuantizer`] stages require it.
@@ -164,15 +170,15 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// Serializes the handlers of every session in the process, because the library documents no thread safety.
+static CALLS: Mutex<()> = Mutex::new(());
+
 /// Loaded entry points of a Transformer Engine library. Every entry point may throw a C++ exception, so all calls
 /// go through [`Self::guard`].
 struct TransformerEngine {
     /// Keeps the library loaded. The library registers thread-local C++ state and CUDA modules, so it stays
     /// loaded for the rest of the process.
     _library: ManuallyDrop<Library>,
-
-    /// Serializes the handlers, because the library documents no thread safety.
-    calls: Mutex<()>,
 
     /// `nvte_create_tensor`.
     create_tensor: unsafe extern "C-unwind" fn(c_int) -> *mut NvteTensor,
@@ -239,6 +245,9 @@ impl TransformerEngine {
         let library = unsafe { Library::new(path) }
             .map_err(|error| unavailable(format!("failed to load `{}`: {error}", path.display())))?;
 
+        // The initializers of the library have run, so it also stays loaded when an entry point is missing.
+        let library = ManuallyDrop::new(library);
+
         macro_rules! symbol {
             ($symbol:literal) => {
                 // SAFETY: The field types match the declarations in the headers of Transformer Engine 2.22.
@@ -262,8 +271,7 @@ impl TransformerEngine {
             transform_maxima: symbol!("nvte_hadamard_transform_amax"),
             quantize_with_transform: symbol!("nvte_quantize_with_hadamard_transform"),
             quantize: symbol!("nvte_quantize_v2"),
-            calls: Mutex::new(()),
-            _library: ManuallyDrop::new(library),
+            _library: library,
         })
     }
 
@@ -518,7 +526,7 @@ fn execute_pair(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     let maximum = output(frame, 4, FfiBufferType::F32, &[])?;
     let transformed_maximum = output(frame, 5, FfiBufferType::F32, &[])?;
 
-    let _serialized = api.calls.lock().unwrap_or_else(PoisonError::into_inner);
+    let _serialized = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut handles = Handles::new(api, 4);
     let matrix = handles.plain(matrix, DATA_TYPE_BFLOAT16, &[rows, columns])?;
     let transform = handles.plain(transform, DATA_TYPE_BFLOAT16, &[16, 16])?;
@@ -569,7 +577,7 @@ fn execute_quantize(frame: &FfiCallFrame<'_>, tiles: bool) -> Result<(), FfiErro
         None
     };
 
-    let _serialized = api.calls.lock().unwrap_or_else(PoisonError::into_inner);
+    let _serialized = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut handles = Handles::new(api, 2);
     let matrix = handles.plain(matrix, DATA_TYPE_BFLOAT16, &[rows, columns])?;
     let quantized = handles.quantized(rows, columns, elements, scales, false)?;

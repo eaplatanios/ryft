@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `hugging-face`, `object-store`, and `xla` features extend it if they are enabled as well.
 - Added the `sequences` feature, which exposes the new `ryft-sequences` crate through `ryft::sequences`. The crate
   contains tokenizers and conversation renderers for language models.
+- Added the `transformer-engine` feature, which enables the Transformer Engine quantizer of `ryft-cuda` for `NVFP4`
+  training.
 - Added the `models` feature, which exposes `ryft-models` through `ryft::models`. With `mosaic`, the `kernels_grouped`
   example shows how to select `MosaicNvfp4ExpertKernel` for grouped projections and their gradients.
 - Added the `models_mixed_precision` example, which uses a custom reverse rule to quantize only the operands of
