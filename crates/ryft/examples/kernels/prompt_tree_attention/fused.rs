@@ -108,7 +108,7 @@ fn gradients<const WIDTH: usize, const SIZE: usize, const MEMBERS: usize>(
         key_gradient += score_cotangents.dot::<f32>(query);
         value_gradient += (weights as bf16).dot::<f32>(cotangent);
         let partial = score_cotangents.transpose([1, 0]).dot::<f32>(key);
-        updates.reduce_add([query_tile, head], partial);
+        updates.reduce_sum([query_tile, head], partial);
         offset += 1u32;
     }
 

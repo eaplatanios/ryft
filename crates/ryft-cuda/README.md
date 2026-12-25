@@ -651,7 +651,7 @@ ordered with the program's other atomic additions. This supports `I32`, `U32`, `
 `BF16` on `sm_90` or newer. For `F32`, cuTile uses compare-and-swap to preserve subnormal operands and results. Large
 tiles use groups of at most 512 elements. Within a group, only elements whose comparisons failed retry.
 
-Use `reduce_add` when an `F32` read-write parameter receives only reductions, the order of additions is immaterial and
+Use `reduce_sum` when an `F32` read-write parameter receives only reductions, the order of additions is immaterial and
 subnormals may flush to zero. cuTile uses a native view reduction for complete, aligned partition tiles and masked
 pointer additions for other windows. Both operations skip elements outside the window.
 

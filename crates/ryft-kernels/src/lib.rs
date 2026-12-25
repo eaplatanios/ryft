@@ -172,11 +172,15 @@
 //! Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding value. Without `pad`,
 //! every index must select a complete tile, and an index that may not do so is checked at runtime. For a writable view,
 //! `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`] that clips the
-//! tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate on a subarray.
-//! Dynamic stores can update an initialized `inout` array but cannot establish output coverage. `output.store(value)`
-//! writes the window of the current program. Use `window_mask()` on a reference or view to identify its valid elements.
-//! The functions `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where` take explicit masks. Allocate
-//! local storage with `scratch` or `scratch_aligned`. To copy between views, write
+//! tile at the edge. Use `tiles.atomic_accumulate([index], value);` to add each valid element atomically. When the
+//! kernel only adds contributions to an `F32` parameter, use `tiles.reduce_sum([index], value);` or its alias
+//! `tiles.sum([index], value);` to allow the compiler to defer additions until kernel completion.
+//!
+//! To operate on a subarray, compose `slice`, `index` and `dynamic_index` before selecting tiles. Dynamic stores can
+//! update an initialized `inout` array but cannot establish output coverage. `output.store(value)` writes the window
+//! of the current program. Use `window_mask()` on a reference or view to identify its valid elements. The functions
+//! `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where` take explicit masks. Allocate local storage
+//! with `scratch` or `scratch_aligned`. To copy between views, write
 //! `let token = input.slice([0..2]).copy_to(buffer.slice([2..4]));` and call `token.wait();` in the same region before
 //! accessing the destination or modifying the source. The [initialization analysis](initialization) tracks the selected
 //! storage through aliases. A compiler can impose further restrictions on copies.

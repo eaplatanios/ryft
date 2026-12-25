@@ -504,6 +504,14 @@ where
                     continue;
                 }
 
+                // Tile starts are independent of the reference transforms. A scalar tile can address one element of
+                // an arbitrary view even when the view itself contains many elements.
+                if let KernelOperation::TileStore(store) = operation
+                    && (store.block_shape().contains(&0) || store.block_shape().iter().all(|&size| size == 1))
+                {
+                    continue;
+                }
+
                 // An indexed update can be scalar even when its referent is an array. Definition validation already
                 // recorded the transform path for each reference access.
                 let r#type = body.atoms()[instruction.inputs()[input].index()].r#type();
@@ -868,6 +876,7 @@ mod tests {
     use crate::authoring::{MappingExpression, ParameterWindow};
     use crate::calls::{KernelCallOperation, KernelParameter};
     use crate::grids::GridAxis;
+    use crate::indexing::TileStoreOperation;
     use crate::memory::{
         AsyncCopyOperation, MaskedAtomicAddUpdateOperation, SCRATCH_OPERATION_NAME, ScratchOperation, WaitOperation,
     };
@@ -2089,6 +2098,45 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn test_kernel_definition_interpret_interleavings_atomic_tile_store() {
+        let vector = ArrayType::new_static(DataType::I32, [3]);
+        let call = KernelCallOperation::from_windows(
+            Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
+            vec![(vector, KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray)],
+            vec![],
+        )
+        .unwrap();
+
+        let definition = |width| {
+            KernelDefinition::trace(call.clone(), |(references, _)| {
+                let context = references[0].context();
+                let start = context.lift(TestValue::Dimension(DimensionValue::constant(1)?))?;
+                let tile = context.lift(TestValue::Array(Array::vector(vec![3i32; width])?))?;
+                let store = TileStoreOperation::new(vec![width], BoundaryPolicy::Masked)?.with_atomic_add();
+                context.bind(store, vec![], &[references[0].clone(), start, tile])?;
+                Ok(())
+            })
+            .unwrap()
+        };
+
+        // A scalar tile is indivisible even when its destination has more than one element.
+        let input = Array::vector(vec![1i32, 2, 3]).unwrap();
+        let options = KernelDebugOptions::new();
+        let scalar: KernelDefinition = definition(1);
+        let executions = scalar.interpret_interleavings(vec![input.clone()], &options, 2).unwrap();
+        assert_eq!(executions.len(), 2);
+        let expected = Ok(vec![Array::vector(vec![1i32, 8, 3]).unwrap()]);
+        assert_eq!(executions[0].result(), &expected);
+        assert_eq!(executions[1].result(), &expected);
+
+        // A multi-element update could interleave with the other program between its two additions.
+        assert_eq!(
+            definition(2).interpret_interleavings(vec![input], &options, 2),
+            Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason: "non-scalar atomic updates" })),
+        );
     }
 
     #[test]

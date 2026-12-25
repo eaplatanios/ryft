@@ -108,13 +108,13 @@ error: kernel capability `load_or` takes 1 argument but received 0
 132 |     output.store(input.load_or());
     |                  ^^^^^^^^^^^^^^^
 
-error: tile views only support `load([indices])`, `store([indices], value)`, `atomic_accumulate([indices], value)` and `reduce_add([indices], value)`
+error: tile views only support `load([indices])`, `store([indices], value)`, `atomic_accumulate([indices], value)`, `reduce_sum([indices], value)` and `sum([indices], value)`
    --> tests/kernels/error_bodies.rs:141:18
     |
 141 |     output.store(tiles.window_mask());
     |                  ^^^^^^^^^^^^^^^^^^^
 
-error: tile views only support `load([indices])`, `store([indices], value)`, `atomic_accumulate([indices], value)` and `reduce_add([indices], value)`
+error: tile views only support `load([indices])`, `store([indices], value)`, `atomic_accumulate([indices], value)`, `reduce_sum([indices], value)` and `sum([indices], value)`
    --> tests/kernels/error_bodies.rs:150:17
     |
 150 |     let token = tiles.copy_to(output);

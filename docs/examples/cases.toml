@@ -1886,8 +1886,8 @@ dependencies = "triton-cuda-13"
 group = "xla-cpu"
 check = "environment-required"
 environment = """\
-  Linux with a GPU of compute capability 8.0, 10.0 or 12.1, the CUDA 13 native archive with the Triton compiler and \
-  the CUDA 13 PJRT plugin"""
+  Linux with a GPU of compute capability 8.0, 9.0, 10.0, 10.3, 11.0, 12.0 or 12.1, the CUDA 13 native archive with \
+  the Triton compiler and the CUDA 13 PJRT plugin"""
 type-check = false
 shown-in = ["kernels/triton.md"]
 

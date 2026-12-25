@@ -1035,7 +1035,7 @@ impl Function {
     }
 
     /// Adds a complete `f32` tile to a partition without reading back the previous values.
-    pub(super) fn reduce_add(&mut self, view: Value, indices: &[Value], value: Value) -> Result<(), Error> {
+    pub(super) fn reduce_sum(&mut self, view: Value, indices: &[Value], value: Value) -> Result<(), Error> {
         if self.partition_tile(view, indices)? != *self.r#type(value) || self.scalar_tile(value)?.1 != ScalarType::F32 {
             return Err(invalid("additive reductions require an f32 tile of the partition view"));
         }
@@ -3825,17 +3825,17 @@ mod tests {
     }
 
     #[test]
-    fn test_function_reduce_add() {
+    fn test_function_reduce_sum() {
         let (mut function, view, _, index, _) = views();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         assert_eq!(
-            failure(function.reduce_add(view, &[index], index)),
+            failure(function.reduce_sum(view, &[index], index)),
             "malformed Tile IR: additive reductions require an f32 tile of the partition view",
         );
 
         // The Tile IR printer omits the operands of a view reduction. Check the token chain directly.
-        function.reduce_add(view, &[index], value).unwrap();
-        function.reduce_add(view, &[index], value).unwrap();
+        function.reduce_sum(view, &[index], value).unwrap();
+        function.reduce_sum(view, &[index], value).unwrap();
         let mut entry = function.blocks.pop().unwrap();
         function.order_memory(&mut entry);
         let [start, .., first, second] = entry.operations.as_slice() else { unreachable!() };

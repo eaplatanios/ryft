@@ -535,19 +535,21 @@ fn test_tile_atomic_accumulate() {
 }
 
 #[test]
-fn test_tile_reduce_add() {
+fn test_tile_reduce_sum() {
     #[kernel(crate = "kernels_alias", grid(i = 3))]
     fn reduce(
         #[input(data_type = U32, rank = 1, block = [1], index = [i])] indices: &Array,
         #[inout(data_type = F32, rank = 1)] state: &mut Array,
     ) {
         let tiles = state.tiles([2]);
-        tiles.reduce_add([indices.load().reshape([])], ones::<f32>([2]));
+        let values = ones::<f32>([2]);
+        tiles.reduce_sum([indices.load().reshape([])], values);
+        tiles.sum([0], values);
     }
 
     let indices = Array::vector(vec![1u32, 1, 2]).unwrap();
     let state = Array::vector(vec![2.0f32, 4.0, 6.0]).unwrap();
-    assert_eq!(reduce(&indices, &state), Ok(Array::vector(vec![2.0f32, 4.0, 8.0]).unwrap()));
+    assert_eq!(reduce(&indices, &state), Ok(Array::vector(vec![5.0f32, 7.0, 8.0]).unwrap()));
 }
 
 #[test]

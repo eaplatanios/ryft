@@ -364,12 +364,12 @@ impl KernelCodeGenerator {
             ("load", 1, false) => None,
             ("store", 2, false) => Some(quote!(tile_store)),
             ("atomic_accumulate", 2, false) => Some(quote!(tile_atomic_accumulate)),
-            ("reduce_add", 2, false) => Some(quote!(tile_reduce_add)),
+            ("reduce_sum" | "sum", 2, false) => Some(quote!(tile_reduce_sum)),
             _ => {
                 return Err(syn::Error::new_spanned(
                     call,
                     "tile views only support `load([indices])`, `store([indices], value)`, \
-                     `atomic_accumulate([indices], value)` and `reduce_add([indices], value)`",
+                     `atomic_accumulate([indices], value)`, `reduce_sum([indices], value)` and `sum([indices], value)`",
                 ));
             }
         };
@@ -647,6 +647,14 @@ mod tests {
             }
             .to_string()),
         );
+        let reduction = Ok(quote! {
+            kernels::KernelContextExtension::tile_reduce_sum(
+                &__kernel_context, &output, __kernel_dst_shape, &[#indices, #one], &(#value)
+            )?
+        }
+        .to_string());
+        assert_eq!(access(parse_quote!(dst.reduce_sum([indices, 1], accumulator))), reduction);
+        assert_eq!(access(parse_quote!(dst.sum([indices, 1], accumulator))), reduction);
         assert_eq!(
             access(parse_quote!(dst.load([indices, 1]))),
             Ok(quote! {
@@ -677,7 +685,7 @@ mod tests {
         assert_eq!(
             error(parse_quote!(tiles.store([0, 0]))),
             "tile views only support `load([indices])`, `store([indices], value)`, \
-             `atomic_accumulate([indices], value)` and `reduce_add([indices], value)`",
+             `atomic_accumulate([indices], value)`, `reduce_sum([indices], value)` and `sum([indices], value)`",
         );
         assert_eq!(error(parse_quote!(tiles.load(indices))), "tile indices require an explicit array");
         assert_eq!(error(parse_quote!(tiles.load([0]))), "tile accesses through `tiles` require `2` indices");

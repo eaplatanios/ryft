@@ -39,7 +39,8 @@
 //!     from a value. A [`TileLoadOperation`](crate::TileLoadOperation) reads its whole source view and checks unmasked
 //!     window validity across it, whereas a [`TileStoreOperation`](crate::TileStoreOperation) checks liveness and
 //!     pending copy reservations across its destination view without establishing coverage because its tile position is
-//!     dynamic.
+//!     dynamic. An atomic tile store also requires the destination view to be initialized. Its updates exclude padding
+//!     in a masked parameter window.
 //!   - **Masked Accesses:** A [`MaskedLoadOperation`](crate::MaskedLoadOperation),
 //!     [`MaskedStoreOperation`](crate::MaskedStoreOperation), [`MaskedSwapOperation`](crate::MaskedSwapOperation), or
 //!     [`MaskedAtomicAddUpdateOperation`](crate::MaskedAtomicAddUpdateOperation) whose mask is statically known from
@@ -1170,7 +1171,13 @@ impl<'o> Initialization<'o> {
                 || (access.input_index() == 0
                     && self.references.swap_lowering(instruction_id) == Some(KernelSwapLowering::Store));
             let addressing = &self.addressing_by_root[&root];
-            let unmasked_read = self.check_coverage && mask.is_none() && !writes_only;
+
+            // Tile stores clip their additions to the valid part of the parameter window. Their dynamic starts still
+            // require initialization across the whole destination view.
+            let unmasked_read = self.check_coverage
+                && mask.is_none()
+                && !writes_only
+                && !matches!(instruction.operation(), KernelOperation::TileStore(_));
             let Some(axes) = selection else {
                 // A dynamic selection can touch any element of the root. Its mask cannot identify which elements are
                 // read or written, so reads require complete coverage and writes add none.
@@ -3726,6 +3733,26 @@ mod tests {
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 64),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
+        );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization_atomic_tile_store_requires_initialization() {
+        let call = call(2, 2, 1);
+        let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
+            let start = builder.add_constant(TestValue::Dimension(DimensionValue::constant(0).unwrap()));
+            let tile = builder.add_constant(contents(&call));
+            let store = TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap().with_atomic_add();
+            builder.add_instruction(store, vec![], vec![inputs[0], start, tile], None).unwrap();
+        });
+
+        let region = body.entry_region_ref();
+        assert_eq!(
+            region.validate_kernel_initialization(&call, 64),
+            Err(KernelInitializationError::UninitializedRead {
+                instruction: InstructionId::new(region.id(), 0),
+                root: ReferenceRoot::RegionInput { region: region.id(), input_index: 0 },
+            }),
         );
     }
 

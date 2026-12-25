@@ -1749,19 +1749,43 @@ where
                 self.validate_parameter_accesses(&effects, reported_name, selected_references)?;
                 self.validate_reservations(&effects, reported_name, inputs, selected_references, None, None)?;
 
-                let outputs = operation.interpret(&self.eager, &driver, inputs)?;
-
                 let destination = &selected_references[&0];
                 let axes = tile_axes(destination, inputs, tile_store.block_shape(), tile_store.boundary_policy())?;
                 if axes.iter().any(|axis| axis.size() == 0) {
                     let ArrayIrValue::Reference(destination_base) = &inputs[0] else { unreachable!() };
                     validate_live_reference(destination_base, destination)?;
+                    return Ok(vec![]);
+                }
+
+                let clipped = destination.with_transform(ArrayReferenceTransform::Slice { axes })?;
+                let ArrayIrValue::Array(tile) = &inputs[tile_store.block_shape().len() + 1] else { unreachable!() };
+                if tile_store.is_atomic() {
+                    if self.state.scheduled
+                        && clipped.r#type().referent().element_count()?.is_none_or(|count| count > 1)
+                    {
+                        return Err(ProgramError::custom(KernelSchedulingError::Unsupported {
+                            reason: "non-scalar atomic updates",
+                        }));
+                    }
+
+                    let validity = self.window_validity(&clipped)?.map(|mask| mask.elements::<bool>()).transpose()?;
+                    let mask = validity.as_deref();
+
+                    self.validate_initialized(reported_name, &clipped, mask)?;
+
+                    tile_store.store(&clipped, tile, mask)?;
+
+                    if (self.state.nan_checks || self.state.infinity_checks)
+                        && mask.is_none_or(|mask| mask.contains(&true))
+                    {
+                        self.validate_numerics(reported_name, "output", &[ArrayIrValue::Array(clipped.read()?)], mask)?;
+                    }
                 } else {
-                    let clipped = destination.with_transform(ArrayReferenceTransform::Slice { axes })?;
+                    tile_store.store(&clipped, tile, None)?;
                     self.mark_initialized(&clipped, None)?;
                 }
 
-                Ok(outputs)
+                Ok(vec![])
             }
             KernelOperation::AsyncCopy(_) => {
                 operation.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
@@ -8919,10 +8943,18 @@ mod tests {
             })),
         );
 
-        // Only the first element of this tile fits in the destination. It completes the scratch vector.
+        // Only the first element of this tile fits in the destination. An atomic addition would read the uninitialized
+        // element, whereas a replacement completes the scratch vector.
         let store = TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
         let values = TestValue::Array(Array::vector(vec![7i32, 8]).unwrap());
-        assert_eq!(context.bind(store, vec![], &[scratch.clone(), second, values]), Ok(vec![]));
+        let inputs = [scratch.clone(), second, values];
+        assert_eq!(
+            context.bind(store.clone().with_atomic_add(), vec![], &inputs),
+            Err(ProgramError::custom(KernelInterpretationError::UninitializedRead {
+                operation: TILE_STORE_OPERATION_NAME,
+            })),
+        );
+        assert_eq!(context.bind(store, vec![], &inputs), Ok(vec![]));
         assert_eq!(
             context.bind(ReferenceReadOperation::new(), vec![], &[scratch]),
             Ok(vec![TestValue::Array(Array::vector(vec![42i32, 7]).unwrap())]),

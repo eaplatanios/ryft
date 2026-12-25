@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Admit the kernel for a qualified and an unqualified CUDA target.
-    for (major, minor) in [(12, 1), (9, 0)] {
+    for (major, minor) in [(12, 1), (7, 5)] {
         let target = Target::Cuda { major, minor };
         match compiler.admit(&kernel, &target, &options, &schedule) {
             Ok(()) => println!("{major}.{minor}: admitted"),

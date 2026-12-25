@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   specialized PTX.
 - The CUDA guide now shows how to check compiled kernels against the interpreter and how to check the tuner's reference
   against independent results.
-- cuTile now supports `atomic_accumulate` and `reduce_add` on tile views, including overlapping and clipped windows.
+- cuTile now supports `atomic_accumulate` and `reduce_sum` on tile views, including overlapping and clipped windows.
 
 ### Changed
 

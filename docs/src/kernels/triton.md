@@ -41,7 +41,7 @@ entry selects neither CUDA plugin, so the program runs on any host that builds t
 ```
 
 Look for the three diagnostics after the settings. On the CPU archive the `12.1` request reaches the compiler
-availability check. The `9.0` request fails on the target. The last line lists the supported parameter types. Notice
+availability check. The `7.5` request fails on the target. The last line lists the supported parameter types. Notice
 that `F64`, used in `square_doubles`, is missing.
 
 ```text
@@ -87,11 +87,15 @@ its predicate in `scf.while` and reports any hint as `Ignored`.
 ### Targets
 
 [`Target`](../api/ryft_triton/kernels/enum.Target.html) names a CUDA compute capability or an AMD processor. Triton
-admits CUDA `8.0`, `10.0` and `12.1` and AMD `gfx90a` and `gfx942`, the combinations that Ryft's tests have qualified.
-The `9.0` line shows that a real GPU can still be rejected because Ryft has not qualified its target. The [`ryft-triton`
-README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#supported-contract) records the
-evidence for each target. Only `12.1` has executed kernels, on a DGX Spark. The AMD code objects have been compiled and
-inspected but not run.
+admits CUDA `8.0`, `9.0`, `10.0`, `10.3`, `11.0`, `12.0` and `12.1`, and AMD `gfx90a` and `gfx942`. Compute capability
+`11.0` requires CUDA 13. The `7.5` line shows that a real GPU can still be rejected because Ryft has not qualified
+its target. The [`ryft-triton`
+README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#supported-contract) records which
+targets have been tested on hardware.
+
+For matrix products that can use architecture-specific instructions, the compiler adds the accelerated feature
+suffix automatically. For example, requesting `10.3` for a 128 × 128 `BF16` product yields PTX targeting `sm_103a`.
+The device must match that exact compute capability.
 
 ### Supported Operations
 
@@ -120,8 +124,8 @@ device shows.
 
 ## Running on a GPU
 
-The second program compiles the kernel for the first CUDA device and runs it there. It needs Linux, a GPU of compute
-capability `8.0`, `10.0` or `12.1`, the CUDA 13 archive and the CUDA 13 PJRT plugin, which `triton,cuda-13` selects.
+The second program compiles the kernel for the first CUDA device and runs it there. It needs Linux, a
+[supported CUDA device](#targets), the CUDA 13 archive and the CUDA 13 PJRT plugin, which `triton,cuda-13` selects.
 For this guide it ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1), the CUDA 13 PJRT plugin and the
 CUDA 13.4 runtime libraries. It printed `parameter: f32[5]` twice, once for the samples and once for the squares, and
 then `squares: [4.0, 1.0, 9.0, 16.0, 25.0]`.

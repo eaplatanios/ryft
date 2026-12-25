@@ -5,5 +5,5 @@ layout[1]: Applied("row-major")
 pipeline_stages: Applied("3")
 warp_count: Applied("8")
 12.1: kernel compiler is unavailable: linked native archive does not include the requested Triton compiler target
-9.0: invalid Triton configuration: unqualified CUDA compute capability `9.0`
+7.5: invalid Triton configuration: unqualified CUDA compute capability `7.5`
 kernel compiler `ryft_triton::kernels` cannot implement `parameter` contract `requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays`: missing direct Triton lowering

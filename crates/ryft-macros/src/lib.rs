@@ -617,7 +617,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `tiles.load([indices])`                             | load a tile, padded at the edges if declared so       |
 ///   | `tiles.store([indices], value)`                     | store a tile clipped to the selected view             |
 ///   | `tiles.atomic_accumulate([indices], value)`         | atomically add into each valid element of a tile      |
-///   | `tiles.reduce_add([indices], value)`                | add to an `F32` sum observed at kernel completion     |
+///   | `tiles.reduce_sum([indices], value)`                | add to an `F32` sum observed at kernel completion     |
 ///   | `scratch::<T>(shape)`                               | uninitialized scratch storage aligned for `T`         |
 ///   | `scratch_aligned::<T>(shape, alignment)`            | uninitialized scratch storage aligned to `alignment`  |
 ///   | `source.copy_to(target)`, `token.wait()`            | asynchronous copy and its completion                  |
@@ -882,10 +882,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// initialized storage. Parallel programs can update overlapping tiles when all accesses to the parameter are atomic
 /// additions. The additions to different elements can interleave.
 ///
-/// To sum contributions into an `F32` parameter, `tiles.reduce_add([i], value);` permits deferring additions until
-/// kernel completion. The destination must be an `inout` array accessed only by such reductions. Each valid element
-/// receives every contribution once in an unspecified order. Additions round to nearest with ties to even and may
-/// flush subnormal inputs and results to signed zero.
+/// Use `tiles.reduce_sum([i], value);` or its alias `tiles.sum([i], value);` to add contributions to an `F32` tile.
+/// The destination must be an `inout` array accessed only by such reductions. The compiler can defer additions until
+/// kernel completion. Each valid element receives every contribution once in an unspecified order. Additions round to
+/// nearest with ties to even and may flush subnormal inputs and results to signed zero.
 ///
 /// An integer literal or a static expression such as `N` or `window * 4` becomes a constant dimension. Its bounds can
 /// let a compiler prove that the tile is complete. A `u64` literal above `i64::MAX` stays an array so a masked access
@@ -945,7 +945,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// A helper can also borrow references and views. In `update(&source, &mut destination, value)`, use
 /// `&impl KernelRead<V>` and `&mut impl KernelWrite<V>` from the [kernel namespace](#kernel-namespace) for the first
 /// two parameters and `&V` for the array value. Each borrow preserves the selected view and its access restrictions.
-/// Use `tile_load`, `tile_store`, `tile_atomic_accumulate` and `tile_reduce_add` on borrowed tile views. References
+/// Use `tile_load`, `tile_store`, `tile_atomic_accumulate` and `tile_reduce_sum` on borrowed tile views. References
 /// and copy tokens cannot be returned.
 ///
 /// To pass a fixed number of shared borrows together, use a non-empty array literal such as

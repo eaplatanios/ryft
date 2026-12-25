@@ -744,7 +744,7 @@ fn gradients<Score: ArrayElement, Scale: ArrayElement, Outer: ArrayElement, cons
         value_gradient +=
             tmem_scaled_matmul(probabilities, upstream.transpose([1, 0]), probability_scales, upstream_blocks);
         let partial = tmem_scaled_matmul(rows, source.transpose([1, 0]), row_scales, source_blocks);
-        updates.reduce_add([query_tile, head], partial);
+        updates.reduce_sum([query_tile, head], partial);
         offset += 1u32;
     }
 
@@ -836,7 +836,7 @@ fn hybrid_gradients(
         key_gradient += score_cotangents.dot::<f32>(encoded_query);
         value_gradient += probabilities.dot::<f32>(cotangent);
         let partial = score_cotangents.transpose([1, 0]).dot::<f32>(encoded_key);
-        updates.reduce_add([query_tile, head], partial);
+        updates.reduce_sum([query_tile, head], partial);
         offset += 1u32;
     }
 

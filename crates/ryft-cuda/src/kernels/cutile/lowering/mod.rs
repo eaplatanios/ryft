@@ -1538,7 +1538,7 @@ impl Lowering {
                             && let Some((view, indices)) = self.partition(operation.name(), &reference)?
                         {
                             let value = self.emit(value)?;
-                            self.function.reduce_add(view, &indices, value)?;
+                            self.function.reduce_sum(view, &indices, value)?;
                         } else {
                             let ArrayIrType::Reference(destination) = &types[0] else { unreachable!() };
                             self.validate_atomic_add(operation.name(), destination.referent().data_type())?;
@@ -7178,8 +7178,8 @@ mod tests {
             let sums = totals.tiles([2, 4]);
             let values = ones::<f32>([2, 4]);
             tiles.atomic_accumulate([0, 0], values);
-            sums.reduce_add([0, 0], values);
-            sums.reduce_add([i, 0], values);
+            sums.reduce_sum([0, 0], values);
+            sums.reduce_sum([i, 0], values);
             tiles.atomic_accumulate([i, 0], values);
         }
 

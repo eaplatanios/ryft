@@ -4,12 +4,13 @@
 //! call with dense row-major buffers. The native `mosaic_gpu_v2` handler owns compilation, resource serialization,
 //! caching and execution. [`Target`] checks the live device facts before execution.
 //!
-//! Execution admission requires a pinned CUDA platform version. The native compilation provider checks the actual PTX
-//! compiler and LLVM support before selecting their common PTX ISA. Native compilation and loading remain responsible
-//! for driver compatibility because PJRT does not expose those provider or driver versions here. The `10.1` target
-//! spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.4 runtime and
-//! PTX 9.0. The target must match the exact compute capability of every selected device. Shared memory budgets above
-//! 48 KiB require each device to report sufficient capacity through PJRT's `shared_memory_per_block_optin` attribute.
+//! The pinned CUDA platform must support the [declared PTX ISA](Target::with_ptx_version), if any. The native
+//! compilation provider checks the actual PTX compiler and LLVM support before selecting their common PTX ISA. Native
+//! compilation and loading remain responsible for driver compatibility because PJRT does not expose those provider or
+//! driver versions here. The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires
+//! the pinned CUDA 13.4 runtime and PTX 9.0. The target must match the exact compute capability of every selected
+//! device. Shared memory budgets above 48 KiB require each device to report sufficient capacity through PJRT's
+//! `shared_memory_per_block_optin` attribute.
 //!
 //! [`GpuOperation`] converts to and from the erased [`KernelExtension`](ryft_xla::KernelExtension) carrier.
 //! Stage kernels that use GPU extensions with [`call_kernel`](ryft_kernels::KernelCallContext::call_kernel) and compile
@@ -133,9 +134,27 @@ impl KernelTarget for Target {
                 message: "Mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI".to_owned(),
             });
         }
-        if !matches!(facts.platform_version(), "cuda 12090" | "cuda 13040") {
+
+        let maximum_ptx = match facts.platform_version() {
+            "cuda 12090" => (8, 8),
+            "cuda 13040" => (9, 4),
+            _ => {
+                return Err(KernelCallError::Invalid {
+                    message: "Mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`".to_owned(),
+                });
+            }
+        };
+
+        if let Some((major, minor)) = self.ptx_version()
+            && (major, minor) > maximum_ptx
+        {
             return Err(KernelCallError::Invalid {
-                message: "Mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`".to_owned(),
+                message: format!(
+                    "PTX {}.{} exceeds the version supported by `{}`",
+                    major,
+                    minor,
+                    facts.platform_version(),
+                ),
             });
         }
 
@@ -457,6 +476,18 @@ mod tests {
 
     #[test]
     fn test_target_admit_execution_ptx_version() {
+        let target = Target::new(10, 0).unwrap();
+        let legacy = execution_facts("cuda 12090", PJRT_VERSION, true, &["10.0"]);
+        target.clone().with_ptx_version(8, 8).admit_execution(&legacy).unwrap();
+
+        let native = target.with_ptx_version(9, 4);
+        native.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &["10.0"])).unwrap();
+        assert!(matches!(
+            native.admit_execution(&legacy),
+            Err(KernelCallError::Invalid { message })
+                if message == "PTX 9.4 exceeds the version supported by `cuda 12090`",
+        ));
+
         let target = Target::new(11, 0).unwrap();
         target.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &["11.0"])).unwrap();
         let execution = execution_facts("cuda 12090", PJRT_VERSION, true, &["11.0"]);
