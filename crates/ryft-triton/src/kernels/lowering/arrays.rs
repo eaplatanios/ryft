@@ -112,8 +112,9 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// On SM10x and SM11x, Triton replaces a single `F32` maximum combiner with `redux.sync.max.NaN.f32`. LLVM requires
-    /// a family or architecture-specific target for that instruction. This explicit combiner keeps the shuffle
-    /// reduction available on plain targets for both `F32` and widened `F16` inputs.
+    /// a family or architecture-specific target for that instruction, which a kernel has after one of its products
+    /// selected it. Before that, this explicit combiner keeps the shuffle reduction available on plain targets for
+    /// both `F32` and widened `F16` inputs.
     fn maximum(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -123,7 +124,7 @@ impl<'c, 't> Lowering<'c, 't> {
         use arith::FloatingPointComparisonPredicate as FloatPredicate;
 
         let location = self.location;
-        if !matches!(self.cuda_capability, Some((10 | 11, _))) {
+        if !matches!(self.cuda_capability, Some((10 | 11, _))) || self.accelerated {
             return append(block, arith::maximumf(left, right, location)?);
         }
 

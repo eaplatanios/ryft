@@ -93,6 +93,12 @@ retain their usual precision. Pass a fresh `ryft_core::RandomState` for each ste
 alongside the inputs and targets. Reuse that state when recomputing the same step. The activation scale depends on
 all valid tokens in the batch. Use the ordinary binding for causal evaluation and cached decoding.
 
+On a Blackwell GPU, [the CUDA quantizer][nvfp4] fuses block scaling,
+rounding and packing. Given the trusted PTX image, call
+`let training = training.with_quantizer(ryft::cuda::xla::Nvfp4Quantizer::new(ptx))?;` before binding.
+Use the same numerical and compilation settings for repeated training runs. A fixed key reproduces the rounding
+samples, while the order of floating-point reductions also affects the gradients.
+
 ## Decoding a Batch with Inkling 2
 
 Two documents share a batch, but only the first has a new token. Give the [decoder][decoder] one position per row. Each
@@ -246,6 +252,7 @@ loops.
 [inkling]: https://huggingface.co/thinkingmachines/Inkling-2-Mini
 [mistral]: https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
 [muse]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B
+[nvfp4]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#fused-nvfp4-quantization
 [renderers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-sequences/README.md#rendering-a-conversation
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md

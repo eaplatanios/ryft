@@ -59,7 +59,7 @@ pub trait KernelRead<V> {
 /// Exclusive access to a reference or view in a kernel helper. A function receives this handle by mutable borrow.
 /// Writes become visible to subsequent reads through the handle in program order. All functions propagate
 /// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_store`],
-/// [`Self::tile_atomic_accumulate`] or [`Self::tile_reduce_add`] for a tile view and the other
+/// [`Self::tile_atomic_accumulate`] or [`Self::tile_reduce_sum`] for a tile view and the other
 /// functions for whole references and their indexed or sliced views.
 pub trait KernelWrite<V>: KernelRead<V> {
     /// Replaces the selected array with `value`. Only elements in the full array are published.
@@ -92,7 +92,7 @@ pub trait KernelWrite<V>: KernelRead<V> {
     fn tile_atomic_accumulate(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
 
     /// Adds into an initialized `F32` parameter under the [tile reduction contract](crate::TileStoreOperation).
-    fn tile_reduce_add(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
+    fn tile_reduce_sum(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
 }
 
 /// Handle borrowed by the generated Rust call. Keep the root private so a function cannot drop its view or access
@@ -362,9 +362,9 @@ where
     }
 
     #[inline]
-    fn tile_reduce_add(&mut self, indices: &[ArrayTracer<C>], value: &ArrayTracer<C>) -> Result<(), ProgramError> {
+    fn tile_reduce_sum(&mut self, indices: &[ArrayTracer<C>], value: &ArrayTracer<C>) -> Result<(), ProgramError> {
         let (shape, indices) = self.writable_tile(indices)?;
-        self.context.tile_reduce_add(&self.view, shape, &indices, &self.array(value)?)
+        self.context.tile_reduce_sum(&self.view, shape, &indices, &self.array(value)?)
     }
 }
 

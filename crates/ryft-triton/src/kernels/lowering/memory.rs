@@ -9,9 +9,9 @@ use ryft_core::{
     ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot, RegionId, RegionRef, Typed,
 };
 use ryft_kernels::{
-    ASYNC_COPY_OPERATION_NAME, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelOperation,
-    KernelParameter, KernelParameterAccess, KernelSchedule, KernelSwapLowering, SCRATCH_OPERATION_NAME,
-    TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, VerifiedKernel,
+    ASYNC_COPY_OPERATION_NAME, BlockMapping, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelCallOperation,
+    KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule, KernelSwapLowering,
+    SCRATCH_OPERATION_NAME, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, VerifiedKernel,
 };
 use ryft_mlir::dialects::triton::tt;
 use ryft_mlir::dialects::{arith, scf};
@@ -19,7 +19,7 @@ use ryft_mlir::{Block, DetachedBlock, Size, Type, Value};
 
 use crate::kernels::Error;
 
-use super::{Lowering, MemoryOrdering, Native, PromotedWindow, Promotion, Reference, append, shape};
+use super::{AxisFacts, Lowering, MemoryOrdering, Native, PromotedWindow, Promotion, Reference, append, shape};
 
 impl<'c, 't> Lowering<'c, 't> {
     /// Proves that each allocation in the body can live entirely in a local SSA value. Charge the aligned logical
@@ -139,6 +139,10 @@ impl<'c, 't> Lowering<'c, 't> {
         mask: Option<Native<'c, 't>>,
         masked: bool,
     ) -> Result<(Native<'c, 't>, Native<'c, 't>), Error> {
+        if masked && let Some(inside) = uniform_axes(reference) {
+            return self.uniform_pointers(block, reference, &inside, mask);
+        }
+
         let (coordinates, valid) = self.validity(block, reference)?;
         let zero = self.integer(block, 0)?;
         let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
@@ -187,6 +191,136 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         Ok((pointers, mask))
+    }
+
+    /// Forms the pointers and the mask of a window that [`uniform_axes`] accepts. One scalar holds the validity of the
+    /// whole window, and the offsets of its elements are the offset of its origin plus the index ranges of its axes.
+    /// Triton derives the widths of vector loads, vector stores and asynchronous copies from pointers and masks of this
+    /// form, and from none that select an offset or a validity for each element.
+    fn uniform_pointers(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+        inside: &[bool],
+        mask: Option<Native<'c, 't>>,
+    ) -> Result<(Native<'c, 't>, Native<'c, 't>), Error> {
+        let location = self.location;
+        let zero = self.integer(block, 0)?;
+        let bytes = ArrayAddressing::element_byte_width_for_data_type(reference.data_type);
+
+        let mut valid = reference.valid;
+        let mut origin = zero;
+        let mut elements = None;
+        let mut padding = None;
+        let mut stride = 1usize;
+        for axis in (0..reference.allocation.len()).rev() {
+            let position = reference.axes.iter().position(|value| *value == axis);
+            let (coordinate, checked) = match (reference.fixed[axis], position) {
+                (Some(coordinate), _) => (coordinate, true),
+                (None, Some(position)) => (reference.starts[position], !inside[position]),
+                (None, None) => unreachable!(),
+            };
+
+            if checked {
+                if let Some(position) = position.filter(|_| reference.fixed[axis].is_none()) {
+                    let below = append(
+                        block,
+                        arith::cmpi(
+                            coordinate,
+                            reference.limits[position],
+                            arith::IntegerComparisonPredicate::SignedLessThan,
+                            location,
+                        )?,
+                    )?;
+                    valid = append(block, arith::andi(valid, below, location)?)?;
+                }
+
+                let limit = self.integer(block, reference.allocation[axis] as i64)?;
+                let non_negative = append(
+                    block,
+                    arith::cmpi(
+                        coordinate,
+                        zero,
+                        arith::IntegerComparisonPredicate::SignedGreaterThanOrEqual,
+                        location,
+                    )?,
+                )?;
+                let below = append(
+                    block,
+                    arith::cmpi(coordinate, limit, arith::IntegerComparisonPredicate::SignedLessThan, location)?,
+                )?;
+                valid = append(block, arith::andi(valid, non_negative, location)?)?;
+                valid = append(block, arith::andi(valid, below, location)?)?;
+            }
+
+            let stride_value = self.integer(block, stride as i64)?;
+            let contribution = append(block, arith::muli(coordinate, stride_value, location)?)?;
+            origin = append(block, arith::addi(origin, contribution, location)?)?;
+
+            if let Some(position) = position.filter(|position| reference.shape[*position] > 1) {
+                let indices = self.axis_indices(block, &reference.shape, position)?;
+                let extent = reference.shape[position];
+                if !extent.is_power_of_two() {
+                    let limit = self.integer(block, extent as i64)?;
+                    let limit = self.splat(block, limit, DataType::I64, &reference.shape)?;
+                    let logical = append(
+                        block,
+                        arith::cmpi(indices, limit, arith::IntegerComparisonPredicate::SignedLessThan, location)?,
+                    )?;
+                    padding = Some(match padding {
+                        Some(padding) => append(block, arith::andi(padding, logical, location)?)?,
+                        None => logical,
+                    });
+                }
+
+                let contribution = if stride == 1 {
+                    indices
+                } else {
+                    let stride_value = self.splat(block, stride_value, DataType::I64, &reference.shape)?;
+                    append(block, arith::muli(indices, stride_value, location)?)?
+                };
+
+                elements = Some(match elements {
+                    Some(elements) => append(block, arith::addi(elements, contribution, location)?)?,
+                    None => contribution,
+                });
+            }
+
+            stride = stride
+                .checked_mul(reference.allocation[axis])
+                .filter(|value| *value <= i64::MAX as usize / bytes)
+                .ok_or_else(|| Error::Unsupported {
+                    operation: "reference",
+                    reason: "allocation strides exceed signed 64-bit byte offsets".into(),
+                })?;
+        }
+
+        // An invalid window addresses the root pointer, which no lane dereferences.
+        let origin = append(block, arith::select(valid, origin, zero, location)?)?;
+        let mut offset = self.splat(block, origin, DataType::I64, &reference.shape)?;
+        if let Some(elements) = elements {
+            offset = append(block, arith::addi(offset, elements, location)?)?;
+        }
+
+        let pointer = if reference.shape.is_empty() {
+            reference.pointer
+        } else {
+            let r#type = self.context.tensor_type(
+                reference.pointer.r#type()?,
+                &self.physical(&reference.shape)?.into_iter().map(Size::Static).collect::<Vec<_>>(),
+                None,
+                location,
+            )?;
+            append(block, tt::splat(reference.pointer, r#type.as_ref(), location)?)?
+        };
+
+        let pointers = append(block, tt::addptr(pointer, offset, pointer.r#type()?, location)?)?;
+        let mut valid = self.splat(block, valid, DataType::Boolean, &reference.shape)?;
+        for mask in [padding, mask].into_iter().flatten() {
+            valid = append(block, arith::andi(valid, mask, location)?)?;
+        }
+
+        Ok((pointers, valid))
     }
 
     /// Loads the valid elements of a clipped window selected by `mask`, taking `other` everywhere else.
@@ -479,6 +613,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 reference.fixed[reference.axes.remove(axis)] = Some(coordinate);
                 reference.starts.remove(axis);
                 reference.limits.remove(axis);
+                reference.facts.remove(axis);
                 reference.shape.remove(axis);
             }
             ArrayReferenceTransform::Slice { axes } => {
@@ -494,8 +629,21 @@ impl<'c, 't> Lowering<'c, 't> {
                     let size = self.integer(block, selection.size() as i64)?;
                     let start = append(block, arith::addi(reference.starts[axis], offset, location)?)?;
                     let limit = append(block, arith::addi(start, size, location)?)?;
+
                     reference.starts[axis] = start;
                     reference.limits[axis] = append(block, arith::minsi(reference.limits[axis], limit, location)?)?;
+
+                    // The type of a slice proves that it lies inside the view that it selects from.
+                    let facts = &mut reference.facts[axis];
+                    let offset = i64::try_from(selection.start()).ok();
+
+                    facts.origin = facts.origin.zip(offset).and_then(|(origin, offset)| origin.checked_add(offset));
+                    facts.multiple = greatest_common_divisor(facts.multiple, selection.start() as u64);
+
+                    let bound =
+                        facts.origin.and_then(|origin| origin.checked_add(i64::try_from(selection.size()).ok()?));
+
+                    facts.bound = facts.bound.zip(bound).map(|(outer, inner)| outer.min(inner));
                     reference.shape[axis] = selection.size();
                 }
             }
@@ -541,7 +689,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut opened = Vec::with_capacity(promoted.len());
         for index in promoted {
             let parameter = &call.parameters()[index];
-            let reference = self.window(block, parameter, pointers[index], &coordinates, active)?;
+            let reference = self.window(block, call, parameter, pointers[index], &coordinates, active)?;
             let zero = self.zero_or_one(block, reference.data_type, &reference.shape, false)?;
             let value = match parameter.access() {
                 KernelParameterAccess::ReadWrite => self.read(block, &reference, None, zero)?,
@@ -559,6 +707,7 @@ impl<'c, 't> Lowering<'c, 't> {
     pub(super) fn window(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
+        call: &KernelCallOperation,
         parameter: &KernelParameter,
         pointer: Native<'c, 't>,
         coordinates: &[Native<'c, 't>],
@@ -571,7 +720,21 @@ impl<'c, 't> Lowering<'c, 't> {
             let extent = self.integer(block, *extent as i64)?;
             limits.push(append(block, arith::addi(*start, extent, self.location)?)?);
         }
+
         let allocation = shape(&parameter.r#type())?;
+        let complete = parameter.mapping().has_complete_tiles(call.grid(), &allocation);
+        let facts = constant_starts(parameter.mapping())
+            .into_iter()
+            .enumerate()
+            .map(|(axis, origin)| {
+                let bound = origin.and_then(|origin| origin.checked_add(i64::try_from(tile[axis]).ok()?));
+                let inside = origin
+                    .zip(bound)
+                    .is_some_and(|(origin, bound)| AxisFacts::contains(origin, tile[axis], bound, allocation[axis]));
+                AxisFacts { inside: complete || inside, multiple: origin.map_or(1, i64::unsigned_abs), origin, bound }
+            })
+            .collect();
+
         Ok(Reference {
             data_type: parameter.r#type().data_type(),
             pointer,
@@ -580,6 +743,7 @@ impl<'c, 't> Lowering<'c, 't> {
             allocation,
             starts,
             limits,
+            facts,
             shape: tile,
             valid: active,
         })
@@ -601,6 +765,91 @@ impl<'c, 't> Lowering<'c, 't> {
         let (_, valid) = self.validity(block, reference)?;
         append(block, arith::andi(valid, mask, self.location)?)
     }
+}
+
+/// Returns the starts of the windows of `mapping` that are the same constant at every grid point.
+fn constant_starts(mapping: &BlockMapping) -> Vec<Option<i64>> {
+    let program = mapping.program();
+    let mut values = program
+        .atoms()
+        .iter()
+        .map(|atom| match atom {
+            Atom::Constant(ArrayIrValue::Dimension(value)) => i64::try_from(value.extent()).ok(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    for instruction in program.instructions() {
+        let ArrayIrOperation::Dimension(operation) = instruction.operation() else { continue };
+        let inputs = instruction.inputs().iter().map(|id| values[id.index()]).collect::<Option<Vec<_>>>();
+        values[instruction.outputs()[0].index()] = match (operation, inputs.as_deref()) {
+            (DimensionOperation::Constant(operation), _) => i64::try_from(operation.value().extent()).ok(),
+            (DimensionOperation::Add(_), Some([left, right])) => left.checked_add(*right),
+            (DimensionOperation::Mul(_), Some([left, right])) => left.checked_mul(*right),
+            _ => None,
+        };
+    }
+
+    program.output_ids().iter().map(|id| values[id.index()]).collect()
+}
+
+/// Returns, for each surviving axis of `reference`, whether the window is known to lie inside its enclosing window and
+/// its allocation along that axis, if one scalar can hold the validity of the whole window. That is the case when every
+/// axis is known to lie inside, has a single element, or is cut into blocks of the extent of the window that the origin
+/// of the window is aligned to. Returns `None` for every other window, including an empty one, whose elements need a
+/// validity each.
+fn uniform_axes(reference: &Reference<'_, '_>) -> Option<Vec<bool>> {
+    reference
+        .shape
+        .iter()
+        .zip(&reference.facts)
+        .enumerate()
+        .map(|(position, (extent, facts))| {
+            let extent = u64::try_from(*extent).ok().filter(|extent| *extent > 0)?;
+            let allocation = u64::try_from(reference.allocation[reference.axes[position]]).ok()?;
+            let aligned = facts.multiple % extent == 0
+                && allocation % extent == 0
+                && facts.bound.is_some_and(|bound| u64::try_from(bound).is_ok_and(|bound| bound % extent == 0));
+            (facts.inside || extent == 1 || aligned).then_some(facts.inside)
+        })
+        .collect()
+}
+
+/// Returns the greatest common divisor of two numbers, where zero is divisible by every number.
+pub(super) fn greatest_common_divisor(mut left: u64, mut right: u64) -> u64 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left
+}
+
+/// Returns, for each atom of `region`, a number that divides its scalar value. Zero divides only a value of zero.
+/// The `known` values are those of [`known_scalars`].
+pub(super) fn known_multiples(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+    known: &[Option<i64>],
+) -> Vec<u64> {
+    let mut values = known.iter().map(|value| value.map_or(1, i64::unsigned_abs)).collect::<Vec<_>>();
+    for instruction in region.instructions() {
+        let [output] = instruction.outputs() else { continue };
+        if known[output.index()].is_some() {
+            continue;
+        }
+
+        let inputs = instruction.inputs();
+        let input = |position: usize| values[inputs[position].index()];
+        values[output.index()] = match instruction.operation() {
+            KernelOperation::Portable(ArrayIrOperation::Dimension(DimensionOperation::Mul(_))) => {
+                input(0).checked_mul(input(1)).unwrap_or(1)
+            }
+            KernelOperation::Portable(ArrayIrOperation::Dimension(
+                DimensionOperation::Add(_) | DimensionOperation::Min(_) | DimensionOperation::Max(_),
+            )) => greatest_common_divisor(input(0), input(1)),
+            _ => 1,
+        };
+    }
+
+    values
 }
 
 /// Follows scalar constants through checked tile coordinates. Unknown inputs and unsuccessful bounds checks never
@@ -705,6 +954,129 @@ fn disjoint_tile_stores(
 
         intervals.sort_unstable();
         intervals.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+    })
+}
+
+/// Returns whether `accesses`, which are all the accesses of one parameter, are a single tile store in the body of a
+/// loop of `body` that writes a different tile in every iteration. The stores of such a loop need no ordering: no two
+/// of them write the same element. The proof needs one axis along which the start of the tile is the loop counter,
+/// which a checked conversion, a clamp to a constant and a product with a constant can follow in that order. The
+/// counter must start at a known constant and grow by a positive constant in each iteration, and the product must be
+/// at least the extent of the tile. A clamped counter must select a tile outside of the destination, which stores
+/// nothing.
+fn iteration_disjoint_tile_store(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+    accesses: &[(InstructionId, ReferenceAccess)],
+    values: &[Option<i64>],
+) -> bool {
+    let [(id, _)] = accesses else { return false };
+    let Some(r#while) = body.instructions().iter().find(|instruction| {
+        matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
+            && instruction.regions().get(1) == Some(&id.region())
+    }) else {
+        return false;
+    };
+
+    let KernelOperation::Portable(ArrayIrOperation::While(operation)) = r#while.operation() else { return false };
+    let Some(bound) = operation.iteration_bound().and_then(|bound| i64::try_from(bound).ok()) else { return false };
+    let Ok(region) = body.with_id(id.region()) else { return false };
+    let instruction = &region.instructions()[id.index()];
+    let KernelOperation::TileStore(store) = instruction.operation() else { return false };
+    if store.is_atomic() || !store.transforms().is_empty() {
+        return false;
+    }
+
+    let ArrayIrType::Reference(destination) = region.atoms()[instruction.inputs()[0].index()].r#type().into_owned()
+    else {
+        return false;
+    };
+    let Some(destination) = destination.referent().static_dimensions() else { return false };
+
+    let local = known_scalars(region);
+    let definition = |id: AtomId| region.instructions().iter().find(|instruction| instruction.outputs() == [id]);
+    let constant_operand = |instruction: &Instruction<KernelOperation>| {
+        let [left, right] = instruction.inputs() else { return None };
+        match (local[left.index()], local[right.index()]) {
+            (None, Some(constant)) => Some((*left, constant)),
+            (Some(constant), None) => Some((*right, constant)),
+            _ => None,
+        }
+    };
+
+    let starts = &instruction.inputs()[1..store.base_input_count() - 1];
+    starts.iter().zip(store.block_shape()).zip(&destination).any(|((start, extent), destination)| {
+        let (Ok(extent), Ok(destination)) = (i64::try_from(*extent), i64::try_from(*destination)) else {
+            return false;
+        };
+
+        let mut value = *start;
+        let mut scale = 1i64;
+        if let Some(instruction) = definition(value)
+            && matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Dimension(DimensionOperation::Mul(_)))
+            )
+        {
+            let Some((operand, constant)) = constant_operand(instruction) else { return false };
+            (value, scale) = (operand, constant);
+        }
+
+        let mut clamp = None;
+        if let Some(instruction) = definition(value)
+            && matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Dimension(DimensionOperation::Min(_)))
+            )
+        {
+            let Some((operand, constant)) = constant_operand(instruction) else { return false };
+            (value, clamp) = (operand, Some(constant));
+        }
+
+        let mut range = 0..=i64::from(u32::MAX);
+        if let Some(instruction) = definition(value)
+            && let KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(conversion)) =
+                instruction.operation()
+        {
+            let input = instruction.inputs()[0];
+            let ArrayIrType::Array(r#type) = region.atoms()[input.index()].r#type().into_owned() else {
+                return false;
+            };
+            let Some(admitted) = conversion.input_extent_range(r#type.data_type()) else { return false };
+            let (Ok(first), Ok(last)) = (i64::try_from(*admitted.start()), i64::try_from(*admitted.end())) else {
+                return false;
+            };
+            (value, range) = (input, first.max(*range.start())..=last.min(*range.end()));
+        }
+
+        // The counter is an input of the loop body, and the body returns the counter plus a constant in its place.
+        let Some(position) = region.input_ids().iter().position(|input| *input == value) else { return false };
+        let Some(step) = definition(region.output_ids()[position])
+            .filter(|instruction| {
+                matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_)))
+                )
+            })
+            .and_then(constant_operand)
+            .filter(|(operand, step)| *operand == value && *step >= 1)
+            .map(|(_, step)| step)
+        else {
+            return false;
+        };
+
+        let Some(first) = values[r#while.inputs()[position].index()] else { return false };
+        let Some(last) = bound
+            .checked_sub(1)
+            .and_then(|steps| steps.checked_mul(step))
+            .and_then(|span| first.checked_add(span))
+        else {
+            return false;
+        };
+
+        range.contains(&first)
+            && range.contains(&last)
+            && scale >= extent
+            && clamp.is_none_or(|clamp| clamp.checked_mul(scale).is_some_and(|start| start >= destination))
     })
 }
 
@@ -872,12 +1244,10 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             !whole || [TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, ASYNC_COPY_OPERATION_NAME].contains(&name)
         });
         if partial {
+            let values = scalar_values.get_or_insert_with(|| known_scalars(body));
             if !repeats
-                && disjoint_tile_stores(
-                    body,
-                    &parameter_accesses,
-                    scalar_values.get_or_insert_with(|| known_scalars(body)),
-                )
+                && (disjoint_tile_stores(body, &parameter_accesses, values)
+                    || iteration_disjoint_tile_store(body, &parameter_accesses, values))
             {
                 continue;
             }
@@ -1212,6 +1582,7 @@ mod tests {
             fixed: vec![None],
             starts: vec![lowering.integer(&mut block, 0).unwrap()],
             limits: vec![lowering.integer(&mut block, 4).unwrap()],
+            facts: vec![AxisFacts { inside: false, multiple: 1, origin: None, bound: None }],
             shape: vec![4],
             valid: lowering.boolean(&mut block, true).unwrap(),
         };
@@ -1434,5 +1805,50 @@ mod tests {
         assert_eq!(lowered_module(&checked).matches("tt.assert").count(), 1);
         let empty = checked.batched(0, &[None, None, Some(0)], 10).unwrap();
         assert!(!lowered_module(&empty).contains("tt.assert"));
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_loop_tile_stores() {
+        /// Stores one row in each iteration, at the position of the loop counter.
+        #[kernel(crate = "ryft_kernels")]
+        fn advancing(
+            #[input(data_type = U32, rank = 0)] counts: &Array,
+            #[inout(data_type = F32, rank = 2)] values: &mut Array,
+        ) {
+            let rows = values.tiles([1, 4]);
+            let count = counts.load().reshape([]);
+            let mut visit = 0u32;
+            #[bound(3)]
+            while visit < count {
+                rows.store([visit, 0u32], full::<f32>([1, 4], 1.0));
+                visit += 1u32;
+            }
+        }
+
+        /// Stores the same row in each iteration.
+        #[kernel(crate = "ryft_kernels")]
+        fn repeating(
+            #[input(data_type = U32, rank = 0)] counts: &Array,
+            #[inout(data_type = F32, rank = 2)] values: &mut Array,
+        ) {
+            let rows = values.tiles([1, 4]);
+            let count = counts.load().reshape([]);
+            let mut visit = 0u32;
+            #[bound(3)]
+            while visit < count {
+                rows.store([0u32, 0u32], full::<f32>([1, 4], 1.0));
+                visit += 1u32;
+            }
+        }
+
+        let count = ArrayType::new_static(DataType::U32, []);
+        let values = ArrayType::new_static(DataType::F32, [3, 4]);
+
+        // No two iterations store the same row, so the stores need no barrier and Triton can pipeline the loop.
+        let advancing = advancing::definition(&count, &values).unwrap();
+        assert!(validate_memory_ordering(&advancing.verify().unwrap()).unwrap().barriers_before.is_empty());
+
+        let repeating = repeating::definition(&count, &values).unwrap();
+        assert_eq!(validate_memory_ordering(&repeating.verify().unwrap()).unwrap().barriers_before.len(), 1);
     }
 }

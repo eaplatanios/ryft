@@ -15,8 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Kernel bodies support `left.scaled_dot(right, left_scales, right_scales)` through `ryft_core::ScaledDot`. Each
   scale tile determines its own block size. The default accumulation type is `F32`.
 - Added `tiles.atomic_accumulate([indices], value)` and `KernelContextExtension::tile_atomic_accumulate` to add into
-  an initialized tile, clipping at the view and window boundaries. Use `tiles.reduce_add([indices], value)` and
-  `KernelContextExtension::tile_reduce_add` for `F32` sums observed only at kernel completion.
+  an initialized tile, clipping at the view and window boundaries. Use `tiles.reduce_sum([indices], value)` (alias
+  `tiles.sum`) or `KernelContextExtension::tile_reduce_sum` for `F32` sums observed only at kernel completion.
 
 ### Changed
 
@@ -36,7 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   valid and invalid indices.
 - Residual policies now classify a kernel launch as one producer. A rematerialized computation can recreate its known
   outputs from the inputs when the launch has only confined, deterministic reference effects.
-- Implementations of `KernelWrite` must provide `tile_atomic_accumulate` and `tile_reduce_add` for tile updates.
+- Implementations of `KernelWrite` must provide `tile_atomic_accumulate` and `tile_reduce_sum` for tile updates.
 
 ## [0.0.2] - 2026-12-21
 

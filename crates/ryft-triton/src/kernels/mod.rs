@@ -330,6 +330,69 @@ pub enum Artifact {
     Rocm(ryft_rocm::RocmKernelArtifact),
 }
 
+/// Number of PTX instructions of each kind that decides how fast a CUDA kernel moves and multiplies tiles. A kernel
+/// that multiplies matrices on Blackwell is expected to report tensor memory products, asynchronous copies in its
+/// pipelined loops, and no scalar accesses of global memory for the tiles that it loads and stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InstructionCounts {
+    /// Matrix products that accumulate in tensor memory (`tcgen05.mma`).
+    pub tensor_memory_products: usize,
+
+    /// Matrix products of warp groups (`wgmma.mma_async`).
+    pub warp_group_products: usize,
+
+    /// Matrix products of single warps (`mma.sync`).
+    pub warp_products: usize,
+
+    /// Copies from global to shared memory that do not block the thread (`cp.async`).
+    pub asynchronous_copies: usize,
+
+    /// Loads of two or four elements from global memory.
+    pub vector_global_loads: usize,
+
+    /// Loads of one element from global memory.
+    pub scalar_global_loads: usize,
+
+    /// Stores of two or four elements to global memory.
+    pub vector_global_stores: usize,
+
+    /// Stores of one element to global memory.
+    pub scalar_global_stores: usize,
+}
+
+impl InstructionCounts {
+    /// Counts the instructions among the `tokens` of a PTX module.
+    pub(crate) fn of(tokens: &[&str]) -> Self {
+        let mut counts = Self::default();
+        for token in tokens {
+            let vector = token.split('.').any(|part| matches!(part, "v2" | "v4"));
+            let counter = if token.starts_with("tcgen05.mma") {
+                &mut counts.tensor_memory_products
+            } else if token.starts_with("wgmma.mma_async") {
+                &mut counts.warp_group_products
+            } else if token.starts_with("mma.sync") {
+                &mut counts.warp_products
+            } else if token.starts_with("cp.async.ca.") || token.starts_with("cp.async.cg.") {
+                &mut counts.asynchronous_copies
+            } else if token.starts_with("ld.global") && vector {
+                &mut counts.vector_global_loads
+            } else if token.starts_with("ld.global") {
+                &mut counts.scalar_global_loads
+            } else if token.starts_with("st.global") && vector {
+                &mut counts.vector_global_stores
+            } else if token.starts_with("st.global") {
+                &mut counts.scalar_global_stores
+            } else {
+                continue;
+            };
+
+            *counter += 1;
+        }
+
+        counts
+    }
+}
+
 /// Compiled Triton kernel with one global pointer per declared kernel parameter.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel {
@@ -347,6 +410,9 @@ pub struct CompiledKernel {
 
     /// Bounded native diagnostics.
     diagnostics: String,
+
+    /// Instruction counts of a kernel compiled to PTX.
+    instructions: Option<InstructionCounts>,
 }
 
 impl CompiledKernel {
@@ -379,6 +445,13 @@ impl CompiledKernel {
     #[inline]
     pub fn diagnostics(&self) -> &str {
         &self.diagnostics
+    }
+
+    /// Returns the instruction counts of a CUDA kernel, and `None` for other targets. The counts tell whether Triton
+    /// selected tensor memory products, asynchronous copies and vector accesses for the kernel.
+    #[inline]
+    pub fn instruction_counts(&self) -> Option<InstructionCounts> {
+        self.instructions
     }
 }
 
@@ -431,6 +504,7 @@ pub(crate) mod tests {
             semantic_key,
             configuration_key: vec![1, 2],
             diagnostics: "diagnostic".into(),
+            instructions: Some(InstructionCounts { tensor_memory_products: 2, ..Default::default() }),
         }
     }
 
@@ -574,6 +648,46 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_configuration_key() {
         assert_eq!(output().configuration_key(), &[1, 2]);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_compiled_kernel_instruction_counts() {
+        assert_eq!(output().instruction_counts().unwrap().tensor_memory_products, 2);
+    }
+
+    #[test]
+    fn test_instruction_counts() {
+        let tokens = [
+            "tcgen05.mma.cta_group::1.kind::f16",
+            "tcgen05.wait::ld.sync.aligned",
+            "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16",
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+            "cp.async.cg.shared.global",
+            "cp.async.ca.shared.global",
+            "cp.async.commit_group",
+            "ld.global.v4.b32",
+            "ld.global.nc.v2.b32",
+            "ld.global.b16",
+            "st.global.v4.b32",
+            "st.global.b16",
+            "st.global.b16",
+            "ld.shared.v2.b32",
+        ];
+
+        assert_eq!(
+            InstructionCounts::of(&tokens),
+            InstructionCounts {
+                tensor_memory_products: 1,
+                warp_group_products: 1,
+                warp_products: 1,
+                asynchronous_copies: 2,
+                vector_global_loads: 2,
+                scalar_global_loads: 1,
+                vector_global_stores: 1,
+                scalar_global_stores: 2,
+            },
+        );
     }
 
     #[cfg(feature = "cuda")]

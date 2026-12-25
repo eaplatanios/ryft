@@ -33,7 +33,7 @@
 //!     [`KernelContextExtension::tile_pipeline_loop`] repeats a fixed window of copies inside a bounded loop.
 //!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`],
 //!     [`KernelContextExtension::tile_store`], [`KernelContextExtension::tile_atomic_accumulate`] and
-//!     [`KernelContextExtension::tile_reduce_add`] access tiles at dynamic offsets.
+//!     [`KernelContextExtension::tile_reduce_sum`] access tiles at dynamic offsets.
 //!     [`KernelContextExtension::async_copy`] starts a copy between references and [`KernelContextExtension::wait`]
 //!     completes it.
 //!   - [`KernelContextExtension::masked_load`], [`KernelContextExtension::masked_load_or`],
@@ -1791,7 +1791,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::tile_atomic_accumulate`] and, additionally, rejects non-`F32` destinations.
-    fn tile_reduce_add(
+    fn tile_reduce_sum(
         &self,
         destination: &impl KernelReferenceTarget<Self::Value>,
         block_shape: impl Into<Vec<usize>>,
@@ -1802,7 +1802,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         Self: Context<Constant = ArrayIrValue<Array>>,
         Self::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
     {
-        let operation = TileStoreOperation::new(block_shape.into(), BoundaryPolicy::Masked)?.with_reduce_add();
+        let operation = TileStoreOperation::new(block_shape.into(), BoundaryPolicy::Masked)?.with_reduce_sum();
         bind_tile_store(self, destination, operation, indices, value)
     }
 

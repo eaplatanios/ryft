@@ -39,12 +39,16 @@ use ryft_xla_sys::triton::{
 
 use crate::kernels::lowering::arrays::validate_dot;
 use crate::kernels::{
-    COMPILER_SCHEMA_VERSION, CompiledKernel, Error, Options, TRITON_VERSION, Target, XLA_VERSION, lowering,
-    lowering_sha256,
+    COMPILER_SCHEMA_VERSION, CompiledKernel, Error, InstructionCounts, Options, TRITON_VERSION, Target, XLA_VERSION,
+    lowering, lowering_sha256,
 };
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::kernels::Artifact;
+
+/// Notice that MLIR prints for the alignment attribute of a pointer parameter, which only Triton's analyses read.
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
+const ALIGNMENT_NOTICE: &str = "Unhandled parameter attribute 'tt.divisibility'\n";
 
 /// Linked native compiler and optional caller-owned cancellation signal.
 ///
@@ -494,6 +498,9 @@ impl KernelCompiler for Compiler {
                 Target::Rocm { architecture } => ("rocm", architecture.clone(), 64),
             };
 
+            // MLIR prints a notice for the alignment attribute of each pointer parameter. The native budget covers the
+            // notices, so that they do not displace the diagnostics of the kernel.
+            let notices = parameter_types.len() * ALIGNMENT_NOTICE.len();
             let mut native = NativeCompilation(RYFT_XLA_Triton_Compile_Args::new(
                 unsafe { module.to_c_api() },
                 unsafe { StringRef::from(platform).to_c_api() },
@@ -501,7 +508,7 @@ impl KernelCompiler for Compiler {
                 options.warp_count() as i32,
                 schedule.pipeline_stages().map_or(2, |stages| stages.get()) as i32,
                 options.maximum_artifact_bytes(),
-                options.maximum_diagnostic_bytes(),
+                options.maximum_diagnostic_bytes() + notices,
             ));
 
             if self.cancellation.load(Ordering::Acquire) {
@@ -519,7 +526,8 @@ impl KernelCompiler for Compiler {
             }
 
             let limit = options.maximum_diagnostic_bytes();
-            let diagnostics = unsafe { copy_native_bytes(native.0.diagnostics, native.0.diagnostics_size, limit)? };
+            let diagnostics =
+                unsafe { copy_native_bytes(native.0.diagnostics, native.0.diagnostics_size, limit + notices)? };
             let diagnostics = decode_diagnostics(&diagnostics, limit);
             if !success {
                 // Older bridges reject the suffix before entering LLVM. Retrying without it can abort the process
@@ -568,6 +576,7 @@ impl KernelCompiler for Compiler {
                 copy_native_bytes(native.0.artifact, native.0.artifact_size, options.maximum_artifact_bytes())?
             };
 
+            let instructions: Option<InstructionCounts>;
             let artifact = match target {
                 #[cfg(feature = "cuda")]
                 Target::Cuda { major, .. } => {
@@ -576,6 +585,7 @@ impl KernelCompiler for Compiler {
                     let (version, noftz) = cuda_ptx_version(&configuration["versions"]).unwrap();
                     let tokens = tokens(ptx)?;
                     let architecture = validate_ptx(&tokens, version, &architecture, &metadata)?;
+                    instructions = Some(InstructionCounts::of(&tokens));
                     let native = noftz && *major >= 9;
                     let limit = options.maximum_artifact_bytes();
                     let (format, bytes) = match lower_ptx_atomics(ptx, &tokens, native, ordered_atomics, limit)? {
@@ -604,13 +614,16 @@ impl KernelCompiler for Compiler {
                     )?)
                 }
                 #[cfg(feature = "rocm")]
-                Target::Rocm { architecture } => Artifact::Rocm(RocmKernelArtifact::new(
-                    bytes.into(),
-                    "ryft_kernel",
-                    architecture,
-                    metadata.argument_count,
-                    RocmKernelLaunchDimensions::new(grid, [metadata.block_dimension_x, 1, 1], shared_memory_bytes)?,
-                )?),
+                Target::Rocm { architecture } => {
+                    instructions = None;
+                    Artifact::Rocm(RocmKernelArtifact::new(
+                        bytes.into(),
+                        "ryft_kernel",
+                        architecture,
+                        metadata.argument_count,
+                        RocmKernelLaunchDimensions::new(grid, [metadata.block_dimension_x, 1, 1], shared_memory_bytes)?,
+                    )?)
+                }
                 #[cfg(not(all(feature = "cuda", feature = "rocm")))]
                 _ => return Err(target.unavailable_backend()),
             };
@@ -630,6 +643,7 @@ impl KernelCompiler for Compiler {
                 semantic_key: kernel.definition().semantic_key()?,
                 configuration_key,
                 diagnostics,
+                instructions,
             })
         };
 
@@ -732,10 +746,11 @@ fn linked_versions() -> Result<Value, Error> {
     }))
 }
 
-/// Decodes a bounded native prefix. A replacement character can take more bytes than the truncated UTF-8 sequence.
+/// Decodes a bounded native prefix without the alignment notices. A replacement character can take more bytes than the
+/// truncated UTF-8 sequence.
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
 fn decode_diagnostics(bytes: &[u8], limit: usize) -> String {
-    let mut diagnostics = String::from_utf8_lossy(bytes).into_owned();
+    let mut diagnostics = String::from_utf8_lossy(bytes).replace(ALIGNMENT_NOTICE, "");
     diagnostics.truncate(diagnostics.floor_char_boundary(limit));
     diagnostics
 }
@@ -983,7 +998,7 @@ fn validate_ptx(tokens: &[&str], version: &str, capability: &str, metadata: &Met
 
     for parameter in 0..metadata.argument_count {
         if tokens.get(index..index + 5) != Some(&[".param", ".u64", ".ptr", ".global", ".align"][..])
-            || tokens.get(index + 5) != Some(&"1")
+            || tokens.get(index + 5) != Some(&"16")
             || tokens.get(index + 6).is_none_or(|name| {
                 name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_$".contains(&byte))
             })
@@ -1135,7 +1150,7 @@ mod tests {
         .target sm_121
         .address_size 64
         .visible .entry ryft_kernel(
-            .param .u64 .ptr .global .align 1 pointer
+            .param .u64 .ptr .global .align 16 pointer
         )
         .reqntid 128, 1, 1
         { ret; }

@@ -1217,10 +1217,11 @@ tracing functions are `KernelContextExtension::tile_pipeline_loop` and, for the 
   `let tiles = totals.tiles([rows, columns]);` and call `tiles.atomic_accumulate([row, column], values);`. Each valid
   element receives a separate atomic addition. Programs may update overlapping tiles when every access to the parameter
   is an atomic addition. The order can vary, so floating-point sums can differ between runs.
-- When the kernel only sums contributions into an `F32` parameter, use `tiles.reduce_add([row, column], values);`.
-  Supply the initial sum as an `inout` array. Every access to this parameter must be a tile reduction, so the compiler
-  can defer the additions until the kernel completes. Each contribution is added once per valid element. The order
-  can vary. Additions round to nearest with ties to even and may flush subnormal inputs and results to signed zero.
+- When the kernel only sums contributions into an `F32` parameter, use `tiles.reduce_sum([row, column], values);`
+  or its alias `tiles.sum([row, column], values);`. Supply the initial sum as an `inout` array. Every access to
+  this parameter must be a tile reduction, so the compiler can defer the additions until the kernel completes. Each
+  contribution is added once per valid element. The order can vary. Additions round to nearest with ties to even and
+  may flush subnormal inputs and results to signed zero.
 - To call an operation defined by a compiler, select its operation family with `#[kernel(extension = E)]`. Replace `E`
   with a type that implements `KernelExtension`, such as `ryft::mosaic::kernels::gpu::GpuOperation`. If you name your
   kernel `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile

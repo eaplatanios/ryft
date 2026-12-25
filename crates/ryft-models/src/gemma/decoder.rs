@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use ryft_checkpoints::ArraySpecification;
 use ryft_core::{
-    Add, Array, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockScaledDot,
+    Add, Array, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockQuantizer, BlockScaledDot,
     BlockScaledDotConfiguration, CompositeCallContext, CompositeVjp, CustomRuleDefinition, DataType, Div, Domain,
     DomainTracer, DomainTracingContext, DotDimensionNumbers, Fill, GatherMode, Iota, ManualVariationAlignment, Mul,
     Parameter, ParameterPath, ParameterPathSegment, Parameterized, ProgramError, Random, RandomState, ReductionKind,
@@ -264,6 +264,25 @@ where
     C::Operation: 'static,
     DomainTracingContext<C>: StagingContext<Type = ArrayType, Constant = C::Constant, Operation = C::Operation>,
 {
+    /// Specializes block quantization for the selected feed-forward projections. The same quantizer
+    /// prepares the forward and backward inputs, with portable quantization for any unsupported inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if the specialized projection cannot be constructed.
+    pub fn with_quantizer(
+        mut self,
+        quantizer: impl 'static + BlockQuantizer<DomainTracer<C>>,
+    ) -> Result<Self, ProgramError>
+    where
+        C::Operation: From<ScaledDotOperation>,
+        DomainTracer<C>: ArrayOperations + BlockQuantize + Random + ManualVariationAlignment<ArrayType> + 'static,
+        DomainTracingContext<C>: Fill<f64, DomainTracer<C>> + Iota<DomainTracer<C>>,
+    {
+        self.projection = block_scaled_dot(self.projection.configuration().clone().with_quantizer(quantizer))?;
+        Ok(self)
+    }
+
     /// Binds the decoder weights and rounding state for one step. Supply a fresh key for each step and replica.
     /// Each projection derives its own key, so replaying the same step reproduces its stochastic rounding.
     ///
