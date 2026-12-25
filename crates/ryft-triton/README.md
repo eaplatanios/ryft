@@ -187,8 +187,9 @@ during launch and cleanup, including session teardown.
 
 ## Supported Contract
 
-`ryft-triton` supports CUDA compute capabilities `8.0`, `10.0` and `12.1` and ROCm processors `gfx90a` and `gfx942`.
-The HIP launcher can also load prebuilt `gfx908` images, but the compiler rejects that target before native lowering.
+`ryft-triton` supports CUDA compute capabilities `8.0`, `9.0`, `10.0`, `10.3`, `11.0`, `12.0` and `12.1`, and ROCm
+processors `gfx90a` and `gfx942`. Compute capability `11.0` requires the CUDA 13 archive and plugin. The HIP launcher
+can also load prebuilt `gfx908` images, but the compiler rejects that target before native lowering.
 
 The [GPU adapter checks][results] distinguish IR verification, native compilation and execution against numerical
 references. The table summarizes earlier results, including inspection of `gfx908` code objects. See [Verification and
@@ -208,7 +209,12 @@ Examples](#verification-and-examples) for the commands and their hardware requir
 and the runtime requires the pinned PJRT FFI contract.
 
 The CUDA 12 archive uses CUDA 12.9 headers and assembler 12.9.86 for PTX 8.8. The CUDA 13 archive uses CUDA 13.4 headers
-and assembler 13.0.88 or 13.4.92 for PTX 9.0.
+and assembler 13.0.88, 13.2.51 or 13.4.92 for PTX 9.0.
+
+For `BF16` and `F16` products with at least 64 rows after padding, the compiler requests accelerated instructions on
+compute capabilities `9.0`, `10.0`, `10.3` and `11.0`. The `ryft-xla-sys` archive must accept the `a` suffix so LLVM
+can lower Triton's warp group or tensor memory instructions. The resulting artifact requires an exact device
+match. For example, a product compiled for `10.3` targets `sm_103a`. Other kernels retain the plain target.
 
 With assembler 13.4.92 and compute capability 9.0 or newer, strict `F32` atomic additions use PTX 9.4 to preserve
 subnormal operands and results. Put that version of `ptxas` on `PATH` when compiling. Ryft assembles just those kernels
@@ -264,8 +270,10 @@ Masked loads and stores intersect the explicit mask with the valid part of the w
 clamping. Tile coordinates are checked separately. For example, an `inout` row of six elements can receive two tile
 stores of width four. The second store writes only its first two lanes.
 
-Repeated replacement stores require a fully parallel grid and provably disjoint intervals along a common axis of one
-view. They must use identical dynamic bindings and be the only accesses to that mutable parameter.
+One program can read and replace tiles of the same window, including inside a bounded loop. Different threads can
+own the same element at successive accesses. Triton inserts workgroup barriers between potentially dependent accesses,
+including across loop iterations. Direct stores to disjoint intervals along one axis of a common view need no barrier
+when the grid is parallel and the parameter has no other accesses.
 
 For overlapping tiles, `atomic_accumulate` adds each valid element once. Triton supports whole, masked and tiled atomic
 additions to `F32`, `I32` and `U32` parameters. For `F32`, Triton preserves subnormal operands and results with a native
@@ -274,7 +282,7 @@ only its own failed comparisons. Successive additions use workgroup barriers to 
 including across loop iterations. These barriers require a native archive with TritonGPU support. A runtime dimension
 check must have no path to a subsequent barrier.
 
-Use `reduce_add` when an `F32` read-write parameter receives only reductions, the order of additions is immaterial and
+Use `reduce_sum` when an `F32` read-write parameter receives only reductions, the order of additions is immaterial and
 subnormals may flush to zero. Triton uses native relaxed additions without workgroup barriers.
 
 The [CUDA XLA adapter][cuda-adapter] supports the read-write aliases that these updates require. Triton can also compile
@@ -288,11 +296,10 @@ preserves the source window's offsets and strides. The hardware may execute the 
 Scratch alignment is limited to 16 bytes. The compiler rounds each logical allocation up to its requested alignment.
 Both the sum of these rounded sizes and the native shared memory requirement must fit the schedule's scratch budget.
 
-In a parallel grid with straight-line code and no assertions, Triton can read a slice of a write-only window after
-writing the whole window. It can also store the old value of a masked swap on a promoted read-write window directly into
-a separate write-only window. That store must cover the entire destination. Both cases require a workgroup barrier that
-orders global reads and writes. The compiler rejects them if the native archive lacks that operation. Other accesses
-follow the usual promotion and admission rules.
+Triton can keep a whole mutable window in a local value across loop iterations. A load used only for an elementwise
+update of the same window needs no extra synchronization. When the loaded value feeds another output, a reduction
+or control flow, a workgroup barrier orders the loads before the window is overwritten. Exchanges that return their
+old value and additive updates require whole windows.
 
 The compiler rejects physical parameters with zero elements, unspecialized scalar prefetch, dynamic array extents,
 unsupported sharding, block-scaled dot products and backend extensions. CUDA retains assertions for checked dimensions.
@@ -401,6 +408,15 @@ RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --f
 
 To run these two tests with a ROCm archive, set `RYFT_XLA_SYS_ARCHIVE` to its path and replace `--features cuda-13,rocm`
 with `--features rocm`. Compiling code objects and inspecting their metadata does not verify execution on AMD hardware.
+
+To check accelerated matrix products, leave `DISABLE_MMA_V3` and `DISABLE_MMA_V5` unset and compile a 128 × 128
+`BF16` product. The test checks the PTX targets and looks for `wgmma.mma_async` on `sm_90a` and `tcgen05.mma` on
+`sm_100a`, `sm_103a` and, with the `cuda-13` feature, `sm_110a`.
+
+```sh
+RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --features cuda-13 -- \
+  test_lower_accelerated_dot
+```
 
 The following test compiles a masked vector addition for `gfx90a` and `gfx942` and a whole-array IEEE dot product for
 `gfx942`. It validates each HSACO artifact with `ryft-rocm` and checks how much dynamic shared memory it needs.

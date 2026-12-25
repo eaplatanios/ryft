@@ -156,6 +156,7 @@ XLA_DEPENDENCIES = [
 }) + if_cuda_is_configured([
     "@local_config_cuda//cuda:cuda_headers",
     "@xla//xla/backends/gpu/target_lowering:nvptx_backend",
+    "@xla//xla/stream_executor:semantic_version",
     "@xla//xla/stream_executor/cuda:subprocess_compilation",
 ])
 

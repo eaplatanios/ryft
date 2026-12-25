@@ -58,8 +58,9 @@ pub trait KernelRead<V> {
 
 /// Exclusive access to a reference or view in a kernel helper. A function receives this handle by mutable borrow.
 /// Writes become visible to subsequent reads through the handle in program order. All functions propagate
-/// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_store`] for a tile view and
-/// the other functions for whole references and their indexed or sliced views.
+/// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_store`],
+/// [`Self::tile_atomic_accumulate`] or [`Self::tile_reduce_add`] for a tile view and the other
+/// functions for whole references and their indexed or sliced views.
 pub trait KernelWrite<V>: KernelRead<V> {
     /// Replaces the selected array with `value`. Only elements in the full array are published.
     fn store(&mut self, value: &V) -> Result<(), ProgramError>;
@@ -86,6 +87,12 @@ pub trait KernelWrite<V>: KernelRead<V> {
     /// Writes a tile of the shape declared by the caller, clipping at the boundary. Each index is a non-negative rank-0
     /// integer array counting tiles along one axis.
     fn tile_store(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
+
+    /// Atomically adds each valid element of `value` to an initialized tile selected as in [`Self::tile_store`].
+    fn tile_atomic_accumulate(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
+
+    /// Adds into an initialized `F32` parameter under the [tile reduction contract](crate::TileStoreOperation).
+    fn tile_reduce_add(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
 }
 
 /// Handle borrowed by the generated Rust call. Keep the root private so a function cannot drop its view or access
@@ -223,6 +230,16 @@ impl<'o, C: StagingContext<Type = ArrayIrType>> KernelReference<'o, C> {
         self.validate_window()
     }
 
+    /// Checks the caller's tile declaration and resolves each staged index before a write.
+    fn writable_tile(&self, indices: &[ArrayTracer<C>]) -> Result<(Vec<usize>, Vec<Tracer<C>>), ProgramError> {
+        self.validate_write()?;
+        let Some((shape, _)) = &self.tile else {
+            return Err(TypeError::invalid("kernel helper tile stores require a tile view").into());
+        };
+        let indices = indices.iter().map(|index| self.array(index)).collect::<Result<Vec<_>, _>>()?;
+        Ok((shape.clone(), indices))
+    }
+
     /// Checks the array projection and its trace before passing the underlying value into a memory operation.
     fn array(&self, value: &ArrayTracer<C>) -> Result<Tracer<C>, ProgramError> {
         kernel_output(self.context, value.clone())
@@ -330,12 +347,24 @@ where
 
     #[inline]
     fn tile_store(&mut self, indices: &[ArrayTracer<C>], value: &ArrayTracer<C>) -> Result<(), ProgramError> {
-        self.validate_write()?;
-        let Some((shape, _)) = &self.tile else {
-            return Err(TypeError::invalid("kernel helper tile stores require a tile view").into());
-        };
-        let indices = indices.iter().map(|index| self.array(index)).collect::<Result<Vec<_>, _>>()?;
-        self.context.tile_store(&self.view, shape.clone(), &indices, &self.array(value)?)
+        let (shape, indices) = self.writable_tile(indices)?;
+        self.context.tile_store(&self.view, shape, &indices, &self.array(value)?)
+    }
+
+    #[inline]
+    fn tile_atomic_accumulate(
+        &mut self,
+        indices: &[ArrayTracer<C>],
+        value: &ArrayTracer<C>,
+    ) -> Result<(), ProgramError> {
+        let (shape, indices) = self.writable_tile(indices)?;
+        self.context.tile_atomic_accumulate(&self.view, shape, &indices, &self.array(value)?)
+    }
+
+    #[inline]
+    fn tile_reduce_add(&mut self, indices: &[ArrayTracer<C>], value: &ArrayTracer<C>) -> Result<(), ProgramError> {
+        let (shape, indices) = self.writable_tile(indices)?;
+        self.context.tile_reduce_add(&self.view, shape, &indices, &self.array(value)?)
     }
 }
 
@@ -795,5 +824,20 @@ mod tests {
         .unwrap();
 
         assert_update(definition, [2, 3, 10]);
+    }
+
+    #[test]
+    fn test_kernel_reference_tile_atomic_accumulate() {
+        let definition = masked_update(KernelParameterAccess::ReadWrite, |target, value| {
+            let context = target.context;
+            let index = kernel_input(context, context.lift(ArrayIrValue::Array(Array::scalar(0i32)?))?)?;
+            let mut tiles =
+                KernelReference::new(context, &target.view, BoundaryPolicy::Masked, true)?.tiles([2], None::<i32>)?;
+            tiles.tile_atomic_accumulate(&[index], value)
+        });
+        assert_eq!(
+            definition.interpret(vec![Array::vector(vec![2i32, 3, 4]).unwrap()], 2),
+            Ok(vec![Array::vector(vec![7i32, 10, 9]).unwrap()]),
+        );
     }
 }

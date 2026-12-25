@@ -111,9 +111,9 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, tt::broadcast(reshaped, self.r#type(output.data_type(), &output_shape)?, self.location)?)
     }
 
-    /// Triton replaces a single `F32` maximum combiner with `redux.sync.max.NaN.f32` on SM100. LLVM requires a family
-    /// or architecture-specific target for that instruction. The plain `sm_100` target uses a shuffle reduction with
-    /// this explicit combiner for both `F32` and widened `F16` inputs.
+    /// On SM10x and SM11x, Triton replaces a single `F32` maximum combiner with `redux.sync.max.NaN.f32`. LLVM requires
+    /// a family or architecture-specific target for that instruction. This explicit combiner keeps the shuffle
+    /// reduction available on plain targets for both `F32` and widened `F16` inputs.
     fn maximum(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -123,7 +123,7 @@ impl<'c, 't> Lowering<'c, 't> {
         use arith::FloatingPointComparisonPredicate as FloatPredicate;
 
         let location = self.location;
-        if self.cuda_capability != Some((10, 0)) {
+        if !matches!(self.cuda_capability, Some((10 | 11, _))) {
             return append(block, arith::maximumf(left, right, location)?);
         }
 
@@ -547,7 +547,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Computes a rank-2 matrix product with `F32` accumulation. For `F16` and `BF16`, repeat short tiles to reach 16
     /// rows, then select the original rows. Each row is independent, so repetition adds no terms to a sum.
     fn dot(
-        &self,
+        &mut self,
         block: &mut DetachedBlock<'c, 't>,
         mut operands: [Native<'c, 't>; 2],
         types: &[ArrayType],
@@ -574,6 +574,10 @@ impl<'c, 't> Lowering<'c, 't> {
                     reason: format!("{element:?} products require physical depth and width of at least 16"),
                 });
             }
+
+            // Triton's supportMMA checks the padded shape. A 64-row multiple can use warp group matrix
+            // instructions on SM90 or tensor memory on SM10x and SM11x. SM12x uses earlier instructions.
+            self.accelerated |= matches!(self.cuda_capability, Some((9..=11, _))) && rows.is_multiple_of(64);
 
             if rows < 16 {
                 height = 16;
@@ -723,7 +727,7 @@ mod tests {
     use crate::kernels::{Options, Target};
 
     #[cfg(feature = "cuda")]
-    use crate::kernels::Compiler;
+    use crate::kernels::{Artifact, Compiler};
 
     use super::*;
 
@@ -1239,6 +1243,47 @@ mod tests {
             rejection(&half_product::definition(&left, &transposed).unwrap()),
             ("parameter", "requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays".to_owned()),
         );
+    }
+
+    #[test]
+    fn test_lower_accelerated_dot() {
+        let context = Context::new();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+
+        // The first padded row count above 32 already gives Triton a physical height of 64.
+        for (major, minor, rows, accelerated) in [
+            (8, 0, 128, false),
+            (9, 0, 128, true),
+            (10, 0, 32, false),
+            (10, 0, 33, true),
+            (10, 0, 128, true),
+            (10, 3, 128, true),
+            (11, 0, 128, true),
+            (12, 0, 128, false),
+            (12, 1, 128, false),
+        ] {
+            let target = Target::Cuda { major, minor };
+            let left = ArrayType::new_static(DataType::BF16, [rows, 128]);
+            let right = ArrayType::new_static(DataType::BF16, [128, 128]);
+            let definition = product::definition(&left, &right).unwrap();
+            let kernel = definition.verify().unwrap();
+            let lowered = lower_for_target(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(lowered.accelerated, accelerated);
+
+            #[cfg(feature = "cuda")]
+            if accelerated
+                && rows == 128
+                && (major != 11 || cfg!(feature = "cuda-13"))
+                && var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() == Some("1")
+            {
+                let compiled = Compiler::new().compile(&kernel, &target, &options, &schedule).unwrap();
+                let instruction = if major == 9 { "wgmma.mma_async" } else { "tcgen05.mma" };
+                assert!(matches!(compiled.artifact(), Artifact::Cuda(artifact)
+                    if artifact.target_architecture() == format!("sm_{major}{minor}a")
+                        && std::str::from_utf8(artifact.bytes()).unwrap().contains(instruction)));
+            }
+        }
     }
 
     #[test]

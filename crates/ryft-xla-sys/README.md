@@ -300,6 +300,10 @@ PTX and HSACO. A ROCm archive can produce HSACO. A CPU archive reports compilati
 Compilation runs in process without creating a GPU context. AMD compilation uses embedded device bitcode and works
 without an AMD device or a ROCm installation.
 
+CUDA architectures use the canonical `major.minor` spelling. Append `a` when Triton can select architecture-specific
+instructions that LLVM needs to lower. The compiler accepts `9.0a`, `10.0a`, `10.3a`, `12.0a` and `12.1a` on both CUDA
+archives, and `11.0a` on CUDA 13. It rejects targets that XLA would downgrade for the archive's PTX version.
+
 The caller holds an exclusive guard on the MLIR context while the compiler borrows the module and lowers a clone.
 Initialize output fields to zero. Release the owned artifact, entry name, and bounded diagnostics with
 `RYFT_XLA_Triton_Compile_Args_Destroy` after either success or failure. Native aborts propagate to the host process.

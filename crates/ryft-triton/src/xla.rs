@@ -142,6 +142,13 @@ impl KernelTarget for Target {
                                 .into(),
                     });
                 }
+
+                if *major == 11 && facts.platform_version() == "cuda 12090" {
+                    return Err(KernelCallError::Invalid {
+                        message: "Triton requires the CUDA 13.4 PJRT plugin for compute capability `11.0`".into(),
+                    });
+                }
+
                 format!("{major}.{minor}")
             }
             Target::Rocm { architecture } => {
@@ -150,6 +157,7 @@ impl KernelTarget for Target {
                 // `sramecc` suffixes. The HIP launcher checks those ELF feature requirements against device properties.
                 let version =
                     facts.platform_version().strip_prefix("rocm ").and_then(|value| value.parse::<u32>().ok());
+
                 if self.validate().is_err()
                     || !facts.platform_name().eq_ignore_ascii_case("rocm")
                     || version.is_none_or(|version| !(71_700_000..71_800_000).contains(&version))
@@ -161,6 +169,7 @@ impl KernelTarget for Target {
                         message: "Triton requires a supported AMD target and the HIP 7.17 PJRT FFI platform".into(),
                     });
                 }
+
                 architecture.clone()
             }
         };
@@ -526,12 +535,18 @@ mod tests {
             return;
         }
 
-        for (major, minor) in [(8, 0), (10, 0), (12, 1)] {
+        for (major, minor) in [(8, 0), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)] {
             let target = Target::Cuda { major, minor };
             for version in ["cuda 12090", "cuda 13040"] {
                 target.admit_execution(&facts(version, &format!("{major}.{minor}"), true)).unwrap();
             }
         }
+
+        let target = Target::Cuda { major: 11, minor: 0 };
+        target.admit_execution(&facts("cuda 13040", "11.0", true)).unwrap();
+        assert!(matches!(target.admit_execution(&facts("cuda 12090", "11.0", true)),
+            Err(KernelCallError::Invalid { message })
+                if message == "Triton requires the CUDA 13.4 PJRT plugin for compute capability `11.0`"));
 
         let target = Target::Cuda { major: 10, minor: 0 };
         let result = target.admit_execution(&facts("cuda 13040", "10.1", true));

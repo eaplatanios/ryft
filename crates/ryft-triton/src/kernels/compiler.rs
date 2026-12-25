@@ -209,7 +209,10 @@ impl Compiler {
         });
 
         let valid_toolchain = match target {
-            Target::Cuda { .. } => versions["cuda_available"] == json!(true) && cuda_ptx_version(versions).is_some(),
+            Target::Cuda { major, .. } => {
+                versions["cuda_available"] == json!(true)
+                    && cuda_ptx_version(versions).is_some_and(|(version, _)| *major != 11 || version == "9.0")
+            }
             Target::Rocm { .. } => {
                 // The shared version record includes the CUDA fields even when only ROCm is available.
                 versions["rocm_available"] == json!(true)
@@ -466,18 +469,17 @@ impl KernelCompiler for Compiler {
         }
 
         let context = Context::new();
-        let lowered = lowering::lower_for_target(&context, kernel, target, options, schedule)?.into_parts();
+        let lowering::Lowered { module, grid, parameter_types, ordered_atomics, accelerated } =
+            lowering::lower_for_target(&context, kernel, target, options, schedule)?;
 
         #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         {
-            let _ = lowered;
+            let _ = (module, grid, parameter_types, ordered_atomics, accelerated);
             Err(target.unavailable_backend().into())
         }
 
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         let compile = || -> Result<CompiledKernel, Error> {
-            let (module, grid, parameter_types, ordered_atomics) = lowered;
-
             #[cfg(not(feature = "cuda"))]
             let _ = ordered_atomics;
 
@@ -485,7 +487,10 @@ impl KernelCompiler for Compiler {
             let configuration_key = serde_json::to_vec(&configuration)?;
 
             let (platform, architecture, threads_per_warp) = match target {
-                Target::Cuda { major, minor } => ("cuda", format!("{major}.{minor}"), 32),
+                Target::Cuda { major, minor } => {
+                    let suffix = if accelerated { "a" } else { "" };
+                    ("cuda", format!("{major}.{minor}{suffix}"), 32)
+                }
                 Target::Rocm { architecture } => ("rocm", architecture.clone(), 64),
             };
 
@@ -517,6 +522,13 @@ impl KernelCompiler for Compiler {
             let diagnostics = unsafe { copy_native_bytes(native.0.diagnostics, native.0.diagnostics_size, limit)? };
             let diagnostics = decode_diagnostics(&diagnostics, limit);
             if !success {
+                // Older bridges reject the suffix before entering LLVM. Retrying without it can abort the process
+                // when LLVM selects instructions for the matrix intrinsics emitted by Triton.
+                if accelerated && diagnostics.trim() == "invalid target or compiler options" {
+                    return Err(Error::Unavailable {
+                        message: format!("matrix products require a ryft-xla-sys archive supporting `{architecture}`"),
+                    });
+                }
                 return Err(Error::Compilation { message: diagnostics });
             }
 
@@ -563,7 +575,7 @@ impl KernelCompiler for Compiler {
                         .map_err(|_| Error::Artifact { message: "PTX is not UTF-8".into() })?;
                     let (version, noftz) = cuda_ptx_version(&configuration["versions"]).unwrap();
                     let tokens = tokens(ptx)?;
-                    let architecture = validate_ptx(&tokens, version, target, &metadata)?;
+                    let architecture = validate_ptx(&tokens, version, &architecture, &metadata)?;
                     let native = noftz && *major >= 9;
                     let limit = options.maximum_artifact_bytes();
                     let (format, bytes) = match lower_ptx_atomics(ptx, &tokens, native, ordered_atomics, limit)? {
@@ -811,7 +823,7 @@ const PTXAS_NOFTZ_VERSION: &str = "13.4.92";
 fn cuda_ptx_version(versions: &Value) -> Option<(&'static str, bool)> {
     match (versions["cuda_toolkit_version"].as_u64()?, versions["assembler_version"].as_str()?) {
         (12090, "12.9.86") => Some(("8.8", false)),
-        (13040, "13.0.88") => Some(("9.0", false)),
+        (13040, "13.0.88" | "13.2.51") => Some(("9.0", false)),
         (13040, PTXAS_NOFTZ_VERSION) => Some(("9.0", true)),
         _ => None,
     }
@@ -943,7 +955,7 @@ fn lower_ptx_atomics(
 
 /// Requires the actual PTX declaration and resources to agree with the toolchain and post-LLVM native signature.
 #[cfg(any(feature = "cuda", test))]
-fn validate_ptx(tokens: &[&str], version: &str, target: &Target, metadata: &Metadata) -> Result<String, Error> {
+fn validate_ptx(tokens: &[&str], version: &str, capability: &str, metadata: &Metadata) -> Result<String, Error> {
     const INVALID_PTX: &str = "PTX declarations differ from the native artifact contract";
 
     let unique = |name: &str| -> Result<usize, Error> {
@@ -954,11 +966,7 @@ fn validate_ptx(tokens: &[&str], version: &str, target: &Target, metadata: &Meta
         }
     };
 
-    let Target::Cuda { major, minor } = target else {
-        return Err(Error::Artifact { message: INVALID_PTX.into() });
-    };
-
-    let architecture = format!("sm_{major}{minor}");
+    let architecture = format!("sm_{}", capability.replace('.', ""));
     if tokens.get(unique(".version")? + 1) != Some(&version)
         || tokens.get(unique(".address_size")? + 1) != Some(&"64")
         || tokens.get(unique(".target")? + 1).copied() != Some(architecture.as_str())
@@ -1353,6 +1361,13 @@ mod tests {
             changed[field] = json!("0".repeat(40));
             assert!(matches!(Compiler::validate_versions(&changed, &target), Err(Error::IncompatibleVersions)));
         }
+
+        // PTX 9.0 introduced the SM110 target.
+        let target = Target::Cuda { major: 11, minor: 0 };
+        Compiler::validate_versions(&versions, &target).unwrap();
+        versions["cuda_toolkit_version"] = json!(12090);
+        versions["assembler_version"] = json!("12.9.86");
+        assert!(matches!(Compiler::validate_versions(&versions, &target), Err(Error::IncompatibleVersions)));
     }
 
     #[test]
@@ -2110,6 +2125,8 @@ mod tests {
     fn test_cuda_ptx_version() {
         let mut versions = versions();
         assert_eq!(cuda_ptx_version(&versions), Some(("9.0", false)));
+        versions["assembler_version"] = json!("13.2.51");
+        assert_eq!(cuda_ptx_version(&versions), Some(("9.0", false)));
 
         // The native bridge still emits 9.0. Only strict additions need the newer assembler.
         versions["assembler_version"] = json!("13.4.92");
@@ -2178,12 +2195,19 @@ mod tests {
 
     #[test]
     fn test_validate_ptx() {
-        let target = Target::Cuda { major: 12, minor: 1 };
         let header = tokens(PTX).unwrap();
-        assert_eq!(validate_ptx(&header, "9.0", &target, &metadata()).unwrap(), "sm_121");
+        assert_eq!(validate_ptx(&header, "9.0", "12.1", &metadata()).unwrap(), "sm_121");
+
+        let accelerated = PTX.replace("sm_121", "sm_103a");
+        let accelerated = tokens(&accelerated).unwrap();
+        assert_eq!(validate_ptx(&accelerated, "9.0", "10.3a", &metadata()).unwrap(), "sm_103a");
+        for capability in ["10.3", "10.0a"] {
+            assert!(matches!(validate_ptx(&accelerated, "9.0", capability, &metadata()), Err(Error::Artifact { .. })));
+        }
+
         let older = PTX.replace("9.0", "8.8");
-        assert_eq!(validate_ptx(&tokens(&older).unwrap(), "8.8", &target, &metadata()).unwrap(), "sm_121");
-        assert!(matches!(validate_ptx(&header, "8.8", &target, &metadata()), Err(Error::Artifact { message })
+        assert_eq!(validate_ptx(&tokens(&older).unwrap(), "8.8", "12.1", &metadata()).unwrap(), "sm_121");
+        assert!(matches!(validate_ptx(&header, "8.8", "12.1", &metadata()), Err(Error::Artifact { message })
             if message == "PTX declarations differ from the native artifact contract"));
 
         for source in [
@@ -2195,13 +2219,13 @@ mod tests {
             format!("{PTX}\n{PTX}"),
         ] {
             let changed = tokens(&source).unwrap();
-            assert!(matches!(validate_ptx(&changed, "9.0", &target, &metadata()), Err(Error::Artifact { message })
+            assert!(matches!(validate_ptx(&changed, "9.0", "12.1", &metadata()), Err(Error::Artifact { message })
                 if message == "PTX declarations differ from the native artifact contract"));
         }
 
         let mut changed = metadata();
         changed.argument_count = 2;
-        assert!(matches!(validate_ptx(&header, "9.0", &target, &changed), Err(Error::Artifact { message })
+        assert!(matches!(validate_ptx(&header, "9.0", "12.1", &changed), Err(Error::Artifact { message })
             if message == "PTX declarations differ from the native artifact contract"));
     }
 

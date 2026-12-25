@@ -6,8 +6,8 @@
 //! mask and an explicit `other` value. Reference writes and replacement stores use `tt.store` under the same mask.
 //! Admission checks that tile starts rule out overflow and that in-bounds accesses stay in their view. A dynamic
 //! reference index is relative to its enclosing view and clamps to its extent after wrapping a negative index once.
-//! Tile coordinates are checked separately. Repeated replacement stores must target disjoint intervals on a common
-//! axis of the same view, with no other accesses to that mutable parameter. Atomic additions may overlap.
+//! Tile coordinates are checked separately. Within one program, potentially overlapping tile accesses use workgroup
+//! barriers. Across programs, only atomic updates can overlap.
 //!
 //! [`MaskedLoadOperation`](ryft_kernels::MaskedLoadOperation) and
 //! [`MaskedStoreOperation`](ryft_kernels::MaskedStoreOperation) intersect the window validity mask with their explicit
@@ -94,54 +94,41 @@
 //! another thread before that store, and two stores by different threads can land in either order.
 //!
 //! A CTA-scoped `ttg.barrier` with both global read and write address spaces orders those accesses across the program.
-//! Triton's common conversion lowers it to `gpu.barrier`. A barrier orders a whole write before a sliced read of the
-//! same write-only window or the loads of a masked exchange before its stores. Both cases require a straight-line
-//! parallel grid without assertions. Strict atomic additions can also require barriers in uniform control flow.
-//! Admission rejects runtime assertions that could terminate a thread before a barrier.
+//! Triton's common conversion lowers it to `gpu.barrier`. Control flow uses scalar predicates shared by the whole
+//! program. Admission rejects runtime assertions that could terminate a thread before a barrier.
 //!
 //! Software pipelining can move eligible loads, including those feeding dots, into earlier iterations of an inner
 //! `scf.for`. Triton's loop scheduler excludes loops containing barriers or assertions and does not schedule
-//! `scf.while` this way. The rules below keep the memory of different iterations independent even if a load moves.
+//! `scf.while` this way. A barrier on the loop backedge therefore also prevents hoisting a dependent load.
 //!
 //! Admission requires that promotion, program order or an explicit barrier orders each dependent pair of accesses.
 //!
 //!   - A parameter without a mutation stays in memory regardless of its declared access. The verifier allows
 //!     overlapping windows for such parameters, so promotion must never introduce an exit store.
-//!   - A write-only window stays in global memory when it is never read and, unless it is a scalar, which only the
-//!     first thread of a program ever stores, it is written by at most one access of the entry region, outside control
-//!     flow. A mutated read-write window stays in global memory when only the entry region accesses it, all reads
-//!     precede its only write, and no swap uses its old value. Each such non-scalar window changes at every step of
-//!     each sequential axis with more than one step (i.e., its mapping tiles that axis).
-//!   - A parameter used exclusively by direct tile stores also stays in global memory when every pair of stores targets
-//!     disjoint intervals on a common axis of one view and every grid axis is parallel.
-//!   - Every other mutable window that is not accumulated atomically is promoted. A window that cannot be promoted
-//!     (i.e., one with a partial access, or one that a sequential axis tiles inside the loop of an axis along which it
-//!     repeats) is rejected with the reason why global memory would need ordering.
+//!   - A partial window stays in global memory. Direct tile stores to disjoint intervals on a common axis of one
+//!     view need no ordering when the grid has no repeated steps. Otherwise a barrier precedes every access that
+//!     can follow another access to that parameter, including across loop iterations. A barrier between instructions
+//!     cannot separate the load and store of one exchange or additive update, so these require whole windows.
+//!   - Whole windows can stay in global memory when all reads precede a single write in the entry region, no swap
+//!     uses its old value and each sequential step addresses a distinct window. Only the first thread of a program
+//!     stores a scalar, so repeated scalar stores without intervening reads need no ordering either.
+//!   - Other whole mutable windows are promoted unless they use atomic additions. Promotion cannot represent a window
+//!     that varies along an inner sequential axis but repeats along an outer one.
 //!   - A promoted write-only window is never loaded, so nothing can observe its store out of order, and one thread
 //!     stores each of its elements once per scope. The scopes of one program store distinct windows, because the axes
-//!     outside a scope tile the window and the verifier proves that the windows of parallel programs are disjoint. The
-//!     old value of a swap of such a window is an SSA value, so it may flow anywhere.
-//!   - Apart from those tile stores, a mutated read-write parameter is accessed only through its whole window. Every
-//!     value read from it normally reaches memory only through elementwise updates of that parameter. The values read
-//!     from it include the old values of its swaps, and they may neither enter nor leave a region, which also keeps
-//!     them out of every predicate. The thread that stores an element then computes it from a load of the same element,
-//!     whose value the store depends on (in its own program order or through a layout conversion), so that load cannot
-//!     observe the store, and every other load of that element feeds no memory. For a promoted window, that load is its
-//!     entry load, that store is its exit store, and every update of the SSA value between them is elementwise, so the
-//!     argument is unchanged.
-//!   - The old value of a promoted masked swap may also be stored directly to a whole, distinct write-only output. A
-//!     workgroup barrier before the swap orders the entry load of every thread before the exit store. Without it, the
-//!     thread computing the output could load the element after a different thread had overwritten it.
+//!     outside a scope tile the window and the verifier proves that the windows of parallel programs are disjoint.
+//!     The old value of a swap of such a window is an SSA value, so it may flow anywhere.
+//!   - An elementwise update of a whole read-write window depends on the load of the same element, in its own
+//!     thread or through a layout conversion. If any loaded value feeds another window, a non-elementwise operation
+//!     or a region boundary, a barrier orders all threads' loads before the write. For a promoted window, the barrier
+//!     separates its initial load from the final store, regardless of which branches or loop iterations run.
 //!   - A parameter used for atomic additions has no other accesses and is never promoted. A workgroup barrier
 //!     orders successive strict additions even when different threads perform them. Each atomic update reads the
 //!     preceding value in its element's modification order. When a program executes at most one strict addition,
 //!     those orders admit a total order without inter-instruction fences. A parameter used only for tile reductions
 //!     can use relaxed additions without barriers.
-//!   - No non-atomic load in a sequential loop reads memory that another iteration of that loop stores. A mutated
-//!     window read through global memory changes at every step. A promoted window is loaded and stored outside the
-//!     loops of the axes along which it repeats and at a different window for every step of the axes that tile it.
-//!     Moving a load into an earlier iteration therefore never moves it past a store of the same memory. Within a step,
-//!     the entry load of a promoted read-write window precedes its exit store.
+//!   - Outside loops with barriers, the scopes of a promoted window address distinct storage. A load moved to
+//!     an earlier iteration therefore cannot cross a store to the same element.
 //!
 //! The verifier proves that different programs mutate disjoint windows or use only atomic accumulation. When a grid
 //! extent is zero, no body invocation is active. Admission still validates the body but skips ordering and promotion.
@@ -177,23 +164,19 @@ pub mod memory;
 /// Verified native module with one global pointer per declared kernel parameter.
 pub(super) struct Lowered<'c, 't> {
     /// Typed module owned for the duration of native compilation.
-    module: Module<'c, 't>,
+    pub(super) module: Module<'c, 't>,
 
     /// Physical parallel launch dimensions.
-    grid: [u32; 3],
+    pub(super) grid: [u32; 3],
 
     /// Full array types in parameter declaration order.
-    parameter_types: Vec<ArrayType>,
+    pub(super) parameter_types: Vec<ArrayType>,
 
     /// Whether workgroup barriers may order successive strict additions within a program.
-    ordered_atomics: bool,
-}
+    pub(super) ordered_atomics: bool,
 
-impl<'c, 't> Lowered<'c, 't> {
-    /// Transfers the module, launch signature and ordering requirements together to the native compiler.
-    pub(super) fn into_parts(self) -> (Module<'c, 't>, [u32; 3], Vec<ArrayType>, bool) {
-        (self.module, self.grid, self.parameter_types, self.ordered_atomics)
-    }
+    /// Whether LLVM must enable the accelerated instructions of the target.
+    pub(super) accelerated: bool,
 }
 
 /// Native values remain owned by the caller-provided lowering context.
@@ -281,7 +264,10 @@ struct MemoryOrdering {
     /// Windows that live in SSA values.
     promotions: Vec<Promotion>,
 
-    /// Reads, masked exchanges and strict atomic updates that must follow a workgroup barrier.
+    /// Whether a strict atomic addition can follow another in one program.
+    ordered_atomics: bool,
+
+    /// Instructions that must follow a workgroup barrier.
     barriers_before: HashSet<InstructionId>,
 
     /// Dimension conversions that can reach a workgroup barrier and therefore cannot assert at runtime.
@@ -345,6 +331,9 @@ struct Lowering<'c, 't> {
 
     /// CUDA compute capability, or `None` when lowering for ROCm.
     cuda_capability: Option<(u32, u32)>,
+
+    /// Whether any emitted product can use architecture-specific matrix instructions.
+    accelerated: bool,
 
     /// Memory-ordering decisions for the verified body.
     ordering: MemoryOrdering,
@@ -1478,7 +1467,6 @@ pub(super) fn lower_for_target<'c, 't>(
     }
 
     let ordering = validate_memory_ordering(kernel)?;
-    let ordered_atomics = !ordering.barriers_before.is_empty();
 
     context.load_dialect(DialectHandle::triton_tt()?)?;
 
@@ -1521,6 +1509,7 @@ pub(super) fn lower_for_target<'c, 't>(
             Target::Cuda { major, minor } => Some((*major, *minor)),
             Target::Rocm { .. } => None,
         },
+        accelerated: false,
         ordering,
         counted_loops,
         windows: Vec::new(),
@@ -1599,7 +1588,13 @@ pub(super) fn lower_for_target<'c, 't>(
         });
     }
 
-    Ok(Lowered { module, grid: [count.max(1) as u32, 1, 1], parameter_types, ordered_atomics })
+    Ok(Lowered {
+        module,
+        grid: [count.max(1) as u32, 1, 1],
+        parameter_types,
+        ordered_atomics: lowering.ordering.ordered_atomics,
+        accelerated: lowering.accelerated,
+    })
 }
 
 /// Appends one-result operations while preserving context-owned native lifetimes.
@@ -1685,7 +1680,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, ArraySliceAxis, AssertOperation, Compare, ConditionOperation, Context as CoreContext, DimensionBounds,
+        ArraySliceAxis, AssertOperation, Compare, ConditionOperation, Context as CoreContext, DimensionBounds,
         DimensionFromScalarOperation, DimensionSizeOperation, DimensionType, DimensionVariable, DotAlgorithm,
         DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClasses, MAX_DIMENSION_EXTENT,
         Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation,
@@ -1778,6 +1773,7 @@ mod tests {
             remaining: options.maximum_instructions(),
             maximum_tile_elements: options.maximum_tile_elements(),
             cuda_capability: Some((12, 1)),
+            accelerated: false,
             ordering: MemoryOrdering::default(),
             counted_loops: HashMap::new(),
             windows: Vec::new(),
@@ -2055,6 +2051,20 @@ mod tests {
         let value = values.load();
         for step in 0..values.shape()[0] {
             values.store(value + value);
+        }
+    }
+
+    /// Adds consecutive blocks to the same partial tile, reading the preceding iteration's result.
+    #[kernel(crate = "ryft_kernels")]
+    fn update_tiles(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[inout(data_type = F32, rank = 1)] state: &mut Array,
+    ) {
+        let updates = input.tiles([4]).pad(0.0);
+        let tiles = state.tiles([4]).pad(0.0);
+        for i in 0..input.shape()[0].div_ceil(4) {
+            let update = updates.load([i]);
+            tiles.store([1], tiles.load([1]) + update);
         }
     }
 
@@ -2630,7 +2640,7 @@ mod tests {
         let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default());
         if DialectHandle::triton_ttg().is_err() {
             assert!(matches!(lowered.map_err(Error::into_cause),
-                Err(Error::Unsupported { operation: "masked_swap", reason })
+                Err(Error::Unsupported { reason, .. })
                 if reason == "the linked native archive lacks TritonGPU barriers"));
             return;
         }
@@ -2650,56 +2660,6 @@ mod tests {
             WalkResult::Advance
         });
         assert_eq!(operations, ["tt.load", "ttg.barrier", "arith.select", "arith.select", "tt.store", "tt.store"]);
-    }
-
-    #[test]
-    fn test_lower_extract_negatives_rejections() {
-        let definition = extract_negatives::definition(&ArrayType::new_static(DataType::F32, [384])).unwrap();
-        let parallel = definition.operation();
-        let grid = Grid::new(vec![GridAxis::sequential(3usize)]).unwrap();
-        let sequential = KernelCallOperation::new(grid, parallel.parameters().to_vec()).unwrap();
-        let mutable = definition.with_parameter_access(1, KernelParameterAccess::ReadWrite).unwrap();
-
-        for (call, computed, checked) in [
-            (&sequential, false, false),
-            (parallel, true, false),
-            (parallel, false, true),
-            (mutable.operation(), false, false),
-        ] {
-            let rejected = KernelDefinition::trace(call.clone(), |(references, _)| {
-                let context = references[0].context();
-
-                // An unrelated checked conversion can stop a thread before it reaches the barrier.
-                if checked {
-                    let scalar = context.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
-                    context.bind(
-                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(DimensionType::new(
-                            "extent",
-                            DimensionBounds::new(0, Some(4))?,
-                        ))),
-                        vec![],
-                        &[scalar],
-                    )?;
-                }
-
-                let value = references[0].read()?;
-                let mask = context.window_mask(&references[0])?;
-                let previous = context.masked_swap(&references[0], &value, &mask, 0.0f32)?;
-                let output = if computed { previous.add(&previous)? } else { previous };
-                references[1].write(&output)
-            })
-            .unwrap();
-
-            assert_eq!(rejected.body().effects().classes().contains(EffectClass::OrderedAssertion), checked);
-            assert_eq!(
-                rejection(&rejected),
-                (
-                    "reference_write",
-                    "values read from a read-write parameter may reach memory only elementwise through its own write"
-                        .to_owned(),
-                ),
-            );
-        }
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -2722,6 +2682,7 @@ mod tests {
             non_positive_exp_sum::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap(),
             extract_negatives::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap(),
             ordered_additions::definition(&state, &state).unwrap(),
+            update_tiles::definition(&vector, &vector).unwrap(),
         ] {
             // The native bridge rejects unresolved device functions, including any external math dependencies.
             let kernel = definition.verify().unwrap();
@@ -3537,7 +3498,7 @@ mod tests {
 
             // Neither the repeated reductions nor the first strict addition after them require a barrier.
             for j in 0..2 {
-                sums.reduce_add([j], ones::<f32>([2]));
+                sums.reduce_sum([j], ones::<f32>([2]));
             }
             tiles.atomic_accumulate([i], ones::<u32>([2]));
         }
@@ -3595,7 +3556,7 @@ mod tests {
             total.atomic_accumulate(ones::<f32>([2]));
             total.atomic_accumulate(ones::<f32>([2]));
             let tiles = sums.tiles([1]);
-            tiles.reduce_add([index.load()], ones::<f32>([1]));
+            tiles.reduce_sum([index.load()], ones::<f32>([1]));
         }
 
         // Only a second step can reach a barrier after checking the signed index.
@@ -4534,16 +4495,60 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_rejects_partial_promoted_windows() {
-        // Only whole windows are promoted, so the second write of the output through a slice keeps its reason.
-        let definition = overwrite_first::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
-        assert_eq!(
-            rejection(&definition),
-            (
-                "reference_write",
-                "repeated writes of one window need a CTA barrier outside the supported access pattern".to_owned(),
-            ),
-        );
+    fn test_lower_partial_windows() {
+        let array = ArrayType::new_static(DataType::F32, [2]);
+        for definition in [overwrite_first::definition(&array).unwrap(), update_first::definition(&array).unwrap()] {
+            let verified = definition.verify().unwrap();
+            let ordering = validate_memory_ordering(&verified).unwrap();
+            assert!(ordering.promotions.is_empty());
+            assert_eq!(ordering.barriers_before.len(), 1);
+
+            if DialectHandle::triton_ttg().is_ok() {
+                let module = lowered_module(&definition);
+                let barrier = module.find("ttg.barrier").unwrap();
+                assert!(module.find("tt.load").unwrap() < barrier);
+                assert!(barrier < module.rfind("tt.store").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn test_lower_tile_updates_in_loop() {
+        let input = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let state = Array::vector(vec![1.0f32; 6]).unwrap();
+        assert_eq!(update_tiles(&input, &state), Ok(Array::vector(vec![1.0f32, 1.0, 1.0, 1.0, 7.0, 9.0]).unwrap()));
+
+        let definition = update_tiles::definition(&input.r#type(), &state.r#type()).unwrap();
+        let verified = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&verified).unwrap();
+        assert!(ordering.promotions.is_empty());
+        assert!(!ordering.ordered_atomics);
+        let mut ordered = ordering
+            .barriers_before
+            .iter()
+            .map(|&id| definition.body().instruction(id).unwrap().operation().name())
+            .collect::<Vec<_>>();
+        ordered.sort_unstable();
+        assert_eq!(ordered, ["tile_load", "tile_store"]);
+
+        if DialectHandle::triton_ttg().is_ok() {
+            // The first barrier orders the preceding store before the next load, including across a loop backedge.
+            let context = Context::new();
+            let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default()).unwrap();
+            let mut sequence = Vec::new();
+            lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                let name = operation.name();
+                let name = name.as_str().unwrap();
+                if matches!(name, "scf.for" | "tt.load" | "ttg.barrier" | "tt.store" | "scf.yield") {
+                    sequence.push(name.to_owned());
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(
+                sequence,
+                ["scf.for", "tt.load", "ttg.barrier", "tt.load", "ttg.barrier", "tt.store", "scf.yield"]
+            );
+        }
     }
 
     #[test]
@@ -4612,42 +4617,25 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_rejects_partial_read_write_windows() {
-        let definition = update_first::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
-        assert_eq!(
-            rejection(&definition),
-            ("reference_read", "read-write parameters must be accessed through their whole window".to_owned()),
-        );
-    }
+    fn test_lower_read_write_values() {
+        let array = ArrayType::new_static(DataType::F32, [2]);
+        for (definition, promoted) in [
+            (copy_then_update::definition(&array).unwrap(), false),
+            (read_after_write::definition(&array).unwrap(), true),
+            (double_before_loop::definition(&array).unwrap(), true),
+        ] {
+            let verified = definition.verify().unwrap();
+            let ordering = validate_memory_ordering(&verified).unwrap();
+            assert_eq!(ordering.promotions.len(), usize::from(promoted));
+            assert_eq!(ordering.barriers_before.len(), 1);
 
-    #[test]
-    fn test_lower_rejects_read_write_values_reaching_other_writes() {
-        // Another thread may load an element of `values` after the store of `values` overwrites it and copy that new
-        // value into `output`. Promoting `values` for its read after a write leaves one entry load and one exit store,
-        // which are just as unordered.
-        let r#type = ArrayType::new_static(DataType::F32, [2]);
-        let reason = (
-            "reference_write",
-            "values read from a read-write parameter may reach memory only elementwise through its own write"
-                .to_owned(),
-        );
-        assert_eq!(rejection(&copy_then_update::definition(&r#type).unwrap()), reason);
-        assert_eq!(rejection(&read_after_write::definition(&r#type).unwrap()), reason);
-    }
-
-    #[test]
-    fn test_lower_rejects_read_write_values_entering_control_flow() {
-        // The value read before the loop enters it as a carry, and values read from a read-write parameter may not
-        // cross region boundaries.
-        let definition = double_before_loop::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
-        assert_eq!(
-            rejection(&definition),
-            (
-                "while",
-                "values read from a read-write parameter may reach memory only elementwise through its own write"
-                    .to_owned(),
-            ),
-        );
+            if DialectHandle::triton_ttg().is_ok() {
+                let module = lowered_module(&definition);
+                let barrier = module.find("ttg.barrier").unwrap();
+                assert!(module.rfind("tt.load").unwrap() < barrier);
+                assert!(barrier < module.rfind("tt.store").unwrap());
+            }
+        }
     }
 
     #[test]

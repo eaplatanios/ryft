@@ -136,7 +136,9 @@ pub const TRITON_VERSION: &str = ryft_xla_sys::TRITON_COMMIT;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Target {
-    /// NVIDIA CUDA compute capability accepted by the pinned Triton lowering (i.e., `8.0`, `10.0` or `12.1`).
+    /// NVIDIA CUDA compute capability (i.e., `8.0`, `9.0`, `10.0`, `10.3`, `11.0`, `12.0` or `12.1`). Compute
+    /// capability `11.0` requires CUDA 13. The compiler selects architecture-specific instructions for eligible
+    /// matrix products.
     Cuda {
         /// Major compute capability.
         major: u32,
@@ -165,7 +167,9 @@ impl Target {
     /// Checks the source and compiler-qualified architecture set.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::Cuda { major, minor } if matches!((*major, *minor), (8, 0) | (10, 0) | (12, 1)) => Ok(()),
+            Self::Cuda { major: 8 | 9 | 11, minor: 0 }
+            | Self::Cuda { major: 10, minor: 0 | 3 }
+            | Self::Cuda { major: 12, minor: 0 | 1 } => Ok(()),
             Self::Cuda { major, minor } => {
                 Err(Error::Invalid { message: format!("unqualified CUDA compute capability `{major}.{minor}`") })
             }
@@ -453,11 +457,11 @@ pub(crate) mod tests {
 
     #[test]
     fn test_target_validate() {
-        for (major, minor) in [(8, 0), (10, 0), (12, 1)] {
+        for (major, minor) in [(8, 0), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0), (12, 1)] {
             Target::Cuda { major, minor }.validate().unwrap();
         }
 
-        for (major, minor) in [(9, 0), (10, 1)] {
+        for (major, minor) in [(9, 1), (10, 1), (10, 7), (12, 2)] {
             assert!(matches!(
                 Target::Cuda { major, minor }.validate(),
                 Err(Error::Invalid { message })

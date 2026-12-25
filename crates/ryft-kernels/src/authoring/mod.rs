@@ -31,9 +31,11 @@
 //!     [`KernelContextExtension::tile_pipeline`] unrolls a bounded sequence of tile copies and consumers within the
 //!     current region with a configurable number of scratch buffers.
 //!     [`KernelContextExtension::tile_pipeline_loop`] repeats a fixed window of copies inside a bounded loop.
-//!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`] and
-//!     [`KernelContextExtension::tile_store`] access tiles at dynamic offsets. [`KernelContextExtension::async_copy`]
-//!     starts a copy between references and [`KernelContextExtension::wait`] completes it.
+//!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`],
+//!     [`KernelContextExtension::tile_store`], [`KernelContextExtension::tile_atomic_accumulate`] and
+//!     [`KernelContextExtension::tile_reduce_add`] access tiles at dynamic offsets.
+//!     [`KernelContextExtension::async_copy`] starts a copy between references and [`KernelContextExtension::wait`]
+//!     completes it.
 //!   - [`KernelContextExtension::masked_load`], [`KernelContextExtension::masked_load_or`],
 //!     [`KernelContextExtension::masked_store`], [`KernelContextExtension::masked_swap`], and
 //!     [`KernelContextExtension::masked_atomic_accumulate`] stage the masked accesses of [`memory`](crate::memory).
@@ -1755,37 +1757,53 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         Self: Context<Constant = ArrayIrValue<Array>>,
         Self::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
     {
-        let block_shape = block_shape.into();
-        let StaticReference { root, transforms, bindings, dimensions, .. } =
-            StaticReference::new(destination, ReferenceAccessMode::Write)?;
+        let operation = TileStoreOperation::new(block_shape.into(), BoundaryPolicy::Masked)?;
+        bind_tile_store(self, destination, operation, indices, value)
+    }
 
-        if indices.len() != block_shape.len() || indices.len() != dimensions.len() {
-            return Err(
-                TypeError::invalid("kernel tile indices and block shape must match the destination rank").into()
-            );
-        }
+    /// Atomically adds each valid element of `value` to one initialized tile of `destination`. The shape, indices and
+    /// clipping follow [`Self::tile_store`]. Parallel grid points may update overlapping tiles if all accesses to the
+    /// parameter are atomic additions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::tile_store`] and, additionally, rejects non-numeric elements and pending
+    /// reductions other than sums.
+    fn tile_atomic_accumulate(
+        &self,
+        destination: &impl KernelReferenceTarget<Self::Value>,
+        block_shape: impl Into<Vec<usize>>,
+        indices: &[Self::Value],
+        value: &Self::Value,
+    ) -> Result<(), ProgramError>
+    where
+        Self: Context<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
+    {
+        let operation = TileStoreOperation::new(block_shape.into(), BoundaryPolicy::Masked)?.with_atomic_add();
+        bind_tile_store(self, destination, operation, indices, value)
+    }
 
-        let operation =
-            TileStoreOperation::new(block_shape.clone(), BoundaryPolicy::Masked)?.with_transforms(transforms);
-        let validated = validate_tile_indices(&dimensions, &block_shape, indices)?;
-
-        validate_tile_access(&operation, root, indices.len(), value.r#type().into_owned(), &bindings)?;
-
-        let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
-        inputs.push(root.clone());
-        for ((index, &block), plan) in indices.iter().zip(&block_shape).zip(validated) {
-            inputs.push(plan.stage_start(self, index, block)?);
-        }
-        inputs.push(value.clone());
-        inputs.extend(bindings);
-
-        let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        let operation = operation.with_input_types(&input_types)?;
-
-        let outputs = self.bind(operation, vec![], &inputs)?;
-        check_count!("output", outputs, 0, ProgramError);
-
-        Ok(())
+    /// Adds the valid elements of `value` to a tile of an initialized `F32` parameter. The shape, indices and clipping
+    /// follow [`Self::tile_store`]. Only reductions may access this parameter during the kernel. See
+    /// [`TileStoreOperation`] for the rounding and ordering guarantees.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::tile_atomic_accumulate`] and, additionally, rejects non-`F32` destinations.
+    fn tile_reduce_add(
+        &self,
+        destination: &impl KernelReferenceTarget<Self::Value>,
+        block_shape: impl Into<Vec<usize>>,
+        indices: &[Self::Value],
+        value: &Self::Value,
+    ) -> Result<(), ProgramError>
+    where
+        Self: Context<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
+    {
+        let operation = TileStoreOperation::new(block_shape.into(), BoundaryPolicy::Masked)?.with_reduce_add();
+        bind_tile_store(self, destination, operation, indices, value)
     }
 
     /// Stages an [`AsyncCopyOperation`] that starts copying `source` into `destination` and returns its completion
@@ -2718,6 +2736,46 @@ fn validate_tile_access<V: Typed<Type = ArrayIrType>>(
     input_types.extend(bindings.iter().map(|binding| binding.r#type().into_owned()));
 
     operation.infer_output_types(&input_types, &[])?;
+    Ok(())
+}
+
+/// Stages the checked starts and destination bindings shared by replacement and atomic tile stores.
+fn bind_tile_store<C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>>>(
+    context: &C,
+    destination: &impl KernelReferenceTarget<C::Value>,
+    operation: TileStoreOperation,
+    indices: &[C::Value],
+    value: &C::Value,
+) -> Result<(), ProgramError>
+where
+    C::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
+{
+    let StaticReference { root, transforms, bindings, dimensions, .. } =
+        StaticReference::new(destination, operation.access_mode())?;
+
+    if indices.len() != operation.block_shape().len() || indices.len() != dimensions.len() {
+        return Err(TypeError::invalid("kernel tile indices and block shape must match the destination rank").into());
+    }
+
+    let operation = operation.with_transforms(transforms);
+    let validated = validate_tile_indices(&dimensions, operation.block_shape(), indices)?;
+
+    validate_tile_access(&operation, root, indices.len(), value.r#type().into_owned(), &bindings)?;
+
+    let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
+    inputs.push(root.clone());
+    for ((index, &block), plan) in indices.iter().zip(operation.block_shape()).zip(validated) {
+        inputs.push(plan.stage_start(context, index, block)?);
+    }
+    inputs.push(value.clone());
+    inputs.extend(bindings);
+
+    let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+    let operation = operation.with_input_types(&input_types)?;
+
+    let outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 0, ProgramError);
+
     Ok(())
 }
 
@@ -6918,6 +6976,22 @@ mod tests {
             )))),
         );
         assert!(context.builder().borrow().instructions().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_context_extension_tile_atomic_accumulate() {
+        let context = TestEagerContext::new();
+        let target = ArrayReference::new(Array::vector(vec![2i32, 3, 4, 5, 6]).unwrap());
+        let reference = TestValue::Reference(target.clone());
+        let view = reference.slice_ranges(&[Some(1..4)]).unwrap();
+        let value = TestValue::Array(Array::vector(vec![10i32, 20]).unwrap());
+        let index = TestValue::Array(Array::scalar(1u32).unwrap());
+        let beyond = TestValue::Array(Array::scalar(u32::MAX).unwrap());
+
+        // Only the first element of the second tile lies in the slice. A tile beyond the slice contributes nothing.
+        context.tile_atomic_accumulate(&view, [2], &[index], &value).unwrap();
+        context.tile_atomic_accumulate(&view, [2], &[beyond], &value).unwrap();
+        assert_eq!(target.read(), Ok(Array::vector(vec![2i32, 3, 4, 15, 6]).unwrap()));
     }
 
     #[test]

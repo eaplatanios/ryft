@@ -1,7 +1,6 @@
 #include "triton_compiler.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -41,7 +40,9 @@
 #include "xla/service/gpu/target_constants.h"
 #if defined(RYFT_TRITON_CUDA)
 #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/subprocess_compilation.h"
+#include "xla/stream_executor/semantic_version.h"
 #endif
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 
@@ -82,11 +83,10 @@ class BoundedDiagnostics final : public llvm::raw_ostream {
   bool exceeded_ = false;
 };
 
-// Parses a complete positive decimal option, without accepting trailing characters or integer overflow.
-bool ParseInteger(const std::string& text, int& value) {
-  auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-  return result.ec == std::errc() && result.ptr == text.data() + text.size() && value > 0;
-}
+#if defined(RYFT_TRITON_CUDA)
+// LLVM can default to a newer PTX version than the qualified assembler accepts.
+constexpr int kMaxPtxIsaVersion = CUDA_VERSION < 13000 ? 88 : 90;
+#endif
 
 // Compiles a clone of one static pointer-only TTIR entry. Unsupported ABI extensions fail before publication.
 bool Compile(RYFT_XLA_Triton_Compile_Args* args, llvm::raw_ostream& diagnostics) {
@@ -96,25 +96,34 @@ bool Compile(RYFT_XLA_Triton_Compile_Args* args, llvm::raw_ostream& diagnostics)
     return false;
   }
   bool cuda = platform == "cuda";
-#if !defined(RYFT_TRITON_CUDA)
+  std::string architecture(unwrap(args->architecture));
+  stream_executor::GpuComputeCapability capability;
+  int threads_per_warp = 32;
+  bool valid_architecture;
   if (cuda) {
+#if defined(RYFT_TRITON_CUDA)
+    using FeatureExtension = stream_executor::CudaComputeCapability::FeatureExtension;
+    constexpr stream_executor::SemanticVersion ptx_version(kMaxPtxIsaVersion / 10, kMaxPtxIsaVersion % 10, 0);
+    // Triton selects matrix instructions from the numeric capability. LLVM needs the corresponding features,
+    // so reject targets that XLA would silently downgrade for this PTX version.
+    auto parsed = stream_executor::CudaComputeCapability::FromString(architecture);
+    valid_architecture = parsed.ok() && parsed->ToString() == architecture && parsed->IsAtLeastAmpere() &&
+                         (parsed->feature_extension == FeatureExtension::kNone ||
+                          (parsed->feature_extension == FeatureExtension::kAcceleratedFeatures &&
+                           parsed->IsAtLeastHopper())) &&
+                         xla::gpu::nvptx::ResolveSupportedComputeCapability(*parsed, ptx_version) == *parsed;
+    if (valid_architecture) capability = *parsed;
+#else
     diagnostics << "`cuda` compilation is not included in this compiler\n";
     return false;
-  }
 #endif
-  std::string architecture(unwrap(args->architecture));
-  int major = 0, minor = 0, warps = args->warp_count, stages = args->stage_count;
-  bool valid_architecture = false;
-  if (cuda) {
-    auto separator = architecture.find('.');
-    // CUDA minor zero is accepted separately because ordinary options must be positive.
-    std::string minor_text = separator == std::string::npos ? "" : architecture.substr(separator + 1);
-    valid_architecture = separator != std::string::npos && ParseInteger(architecture.substr(0, separator), major) &&
-                         (minor_text == "0" || ParseInteger(minor_text, minor)) && major >= 8 && major <= 12 &&
-                         minor <= 9;
   } else {
-    valid_architecture = stream_executor::RocmComputeCapability(architecture).is_supported_gfx_version() &&
-                         architecture.find(':') == std::string::npos;
+    stream_executor::RocmComputeCapability rocm_capability(architecture);
+    valid_architecture = rocm_capability.is_supported_gfx_version() && architecture.find(':') == std::string::npos;
+    if (valid_architecture) {
+      threads_per_warp = rocm_capability.threads_per_warp();
+      capability = rocm_capability;
+    }
     for (const char* variable :
          {"TF_XLA_HSACO_CACHE_DIR", "TF_XLA_HSACO_BITCODE_SIZE_THRESHOLD", "TF_ROCM_KEEP_XLA_TEMPFILES"}) {
       if (std::getenv(variable) != nullptr) {
@@ -123,6 +132,7 @@ bool Compile(RYFT_XLA_Triton_Compile_Args* args, llvm::raw_ostream& diagnostics)
       }
     }
   }
+  int warps = args->warp_count, stages = args->stage_count;
   if (!valid_architecture || (warps != 1 && warps != 2 && warps != 4 && warps != 8) || stages < 1 || stages > 8) {
     diagnostics << "invalid target or compiler options\n";
     return false;
@@ -171,13 +181,6 @@ bool Compile(RYFT_XLA_Triton_Compile_Args* args, llvm::raw_ostream& diagnostics)
   }
   std::string entry = function.getName().str();
   int64_t argument_count = function.getNumArguments();
-  stream_executor::GpuComputeCapability capability = stream_executor::CudaComputeCapability(major, minor);
-  int threads_per_warp = 32;
-  if (!cuda) {
-    stream_executor::RocmComputeCapability rocm_capability(architecture);
-    threads_per_warp = rocm_capability.threads_per_warp();
-    capability = rocm_capability;
-  }
   mlir::PassManager passes(context);
   passes.enableVerifier(true);
   xla::gpu::CreateTritonPipeline(&passes, capability, warps, 1, stages);
@@ -254,14 +257,12 @@ bool Compile(RYFT_XLA_Triton_Compile_Args* args, llvm::raw_ostream& diagnostics)
   std::string artifact;
   if (cuda) {
 #if defined(RYFT_TRITON_CUDA)
-    // The qualified CUDA 12.9 and 13.0 assemblers accept PTX 8.8 and 9.0, respectively.
-    // LLVM can emit a newer version by default.
     auto compiled = xla::gpu::nvptx::CompileToPtx(
         llvm_module.get(), capability, xla::DefaultDebugOptionsIgnoringFlags(), [&](llvm::TargetMachine* target) {
           llvm_module->setDataLayout(target->createDataLayout());
           llvm_module->setTargetTriple(target->getTargetTriple());
         },
-        /*max_ptx_isa_version=*/CUDA_VERSION < 13000 ? 88 : 90);
+        /*max_ptx_isa_version=*/kMaxPtxIsaVersion);
     if (!compiled.ok()) {
       diagnostics << compiled.status().ToString() << "\n";
       return false;

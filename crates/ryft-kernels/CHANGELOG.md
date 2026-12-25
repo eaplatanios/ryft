@@ -27,9 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   kernel schedule or `Some(stages)` to override it for this loop. Compiler reports identify ignored hints.
 - `KernelContextExtension::tile_pipeline` now takes `stages` after the tile bound. Pass `None` for the default of
   two stages or `Some(n)` to choose a positive stage count.
-- Kernel sources now use version 3 to record tile store modes. Version 2 added loop pipeline hints. Versions 1 and
-  2 remain readable in JSON. Migrate positional binary formats that omit field counts with the original reader.
-  The semantic key stays at version 1.
+- Kernel source version 2 adds loop pipeline hints and tile store modes. Version 1 remains readable in JSON. Migrate
+  positional binary formats that omit field counts with the original reader. The semantic key stays at version 1.
 - Artifact caches must account for `KernelDefinition::loop_pipeline_stages` alongside the semantic key and
   compiler configuration. Kernel assignments still match across different loop schedules.
 - `KernelContextExtension::tile_load` now takes optional padding. With `None`, every index must select a complete tile.
