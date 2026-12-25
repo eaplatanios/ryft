@@ -1,0 +1,644 @@
+// Standard NVFP4 encoding of contiguous [1, M, N] matrices, with M and N positive multiples of 16.
+// Launch (ceil(N / 128), M / 16, 1) blocks of 256 threads for packing one orientation and 128 for
+// partial maxima and for packing both orientations. Each lane that packs one orientation encodes
+// four columns of two adjacent rows, low coordinate first.
+
+namespace {
+
+using Byte = unsigned char;
+using Counter = unsigned long long;
+
+enum class Blocks { Rows, Columns, Tiles };
+
+// ThreeFry-2x32 with the same key, counter and word order as Ryft's random_uniform([1, M, N]).
+// The first even dimension is M, so one invocation produces both rows at a single column.
+// Consecutive invocations use counters `stride` apart.
+template<unsigned Count>
+__device__ __forceinline__ void threefry(Counter key, Counter counter, Counter stride, uint2 (&words)[Count]) {
+    const unsigned keys[] = {unsigned(key), unsigned(key >> 32), unsigned(key) ^ unsigned(key >> 32) ^ 0x1bd11bda};
+    constexpr unsigned rotations[] = {13, 15, 26, 6, 17, 29, 16, 24};
+
+    // Execute each round for every invocation before proceeding to the next round.
+    #pragma unroll
+    for (unsigned i = 0; i < Count; ++i) {
+        const Counter value = counter + i * stride;
+        words[i] = {unsigned(value) + keys[0], unsigned(value >> 32) + keys[1]};
+    }
+    #pragma unroll
+    for (int block = 0; block < 5; ++block) {
+        #pragma unroll
+        for (int round = 0; round < 4; ++round) {
+            const unsigned rotation = rotations[(block % 2) * 4 + round];
+            #pragma unroll
+            for (unsigned i = 0; i < Count; ++i) {
+                unsigned y = words[i].y;
+                words[i].x += y;
+                words[i].y = __funnelshift_l(y, y, rotation) ^ words[i].x;
+            }
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < Count; ++i) {
+            words[i].x += keys[(block + 1) % 3];
+            words[i].y += keys[(block + 2) % 3] + block + 1;
+        }
+    }
+}
+
+// Round the two block maxima to E4M3 after division by six. Decode the actual stored scales for
+// the element divisions. For zero blocks the smallest positive scale keeps the quotients defined.
+__device__ __forceinline__ unsigned short scales(float& first, float& second) {
+    const float a = fminf(fmaxf(__fdiv_rn(first, 6.0f), 0x1p-9f), 448.0f);
+    const float b = fminf(fmaxf(__fdiv_rn(second, 6.0f), 0x1p-9f), 448.0f);
+    unsigned short packed;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(b), "f"(a));
+    asm("{ .reg .b32 pair; .reg .b16 lo, hi;\n"
+        "  cvt.rn.f16x2.e4m3x2 pair, %2;\n"
+        "  mov.b32 {lo, hi}, pair;\n"
+        "  cvt.f32.f16 %0, lo; cvt.f32.f16 %1, hi; }"
+        : "=f"(first), "=f"(second) : "h"(packed));
+    return packed;
+}
+
+__device__ __forceinline__ unsigned short nearest(float4 values) {
+    unsigned short packed;
+    asm("{ .reg .b8 lo, hi;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 lo, %2, %1;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 hi, %4, %3;\n"
+        "  mov.b16 %0, {lo, hi}; }"
+        : "=h"(packed) : "f"(values.x), "f"(values.y), "f"(values.z), "f"(values.w));
+    return packed;
+}
+
+__device__ __forceinline__ unsigned stochastic(float value, unsigned bits) {
+    const float x = fminf(fmaxf(value, -6.0f), 6.0f);
+    const int binade = max(0, int(__float_as_uint(fabsf(x)) >> 23) - 127);
+    const float units = x * __uint_as_float(unsigned(128 - binade) << 23);
+
+    // The top 24 bits scale exactly. Adding nonnegative noise also maps -0 to +0, so the signed
+    // floor can be converted directly to an integer without losing a negative zero.
+    const int rounded = __float2int_rd(__fmaf_rn(float(bits >> 8), 0x1p-24f, units));
+    return ((unsigned(rounded) >> 28) & 8u) | unsigned(min(abs(rounded) + 2 * binade, 7));
+}
+
+// Packs four values with the conversion instruction for stochastic rounding, the first value in the
+// low bits. A magnitude rounds away from zero when its 16 leading discarded bits and its 16 random
+// bits carry. The first and third values take their low bytes from bits 0 to 7 and 8 to 15 of `bits`
+// and their high bytes from bits 16 to 23 and 24 to 31. The second and fourth values read the same
+// 16 bits in reverse order.
+__device__ __forceinline__ unsigned stochastic(float a, float b, float c, float d, unsigned bits) {
+    unsigned short packed;
+    asm("cvt.rs.satfinite.e2m1x4.f32 %0, {%4, %3, %2, %1}, %5;"
+        : "=h"(packed) : "f"(a), "f"(b), "f"(c), "f"(d), "r"(bits));
+    return packed;
+}
+
+template<unsigned Width>
+__device__ __forceinline__ float maximum(float value) {
+    #pragma unroll
+    for (unsigned mask = 1; mask < Width; mask *= 2) {
+        value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, mask));
+    }
+    return value;
+}
+
+// Rearrange packed row pairs in registers so every lane writes one aligned word of the transpose.
+__device__ __forceinline__ void store_transposed(
+    Byte* elements, unsigned row, unsigned column, unsigned low, unsigned high
+) {
+    const unsigned lane = threadIdx.x % 32;
+
+    // Pair adjacent rows in each byte, with columns 0 and 2 followed by 1 and 3.
+    const unsigned even = (low & 0x0f0f) | ((high & 0x0f0f) << 4);
+    const unsigned odd = ((low & 0xf0f0) >> 4) | (high & 0xf0f0);
+    const unsigned pairs = even | (odd << 16);
+
+    // Exchange row pairs four lanes apart, keeping even or odd columns. Then exchange
+    // four-row groups eight lanes apart so each lane holds one column of eight rows.
+    const unsigned adjacent = __shfl_xor_sync(0xffffffff, pairs, 4);
+    const unsigned halves = __byte_perm(pairs, adjacent, lane & 4 ? 0x3726 : 0x5140);
+    const unsigned other = __shfl_xor_sync(0xffffffff, halves, 8);
+    const unsigned packed = __byte_perm(halves, other, lane & 8 ? 0x3276 : 0x5410);
+    const Counter word = Counter(column + lane / 4 % 4) * (gridDim.y * 2) + row / 8;
+    reinterpret_cast<unsigned*>(elements)[word] = packed;
+}
+
+template<Blocks Layout, bool Stochastic>
+__device__ __forceinline__ void encode(
+    const float (&values)[4][2], const float* global_scale, const Counter* state, Byte* elements, Byte* block_scales,
+    unsigned row, unsigned column, unsigned n, Byte* transposed_elements = nullptr
+) {
+    const unsigned lane = threadIdx.x % 32;
+    const Counter index = Counter(row) * n + column;
+    float x[4], y[4], scale[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[i] = __fdiv_rn(values[i][0], *global_scale);
+        y[i] = __fdiv_rn(values[i][1], *global_scale);
+    }
+
+    if constexpr (Layout == Blocks::Columns) {
+        // The eight groups of four lanes in a warp see the same columns in different row pairs.
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float value = fmaxf(fabsf(x[i]), fabsf(y[i]));
+            #pragma unroll
+            for (unsigned mask = 4; mask < 32; mask *= 2) {
+                value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, mask));
+            }
+            scale[i] = value;
+        }
+        const unsigned low = scales(scale[0], scale[1]);
+        const unsigned high = scales(scale[2], scale[3]);
+        if (lane < 4) *reinterpret_cast<unsigned*>(block_scales + Counter(row / 16) * n + column) = low | (high << 16);
+    } else {
+        float first = 0.0f, second = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            first = fmaxf(first, fabsf(x[i]));
+            second = fmaxf(second, fabsf(y[i]));
+        }
+        if constexpr (Layout == Blocks::Rows) {
+            first = maximum<4>(first);
+            second = maximum<4>(second);
+            const unsigned short pair = scales(first, second);
+            if (lane % 4 == 0) {
+                block_scales[index / 16] = Byte(pair);
+                block_scales[(index + n) / 16] = Byte(pair >> 8);
+            }
+        } else {
+            first = second = maximum<32>(fmaxf(first, second));
+            const unsigned short pair = scales(first, second);
+            if (lane == 0) block_scales[Counter(row / 16) * (n / 16) + column / 16] = Byte(pair);
+        }
+        scale[0] = first;
+        scale[1] = second;
+    }
+
+    uint2 words[4];
+    if constexpr (Stochastic) threefry(state[0], state[1] + Counter(row / 2) * n + column, 1, words);
+    unsigned short low = 0, high = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[i] = __fdiv_rn(x[i], scale[Layout == Blocks::Columns ? i : 0]);
+        y[i] = __fdiv_rn(y[i], scale[Layout == Blocks::Columns ? i : 1]);
+        if constexpr (Stochastic) {
+            low |= stochastic(x[i], words[i].x) << (4 * i);
+            high |= stochastic(y[i], words[i].y) << (4 * i);
+        }
+    }
+    if constexpr (!Stochastic) {
+        low = nearest({x[0], x[1], x[2], x[3]});
+        high = nearest({y[0], y[1], y[2], y[3]});
+    }
+    *reinterpret_cast<unsigned short*>(elements + index / 2) = low;
+    *reinterpret_cast<unsigned short*>(elements + (index + n) / 2) = high;
+    if (transposed_elements != nullptr) store_transposed(transposed_elements, row, column, low, high);
+}
+
+template<Blocks Layout, bool Stochastic>
+__device__ __forceinline__ void pack(
+    const float* __restrict__ input, const float* global_scale, const Counter* state,
+    Byte* __restrict__ elements, Byte* __restrict__ block_scales, unsigned n,
+    Byte* __restrict__ transposed_elements = nullptr
+) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned row = blockIdx.y * 16 + 2 * (Layout == Blocks::Rows ? warp : lane / 4);
+    const unsigned column = blockIdx.x * 128 + (Layout == Blocks::Rows ? lane * 4 : warp * 16 + lane % 4 * 4);
+    if (column >= n) return;
+
+    const Counter index = Counter(row) * n + column;
+    const float4 a = *reinterpret_cast<const float4*>(input + index);
+    const float4 b = *reinterpret_cast<const float4*>(input + index + n);
+    const float values[4][2] = {{a.x, b.x}, {a.y, b.y}, {a.z, b.z}, {a.w, b.w}};
+    encode<Layout, Stochastic>(values, global_scale, state, elements, block_scales, row, column, n, transposed_elements);
+}
+
+// Signed Hadamard transform of the 16 rows of one column. The butterflies proceed from the most
+// significant bit of the row coordinate to the least significant.
+__device__ __forceinline__ void hadamard(float (&values)[16]) {
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) {
+        if ((0xd7e8u >> i) & 1u) values[i] = -values[i];
+    }
+    #pragma unroll
+    for (unsigned stride = 8; stride != 0; stride /= 2) {
+        #pragma unroll
+        for (unsigned i = 0; i < 16; ++i) {
+            if (i & stride) continue;
+            const float a = values[i];
+            const float b = values[i + stride];
+            values[i] = a + b;
+            values[i + stride] = a - b;
+        }
+    }
+
+    // Each core reduction starts at positive zero. A zero's sign can affect only other zeros,
+    // so it suffices to canonicalize the sign after the last butterfly.
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) values[i] = __fadd_rn(values[i], 0.0f) * 0.25f;
+}
+
+__device__ __forceinline__ float2 warp_maxima(float2 value) {
+    // The bit representation of nonnegative magnitudes preserves their order.
+    return {__uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(value.x))),
+            __uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(value.y)))};
+}
+
+// A divisor with its correctly rounded reciprocal.
+struct Divisor {
+    float value, reciprocal;
+};
+
+// Correctly rounded quotient. One correction of the product with the reciprocal rounds like the
+// division for every pair of significands and keeps the sign of a zero. The correction requires a
+// non-zero numerator, the divisor and their quotient in [2^-100, 2^100). The division of such a
+// quotient by a block scale meets the same requirement.
+template<bool Fast>
+__device__ __forceinline__ float divide(float a, const Divisor& b) {
+    if constexpr (Fast) {
+        const float q = __fmul_rn(a, b.reciprocal);
+        return __fmaf_rn(-__fmaf_rn(q, b.value, -a), b.reciprocal, q);
+    } else {
+        return __fdiv_rn(a, b.value);
+    }
+}
+
+// Range of the non-zero magnitudes that one thread divides by a global scale, as bit patterns.
+struct Range {
+    unsigned low = 0xffffffffu, high = 0;
+
+    __device__ __forceinline__ void add(unsigned magnitude) {
+        low = min(low, magnitude - 1);
+        high = max(high, magnitude);
+    }
+
+    // Returns whether a numerator with `shift` significand bits, the divisor or a quotient can leave
+    // the range of the corrected product. The sign bit of a negative divisor counts as its exponent.
+    __device__ __forceinline__ bool irregular(float divisor, unsigned shift) const {
+        const unsigned exponent = __float_as_uint(divisor) >> 23;
+        if (exponent - 27 >= 200) return true;
+        return low < (max(exponent, 126u) - 99 << shift) - 1 || high >= (min(exponent, 127u) + 100 << shift);
+    }
+};
+
+// Packs eight columns of two adjacent rows. Every block of 16 columns spans two adjacent lanes.
+template<bool Stochastic, bool Fast>
+__device__ __forceinline__ void pack_rows(
+    const unsigned (&raw)[2][4], const Divisor& global, const uint2 (&words)[8], unsigned short& stored,
+    unsigned (&packed)[2]
+) {
+    float x[2][8], maxima[2] = {};
+    #pragma unroll
+    for (unsigned r = 0; r < 2; ++r) {
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            x[r][i] = divide<Fast>(__uint_as_float((raw[r][i / 2] >> (16 * (i % 2))) << 16), global);
+            maxima[r] = fmaxf(maxima[r], fabsf(x[r][i]));
+        }
+        maxima[r] = fmaxf(maxima[r], __shfl_xor_sync(0xffffffff, maxima[r], 1));
+    }
+    stored = scales(maxima[0], maxima[1]);
+    #pragma unroll
+    for (unsigned r = 0; r < 2; ++r) {
+        const Divisor block = {maxima[r], Fast ? __frcp_rn(maxima[r]) : 0.0f};
+        packed[r] = 0;
+        if constexpr (Stochastic) {
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                packed[r] |= stochastic(divide<Fast>(x[r][i], block), r ? words[i].y : words[i].x) << (4 * i);
+            }
+        } else {
+            #pragma unroll
+            for (unsigned i = 0; i < 8; i += 4) {
+                const float4 quotients = {
+                    divide<Fast>(x[r][i], block), divide<Fast>(x[r][i + 1], block), divide<Fast>(x[r][i + 2], block),
+                    divide<Fast>(x[r][i + 3], block),
+                };
+                packed[r] |= unsigned(nearest(quotients)) << (4 * i);
+            }
+        }
+    }
+}
+
+// Packs the 16 transformed rows of one column.
+template<bool Stochastic, bool Fast>
+__device__ __forceinline__ void pack_column(
+    const float (&transformed)[16], const Divisor& global, const uint2 (&words)[8], Byte& stored, Counter& packed
+) {
+    float values[16], maximum = 0.0f;
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) {
+        values[i] = divide<Fast>(transformed[i], global);
+        maximum = fmaxf(maximum, fabsf(values[i]));
+    }
+    float unused = maximum;
+    stored = Byte(scales(maximum, unused));
+    const Divisor block = {maximum, Fast ? __frcp_rn(maximum) : 0.0f};
+    packed = 0;
+    if constexpr (Stochastic) {
+        #pragma unroll
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned bits = i % 2 ? words[i / 2].y : words[i / 2].x;
+            packed |= Counter(stochastic(divide<Fast>(values[i], block), bits)) << (4 * i);
+        }
+    } else {
+        #pragma unroll
+        for (unsigned i = 0; i < 16; i += 4) {
+            const float4 quotients = {
+                divide<Fast>(values[i], block), divide<Fast>(values[i + 1], block), divide<Fast>(values[i + 2], block),
+                divide<Fast>(values[i + 3], block),
+            };
+            packed |= Counter(nearest(quotients)) << (4 * i);
+        }
+    }
+}
+
+// Offset of the scale of `block` in `row` for a matrix with `blocks` blocks per row. The tiled order
+// is the one in which cuBLASLt reads the scales of a matrix product: tiles of 128 rows and 4 blocks,
+// ordered by rows and then by blocks, with the 32 rows of each quarter of a tile interleaved.
+template<bool Tiled>
+__device__ __forceinline__ Counter scale_offset(Counter row, Counter block, Counter blocks) {
+    if constexpr (Tiled) {
+        const Counter tile = (row / 128) * (blocks / 4) + block / 4;
+        return tile * 512 + row % 32 * 16 + row % 128 / 32 * 4 + block % 4;
+    } else {
+        return row * blocks + block;
+    }
+}
+
+// Each thread first packs eight columns of two adjacent rows. It then packs the 16 transformed rows
+// of one column, which become one aligned word of the transpose. Idle tail lanes must participate
+// in the exchanges and the vote of the first part.
+template<bool Stochastic, bool Tiled>
+__device__ __forceinline__ void pack_pair(
+    const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
+    Byte* elements, Byte* block_scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
+) {
+    const unsigned thread = threadIdx.x;
+    uint2 words[8];
+    {
+        const unsigned row = blockIdx.y * 16 + 2 * (thread / 16);
+        const unsigned column = blockIdx.x * 128 + thread % 16 * 8;
+        const bool valid = column < n;
+        const Counter index = Counter(row) * n + column;
+        const Divisor global = {*scale, __frcp_rn(*scale)};
+        unsigned raw[2][4] = {};
+        Range range;
+        if (valid) {
+            #pragma unroll
+            for (unsigned r = 0; r < 2; ++r) {
+                const uint4 loaded = *reinterpret_cast<const uint4*>(input + index + Counter(r) * n);
+                raw[r][0] = loaded.x, raw[r][1] = loaded.y, raw[r][2] = loaded.z, raw[r][3] = loaded.w;
+                #pragma unroll
+                for (unsigned i = 0; i < 8; ++i) range.add((raw[r][i / 2] >> (16 * (i % 2))) & 0x7fffu);
+            }
+            if constexpr (Stochastic) threefry(state[0], state[1] + Counter(row / 2) * n + column, 1, words);
+        }
+
+        // The lanes of a warp exchange block maxima, so they repeat the division together.
+        unsigned short stored;
+        unsigned packed[2];
+        pack_rows<Stochastic, true>(raw, global, words, stored, packed);
+        if (__any_sync(0xffffffff, range.irregular(global.value, 7))) {
+            pack_rows<Stochastic, false>(raw, global, words, stored, packed);
+        }
+        if (valid) {
+            #pragma unroll
+            for (unsigned r = 0; r < 2; ++r) {
+                if (thread % 2 == 0) {
+                    block_scales[scale_offset<Tiled>(row + r, column / 16, n / 16)] = Byte(stored >> (8 * r));
+                }
+                *reinterpret_cast<unsigned*>(elements + (index + Counter(r) * n) / 2) = packed[r];
+            }
+        }
+    }
+
+    const unsigned column = blockIdx.x * 128 + thread;
+    if (column >= n) return;
+    const Counter index = Counter(blockIdx.y) * 16 * n + column;
+    const Divisor global = {*transformed_scale, __frcp_rn(*transformed_scale)};
+    float values[16];
+    Range range;
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) values[i] = __uint_as_float(unsigned(input[index + Counter(i) * n]) << 16);
+    hadamard(values);
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) range.add(__float_as_uint(values[i]) & 0x7fffffffu);
+
+    // Both draws use the original coordinates. The transformed draw skips the first M*N/2 pairs
+    // and each invocation produces two adjacent rows of this column.
+    if constexpr (Stochastic) {
+        const Counter start = Counter(gridDim.y) * 8 * n;
+        threefry(state[0], state[1] + start + Counter(blockIdx.y) * 8 * n + column, n, words);
+    }
+    Byte stored;
+    Counter packed;
+    if (range.irregular(global.value, 23)) {
+        pack_column<Stochastic, false>(values, global, words, stored, packed);
+    } else {
+        pack_column<Stochastic, true>(values, global, words, stored, packed);
+    }
+    transposed_scales[scale_offset<Tiled>(column, blockIdx.y, gridDim.y)] = stored;
+    reinterpret_cast<Counter*>(transposed_elements)[Counter(column) * gridDim.y + blockIdx.y] = packed;
+}
+
+// The paired packer with the conversion instruction for stochastic rounding. The quotient of a block
+// maximum is the maximum of the quotients, so the block scales match the divisions of the elements.
+// Each element is multiplied by the reciprocal of the product of its decoded block scale and the
+// global scale. Every word of random_bits([1, M, N / 4]) rounds four columns and every word of the
+// following random_bits([1, M / 4, N]) rounds four transformed rows.
+template<bool Tiled>
+__device__ __forceinline__ void pack_pair_native(
+    const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
+    Byte* elements, Byte* block_scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
+) {
+    const unsigned thread = threadIdx.x;
+    uint2 words[2];
+    {
+        const unsigned row = blockIdx.y * 16 + 2 * (thread / 16);
+        const unsigned column = blockIdx.x * 128 + thread % 16 * 8;
+        const bool valid = column < n;
+        const Counter index = Counter(row) * n + column;
+        const float global = *scale;
+        float x[2][8] = {}, maxima[2] = {};
+        if (valid) {
+            #pragma unroll
+            for (unsigned r = 0; r < 2; ++r) {
+                const uint4 loaded = *reinterpret_cast<const uint4*>(input + index + Counter(r) * n);
+                const unsigned raw[4] = {loaded.x, loaded.y, loaded.z, loaded.w};
+                #pragma unroll
+                for (unsigned i = 0; i < 8; ++i) {
+                    x[r][i] = __uint_as_float((raw[i / 2] >> (16 * (i % 2))) << 16);
+                    maxima[r] = fmaxf(maxima[r], fabsf(x[r][i]));
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned r = 0; r < 2; ++r) {
+            maxima[r] = __fdiv_rn(fmaxf(maxima[r], __shfl_xor_sync(0xffffffff, maxima[r], 1)), global);
+        }
+        const unsigned short stored = scales(maxima[0], maxima[1]);
+        if (valid) {
+            threefry(state[0], state[1] + Counter(row / 2) * (n / 4) + column / 4, 1, words);
+            #pragma unroll
+            for (unsigned r = 0; r < 2; ++r) {
+                const float factor = __fdiv_rn(1.0f, __fmul_rn(maxima[r], global));
+                float y[8];
+                #pragma unroll
+                for (unsigned i = 0; i < 8; ++i) y[i] = __fmul_rn(x[r][i], factor);
+                const unsigned packed = stochastic(y[0], y[1], y[2], y[3], r ? words[0].y : words[0].x)
+                    | stochastic(y[4], y[5], y[6], y[7], r ? words[1].y : words[1].x) << 16;
+                if (thread % 2 == 0) {
+                    block_scales[scale_offset<Tiled>(row + r, column / 16, n / 16)] = Byte(stored >> (8 * r));
+                }
+                *reinterpret_cast<unsigned*>(elements + (index + Counter(r) * n) / 2) = packed;
+            }
+        }
+    }
+
+    const unsigned column = blockIdx.x * 128 + thread;
+    if (column >= n) return;
+    const Counter index = Counter(blockIdx.y) * 16 * n + column;
+    const float global = *transformed_scale;
+    float values[16], maximum = 0.0f;
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) values[i] = __uint_as_float(unsigned(input[index + Counter(i) * n]) << 16);
+    hadamard(values);
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) maximum = fmaxf(maximum, fabsf(values[i]));
+    maximum = __fdiv_rn(maximum, global);
+    float unused = maximum;
+    const Byte stored = Byte(scales(maximum, unused));
+    const float factor = __fdiv_rn(1.0f, __fmul_rn(maximum, global));
+
+    // The second draw follows the M*N/8 invocations of the first. Each invocation produces two
+    // adjacent groups of four rows of this column.
+    const Counter start = Counter(gridDim.y) * 2 * n;
+    threefry(state[0], state[1] + start + Counter(blockIdx.y) * 2 * n + column, n, words);
+    Counter packed = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const float a = __fmul_rn(values[4 * i], factor), b = __fmul_rn(values[4 * i + 1], factor);
+        const float c = __fmul_rn(values[4 * i + 2], factor), d = __fmul_rn(values[4 * i + 3], factor);
+        packed |= Counter(stochastic(a, b, c, d, i % 2 ? words[i / 2].y : words[i / 2].x)) << (16 * i);
+    }
+    transposed_scales[scale_offset<Tiled>(column, blockIdx.y, gridDim.y)] = stored;
+    reinterpret_cast<Counter*>(transposed_elements)[Counter(column) * gridDim.y + blockIdx.y] = packed;
+}
+
+} // namespace
+
+extern "C" __global__ void ryft_nvfp4_rows(
+    const float* input, const float* global_scale, Byte* elements, Byte* scales, unsigned n
+) {
+    pack<Blocks::Rows, false>(input, global_scale, nullptr, elements, scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_columns(
+    const float* input, const float* global_scale, Byte* elements, Byte* scales, unsigned n
+) {
+    pack<Blocks::Columns, false>(input, global_scale, nullptr, elements, scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_tiles(
+    const float* input, const float* global_scale, Byte* elements, Byte* scales, unsigned n
+) {
+    pack<Blocks::Tiles, false>(input, global_scale, nullptr, elements, scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_tiles_transposed(
+    const float* input, const float* global_scale, Byte* elements, Byte* scales, Byte* transposed_elements, unsigned n
+) {
+    pack<Blocks::Tiles, false>(input, global_scale, nullptr, elements, scales, n, transposed_elements);
+}
+
+extern "C" __global__ void ryft_nvfp4_rows_stochastic(
+    const float* input, const float* global_scale, const Counter* state, Byte* elements, Byte* scales,
+    unsigned n
+) {
+    pack<Blocks::Rows, true>(input, global_scale, state, elements, scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_columns_stochastic(
+    const float* input, const float* global_scale, const Counter* state, Byte* elements, Byte* scales,
+    unsigned n
+) {
+    pack<Blocks::Columns, true>(input, global_scale, state, elements, scales, n);
+}
+
+// Launch 128 threads over the same 16 x 128 tiles as the paired packer. Idle tail lanes must
+// participate in the warp reductions and the barrier.
+extern "C" __global__ void ryft_nvfp4_maxima(
+    const unsigned short* input, float* original_maxima, float* transformed_maxima, unsigned n
+) {
+    const unsigned column = blockIdx.x * 128 + threadIdx.x;
+    float2 value = {};
+    if (column < n) {
+        const Counter index = Counter(blockIdx.y) * 16 * n + column;
+        float values[16];
+        #pragma unroll
+        for (unsigned i = 0; i < 16; ++i) {
+            values[i] = __uint_as_float(unsigned(input[index + Counter(i) * n]) << 16);
+            value.x = fmaxf(value.x, fabsf(values[i]));
+        }
+        hadamard(values);
+        #pragma unroll
+        for (unsigned i = 0; i < 16; ++i) value.y = fmaxf(value.y, fabsf(values[i]));
+    }
+
+    __shared__ float2 maxima[4];
+    value = warp_maxima(value);
+    if (threadIdx.x % 32 == 0) maxima[threadIdx.x / 32] = value;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        value = warp_maxima(threadIdx.x < 4 ? maxima[threadIdx.x] : float2{});
+        if (threadIdx.x == 0) {
+            const Counter index = Counter(blockIdx.y) * gridDim.x + blockIdx.x;
+            original_maxima[index] = value.x;
+            transformed_maxima[index] = value.y;
+        }
+    }
+}
+
+extern "C" __global__ void ryft_nvfp4_pair(
+    const unsigned short* input, const float* scale, const float* transformed_scale, Byte* elements, Byte* scales,
+    Byte* transposed_elements, Byte* transposed_scales, unsigned n
+) {
+    pack_pair<false, false>(
+        input, scale, transformed_scale, nullptr, elements, scales, transposed_elements, transposed_scales, n);
+}
+
+// The tiled entry points require complete tiles in both orientations (i.e., multiples of 128 rows and
+// columns) and write both scale arrays in the order of a matrix product.
+extern "C" __global__ void ryft_nvfp4_pair_tiled(
+    const unsigned short* input, const float* scale, const float* transformed_scale, Byte* elements, Byte* scales,
+    Byte* transposed_elements, Byte* transposed_scales, unsigned n
+) {
+    pack_pair<false, true>(
+        input, scale, transformed_scale, nullptr, elements, scales, transposed_elements, transposed_scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_pair_stochastic(
+    const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
+    Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
+) {
+    pack_pair<true, false>(
+        input, scale, transformed_scale, state, elements, scales, transposed_elements, transposed_scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_pair_stochastic_native(
+    const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
+    Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
+) {
+    pack_pair_native<false>(
+        input, scale, transformed_scale, state, elements, scales, transposed_elements, transposed_scales, n);
+}
+
+extern "C" __global__ void ryft_nvfp4_pair_stochastic_native_tiled(
+    const unsigned short* input, const float* scale, const float* transformed_scale, const Counter* state,
+    Byte* elements, Byte* scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
+) {
+    pack_pair_native<true>(
+        input, scale, transformed_scale, state, elements, scales, transposed_elements, transposed_scales, n);
+}
