@@ -3430,7 +3430,7 @@ pub(super) mod tests {
 
     impl KernelCompilerBinding {
         /// Counts entries into the binding's body verifier, independently of the compilation callback.
-        pub(in crate::kernels) fn with_inspection_count(mut self, count: Arc<AtomicUsize>) -> Self {
+        pub(crate) fn with_inspection_count(mut self, count: Arc<AtomicUsize>) -> Self {
             let inspect = self.inspect;
             self.inspect = Arc::new(move |definition, action| {
                 count.fetch_add(1, Ordering::Relaxed);
@@ -3462,7 +3462,7 @@ pub(super) mod tests {
     /// `FAMILY` distinguishes otherwise identical families, so that tests can stage the operations of one family and
     /// select a compiler for another.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub(in crate::kernels) struct FixtureExtension<const FAMILY: usize> {
+    pub(crate) struct FixtureExtension<const FAMILY: usize> {
         key: u32,
     }
 
@@ -3594,7 +3594,7 @@ pub(super) mod tests {
 
     /// Traces a scalar identity through a typed operation of the fixture compiler. A zero key models an extension
     /// without a semantic encoding.
-    pub(in crate::kernels) fn extended_definition(key: u32) -> KernelDefinition<FixtureExtension<0>> {
+    pub(crate) fn extended_definition(key: u32) -> KernelDefinition<FixtureExtension<0>> {
         KernelDefinition::trace(scalar_call(), |(references, _)| {
             let input = references[0].read()?;
             let output = references[0].context().bind(
@@ -4029,7 +4029,7 @@ pub(super) mod tests {
     }
 
     /// Admits only extensions from `FAMILY` while keeping all other compiler inputs fixed.
-    pub(in crate::kernels) fn extension_binding<const FAMILY: usize>(target: &'static str) -> KernelCompilerBinding {
+    pub(crate) fn extension_binding<const FAMILY: usize>(target: &'static str) -> KernelCompilerBinding {
         KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<FAMILY>>(
             Compiler,
             FixtureTarget::Available,

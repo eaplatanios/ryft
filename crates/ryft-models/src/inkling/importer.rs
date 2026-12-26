@@ -507,7 +507,7 @@ pub(super) mod tests {
     }
 
     /// Returns a packed checkpoint for the family integration tests.
-    pub(in crate::inkling) fn test_packed_checkpoint() -> impl ArrayCheckpoint {
+    pub(crate) fn test_packed_checkpoint() -> impl ArrayCheckpoint {
         packed_checkpoint().0
     }
 

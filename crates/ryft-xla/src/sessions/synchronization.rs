@@ -481,7 +481,7 @@ mod tests {
 
     impl SessionWorkTracker {
         /// Returns whether any shard still has outstanding submissions.
-        pub(in crate::sessions) fn has_pending_work(&self) -> bool {
+        pub(crate) fn has_pending_work(&self) -> bool {
             self.shards.iter().any(|shard| !shard.lock().pending.is_empty())
         }
     }

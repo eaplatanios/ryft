@@ -779,7 +779,7 @@ pub(super) mod tests {
     use super::*;
 
     /// Returns the reduced configuration with experts whose sizes fill whole `MXFP4` blocks.
-    pub(in crate::mistral) fn packed_configuration() -> Mistral5Configuration {
+    pub(crate) fn packed_configuration() -> Mistral5Configuration {
         Mistral5Configuration { expert_latent_size: 32, expert_size: 64, ..Mistral5Configuration::reduced() }
     }
 

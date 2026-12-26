@@ -205,9 +205,9 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
         }
     }
 
-    /// Creates the source carrier from which the backward specializations of `rules` are derived,
-    /// whose transposition invokes the retained backward rule directly.
-    pub(in crate::operations::composites) fn for_backward_specialization(
+    /// Creates the source carrier from which the backward specializations of `rules` are derived, whose transposition
+    /// invokes the retained backward rule directly.
+    pub(crate) fn for_backward_specialization(
         rules: S,
         leading_input_count: usize,
         seed_extent_count: usize,

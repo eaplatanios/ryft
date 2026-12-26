@@ -1818,7 +1818,7 @@ pub(super) mod tests {
     }
 
     /// Uses the schedule tuner's compiler decisions with a registered CPU handler in region selection tests.
-    pub(in crate::kernels) fn schedule_binding(
+    pub(crate) fn schedule_binding(
         schedule: KernelSchedule,
         handler: &'static str,
         reports: Arc<AtomicUsize>,
