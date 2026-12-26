@@ -3039,8 +3039,8 @@ impl BlockScaledDotConfiguration {
         self
     }
 
-    /// Specializes input preparation for a particular domain. A [`BlockQuantizer`] can combine block scaling, random
-    /// sampling and packing for the forward and backward contractions without changing the numerical policy.
+    /// Pairs this configuration with a [`BlockQuantizer`] for the domain's tracer type `V`. The forward and backward
+    /// rules share the quantizer, which can specialize both input preparation and contraction.
     #[inline]
     pub fn with_quantizer<V: Parameter>(self, quantizer: impl 'static + BlockQuantizer<V>) -> BlockScaledDotOptions<V> {
         BlockScaledDotOptions { configuration: self, quantizer: Some(Arc::new(quantizer)) }
@@ -3389,15 +3389,17 @@ pub trait BlockQuantizer<V: Parameter>: Send + Sync {
     }
 }
 
-// TODO(eaplatanios): Why is this separate from `BlockScaledDotConfiguration`? Should we not make `quantizer` part of `BlockScaledDotConfiguration` directly?
-/// A [`BlockScaledDotConfiguration`] together with an optional domain-specific quantizer. Both [`block_scaled_dot`]
-/// and [`parallel_block_scaled_dot`] also accept a configuration directly.
+/// A [`BlockScaledDotConfiguration`] paired with an optional [`BlockQuantizer`] for the tracer type `V`. Keeping the
+/// quantizer here lets callers reuse, compare and hash the same configuration across domains. The quantizer depends
+/// on `V` and need not implement equality or hashing. Pass the configuration directly to [`block_scaled_dot`] or
+/// [`parallel_block_scaled_dot`] for portable execution, or use [`BlockScaledDotConfiguration::with_quantizer`]
+/// to specialize it for one domain.
 #[derive(Clone)]
 pub struct BlockScaledDotOptions<V: Parameter> {
     /// Numerical policy shared by the forward and backward contractions.
     configuration: BlockScaledDotConfiguration,
 
-    /// Optional specialization for preparing an input of a contraction.
+    /// Optional specialization of input preparation and contraction.
     quantizer: Option<Arc<dyn BlockQuantizer<V>>>,
 }
 
@@ -3484,7 +3486,8 @@ where
     D::Operation: 'static,
     DomainTracingContext<D>: StagingContext<Type = ArrayType, Constant = D::Constant, Operation = D::Operation>,
 {
-    /// Returns the [`BlockScaledDotConfiguration`] of this [`BlockScaledDot`].
+    /// Returns the [`BlockScaledDotConfiguration`] shared by the forward and backward rules. Reusing this configuration
+    /// in another product leaves the choice of [`BlockQuantizer`] to the caller.
     #[inline]
     pub fn configuration(&self) -> &BlockScaledDotConfiguration {
         &self.configuration
@@ -4177,12 +4180,11 @@ enum BlockScaledDotBackwardInputs<'o, V: Parameter> {
 /// Shapes and permutations that normalize the inputs of a [`BlockScaledDot`] to the rank-3 layout
 /// `[batch, free, contracting]`, together with the rules that operate on that layout.
 struct BlockScaledDotRules<'o, V: Parameter> {
-    // TODO(eaplatanios): Mvoe after `configuration` or make it part of the configuration as per the earlier TODO.
-    /// Optional backend specialization for normalized inputs.
-    quantizer: Option<&'o dyn BlockQuantizer<V>>,
-
     /// [`BlockScaledDotConfiguration`] of the rules.
     configuration: &'o BlockScaledDotConfiguration,
+
+    /// Optional backend specialization for normalized inputs.
+    quantizer: Option<&'o dyn BlockQuantizer<V>>,
 
     /// Floating-point data type used for quantization and intermediate arithmetic.
     computation_type: DataType,
@@ -4315,8 +4317,8 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
         // Retain the original shapes and output shape alongside the canonical shapes so that the forward and
         // backward rules can restore the public layouts after their contractions.
         let rules = Self {
-            quantizer: options.quantizer.as_deref(),
             configuration,
+            quantizer: options.quantizer.as_deref(),
             computation_type,
             lhs_cotangent_type: lhs_type.cotangent()?.data_type(),
             rhs_cotangent_type: rhs_type.cotangent()?.data_type(),
