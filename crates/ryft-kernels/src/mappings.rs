@@ -472,8 +472,9 @@ impl BlockMapping {
 
     /// Returns whether every access through this mapping selects a complete aligned block of an array of `shape`.
     /// Checks the last position on every axis of a [recognized tiling](Self::tiling_counts). For any other mapping,
-    /// such as one that follows a [planar snake](crate::planar_snake), each start must be a multiple of its block
-    /// extent, and the bounds of the starts over `grid` must keep every block inside the array.
+    /// such as one that follows a [snake traversal](crate::KernelContextExtension::snake_tile_indices), each start
+    /// must be a multiple of its block extent, and the bounds of the starts over `grid` must keep every block inside
+    /// the array.
     ///
     /// The array may extend beyond the last block. Programs may visit the same block, so this does not prove
     /// disjointness or coverage. Use the owning call's specialized grid. Grid axes and blocks must have positive

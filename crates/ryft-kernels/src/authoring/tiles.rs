@@ -1,8 +1,9 @@
 //! Tile traversal and image window helpers for kernel bodies.
 //!
-//! [`planar_snake`] maps a linear work index to a pair of tile indices, so that consecutive programs visit neighboring
-//! tiles. [`Im2Col`] reads the channels of a pixel from an overlapping image window. Both stage portable operations,
-//! which every kernel compiler and the host interpreter can check in the same way as handwritten indexing.
+//! [`KernelContextExtension::snake_tile_indices`] maps a linear work index to a pair of tile indices, so that
+//! consecutive programs visit neighboring tiles. [`ImageWindows`] reads the channels of a pixel from an overlapping
+//! image window, which other frameworks call `im2col`. Both stage portable operations, which every kernel compiler
+//! and the host interpreter can check in the same way as handwritten indexing.
 
 use ryft_core::{
     Add, And, Array, ArrayIrType, ArrayIrValue, Axis, Compare, ConvertElementType, DataType, DimensionBounds,
@@ -16,34 +17,12 @@ use crate::indexing::TileLoadOperation;
 use crate::mappings::BoundaryPolicy;
 use crate::operations::{KernelExtension, KernelOperation};
 
-/// Maps a linear work index to a pair of `U32` tile indices in a rectangular grid of the given `shape`.
-///
-/// The traversal splits `minor_axis` into strips of up to `tile_width` elements. Within each strip, the minor
-/// coordinate varies fastest. The other coordinate reverses direction from one strip to the next, keeping consecutive
-/// tiles close at strip boundaries. For example, `shape = [5, 3]`, `minor_axis = 0` and `tile_width = 2` visit each
-/// tile at the following linear index:
-///
-/// ```text
-///   0   2   4
-///   1   3   5
-///  10   8   6
-///  11   9   7
-///  12  13  14
-/// ```
-///
-/// Pass a grid coordinate whose bounds fit the traversal or a scalar `U32` array whose value is less than
-/// `shape[0] * shape[1]`. The result is always in array axis order. Use it as the block indices of a [tile
-/// load](KernelContextExtension::tile_load).
-///
-/// # Errors
-///
-/// Returns a [`ProgramError`] for an invalid axis, a zero extent or width, a grid size exceeding `u32::MAX`,
-/// an incompatible index type, or a failure to stage the indexing arithmetic.
-pub fn planar_snake<C, Extension>(
+/// Stages the index arithmetic of [`KernelContextExtension::snake_tile_indices`].
+pub(super) fn snake_tile_indices<C, Extension>(
     index: &Tracer<C>,
     shape: [usize; 2],
     minor_axis: impl Into<Axis>,
-    tile_width: usize,
+    strip_width: usize,
 ) -> Result<[Tracer<C>; 2], ProgramError>
 where
     C: NamedAxes
@@ -52,11 +31,11 @@ where
 {
     let axis = minor_axis.into().normalize(2)?;
     let Some(size) = shape[0].checked_mul(shape[1]).filter(|&size| size > 0 && u32::try_from(size).is_ok()) else {
-        return Err(TypeError::invalid("a planar snake grid must contain between 1 and `u32::MAX` tiles").into());
+        return Err(TypeError::invalid("a snake traversal grid must contain between 1 and `u32::MAX` tiles").into());
     };
 
-    if tile_width == 0 {
-        return Err(TypeError::invalid("a planar snake tile width must be positive").into());
+    if strip_width == 0 {
+        return Err(TypeError::invalid("a snake traversal strip width must be positive").into());
     }
 
     let context = index.context();
@@ -67,7 +46,7 @@ where
         ArrayIrType::Array(array) if array.rank() == 0 && array.data_type() == DataType::U32 => index.clone(),
         _ => {
             return Err(TypeError::invalid(
-                "a planar snake index must be a dimension bounded by the grid or a scalar `u32` array",
+                "a snake traversal index must be a dimension bounded by the grid or a scalar `u32` array",
             )
             .into());
         }
@@ -83,16 +62,16 @@ where
 
     let minor_extent = shape[axis];
     let major_extent = shape[1 - axis];
-    let (major, minor) = if tile_width >= minor_extent {
+    let (major, minor) = if strip_width >= minor_extent {
         split(&index, minor_extent)?
     } else {
-        let (strip, offset) = split(&index, major_extent * tile_width)?;
-        let (mut major, mut minor) = split(&offset, tile_width)?;
+        let (strip, offset) = split(&index, major_extent * strip_width)?;
+        let (mut major, mut minor) = split(&offset, strip_width)?;
 
         // Keep each divisor a positive constant so that the GPU compiler emits plain unsigned division without a guard.
-        let tail = minor_extent % tile_width;
+        let tail = minor_extent % strip_width;
         if tail != 0 {
-            let last = strip.equal(&scalar(minor_extent / tile_width)?)?;
+            let last = strip.equal(&scalar(minor_extent / strip_width)?)?;
             let (last_major, last_minor) = split(&offset, tail)?;
             major = last.select(&last_major, &major)?;
             minor = last.select(&last_minor, &minor)?;
@@ -101,7 +80,7 @@ where
         let one = scalar(1)?;
         let odd = strip.and(&one)?.equal(&one)?;
         let reverse = scalar(major_extent - 1)?.sub(&major)?;
-        let start = strip.mul(&scalar(tile_width)?)?;
+        let start = strip.mul(&scalar(strip_width)?)?;
         (odd.select(&reverse, &major)?, start.add(&minor)?)
     };
 
@@ -117,9 +96,10 @@ where
 /// view[row, dy, dx, c] = padded[batch, y + dy, x + dx, c]
 /// ```
 ///
-/// Use a grid coordinate or loop index to select the row for each [load](Self::load). The view stages a
-/// [masked tile load](TileLoadOperation) for the selected channels. Only those channels need storage.
-pub struct Im2Col<'o, C: StagingContext, const N: usize> {
+/// Create the view with [`KernelContextExtension::image_windows`]. Use a grid coordinate or loop index to select the
+/// row for each [load](Self::load). The view stages a [masked tile load](TileLoadOperation) for the selected channels.
+/// Only those channels need storage.
+pub struct ImageWindows<'o, C: StagingContext, const N: usize> {
     /// Image reference of static shape `[batch, spatial..., channels]`, without the padding.
     source: &'o Tracer<C>,
 
@@ -138,34 +118,30 @@ pub struct Im2Col<'o, C: StagingContext, const N: usize> {
     rows: usize,
 }
 
-impl<'o, C, Extension, const N: usize> Im2Col<'o, C, N>
+impl<'o, C, Extension, const N: usize> ImageWindows<'o, C, N>
 where
     C: NamedAxes
         + StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
     Extension: KernelExtension,
 {
-    /// Views a reference of shape `[batch, spatial..., channels]` as windows with unit strides. Each pair in `padding`
-    /// gives the number of zeros before and after the corresponding spatial axis. An axis of length `s` with padding
-    /// `(lo, hi)` and window size `k` contributes `s + lo + hi - k + 1` positions per image.
-    ///
-    /// # Errors
-    ///
-    /// Requires a static source with one to three spatial axes and a byte-sized or wider element type that represents
-    /// zero. Rejects an empty or oversized window and dimensions that cannot represent the padded coordinates, row
-    /// count or first masked position.
-    pub fn new(source: &'o Tracer<C>, window: [usize; N], padding: [(usize, usize); N]) -> Result<Self, ProgramError> {
+    /// Validates the arguments of [`KernelContextExtension::image_windows`].
+    pub(super) fn new(
+        source: &'o Tracer<C>,
+        window: [usize; N],
+        padding: [(usize, usize); N],
+    ) -> Result<Self, ProgramError> {
         let r#type = source.r#type();
 
         let Some(input) = r#type.referent().filter(|input| (1..=3).contains(&N) && input.rank() == N + 2) else {
-            return Err(TypeError::invalid("im2col requires a reference with one to three spatial axes").into());
+            return Err(TypeError::invalid("image windows require a reference with one to three spatial axes").into());
         };
 
         let Some(shape) = input.static_dimensions() else {
-            return Err(TypeError::invalid("im2col requires a static input shape").into());
+            return Err(TypeError::invalid("image windows require a static input shape").into());
         };
 
         if input.data_type().bit_width() < 8 {
-            return Err(TypeError::invalid("im2col requires at least one byte per element").into());
+            return Err(TypeError::invalid("image windows require at least one byte per element").into());
         }
 
         input.validate_zero()?;
@@ -177,18 +153,18 @@ where
 
             let padded = shape[axis + 1].checked_add(lo).and_then(|s| s.checked_add(hi));
             let Some(padded) = padded.filter(|&s| s < MAX_DIMENSION_EXTENT) else {
-                return Err(TypeError::invalid("a padded im2col axis exceeds the dimension range").into());
+                return Err(TypeError::invalid("a padded image axis exceeds the dimension range").into());
             };
 
             if window[axis] == 0 || window[axis] > padded {
-                return Err(TypeError::invalid(format!("the im2col window must fit padded axis {axis}")).into());
+                return Err(TypeError::invalid(format!("the image window must fit padded axis {axis}")).into());
             }
 
             positions[axis] = padded - window[axis] + 1;
             rows = rows
                 .checked_mul(positions[axis])
                 .filter(|&n| n < MAX_DIMENSION_EXTENT)
-                .ok_or_else(|| TypeError::invalid("the im2col row count exceeds the dimension range"))?;
+                .ok_or_else(|| TypeError::invalid("the image window count exceeds the dimension range"))?;
         }
 
         Ok(Self { source, window, lower: padding.map(|(lo, _)| lo), positions, rows })
@@ -214,7 +190,10 @@ where
         let input = r#type.referent().unwrap();
         let channels = input.dimension(N + 1).value().unwrap();
         if width == 0 || channels.checked_add(width).is_none_or(|end| end > MAX_DIMENSION_EXTENT) {
-            return Err(TypeError::invalid("im2col requires a positive channel width that fits a dimension").into());
+            return Err(TypeError::invalid(
+                "an image window load requires a positive channel width that fits a dimension",
+            )
+            .into());
         }
 
         let context = self.source.context();
@@ -290,7 +269,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_planar_snake() {
+    fn test_snake_tile_indices() {
         // Read row-major tile numbers in traversal order. Zero is reserved for an out-of-bounds load.
         for (shape, axis, width, scalar, expected) in [
             // The final partial strip runs forward in the first grid and backward in the second.
@@ -315,7 +294,7 @@ mod tests {
                 } else {
                     coordinates[0].clone()
                 };
-                let indices = planar_snake(&index, shape, axis, width)?;
+                let indices = index.context().snake_tile_indices(&index, shape, axis, width)?;
                 let value = references[0].context().tile_load(&references[0], [1, 1], &indices, Some(0u32))?;
                 references[1].write(&value.reshape([1])?)
             })
@@ -328,27 +307,27 @@ mod tests {
     }
 
     #[test]
-    fn test_planar_snake_invalid_arguments() {
+    fn test_snake_tile_indices_invalid_arguments() {
         let context = TestContext::new();
         let index = context.input(ArrayType::scalar(DataType::U32).into());
 
         // Reject empty grids and both host and device overflow before staging any arithmetic.
         for shape in [[0, 3], [usize::MAX, 2], [u32::MAX as usize, 2]] {
             assert_eq!(
-                planar_snake(&index, shape, 0, 1).unwrap_err(),
+                index.context().snake_tile_indices(&index, shape, 0, 1).unwrap_err(),
                 ProgramError::Type(TypeError::invalid(
-                    "a planar snake grid must contain between 1 and `u32::MAX` tiles",
+                    "a snake traversal grid must contain between 1 and `u32::MAX` tiles",
                 )),
             );
         }
 
         assert_eq!(
-            planar_snake(&index, [2, 3], 2, 1).unwrap_err(),
+            index.context().snake_tile_indices(&index, [2, 3], 2, 1).unwrap_err(),
             ProgramError::Axis(AxisError::OutOfBounds { axis: 2.into(), rank: 2 }),
         );
         assert_eq!(
-            planar_snake(&index, [2, 3], 0, 0).unwrap_err(),
-            ProgramError::Type(TypeError::invalid("a planar snake tile width must be positive")),
+            index.context().snake_tile_indices(&index, [2, 3], 0, 0).unwrap_err(),
+            ProgramError::Type(TypeError::invalid("a snake traversal strip width must be positive")),
         );
 
         // A grid coordinate must be provably in range. A scalar work index must already be unsigned.
@@ -360,50 +339,52 @@ mod tests {
         ] {
             let index = context.input(index_type);
             assert_eq!(
-                planar_snake(&index, [2, 3], 0, 1).unwrap_err(),
+                index.context().snake_tile_indices(&index, [2, 3], 0, 1).unwrap_err(),
                 ProgramError::Type(TypeError::invalid(
-                    "a planar snake index must be a dimension bounded by the grid or a scalar `u32` array",
+                    "a snake traversal index must be a dimension bounded by the grid or a scalar `u32` array",
                 )),
             );
         }
     }
 
     #[test]
-    fn test_im2_col_new() {
+    fn test_image_windows_new() {
         let context = TestContext::new();
         let input = context.input(ReferenceType::new(ArrayType::new_static(DataType::F32, [2, 3, 4])).into());
-        let view = Im2Col::new(&input, [2], [(1, 2)]).unwrap();
+        let view = input.context().image_windows(&input, [2], [(1, 2)]).unwrap();
         assert_eq!(view.positions, [5]);
         assert_eq!(view.rows, 10);
 
         assert_eq!(
-            Im2Col::new(&input, [1, 1], [(0, 0); 2]).err(),
-            Some(ProgramError::Type(TypeError::invalid("im2col requires a reference with one to three spatial axes"))),
+            input.context().image_windows(&input, [1, 1], [(0, 0); 2]).err(),
+            Some(ProgramError::Type(TypeError::invalid(
+                "image windows require a reference with one to three spatial axes"
+            ))),
         );
         for size in [0, 4] {
             assert_eq!(
-                Im2Col::new(&input, [size], [(0, 0)]).err(),
-                Some(ProgramError::Type(TypeError::invalid("the im2col window must fit padded axis 0"))),
+                input.context().image_windows(&input, [size], [(0, 0)]).err(),
+                Some(ProgramError::Type(TypeError::invalid("the image window must fit padded axis 0"))),
             );
         }
         assert_eq!(
-            Im2Col::new(&input, [1], [(usize::MAX, 0)]).err(),
-            Some(ProgramError::Type(TypeError::invalid("a padded im2col axis exceeds the dimension range"))),
+            input.context().image_windows(&input, [1], [(usize::MAX, 0)]).err(),
+            Some(ProgramError::Type(TypeError::invalid("a padded image axis exceeds the dimension range"))),
         );
         assert_eq!(
-            Im2Col::new(&input, [1], [(0, MAX_DIMENSION_EXTENT / 2)]).err(),
-            Some(ProgramError::Type(TypeError::invalid("the im2col row count exceeds the dimension range"))),
+            input.context().image_windows(&input, [1], [(0, MAX_DIMENSION_EXTENT / 2)]).err(),
+            Some(ProgramError::Type(TypeError::invalid("the image window count exceeds the dimension range"))),
         );
 
         let packed = context.input(ReferenceType::new(ArrayType::new_static(DataType::U4, [1, 3, 4])).into());
         assert_eq!(
-            Im2Col::new(&packed, [1], [(0, 0)]).err(),
-            Some(ProgramError::Type(TypeError::invalid("im2col requires at least one byte per element"))),
+            packed.context().image_windows(&packed, [1], [(0, 0)]).err(),
+            Some(ProgramError::Type(TypeError::invalid("image windows require at least one byte per element"))),
         );
     }
 
     #[test]
-    fn test_im2_col_load() {
+    fn test_image_windows_load() {
         let shape = [2, 2, 2, 3];
         let operation = KernelCallOperation::from_tiled_output(
             &[ArrayType::new_static(DataType::U32, shape), ArrayType::scalar(DataType::U32)],
@@ -414,7 +395,7 @@ mod tests {
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
-            let image = Im2Col::new(&references[0], [2, 2], [(1, 0), (0, 1)])?;
+            let image = references[0].context().image_windows(&references[0], [2, 2], [(1, 0), (0, 1)])?;
             let offset = references[1].read()?;
             let channel = references[0].context().scalar::<u32>(1)?;
             let pixel = image.load(&coordinates[0], [&offset, &offset], &channel, 3)?;
@@ -443,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn test_im2_col_load_volume() {
+    fn test_image_windows_load_volume() {
         let shape = [1, 2, 2, 3, 1];
         let operation = KernelCallOperation::from_tiled_output(
             &[ArrayType::new_static(DataType::U32, shape)],
@@ -454,7 +435,7 @@ mod tests {
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
-            let volume = Im2Col::new(&references[0], [2, 1, 2], [(0, 0); 3])?;
+            let volume = references[0].context().image_windows(&references[0], [2, 1, 2], [(0, 0); 3])?;
             let one = references[0].context().scalar::<u32>(1)?;
             let zero = &coordinates[1];
             let pixel = volume.load(&coordinates[0], [&one, zero, &one], zero, 1)?;
@@ -469,16 +450,16 @@ mod tests {
     }
 
     #[test]
-    fn test_im2_col_load_invalid_width() {
+    fn test_image_windows_load_invalid_width() {
         let context = TestContext::new();
         let input = context.input(ReferenceType::new(ArrayType::new_static(DataType::F32, [1, 3, 4])).into());
-        let image = Im2Col::new(&input, [2], [(0, 0)]).unwrap();
+        let image = input.context().image_windows(&input, [2], [(0, 0)]).unwrap();
         let zero = context.scalar::<u32>(0).unwrap();
         for width in [0, MAX_DIMENSION_EXTENT, usize::MAX] {
             assert_eq!(
                 image.load(&zero, [&zero], &zero, width).unwrap_err(),
                 ProgramError::Type(TypeError::invalid(
-                    "im2col requires a positive channel width that fits a dimension"
+                    "an image window load requires a positive channel width that fits a dimension"
                 )),
             );
         }

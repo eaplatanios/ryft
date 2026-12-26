@@ -28,29 +28,29 @@ use serde_json::{Value as JsonValue, json};
 use ryft_core::macros::{check_builders, check_count};
 use ryft_core::{
     Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArrayType, Atom,
-    AtomId, BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError, Cast, CollectiveOptions,
-    CompositeJvpRule, CompositeOperation, ConstantOperation, Context, CotangentAccumulator, CustomCallOperation,
-    CustomRuleSource, DeviceMesh, DifferentiableOperation, DifferentiableType, DifferentiationContext,
-    DifferentiationDriver, DifferentiationDual, DifferentiationError, DifferentiationPolicy, DimensionVariable,
-    DiskCache, Domain, EffectClass, Effects, FlatProgram, GuardOperation, InputRegionProvenance, Instruction,
-    InterpretableOperation, InterpretationDriver, LogicalMesh, MaybeZero, MeshAxisType, MeshContext, NamedAxes,
-    NamedAxis, Operation as CoreOperation, OperationBoundaryPruning, OperationFoldOutput, OperationProvider,
-    OutputRegionProvenance, ParallelAllGather, ParallelAllGatherOutputVariance, ParallelPermute, ParallelReduce,
-    PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
-    PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder, ProgramError, Provenance, ReductionKind,
-    ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceDischargeContext,
+    AtomId, AxisIndex, BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError, Cast,
+    CollectiveOptions, Compare, CompositeJvpRule, CompositeOperation, ConstantOperation, Context, CotangentAccumulator,
+    CustomCallOperation, CustomRuleSource, DataType, DeviceMesh, DifferentiableOperation, DifferentiableType,
+    DifferentiationContext, DifferentiationDriver, DifferentiationDual, DifferentiationError, DifferentiationPolicy,
+    DimensionVariable, DiskCache, Domain, DynamicUpdateSlice, EffectClass, Effects, Fill, FlatProgram, GuardOperation,
+    InputRegionProvenance, Instruction, InterpretableOperation, InterpretationDriver, LogicalMesh, MaybeZero,
+    MeshAxisType, MeshContext, NamedAxes, NamedAxis, Operation as CoreOperation, OperationBoundaryPruning,
+    OperationFoldOutput, OperationProvider, OutputRegionProvenance, ParallelAllGather, ParallelAllGatherOutputVariance,
+    ParallelPermute, ParallelReduce, PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue,
+    PartialValue, PartiallyEvaluatableOperation, Placeholder, Program, ProgramBuilder, ProgramError, Provenance,
+    ReductionKind, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceDischargeContext,
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
     Region, RegionArena, RegionDataFlow, RegionId, RegionInterface, RegionLiveness, RegionRef, RegionRole, RegionSlot,
-    ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, StagingContext, Tracer, TracingContext,
-    TransposableOperation, TranspositionContext, TranspositionDriver, Type as CoreType, TypeError,
-    TypeIdentityRenaming, Typed, TypedProgram, Value, ZeroOperation,
+    Reshape, Select, ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, Slice, StagingContext, Tracer,
+    TracingContext, TransposableOperation, TranspositionContext, TranspositionDriver, Type as CoreType, TypeError,
+    TypeIdentityRenaming, Typed, TypedProgram, Value, ValueProjection, ZeroOperation,
 };
 use ryft_kernels::{
     KernelBatch, KernelCall, KernelCallContext, KernelCallOperation, KernelCallOperationFamily, KernelCompiler,
     KernelCompilerReport, KernelDefinition, KernelEffects, KernelError, KernelExecutionKey,
     KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
     KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
-    NoKernelExtension, PeerBinding, PeerKernel,
+    NoKernelExtension, PeerBinding, PeerKernel, PeerProtocol,
 };
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
@@ -60,8 +60,8 @@ use crate::kernels::caching::KernelArtifact;
 use crate::kernels::tuning::SharedKernelCompiler;
 use crate::kernels::{
     CustomCallOperationKernelExtension, KernelCallError, KernelCallKey, KernelCustomCallAdapter,
-    VerifiedKernelCompilationExtension, loop_configuration, placed_custom_call, unbound_kernel_axis_message,
-    validate_kernel_input_sharding,
+    PEER_COUNTERS_ATTRIBUTE, VerifiedKernelCompilationExtension, loop_configuration, placed_custom_call,
+    unbound_kernel_axis_message, validate_kernel_input_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
@@ -326,15 +326,22 @@ impl TryFrom<KernelExtension> for NoKernelExtension {
 
 /// Canonical kernel operation retained inside the XLA operation family until explicit compiler selection.
 ///
-/// The payload contains only operation metadata. Its computations remain ordinary attached regions of the XLA program,
-/// so effect, reference, identity, and structural validation continue to inspect the actual current body. Generic
-/// differentiation requires a kernel rule supported by the owner and rejects this carrier. Reference discharge replays
-/// a kernel call over value inputs with its local body region intact, so unselected calls in dormant custom rules
-/// survive outer reference discharge, while rejecting individual kernel body instructions.
-/// [`Operation::region_data_flow`](ryft_core::Operation::region_data_flow) forwards the payload's declaration
-/// unchanged, including custom rules and opaque carriers that publish references.
+/// The payload contains only the operation metadata and, for a native peer call, its communication protocol.
+/// [`Self::operation`] does not expose the protocol. The computations of the operation remain ordinary attached regions
+/// of the XLA program, so effect, reference, identity, and structural validation continue to inspect the actual current
+/// body. Generic differentiation requires a kernel rule supported by the owner and rejects this carrier. Reference
+/// discharge replays a kernel call over value inputs with its local body region intact, so unselected calls in dormant
+/// custom rules survive outer reference discharge, while rejecting individual kernel body instructions.
+/// [`Operation::region_data_flow`](ryft_core::Operation::region_data_flow) forwards the payload's
+/// declaration unchanged, including custom rules and opaque carriers that publish references.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KernelOperation(PortableKernelOperation<KernelExtension>);
+pub struct KernelOperation {
+    /// Canonical kernel instruction.
+    operation: PortableKernelOperation<KernelExtension>,
+
+    /// Protocol of a native peer call, whose remote inputs hold their local sources until the runtime maps them.
+    peers: Option<Arc<PeerCall>>,
+}
 
 impl KernelOperation {
     /// Wraps a canonical kernel instruction without changing its semantic contract.
@@ -349,20 +356,20 @@ impl KernelOperation {
     /// Wraps a [`KernelCallOperation`] in a [`KernelOperation`].
     #[inline]
     fn call(operation: KernelCallOperation) -> Self {
-        Self(PortableKernelOperation::Call(operation))
+        Self { operation: PortableKernelOperation::Call(operation), peers: None }
     }
 
     /// Returns the canonical operation metadata. Computations belong to the containing instruction's regions.
     #[inline]
     pub fn operation(&self) -> &PortableKernelOperation<KernelExtension> {
-        &self.0
+        &self.operation
     }
 }
 
 impl Display for KernelOperation {
     #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(&self.0, formatter)
+        self.render(formatter, 0)
     }
 }
 
@@ -372,7 +379,7 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> From<PortableKe
     #[inline]
     fn from(operation: PortableKernelOperation<Extension>) -> Self {
         // Widening an extension family into `KernelExtension` is infallible.
-        Self(operation.map_extension(|extension| Ok(extension.into())).unwrap())
+        Self { operation: operation.map_extension(|extension| Ok(extension.into())).unwrap(), peers: None }
     }
 }
 
@@ -381,22 +388,22 @@ impl CoreOperation for KernelOperation {
 
     #[inline]
     fn name(&self) -> &'static str {
-        self.0.name()
+        self.operation.name()
     }
 
     #[inline]
     fn defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]> {
-        self.0.defined_type_identities()
+        self.operation.defined_type_identities()
     }
 
     #[inline]
     fn region_slots(&self) -> &'static [RegionSlot] {
-        self.0.region_slots()
+        self.operation.region_slots()
     }
 
     #[inline]
     fn validate_region_interfaces(&self, region_interfaces: &[RegionInterface<Type>]) -> Result<(), ProgramError> {
-        self.0.validate_region_interfaces(region_interfaces)
+        self.operation.validate_region_interfaces(region_interfaces)
     }
 
     #[inline]
@@ -405,7 +412,7 @@ impl CoreOperation for KernelOperation {
         input_types: &[Type],
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Vec<Option<Vec<Type>>>, TypeError> {
-        self.0.infer_region_input_types(input_types, region_interfaces)
+        self.operation.infer_region_input_types(input_types, region_interfaces)
     }
 
     #[inline]
@@ -414,7 +421,7 @@ impl CoreOperation for KernelOperation {
         input_types: &[Type],
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Vec<Type>, TypeError> {
-        self.0.infer_output_types(input_types, region_interfaces)
+        self.operation.infer_output_types(input_types, region_interfaces)
     }
 
     #[inline]
@@ -423,22 +430,22 @@ impl CoreOperation for KernelOperation {
         input_types: &[Type],
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Option<Vec<OperationFoldOutput>>, TypeError> {
-        self.0.fold(input_types, region_interfaces)
+        self.operation.fold(input_types, region_interfaces)
     }
 
     #[inline]
     fn input_region_provenance(&self, region_index: usize, input_index: usize) -> InputRegionProvenance {
-        self.0.input_region_provenance(region_index, input_index)
+        self.operation.input_region_provenance(region_index, input_index)
     }
 
     #[inline]
     fn output_region_provenance(&self, output_index: usize) -> Vec<OutputRegionProvenance> {
-        self.0.output_region_provenance(output_index)
+        self.operation.output_region_provenance(output_index)
     }
 
     #[inline]
     fn region_data_flow(&self) -> RegionDataFlow<'_> {
-        self.0.region_data_flow()
+        self.operation.region_data_flow()
     }
 
     #[inline]
@@ -449,44 +456,44 @@ impl CoreOperation for KernelOperation {
         regions: &mut dyn RegionLiveness,
     ) -> Result<Option<OperationBoundaryPruning<Self>>, ProgramError> {
         Ok(self
-            .0
+            .operation
             .prune_boundary(input_types, used_outputs, regions)?
-            .map(|pruning| pruning.map_operation(Self)))
+            .map(|pruning| pruning.map_operation(|operation| Self { operation, peers: self.peers.clone() })))
     }
 
     #[inline]
     fn is_zero(&self, output_index: usize) -> bool {
-        self.0.is_zero(output_index)
+        self.operation.is_zero(output_index)
     }
 
     #[inline]
     fn region_capture_input_count(&self, region_index: usize) -> Option<usize> {
-        self.0.region_capture_input_count(region_index)
+        self.operation.region_capture_input_count(region_index)
     }
 
     #[inline]
     fn reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
-        self.0.reference_output_identity_input(output_index)
+        self.operation.reference_output_identity_input(output_index)
     }
 
     #[inline]
     fn allows_reference_access_through_region_input(&self, region_index: usize, mode: ReferenceAccessMode) -> bool {
-        self.0.allows_reference_access_through_region_input(region_index, mode)
+        self.operation.allows_reference_access_through_region_input(region_index, mode)
     }
 
     #[inline]
     fn defers_reference_discharge(&self) -> bool {
-        self.0.defers_reference_discharge()
+        self.operation.defers_reference_discharge()
     }
 
     #[inline]
     fn requires_fresh_storage(&self) -> bool {
-        self.0.requires_fresh_storage()
+        self.operation.requires_fresh_storage()
     }
 
     #[inline]
     fn effects(&self) -> Cow<'_, Effects> {
-        self.0.effects()
+        self.operation.effects()
     }
 
     #[inline]
@@ -494,12 +501,16 @@ impl CoreOperation for KernelOperation {
         &self,
         renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
     ) -> Result<Self, TypeError> {
-        Ok(Self(self.0.rename_type_identities(renaming)?))
+        Ok(Self { operation: self.operation.rename_type_identities(renaming)?, peers: self.peers.clone() })
     }
 
     #[inline]
     fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
-        self.0.render(formatter, indentation)
+        // An ordinary call reads every input it receives. Distinguish a native call that replaces some of them.
+        if let Some(peers) = &self.peers {
+            write!(formatter, "peer[mesh={}, counters={}] ", peers.mesh.logical_mesh(), peers.counters)?;
+        }
+        self.operation.render(formatter, indentation)
     }
 }
 
@@ -513,7 +524,7 @@ where
         driver: &D,
         inputs: &[ReferenceDischargeValue<C, P>],
     ) -> Result<Vec<ReferenceDischargeValue<C, P>>, ProgramError> {
-        let PortableKernelOperation::Call(_) = &self.0 else {
+        let PortableKernelOperation::Call(_) = &self.operation else {
             return Err(ProgramError::MalformedProgram(format!(
                 "unselected kernel operation `{}` requires owner reference discharge",
                 self.name(),
@@ -562,7 +573,7 @@ where
         driver: &D,
         inputs: &[PartialEvaluationValue<C::Value>],
     ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
-        if let PortableKernelOperation::Call(call) = &self.0 {
+        if let PortableKernelOperation::Call(call) = &self.operation {
             // The inputs are validated against the original call signature first, because the trailing scalar prefetch
             // values are split off by position.
             let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
@@ -596,11 +607,17 @@ where
         driver: &D,
         inputs: &[ArrayIrBatch<C::Value>],
     ) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError> {
-        let PortableKernelOperation::Call(call) = &self.0 else {
+        let PortableKernelOperation::Call(call) = &self.operation else {
             return Err(BatchingError::UnsupportedOperation {
                 message: format!("kernel operation `{}` must be batched through its complete kernel call", self.name()),
             });
         };
+
+        if self.peers.is_some() {
+            return Err(BatchingError::UnsupportedOperation {
+                message: "a native peer call requires one program per rank".to_owned(),
+            });
+        }
 
         call.validate_region_count(driver.region_count())?;
 
@@ -1007,11 +1024,14 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
     /// `axis`. The outputs follow [`PeerKernel::interpret`] order, including the complete gathered input before the
     /// declared outputs when present. Gathered inputs and multicast outputs are invariant on `axis`.
     ///
-    /// This is a portable fallback for native peer execution. Ordinary XLA collectives materialize remote inputs before
-    /// their local uses and exchange completed outputs. A chunk size affects only native staging. The selected compiler
-    /// receives the ordinary [`KernelDefinition`] with all inputs supplied locally. XLA owns the buffers and the
-    /// dependencies between the collectives and the call. The whole program must run on an addressable mesh.
-    /// As for any collective, every participant must reach the call in the same order.
+    /// XLA collectives materialize remote inputs before the local call and exchange completed outputs afterward. The
+    /// selected compiler receives the local [`KernelDefinition`], including any extension operations, with all inputs
+    /// supplied locally. Select a [binding](KernelCompilerBinding::new_with_extensions) for that extension family. A
+    /// chunk size affects only native staging.
+    ///
+    /// XLA owns the buffers and the dependencies between the collectives and the call. To order two stages, pass the
+    /// first call's output as an input to the second. Each participant must reach the calls in the same order on an
+    /// addressable mesh. A single call cannot express a wait between two ranks' local kernel invocations.
     ///
     /// A [`shard_map`](ryft_core::shard_map()) body for a kernel with a single local input can pass its
     /// [`ArrayTracer`](crate::ArrayTracer) through the kernel's array IR context.
@@ -1030,12 +1050,12 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::Type`] when the axis is absent, unchecked or has the wrong size.
-    /// Propagates mismatched builders, input count errors and the errors of the collectives and
-    /// [`KernelCallContext::call_kernel`].
-    fn stage_peer_kernel(
+    /// Returns [`ProgramError::Type`] when the kernel has [exchange points](PeerKernel::exchange_points), which require
+    /// a [`PeerKernelBinding`], or when the axis is absent, unchecked or has the wrong size. Propagates mismatched
+    /// builders, input count errors and the errors of the collectives and [`KernelCallContext::call_kernel`].
+    fn stage_peer_kernel<Extension: PortableKernelExtension + Into<KernelExtension>>(
         &self,
-        kernel: &PeerKernel,
+        kernel: &PeerKernel<Extension>,
         axis: &str,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError>
@@ -1043,8 +1063,7 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
         Self: StagingContext + NamedAxes,
         Tracer<Self>: Cast<Type> + ParallelAllGather<Type> + ParallelPermute<Type> + ParallelReduce<Type>,
     {
-        /// Gather along the leading dimension, preserving an explicit request for row-major storage. A shape-changing
-        /// collective clears layout metadata. A layout cast restores it without changing the new extent or variation.
+        /// Gather complete rows along the leading dimension in rank order.
         fn gather<C: StagingContext<Type = Type>>(value: &Tracer<C>, axis: &str) -> Result<Tracer<C>, ProgramError>
         where
             Tracer<C>: Cast<Type> + ParallelAllGather<Type>,
@@ -1055,12 +1074,13 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
                 CollectiveOptions::tiled(),
                 ParallelAllGatherOutputVariance::Invariant,
             )?;
-            if let Some(layout) = <&ArrayType>::try_from(value.r#type().as_ref())?.layout() {
-                let output = <&ArrayType>::try_from(gathered.r#type().as_ref())?.clone().with_layout(layout.clone());
-                gathered.cast(Type::Array(output), &[])
-            } else {
-                Ok(gathered)
-            }
+            restore_peer_layout(gathered, value)
+        }
+
+        // A collective can only run before or after the call. This check also covers [`Self::stage_peer_protocol`].
+        if kernel.exchange_points() > 0 {
+            let message = "XLA collectives cannot run at an exchange point, which requires a native peer binding";
+            return Err(TypeError::invalid(message).into());
         }
 
         let ranks = kernel.ranks();
@@ -1137,6 +1157,95 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
 
         if let Some(value) = gathered {
             outputs.insert(0, value);
+        }
+
+        Ok(outputs)
+    }
+
+    /// Stages a verified [`PeerProtocol`] in a [`shard_map`](ryft_core::shard_map()) over its manual mesh axis. Each
+    /// device runs the local body once. XLA then transfers windows of the resulting arrays in the order established by
+    /// [`PeerKernel::verify_protocol`]. The next call can consume these outputs as ordinary inputs.
+    ///
+    /// The mesh supplies logical rank order. Use the protocol's [mesh](PeerProtocol::mesh) for compilation to select
+    /// the same physical devices. Every participant enters the same collectives. XLA owns the buffers through their
+    /// last use and can run independent transfers concurrently. Signals and waits become data dependencies between the
+    /// calls and transfers. The bodies can run concurrently even if one rank waits for another before starting, because
+    /// they read only immutable inputs.
+    ///
+    /// Inputs and outputs follow [`Self::stage_peer_kernel`]. A transfer snapshots its source before updating the
+    /// destination, including when the windows overlap. A rank-specific update can make an invariant output vary over
+    /// the mesh axis. A [multicast store](ryft_kernels::PeerStep::MulticastStore) gathers the window from every rank
+    /// before selecting one, so it moves as much data as a [load-reduction](ryft_kernels::PeerStep::LoadReduce).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for an unverified protocol, a mesh other than the protocol's single checked manual
+    /// axis or a kernel with [exchange points](PeerKernel::exchange_points). Propagates kernel staging and array
+    /// operation errors.
+    fn stage_peer_protocol<const N: usize, Extension: PortableKernelExtension + Into<KernelExtension>>(
+        &self,
+        protocol: &PeerProtocol<'_, N, Extension>,
+        inputs: &[Self::Value],
+    ) -> Result<Vec<Self::Value>, ProgramError>
+    where
+        Self: StagingContext + NamedAxes,
+        Tracer<Self>: Cast<Type> + ParallelAllGather<Type> + ParallelPermute<Type> + ParallelReduce<Type>,
+    {
+        if !protocol.is_verified() {
+            return Err(TypeError::invalid("XLA requires a verified peer protocol").into());
+        }
+
+        let logical = protocol.mesh().logical_mesh();
+        let [dimension] = logical.axes() else {
+            return Err(TypeError::invalid("XLA peer protocols require one manual mesh axis").into());
+        };
+        let axis = dimension.name();
+        if !matches!(self.named_axis(axis), Some(NamedAxis::Mesh { mesh, .. }) if &mesh == logical) {
+            return Err(TypeError::invalid(format!("XLA peer protocol requires mesh `{logical}`")).into());
+        }
+
+        let mut outputs = self.stage_peer_kernel(protocol.kernel(), axis, inputs)?;
+        for transfer in protocol.transfers() {
+            let source = transfer.source();
+            let destination = transfer.destination();
+            let input = ValueProjection::<ArrayType>::into_projected(outputs[source.slot()].clone())?;
+            let output = ValueProjection::<ArrayType>::into_projected(outputs[destination.slot()].clone())?;
+
+            // Read just the source window. A reduction needs every contributor in rank order. A copy between two owners
+            // can instead send the window directly to its only reader.
+            let range = source.elements();
+            let window = input.flatten()?.slice(&[range.start], &[range.end], &[1])?;
+            let update = if transfer.reduction().is_none() && destination.owners().is_power_of_two() {
+                let from = source.owners().trailing_zeros() as usize;
+                let to = destination.owners().trailing_zeros() as usize;
+                if from == to { window } else { window.parallel_permute(axis, vec![(from, to)])? }
+            } else {
+                // All ranks receive the same ordered rows and read the same source ranks. Only the later choice of
+                // destination can introduce new variation.
+                let rows = window.parallel_all_gather_with_options(
+                    axis,
+                    0,
+                    CollectiveOptions::default(),
+                    ParallelAllGatherOutputVariance::Invariant,
+                )?;
+                transfer.read(|rank| rows.index_axis(0, rank, false))?
+            };
+
+            // Only the destination rank changes for a unicast transfer. Keep both reads on the previous version of the
+            // output until the new version is complete.
+            let scalar = ArrayType::scalar(DataType::U64);
+            let offset = output.domain().fill(&scalar, destination.elements().start as u64)?;
+            let updated = output.flatten()?.dynamic_update_slice(&update, &[offset])?;
+            let updated = updated.reshape(output.r#type().shape().clone())?;
+            let updated = if destination.owners().is_power_of_two() {
+                let owner = u64::from(destination.owners().trailing_zeros());
+                let rank = output.domain().axis_index(axis)?;
+                rank.equal(&output.domain().fill(&scalar, owner)?)?.select(&updated, &output)?
+            } else {
+                updated
+            };
+
+            outputs[destination.slot()] = restore_peer_layout(updated.into_value(), output.value())?;
         }
 
         Ok(outputs)
@@ -1362,6 +1471,231 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
 
 impl<C: Context<Type = Type, Constant = Constant, Operation = Operation>> KernelStagingContext for C {}
 
+/// Restores an explicit row-major layout after gathering or updating a flat window. Shape changes clear layout
+/// metadata. Keep the new extent and manual variation when restoring the original layout.
+fn restore_peer_layout<C: StagingContext<Type = Type>>(
+    value: Tracer<C>,
+    original: &Tracer<C>,
+) -> Result<Tracer<C>, ProgramError>
+where
+    Tracer<C>: Cast<Type>,
+{
+    if let Some(layout) = <&ArrayType>::try_from(original.r#type().as_ref())?.layout() {
+        let output = <&ArrayType>::try_from(value.r#type().as_ref())?.clone().with_layout(layout.clone());
+        value.cast(Type::Array(output), &[])
+    } else {
+        Ok(value)
+    }
+}
+
+/// A native compiler binding paired with a verified communication protocol. Use the backend's constructor to obtain
+/// one, pass [its compiler](Self::binding) to the compilation options, and [stage](Self::stage) inside a single checked
+/// manual [`shard_map`](ryft_core::shard_map()). All ranks must enter the same call.
+///
+/// Direct peer inputs and outputs connect exactly two devices. A kernel with only
+/// [exchange points](PeerKernel::exchange_points) can run on two to eight devices. Each device runs its whole kernel
+/// once. The signals, waits and transfers of the protocol run before the body, at each of its exchange points and after
+/// it.
+///
+/// The local kernel alone has no knowledge of its remote inputs or output destinations. The binding and the staged call
+/// carry the same protocol identity so that neither can accidentally run as an ordinary local call.
+#[derive(Clone, Debug)]
+pub struct PeerKernelBinding<Extension: PortableKernelExtension> {
+    /// Kernel to stage, with the parameters that refer to the other device.
+    kernel: PeerKernel<Extension>,
+
+    /// Compiler that only accepts calls carrying the same protocol.
+    binding: KernelCompilerBinding,
+}
+
+impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBinding<Extension> {
+    /// Pairs a backend's native compiler with the verified protocol it implements.
+    ///
+    /// # Safety
+    ///
+    /// The backend must fully identify `protocol` in its compiler configuration and implement it on this mesh. Its
+    /// custom call receives one extra input and aliased output after the respective ordinary buffers. This private,
+    /// initially zeroed buffer holds `counters` unsigned 32-bit words. All peer accesses must finish before any device
+    /// returns from the call.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unchecked protocols, unsupported bindings, empty counter allocations and meshes other than a single
+    /// manual axis in contiguous device order on process zero.
+    pub unsafe fn new<const N: usize>(
+        protocol: &PeerProtocol<'_, N, Extension>,
+        mut binding: KernelCompilerBinding,
+        counters: u32,
+    ) -> Result<Self, KernelCallError> {
+        let kernel = protocol.kernel();
+        let mesh = protocol.mesh();
+        if !protocol.is_verified() || counters == 0 || binding.peers.is_some() || binding.assignments.is_some() {
+            return Err(KernelCallError::Invalid {
+                message: "native peer binding requires a verified protocol, one compiler and private counters".into(),
+            });
+        }
+
+        if !matches!(mesh.logical_mesh().axes(), [axis] if axis.r#type() == MeshAxisType::Manual)
+            || mesh
+                .devices()
+                .iter()
+                .enumerate()
+                .any(|(index, device)| device.id() != index || device.process_index() != 0)
+        {
+            return Err(KernelCallError::Invalid {
+                message: "native peers require one manual axis in contiguous device order on process zero".into(),
+            });
+        }
+
+        if kernel
+            .peers()
+            .iter()
+            .any(|peer| !matches!(peer, PeerBinding::Input { .. } | PeerBinding::Output { .. }))
+        {
+            return Err(KernelCallError::Invalid {
+                message: "native peer calls support only direct input and output bindings".into(),
+            });
+        }
+
+        binding.peers = Some(Arc::new(PeerCall {
+            mesh: mesh.clone(),
+            definition: kernel.definition().semantic_key()?,
+            configuration: binding.configuration.clone(),
+            counters,
+        }));
+
+        Ok(Self { kernel: kernel.clone(), binding })
+    }
+
+    /// Returns the compiler to select in [`CompilationOptions`](crate::CompilationOptions).
+    #[inline]
+    pub fn binding(&self) -> &KernelCompilerBinding {
+        &self.binding
+    }
+
+    /// Stages the native call with local inputs in [`PeerKernel::local_inputs`] order. The handler resolves each remote
+    /// input from its source's buffer on the other device. No remote address enters the staged program.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a missing or unchecked manual axis, mismatched input builders and invalid input signatures.
+    pub fn stage<C: StagingContext<Type = Type, Constant = Constant, Operation = Operation> + NamedAxes>(
+        &self,
+        context: &C,
+        inputs: &[Tracer<C>],
+    ) -> Result<Vec<Tracer<C>>, ProgramError> {
+        let peers = self.binding.peers.as_ref().unwrap();
+        let logical = peers.mesh.logical_mesh();
+        let axis = logical.axes()[0].name();
+        if !matches!(
+            context.named_axis(axis),
+            Some(NamedAxis::Mesh { mesh, checks_manual_variation: true, .. }) if &mesh == logical
+        ) {
+            return Err(TypeError::invalid(format!("native peer call requires checked manual mesh `{logical}`")).into());
+        }
+
+        check_count!("input", inputs, self.kernel.local_inputs().len(), ProgramError);
+        check_builders!(context.builder(), [inputs.iter().map(Tracer::builder)])?;
+
+        // Keep the logical slot of each remote input. The runtime maps this local source on every device.
+        let definition = self.kernel.definition();
+        let mut parameters = vec![None; definition.operation().parameters().len()];
+        for (parameter, input) in self.kernel.local_inputs().zip(inputs) {
+            parameters[parameter] = Some(input.clone());
+        }
+
+        for &peer in self.kernel.peers() {
+            if let PeerBinding::Input { parameter, source } = peer {
+                parameters[parameter] = parameters[source].clone();
+            }
+        }
+
+        let inputs = parameters.into_iter().flatten().collect::<Vec<_>>();
+        let (Operation::Kernel(mut operation), body) = Operation::stage_kernel_call(definition)? else {
+            unreachable!()
+        };
+        operation.peers = Some(Arc::clone(peers));
+
+        context.bind(operation, vec![body], &inputs)
+    }
+}
+
+/// Immutable evidence shared by the call and its compiler. The compiler configuration identifies the protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PeerCall {
+    /// Devices in rank order.
+    mesh: DeviceMesh,
+
+    /// Semantic key of the local body.
+    definition: String,
+
+    /// Compiler configuration, including the protocol.
+    configuration: Vec<u8>,
+
+    /// Number of private `U32` words on each device.
+    counters: u32,
+}
+
+impl PeerCall {
+    /// Checks that this call is the only caller of `body` in one top-level checked manual shard map on the original
+    /// mesh. A conditional or loop inside the manual region could make one rank miss the rendezvous. Require a single
+    /// caller directly in the entry region and check the actual mesh again after all program transformations.
+    fn validate(
+        &self,
+        program: &FlatProgram<Session>,
+        body: RegionId,
+        definition: &KernelDefinition<KernelExtension>,
+        facts: &KernelExecutionFacts,
+        inputs: &[Type],
+    ) -> Result<(), KernelCallError> {
+        let logical = self.mesh.logical_mesh();
+        let axis = logical.axes()[0].name();
+        if facts.local_mesh.as_ref() != Some(&self.mesh) || definition.semantic_key()? != self.definition {
+            return Err(KernelCallError::Invalid {
+                message: "native peer call requires its original kernel and addressable device mesh".into(),
+            });
+        }
+
+        let mut callers = program.regions().iter().enumerate().flat_map(|(index, region)| {
+            region
+                .instructions()
+                .iter()
+                .filter(move |instruction| instruction.regions().contains(&body))
+                .map(move |instruction| (RegionId::new(index), instruction.operation()))
+        });
+        let Some((parent, Operation::ShardMap(map))) = callers.next() else {
+            return Err(KernelCallError::Invalid {
+                message: "native peer call must be directly inside a shard map".into(),
+            });
+        };
+
+        if callers.next().is_some()
+            || parent != program.entry()
+            || map.boundary().mesh() != logical
+            || !map.boundary().checks_manual_variation()
+            || map.boundary().manual_axes() != [axis]
+        {
+            return Err(KernelCallError::Invalid {
+                message: "native peer call requires one top-level checked manual shard map".into(),
+            });
+        }
+
+        // A rank-specific store can make even equal inputs produce different results. The local kernel's type rule
+        // propagates variation from its inputs, so require a varying input to carry that fact to all outputs.
+        if !inputs.iter().any(|input| {
+            matches!(input, Type::Array(array) if array.sharding().is_some_and(
+                |sharding| sharding.mesh() == logical && sharding.varying_manual_axes().iter().any(|name| name == axis)
+            ))
+        }) {
+            return Err(KernelCallError::Invalid {
+                message: "native peer call requires an input varying over its manual axis".into(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
 /// PJRT facts for one selected execution device, in the mesh's device order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelDeviceFacts {
@@ -1414,6 +1748,10 @@ pub struct KernelExecutionFacts {
 
     /// Actual selected devices, preserving mesh order and multiplicity.
     devices: Vec<KernelDeviceFacts>,
+
+    /// Selected mesh when a live session owns all of its devices, or `None` for facts that were supplied by hand or
+    /// span processes.
+    local_mesh: Option<DeviceMesh>,
 }
 
 impl KernelExecutionFacts {
@@ -1445,6 +1783,7 @@ impl KernelExecutionFacts {
             has_ffi_extension,
             attributes,
             devices,
+            local_mesh: None,
         }
     }
 
@@ -1472,6 +1811,7 @@ impl KernelExecutionFacts {
             has_ffi_extension: target.has_ffi_extension(),
             attributes: target.attributes().clone(),
             devices,
+            local_mesh: target.is_fully_addressable_single_process_mesh(mesh).then(|| mesh.clone()),
         })
     }
 
@@ -1666,6 +2006,9 @@ pub struct KernelCompilerBinding {
 
     /// Typed compiler and adapter retained behind the selection boundary owned by XLA.
     compile: Arc<CompileKernel>,
+
+    /// Present only for a native peer call staged through the matching protocol.
+    peers: Option<Arc<PeerCall>>,
 
     /// Present only when individual kernels have their own bindings.
     assignments: Option<Arc<KernelAssignments>>,
@@ -1885,6 +2228,7 @@ impl KernelCompilerBinding {
             inspect,
             code_generation_key,
             compile,
+            peers: None,
             assignments: None,
         })
     }
@@ -2110,6 +2454,7 @@ impl PartialEq for KernelCompilerBinding {
             && self.runtime.is_some() == other.runtime.is_some()
             && self.configuration == other.configuration
             && self.maximum_programs == other.maximum_programs
+            && self.peers == other.peers
             && self.bindings() == other.bindings()
     }
 }
@@ -2122,6 +2467,7 @@ impl Hash for KernelCompilerBinding {
         self.runtime.is_some().hash(state);
         self.configuration.hash(state);
         self.maximum_programs.hash(state);
+        self.peers.hash(state);
         self.bindings().hash(state);
     }
 }
@@ -2320,11 +2666,19 @@ pub(crate) fn select_kernels(
             for instruction in region.instructions() {
                 let operation = instruction.operation();
                 match operation {
-                    // A previously compiled kernel can be bound directly without a compiler binding. It still consumes
-                    // local shards, so check its actual inputs under every enclosing manual region.
+                    Operation::Array(ArrayOperation::CustomCall(call)) | Operation::CustomCall(call)
+                        if call.attributes().iter().any(|(name, _)| name == PEER_COUNTERS_ATTRIBUTE) =>
+                    {
+                        // Only selection can attach a peer allocation after checking all enclosing regions.
+                        return Err(KernelCallError::Invalid {
+                            message: "native peer counters require a checked kernel binding".to_owned(),
+                        });
+                    }
                     Operation::Array(ArrayOperation::CustomCall(call)) | Operation::CustomCall(call)
                         if call.has_kernel_attribute() =>
                     {
+                        // A previously compiled kernel can be bound directly without a compiler binding. It still
+                        // consumes local shards, so check its actual inputs under every enclosing manual region.
                         for (index, input) in instruction.inputs().iter().enumerate() {
                             if let Type::Array(r#type) = region.atoms()[input.index()].r#type().as_ref()
                                 && let Some(sharding) = r#type.sharding()
@@ -2334,7 +2688,7 @@ pub(crate) fn select_kernels(
                         }
                         continue;
                     }
-                    Operation::Kernel(KernelOperation(PortableKernelOperation::Call(_))) => {
+                    Operation::Kernel(KernelOperation { operation: PortableKernelOperation::Call(_), .. }) => {
                         has_kernel = true;
                         continue;
                     }
@@ -2425,6 +2779,7 @@ pub(crate) fn select_kernels(
 
     let facts = execution_facts()?;
     let mut calls = KernelCalls::default();
+    let mut peer_call = false;
     let regions = program
         .regions()
         .iter()
@@ -2435,8 +2790,10 @@ pub(crate) fn select_kernels(
                 .iter()
                 .map(|instruction| {
                     if let Some(bound_axes) = executable_regions.get(&RegionId::new(index))
-                        && let Operation::Kernel(KernelOperation(PortableKernelOperation::Call(operation))) =
-                            instruction.operation()
+                        && let Operation::Kernel(KernelOperation {
+                            operation: PortableKernelOperation::Call(operation),
+                            peers,
+                        }) = instruction.operation()
                     {
                         let [body_id] = instruction.regions() else {
                             return Err(KernelCallError::Invalid {
@@ -2473,8 +2830,31 @@ pub(crate) fn select_kernels(
                         // The compiler sees the per-device kernel. The custom call that replaces the kernel call is
                         // declared for the placement of the values that the call receives and must give its outputs
                         // the types that the kernel call gave them, since the instruction keeps its output atoms.
+                        let selected = binding.for_kernel(&definition);
+                        if peers != &selected.peers {
+                            let message = if peers.is_some() {
+                                "native peer call requires its original compiler binding"
+                            } else {
+                                "native peer compiler accepts only its own staged call"
+                            };
+                            return Err(KernelCallError::Invalid { message: message.to_owned() });
+                        }
+
+                        if let Some(peers) = peers {
+                            if peer_call {
+                                return Err(KernelCallError::Invalid {
+                                    message: "only one native peer call per executable is supported".to_owned(),
+                                });
+                            }
+                            peers.validate(program, RegionId::new(index), &definition, &facts, &actual_input_types)?;
+                            peer_call = true;
+                        }
+
                         let compiled = binding.compile(&definition, &facts, &mut calls, disk_cache)?;
-                        let compiled = placed_custom_call(&compiled, &actual_input_types, &output_types)?;
+                        let mut compiled = placed_custom_call(&compiled, &actual_input_types, &output_types)?;
+                        if let Some(peers) = peers {
+                            compiled = compiled.with_attribute(PEER_COUNTERS_ATTRIBUTE, peers.counters);
+                        }
 
                         // Keep the call site and the kernel body in MLIR locations. Adding them to the handler's
                         // attributes would change the persistent compilation key when a source line moves.
@@ -2898,7 +3278,7 @@ pub(super) fn definition_from_body(
                     Operation::Kernel(operation) => {
                         instructions.push(
                             Instruction::new(
-                                operation.0.clone(),
+                                operation.operation.clone(),
                                 instruction.inputs().to_vec(),
                                 instruction.outputs().to_vec(),
                                 instruction.regions().to_vec(),
@@ -2967,8 +3347,8 @@ pub(super) mod tests {
     use ryft_core::{
         ADD_OPERATION_NAME, AddOperation, Array as CoreArray, ArrayIrOperation, ArrayReference,
         ArrayReferenceDischarge, AssertOperation, AttachedRegions, BatchedProgram, BatchingLevelExtent, CallOperation,
-        CompilationCacheDomain, CompilationDomain, CompilationTracer, CompositeKey, ConditionOperation,
-        CotangentDestinationKind, CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DimensionBounds,
+        CompilationCacheDomain, CompilationDomain, CompilationTracer, CompositeKey, Condition, ConditionOperation,
+        CotangentDestinationKind, CustomRuleDefinition, CustomRuleRegistration, Device, DimensionBounds,
         DimensionFromScalarOperation, DimensionType, DimensionValue, EffectClasses, EmptyRegionDriver,
         Error as CoreError, InstructionId, Layout, LiftedCustomRules, MUL_OPERATION_NAME, Memory, MeshAxis, Mul,
         MulOperation, NamedComposite, NothingSavable, PARALLEL_PERMUTE_OPERATION_NAME, ParameterProjection,
@@ -2977,14 +3357,14 @@ pub(super) mod tests {
         ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceRoot,
         ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver, RematerializeOperation,
         ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate, SCAN_OPERATION_NAME, ScanOperation,
-        ShardMapOptions, StagedFunction, StagedProgram, TiledLayout, TransferToMemoryOperation, ValueProjection,
+        ShardMapOptions, StagedFunction, StagedProgram, TiledLayout, TransferToMemoryOperation, Value as CoreValue,
         WhileOperation, composite, shard_map,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
         KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompilerConfiguration, KernelContextExtension,
-        KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation,
-        VerifiedKernel,
+        KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow, PeerReduction, PeerSignal,
+        PeerStep, PeerWindow, TileLoadOperation, VerifiedKernel,
     };
     use ryft_macros::kernel;
     use ryft_pjrt::extensions::ffi::{
@@ -3661,6 +4041,14 @@ pub(super) mod tests {
 
     /// Stages a peer call over one vector input that supplies two elements per device.
     fn trace_peer_kernel(kernel: &PeerKernel) -> Result<FlatProgram<Session>, ProgramError> {
+        trace_peer_call(kernel, |context, inputs| context.stage_peer_kernel(kernel, "device", inputs))
+    }
+
+    /// Stages any use of a peer kernel that returns its outputs in [`PeerKernel::interpret`] order.
+    fn trace_peer_call(
+        kernel: &PeerKernel,
+        stage: impl Fn(&TestContext, &[TestTracer]) -> Result<Vec<TestTracer>, ProgramError>,
+    ) -> Result<FlatProgram<Session>, ProgramError> {
         let ranks = kernel.ranks();
         let mesh = test_manual_mesh("device", ranks);
         let replicated = Sharding::replicated(mesh.clone(), 1);
@@ -3679,12 +4067,8 @@ pub(super) mod tests {
                 let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
                 let outputs = shard_map(
                     |local: ArrayTracer| {
-                        let outputs = local.value().context().stage_peer_kernel(
-                            kernel,
-                            "device",
-                            std::slice::from_ref(local.value()),
-                        )?;
-                        outputs.project_parameters::<ArrayType>()
+                        stage(local.value().context(), std::slice::from_ref(local.value()))?
+                            .project_parameters::<ArrayType>()
                     },
                     input,
                     mesh,
@@ -3699,9 +4083,8 @@ pub(super) mod tests {
         Ok(program)
     }
 
-    /// Runs a local copy of the final input inside XLA collectives on CPU devices. Reuse the same executable with
-    /// different rank data so a retained address or stale intermediate cannot satisfy the second comparison.
-    fn check_peer_copy(kernel: &PeerKernel, cases: [(&[i32], &[&[i32]]); 2]) -> Result<(), Error> {
+    /// Creates a CPU session whose local kernel copies the last input inside the XLA collectives.
+    fn peer_copy_session(ranks: usize) -> Result<(Session, CompilationOptions), Error> {
         const TARGET: &str = "ryft.test.peer_copy";
         static REGISTRATION: OnceLock<()> = OnceLock::new();
 
@@ -3714,17 +4097,42 @@ pub(super) mod tests {
                     if frame.stage() != FfiExecutionStage::Execution {
                         return Ok(());
                     }
-                    if !(1..=2).contains(&frame.input_count()) || frame.output_count() != 1 {
-                        return Err(FfiError::invalid_argument("expected one or two inputs and one output"));
-                    }
-                    let FfiInput::Buffer { buffer: input } = frame.input(frame.input_count() - 1)?;
+                    let input_index = match (frame.input_count(), frame.output_count()) {
+                        (1, 1) => 0,
+                        (2, 1) => 1,
+                        (3, 2) => {
+                            // A read from the peer followed by a write back to that peer is a local copy. Check and
+                            // dirty the private counter buffer to expose stale state on the next run.
+                            let FfiInput::Buffer { buffer: input } = frame.input(2)?;
+                            let FfiOutput::Buffer { buffer: output } = frame.output(1)?;
+                            input.validate_type_and_shape(FfiBufferType::U32, &[3], "counters")?;
+                            output.validate_type_and_shape(FfiBufferType::U32, &[3], "counters")?;
+                            if input.data().is_null() || input.data() != output.data() {
+                                return Err(FfiError::internal("expected aliased counters"));
+                            }
+                            let counters = output.data().cast::<u32>();
+                            for index in 0..3 {
+                                if counters.add(index).read_unaligned() != 0 {
+                                    return Err(FfiError::internal("expected zeroed counters"));
+                                }
+                                counters.add(index).write_unaligned(1);
+                            }
+                            1
+                        }
+                        _ => return Err(FfiError::invalid_argument("unexpected peer copy signature")),
+                    };
+                    let FfiInput::Buffer { buffer: input } = frame.input(input_index)?;
                     let FfiOutput::Buffer { buffer: output } = frame.output(0)?;
                     let count = input.element_count()?;
                     if !(2..=8).contains(&count) {
                         return Err(FfiError::invalid_argument("expected two to eight elements"));
                     }
-                    input.validate_type_and_shape(FfiBufferType::I32, &[count], "input")?;
-                    output.validate_type_and_shape(FfiBufferType::I32, &[count], "output")?;
+                    let element = input.element_type();
+                    if !matches!(element, FfiBufferType::I32 | FfiBufferType::F32) {
+                        return Err(FfiError::invalid_argument("expected i32 or f32 elements"));
+                    }
+                    input.validate_type_and_shape(element, &[count], "input")?;
+                    output.validate_type_and_shape(element, &[count], "output")?;
 
                     let source = input.data().cast::<u8>();
                     let destination = output.data().cast::<u8>();
@@ -3737,7 +4145,7 @@ pub(super) mod tests {
             }
         }
 
-        let client = cpu_client(kernel.ranks());
+        let client = cpu_client(ranks);
         REGISTRATION.get_or_init(|| {
             client
                 .register_ffi_handler(
@@ -3749,17 +4157,25 @@ pub(super) mod tests {
                 .unwrap();
         });
 
+        let devices = client.addressable_devices()?;
+        let mesh = DeviceMesh::new(
+            test_manual_mesh("device", ranks),
+            devices.iter().map(Device::from_pjrt).collect::<Result<_, _>>()?,
+        )?;
+        let session = Session::builder().client(client).build()?;
+        let options = CompilationOptions::new(mesh).with_kernel_compiler_binding(cpu_binding(&[1], TARGET, 8));
+        Ok((session, options))
+    }
+
+    /// Reuse the same executable with different rank data so a retained address or stale intermediate cannot satisfy
+    /// the second comparison.
+    fn check_peer_copy(kernel: &PeerKernel, cases: [(&[i32], &[&[i32]]); 2]) -> Result<(), Error> {
+        let (session, options) = peer_copy_session(kernel.ranks())?;
+        let mesh = options.mesh().clone();
         let program = trace_peer_kernel(kernel)?;
         let restored: PeerKernel = serde_json::from_slice(&serde_json::to_vec(kernel).unwrap()).unwrap();
         assert_eq!(trace_peer_kernel(&restored)?.to_string(), program.to_string());
 
-        let devices = client.addressable_devices()?;
-        let mesh = DeviceMesh::new(
-            test_manual_mesh("device", kernel.ranks()),
-            devices.iter().map(Device::from_pjrt).collect::<Result<_, _>>()?,
-        )?;
-        let session = Session::builder().client(client).build()?;
-        let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(cpu_binding(&[1], TARGET, 8));
         let lowered = session.lower_program(&program, 0, &options)?;
         let compiled = session.compile_program(&lowered)?;
         let bytes = session.serialize_program(&compiled)?.unwrap();
@@ -4846,7 +5262,7 @@ pub(super) mod tests {
             "}
             .trim_end(),
         );
-        let Operation::Kernel(KernelOperation(PortableKernelOperation::Call(call))) =
+        let Operation::Kernel(KernelOperation { operation: PortableKernelOperation::Call(call), peers: None }) =
             program.instructions()[0].operation()
         else {
             panic!("expected a batched kernel call");
@@ -6816,6 +7232,68 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_kernel_staging_context_stage_peer_kernel_with_extensions() -> Result<(), Error> {
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let parameters = vec![
+            KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(vector.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let operation = PortableKernelOperation::Extension(FixtureExtension::<0> { key: 7 });
+            let result = references[0].context().bind(operation, vec![], &[references[0].read()?])?;
+            references[1].write(&result[0])
+        })
+        .unwrap();
+        let kernel = PeerKernel::new(definition, vec![PeerBinding::Output { parameter: 1 }]).unwrap();
+
+        let mesh = test_manual_mesh("device", 2);
+        let varying = Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["device"]).unwrap();
+        let input = vector.with_sharding(varying).unwrap();
+        let (_, program) = TestContext::trace_with_context_and_named_axes(
+            |context, inputs: Vec<TestTracer>| context.stage_peer_kernel(&kernel, "device", &inputs),
+            vec![Type::Array(input)],
+            vec![("device".to_owned(), NamedAxis::Mesh { mesh, axis: 0, size: 2, checks_manual_variation: true })],
+        )?;
+
+        let expected = indoc! {r#"
+            lambda %0:i32[2][sharding={mesh<['device'=2:manual]>, [{}], varying_manual={'device'}}] .
+            let %1:i32[2][sharding={mesh<['device'=2:manual]>, [{}], varying_manual={'device'}}] = kernel_call [
+                grid=[],
+                parameter_0=read-only i32[2] [2] InBounds,
+                mapping_0={
+                    lambda  .
+                    let %0:dimension<0> = const 0
+                    in (%0)
+                },
+                parameter_1=write-only i32[2] [2] InBounds,
+                mapping_1={
+                    lambda  .
+                    let %0:dimension<0> = const 0
+                    in (%0)
+                },
+            ] %0 [
+                body={
+                    lambda %0:ref<i32[2]>, %1:ref<i32[2]> .
+                    let %2:i32[2] = reference_read %0
+                        %3:i32[2] = fixture.identity[family=0, key=7] %2
+                        () = reference_write %1 %3
+                    in ()
+                },
+            ]
+                %2:i32[2][sharding={mesh<['device'=2:manual]>, [{}], varying_manual={'device'}}] = parallel_permute [
+                    axes="device",
+                    axis_size=2,
+                    source_target_pairs=[(0, 1), (1, 0)],
+                    mesh=['device'=2:manual],
+                ] %1
+            in (%2)
+        "#};
+        assert_eq!(program.to_string(), expected.trim_end());
+        Ok(())
+    }
+
+    #[test]
     fn test_kernel_staging_context_stage_peer_kernel_shared_input() -> Result<(), Error> {
         #[kernel(crate = "ryft_kernels", grid(i = 2))]
         fn neighbors(
@@ -6909,6 +7387,459 @@ pub(super) mod tests {
             vec![("device".to_owned(), axis(2, true))],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_peer_protocol() -> Result<(), Error> {
+        let (session, options) = peer_copy_session(3)?;
+        let mesh = options.mesh();
+        let logical = mesh.logical_mesh();
+        let sharded = Sharding::new(logical.clone(), vec![ShardingDimension::sharded(["device"])]).unwrap();
+        let global = ArrayType::new_static(DataType::F32, [6]);
+        let local = ArrayType::new_static(DataType::F32, [2]);
+        let parameters = vec![
+            KernelParameter::whole_array(global.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(local.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(local, KernelParameterAccess::WriteOnly).unwrap(),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition: KernelDefinition =
+            KernelDefinition::trace(call, |(references, _)| references[2].write(&references[1].read()?)).unwrap();
+        let gather = PeerBinding::GatheredInput { parameter: 0, source: 1, chunk_elements: None };
+        let kernel = PeerKernel::new_with_ranks(definition, vec![gather], 3).unwrap();
+        let global = global.with_sharding(sharded.clone()).unwrap();
+
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let ready = PeerStep::Wait { semaphore: 0, count: 3 };
+        let others = [PeerStep::Run, publish, ready];
+        let reduce = PeerStep::LoadReduce {
+            source: PeerWindow::new(2, 0),
+            destination: PeerWindow::new(2, 1),
+            elements: 1,
+            reduction: PeerReduction::Sum,
+        };
+        let first = [PeerStep::Run, publish, ready, reduce];
+        let protocol = kernel.verify_protocol(mesh, [&first, &others, &others])?;
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<TestTracer>| {
+                let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
+                let output = shard_map(
+                    |local: ArrayTracer| {
+                        let inputs = std::slice::from_ref(local.value());
+                        let outputs = local.value().context().stage_peer_protocol(&protocol, inputs)?;
+                        ValueProjection::<ArrayType>::into_projected(outputs[1].clone()).map_err(ProgramError::from)
+                    },
+                    input,
+                    logical.clone(),
+                    sharded.clone(),
+                    sharded.clone(),
+                    ShardMapOptions::new(),
+                )?;
+                Ok(vec![output.into_value()])
+            },
+            vec![Type::Array(global.clone())],
+        )?;
+
+        // Adding one to 2²⁴ rounds away the unit before cancellation. Summing the two large values first would write
+        // one instead. The gathered input in output slot zero is never a transfer destination.
+        let lowered = session.lower_program(&program, 0, &options)?;
+        let compiled = session.compile_program(&lowered)?;
+        let values = CoreArray::vector(vec![16_777_216f32, 3.0, 1.0, 4.0, -16_777_216.0, 5.0])?;
+        let input = Array::from_host_buffer(&session, global, mesh.clone(), None, values.logical_bytes())?;
+        let execution = session.execute_async_using_arrays(&compiled, vec![input])?;
+        execution.fence().block_until_ready()?;
+        let output = execution.into_output();
+        assert_eq!(output[0].copy_to_host()?.elements::<f32>()?, [16_777_216.0, 0.0, 1.0, 4.0, -16_777_216.0, 5.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_peer_protocol_store() -> Result<(), Error> {
+        #[kernel(crate = "ryft_kernels")]
+        fn send(
+            #[input(data_type = I32, rank = 1)] local: &Array,
+            #[output(peer, data_type = I32, shape = [2])] received: &mut Array,
+        ) {
+            received.store(local.load());
+        }
+
+        // Rank zero runs on the second device. Rank one waits for rank zero's output before running its own body.
+        let (session, options) = peer_copy_session(2)?;
+        let logical = options.mesh().logical_mesh().clone();
+        let devices = options.mesh().devices().iter().rev().cloned().collect();
+        let mesh = DeviceMesh::new(logical, devices)?;
+        let options = CompilationOptions::new(mesh.clone())
+            .with_kernel_compiler_binding(options.kernel_compiler_binding().unwrap().clone());
+        let kernel = send::definition(&ArrayType::new_static(DataType::I32, [2])).unwrap();
+        let [low, high] = [0, 1].map(|offset| PeerWindow::new(1, offset));
+        let signal_first = PeerStep::Signal(&[PeerSignal::Single { rank: 0, semaphore: 0, count: 1 }]);
+        let signal_second = PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 0, count: 1 }]);
+        let wait = PeerStep::Wait { semaphore: 0, count: 1 };
+
+        // Rank one then copies the stored element within its own output.
+        let first = [
+            PeerStep::Run,
+            signal_second,
+            wait,
+            PeerStep::Store { rank: 1, source: low, destination: high, elements: 1 },
+            signal_second,
+        ];
+        let second = [
+            wait,
+            PeerStep::Run,
+            signal_first,
+            wait,
+            PeerStep::Load { rank: 1, source: high, destination: low, elements: 1 },
+        ];
+        let protocol = kernel.verify_protocol(&mesh, [&first, &second])?;
+        let inputs = [[1i32, 2], [3, 4]].map(|values| [CoreArray::vector(values.to_vec()).unwrap()]);
+        let expected = [[3i32, 4], [3, 3]].map(|values| vec![CoreArray::vector(values.to_vec()).unwrap()]);
+        assert_eq!(protocol.interpret([&inputs[0], &inputs[1]], 1)?, expected);
+
+        let program = trace_peer_call(&kernel, |context, inputs| context.stage_peer_protocol(&protocol, inputs))?;
+        let lowered = session.lower_program(&program, 0, &options)?;
+        let compiled = session.compile_program(&lowered)?;
+        let input_type = <&ArrayType>::try_from(&program.input_types()[0])?.clone();
+        let bytes = CoreArray::vector(vec![1i32, 2, 3, 4])?.logical_bytes();
+        let input = Array::from_host_buffer(&session, input_type, mesh, None, bytes)?;
+        let execution = session.execute_async_using_arrays(&compiled, vec![input])?;
+        execution.fence().block_until_ready()?;
+        let outputs = execution.into_output();
+        assert_eq!(outputs[0].copy_to_host()?.elements::<i32>()?, [3, 4, 3, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_peer_protocol_multicast() -> Result<(), Error> {
+        #[kernel(crate = "ryft_kernels")]
+        fn publish(
+            #[input(data_type = I32, rank = 1)] local: &Array,
+            #[output(multicast, data_type = I32, shape = [2])] combined: &mut Array,
+            #[output(data_type = I32, shape = [2])] copy: &mut Array,
+        ) {
+            combined.store(local.load());
+            copy.store(local.load());
+        }
+
+        let logical = test_manual_mesh("device", 2);
+        let mesh = DeviceMesh::new(logical.clone(), vec![Device::new(0, 0), Device::new(1, 0)]).unwrap();
+        let replicated = Sharding::replicated(logical.clone(), 1);
+        let varying = replicated.clone().with_varying_manual_axes(["device"]).unwrap();
+        let local = ArrayType::new_static(DataType::I32, [2]);
+        let kernel = publish::definition(&local).unwrap();
+
+        // Only rank zero sends its varying local copy. Both ranks receive those same two elements across the boundary
+        // between the two shards of the combined output.
+        let ready = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let wait = PeerStep::Wait { semaphore: 0, count: 2 };
+        let store =
+            PeerStep::MulticastStore { source: PeerWindow::new(2, 0), destination: PeerWindow::new(1, 1), elements: 2 };
+        let done = PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]);
+        let first = [PeerStep::Run, ready, wait, store, done];
+        let second = [PeerStep::Run, ready, wait, PeerStep::Wait { semaphore: 1, count: 1 }];
+        let protocol = kernel.verify_protocol(&mesh, [&first, &second])?;
+        let axis = NamedAxis::Mesh { mesh: logical, axis: 0, size: 2, checks_manual_variation: true };
+        let input = Type::Array(local.with_sharding(varying)?);
+        let (types, program) = TestContext::trace_with_context_and_named_axes(
+            |context, inputs: Vec<TestTracer>| context.stage_peer_protocol(&protocol, &inputs),
+            vec![input.clone()],
+            vec![("device".to_owned(), axis)],
+        )?;
+        let combined = Type::Array(ArrayType::new_static(DataType::I32, [4]).with_sharding(replicated)?);
+        assert_eq!(types, vec![combined, input]);
+        let varying = "[sharding={mesh<['device'=2:manual]>, [{}], varying_manual={'device'}}]";
+        let replicated = "[sharding={mesh<['device'=2:manual]>, [{}]}]";
+        let rows = "[sharding={mesh<['device'=2:manual]>, [{}, {}]}]";
+        assert_eq!(
+            program.to_string(),
+            formatdoc! {r#"
+                lambda %0:i32[2]{varying} .
+                let %1:i32[2]{varying}, %2:i32[2]{varying} = kernel_call [
+                    grid=[],
+                    parameter_0=read-only i32[2] [2] InBounds,
+                    mapping_0={{
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    }},
+                    parameter_1=write-only i32[2] [2] InBounds,
+                    mapping_1={{
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    }},
+                    parameter_2=write-only i32[2] [2] InBounds,
+                    mapping_2={{
+                        lambda  .
+                        let %0:dimension<0> = const 0
+                        in (%0)
+                    }},
+                ] %0 [
+                    body={{
+                        lambda %0:ref<i32[2]>, %1:ref<i32[2]>, %2:ref<i32[2]> .
+                        let %3:i32[2] = reference_read %0
+                            () = reference_write %1 %3
+                            %4:i32[2] = reference_read %0
+                            () = reference_write %2 %4
+                        in ()
+                    }},
+                ]
+                    %3:dimension<2> = constant [value=2]
+                    %4:dimension<2> = constant [value=2]
+                    %5:dimension<4> = dimension_mul %3 %4
+                    %6:i32[4]{replicated} = parallel_all_gather [
+                        axes="device",
+                        axis_size=2,
+                        concatenation_axis=0,
+                        options=Tiled,
+                        output_variance=Invariant,
+                        mesh=['device'=2:manual],
+                    ] %1 %5
+                    %7:dimension<2> = constant [value=2]
+                    %8:dimension<2> = constant [value=2]
+                    %9:i32[2, 2]{rows} = parallel_all_gather [
+                        axes="device",
+                        axis_size=2,
+                        concatenation_axis=0,
+                        options=Untiled,
+                        output_variance=Invariant,
+                        mesh=['device'=2:manual],
+                    ] %2 %8 %7
+                    %10:i32[1, 2]{rows} = slice [start_indices=[0, 0], limits=[1, 2]] %9
+                    %11:i32[2]{replicated} = reshape [shape=[2]] %10
+                    %12:u64[] = constant [value=1]
+                    %13:i32[4]{replicated} = dynamic_update_slice %6 %11 %12
+                in (%13, %2)
+            "#}
+            .trim_end(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_kernel_staging_context_stage_peer_protocol_invalid() {
+        let kernel = PeerKernel::new(add_one_definition(), vec![PeerBinding::Output { parameter: 1 }]).unwrap();
+        let mesh = DeviceMesh::new(test_manual_mesh("device", 2), vec![Device::new(0, 0), Device::new(1, 0)]).unwrap();
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let ready = PeerStep::Wait { semaphore: 0, count: 2 };
+        let steps = [PeerStep::Run, publish, ready];
+        let context = TestContext::new();
+
+        // SAFETY: The same steps pass verification below and are never submitted for execution.
+        let unchecked = unsafe { kernel.unverified_protocol(&mesh, [&steps, &steps]) }.unwrap();
+        assert_eq!(
+            context.stage_peer_protocol(&unchecked, &[]).unwrap_err(),
+            ProgramError::Type(TypeError::invalid("XLA requires a verified peer protocol")),
+        );
+
+        let checked = kernel.verify_protocol(&mesh, [&steps, &steps]).unwrap();
+        assert_eq!(
+            context.stage_peer_protocol(&checked, &[]).unwrap_err(),
+            ProgramError::Type(TypeError::invalid("XLA peer protocol requires mesh `['device'=2:manual]`")),
+        );
+
+        // A second axis leaves the rank order ambiguous, even when it has only one device.
+        let axes = [("device", 2), ("host", 1)];
+        let axes = axes.map(|(name, size)| MeshAxis::new(name, size, MeshAxisType::Manual).unwrap());
+        let mesh = DeviceMesh::new(LogicalMesh::new(axes.to_vec()).unwrap(), mesh.devices().to_vec()).unwrap();
+        let checked = kernel.verify_protocol(&mesh, [&steps, &steps]).unwrap();
+        assert_eq!(
+            context.stage_peer_protocol(&checked, &[]).unwrap_err(),
+            ProgramError::Type(TypeError::invalid("XLA peer protocols require one manual mesh axis")),
+        );
+    }
+
+    /// Pairs a kernel that reads the other device's input and writes it back with the CPU handler of
+    /// [`peer_copy_session`]. Every device receives its own input again.
+    fn native_round_trip(
+        options: &CompilationOptions,
+    ) -> Result<(PeerKernel, PeerKernelBinding<NoKernelExtension>), Error> {
+        #[kernel(crate = "ryft_kernels")]
+        fn round_trip(
+            #[input(data_type = I32, rank = 1)] local: &Array,
+            #[input(peer = local)] remote: &Array,
+            #[output(peer, data_type = I32, shape = [2])] out: &mut Array,
+        ) {
+            out.store(remote.load());
+        }
+
+        // Each rank returns the output that its peer writes, so both must observe the other's publication first.
+        let kernel = round_trip::definition(&ArrayType::new_static(DataType::I32, [2])).unwrap();
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let steps = [PeerStep::Run, publish, PeerStep::Wait { semaphore: 0, count: 2 }];
+        let protocol = kernel.verify_protocol(options.mesh(), [&steps, &steps])?;
+        let compiler = options.kernel_compiler_binding().unwrap().clone();
+
+        // SAFETY: This CPU handler implements the round trip with one local copy and three private counters.
+        let native = unsafe { PeerKernelBinding::new(&protocol, compiler, 3) }.unwrap();
+        Ok((kernel, native))
+    }
+
+    #[test]
+    fn test_peer_kernel_binding_new_invalid() -> Result<(), Error> {
+        let (_, options) = peer_copy_session(2)?;
+        let compiler = options.kernel_compiler_binding().unwrap();
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let steps = [PeerStep::Run, publish, PeerStep::Wait { semaphore: 0, count: 2 }];
+        let check = |protocol: &PeerProtocol<'_, 2>, compiler: &KernelCompilerBinding, counters, expected: &str| {
+            // SAFETY: Construction must fail, so no compiler or handler can receive this protocol.
+            let result = unsafe { PeerKernelBinding::new(protocol, compiler.clone(), counters) };
+            let Err(KernelCallError::Invalid { message }) = result else {
+                panic!("expected an invalid native peer binding");
+            };
+            assert_eq!(message, expected);
+        };
+
+        let kernel = PeerKernel::new(add_one_definition(), vec![PeerBinding::Output { parameter: 1 }]).unwrap();
+        let protocol = kernel.verify_protocol(options.mesh(), [&steps, &steps])?;
+        let message = "native peer binding requires a verified protocol, one compiler and private counters";
+        check(&protocol, compiler, 0, message);
+
+        // A binding that already belongs to one protocol cannot serve another.
+        let (_, native) = native_round_trip(&options)?;
+        check(&protocol, native.binding(), 3, message);
+
+        // SAFETY: The same steps pass verification above and are never submitted for execution.
+        let unverified = unsafe { kernel.unverified_protocol(options.mesh(), [&steps, &steps]) }?;
+        check(&unverified, compiler, 3, message);
+
+        // The handler maps ranks to consecutive local devices.
+        let devices = options.mesh().devices().iter().rev().cloned().collect();
+        let reversed = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
+        let protocol = kernel.verify_protocol(&reversed, [&steps, &steps])?;
+        let message = "native peers require one manual axis in contiguous device order on process zero";
+        check(&protocol, compiler, 3, message);
+
+        #[kernel(crate = "ryft_kernels")]
+        fn publish_shard(
+            #[input(data_type = I32, rank = 1)] local: &Array,
+            #[output(multicast, data_type = I32, shape = [2])] combined: &mut Array,
+        ) {
+            combined.store(local.load());
+        }
+
+        let kernel = publish_shard::definition(&ArrayType::new_static(DataType::I32, [2])).unwrap();
+        let protocol = kernel.verify_protocol(options.mesh(), [&steps, &steps])?;
+        check(&protocol, compiler, 3, "native peer calls support only direct input and output bindings");
+        Ok(())
+    }
+
+    #[test]
+    fn test_peer_kernel_binding_stage() -> Result<(), Error> {
+        let (session, options) = peer_copy_session(2)?;
+        let (kernel, native) = native_round_trip(&options)?;
+        let program = trace_peer_call(&kernel, |context, inputs| native.stage(context, inputs))?;
+        assert!(program.to_string().contains("= peer[mesh=['device'=2:manual], counters=3] kernel_call ["));
+        let mesh = options.mesh().clone();
+        let options = options.with_kernel_compiler_binding(native.binding().clone());
+        let lowered = session.lower_program(&program, 0, &options)?;
+        let compiled = session.compile_program(&lowered)?;
+        let input_type = <&ArrayType>::try_from(&program.input_types()[0])?.clone();
+        for values in [[1i32, 2, 3, 4], [5, -6, 7, -8]] {
+            let bytes = CoreArray::vector(values.to_vec())?.logical_bytes();
+            let input = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, bytes)?;
+            let execution = session.execute_async_using_arrays(&compiled, vec![input])?;
+            execution.fence().block_until_ready()?;
+            let outputs = execution.into_output();
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].copy_to_host()?.elements::<i32>()?, values.as_slice());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_peer_kernel_binding_stage_invalid_mesh() -> Result<(), Error> {
+        let (_, options) = peer_copy_session(2)?;
+        let (_, native) = native_round_trip(&options)?;
+        let message = "native peer call requires checked manual mesh `['device'=2:manual]`";
+        let expected = ProgramError::Type(TypeError::invalid(message));
+        assert_eq!(native.stage(&TestContext::new(), &[]).unwrap_err(), expected);
+
+        // Without variation checks, an output that differs between the ranks could be declared invariant.
+        let mesh = options.mesh().logical_mesh().clone();
+        let result = TestContext::trace_with_context_and_named_axes(
+            |context, inputs: Vec<TestTracer>| native.stage(context, &inputs),
+            vec![Type::Array(ArrayType::new_static(DataType::I32, [2]))],
+            vec![("device".to_owned(), NamedAxis::Mesh { mesh, axis: 0, size: 2, checks_manual_variation: false })],
+        );
+        assert_eq!(result.unwrap_err(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_peer_kernel_binding_stage_invalid_calls() -> Result<(), Error> {
+        let (session, options) = peer_copy_session(2)?;
+        let (kernel, native) = native_round_trip(&options)?;
+        let program = trace_peer_call(&kernel, |context, inputs| native.stage(context, inputs))?;
+        let paired = options.clone().with_kernel_compiler_binding(native.binding().clone());
+        let check = |program: &FlatProgram<Session>, options: &CompilationOptions, expected: &str| {
+            let Err(Error::KernelCall(KernelCallError::Invalid { message })) =
+                session.lower_program(program, 0, options)
+            else {
+                panic!("expected an invalid native peer call");
+            };
+            assert_eq!(message, expected);
+        };
+
+        // An ordinary compiler has no peer addresses. An ordinary call has no remote inputs for the peer compiler.
+        check(&program, &options, "native peer call requires its original compiler binding");
+        check(&trace_peer_kernel(&kernel)?, &paired, "native peer compiler accepts only its own staged call");
+
+        // Reversing the devices would exchange the ranks after the protocol was verified.
+        let devices = options.mesh().devices().iter().rev().cloned().collect();
+        let reversed = DeviceMesh::new(options.mesh().logical_mesh().clone(), devices)?;
+        let reversed = CompilationOptions::new(reversed).with_kernel_compiler_binding(native.binding().clone());
+        check(&program, &reversed, "native peer call requires its original kernel and addressable device mesh");
+
+        // Two calls in one executable could rendezvous in different orders.
+        let twice = trace_peer_call(&kernel, |context, inputs| {
+            let first = native.stage(context, inputs)?;
+            native.stage(context, &first)
+        })?;
+        check(&twice, &paired, "only one native peer call per executable is supported");
+
+        // A condition could make one device skip the call that the other one is waiting for.
+        let conditional = trace_peer_call(&kernel, |context, inputs| {
+            let predicate = context.lift(Constant::Boolean(true))?;
+            let output = predicate.condition(
+                |input| Ok(native.stage(input.context(), std::slice::from_ref(&input))?.remove(0)),
+                Ok,
+                inputs[0].clone(),
+            )?;
+            Ok(vec![output])
+        })?;
+        check(&conditional, &paired, "native peer call must be directly inside a shard map");
+
+        // Control flow around the whole shard map could also make the devices disagree on the number of calls.
+        let nested = scan_program(&program, 1);
+        check(&nested, &paired, "native peer call requires one top-level checked manual shard map");
+
+        // The outputs take their variation from the inputs, so an invariant input would hide rank-specific writes.
+        let invariant = trace_peer_call(&kernel, |context, inputs| {
+            let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
+            let input = input.domain().fill(&ArrayType::new_static(DataType::I32, [2]), 1i32)?;
+            native.stage(context, &[input.into_value()])
+        })?;
+        check(&invariant, &paired, "native peer call requires an input varying over its manual axis");
+
+        // Batching would replace the kernel that the protocol was verified for.
+        assert_eq!(
+            batch(&program, &[BatchAxis::new(0)]).unwrap_err(),
+            BatchingError::UnsupportedOperation {
+                message: "a native peer call requires one program per rank".to_owned(),
+            },
+        );
+
+        // Only selection can request the private counters, after checking the regions around the call.
+        let output = ArrayType::new_static(DataType::I32, [2]);
+        let forged = CustomCallOperation::new("ryft.test.forged", vec![output.clone()])
+            .with_attribute(PEER_COUNTERS_ATTRIBUTE, 3u32);
+        let (_, forged) = TestContext::trace(
+            |inputs: Vec<TestTracer>| inputs[0].context().bind(Operation::CustomCall(forged), vec![], &inputs),
+            vec![Type::Array(output)],
+        )?;
+        check(&forged, &paired, "native peer counters require a checked kernel binding");
+        Ok(())
     }
 
     #[test]
@@ -7929,6 +8860,7 @@ pub(super) mod tests {
                 has_ffi_extension: true,
                 attributes: BTreeMap::from([("driver".to_owned(), PjrtValue::I64(570))]),
                 devices: vec![gpu_device(), KernelDeviceFacts::new("other", BTreeMap::new())],
+                local_mesh: None,
             },
         );
     }

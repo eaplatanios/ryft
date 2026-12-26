@@ -36,8 +36,8 @@
 //!     [`KernelContextExtension::tile_reduce_sum`] access tiles at dynamic offsets.
 //!     [`KernelContextExtension::async_copy`] starts a copy between references and [`KernelContextExtension::wait`]
 //!     completes it.
-//!   - [`planar_snake`] maps a linear work index to a pair of tile indices in alternating strips. [`Im2Col`] loads
-//!     channels from padded, overlapping image windows.
+//!   - [`KernelContextExtension::snake_tile_indices`] maps a linear work index to a pair of tile indices in alternating
+//!     strips. [`KernelContextExtension::image_windows`] loads channels from padded, overlapping image windows.
 //!   - [`KernelContextExtension::masked_load`], [`KernelContextExtension::masked_load_or`],
 //!     [`KernelContextExtension::masked_store`], [`KernelContextExtension::masked_swap`], and
 //!     [`KernelContextExtension::masked_atomic_accumulate`] stage the masked accesses of [`memory`](crate::memory).
@@ -65,22 +65,23 @@ use std::sync::Arc;
 use ryft_core::macros::{check_builders, check_count};
 use ryft_core::{
     Add, AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, BroadcastOperation, Broadcastable, CompareOperation,
-    ComparisonDirection, ConstantOperation, Context, DIMENSION_DATA_TYPE, DataType, Dimension, DimensionAddOperation,
-    DimensionBounds, DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionMaxOperation,
-    DimensionMemberType, DimensionMinOperation, DimensionMulOperation, DimensionRemOperation, DimensionSubOperation,
-    DimensionToScalarOperation, DimensionType, DimensionValue, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, Mul,
-    NestedTracingContext, OneOperation, Operation, ParallelVaryOperation, Placeholder, Program, ProgramBuilder,
-    ProgramError, ProjectedValue, ReferenceAccessMode, ReferenceAddUpdateOperation, ReferenceReadOperation,
-    ReferenceTransform, ReferenceView, SaturatingSubOperation, SelectOperation, Sharding, ShardingDimension,
-    StagingContext, Tracer, Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection, WhileOperation,
-    ZeroOperation, infer_reference_view_type,
+    ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, Axis, BroadcastOperation, Broadcastable,
+    CompareOperation, ComparisonDirection, ConstantOperation, Context, DIMENSION_DATA_TYPE, DataType, Dimension,
+    DimensionAddOperation, DimensionBounds, DimensionDivOperation, DimensionError, DimensionFromScalarOperation,
+    DimensionMaxOperation, DimensionMemberType, DimensionMinOperation, DimensionMulOperation, DimensionRemOperation,
+    DimensionSubOperation, DimensionToScalarOperation, DimensionType, DimensionValue, EffectClass, IotaOperation,
+    MAX_DIMENSION_EXTENT, Mul, NamedAxes, NestedTracingContext, OneOperation, Operation, ParallelVaryOperation,
+    Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode,
+    ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation,
+    SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, Type, TypeError, Typed, Value,
+    ValueDomainDispatch, ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
 };
 
 use crate::authoring::control_flow::{
     bind_loop, carry_signature, grouped_loop, range_bounds, range_loop, step_index, validate_carries,
 };
 use crate::authoring::pipelines::{tile_pipeline, tile_pipeline_loop, tile_pipeline_map, tile_pipeline_phases};
+use crate::authoring::tiles::snake_tile_indices;
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
 use crate::contracts::{KernelContract, KernelContractError, KernelEnvironment, KernelNumerics};
 use crate::grids::{Grid, GridAxis, GridExecution};
@@ -101,7 +102,7 @@ pub mod tiles;
 
 pub use pipelines::{TileStep, TileStream};
 pub use references::{KernelRead, KernelWrite};
-pub use tiles::{Im2Col, planar_snake};
+pub use tiles::ImageWindows;
 
 /// Operation family over [`ArrayIrType`] that represents a [`KernelDefinition`] as a call operation and an attached
 /// body program with `Constant` literals. The default [`NoKernelExtension`] covers portable kernels. A backend can
@@ -1494,6 +1495,140 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     {
         let stages = stages.unwrap_or(2);
         self.tile_pipeline_group([TileStream::rows(source)], maximum_tiles, stages, |i, [value]| consume(i, value))
+    }
+
+    /// Maps a linear work index to a pair of `U32` tile indices in a rectangular grid of the given `shape`.
+    ///
+    /// The traversal splits `minor_axis` into strips of up to `strip_width` tiles. Within each strip, the minor
+    /// coordinate varies fastest. The other coordinate reverses direction from one strip to the next, keeping
+    /// consecutive tiles close at strip boundaries. For example, `shape = [5, 3]`, `minor_axis = 0` and
+    /// `strip_width = 2` visit each tile at the following linear index:
+    ///
+    /// ```text
+    ///   0   2   4
+    ///   1   3   5
+    ///  10   8   6
+    ///  11   9   7
+    ///  12  13  14
+    /// ```
+    ///
+    /// Pass a grid coordinate whose bounds fit the traversal or a scalar `U32` array whose value is less than
+    /// `shape[0] * shape[1]`. The result is always in array axis order. Use it as the block indices of a
+    /// [tile load](Self::tile_load).
+    ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceWrite, Reshape};
+    /// # use ryft_kernels::{BoundaryPolicy, KernelCallOperation, KernelContextExtension, KernelDefinition};
+    ///
+    /// // The grid has one program per element of the output vector, so 15 programs with indices 0 through 14. Each
+    /// // one writes a tile of one element.
+    /// let matrix = ArrayType::new_static(DataType::U32, [5, 3]);
+    /// let visited = ArrayType::new_static(DataType::U32, [15]);
+    /// let call = KernelCallOperation::from_tiled_output(&[matrix], visited, 1, vec![1], BoundaryPolicy::InBounds)
+    ///     .unwrap();
+    ///
+    /// let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
+    ///     let context = references[0].context();
+    ///
+    ///     // The only grid coordinate is the linear index of this program. Its bounds prove that it is less than 15,
+    ///     // so the mapping needs no check at execution. Strips are two rows tall because axis 0 is the minor axis.
+    ///     let indices = context.snake_tile_indices(&coordinates[0], [5, 3], 0, 2)?;
+    ///
+    ///     // The result is `[row, column]`, in the order of the matrix axes, whichever axis is the minor one. Here it
+    ///     // selects a tile of one element, and the program stores that element at its own position in the output.
+    ///     let tile = context.tile_load(&references[0], [1, 1], &indices, None::<u32>)?;
+    ///     references[1].write(&tile.reshape([1])?)
+    /// })
+    /// .unwrap();
+    ///
+    /// // Number the elements in row-major order to see where each program landed.
+    /// //
+    /// //    1   2   3        programs 0 to 5 run down and up the first two rows, left to right
+    /// //    4   5   6
+    /// //    7   8   9        programs 6 to 11 return through the next two rows, right to left
+    /// //   10  11  12
+    /// //   13  14  15        programs 12 to 14 finish the last, partial strip
+    /// let matrix = Array::matrix(5, 3, (1..=15u32).collect()).unwrap();
+    /// let visited = Array::vector(vec![1u32, 4, 2, 5, 3, 6, 9, 12, 8, 11, 7, 10, 13, 14, 15]).unwrap();
+    /// assert_eq!(definition.interpret(vec![matrix], 15).unwrap(), vec![visited]);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for an invalid axis, a zero extent or width, a grid size exceeding `u32::MAX`,
+    /// an incompatible index type, or a failure to stage the indexing arithmetic.
+    #[inline]
+    fn snake_tile_indices<Extension: KernelExtension>(
+        &self,
+        index: &Tracer<Self>,
+        shape: [usize; 2],
+        minor_axis: impl Into<Axis>,
+        strip_width: usize,
+    ) -> Result<[Tracer<Self>; 2], ProgramError>
+    where
+        Self: NamedAxes + StagingContext<Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
+    {
+        snake_tile_indices(index, shape, minor_axis, strip_width)
+    }
+
+    /// Views `source`, a reference of shape `[batch, spatial..., channels]`, as [overlapping windows](ImageWindows)
+    /// with unit strides. Each pair in `padding` gives the number of zeros before and after the corresponding spatial
+    /// axis. An axis of length `s` with padding `(lo, hi)` and window size `k` contributes `s + lo + hi - k + 1`
+    /// positions per image.
+    ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceWrite, Reshape};
+    /// # use ryft_kernels::{BoundaryPolicy, KernelCallOperation, KernelContextExtension, KernelDefinition};
+    ///
+    /// // One image of two rows, three columns and two channels. A window of two by two pixels and one column of
+    /// // padding on the right give `2 - 2 + 1 = 1` position down and `3 + 1 - 2 + 1 = 3` positions across, so three
+    /// // windows. The grid has one program per window, and each writes one row of two channels.
+    /// let image = ArrayType::new_static(DataType::U32, [1, 2, 3, 2]);
+    /// let corners = ArrayType::new_static(DataType::U32, [3, 2]);
+    /// let call = KernelCallOperation::from_tiled_output(&[image], corners, 1, vec![1, 2], BoundaryPolicy::InBounds)
+    ///     .unwrap();
+    ///
+    /// let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
+    ///     let context = references[0].context();
+    ///
+    ///     // The view copies nothing. It only records the window size and the padding of each spatial axis.
+    ///     let windows = context.image_windows(&references[0], [2, 2], [(0, 0), (0, 1)])?;
+    ///
+    ///     // Read both channels of the bottom right pixel of this program's window. The first grid coordinate is the
+    ///     // window, the offsets select the pixel within it, and the last two arguments select channels 0 and 1.
+    ///     let one = context.scalar::<u32>(1)?;
+    ///     let zero = context.scalar::<u32>(0)?;
+    ///     let pixel = windows.load(&coordinates[0], [&one, &one], &zero, 2)?;
+    ///     references[1].write(&pixel.reshape([1, 2])?)
+    /// })
+    /// .unwrap();
+    ///
+    /// // Each pixel holds its two channels. The dots are the padding column, which reads as zeros.
+    /// //
+    /// //    1,2    3,4    5,6    ·          window 0 covers columns 0 and 1
+    /// //    7,8    9,10   11,12  ·          window 1 covers columns 1 and 2
+    /// //                                    window 2 covers column 2 and the padding
+    /// let image = Array::vector((1..=12u32).collect()).unwrap().reshape([1, 2, 3, 2]).unwrap();
+    /// let corners = Array::matrix(3, 2, vec![9u32, 10, 11, 12, 0, 0]).unwrap();
+    /// assert_eq!(definition.interpret(vec![image], 3).unwrap(), vec![corners]);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Requires a static source with one to three spatial axes and a byte-sized or wider element type that represents
+    /// zero. Rejects an empty or oversized window and dimensions that cannot represent the padded coordinates, row
+    /// count or first masked position.
+    #[inline]
+    fn image_windows<'o, Extension: KernelExtension, const N: usize>(
+        &self,
+        source: &'o Tracer<Self>,
+        window: [usize; N],
+        padding: [(usize, usize); N],
+    ) -> Result<ImageWindows<'o, Self, N>, ProgramError>
+    where
+        Self: NamedAxes + StagingContext<Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
+    {
+        ImageWindows::new(source, window, padding)
     }
 
     /// Prefetches one tile per [stream](TileStream) at each step. Each of the `stages` slots owns a scratch buffer per

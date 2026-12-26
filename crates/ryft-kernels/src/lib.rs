@@ -563,8 +563,8 @@ pub mod transforms;
 pub mod validation;
 
 pub use authoring::{
-    Im2Col, KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill, KernelRead,
-    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStep, TileStream, planar_snake,
+    ImageWindows, KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill,
+    KernelRead, KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStep, TileStream,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,

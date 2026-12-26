@@ -30,7 +30,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Added `tiles.atomic_accumulate([indices], value)` and `KernelContextExtension::tile_atomic_accumulate` to add into
   an initialized tile, clipping at the view and window boundaries. Use `tiles.reduce_sum([indices], value)` (alias
   `tiles.sum`) or `KernelContextExtension::tile_reduce_sum` for `F32` sums observed only at kernel completion.
-- Added `planar_snake` for traversing a grid in alternating strips and `Im2Col` for reading padded image windows.
+- Added `KernelContextExtension::snake_tile_indices` for traversing a grid in alternating strips and
+  `KernelContextExtension::image_windows` for reading padded image windows.
 - Kernel bodies support integer shifts and leading zero counts through `ryft_core::Shift` and
   `ryft_core::CountLeadingZeros`.
 
@@ -54,7 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   outputs from the inputs when the launch has only confined, deterministic reference effects.
 - Implementations of `KernelWrite` must provide `tile_atomic_accumulate` and `tile_reduce_sum` for tile updates.
 - `BlockMapping::has_complete_tiles` now also accepts other block indices whose bounds keep every block inside the
-  array. Compilers can then access tiles that follow a planar snake without staging or masking them.
+  array. Compilers can then access tiles that follow a snake traversal without staging or masking them.
 
 ## [0.0.2] - 2026-12-21
 
