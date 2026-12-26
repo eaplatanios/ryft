@@ -1348,8 +1348,12 @@ pub(crate) mod tests {
         let launch = CudaKernelLaunch::new(test_stream(16), [1i32.into(), test_device_pointer(0x1004).into()]);
         assert_eq!(launch.validate(&artifact), Ok(()));
         assert_eq!(launch.validate(&artifact.clone().with_pointer_alignment(4).unwrap()), Ok(()));
+
+        let artifact = artifact.with_pointer_alignment(16).unwrap();
+        let aligned = CudaKernelLaunch::new(test_stream(16), [1i32.into(), test_device_pointer(0x1000).into()]);
+        assert_eq!(aligned.validate(&artifact), Ok(()));
         assert!(matches!(
-            launch.validate(&artifact.with_pointer_alignment(16).unwrap()),
+            launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel `test_kernel` parameter 1 requires a device pointer aligned to 16 bytes",
         ));

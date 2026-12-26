@@ -1,16 +1,19 @@
 //! Fused NVFP4 block quantization for XLA on Blackwell GPUs.
 
 use ryft_core::{
-    Abs, Add, And, ArrayType, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat, BlockScaleRule,
-    BlockScaledDotConfiguration, Broadcast, Compare, ComparisonDirection, Concatenate, ConvertElementType, CustomCall,
-    DataType, Div, DomainTracer, DotDimensionNumbers, Fill, Memory, Minimum, Mul, Pad, ProgramError, ProjectedContext,
-    ProjectedValue, RandomAlgorithm, RandomState, Reduce, ReductionKind, ReferenceRead, ReferenceWrite, Reshape,
-    ShardingDimension, Transpose, TypeError, Typed, Value, ValueProjection,
+    Abs, Add, And, ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat,
+    BlockScaleRule, BlockScaledDotConfiguration, Broadcast, Compare, ComparisonDirection, Concatenate,
+    ConvertElementType, CustomCall, CustomCallOperation, DataType, Div, DomainTracer, DotDimensionNumbers, Fill,
+    Minimum, Mul, Pad, ProgramError, ProjectedContext, ProjectedValue, RandomAlgorithm, RandomState, Reduce,
+    ReductionKind, ReferenceRead, ReferenceWrite, Reshape, Select, Sharding, Transpose, TypeError, Typed, Value,
+    ValueProjection,
 };
 use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelTracer};
-use ryft_xla::{KernelCustomCallAdapter, Session};
+use ryft_xla::Session;
 
-use crate::xla::cublaslt::{TILE_ROWS, scaled_matmul, tile_scales, tiled_scale_count, untile_scales};
+use crate::xla::cublaslt::{
+    TILE_ROWS, is_whole_device_array, scaled_matmul, tile_scales, tiled_scale_count, untile_scales,
+};
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 use crate::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterBinding,
@@ -21,12 +24,13 @@ use crate::{
 /// packing kernels each read the original `BF16` input and compute the transform in registers. They produce both packed
 /// orientations without storing a widened matrix. Each matrix uses 16-element row or column blocks, or square weight
 /// tiles with nearest rounding. Other formats, shapes, placements and random algorithms use the portable
-/// implementation.
+/// implementation unless the request requires native stochastic rounding. In that case the quantizer returns
+/// an error to preserve the selected numerical policy.
 ///
-/// Compile [`Self::SOURCE`] to PTX with `nvcc -std=c++17 --ptx -arch=sm_100a` and provide the resulting image to
-/// [`Self::new`]. Use the quantizer with [`BlockScaledDotConfiguration::with_quantizer`] on a session with the
-/// [CUDA runtime provider](crate::xla::runtime_provider). The provider's safety contract requires trusted images
-/// and excludes graph capture. Use finite inputs and positive finite global scales.
+/// Compile [`Self::SOURCE`] to PTX with `nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false` and provide the resulting
+/// image to [`Self::new`]. Use the quantizer with [`BlockScaledDotConfiguration::with_quantizer`] on a session with the
+/// [CUDA runtime provider](crate::xla::runtime_provider). The provider's safety contract requires trusted images and
+/// excludes graph capture. Use finite inputs and positive finite global scales.
 ///
 /// The quantizer reproduces the portable codes, scales and draws unless [`Self::with_recipe`] selects
 /// [`Nvfp4Recipe::Native`].
@@ -62,8 +66,8 @@ impl Nvfp4Quantizer {
 }
 
 /// Arithmetic that an [`Nvfp4Quantizer`] uses to round stochastically. Both recipes store the same block scales and
-/// round activations and weights to the nearest code in the same way. They replay the same codes from the same
-/// [`RandomState`].
+/// round activations and weights to the nearest code in the same way. Within a recipe, the same [`RandomState`] replays
+/// the same stochastic rounding.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Nvfp4Recipe {
     /// The rounding of [`BlockQuantize`]. Every element divides by the global scale and by its block scale and uses one
@@ -73,10 +77,12 @@ pub enum Nvfp4Recipe {
 
     /// The rounding of the `cvt.rs.satfinite.e2m1x4.f32` instruction of `sm_100a`, which converts four elements
     /// with one random word. Use this recipe with stochastic gradient rounding and the Hadamard transform, as in
-    /// [`BlockScaledDotConfiguration::nvfp4_training`]. It differs from [`Self::Portable`] in the following ways:
+    /// [`BlockScaledDotConfiguration::nvfp4_training`]. Use `bf16` activations and request a `bf16` result with
+    /// [`BlockScaledDotConfiguration::with_accumulation_type`] so the output cotangent also has type `bf16`.
+    /// The following choices determine the native codes and the order of the random draws.
     ///
-    ///   - Each element is multiplied by the reciprocal of the product of its decoded block scale and the global scale,
-    ///     instead of dividing by the two scales in turn.
+    ///   - Each element is multiplied by the reciprocal of the product of its decoded block scale and the global scale.
+    ///     If the reciprocal overflows, the element is divided by the product directly.
     ///   - A magnitude rounds away from zero when its 16 leading discarded bits and the 16 random bits of its element
     ///     carry. Negative magnitudes that round to zero remain negative zeros.
     ///   - The random words are [`RandomState::rng_bit_generator`] draws of `u32` at `state`, of shape
@@ -86,10 +92,11 @@ pub enum Nvfp4Recipe {
     ///     fourth elements read the 16 bits of the first and third in reverse order, so the two elements of such a
     ///     pair are not independent.
     ///
-    /// This recipe also contracts the packed operands with cuBLASLt instead of [`ryft_core::ScaledDot`]. The product
-    /// needs no intermediate arrays and returns the same bits for the same operands. Its kernels read the block scales
-    /// in tiles of 128 rows and four blocks, so a matrix whose extents are multiples of 128 has its scales stored in
-    /// that order by the launch that packs it. The session loads `libcublasLt` when it first executes such a product.
+    /// This recipe also contracts the packed operands with cuBLASLt for supported shapes. The product accumulates
+    /// in `f32`, applies both global scales and converts to the result type without a full-size `f32` intermediate.
+    /// Its kernels read block scales in tiles of 128 rows and four blocks. The paired packer stores them in this
+    /// order for activations and cotangents whose dimensions are multiples of 128. Weight scales remain compact
+    /// until the product. The session loads `libcublasLt` on first use. Other shapes use [`ryft_core::ScaledDot`].
     ///
     /// The quantizer returns an error instead of using the portable implementation when it cannot round a matrix with
     /// this recipe.
@@ -102,7 +109,7 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         input: &Tracer,
         format: BlockScaleFormat,
         block_axes: &[usize],
-        global_scale: Option<&Tracer>,
+        global_scale: Option<BlockGlobalScale<'_, Tracer>>,
         state: Option<&RandomState<Tracer>>,
     ) -> Result<Option<(Tracer, Tracer)>, ProgramError> {
         if self.recipe == Nvfp4Recipe::Native && state.is_some() {
@@ -117,7 +124,7 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
             return Ok(None);
         }
 
-        let mut inputs = vec![input, global_scale];
+        let mut inputs = vec![input, global_scale.scale()];
         if let Some(state) = state {
             inputs.push(state.value());
         }
@@ -200,11 +207,12 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         &self,
         input: &Tracer,
         format: BlockScaleFormat,
-        global_scale: &Tracer,
+        global_scale: BlockGlobalScale<'_, Tracer>,
     ) -> Result<Option<(Tracer, Tracer, Tracer)>, ProgramError> {
         if format != BlockScaleFormat::nvfp4() {
             return Ok(None);
         }
+        let global_scale = global_scale.scale();
         let types = vec![input.r#type().into_owned(), global_scale.r#type().into_owned()];
         let Some(pack) = Pack::new(types, Layout::TransposedTiles, Nvfp4Recipe::Portable)? else { return Ok(None) };
         let [bytes, scales, transposed] = pack.launch(&self.ptx, &[input, global_scale])?;
@@ -233,7 +241,7 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
 type Tracer = DomainTracer<ProjectedContext<Session, ArrayType>>;
 
 /// Layout of the output buffers of one launch.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 enum Layout {
     /// Quantize consecutive groups of 16 columns.
     Rows,
@@ -436,6 +444,9 @@ struct Pack {
     /// Portable program that defines the input and output buffers.
     definition: KernelDefinition,
 
+    /// Placement shared by the packed codes and the deterministic scales at the call boundary.
+    sharding: Option<Sharding>,
+
     /// Entry point for this block layout and rounding mode.
     symbol: &'static str,
 
@@ -455,35 +466,23 @@ struct Pack {
 impl Pack {
     /// Builds the portable program for a supported local matrix and its CUDA launch geometry.
     fn new(mut types: Vec<ArrayType>, layout: Layout, recipe: Nvfp4Recipe) -> Result<Option<Self>, ProgramError> {
-        // Custom call outputs vary along the union of the inputs' manual axes. Noise alone must never introduce
-        // variation in the scales, which depend only on the matrix and its global scale.
         let paired = matches!(layout, Layout::Pair | Layout::TiledPair);
-        let state_index = if paired { 3 } else { 2 };
-        if let Some(state) = types.get(state_index).and_then(ArrayType::sharding)
-            && state.varying_manual_axes().iter().any(|axis| {
-                !types[..state_index]
-                    .iter()
-                    .filter_map(ArrayType::sharding)
-                    .any(|sharding| sharding.varying_manual_axes().contains(axis))
-            })
-        {
-            return Ok(None);
-        }
+        let state_index = if paired {
+            3
+        } else if layout == Layout::Maxima {
+            1
+        } else {
+            2
+        };
+        let Ok(sharding) = pack_sharding(&types[..state_index], types.get(state_index)) else { return Ok(None) };
 
         // Describe a launch in terms of local arrays. The call still binds the original sharded inputs.
         for ty in &mut types {
-            if ty.memory() != Memory::Device || !ty.has_contiguous_row_major_layout() {
+            if !is_whole_device_array(ty) {
                 return Ok(None);
             }
 
-            if let Some(sharding) = ty.sharding() {
-                if sharding.dimensions().iter().any(|axis| *axis != ShardingDimension::Replicated)
-                    || !sharding.reduced_axes().is_empty()
-                    || !sharding.unreduced_axes().is_empty()
-                {
-                    return Ok(None);
-                }
-
+            if ty.sharding().is_some() {
                 *ty = ty.clone().with_sharding(None).map_err(TypeError::from)?;
             }
         }
@@ -531,13 +530,14 @@ impl Pack {
         let definition = layout.definition(&types, rows, columns, stochastic, recipe)?;
         let threads = if paired || layout == Layout::Maxima { 128 } else { 256 };
         let tiled = layout == Layout::TiledPair;
-        Ok(Some(Self { definition, symbol, rows: rows as u32, columns: columns as u32, threads, tiled }))
+        Ok(Some(Self { definition, sharding, symbol, rows: rows as u32, columns: columns as u32, threads, tiled }))
     }
 
-    /// Launches the implementation with the verified portable buffer order, followed by the row stride.
-    fn launch<const N: usize>(&self, ptx: &[u8], inputs: &[&Tracer]) -> Result<[Tracer; N], ProgramError> {
+    /// Binds the implementation to the verified portable buffer order, followed by the row stride.
+    fn custom_call(&self, ptx: &[u8]) -> Result<CustomCallOperation, ProgramError> {
         let kernel = self.definition.verify().map_err(ProgramError::custom)?;
-        let mut parameters = (0..inputs.len() + N).map(CudaKernelParameterBinding::Array).collect::<Vec<_>>();
+        let count = self.definition.operation().parameters().len();
+        let mut parameters = (0..count).map(CudaKernelParameterBinding::Array).collect::<Vec<_>>();
         parameters.push(self.columns.into());
         let abi = CudaKernelAbi::new("ryft.nvfp4.pack", 1, parameters.iter().map(|p| p.r#type()).collect::<Vec<_>>())
             .map_err(ProgramError::custom)?;
@@ -549,8 +549,14 @@ impl Pack {
             .map_err(ProgramError::custom)?;
         let adapter = CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, parameters)
             .with_row_major_layouts(true);
-        let operation = adapter.custom_call(&kernel, &artifact).map_err(ProgramError::custom)?;
-        Ok(Tracer::custom_call(&operation, inputs.iter().copied())?.try_into().unwrap())
+        adapter
+            .custom_call_with_sharding(&kernel, &artifact, self.sharding.as_ref())
+            .map_err(ProgramError::custom)
+    }
+
+    /// Stages the implementation on the original inputs, retaining their placement.
+    fn launch<const N: usize>(&self, ptx: &[u8], inputs: &[&Tracer]) -> Result<[Tracer; N], ProgramError> {
+        Ok(Tracer::custom_call(&self.custom_call(ptx)?, inputs.iter().copied())?.try_into().unwrap())
     }
 
     /// Unpacks the innermost pairs as a bitcast, preserving the order produced by the kernel.
@@ -566,6 +572,37 @@ impl Pack {
         let scales = bytes.bitcast_element_type(DataType::F8E4M3FN)?;
         if self.tiled { untile_scales(&scales, rows as usize, columns as usize / 16) } else { Ok(scales) }
     }
+}
+
+/// Returns the placement of one packing call as a scalar sharding. All outputs share the manual variation of the
+/// matrix and its scales. An additional varying axis in the random state would affect only the codes, so the fused
+/// call cannot represent it.
+pub(super) fn pack_sharding(inputs: &[ArrayType], state: Option<&ArrayType>) -> Result<Option<Sharding>, TypeError> {
+    let mut sharding = None;
+    for input in inputs.iter().filter_map(ArrayType::sharding) {
+        let output = sharding.get_or_insert_with(|| Sharding::replicated(input.mesh().clone(), 0));
+        if input.mesh() != output.mesh() {
+            return Err(TypeError::invalid("`NVFP4` packing requires inputs on one mesh"));
+        }
+        output.extend_varying_manual_axes(input.varying_manual_axes().iter().cloned())?;
+    }
+
+    if let Some(state) = state.and_then(ArrayType::sharding) {
+        if sharding.as_ref().is_some_and(|output| state.mesh() != output.mesh()) {
+            return Err(TypeError::invalid("`NVFP4` packing requires inputs on one mesh"));
+        }
+        if state
+            .varying_manual_axes()
+            .iter()
+            .any(|axis| !sharding.as_ref().is_some_and(|output| output.varying_manual_axes().contains(axis)))
+        {
+            return Err(TypeError::invalid(
+                "`NVFP4` packing cannot vary the random state along additional manual axes",
+            ));
+        }
+    }
+
+    Ok(sharding)
 }
 
 /// Traces the stochastic rounding of [`Nvfp4Recipe::Native`] for one orientation of a matrix. `value` is the `f32`
@@ -593,11 +630,14 @@ fn round_natively(
         values.broadcast_to(dimensions)?.reshape(shape.clone())
     };
 
-    // Multiply by the reciprocal of the product of the decoded block scale and the global scale.
+    // Current scales are at least 2^-126 and decoded block scales at least 2^-9. A subnormal product can still have
+    // an infinite reciprocal. Divide by the product in that case to retain small quotients and signed zeros.
     let decoded = expand(&scales.convert_element_type(DataType::F32)?, 16)?;
     let global_scale = global_scale.reshape([1, 1, 1])?.broadcast_to(shape.clone())?;
-    let reciprocal = domain.fill(&ty, 1.0f64)?.div(&decoded.mul(&global_scale)?)?;
-    let scaled = value.mul(&reciprocal)?;
+    let product = decoded.mul(&global_scale)?;
+    let reciprocal = domain.fill(&ty, 1.0f64)?.div(&product)?;
+    let finite = reciprocal.compare(&domain.fill(&ty, f64::INFINITY)?, ComparisonDirection::LessThan)?;
+    let scaled = finite.select(&value.mul(&reciprocal)?, &value.div(&product)?)?;
 
     // Codes below 2 are 0.5 apart, codes below 4 are 1 apart and the remaining codes are 2 apart.
     let magnitude = scaled.abs()?.minimum(&domain.fill(&ty, 6.0f64)?)?;
@@ -650,9 +690,35 @@ fn round_natively(
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, LogicalMesh, MeshAxis, MeshAxisType, Sharding};
+    use ryft_core::{Array, LogicalMesh, MeshAxis, MeshAxisType, Operation};
+    #[cfg(feature = "cuda-13")]
+    use ryft_xla::Error as XlaError;
+
+    #[cfg(feature = "cuda-13")]
+    use crate::xla::tests::{check_pack_launch, packing_session};
 
     use super::*;
+
+    fn subnormal_inputs() -> Vec<Array> {
+        // Row zero and transformed column four start with the same two magnitudes. The second tile is all zeros.
+        let mut values = vec![0.0f32; 32 * 16];
+        values[..4].copy_from_slice(&[0.75, 0.25, -0.0, -0.25]);
+        for row in 0..16 {
+            let magnitude = if row % 2 == 0 { 0.25 } else { 0.125 };
+            values[row * 16 + 4] = if (0xd7e8 >> row) & 1 == 0 { magnitude } else { -magnitude };
+        }
+        for value in &mut values {
+            *value *= f32::MIN_POSITIVE;
+        }
+
+        let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 32, 16]), &values)
+            .unwrap()
+            .convert_element_type(DataType::BF16)
+            .unwrap();
+        let scale = Array::scalar(f32::MIN_POSITIVE).unwrap();
+        let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 5892).unwrap();
+        vec![input, scale.clone(), scale, state.value().clone()]
+    }
 
     #[test]
     fn test_nvfp4_quantizer() {
@@ -778,6 +844,27 @@ mod tests {
     }
 
     #[test]
+    fn test_nvfp4_quantizer_with_recipe_subnormal_scales() {
+        let inputs = subnormal_inputs();
+        let types = inputs.iter().map(|input| input.r#type().into_owned()).collect();
+        let pack = Pack::new(types, Layout::Pair, Nvfp4Recipe::Native).unwrap().unwrap();
+        let outputs = pack.definition.interpret(inputs, 1).unwrap();
+
+        // A block scale of 1/8 gives a divisor of 2^-129. The first two values map to 6 and 2, with codes 7 and 4.
+        let bytes = outputs[0].elements::<u8>().unwrap();
+        let scales = outputs[1].elements::<u8>().unwrap();
+        assert_eq!(&bytes[..8], &[0x47, 0xc8, 4, 0, 0, 0, 0, 0]);
+        assert_eq!(scales[0], 0x20);
+        assert_eq!(&bytes[128..], &[0; 128]);
+        assert_eq!(&scales[16..], &[1; 16]);
+
+        let transposed = outputs[2].elements::<u8>().unwrap();
+        let scales = outputs[3].elements::<u8>().unwrap();
+        assert_eq!(&transposed[64..80], &[0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&scales[8..10], &[0x20, 1]);
+    }
+
+    #[test]
     fn test_nvfp4_quantizer_orientations() {
         // The two halves of each row have different maxima. A single nonzero row contributes one
         // quarter of its value to every transformed row, with the signs of the Hadamard matrix.
@@ -889,6 +976,11 @@ mod tests {
         let philox = vec![matrix.clone(), scale.clone(), RandomAlgorithm::Philox.state_type()];
         assert!(Pack::new(philox, Layout::Rows, Nvfp4Recipe::Portable).unwrap().is_none());
 
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let partition = Sharding::along(mesh, "x", Some(1), 3).unwrap();
+        let partitioned = matrix.clone().with_sharding(partition).unwrap();
+        assert!(Pack::new(vec![partitioned, scale.clone()], Layout::Rows, Nvfp4Recipe::Portable).unwrap().is_none());
+
         // A varying key must not make invariant scales vary along the manual axis.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let sharding = Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["a"]).unwrap();
@@ -901,5 +993,81 @@ mod tests {
         let sharding = Sharding::replicated(mesh, 3).with_varying_manual_axes(["a"]).unwrap();
         let types = vec![matrix.with_sharding(sharding).unwrap(), scale, state];
         assert!(Pack::new(types, Layout::Columns, Nvfp4Recipe::Portable).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_pack_custom_call() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let matrix = ArrayType::new_static(DataType::F32, [1, 16, 32]);
+        let scale = ArrayType::scalar(DataType::F32);
+        let replicated = Sharding::replicated(mesh.clone(), 3);
+        let bytes = ArrayType::new_static(DataType::U8, [1, 16, 16]);
+        let scales = ArrayType::new_static(DataType::U8, [1, 16, 2]);
+
+        // The local kernel has no mesh. Its custom call must retain an explicitly replicated placement even when
+        // there are no varying axes for ordinary custom call inference to propagate.
+        let types = vec![matrix.clone().with_sharding(replicated.clone()).unwrap(), scale.clone()];
+        let pack = Pack::new(types.clone(), Layout::Rows, Nvfp4Recipe::Portable).unwrap().unwrap();
+        assert!(
+            pack.definition
+                .operation()
+                .parameters()
+                .iter()
+                .all(|parameter| parameter.r#type().sharding().is_none())
+        );
+        let call = pack.custom_call(b".target sm_100a").unwrap();
+        assert_eq!(
+            call.infer_output_types(&types, &[]),
+            Ok(vec![
+                bytes.clone().with_sharding(replicated.clone()).unwrap(),
+                scales.clone().with_sharding(replicated.clone()).unwrap(),
+            ]),
+        );
+
+        // A key varying on the scale's axis can change codes without adding any variation to the scales.
+        let matrix = matrix.with_sharding(replicated.clone().with_varying_manual_axes(["x"]).unwrap()).unwrap();
+        let scale = scale
+            .with_sharding(Sharding::replicated(mesh.clone(), 0).with_varying_manual_axes(["y"]).unwrap())
+            .unwrap();
+        let key = RandomAlgorithm::ThreeFry
+            .state_type()
+            .with_sharding(Sharding::replicated(mesh, 1).with_varying_manual_axes(["y"]).unwrap())
+            .unwrap();
+        let types = vec![matrix, scale, key];
+        let pack = Pack::new(types.clone(), Layout::Rows, Nvfp4Recipe::Portable).unwrap().unwrap();
+        let call = pack.custom_call(b".target sm_100a").unwrap();
+        let varying = replicated.with_varying_manual_axes(["x", "y"]).unwrap();
+        assert_eq!(
+            call.infer_output_types(&types, &[]),
+            Ok(vec![bytes.with_sharding(varying.clone()).unwrap(), scales.with_sharding(varying).unwrap()]),
+        );
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_pack_launch() -> Result<(), XlaError> {
+        let Some((session, ptx)) = packing_session(Nvfp4Quantizer::SOURCE)? else { return Ok(()) };
+        let check = |inputs: Vec<Array>, recipe| {
+            let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+            let pack = Pack::new(types, Layout::Pair, recipe).unwrap().unwrap();
+            check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs)
+        };
+
+        // In both cases only two lanes of each 16-lane row group have valid columns in the last tile.
+        for columns in [16, 144] {
+            let values = (0..16 * columns).map(|index| (index % 97) as f32 / 8.0 - 6.0).collect::<Vec<_>>();
+            let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 16, columns]), &values)
+                .unwrap()
+                .convert_element_type(DataType::BF16)
+                .unwrap();
+            let scale = Array::scalar(1.0f32).unwrap();
+            let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 5892).unwrap();
+            check(vec![input, scale.clone(), scale, state.value().clone()], Nvfp4Recipe::Portable)?;
+        }
+        check(subnormal_inputs(), Nvfp4Recipe::Native)
     }
 }

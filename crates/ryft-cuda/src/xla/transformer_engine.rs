@@ -18,12 +18,18 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(unix)]
+use std::mem::forget;
+
 use libloading::Library;
 
+#[cfg(unix)]
+use libloading::os::unix::{Library as UnixLibrary, RTLD_GLOBAL, RTLD_NOW};
+
 use ryft_core::{
-    ArrayType, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat, Concatenate, ConvertElementType, CustomCall,
-    CustomCallOperation, DataType, DotDimensionNumbers, Fill, Mul, ProgramError, RandomAlgorithm, RandomState, Reshape,
-    Slice, TypeError, Typed, Value,
+    ArrayType, BlockGlobalScale, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat, Concatenate,
+    ConvertElementType, CustomCall, CustomCallOperation, DataType, DotDimensionNumbers, Fill, Mul, ProgramError,
+    RandomAlgorithm, RandomState, ReducePrecision, Reshape, Slice, TypeError, Typed, Value,
 };
 use ryft_pjrt::Client;
 use ryft_pjrt::extensions::ffi::{
@@ -35,14 +41,21 @@ use ryft_xla::{
     RuntimeExtension, RuntimeProvider, RuntimeRequirement,
 };
 
+use crate::drivers::CudaDriver;
 use crate::ffi::CUstream_st;
-use crate::xla::cublaslt::{TILE_ROWS, Tracer, is_whole_device_array, scaled_matmul, tiled_scale_count, untile_scales};
+use crate::xla::cublaslt::{
+    TILE_ROWS, Tracer, invocation_stream, is_whole_device_array, scaled_matmul, tiled_scale_count, untile_scales,
+};
+use crate::xla::nvfp4::pack_sharding;
+use crate::xla::pjrt::ClientExtension;
+use crate::xla::replicated_outputs;
+use crate::{CudaVersion, Error};
 
 #[cfg(panic = "abort")]
 compile_error!("the `transformer-engine` feature of `ryft-cuda` requires `panic = \"unwind\"`");
 
 /// Identifier of the Transformer Engine runtime, which [`transformer_engine_runtime_provider`] implements.
-/// Programs that an [`TransformerEngineQuantizer`] stages require it.
+/// Programs that a [`TransformerEngineQuantizer`] stages require it.
 pub const TRANSFORMER_ENGINE_RUNTIME_IDENTIFIER: &str = "ryft.cuda.transformer-engine";
 
 /// Version of the contract between the staged calls and their handlers. Version 1 uses the C API of Transformer
@@ -180,6 +193,9 @@ struct TransformerEngine {
     /// loaded for the rest of the process.
     _library: ManuallyDrop<Library>,
 
+    /// CUDA driver that checks the stream of each invocation against its current context.
+    driver: CudaDriver,
+
     /// `nvte_create_tensor`.
     create_tensor: unsafe extern "C-unwind" fn(c_int) -> *mut NvteTensor,
 
@@ -221,8 +237,8 @@ struct TransformerEngine {
 }
 
 impl TransformerEngine {
-    /// Loads the library at `path` and resolves every entry point that the handlers call.
-    fn load(path: &PathBuf) -> Result<Self, RuntimeError> {
+    /// Loads the library at `path` and a driver compatible with the CUDA major version of the PJRT plugin.
+    fn load(path: &PathBuf, version: CudaVersion) -> Result<Self, RuntimeError> {
         let unavailable = |reason: String| RuntimeError::InvalidConfiguration {
             identifier: TRANSFORMER_ENGINE_RUNTIME_IDENTIFIER.into(),
             reason,
@@ -232,11 +248,9 @@ impl TransformerEngine {
         // lets the loader resolve those calls. Without it, loading the library itself reports the missing symbols.
         #[cfg(unix)]
         for name in ["libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"] {
-            use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
-
             // SAFETY: Load only a vendor library from the trusted search path. It stays loaded for the process.
-            if let Ok(library) = unsafe { Library::open(Some(name), RTLD_NOW | RTLD_GLOBAL) } {
-                std::mem::forget(library);
+            if let Ok(library) = unsafe { UnixLibrary::open(Some(name), RTLD_NOW | RTLD_GLOBAL) } {
+                forget(library);
                 break;
             }
         }
@@ -261,6 +275,7 @@ impl TransformerEngine {
             };
         }
 
+        let driver = CudaDriver::load(version).map_err(|error| unavailable(error.to_string()))?;
         let create_tensor = symbol!("nvte_create_tensor");
         let destroy_tensor = symbol!("nvte_destroy_tensor");
         let set_tensor_parameter = symbol!("nvte_set_tensor_param_v2");
@@ -273,6 +288,7 @@ impl TransformerEngine {
 
         Ok(Self {
             _library: library,
+            driver,
             create_tensor,
             destroy_tensor,
             set_tensor_parameter,
@@ -287,7 +303,7 @@ impl TransformerEngine {
 
     /// Runs `call` and converts a C++ exception that it throws to an [`FfiError`]. `call` must only call entry
     /// points of this library and must not panic, because the guard would also catch the panic.
-    fn guard<F: FnMut()>(&self, mut call: F) -> Result<(), FfiError> {
+    fn guard<F: FnMut()>(mut call: F) -> Result<(), FfiError> {
         /// Calls the closure that `data` points to.
         unsafe extern "C-unwind" fn trampoline<F: FnMut()>(data: *mut c_void) {
             // SAFETY: `data` is the exclusive reference to the closure that `guard` passes below.
@@ -335,7 +351,7 @@ impl<'o> Handles<'o> {
         let (api, mut tensor) = (self.api, ptr::null_mut());
 
         // SAFETY: The entry point takes a scaling mode and returns a new handle.
-        api.guard(|| tensor = unsafe { (api.create_tensor)(mode) })?;
+        TransformerEngine::guard(|| tensor = unsafe { (api.create_tensor)(mode) })?;
         if tensor.is_null() {
             return Err(FfiError::internal("Transformer Engine returned no tensor"));
         }
@@ -357,7 +373,7 @@ impl<'o> Handles<'o> {
         let (api, buffer) = (self.api, NvteBasicTensor { data, data_type, shape });
 
         // SAFETY: `tensor` is a live handle and `buffer` is a complete `NVTEBasicTensor`. The library copies it.
-        api.guard(|| unsafe {
+        TransformerEngine::guard(|| unsafe {
             (api.set_tensor_parameter)(tensor, parameter, (&raw const buffer).cast(), size_of::<NvteBasicTensor>())
         })
     }
@@ -409,7 +425,7 @@ impl<'o> Handles<'o> {
         let (api, tiled) = (self.api, true);
 
         // SAFETY: `tensor` is a live handle and the parameter is one `bool`.
-        api.guard(|| unsafe {
+        TransformerEngine::guard(|| unsafe {
             (api.set_tensor_parameter)(tensor, PARAMETER_TILED_SCALES, (&raw const tiled).cast(), size_of::<bool>())
         })
     }
@@ -425,7 +441,7 @@ impl<'o> Handles<'o> {
         let mut quantization = ptr::null_mut();
 
         // SAFETY: The entry point returns a new handle.
-        api.guard(|| quantization = unsafe { (api.create_quantization)() })?;
+        TransformerEngine::guard(|| quantization = unsafe { (api.create_quantization)() })?;
         if quantization.is_null() {
             return Err(FfiError::internal("Transformer Engine returned no quantization configuration"));
         }
@@ -433,7 +449,9 @@ impl<'o> Handles<'o> {
 
         let set = |attribute, value: *const c_void, size| {
             // SAFETY: `value` points to `size` readable bytes of the type that the attribute requires.
-            api.guard(|| unsafe { (api.set_quantization_attribute)(quantization, attribute, value, size) })
+            TransformerEngine::guard(|| unsafe {
+                (api.set_quantization_attribute)(quantization, attribute, value, size)
+            })
         };
         set(QUANTIZATION_SQUARE_TILES, (&raw const tiles).cast(), size_of::<bool>())?;
         set(QUANTIZATION_STOCHASTIC_ROUNDING, (&raw const stochastic).cast(), size_of::<bool>())?;
@@ -448,14 +466,19 @@ impl Drop for Handles<'_> {
     fn drop(&mut self) {
         let api = self.api;
 
-        // SAFETY: Each handle was created by the same library and is released once. A failure to release a handle
-        // leaves nothing to recover.
-        unsafe {
-            for &tensor in &self.tensors {
-                let _ = api.guard(|| (api.destroy_tensor)(tensor));
+        // The configuration can refer to the random state tensor. Release it first, then attempt every tensor
+        // even if the library fails to release one of the handles.
+        if !self.quantization.is_null() {
+            // SAFETY: The configuration belongs to this library and its tensors are still live.
+            if let Err(error) = TransformerEngine::guard(|| unsafe { (api.destroy_quantization)(self.quantization) }) {
+                Error::integration(error).record_cleanup_error();
             }
-            if !self.quantization.is_null() {
-                let _ = api.guard(|| (api.destroy_quantization)(self.quantization));
+        }
+
+        for &tensor in &self.tensors {
+            // SAFETY: Each tensor belongs to this library and is released once.
+            if let Err(error) = TransformerEngine::guard(|| unsafe { (api.destroy_tensor)(tensor) }) {
+                Error::integration(error).record_cleanup_error();
             }
         }
     }
@@ -464,13 +487,14 @@ impl Drop for Handles<'_> {
 /// Returns the library of the session and the stream of the invocation.
 fn invocation<'o>(frame: &FfiCallFrame<'o>) -> Result<(&'o TransformerEngine, *mut CUstream_st), FfiError> {
     let (context, data) = frame.session_runtime_data(RUNTIME_TYPE_ID, "Transformer Engine")?;
-    let stream = context.stream()?.cast::<CUstream_st>();
-    if stream.is_null() {
-        return Err(FfiError::invalid_argument("Transformer Engine requires a stream"));
-    }
 
     // SAFETY: The invocation retains the state that the Transformer Engine runtime registered under this type ID.
-    Ok((unsafe { &*data.cast::<TransformerEngine>() }, stream))
+    let api = unsafe { &*data.cast::<TransformerEngine>() };
+
+    // SAFETY: These handlers are registered only for CUDA. XLA retains its context and stream through completion.
+    let (stream, _) = unsafe { invocation_stream(&context, &api.driver) }?;
+
+    Ok((api, stream))
 }
 
 /// Returns the address of input `index` after checking its element type and shape.
@@ -507,13 +531,25 @@ fn address(buffer: &FfiBuffer<'_>, element_type: FfiBufferType, extents: &[usize
     Ok(data)
 }
 
-/// Returns the rows and columns of the matrix `[1, rows, columns]` at input `index`.
-fn matrix(frame: &FfiCallFrame<'_>, index: usize) -> Result<(FfiBufferType, usize, usize), FfiError> {
-    let FfiInput::Buffer { buffer } = frame.input(index)?;
-    match *buffer.dimensions() {
-        [1, rows, columns] if rows > 0 && columns > 0 => Ok((buffer.element_type(), rows as usize, columns as usize)),
-        _ => Err(FfiError::invalid_argument("Transformer Engine requires matrices with a batch extent of one")),
-    }
+/// Checks the matrix dimensions shared by staging and the handlers. Both orientations use whole scale tiles.
+fn matrix_shape<E: Copy + TryInto<usize>>(shape: &[E]) -> Option<(usize, usize)> {
+    let &[batch, rows, columns] = shape else { return None };
+    let [Ok(1), Ok(rows), Ok(columns)] = [batch, rows, columns].map(TryInto::try_into) else { return None };
+
+    // The input in `bf16` bounds the size of each packed matrix and its scale tiles.
+    rows.checked_mul(columns)?.checked_mul(DataType::BF16.bit_width() / 8)?;
+    (rows > 0 && columns > 0 && rows.is_multiple_of(TILE_ROWS) && columns.is_multiple_of(TILE_ROWS))
+        .then_some((rows, columns))
+}
+
+/// Returns the address and dimensions of the matrix at the first input of `frame`.
+fn matrix(frame: &FfiCallFrame<'_>) -> Result<(*mut c_void, usize, usize), FfiError> {
+    let FfiInput::Buffer { buffer } = frame.input(0)?;
+    let (rows, columns) = matrix_shape(buffer.dimensions()).ok_or_else(|| {
+        FfiError::invalid_argument("Transformer Engine requires one matrix with multiples of 128 rows and columns")
+    })?;
+    let data = address(&buffer, FfiBufferType::BF16, &[1, rows, columns])?;
+    Ok((data, rows, columns))
 }
 
 /// Enqueues the quantization of a [`PAIR_CUSTOM_CALL_TARGET`] call on the invocation's stream.
@@ -522,13 +558,11 @@ fn execute_pair(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     if !matches!(frame.input_count(), 2 | 3) || frame.output_count() != 6 {
         return Err(FfiError::invalid_argument("Transformer Engine pair requires two or three inputs and six outputs"));
     }
-    let (_, rows, columns) = matrix(frame, 0)?;
-    if !rows.is_multiple_of(TILE_ROWS) || !columns.is_multiple_of(TILE_ROWS) {
-        return Err(FfiError::invalid_argument("Transformer Engine pair requires multiples of 128 rows and columns"));
-    }
-    let matrix = input(frame, 0, FfiBufferType::BF16, &[1, rows, columns])?;
+
+    let (matrix, rows, columns) = matrix(frame)?;
     let transform = input(frame, 1, FfiBufferType::BF16, &[16, 16])?;
     let state = if frame.input_count() == 3 { Some(input(frame, 2, FfiBufferType::U64, &[2])?) } else { None };
+
     let elements = output(frame, 0, FfiBufferType::U8, &[1, rows, columns / 2])?;
     let scales = output(frame, 1, FfiBufferType::U8, &[tiled_scale_count(rows, columns)])?;
     let transposed = output(frame, 2, FfiBufferType::U8, &[1, columns, rows / 2])?;
@@ -536,6 +570,7 @@ fn execute_pair(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     let maximum = output(frame, 4, FfiBufferType::F32, &[])?;
     let transformed_maximum = output(frame, 5, FfiBufferType::F32, &[])?;
 
+    // Exclude concurrent calls into the library until all handles of this invocation have been released.
     let _serialized = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut handles = Handles::new(api, 4);
     let matrix = handles.plain(matrix, DATA_TYPE_BFLOAT16, &[rows, columns])?;
@@ -548,13 +583,13 @@ fn execute_pair(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     let quantization = handles.quantization(false, state)?;
 
     // The rows keep their order and the columns use the signed transform.
-    //
-    // SAFETY: The CUDA context of the invocation is current. Every handle is live and describes a validated buffer
-    // that XLA keeps live through the work on `stream`.
-    unsafe {
-        api.guard(|| (api.transform_maxima)(matrix, quantized, 0, SIGN_MASK, stream))?;
-        api.guard(|| (api.quantize_with_transform)(matrix, quantized, transform, quantization, stream))
-    }
+    // SAFETY: The current context owns the stream. XLA retains the input and both maximum buffers through completion.
+    TransformerEngine::guard(|| unsafe { (api.transform_maxima)(matrix, quantized, 0, SIGN_MASK, stream) })?;
+
+    // SAFETY: All handles describe validated buffers. The same stream orders the reads after both maximum writes.
+    TransformerEngine::guard(|| unsafe {
+        (api.quantize_with_transform)(matrix, quantized, transform, quantization, stream)
+    })
 }
 
 /// Enqueues the quantization of a [`ROWS_CUSTOM_CALL_TARGET`] or, with `tiles`, a [`TILES_CUSTOM_CALL_TARGET`]
@@ -569,15 +604,9 @@ fn execute_quantize(frame: &FfiCallFrame<'_>, tiles: bool) -> Result<(), FfiErro
         ));
     }
 
-    let (_, rows, columns) = matrix(frame, 0)?;
-    if !rows.is_multiple_of(TILE_ROWS) || !columns.is_multiple_of(TILE_ROWS) {
-        return Err(FfiError::invalid_argument(
-            "Transformer Engine quantization requires multiples of 128 rows and columns",
-        ));
-    }
-
-    let matrix = input(frame, 0, FfiBufferType::BF16, &[1, rows, columns])?;
+    let (matrix, rows, columns) = matrix(frame)?;
     let maximum = input(frame, 1, FfiBufferType::F32, &[1])?;
+
     let elements = output(frame, 0, FfiBufferType::U8, &[1, rows, columns / 2])?;
     let scales = output(frame, 1, FfiBufferType::U8, &[1, rows, columns / 16])?;
     let transposed = if with_transpose {
@@ -587,6 +616,7 @@ fn execute_quantize(frame: &FfiCallFrame<'_>, tiles: bool) -> Result<(), FfiErro
         None
     };
 
+    // Exclude concurrent calls into the library until all handles of this invocation have been released.
     let _serialized = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut handles = Handles::new(api, 2);
     let matrix = handles.plain(matrix, DATA_TYPE_BFLOAT16, &[rows, columns])?;
@@ -602,7 +632,7 @@ fn execute_quantize(frame: &FfiCallFrame<'_>, tiles: bool) -> Result<(), FfiErro
 
     // SAFETY: The CUDA context of the invocation is current. Every handle is live and describes a validated buffer
     // that XLA keeps live through the work on `stream`.
-    api.guard(|| unsafe { (api.quantize)(matrix, quantized, quantization, stream) })
+    TransformerEngine::guard(|| unsafe { (api.quantize)(matrix, quantized, quantization, stream) })
 }
 
 /// Declares the typed XLA FFI entry point `$handler` of the calls that `$execute` enqueues.
@@ -638,8 +668,9 @@ handler!(tiles_handler, |frame| execute_quantize(frame, true), TILES_CUSTOM_CALL
 /// runtime when a program first requires it. The provider then rejects a client whose platform is not CUDA, loads
 /// the library at `library`, resolves the entry points that the calls use and registers their handlers with the
 /// PJRT plugin. The contract of this runtime uses the C API of Transformer Engine 2.22. The library stays loaded
-/// for the rest of the process. NVRTC must be on the library search path, because Transformer Engine uses it
-/// without naming it as a dependency.
+/// for the rest of the process. NVRTC must be on the library search path, because Transformer Engine uses it without
+/// naming it as a dependency. The handlers reject streams outside the current CUDA context and streams undergoing
+/// capture. Call [`Error::take_cleanup_errors`] to observe any failure to release a library handle.
 ///
 /// # Parameters
 ///
@@ -692,8 +723,11 @@ impl RuntimeProvider for TransformerEngineRuntimeProvider {
             .into());
         }
 
-        let api = Arc::new(TransformerEngine::load(&self.library)?);
+        let version = CudaVersion::new(client.cuda_version()?.major(), 0)?;
+        let api = Arc::new(TransformerEngine::load(&self.library, version)?);
+
         client.register_ffi_type(RUNTIME_TYPE_NAME, RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
+
         let handlers: [(&str, XLA_FFI_Handler); 3] = [
             (PAIR_CUSTOM_CALL_TARGET, pair_handler),
             (ROWS_CUSTOM_CALL_TARGET, rows_handler),
@@ -702,6 +736,7 @@ impl RuntimeProvider for TransformerEngineRuntimeProvider {
         for (target, handler) in handlers {
             client.register_ffi_handler(target, "CUDA", FfiHandler::from(handler), FfiHandlerTraits::NONE)?;
         }
+
         Ok(Arc::new(TransformerEngineRuntime { client, api }))
     }
 }
@@ -735,8 +770,9 @@ impl RuntimeExtension for TransformerEngineRuntime {
 
 /// Quantizes the inputs of a block-scaled dot product with the NVFP4 recipe of NVIDIA Transformer Engine and
 /// contracts them with cuBLASLt. Activations and gradients use 16-element blocks by rows and, after the signed
-/// Hadamard transform, by columns. Gradients round stochastically. Weights round to `bf16` and then to the
-/// nearest code in square tiles of 16 rows and 16 columns, as under the `bf16` autocast of the library's modules.
+/// Hadamard transform, by columns. Gradients round stochastically. Weights round to `bf16` before computing their
+/// maximum, including across devices when gathering weights. Both orientations use that maximum and round to the
+/// nearest code in square tiles of 16 rows and 16 columns. A supplied global scale remains unchanged.
 ///
 /// Use the quantizer with [`ryft_core::BlockScaledDotConfiguration::nvfp4_training`] and
 /// [`ryft_core::BlockScaledDotConfiguration::with_quantizer`] on a session with both
@@ -746,33 +782,42 @@ impl RuntimeExtension for TransformerEngineRuntime {
 /// training run. Record it with the run and keep it when restarting from a checkpoint. The quantizer returns an
 /// error instead of using the portable implementation when the library cannot serve a request. It requires `nvfp4`
 /// blocks, `bf16` activations and gradients, `bf16` or `f32` weights, whole device matrices whose rows and columns
-/// are multiples of 128, and a `ThreeFry` state.
+/// are multiples of 128, and a `ThreeFry` state. When packing both orientations together, the state may vary
+/// only along manual axes on which the matrix already varies. This preserves the placement of the maxima and block
+/// scales independently of the seed.
 ///
 /// The stochastic rounding of one matrix reads the two words of the state that the product receives for it as
 /// the seed and the offset of the library's Philox generator. Both orientations share this state. Equal states
 /// replay equal codes, and nothing in the process retains random state between calls.
 ///
 /// ```no_run
-/// # use ryft_core::{BlockScaledDotConfiguration, DotDimensionNumbers};
+/// # use ryft_core::{BlockScaledDotConfiguration, DataType, DotDimensionNumbers};
 /// # use ryft_cuda::xla::{TransformerEngineQuantizer, runtime_provider, transformer_engine_runtime_provider};
 /// # use ryft_pjrt::Client;
 /// # use ryft_xla::{Error, RuntimeExtensions, Session};
 /// # unsafe fn session(client: &'static Client<'static>) -> Result<Session, Error> {
+///
 /// // SAFETY: The caller trusts this library and controls every submitted program.
 /// let engine = unsafe { transformer_engine_runtime_provider("/opt/te/libtransformer_engine.so") };
+///
 /// // SAFETY: The caller submits no kernel images and excludes graph capture.
 /// let cuda = unsafe { runtime_provider() };
+///
 /// let extensions = RuntimeExtensions::new().with_provider(engine)?.with_provider(cuda)?;
 /// let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
 ///
 /// let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
-/// let configuration =
-///     BlockScaledDotConfiguration::nvfp4_training(dimensions).with_quantizer(TransformerEngineQuantizer::new());
+///
+/// // The output determines the type of the incoming gradient, which the library requires to be `bf16`.
+/// let configuration = BlockScaledDotConfiguration::nvfp4_training(dimensions)
+///     .with_accumulation_type(DataType::BF16)
+///     .with_quantizer(TransformerEngineQuantizer::new());
+///
 /// # let _ = configuration;
 /// # Ok(session)
 /// # }
 /// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TransformerEngineQuantizer {
     /// Reserves the construction of this type for [`Self::new`].
     _private: (),
@@ -786,15 +831,11 @@ impl TransformerEngineQuantizer {
 
     /// Returns the rows and columns of `ty` if the library can quantize a matrix of this type.
     fn matrix(ty: &ArrayType, data_types: &[DataType]) -> Option<(usize, usize)> {
-        let shape = ty.static_dimensions().unwrap_or_default();
-        let &[1, rows, columns] = shape.as_slice() else { return None };
-        (is_whole_device_array(ty)
-            && data_types.contains(&ty.data_type())
-            && rows > 0
-            && columns > 0
-            && rows.is_multiple_of(TILE_ROWS)
-            && columns.is_multiple_of(TILE_ROWS))
-        .then_some((rows, columns))
+        if !is_whole_device_array(ty) || !data_types.contains(&ty.data_type()) {
+            return None;
+        }
+
+        matrix_shape(&ty.static_dimensions()?)
     }
 
     /// Stages `target` with `outputs` and the requirement of the Transformer Engine runtime.
@@ -813,33 +854,47 @@ impl TransformerEngineQuantizer {
     fn nearest(
         input: &Tracer,
         format: BlockScaleFormat,
-        global_scale: &Tracer,
+        global_scale: BlockGlobalScale<'_, Tracer>,
         tiles: bool,
         transposed: bool,
     ) -> Result<(usize, usize, Vec<Tracer>), ProgramError> {
-        let scale_type = global_scale.r#type().into_owned();
-        let supported_scale =
-            is_whole_device_array(&scale_type) && scale_type.rank() == 0 && scale_type.data_type() == DataType::F32;
-        let ty = input.r#type().into_owned();
-        let Some((rows, columns)) = Self::matrix(&ty, &[DataType::BF16, DataType::F32]).filter(|_| supported_scale)
+        let scale_type = global_scale.scale().r#type().into_owned();
+        let supported_scale = is_whole_device_array(&scale_type)
+            && scale_type.rank() == 0
+            && scale_type.data_type() == DataType::F32
+            && global_scale.maximum().is_none_or(|maximum| *maximum.r#type() == scale_type);
+        let input_type = input.r#type().into_owned();
+
+        let Some((rows, columns)) =
+            Self::matrix(&input_type, &[DataType::BF16, DataType::F32]).filter(|_| supported_scale)
         else {
             return Err(Self::unsupported("this matrix with nearest rounding"));
         };
+
         if format != BlockScaleFormat::nvfp4() {
             return Err(Self::unsupported("this block format"));
         }
 
-        // The library quantizes `bf16` values, to which its own modules round wider weights first.
+        let sharding = pack_sharding(&[input_type, scale_type], None)?;
         let input = input.convert_element_type(DataType::BF16)?;
 
-        // The library derives its scale from the maximum that the global scale of the caller represents.
-        let largest = input.domain().fill(&ArrayType::scalar(DataType::F32), 6.0f64 * 448.0)?;
-        let maximum = global_scale.mul(&largest)?.reshape([1])?;
+        // Reconstructing the maximum from a rounded scale can move a value across a rounding boundary. Even a matrix
+        // of zeros has a positive scale. Use the measured maximum whenever the caller computed one.
+        let maximum = match global_scale {
+            BlockGlobalScale::Provided(scale) => {
+                let largest = input.domain().fill(&ArrayType::scalar(DataType::F32), 6.0f64 * 448.0)?;
+                scale.mul(&largest)?
+            }
+            BlockGlobalScale::Current { maximum, .. } => maximum.clone(),
+        };
+        let maximum = maximum.reshape([1])?;
+
         let bytes = |extents: [usize; 3]| ArrayType::new_static(DataType::U8, extents);
         let mut outputs = vec![bytes([1, rows, columns / 2]), bytes([1, rows, columns / 16])];
         if transposed {
             outputs.extend([bytes([1, columns, rows / 2]), bytes([1, columns, rows / 16])]);
         }
+        let outputs = replicated_outputs(outputs, sharding.as_ref())?;
         let target = if tiles { TILES_CUSTOM_CALL_TARGET } else { ROWS_CUSTOM_CALL_TARGET };
         Ok((rows, columns, Self::call(target, outputs, &[&input, &maximum])?))
     }
@@ -886,12 +941,22 @@ fn transform(domain: &<Tracer as Value>::Domain) -> Result<Tracer, ProgramError>
 }
 
 impl BlockQuantizer<Tracer> for TransformerEngineQuantizer {
+    fn prepare_rhs(&self, input: Tracer, format: BlockScaleFormat) -> Result<Tracer, ProgramError> {
+        if format != BlockScaleFormat::nvfp4() || input.r#type().data_type() != DataType::F32 {
+            return Err(Self::unsupported("these weights"));
+        }
+
+        // Keep the `f32` exponent and round to the seven explicit mantissa bits of `bf16`. The maximum reduction can
+        // consume the rounded values directly, including before a reduction across devices.
+        input.reduce_precision(8, 7)
+    }
+
     fn quantize(
         &self,
         input: &Tracer,
         format: BlockScaleFormat,
         block_axes: &[usize],
-        global_scale: Option<&Tracer>,
+        global_scale: Option<BlockGlobalScale<'_, Tracer>>,
         state: Option<&RandomState<Tracer>>,
     ) -> Result<Option<(Tracer, Tracer)>, ProgramError> {
         // The recipe rounds stochastically only together with the Hadamard transform.
@@ -915,9 +980,9 @@ impl BlockQuantizer<Tracer> for TransformerEngineQuantizer {
     ) -> Result<Option<[BlockQuantizedValue<Tracer>; 2]>, ProgramError> {
         let ty = input.r#type().into_owned();
         let state = state.map(RandomState::value);
-        let supported_state = state.is_none_or(|state| {
-            let ty = state.r#type();
-            is_whole_device_array(&ty) && RandomAlgorithm::from_state_type(&ty) == Ok(RandomAlgorithm::ThreeFry)
+        let state_type = state.map(|state| state.r#type().into_owned());
+        let supported_state = state_type.as_ref().is_none_or(|ty| {
+            is_whole_device_array(ty) && RandomAlgorithm::from_state_type(ty) == Ok(RandomAlgorithm::ThreeFry)
         });
         let Some((rows, columns)) = Self::matrix(&ty, &[DataType::BF16]).filter(|_| supported_state) else {
             return Err(Self::unsupported("this matrix together with its Hadamard transform"));
@@ -926,6 +991,7 @@ impl BlockQuantizer<Tracer> for TransformerEngineQuantizer {
             return Err(Self::unsupported("this block format"));
         }
 
+        let sharding = pack_sharding(&[ty], state_type.as_ref())?;
         let transform = transform(&input.domain())?;
         let mut inputs = vec![input, &transform];
         inputs.extend(state);
@@ -939,6 +1005,7 @@ impl BlockQuantizer<Tracer> for TransformerEngineQuantizer {
             scalar.clone(),
             scalar,
         ];
+        let outputs = replicated_outputs(outputs, sharding.as_ref())?;
         let [packed, scales, transposed, transposed_scales, maximum, transformed_maximum]: [Tracer; 6] =
             Self::call(PAIR_CUSTOM_CALL_TARGET, outputs, &inputs)?.try_into().unwrap();
 
@@ -959,7 +1026,7 @@ impl BlockQuantizer<Tracer> for TransformerEngineQuantizer {
         &self,
         input: &Tracer,
         format: BlockScaleFormat,
-        global_scale: &Tracer,
+        global_scale: BlockGlobalScale<'_, Tracer>,
     ) -> Result<Option<(Tracer, Tracer, Tracer)>, ProgramError> {
         let (rows, columns, outputs) = Self::nearest(input, format, global_scale, true, true)?;
         let [packed, scales, transposed, _]: [Tracer; 4] = outputs.try_into().unwrap();
@@ -983,22 +1050,99 @@ impl BlockQuantizer<Tracer> for TransformerEngineQuantizer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda-13")]
+    use std::{env, thread};
+
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, CompilationCacheDomain, ParameterProjection, StagedFunction, composite};
+    use ryft_core::{
+        Abs, Array, BlockScaledDotConfiguration, LogicalMesh, MeshAxis, MeshAxisType, ParameterProjection,
+        ProjectedContext, Reduce, ReductionKind, Sharding, ShardingDimension, StagedFunction, block_scaled_dot,
+        composite, differentiate_in_parent_at,
+    };
     use ryft_xla::{
         Array as XlaArray, CompilationOptions, Platform, RuntimeExtensions, Session, Type, Value as XlaValue,
     };
 
-    use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, runtime_provider};
+    #[cfg(feature = "cuda-13")]
+    use ryft_core::CompilationCacheDomain;
+
+    use crate::xla::CUDA_KERNEL_CUSTOM_CALL_TARGET;
+
+    #[cfg(feature = "cuda-13")]
+    use crate::xla::runtime_provider;
+    #[cfg(feature = "cuda-13")]
+    use crate::xla::tests::cuda_client;
 
     use super::*;
+
+    unsafe extern "C-unwind" {
+        fn ryft_transformer_engine_test_call(fail: bool);
+    }
+
+    /// Stages a projection that returns the packed weights, both forward products and the input gradient. Staging
+    /// on the CPU checks the custom differentiation rule even when the Transformer Engine library is unavailable.
+    fn stage_projection(session: &Session) -> Result<StagedFunction<Session, Vec<Type>, Vec<Type>>, XlaError> {
+        let types = [
+            ArrayType::new_static(DataType::BF16, [1, 128, 256]),
+            ArrayType::new_static(DataType::F32, [1, 384, 256]),
+            ArrayType::new_static(DataType::BF16, [1, 128, 384]),
+            RandomAlgorithm::ThreeFry.state_type(),
+        ];
+        StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, arguments| {
+                let [input, weights, seed, state]: [_; 4] =
+                    arguments.project_parameters::<ArrayType>()?.try_into().unwrap();
+                let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![0]);
+                let configuration = BlockScaledDotConfiguration::nvfp4_training(dimensions)
+                    .with_accumulation_type(DataType::BF16)
+                    .with_quantizer(TransformerEngineQuantizer::new());
+                let product = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(configuration)?;
+                let forward = product.call(
+                    input.clone(),
+                    weights.clone(),
+                    None,
+                    None,
+                    None,
+                    Some(RandomState::new(state.clone())),
+                )?;
+                let (primal, pullback) =
+                    differentiate_in_parent_at((input, weights.clone(), state)).vjp(|(input, weights, state)| {
+                        product.call(input, weights, None, None, None, Some(RandomState::new(state)))
+                    })?;
+                let (gradient, _, _) = pullback.apply_materialized(seed)?;
+
+                let pack = composite(|weights: Tracer| {
+                    let quantizer = TransformerEngineQuantizer::new();
+                    let format = BlockScaleFormat::nvfp4();
+                    let weights = quantizer.prepare_rhs(weights, format)?;
+                    let maximum = weights.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?;
+                    let scale = format.current_scale(&maximum)?;
+                    let current = BlockGlobalScale::Current { scale: &scale, maximum: &maximum };
+                    let (elements, scales, transposed) =
+                        quantizer.quantize_with_transpose(&weights, format, current)?.unwrap();
+                    Ok(vec![
+                        elements.reshape([384, 128, 2])?.bitcast_element_type(DataType::U8)?,
+                        scales.bitcast_element_type(DataType::U8)?,
+                        transposed.reshape([256, 192, 2])?.bitcast_element_type(DataType::U8)?,
+                        scale,
+                    ])
+                });
+                let mut outputs = pack.call(weights)?;
+                outputs.extend([forward, primal, gradient]);
+                Ok(outputs.into_iter().map(|output| output.into_value()).collect())
+            },
+            vec![],
+            types.into_iter().map(Type::from).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )
+    }
 
     #[test]
     fn test_transformer_engine_load() {
         let missing = PathBuf::from("/nonexistent/libtransformer_engine.so");
         assert!(matches!(
-            TransformerEngine::load(&missing),
+            TransformerEngine::load(&missing, CudaVersion::CUDA_13_0),
             Err(RuntimeError::InvalidConfiguration { identifier, reason })
                 if identifier == TRANSFORMER_ENGINE_RUNTIME_IDENTIFIER
                     && reason.starts_with("failed to load `/nonexistent/libtransformer_engine.so`"),
@@ -1007,11 +1151,33 @@ mod tests {
         // A library without the C API of Transformer Engine 2.22 names the first entry point that it lacks.
         #[cfg(target_os = "linux")]
         assert!(matches!(
-            TransformerEngine::load(&PathBuf::from("libm.so.6")),
+            TransformerEngine::load(&PathBuf::from("libm.so.6"), CudaVersion::CUDA_13_0),
             Err(RuntimeError::InvalidConfiguration { identifier, reason })
                 if identifier == TRANSFORMER_ENGINE_RUNTIME_IDENTIFIER
                     && reason.starts_with("`libm.so.6` lacks `nvte_create_tensor`"),
         ));
+    }
+
+    #[test]
+    fn test_transformer_engine_guard() {
+        // SAFETY: The test entry point takes no pointers. Its exception unwinds only to the C++ guard.
+        let failure = TransformerEngine::guard(|| unsafe { ryft_transformer_engine_test_call(true) });
+        assert!(matches!(
+            failure,
+            Err(FfiError::Internal { message, .. }) if message == "Transformer Engine failed: test failure",
+        ));
+
+        // SAFETY: The same entry point returns normally on this call.
+        assert_eq!(TransformerEngine::guard(|| unsafe { ryft_transformer_engine_test_call(false) }), Ok(()));
+    }
+
+    #[test]
+    fn test_matrix_shape() {
+        assert_eq!(matrix_shape(&[1i64, 128, 384]), Some((128, 384)));
+        assert_eq!(matrix_shape(&[1i64, -128, 384]), None);
+        assert_eq!(matrix_shape(&[1i64, 128, 0]), None);
+        assert_eq!(matrix_shape(&[2i64, 128, 384]), None);
+        assert_eq!(matrix_shape(&[1i64, 128, i64::MAX - 127]), None);
     }
 
     #[test]
@@ -1041,6 +1207,48 @@ mod tests {
             Err(XlaError::Runtime(RuntimeError::InvalidRequirement { reason }))
                 if reason == "expected runtime extension `ryft.cuda.transformer-engine`",
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_transformer_engine_quantizer_prepare_rhs() -> Result<(), XlaError> {
+        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
+        let weights = ArrayType::new_static(DataType::F32, [1, 1, 4]);
+        let staged = StagedFunction::<Session, Type, (Type, Type)>::stage(
+            |_, _, input| {
+                let function = composite(|input: Tracer| {
+                    let quantizer = TransformerEngineQuantizer::new();
+                    let format = BlockScaleFormat::nvfp4();
+                    let rounded = quantizer.prepare_rhs(input, format)?;
+                    let maximum = rounded.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?;
+                    Ok((rounded, format.current_scale(&maximum)?))
+                });
+                let (rounded, scale) = function.call(input.project_parameters::<ArrayType>()?)?;
+                Ok((rounded.into_value(), scale.into_value()))
+            },
+            vec![],
+            weights.clone().into(),
+            CompilationOptions::new(session.mesh([])?),
+        )?;
+        let compiled = staged.lower(&session)?.compile(&session)?;
+
+        let execute = |values: [f32; 4]| -> Result<_, XlaError> {
+            let input = Array::from_elements(weights.clone(), &values)?;
+            let input = XlaArray::from_host_buffer(&session, weights.clone(), None, None, input.storage_bytes())?;
+            let (output, scale) = compiled.executable().execute(&session, XlaValue::Array(input))?;
+            let output = output.as_array().unwrap().copy_to_host()?.elements::<f32>()?;
+            let scale = scale.as_array().unwrap().copy_to_host()?.elements::<f32>()?;
+            Ok((output, scale))
+        };
+
+        // The largest magnitude rounds down to one. The two ties round in opposite directions.
+        let (rounded, scale) = execute([1.003, -0.5, 0.501953125, 0.505859375])?;
+        assert_eq!(rounded, [1.0, -0.5, 0.5, 0.5078125]);
+        assert_eq!(scale, [1.0 / 2688.0]);
+
+        let (rounded, scale) = execute([0.0; 4])?;
+        assert_eq!(rounded, [0.0; 4]);
+        assert_eq!(scale, [f32::MIN_POSITIVE]);
         Ok(())
     }
 
@@ -1077,14 +1285,15 @@ mod tests {
                     assert!(quantizer.quantize_with_hadamard(&matrix, format, None)?.is_some());
 
                     // Weights keep one scale per tile, and rows keep one scale per block.
+                    let supplied = BlockGlobalScale::Provided(&scale);
                     let (elements, tiles, transpose) =
-                        quantizer.quantize_with_transpose(&weights, format, &scale)?.unwrap();
+                        quantizer.quantize_with_transpose(&weights, format, supplied)?.unwrap();
                     assert_eq!(shape(&elements), (DataType::F4E2M1FN, Some(vec![1, 384, 256])));
                     assert_eq!(shape(&tiles), (DataType::F8E4M3FN, Some(vec![1, 24, 16])));
                     assert_eq!(shape(&transpose), (DataType::F4E2M1FN, Some(vec![1, 256, 384])));
-                    let (_, tiles) = quantizer.quantize(&weights, format, &[1, 2], Some(&scale), None)?.unwrap();
+                    let (_, tiles) = quantizer.quantize(&weights, format, &[1, 2], Some(supplied), None)?.unwrap();
                     assert_eq!(shape(&tiles), (DataType::F8E4M3FN, Some(vec![1, 24, 16])));
-                    let (_, rows) = quantizer.quantize(&weights, format, &[2], Some(&scale), None)?.unwrap();
+                    let (_, rows) = quantizer.quantize(&weights, format, &[2], Some(supplied), None)?.unwrap();
                     assert_eq!(shape(&rows), (DataType::F8E4M3FN, Some(vec![1, 384, 16])));
 
                     // The quantizer reports what it cannot serve instead of selecting the portable implementation.
@@ -1106,7 +1315,7 @@ mod tests {
                         unsupported("this block format"),
                     );
                     assert_eq!(
-                        quantizer.quantize(&matrix, format, &[2], Some(&scale), Some(&state)).map(|_| ()),
+                        quantizer.quantize(&matrix, format, &[2], Some(supplied), Some(&state)).map(|_| ()),
                         unsupported("this matrix alone with stochastic rounding or without a global scale"),
                     );
                     assert_eq!(
@@ -1114,11 +1323,11 @@ mod tests {
                         unsupported("this matrix alone with stochastic rounding or without a global scale"),
                     );
                     assert_eq!(
-                        quantizer.quantize(&matrix, format, &[1], Some(&scale), None).map(|_| ()),
+                        quantizer.quantize(&matrix, format, &[1], Some(supplied), None).map(|_| ()),
                         unsupported("blocks along the rows of a matrix without its Hadamard transform"),
                     );
                     assert_eq!(
-                        quantizer.quantize(&partial, format, &[2], Some(&scale), None).map(|_| ()),
+                        quantizer.quantize(&partial, format, &[2], Some(supplied), None).map(|_| ()),
                         unsupported("this matrix with nearest rounding"),
                     );
 
@@ -1148,13 +1357,101 @@ mod tests {
         Ok(())
     }
 
-    /// Executes the bridge when `RYFT_TEST_EXECUTION_PLATFORM` selects CUDA 13 and
-    /// `RYFT_TEST_TRANSFORMER_ENGINE_LIBRARY` holds the path of `libtransformer_engine.so` of Transformer Engine 2.22.
+    #[test]
+    fn test_transformer_engine_quantizer_placement() -> Result<(), XlaError> {
+        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Manual)?])?;
+        let replicated = Sharding::replicated(mesh.clone(), 3);
+        let varying = replicated.clone().with_varying_manual_axes(["a"])?;
+        let partitioned = Sharding::new(
+            mesh.clone(),
+            vec![ShardingDimension::Replicated, ShardingDimension::sharded(["a"]), ShardingDimension::Replicated],
+        )?;
+        let matrix = ArrayType::new_static(DataType::BF16, [1, 128, 256]);
+        let state = Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["a"])?;
+        let scale = Sharding::replicated(mesh.clone(), 0).with_varying_manual_axes(["a"])?;
+        let types = [
+            matrix.clone().with_sharding(replicated)?,
+            matrix.clone().with_sharding(varying)?,
+            matrix.with_sharding(partitioned)?,
+            RandomAlgorithm::ThreeFry.state_type().with_sharding(state)?,
+            ArrayType::scalar(DataType::F32).with_sharding(scale)?,
+        ];
+        StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, arguments| {
+                let function = composite(move |arguments: Vec<Tracer>| {
+                    let [replicated, varying, partitioned, state, scale]: [Tracer; 5] = arguments.try_into().unwrap();
+                    let quantizer = TransformerEngineQuantizer::new();
+                    let format = BlockScaleFormat::nvfp4();
+                    let state = RandomState::new(state);
+
+                    // Neither the transform nor the key can change the placement of the matrix's maxima and scales.
+                    assert_eq!(
+                        quantizer.quantize_with_hadamard(&replicated, format, Some(&state)).map(|_| ()),
+                        Err(TypeError::invalid(
+                            "`NVFP4` packing cannot vary the random state along additional manual axes",
+                        )
+                        .into()),
+                    );
+                    assert_eq!(
+                        quantizer.quantize_with_hadamard(&partitioned, format, None).map(|_| ()),
+                        Err(TransformerEngineQuantizer::unsupported(
+                            "this matrix together with its Hadamard transform",
+                        )),
+                    );
+
+                    for (matrix, state) in [(&replicated, None), (&varying, Some(&state))] {
+                        let pair = quantizer.quantize_with_hadamard(matrix, format, state)?.unwrap();
+                        for value in pair {
+                            assert_eq!(value.elements.r#type().sharding(), matrix.r#type().sharding());
+                            assert_eq!(value.scales.r#type().sharding(), matrix.r#type().sharding());
+                            let scalar = matrix.r#type().sharding().unwrap().scalar_coefficient();
+                            assert_eq!(value.global_scale.unwrap().r#type().sharding(), Some(&scalar));
+                        }
+                    }
+
+                    // A supplied global scale contributes its own manual variation to the codes and tile scales.
+                    let supplied = BlockGlobalScale::Provided(&scale);
+                    let (elements, scales, transposed) =
+                        quantizer.quantize_with_transpose(&replicated, format, supplied)?.unwrap();
+                    for value in [&elements, &scales, &transposed] {
+                        assert_eq!(value.r#type().sharding(), varying.r#type().sharding());
+                    }
+                    Ok(vec![elements])
+                });
+                let outputs = function.call(arguments.project_parameters::<ArrayType>()?)?;
+                Ok(outputs.into_iter().map(|output| output.into_value()).collect())
+            },
+            vec![],
+            types.into_iter().map(Type::from).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_transformer_engine_quantizer_projection() -> Result<(), XlaError> {
+        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
+        let staged = stage_projection(&session)?;
+        let output = ArrayType::new_static(DataType::BF16, [1, 128, 384]);
+        let expected = [
+            ArrayType::new_static(DataType::U8, [384, 128]),
+            ArrayType::new_static(DataType::U8, [1, 24, 16]),
+            ArrayType::new_static(DataType::U8, [256, 192]),
+            ArrayType::scalar(DataType::F32),
+            output.clone(),
+            output,
+            ArrayType::new_static(DataType::BF16, [1, 128, 256]),
+        ];
+        assert_eq!(staged.output_types(), expected.map(Type::from));
+        staged.lower(&session)?;
+        Ok(())
+    }
+
     #[cfg(feature = "cuda-13")]
     #[test]
     fn test_transformer_engine_quantizer_execution() -> Result<(), XlaError> {
-        let (Some((_, client)), Ok(library)) =
-            (crate::xla::tests::cuda_client()?, std::env::var("RYFT_TEST_TRANSFORMER_ENGINE_LIBRARY"))
+        let (Some((_, client)), Ok(library)) = (cuda_client()?, env::var("RYFT_TEST_TRANSFORMER_ENGINE_LIBRARY"))
         else {
             return Ok(());
         };
@@ -1267,8 +1564,80 @@ mod tests {
         assert_eq!(other[..5], first[..5]);
         assert_ne!(other[5], first[5]);
 
+        // Tile maxima cycle through four powers of two after rounding to `bf16`. The maximum of the original
+        // `f32` weights is 1.003, so computing the current scale before rounding would give a different product.
+        let projection = stage_projection(&producer)?.lower(&producer)?.compile(&producer)?;
+        let weights = ArrayType::new_static(DataType::F32, [1, 384, 256]);
+        let values = (0..384 * 256)
+            .map(|index| {
+                let (row, column) = (index / 256, index % 256);
+                let factor = 1 << ((row / 16 + 3 * (column / 16)) % 4);
+                let value = if row % 16 == column % 16 { 1.003f32 } else { (column % 16) as f32 / 16.0 };
+                value / factor as f32
+            })
+            .collect::<Vec<_>>();
+        let weights = Array::from_elements(weights, &values)?;
+        let seed = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 128, 384]), &vec![1f32; 128 * 384])?
+            .convert_element_type(DataType::BF16)?;
+
+        // Halfway values expose a change in the rounding of the activation's maximum. Its global scale, multiplied
+        // by 2688, rounds just above 6. The row and paired paths must instead both use 6.
+        let activations = [6.0f32, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 0.0].repeat(128 * 256 / 8);
+        let activations = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 128, 256]), &activations)?
+            .convert_element_type(DataType::BF16)?;
+
+        let run = |activations: &Array, weights: &Array| -> Result<Vec<Array>, XlaError> {
+            let upload = |value: &Array| {
+                XlaArray::from_host_buffer(&producer, value.r#type().into_owned(), None, None, value.storage_bytes())
+                    .map(XlaValue::Array)
+            };
+            let inputs = vec![upload(activations)?, upload(weights)?, upload(&seed)?, state(7)?];
+            projection
+                .executable()
+                .execute(&producer, inputs)?
+                .into_iter()
+                .map(|output| output.as_array().unwrap().copy_to_host())
+                .collect()
+        };
+
+        let actual = run(&activations, &weights)?;
+        let rounded = weights.convert_element_type(DataType::BF16)?.convert_element_type(DataType::F32)?;
+        assert_eq!(actual, run(&activations, &rounded)?);
+        assert_eq!(actual[3].elements::<f32>()?, [1.0 / 2688.0]);
+        assert_eq!(actual[4], actual[5]);
+        assert!(actual[6].to_f64s().iter().all(|&value| value.is_finite() && value > 0.0));
+
+        // Each tile has a single scale, and transposition moves every code without rounding a second time.
+        let scales =
+            (0..24 * 16).map(|index| 0x7e - 8 * ((index / 16 + 3 * (index % 16)) % 4) as u8).collect::<Vec<_>>();
+        assert_eq!(actual[1].elements::<u8>()?, scales);
+
+        let elements = actual[0].elements::<u8>()?;
+        let transposed = actual[2].elements::<u8>()?;
+        for row in 0..384 {
+            for column in 0..256 {
+                let code = elements[row * 128 + column / 2] >> ((column % 2) * 4) & 15;
+                assert_eq!(transposed[column * 192 + row / 2] >> ((row % 2) * 4) & 15, code);
+            }
+        }
+
+        // With a zero maximum, both forward paths must still agree. Only zero weights erase the input gradient.
+        let zero = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 128, 256]), &vec![0f32; 128 * 256])?
+            .convert_element_type(DataType::BF16)?;
+        let outputs = run(&zero, &weights)?;
+        assert_eq!(outputs[4], outputs[5]);
+        assert!(outputs[4].to_f64s().iter().all(|&value| value == 0.0));
+        assert_eq!(outputs[6], actual[6]);
+
+        let zero = Array::from_elements(weights.r#type().into_owned(), &vec![0f32; 384 * 256])?;
+        let outputs = run(&activations, &zero)?;
+        assert_eq!(outputs[3].elements::<f32>()?, [f32::MIN_POSITIVE]);
+        assert_eq!(outputs[4], outputs[5]);
+        assert!(outputs[4].to_f64s().iter().all(|&value| value == 0.0));
+        assert!(outputs[6].to_f64s().iter().all(|&value| value == 0.0));
+
         // Executions on separate streams keep their own handles and states.
-        let (second, third) = std::thread::scope(|scope| {
+        let (second, third) = thread::scope(|scope| {
             let second = scope.spawn(|| execute(3, 7));
             let third = scope.spawn(|| execute(3, 8));
             (second.join().unwrap(), third.join().unwrap())

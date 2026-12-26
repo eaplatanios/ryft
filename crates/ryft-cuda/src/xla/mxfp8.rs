@@ -1,0 +1,332 @@
+//! Fused MXFP8 block quantization for XLA on Blackwell GPUs.
+
+use ryft_core::{
+    ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizer, BlockScaleFormat, BlockScaleRule, ConvertElementType,
+    CustomCall, CustomCallOperation, DataType, DomainTracer, ProgramError, ProjectedContext, RandomState,
+    ReferenceRead, ReferenceWrite, Sharding, Transpose, TypeError, Typed, ValueProjection,
+};
+use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
+use ryft_xla::Session;
+
+use crate::xla::cublaslt::is_whole_device_array;
+use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
+use crate::{
+    CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterBinding,
+};
+
+/// Quantizes both orientations of an `MXFP8` matrix in one CUDA launch. Each group of 32 consecutive values along
+/// a row or column has its own `f8e8m0fnu` scale. Both encodings start from the original values. Transposing the
+/// row codes would give the wrong scales for the backward products.
+///
+/// Use [`BlockScaleFormat::mxfp8`] with [`BlockScaleRule::Standard`] or [`BlockScaleRule::RoundUp`]. For nearest
+/// rounding, the quantizer accepts contiguous, unpartitioned `bf16` and `f32` device matrices of shape
+/// `[1, rows, columns]` with both dimensions positive multiples of 32. For quantized backward products without
+/// a Hadamard transform, [`ryft_core::BlockScaledDot`] can pass `bf16` matrices directly. The kernel widens each
+/// value to `f32` as it reads it. Other shapes and stochastic rounding use the portable operations.
+///
+/// Compile [`Self::SOURCE`] to PTX with `nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false` and provide the image to
+/// [`Self::new`]. Attach the quantizer with [`ryft_core::BlockScaledDotConfiguration::with_quantizer`] and use a
+/// session with the [CUDA runtime provider](crate::xla::runtime_provider). The provider requires trusted images
+/// and excludes graph capture.
+pub struct Mxfp8Quantizer {
+    /// PTX for both entry points in [`Self::SOURCE`].
+    ptx: Box<[u8]>,
+}
+
+impl Mxfp8Quantizer {
+    /// CUDA source for the matrix packing kernel.
+    pub const SOURCE: &str = include_str!("mxfp8.cu");
+
+    /// Creates a quantizer from the `sm_100a` PTX image compiled from [`Self::SOURCE`].
+    pub fn new(ptx: impl Into<Box<[u8]>>) -> Self {
+        Self { ptx: ptx.into() }
+    }
+}
+
+type Tracer = DomainTracer<ProjectedContext<Session, ArrayType>>;
+
+impl BlockQuantizer<Tracer> for Mxfp8Quantizer {
+    fn supports_bf16_input(&self, format: BlockScaleFormat) -> bool {
+        Pack::supports_format(format)
+    }
+
+    fn quantize(
+        &self,
+        input: &Tracer,
+        format: BlockScaleFormat,
+        block_axes: &[usize],
+        global_scale: Option<BlockGlobalScale<'_, Tracer>>,
+        state: Option<&RandomState<Tracer>>,
+    ) -> Result<Option<(Tracer, Tracer)>, ProgramError> {
+        if global_scale.is_some() || state.is_some() || !matches!(block_axes, [1] | [2]) {
+            return Ok(None);
+        }
+
+        let Some(pack) = Pack::new(&input.r#type(), format)? else { return Ok(None) };
+
+        // Both requests stage the same pure call so XLA can share it. The kernel stores the contracting dimension
+        // last in each orientation. Restore the logical layout expected by the column-blocked contraction.
+        let outputs = Tracer::custom_call(&pack.custom_call(&self.ptx)?, [input])?;
+        let (elements, scales) = match block_axes {
+            [1] => (outputs[2].transpose([0, 2, 1])?, outputs[3].transpose([0, 2, 1])?),
+            _ => (outputs[0].clone(), outputs[1].clone()),
+        };
+
+        Ok(Some((
+            elements.bitcast_element_type(format.element_type())?,
+            scales.bitcast_element_type(format.scale_type())?,
+        )))
+    }
+}
+
+/// The local kernel consumes one matrix and writes the codes and scales of both orientations as bytes.
+struct Pack {
+    /// Portable quantization and buffer order for both orientations.
+    definition: KernelDefinition,
+
+    /// Placement of the matrix and all four outputs at the call boundary.
+    sharding: Option<Sharding>,
+
+    /// Number of rows in the original matrix.
+    rows: u32,
+
+    /// Number of columns in the original matrix.
+    columns: u32,
+
+    /// Whether to double the scale of a block whose maximum would otherwise clip.
+    round_up: bool,
+}
+
+impl Pack {
+    /// Returns `None` unless every warp owns a complete 32 × 32 tile and the grid fits the CUDA launch limits.
+    fn new(input: &ArrayType, format: BlockScaleFormat) -> Result<Option<Self>, ProgramError> {
+        let dimensions = input.static_dimensions().unwrap_or_default();
+        let &[1, rows, columns] = dimensions.as_slice() else { return Ok(None) };
+        let rule = format.scale_rule();
+        if !Self::supports_format(format)
+            || !matches!(input.data_type(), DataType::F32 | DataType::BF16)
+            || !is_whole_device_array(input)
+            || rows == 0
+            || columns == 0
+            || !rows.is_multiple_of(32)
+            || !columns.is_multiple_of(32)
+            || rows / 32 > 65535
+            || columns > u32::MAX as usize
+        {
+            return Ok(None);
+        }
+
+        let local = input.clone().with_sharding(None).map_err(TypeError::from)?;
+        let mut parameters =
+            vec![KernelParameter::whole_array(local, KernelParameterAccess::ReadOnly).map_err(ProgramError::custom)?];
+        for (m, n) in [(rows, columns), (columns, rows)] {
+            for width in [n, n / 32] {
+                let ty = ArrayType::new_static(DataType::U8, [1, m, width]);
+                parameters.push(
+                    KernelParameter::whole_array(ty, KernelParameterAccess::WriteOnly).map_err(ProgramError::custom)?,
+                );
+            }
+        }
+
+        let grid = Grid::new(vec![]).map_err(ProgramError::custom)?;
+        let operation = KernelCallOperation::new(grid, parameters).map_err(ProgramError::custom)?;
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+            let input = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?
+                .convert_element_type(DataType::F32)?;
+            for (axis, outputs) in [2, 1].into_iter().zip(references[1..].chunks_exact(2)) {
+                let packed = input.block_quantize_with_options(
+                    format.block_size(),
+                    format.element_type(),
+                    format.scale_type(),
+                    rule,
+                    &[axis][..],
+                    None,
+                    None,
+                )?;
+                for (value, output) in [packed.elements, packed.scales].into_iter().zip(outputs) {
+                    let value = if axis == 1 { value.transpose([0, 2, 1])? } else { value };
+                    output.write(&value.bitcast_element_type(DataType::U8)?.into_value())?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(ProgramError::custom)?;
+
+        Ok(Some(Self {
+            definition,
+            sharding: input.sharding().cloned(),
+            rows: rows as u32,
+            columns: columns as u32,
+            round_up: rule == BlockScaleRule::RoundUp,
+        }))
+    }
+
+    /// Both input types use the same block size, element type and scale rules.
+    fn supports_format(format: BlockScaleFormat) -> bool {
+        let rule = format.scale_rule();
+        format == BlockScaleFormat::mxfp8().with_scale_rule(rule)
+            && matches!(rule, BlockScaleRule::Standard | BlockScaleRule::RoundUp)
+    }
+
+    /// Binds the five buffers, both row strides and the scale rule to the verified implementation.
+    fn custom_call(&self, ptx: &[u8]) -> Result<CustomCallOperation, ProgramError> {
+        let kernel = self.definition.verify().map_err(ProgramError::custom)?;
+        let mut parameters = (0..5).map(CudaKernelParameterBinding::Array).collect::<Vec<_>>();
+        parameters.extend([self.rows, self.columns, u32::from(self.round_up)].map(CudaKernelParameterBinding::from));
+        let abi = CudaKernelAbi::new("ryft.mxfp8.pack", 1, parameters.iter().map(|p| p.r#type()).collect::<Vec<_>>())
+            .map_err(ProgramError::custom)?;
+        let launch = CudaKernelLaunchDimensions::from_2d([self.columns.div_ceil(128), self.rows / 32], [128, 1])
+            .map_err(ProgramError::custom)?;
+        let input = self.definition.operation().parameters()[0].referent_type();
+        let entry = if input.data_type() == DataType::BF16 { "ryft_mxfp8_pair_bf16" } else { "ryft_mxfp8_pair" };
+        let artifact = CudaKernelArtifact::new(CudaArtifactFormat::Ptx, ptx, entry, "sm_100a", launch, abi)
+            .and_then(|artifact| artifact.with_pointer_alignment(16))
+            .map_err(ProgramError::custom)?;
+        CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, parameters)
+            .with_row_major_layouts(true)
+            .custom_call_with_sharding(&kernel, &artifact, self.sharding.as_ref())
+            .map_err(ProgramError::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{
+        Array, LogicalMesh, Memory, MeshAxis, MeshAxisType, ParameterProjection, RandomAlgorithm, StagedFunction,
+        composite,
+    };
+    use ryft_xla::{CompilationOptions, Error as XlaError, Platform, Type};
+
+    #[cfg(feature = "cuda-13")]
+    use crate::xla::tests::{check_pack_launch, packing_session};
+
+    use super::*;
+
+    /// Matrix shared by the host encoding checks and the device comparison.
+    fn input() -> Array {
+        // Only the first warp owns columns in the last tile. The five row blocks cover the RoundUp boundary,
+        // subnormal inputs, the largest finite exponent and the exceptional scale for infinities.
+        let mut values = vec![0.0f32; 64 * 160];
+        values[..5].copy_from_slice(&[1.75, 1.0625, -1.1875, -0.0, 2f32.powi(-18)]);
+        values[32..35].copy_from_slice(&[1.75f32.next_up(), -1.875, 1.75]);
+        values[64..67].copy_from_slice(&[f32::MIN_POSITIVE, f32::MIN_POSITIVE / 2.0, -f32::from_bits(1)]);
+        values[96..98].copy_from_slice(&[f32::MAX, -f32::MAX]);
+        values[128..131].copy_from_slice(&[f32::INFINITY, f32::NEG_INFINITY, f32::MAX]);
+        values[160] = 4.0;
+
+        // The transposed matrix has two scale columns. Populate every word of the second tile.
+        for (index, value) in values[32 * 160..].iter_mut().enumerate() {
+            *value = (index % 137) as f32 / 8.0 - 9.0;
+        }
+        Array::from_elements(ArrayType::new_static(DataType::F32, [1, 64, 160]), &values).unwrap()
+    }
+
+    #[test]
+    fn test_pack_new() {
+        let format = BlockScaleFormat::mxfp8();
+        let matrix = ArrayType::new_static(DataType::F32, [1, 32, 160]);
+        for input in [
+            matrix.clone().with_data_type(DataType::F64),
+            matrix.clone().with_memory(Memory::Host { pinned: false }),
+            ArrayType::new_static(DataType::F32, [2, 32, 32]),
+            ArrayType::new_static(DataType::F32, [1, 0, 32]),
+            ArrayType::new_static(DataType::F32, [1, 16, 32]),
+            ArrayType::new_static(DataType::F32, [1, 32, 48]),
+            ArrayType::new_static(DataType::F32, [1, 65536 * 32, 32]),
+        ] {
+            assert!(Pack::new(&input, format).unwrap().is_none());
+        }
+        assert!(Pack::new(&matrix, BlockScaleFormat::mxfp4()).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_mxfp8_quantizer() -> Result<(), XlaError> {
+        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
+        let sharding = |rank| Sharding::replicated(mesh.clone(), rank).with_varying_manual_axes(["x"]);
+        let matrix = |ty, m, n| ArrayType::new_static(ty, [1, m, n]).with_sharding(sharding(3)?);
+        let types = [
+            matrix(DataType::F32, 64, 160)?,
+            RandomAlgorithm::ThreeFry.state_type().with_sharding(sharding(1)?)?,
+            ArrayType::scalar(DataType::F32).with_sharding(sharding(0)?)?,
+        ];
+        let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, arguments| {
+                let function = composite(|arguments: Vec<Tracer>| {
+                    let [input, state, scale]: [Tracer; 3] = arguments.try_into().unwrap();
+                    let state = RandomState::new(state);
+                    let quantizer = Mxfp8Quantizer::new(b".target sm_100a".as_slice());
+                    let format = BlockScaleFormat::mxfp8();
+                    let pack = |axes: &[usize], scale, state| quantizer.quantize(&input, format, axes, scale, state);
+                    assert!(pack(&[1, 2], None, None)?.is_none());
+                    assert!(pack(&[2], Some(BlockGlobalScale::Provided(&scale)), None)?.is_none());
+                    assert!(pack(&[1], None, Some(&state))?.is_none());
+
+                    let (rows, row_scales) = pack(&[2], None, None)?.unwrap();
+                    let (columns, column_scales) = pack(&[1], None, None)?.unwrap();
+                    Ok(vec![rows, row_scales, columns, column_scales])
+                });
+                let outputs = function.call(arguments.project_parameters::<ArrayType>()?)?;
+                Ok(outputs.into_iter().map(|output| output.into_value()).collect())
+            },
+            vec![],
+            types.into_iter().map(Type::from).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )?;
+
+        // The kernel transposes its second pair, but both logical encodings keep the input shape and variation.
+        let expected = [
+            matrix(DataType::F8E4M3FN, 64, 160)?,
+            matrix(DataType::F8E8M0FNU, 64, 5)?,
+            matrix(DataType::F8E4M3FN, 64, 160)?,
+            matrix(DataType::F8E8M0FNU, 2, 160)?,
+        ];
+        assert_eq!(staged.output_types(), expected.map(Type::from));
+        Ok(())
+    }
+
+    #[test]
+    fn test_pack_definition() {
+        let input = input();
+        for (rule, scales, code) in [
+            (BlockScaleRule::Standard, [119, 119, 1, 246, 254], 0xfe),
+            (BlockScaleRule::RoundUp, [119, 120, 1, 247, 254], 0xf7),
+        ] {
+            let format = BlockScaleFormat::mxfp8().with_scale_rule(rule);
+            let pack = Pack::new(&input.r#type(), format).unwrap().unwrap();
+            let outputs = pack.definition.interpret(vec![input.clone()], 1).unwrap();
+            let elements = outputs[0].elements::<u8>().unwrap();
+            assert_eq!(&elements[..5], &[0x7e, 0x78, 0xfa, 0x80, 0x00]);
+            assert_eq!(elements[33], code);
+            assert_eq!(&outputs[1].elements::<u8>().unwrap()[..5], &scales);
+
+            // The first column has maximum 4.0. At scale 2^-6 the first two values encode 112 and 256.
+            assert_eq!(&outputs[2].elements::<u8>().unwrap()[..2], &[0x6e, 0x78]);
+            let column_scales = outputs[3].elements::<u8>().unwrap();
+            assert_eq!(column_scales[0], 121);
+            assert_eq!(column_scales[32 * 2], scales[1]);
+        }
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_pack_launch() -> Result<(), XlaError> {
+        let Some((session, ptx)) = packing_session(Mxfp8Quantizer::SOURCE)? else { return Ok(()) };
+        let values = input();
+
+        // Give consecutive 32-element groups distinct scales to check the byte order and row stride of
+        // the four-scale stores across neighboring blocks.
+        let groups = (0..64 * 256).map(|i| 2f32.powi((i / 32) % 127 - 63)).collect::<Vec<_>>();
+        let aligned = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 64, 256]), &groups).unwrap();
+        for input in [values.convert_element_type(DataType::BF16)?, values, aligned] {
+            for rule in [BlockScaleRule::Standard, BlockScaleRule::RoundUp] {
+                let format = BlockScaleFormat::mxfp8().with_scale_rule(rule);
+                let pack = Pack::new(&input.r#type(), format).unwrap().unwrap();
+                check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), vec![input.clone()])?;
+            }
+        }
+        Ok(())
+    }
+}

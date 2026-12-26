@@ -31,7 +31,8 @@ or newer driver on 64-bit Linux or Windows.
 - [Launch a kernel](#introduction) from cubin, fatbin or PTX bytes with typed arguments on an existing stream.
 - [Record a CUDA graph](#direct-cuda-graphs) to replay a fixed sequence of launches with the same bindings.
 - [Gather and multiply](#two-gpu-collectives) `BF16` shards on two local devices with `collectives`.
-- [Pack NVFP4 inputs](#fused-nvfp4-quantization) for forward and backward matrix products with `xla`.
+- Pack [MXFP8](#fused-mxfp8-quantization) and [NVFP4](#fused-nvfp4-quantization) inputs for forward and backward
+  matrix products with `xla`.
 - [Compile a portable kernel](#cutile-compilation) into a cubin and its argument bindings with `cutile`.
 - [Embed an artifact in XLA](#xla-integration) with `xla` to run it as part of a Ryft program.
 
@@ -318,6 +319,14 @@ Pass the local input types to the kernel's `definition` function. Compile the re
 `Compiler::compile_peer` for the default options or `Compiler::compile_peer_with_options` to supply the same cuTile
 settings for all ranks. Use `collectives::CudaPeerKernel` to upload the local arrays, submit work and download results.
 
+Use `PeerKernel::verify_protocol` to check counted signals and waits once and reuse the resulting protocol with
+`submit_with_protocol`. Supply a single-process `DeviceMesh` whose device IDs are the CUDA ordinals in rank order.
+The launcher checks the kernel definition, device assignment and peer bindings before submission. CUDA events order
+dependent launches and the launcher publishes all outputs together. On a pair of devices, `Load`, `Store` and
+`MulticastStore` can also copy disjoint output windows after both launches. The device that writes the destination
+must have read access to the source. A peer output is readable on both devices, while a private output is readable
+only on its owner.
+
 Await completion before reading any rank's outputs. Keep all primary contexts free of resets and stream capture until
 shutdown. Canceling or dropping a submission drains all ranks and discards their results. If completion is unknown,
 discard the session. The launcher retains its allocations and mappings until process exit in that case.
@@ -350,56 +359,109 @@ staged GPU custom calls. Otherwise it validates them on each invocation. Each ex
 completion. The session waits on its execution fences before teardown. Inspect `Error::take_cleanup_errors()` for
 destructor failures.
 
+### Fused MXFP8 Quantization
+
+The forward projection `X Wᵀ` needs groups of 32 consecutive values along each row of `X` and `W`. Its gradients need
+groups along the columns. Simply transposing the row codes would keep the scales of the original row blocks. On
+`sm_100a`, [`Mxfp8Quantizer`][mxfp8] reads each matrix once and computes both encodings independently from the original
+values. Each block stores 32 E4M3 elements and one E8M0 scale. The quantizer also packs both orientations of the output
+cotangent for the two gradient products.
+
+Compile the [CUDA source][mxfp8-source] (also available as `Mxfp8Quantizer::SOURCE`) without flushing subnormal values.
+Enable the `cuda` and `xla` features of `ryft` and use the trusted runtime provider above.
+
+```sh
+nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false mxfp8.cu -o mxfp8.ptx
+```
+
+```rust
+use ryft::cuda::xla::Mxfp8Quantizer;
+use ryft::xla::Session;
+use ryft::{
+    ArrayType, BlockScaleFormat, BlockScaleRule, BlockScaledDotConfiguration, DataType, DotDimensionNumbers,
+    ProjectedContext, block_scaled_dot,
+};
+
+let ptx = std::fs::read("mxfp8.ptx")?;
+let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
+let format = BlockScaleFormat::mxfp8().with_scale_rule(BlockScaleRule::RoundUp);
+let options = BlockScaledDotConfiguration::new(dimensions, format)
+    .with_accumulation_type(DataType::BF16)
+    .with_quantizer(Mxfp8Quantizer::new(ptx));
+let projection = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(options)?;
+assert!(projection.configuration().quantized_backward());
+```
+
+The default `BlockScaleFormat::mxfp8()` uses the Open Compute Project rule. For example, a block maximum of `1.875`
+gives scale `2^-8` and a scaled maximum of `480`, which clips to `448`. The example uses `RoundUp` to double the scale
+of just those blocks that would clip. The same maximum then gives scale `2^-7` and code value `240`. Both rules round
+elements to nearest, breaking ties toward the even code.
+
+The kernel takes an unpartitioned contiguous `bf16` or `f32` matrix of shape `[1, rows, columns]` with both dimensions
+positive multiples of 32. For quantized backward products without a Hadamard transform, the projection can pass `bf16`
+matrices directly. The kernel widens each value to `f32` as it reads it, avoiding a full-size copy. Both encodings are
+live together, so peak memory still depends on the projection shape and the compiler's buffer reuse. Unsupported shapes,
+placements and stochastic rounding use the portable operations. Recompile the PTX when updating the source to include
+both entry points.
+
 ### Fused NVFP4 Quantization
 
 On `sm_100a`, [`Nvfp4Quantizer`][nvfp4] computes block scales, draws ThreeFry samples for stochastic rounding and packs
 pairs of elements in one launch after reducing the global maximum. Compile the [CUDA source][nvfp4-source] (also
-available as `Nvfp4Quantizer::SOURCE`) without fast math. Enable the `cuda` and `xla` features of `ryft` and use the
-resulting PTX with the trusted runtime provider above. Recompile the image when updating the source so it includes every
-entry point.
+available as `Nvfp4Quantizer::SOURCE`) without fast math and preserve subnormal values. Enable the `cuda` and `xla`
+features of `ryft` and use the resulting PTX with the trusted runtime provider above. Recompile the image when updating
+the source so it includes every entry point.
 
 ```sh
-nvcc -std=c++17 --ptx -arch=sm_100a nvfp4.cu -o nvfp4.ptx
+nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false nvfp4.cu -o nvfp4.ptx
 ```
 
 ```rust
 use ryft::cuda::xla::Nvfp4Quantizer;
 use ryft::xla::Session;
-use ryft::{ArrayType, BlockScaledDotConfiguration, DotDimensionNumbers, ProjectedContext, block_scaled_dot};
+use ryft::{ArrayType, BlockScaledDotConfiguration, DataType, DotDimensionNumbers, ProjectedContext, block_scaled_dot};
 
 let ptx = std::fs::read("nvfp4.ptx")?;
 let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
 let options = BlockScaledDotConfiguration::nvfp4_training(dimensions)
+    .with_accumulation_type(DataType::BF16)
     .with_quantizer(Nvfp4Quantizer::new(ptx));
 let projection = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(options)?;
 assert!(projection.configuration().stochastic_gradient_rounding());
 ```
 
-When differentiating this projection, the quantizer reads each `bf16` activation matrix twice. The first pass reduces
-the maxima of the original rows and the Hadamard-transformed columns together. The second recomputes the transform in
-registers and packs both matrices, with the contracting dimension last for each product. The pullback retains only the
-packed transformed activations and their scales. The same two passes prepare the output cotangent, with a separate
-rounding draw for each orientation.
+The `bf16` result gives the pullback a `bf16` output cotangent. The quantizer reads each `bf16` activation matrix
+twice when differentiating this projection. The first pass reduces the maxima of the original rows and the
+Hadamard-transformed columns together. The second recomputes the transform in registers and packs both matrices,
+with the contracting dimension last for each product. The pullback retains only the packed transformed activations
+and their scales. The same two passes prepare the output cotangent, with a separate rounding draw for each orientation.
 
-The quantizer reproduces the codes, scales and draws of the portable implementation. To round the output cotangent
-faster, select [`Nvfp4Recipe::Native`][nvfp4] with `Nvfp4Quantizer::with_recipe`. It rounds four elements with one
-ThreeFry word and the stochastic conversion instruction of `sm_100a`, and multiplies by reciprocal scales. The codes
-differ from the portable ones, while the block scales, the forward product and replay from the same state do not change.
-Record the recipe with the run and keep it when restarting from a checkpoint. The quantizer returns an error when it
-cannot round with the selected recipe.
+The default recipe reproduces the codes, scales and sequential draws of the portable implementation. To round the output
+cotangent faster, select [`Nvfp4Recipe::Native`][nvfp4] with `Nvfp4Quantizer::with_recipe`. The stochastic conversion
+instruction of `sm_100a` rounds four elements with one ThreeFry word. The packer multiplies by the reciprocal of the
+product of the block and global scales. If the reciprocal overflows, dividing by that product keeps small quotients
+and signed zeros. Stochastic codes can differ across recipes. Within a recipe, equal states replay the same codes.
+Record the recipe with the run and keep it when restarting from a checkpoint.
 
-The native recipe also contracts the packed operands with cuBLASLt directly. Each product scales and converts its result
-in the same call, so it needs no full-size `f32` intermediate, and it returns the same bits as `ScaledDot` for the same
-operands. Matrices whose dimensions are multiples of 128 store their block scales in the order that this product reads.
-The session loads `libcublasLt` when it first executes such a product. To return to the portable packers and
-`ScaledDot`, construct the quantizer without `with_recipe`.
+The native recipe also contracts the packed inputs with cuBLASLt directly. Each product scales and converts its result
+in the same call, so it needs no full-size `f32` intermediate. For `[1, M, K] × [1, N, K] → [1, M, N]`, use positive
+extents with `K` a multiple of 64 and `N` a multiple of 8 for `bf16` or 4 for `f32`. Other shapes use `ScaledDot` with
+the same packed inputs. The paired packer stores block scales in the order the product reads for activations and
+cotangents whose dimensions are multiples of 128. The session loads `libcublasLt` when it first executes such a
+product. The handler checks that the stream belongs to the current CUDA context, that matrices and scale tiles start
+at multiples of 16 bytes and that the global scale factors are aligned for `f32`. Exclude graph capture as for the
+packing kernels.
 
 The local weight encoder writes both orientations of each square tile and keeps a single scale per tile. With
 `parallel_block_scaled_dot`, devices agree on the global maximum before packing their local tiles. They gather
 just one orientation and transpose it locally for the input gradient.
 
-Use finite inputs and positive finite global scales. The kernels accept complete local matrices whose dimensions are
-multiples of 16. Other geometries, formats and random algorithms can use the portable composition.
+Use finite inputs and positive finite global scales. The kernels accept whole device matrices whose dimensions are
+multiples of 16. Replicated matrices retain their mesh. Packed outputs vary along the manual axes of the matrix and
+the global scale. `BlockScaledDot::call` first aligns its inputs over all varying manual axes, including those of the
+key. When calling a quantizer directly, a key varying on an additional axis would introduce variation in deterministic
+scales. The portable recipe then falls back to separate operations. The native recipe returns an error when the fused
+packer cannot honor its stochastic rounding.
 
 For repeatable gradients across recompilations, keep the device order, sharding, inputs and rounding keys fixed. Set the
 following XLA flags before initializing PJRT. The first two request deterministic GPU operations. The third preserves
@@ -422,7 +484,7 @@ provider when a program first requires it. NVRTC must be on the library search p
 ```rust
 use ryft::cuda::xla::{TransformerEngineQuantizer, runtime_provider, transformer_engine_runtime_provider};
 use ryft::xla::{RuntimeExtensions, Session};
-use ryft::{BlockScaledDotConfiguration, DotDimensionNumbers};
+use ryft::{BlockScaledDotConfiguration, DataType, DotDimensionNumbers};
 
 // SAFETY: The caller trusts this library and controls every submitted program.
 let engine = unsafe { transformer_engine_runtime_provider("/opt/te/libtransformer_engine.so") };
@@ -434,13 +496,19 @@ let session = Session::builder().client(client).runtime_extensions(extensions).b
 
 let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
 let options = BlockScaledDotConfiguration::nvfp4_training(dimensions)
+    .with_accumulation_type(DataType::BF16)
     .with_quantizer(TransformerEngineQuantizer::new());
 ```
 
-The codes and block scales are those of the library and differ from both recipes of `Nvfp4Quantizer`. The stochastic
-rounding of a matrix reads the state that the product receives as the seed and the offset of the library's Philox
-generator, so equal states replay equal codes. The library quantizes whole device matrices whose dimensions are
-multiples of 128. Gather row-sharded weights before the product instead of using `parallel_block_scaled_dot`.
+Transformer Engine rounds `f32` weights to `bf16` before determining the current maximum, including before a maximum
+across devices. Both orientations use this maximum. A caller-supplied scale remains unchanged. The library accepts
+whole device matrices whose dimensions are multiples of 128. With `parallel_block_scaled_dot`, each local weight
+shard must satisfy that requirement. Otherwise gather the weights before the product.
+
+The codes and block scales are those of the library and can differ from both recipes of `Nvfp4Quantizer`. For
+stochastic rounding, the two words of the state supply the seed and offset of the library's Philox generator. When
+calling the quantizer directly, the state may vary only on manual axes on which the matrix varies. Equal states
+replay equal codes within this recipe.
 The quantizer returns an error when the library cannot serve a request. Removing `with_quantizer` returns the
 projection to the portable implementation, and building without the feature removes the bridge.
 
@@ -849,6 +917,8 @@ RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [guide]: https://platanios.ai/ryft/
 [guide-cuda]: https://platanios.ai/ryft/kernels/cuda.html
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
+[mxfp8]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.rs
+[mxfp8-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.cu
 [nvfp4]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.rs
 [nvfp4-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.cu
 [transformer-engine]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/transformer_engine.rs

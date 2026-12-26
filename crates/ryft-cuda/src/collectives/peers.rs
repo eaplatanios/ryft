@@ -1,8 +1,9 @@
 //! Execution of a cuTile program with immutable inputs on two to eight local GPUs.
 //!
 //! Each rank owns its local inputs and the outputs it will receive. Each output element has one writer. All uploads
-//! finish before any kernel launches, and no kernel consumes another kernel's result. Any rank can finish before its
-//! peers start.
+//! finish before any kernel launches, and no kernel consumes another kernel's result. By default, each rank can finish
+//! before its peers start. [`CudaPeerKernel::submit_with_protocol`] orders launches with CUDA events and can copy
+//! output windows between two ranks before publishing their results.
 //!
 //! A gathered input holds all shards in rank order. The upload writes the local shard in place. Ordinarily the launcher
 //! copies the other shards on the launch stream before running the kernel. For
@@ -30,8 +31,8 @@
 use std::mem::size_of_val;
 use std::ptr;
 
-use ryft_core::{Array, ArrayAddressing, ArrayType};
-use ryft_kernels::{KernelParameterAccess, PeerBinding};
+use ryft_core::{Array, ArrayAddressing, ArrayType, DeviceMesh};
+use ryft_kernels::{KernelParameterAccess, PeerBinding, PeerProtocol};
 
 use crate::collectives::storage::{Multicast, Storage, validate_devices};
 use crate::collectives::{
@@ -194,6 +195,60 @@ impl CudaPeerKernel {
         let group = self.group.as_ref().unwrap();
         self.state.submit(generation, || {
             group.submit(schedule)?;
+            Ok(group.as_ref())
+        })
+    }
+
+    /// Runs the compiled kernel once per rank using a reusable [protocol](PeerProtocol). The protocol's mesh must list
+    /// the CUDA ordinals passed to [`Self::new`] in rank order on process zero. Use the same kernel definition and peer
+    /// bindings as for compilation. An equivalent deserialized kernel also qualifies.
+    ///
+    /// [Verification](ryft_kernels::PeerKernel::verify_protocol) resolves the counted signals and waits before any work
+    /// is queued. An [unverified protocol](ryft_kernels::PeerKernel::unverified_protocol) relies on the caller's
+    /// ordering proof. Both paths use CUDA events to order whole invocations. A rank with multiple shards copies
+    /// and launches them on one stream. The body itself has no semaphore arguments.
+    ///
+    /// A pair can also [load](ryft_kernels::PeerStep::Load), [store](ryft_kernels::PeerStep::Store) or
+    /// [multicast](ryft_kernels::PeerStep::MulticastStore) disjoint output windows after both launches. A
+    /// [peer output](PeerBinding::Output) is readable on both devices and writable on its producer. A local output
+    /// is accessible only on its own device. Each copy requires its source to be readable on the writer of its
+    /// destination.
+    ///
+    /// # Errors
+    ///
+    /// In addition to the errors of [`Self::submit`], rejects a different device assignment, incompatible kernels,
+    /// reductions, overlapping copies, inaccessible windows and transfers on a group larger than two or on hardware
+    /// multicast outputs. A rejected protocol preserves the current upload.
+    pub fn submit_with_protocol<const N: usize>(
+        &mut self,
+        generation: CudaCollectiveGeneration,
+        protocol: &PeerProtocol<'_, N>,
+    ) -> Result<CudaCollectiveSubmission<'_>, Error> {
+        let group = self.group.as_ref().unwrap();
+        let kernel = group.kernel.definition();
+        Rank::validate_mesh(&group.ranks, protocol.mesh())?;
+        if protocol.kernel().peers() != kernel.peers() {
+            return Err(Error::invalid_argument("CUDA peer protocol requires the same peer bindings"));
+        }
+
+        // Clones share the bodies and block mappings. Deserialization gives their programs fresh identities,
+        // so compare semantic keys when the original identities are unavailable.
+        let source = protocol.kernel().definition();
+        let compiled = kernel.definition();
+        if source.operation() != compiled.operation()
+            || source.body().entry_region().content_identity() != compiled.body().entry_region().content_identity()
+        {
+            let source = source.semantic_key().map_err(|error| Error::invalid_argument(error.to_string()))?;
+            let compiled = compiled.semantic_key().map_err(|error| Error::invalid_argument(error.to_string()))?;
+            if source != compiled {
+                return Err(Error::invalid_argument("CUDA peer protocol requires the same kernel definition"));
+            }
+        }
+
+        let copies = group.output_copies(protocol)?;
+
+        self.state.submit(generation, || {
+            group.submit_protocol(protocol, &copies)?;
             Ok(group.as_ref())
         })
     }
@@ -538,6 +593,87 @@ impl Group {
         })
     }
 
+    /// Resolves checked windows to device addresses before queuing any work. Only the destination's original writer
+    /// has write access. Its stream can read remote peer outputs as well as its own private outputs.
+    fn output_copies<const N: usize>(&self, protocol: &PeerProtocol<'_, N>) -> Result<Vec<OutputCopy>, Error> {
+        let kernel = protocol.kernel();
+        let shared = |parameter| kernel.peers().contains(&PeerBinding::Output { parameter });
+        let mut copies = Vec::with_capacity(protocol.transfers().len());
+        for transfer in protocol.transfers() {
+            if transfer.reduction().is_some() {
+                return Err(Error::invalid_argument("CUDA peer protocols do not support load reductions"));
+            }
+            if N != 2 || kernel.multicast_output().is_some() {
+                return Err(Error::invalid_argument("CUDA output copies require a pair of ranks and unicast buffers"));
+            }
+
+            let source = transfer.source();
+            let destination = transfer.destination();
+            let owner = source.owners().trailing_zeros() as usize;
+            let from = self.ranks[owner].outputs[source.slot()].1 + source.bytes().start as u64;
+            let bytes = source.bytes().len();
+            for (index, rank) in self.ranks.iter().enumerate() {
+                if destination.owners() & (1 << index) == 0 {
+                    continue;
+                }
+
+                let to = rank.outputs[destination.slot()].1 + destination.bytes().start as u64;
+                if from == to {
+                    continue;
+                }
+                if from.abs_diff(to) < bytes as u64 {
+                    return Err(Error::invalid_argument("CUDA output copies require disjoint windows"));
+                }
+
+                let writer = if shared(destination.parameter()) { 1 - index } else { index };
+                if owner != writer && !shared(source.parameter()) {
+                    return Err(Error::invalid_argument("CUDA output copy cannot read a private output on the peer"));
+                }
+                copies.push(OutputCopy { writer, source: from, destination: to, bytes });
+            }
+        }
+
+        Ok(copies)
+    }
+
+    /// A wait captures the producer's latest event record when enqueued. Each body runs after its prerequisites have
+    /// recorded completion. The submission publishes all ranks together, so its completion check also satisfies every
+    /// terminal wait in [`PeerProtocol::after`].
+    fn submit_protocol<const N: usize>(
+        &self,
+        protocol: &PeerProtocol<'_, N>,
+        copies: &[OutputCopy],
+    ) -> Result<(), Error> {
+        self.driver.with_saved_context(|| {
+            self.reset_flags()?;
+            for &index in protocol.order() {
+                self.launch_serial(&self.ranks[index], protocol.before()[index])?;
+            }
+
+            // The first copy follows both launches. For each subsequent copy, stream order covers earlier
+            // writes on the same device and the peer's last record covers every write on the other device.
+            for copy in copies {
+                let rank = &self.ranks[copy.writer];
+                rank.select(&self.driver)?;
+                self.wait(rank, &self.ranks[1 - copy.writer])?;
+                self.copy_bytes(copy.destination, copy.source, copy.bytes, rank.stream)?;
+                self.record(rank, rank.stream)?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Waits on a retained event with the consumer's context current.
+    fn wait(&self, rank: &Rank, producer: &Rank) -> Result<(), Error> {
+        // SAFETY: CUDA permits cross-context waits. The group retains both contexts, streams and events until
+        // every submitted operation has completed.
+        self.driver.api().validate_status(
+            unsafe { (self.cuda.stream_wait())(rank.stream, producer.completed, 0) },
+            "cuStreamWaitEvent",
+        )
+    }
+
     /// Records one event per rank after clearing every staged input on its stream. Both records precede either wait, so
     /// neither stream can wait for work that depends on the other wait.
     /// Each [wait](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__EVENT.html) captures the latest record at
@@ -566,12 +702,7 @@ impl Group {
 
         for (index, rank) in self.ranks.iter().enumerate() {
             rank.select(&self.driver)?;
-            let peer = &self.ranks[1 - index];
-            // SAFETY: The local stream orders its own clear. CUDA permits waiting on the other context's event.
-            api.validate_status(
-                unsafe { (self.cuda.stream_wait())(rank.stream, peer.completed, 0) },
-                "cuStreamWaitEvent",
-            )?;
+            self.wait(rank, &self.ranks[1 - index])?;
         }
         Ok(())
     }
@@ -594,12 +725,7 @@ impl Group {
                 // without changing this dependency. The final record on the compute stream covers both streams.
                 self.record(rank, stream)?;
 
-                // SAFETY: Both streams and the event belong to this retained context. The copy precedes its record.
-                self.driver.api().validate_status(
-                    unsafe { (self.cuda.stream_wait())(rank.stream, rank.completed, 0) },
-                    "cuStreamWaitEvent",
-                )?;
-
+                self.wait(rank, rank)?;
                 self.compute(rank, rank.transfers[index].0)?;
 
                 if last {
@@ -608,34 +734,51 @@ impl Group {
             }
         } else {
             for rank in ranks {
-                rank.select(&self.driver)?;
-                for index in 0..rank.transfers.len() {
-                    self.copy(rank, index, rank.stream)?;
-                }
-
-                if let Some(shards) = &rank.shards {
-                    self.compute(rank, shards.local)?;
-                    for &(shard, ..) in &rank.transfers {
-                        self.compute(rank, shard)?;
-                    }
-                } else {
-                    self.compute(rank, 0)?;
-                }
-
-                self.record(rank, rank.stream)?;
+                self.launch_serial(rank, 0)?;
             }
         }
 
         Ok(())
     }
 
+    /// Launches every copy and kernel on one rank's compute stream after any required producers.
+    fn launch_serial(&self, rank: &Rank, producers: u8) -> Result<(), Error> {
+        rank.select(&self.driver)?;
+        if producers != 0 {
+            for (index, producer) in self.ranks.iter().enumerate() {
+                if producers & (1 << index) != 0 {
+                    self.wait(rank, producer)?;
+                }
+            }
+        }
+
+        for index in 0..rank.transfers.len() {
+            self.copy(rank, index, rank.stream)?;
+        }
+
+        if let Some(shards) = &rank.shards {
+            self.compute(rank, shards.local)?;
+            for &(shard, ..) in &rank.transfers {
+                self.compute(rank, shard)?;
+            }
+        } else {
+            self.compute(rank, 0)?;
+        }
+
+        self.record(rank, rank.stream)
+    }
+
     /// Copies a remote shard into its logical slot on the rank's copy or compute stream.
     fn copy(&self, rank: &Rank, index: usize, stream: *mut CUstream_st) -> Result<(), Error> {
         let (_, destination, source, bytes) = rank.transfers[index];
-        let api = self.driver.api();
+        self.copy_bytes(destination, source, bytes, stream)
+    }
 
-        // SAFETY: Uploads finished. Every source shard stays immutable until all ranks finish. Only this stream
-        // writes the remote slot. Stream order or an event protects the following reads.
+    /// Copies disjoint ranges on the stream with write access to the destination.
+    fn copy_bytes(&self, destination: u64, source: u64, bytes: usize, stream: *mut CUstream_st) -> Result<(), Error> {
+        let api = self.driver.api();
+        // SAFETY: Gather slots and checked output windows lie within retained, accessible mappings. Uploads have
+        // completed. Stream order or event waits order the copy with respect to all reads and writes of its ranges.
         api.validate_status(
             unsafe { (api.memory_copy_async())(destination, source, bytes, stream) },
             "cuMemcpyDtoDAsync",
@@ -758,6 +901,21 @@ impl Completion for Group {
     }
 }
 
+/// A validated transfer between outputs whose addresses stay mapped for the duration of the submission.
+struct OutputCopy {
+    /// Rank with write access to the destination and read access to the source.
+    writer: usize,
+
+    /// First byte of the source window.
+    source: u64,
+
+    /// First byte of the destination window.
+    destination: u64,
+
+    /// Common window size.
+    bytes: usize,
+}
+
 /// Owns one device's resources as they are acquired. The address table includes both local allocations and borrowed
 /// peer addresses. Only the local allocations in `private` and `shared` belong to this rank.
 #[derive(Default)]
@@ -804,6 +962,23 @@ struct Rank {
 }
 
 impl Rank {
+    /// Checks the proof's physical placement against the primary contexts held by this group.
+    fn validate_mesh(ranks: &[Self], mesh: &DeviceMesh) -> Result<(), Error> {
+        if mesh.device_count() != ranks.len()
+            || mesh
+                .devices()
+                .iter()
+                .zip(ranks)
+                .any(|(device, rank)| device.process_index() != 0 || i32::try_from(device.id()) != Ok(rank.device))
+        {
+            return Err(Error::invalid_argument(
+                "peer mesh must list the group's CUDA ordinals on process zero in rank order",
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Creates a stream independent of the legacy default stream in this rank's current context.
     fn create_stream(driver: &CudaDriver, cuda: &CollectiveApi) -> Result<*mut CUstream_st, Error> {
         const NON_BLOCKING: u32 = 1;
@@ -1020,10 +1195,12 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use ryft_core::{Device, LogicalMesh, MeshAxis, MeshAxisType};
+
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     use ryft_core::{ArrayElement, DataType, Typed, bf16};
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    use ryft_kernels::{KernelPending, KernelSchedule, PeerKernel};
+    use ryft_kernels::{KernelPending, KernelSchedule, PeerKernel, PeerSignal, PeerStep, PeerWindow};
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     use ryft_macros::kernel;
 
@@ -1056,6 +1233,8 @@ mod tests {
     #[test]
     #[ignore = "requires two NVLink-connected B200 GPUs and the CUDA 13.5 toolchain"]
     fn test_cuda_peer_kernel_submit_gpu() {
+        use PeerStep::{Load, MulticastStore, Run, Signal, Store, Wait};
+
         /// Subtracts a peer input that follows the output in the physical signature. Swapping the inputs must reverse
         /// the sign of every non-zero result.
         #[kernel(crate = "ryft_kernels")]
@@ -1120,6 +1299,67 @@ mod tests {
             assert_eq!(pair.submit(replacement).unwrap().r#await(), Ok(()));
             for (rank, outputs) in expected.iter().rev().enumerate() {
                 assert_eq!(&pair.download(replacement, rank).unwrap(), outputs);
+            }
+
+            // Rank one writes first. Rank zero acquires that write before its launch and publishes its own
+            // write back to rank one. A rejected protocol must leave the same generation usable.
+            let axis = MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap();
+            let mesh = DeviceMesh::new(
+                LogicalMesh::new(vec![axis]).unwrap(),
+                devices.map(|id| Device::new(id as usize, 0)).into(),
+            )
+            .unwrap();
+            let wait = Wait { semaphore: 0, count: 1 };
+            let publish = Signal(&[PeerSignal::Single { rank: 1, semaphore: 0, count: 1 }]);
+            let right = [Run, Signal(&[PeerSignal::Single { rank: 0, semaphore: 0, count: 1 }]), wait];
+
+            let inputs =
+                PeerKernel::new(definition.definition().clone(), vec![PeerBinding::Input { parameter: 2, source: 0 }])
+                    .unwrap();
+            let protocol = inputs.verify_protocol(&mesh, [&[Run], &[Run]]).unwrap();
+            assert!(matches!(
+                pair.submit_with_protocol(replacement, &protocol),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == "CUDA peer protocol requires the same peer bindings",
+            ));
+
+            let private =
+                Store { rank: 1, source: PeerWindow::new(1, 0), destination: PeerWindow::new(1, 4), elements: 4 };
+            let protocol = definition.verify_protocol(&mesh, [&[wait, Run, private, publish], &right]).unwrap();
+            assert!(matches!(
+                pair.submit_with_protocol(replacement, &protocol),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == "CUDA output copy cannot read a private output on the peer",
+            ));
+
+            let window = |offset| PeerWindow::new(3, offset);
+            let overlap = Store { rank: 0, source: window(1), destination: window(2), elements: 4 };
+            let protocol = definition.verify_protocol(&mesh, [&[wait, Run, overlap, publish], &right]).unwrap();
+            assert!(matches!(
+                pair.submit_with_protocol(replacement, &protocol),
+                Err(Error::InvalidArgument { message, .. }) if message == "CUDA output copies require disjoint windows",
+            ));
+
+            // Each copy consumes the previous destination, alternating the two devices' writer streams.
+            let left = [
+                wait,
+                Run,
+                Store { rank: 1, source: window(1), destination: window(10), elements: 4 },
+                Load { rank: 1, source: window(10), destination: window(20), elements: 4 },
+                MulticastStore { source: window(20), destination: window(30), elements: 4 },
+                publish,
+            ];
+            let steps = [left.as_slice(), right.as_slice()];
+            let verified = definition.verify_protocol(&mesh, steps).unwrap();
+            let results = verified.interpret([&second, &first], 1).unwrap();
+
+            // SAFETY: Both protocols use the exact step sequences, mesh and kernel verified above.
+            let unchecked = unsafe { definition.unverified_protocol(&mesh, steps) }.unwrap();
+            for protocol in [&verified, &unchecked] {
+                assert_eq!(pair.submit_with_protocol(replacement, protocol).unwrap().r#await(), Ok(()));
+                for (rank, outputs) in results.iter().enumerate() {
+                    assert_eq!(&pair.download(replacement, rank).unwrap(), outputs);
+                }
             }
 
             assert_eq!(pair.shutdown(), Ok(()));
@@ -1638,6 +1878,25 @@ mod tests {
         // Four workers split six tiles unevenly. Each output starts with a fresh accumulator.
         check::<128>(Some(1));
         check::<640>(Some(4));
+    }
+
+    #[test]
+    fn test_rank_validate_mesh() {
+        let ranks = [7, 1].map(|device| Rank { device, ..Rank::default() });
+        let mesh = |ids: [usize; 2], process| {
+            let axis = MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap();
+            DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), ids.map(|id| Device::new(id, process)).into())
+                .unwrap()
+        };
+
+        assert_eq!(Rank::validate_mesh(&ranks, &mesh([7, 1], 0)), Ok(()));
+        for other in [mesh([1, 7], 0), mesh([7, 1], 1), mesh([7, usize::MAX], 0)] {
+            assert!(matches!(
+                Rank::validate_mesh(&ranks, &other),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == "peer mesh must list the group's CUDA ordinals on process zero in rank order",
+            ));
+        }
     }
 
     #[test]

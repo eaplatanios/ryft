@@ -23,6 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The CUDA guide now shows how to check compiled kernels against the interpreter and how to check the tuner's reference
   against independent results.
 - cuTile now supports `atomic_accumulate` and `reduce_sum` on tile views, including overlapping and clipped windows.
+- Added `CudaPeerKernel::submit_with_protocol` to order whole launches with counted signals and waits. A pair of devices
+  can also copy disjoint windows between accessible outputs before publishing them.
+- Added `xla::Mxfp8Quantizer` for `sm_100a`. One launch reads a `bf16` or `f32` matrix and quantizes its rows and
+  columns independently for the forward and backward products, with either standard MXFP8 scales or scales rounded
+  up to prevent clipping.
 - Added `xla::Nvfp4Quantizer` for fused block scaling, ThreeFry stochastic rounding and packing on `sm_100a`. Training
   can pack rows and Hadamard-transformed columns directly from `bf16` and write both orientations of local weight tiles
   in one pass.
@@ -30,8 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   stochastic conversion instruction of `sm_100a`, one ThreeFry word per four elements and reciprocal scales. Its codes
   differ from those of the portable implementation.
 - `Nvfp4Recipe::Native` now contracts the packed operands with cuBLASLt, which scales and converts each result in the
-  same call. Matrices whose dimensions are multiples of 128 store their block scales in the order that the product
-  reads.
+  same call. The paired packer stores block scales in the order the product reads for activations and cotangents whose
+  dimensions are multiples of 128.
 - Added the `transformer-engine` feature with `xla::TransformerEngineQuantizer` and
   `xla::transformer_engine_runtime_provider`. They quantize the operands of `NVFP4` training with a
   Transformer Engine 2.22 library that the session loads from a trusted path, and contract them with cuBLASLt.
@@ -53,8 +58,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Fixed the DGX Spark launch benchmark to keep overlapping views aligned to 16 bytes and apply the graph crossover patch
+  with GNU `patch`.
 - Fixed the error for a counted loop whose index selects a tile inside a nested condition or loop.
+- On macOS, cuTile no longer reports a spurious permission error when the compiler exits as the supervisor stops its
+  process group.
 - `atomic_accumulate` now preserves subnormal `F32` operands and results.
+- `Nvfp4Quantizer` initializes random words for idle lanes of partial tiles. Its native recipe handles overflowing
+  reciprocals of tiny scales in both orientations. Recompile the PTX from `Nvfp4Quantizer::SOURCE` to use these fixes.
+- `TransformerEngineQuantizer` computes current scales after rounding weights to `BF16`. Its forward and backward
+  preparations use the same measured maximum, including when gathering weights across devices.
+- The `NVFP4` packers and cuBLASLt products retain replicated meshes and manual variation. A random key alone cannot
+  add variation to a scale. Unsupported output strides use the portable contraction. The runtime checks buffer alignment
+  and the stream's CUDA context before submitting a product.
 
 ## [0.0.1] - 2026-12-21
 

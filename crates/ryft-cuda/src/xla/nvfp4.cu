@@ -44,11 +44,33 @@ __device__ __forceinline__ void threefry(Counter key, Counter counter, Counter s
     }
 }
 
+// A divisor with its correctly rounded reciprocal.
+struct Divisor {
+    float value, reciprocal;
+};
+
+// Correctly rounded quotient. One correction of the product with the reciprocal rounds like the
+// division for every pair of significands and keeps the sign of a zero. The correction requires a
+// non-zero numerator, the divisor and their quotient in [2^-100, 2^100). The division of such a
+// quotient by a block scale meets the same requirement.
+template<bool Fast>
+__device__ __forceinline__ float divide(float a, const Divisor& b) {
+    if constexpr (Fast) {
+        const float q = __fmul_rn(a, b.reciprocal);
+        return __fmaf_rn(-__fmaf_rn(q, b.value, -a), b.reciprocal, q);
+    } else {
+        return __fdiv_rn(a, b.value);
+    }
+}
+
 // Round the two block maxima to E4M3 after division by six. Decode the actual stored scales for
-// the element divisions. For zero blocks the smallest positive scale keeps the quotients defined.
+// the element divisions. Clamp before dividing so the numerator is always in range for the
+// corrected product. Both endpoints are exact multiples of six. The lower bound also keeps
+// the quotients of zero blocks defined.
 __device__ __forceinline__ unsigned short scales(float& first, float& second) {
-    const float a = fminf(fmaxf(__fdiv_rn(first, 6.0f), 0x1p-9f), 448.0f);
-    const float b = fminf(fmaxf(__fdiv_rn(second, 6.0f), 0x1p-9f), 448.0f);
+    constexpr Divisor six = {6.0f, 1.0f / 6.0f};
+    const float a = divide<true>(fminf(fmaxf(first, 6.0f * 0x1p-9f), 2688.0f), six);
+    const float b = divide<true>(fminf(fmaxf(second, 6.0f * 0x1p-9f), 2688.0f), six);
     unsigned short packed;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(b), "f"(a));
     asm("{ .reg .b32 pair; .reg .b16 lo, hi;\n"
@@ -215,53 +237,42 @@ __device__ __forceinline__ void pack(
 }
 
 // Signed Hadamard transform of the 16 rows of one column. The butterflies proceed from the most
-// significant bit of the row coordinate to the least significant.
+// significant bit of the row coordinate to the least significant. Adjacent rows have the same
+// partners until the last exchange, so the first three stages can operate on pairs.
 __device__ __forceinline__ void hadamard(float (&values)[16]) {
+    float2 pairs[8];
     #pragma unroll
-    for (unsigned i = 0; i < 16; ++i) {
-        if ((0xd7e8u >> i) & 1u) values[i] = -values[i];
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned signs = 0xd7e8u >> (2 * i);
+        const float a = values[2 * i], b = values[2 * i + 1];
+        pairs[i] = {signs & 1 ? -a : a, signs & 2 ? -b : b};
     }
     #pragma unroll
-    for (unsigned stride = 8; stride != 0; stride /= 2) {
+    for (unsigned stride = 4; stride != 0; stride /= 2) {
         #pragma unroll
-        for (unsigned i = 0; i < 16; ++i) {
+        for (unsigned i = 0; i < 8; ++i) {
             if (i & stride) continue;
-            const float a = values[i];
-            const float b = values[i + stride];
-            values[i] = a + b;
-            values[i + stride] = a - b;
+            const float2 a = pairs[i], b = pairs[i + stride];
+            pairs[i] = __fadd2_rn(a, b);
+            pairs[i + stride] = __fadd2_rn(a, {-b.x, -b.y});
         }
     }
 
-    // Each core reduction starts at positive zero. A zero's sign can affect only other zeros,
-    // so it suffices to canonicalize the sign after the last butterfly.
+    // The core reduction starts at positive zero. Add that zero when normalizing the final
+    // butterfly to canonicalize exact zeros and preserve the sign of underflowing products.
     #pragma unroll
-    for (unsigned i = 0; i < 16; ++i) values[i] = __fadd_rn(values[i], 0.0f) * 0.25f;
+    for (unsigned i = 0; i < 8; ++i) {
+        const float2 pair = pairs[i];
+        const float2 y = __ffma2_rn({pair.x + pair.y, pair.x - pair.y}, {0.25f, 0.25f}, {});
+        values[2 * i] = y.x;
+        values[2 * i + 1] = y.y;
+    }
 }
 
 __device__ __forceinline__ float2 warp_maxima(float2 value) {
     // The bit representation of nonnegative magnitudes preserves their order.
     return {__uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(value.x))),
             __uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(value.y)))};
-}
-
-// A divisor with its correctly rounded reciprocal.
-struct Divisor {
-    float value, reciprocal;
-};
-
-// Correctly rounded quotient. One correction of the product with the reciprocal rounds like the
-// division for every pair of significands and keeps the sign of a zero. The correction requires a
-// non-zero numerator, the divisor and their quotient in [2^-100, 2^100). The division of such a
-// quotient by a block scale meets the same requirement.
-template<bool Fast>
-__device__ __forceinline__ float divide(float a, const Divisor& b) {
-    if constexpr (Fast) {
-        const float q = __fmul_rn(a, b.reciprocal);
-        return __fmaf_rn(-__fmaf_rn(q, b.value, -a), b.reciprocal, q);
-    } else {
-        return __fdiv_rn(a, b.value);
-    }
 }
 
 // Range of the non-zero magnitudes that one thread divides by a global scale, as bit patterns.
@@ -376,7 +387,9 @@ __device__ __forceinline__ void pack_pair(
     Byte* elements, Byte* block_scales, Byte* transposed_elements, Byte* transposed_scales, unsigned n
 ) {
     const unsigned thread = threadIdx.x;
-    uint2 words[8];
+
+    // Idle lanes also enter pack_rows and read the words before the warp votes on the division.
+    uint2 words[8] = {};
     {
         const unsigned row = blockIdx.y * 16 + 2 * (thread / 16);
         const unsigned column = blockIdx.x * 128 + thread % 16 * 8;
@@ -443,10 +456,30 @@ __device__ __forceinline__ void pack_pair(
     reinterpret_cast<Counter*>(transposed_elements)[Counter(column) * gridDim.y + blockIdx.y] = packed;
 }
 
+// The current global scale is at least 2^-126 and a decoded block scale at least 2^-9. Their
+// product remains representable even when its reciprocal overflows. Divide that block directly
+// to keep small quotients and the sign of each zero.
+template<unsigned Count>
+__device__ __forceinline__ void scale_block(float (&values)[Count], float block, float global) {
+    static_assert(Count % 2 == 0);
+    const float product = __fmul_rn(block, global);
+    const float reciprocal = __frcp_rn(product);
+    if (isfinite(reciprocal)) {
+        #pragma unroll
+        for (unsigned i = 0; i < Count; i += 2) {
+            const float2 y = __fmul2_rn({values[i], values[i + 1]}, {reciprocal, reciprocal});
+            values[i] = y.x;
+            values[i + 1] = y.y;
+        }
+    } else {
+        #pragma unroll
+        for (unsigned i = 0; i < Count; ++i) values[i] = __fdiv_rn(values[i], product);
+    }
+}
+
 // The paired packer with the conversion instruction for stochastic rounding. The quotient of a block
 // maximum is the maximum of the quotients, so the block scales match the divisions of the elements.
-// Each element is multiplied by the reciprocal of the product of its decoded block scale and the
-// global scale. Every word of random_bits([1, M, N / 4]) rounds four columns and every word of the
+// Every word of random_bits([1, M, N / 4]) rounds four columns and every word of the
 // following random_bits([1, M / 4, N]) rounds four transformed rows.
 template<bool Tiled>
 __device__ __forceinline__ void pack_pair_native(
@@ -483,10 +516,8 @@ __device__ __forceinline__ void pack_pair_native(
             threefry(state[0], state[1] + Counter(row / 2) * (n / 4) + column / 4, 1, words);
             #pragma unroll
             for (unsigned r = 0; r < 2; ++r) {
-                const float factor = __fdiv_rn(1.0f, __fmul_rn(maxima[r], global));
-                float y[8];
-                #pragma unroll
-                for (unsigned i = 0; i < 8; ++i) y[i] = __fmul_rn(x[r][i], factor);
+                auto& y = x[r];
+                scale_block(y, maxima[r], global);
                 const unsigned packed = stochastic(y[0], y[1], y[2], y[3], r ? words[0].y : words[0].x)
                     | stochastic(y[4], y[5], y[6], y[7], r ? words[1].y : words[1].x) << 16;
                 if (thread % 2 == 0) {
@@ -510,7 +541,7 @@ __device__ __forceinline__ void pack_pair_native(
     maximum = __fdiv_rn(maximum, global);
     float unused = maximum;
     const Byte stored = Byte(scales(maximum, unused));
-    const float factor = __fdiv_rn(1.0f, __fmul_rn(maximum, global));
+    scale_block(values, maximum, global);
 
     // The second draw follows the M*N/8 invocations of the first. Each invocation produces two
     // adjacent groups of four rows of this column.
@@ -519,8 +550,8 @@ __device__ __forceinline__ void pack_pair_native(
     Counter packed = 0;
     #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
-        const float a = __fmul_rn(values[4 * i], factor), b = __fmul_rn(values[4 * i + 1], factor);
-        const float c = __fmul_rn(values[4 * i + 2], factor), d = __fmul_rn(values[4 * i + 3], factor);
+        const float a = values[4 * i], b = values[4 * i + 1];
+        const float c = values[4 * i + 2], d = values[4 * i + 3];
         packed |= Counter(stochastic(a, b, c, d, i % 2 ? words[i / 2].y : words[i / 2].x)) << (16 * i);
     }
     transposed_scales[scale_offset<Tiled>(column, blockIdx.y, gridDim.y)] = stored;
