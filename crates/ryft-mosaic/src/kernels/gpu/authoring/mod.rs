@@ -1,21 +1,32 @@
-//! Array helpers that stage Mosaic operations in the caller's kernel region.
+//! Explicit kernels, matrix views and array helpers that stage Mosaic operations.
 //!
-//! Each helper uses the caller's [`StagingContext`] to stage a [`GpuOperation`]. A kernel can stage a product in its
-//! entry region or a nested trace. The compiler checks the target and region when it admits the kernel. It can lower
-//! tensor memory operations in the entry region and in bounded loop bodies.
+//! [`ExplicitKernel`] assigns instructions to warps while it traces a kernel. [`MatrixRef`] selects and transforms the
+//! matrices of explicit products.
 //!
-//! Use [`tmem_matmul`] for `F16` or `BF16` matrices and [`tmem_scaled_matmul`] for `MXFP8` or `NVFP4` matrices. To sum
-//! several `F16` or `BF16` products in a single tensor memory allocation, pass input references to [`tmem_matmul_sum`]
-//! or control the reads and waits inside [`with_tmem_accumulator`]. On compute capabilities 12.0 and 12.1, use
-//! [`nvfp4_matmul`] for packed `NVFP4` inputs.
+//! Each product helper uses the caller's [`StagingContext`] to stage a [`GpuOperation`]. A kernel can stage a product
+//! in its entry region or a nested trace. The compiler checks the target and region when it admits the kernel. It can
+//! lower tensor memory operations in the entry region and in bounded loop bodies.
+//!
+//! Use [`tmem_matmul`] for `F16`, `BF16`, `I8`, `F8E4M3FN` or `F8E5M2` matrices without block scales and
+//! [`tmem_scaled_matmul`] for `MXFP8` or `NVFP4` matrices. To sum several products without block scales in a single
+//! tensor memory allocation, pass input references to [`tmem_matmul_sum`] or control the reads and waits inside
+//! [`with_tmem_accumulator`]. On compute capabilities 12.0 and 12.1, use [`nvfp4_matmul`] for packed `NVFP4` inputs.
 
 use ryft_core::{
-    ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer, TypeError, Typed, ValueProjection,
+    ArrayIrType, ArrayType, DataType, ProgramError, ProjectedValue, StagingContext, Tracer, TypeError, Typed,
+    ValueProjection,
 };
 use ryft_kernels::{KernelOperation, KernelRead};
 
+use crate::kernels::gpu::accumulation_type;
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
+
+mod explicit;
+mod matrices;
+
+pub use explicit::ExplicitKernel;
+pub use matrices::MatrixRef;
 
 /// Stages a dense [`GpuOperation::Nvfp4`] product with a tensor scale and an `F32` addend. Pack the `E2M1` inputs into
 /// `U8` arrays of shape `[M, K / 2]` and `[N, K / 2]`. Store the `F8E4M3FN` scales in arrays of shape `[M, K / 16]` and
@@ -77,9 +88,10 @@ where
     Ok(ValueProjection::<ArrayType>::into_projected(result)?)
 }
 
-/// Multiplies `F16` or `BF16` matrices of shapes `[M, K]` and `[K, N]` into a fresh `F32` array of shape `[M, N]`. The
-/// [`TmemOperation::Mma`] contract requires 128 or 256 rows, a positive multiple of 16 for `K`, and a power of two from
-/// 32 through 256 for `N`. Both inputs must have the same element type.
+/// Multiplies matrices of shapes `[M, K]` and `[K, N]` into a fresh array of shape `[M, N]` with `F32` elements, or
+/// `I32` elements for `I8` inputs. The [`TmemOperation::Mma`] contract requires 128 or 256 rows, a positive multiple of
+/// 32 bytes per row for `K`, and a power of two from 32 through 256 for `N`. Both inputs must have the same `F16`,
+/// `BF16` or `I8` type, or each can independently use `F8E4M3FN` or `F8E5M2`.
 ///
 /// The accumulator and its completion token are private to this call. The helper commits and waits for the
 /// multiplication, loads the result, then releases the accumulator before returning. A staging error must abort the
@@ -137,8 +149,8 @@ where
 }
 
 /// Stages the product of `left` and `right` and lends its [`TmemAccumulator`] to `function` for additional products.
-/// Each pair of matrices must satisfy the [`tmem_matmul`] contract and yield the same `F32` shape. The contraction
-/// length and choice of `F16` or `BF16` can change between products.
+/// Each pair of matrices must satisfy the [`tmem_matmul`] contract and yield the same shape and accumulator type. The
+/// contraction length and the floating-point element types can change between products.
 ///
 /// The first multiplication initializes one private allocation. Each multiplication commits immediately.
 /// [`TmemAccumulator::accumulate`] waits before issuing the next product. On success, this function waits for the final
@@ -149,9 +161,10 @@ where
 /// in left-to-right order. Each row must start on a four-byte boundary. Pass both values immediately to
 /// [`TmemAccumulator::accumulate`] to enable prefetch. Reusing either input later keeps its snapshot live.
 ///
-/// On one or two blocks, a single independent array operation such as transposing a previously loaded input can run
-/// between a commit and its wait. Call [`TmemAccumulator::wait`] before work that needs its own block barrier,
-/// including reads that do not qualify for prefetch.
+/// On one or two blocks, independent array operations such as transposing a previously loaded input, complete writes,
+/// tile stores and loads of other accumulators can run between a commit and its wait. Call [`TmemAccumulator::wait`]
+/// before any other work that needs a block barrier, including loops, conditions, masked and atomic reference updates,
+/// other tensor memory operations, quantization and reads that do not qualify for prefetch.
 ///
 /// Use this function inside an ordinary Rust helper for a kernel with [`GpuOperation`] extensions. For example,
 /// the following helper computes the sum of two matrix products:
@@ -187,7 +200,8 @@ where
     let context = left.value().context();
     let rows = matrix_extent(&left.r#type(), 0).map_err(|error| context.error(error.into()))?;
     let columns = matrix_extent(&right.r#type(), 1).map_err(|error| context.error(error.into()))?;
-    let allocation = Allocation::allocate(context, rows, columns)?;
+    let data_type = accumulation_type(left.r#type().data_type(), None);
+    let allocation = Allocation::allocate(context, rows, columns, data_type)?;
     let token = allocation.issue(left.value(), right.value(), false)?;
     let mut accumulator = TmemAccumulator { allocation: &allocation, pending: Ok(Some(token)) };
 
@@ -301,8 +315,8 @@ where
     C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
 {
     /// Allocates one uninitialized destination.
-    fn allocate(context: &C, rows: u16, columns: u16) -> Result<Self, ProgramError> {
-        let operation = GpuOperation::Tmem(TmemOperation::Allocate { rows, columns });
+    fn allocate(context: &C, rows: u16, columns: u16, data_type: DataType) -> Result<Self, ProgramError> {
+        let operation = GpuOperation::Tmem(TmemOperation::Allocate { rows, columns, data_type });
         let root = context.bind(KernelOperation::Extension(operation), vec![], &[])?.remove(0);
         Ok(Self { root })
     }
@@ -348,14 +362,18 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, ArrayIrValue, Context, DataType, ReferenceRead, ReferenceWrite, TracingContext};
+    use ryft_core::{
+        Add, Array, ArrayIrValue, Context, DataType, ReferenceRead, ReferenceWrite, Reshape, TracingContext,
+    };
     use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelParameterAccess,
+        BoundaryPolicy, Grid, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
+        KernelError, KernelParameter, KernelParameterAccess, KernelSchedule,
     };
     use ryft_macros::kernel;
 
     use crate::kernels::gpu::tests::dense_definition;
+    use crate::kernels::gpu::{Compiler, Options, Target};
 
     use super::*;
 
@@ -439,6 +457,29 @@ mod tests {
         assert_eq!(definition.effects(), direct.effects());
         assert_eq!(definition.references(), direct.references());
         assert_eq!(definition.semantic_key().unwrap(), direct.semantic_key().unwrap());
+    }
+
+    #[test]
+    fn test_compiler_compile_tile_helpers() {
+        // The portable helpers stage unsigned division, clamped dimensions and masked loads. All of them must lower.
+        let inputs = [[5, 3].as_slice(), &[2, 2, 2, 3]].map(|shape| ArrayType::new_static(DataType::U32, shape));
+        let output = ArrayType::new_static(DataType::U32, [9, 3]);
+        let call =
+            KernelCallOperation::from_tiled_output(&inputs, output, 2, vec![1, 3], BoundaryPolicy::InBounds).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
+            let context = references[0].context();
+            let indices = context.snake_tile_indices(&coordinates[0], [5, 3], 0, 2)?;
+            let tile = context.tile_load(&references[0], [1, 1], &indices, Some(0u32))?;
+            let image = context.image_windows(&references[1], [2, 2], [(1, 0), (0, 1)])?;
+            let one = context.scalar::<u32>(1)?;
+            let channels = image.load(&coordinates[0], [&one, &one], &one, 3)?;
+            references[2].write(&channels.reshape([1, 3])?.add(&tile)?)
+        })
+        .unwrap();
+
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        Compiler.compile(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
     }
 
     #[test]
@@ -642,7 +683,7 @@ mod tests {
                 lambda %0:ref<f16[128, 16]>, %1:ref<f16[16, 32]>, %2:ref<f32[128, 32]> .
                 let %3:f16[128, 16] = reference_read %0
                     %4:f16[16, 32] = reference_read %1
-                    %5:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32]
+                    %5:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32, data_type=f32]
                     %6:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %3 %4 %5
                     () = mosaic_gpu.tmem.commit %6
                     () = mosaic_gpu.tmem.wait %6
@@ -658,6 +699,36 @@ mod tests {
     }
 
     #[test]
+    fn test_tmem_matmul_i8() {
+        let left = ArrayType::new_static(DataType::I8, [128, 32]);
+        let right = ArrayType::new_static(DataType::I8, [32, 32]);
+        let output = ArrayType::new_static(DataType::I32, [128, 32]);
+        let parameters = [
+            (left, KernelParameterAccess::ReadOnly),
+            (right, KernelParameterAccess::ReadOnly),
+            (output, KernelParameterAccess::WriteOnly),
+        ];
+        let parameters = parameters.map(|(array, access)| KernelParameter::whole_array(array, access).unwrap());
+        let call = KernelCallOperation::new(Grid::empty(), parameters.into()).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+            let right = ValueProjection::<ArrayType>::into_projected(references[1].read()?)?;
+            references[2].write(&tmem_matmul(&left, &right)?.into_value())
+        })
+        .unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default();
+        Compiler
+            .compile(&definition.verify().unwrap(), &target, &options, &KernelSchedule::default())
+            .unwrap();
+
+        let left = Array::matrix(128, 32, vec![127i8; 128 * 32]).unwrap();
+        let right = Array::matrix(32, 32, vec![-127i8; 32 * 32]).unwrap();
+        let expected = Array::matrix(128, 32, vec![-516_128i32; 128 * 32]).unwrap();
+        assert_eq!(definition.interpret(vec![left, right], 1), Ok(vec![expected]));
+    }
+
+    #[test]
     fn test_tmem_matmul_invalid_inputs() {
         let right = ArrayType::new_static(DataType::F16, [16, 32]);
         for (left, message) in [
@@ -669,9 +740,9 @@ mod tests {
             (
                 ArrayType::new_static(DataType::BF16, [128, 16]),
                 concat!(
-                    "tensor memory multiplication requires `f16` or `bf16` arrays of shape `[M, K]` and `[K, N]` ",
-                    "and an `f32` reference `[M, N]`, with `M` in `{128, 256}`, positive `K` divisible by 16 ",
-                    "and `N` a power of two in `[32, 256]`",
+                    "tensor memory multiplication requires matching `i8`, `f16` or `bf16` or two `fp8` arrays of ",
+                    "shape `[M, K]` and `[K, N]` and a reference `[M, N]`, with `M` in `{128, 256}`, positive `K` ",
+                    "divisible by 16, or 32 for 8-bit elements, and `N` a power of two in `[32, 256]`",
                 ),
             ),
         ] {
@@ -739,7 +810,7 @@ mod tests {
                 lambda %0:ref<f16[128, 16]>, %1:ref<f16[16, 32]>, %2:ref<bf16[128, 32]>, %3:ref<bf16[32, 32]> .
                 let %4:f16[128, 16] = reference_read %0
                     %5:f16[16, 32] = reference_read %1
-                    %6:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32]
+                    %6:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32, data_type=f32]
                     %7:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %4 %5 %6
                     () = mosaic_gpu.tmem.commit %7
                     %8:bf16[128, 32] = reference_read %2
@@ -817,7 +888,7 @@ mod tests {
                 lambda %0:ref<bf16[256, 16]>, %1:ref<bf16[16, 32]> .
                 let %2:bf16[256, 16] = reference_read %0
                     %3:bf16[16, 32] = reference_read %1
-                    %4:ref<f32[256, 32]> = mosaic_gpu.tmem.allocate [rows=256, columns=32]
+                    %4:ref<f32[256, 32]> = mosaic_gpu.tmem.allocate [rows=256, columns=32, data_type=f32]
                     %5:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %2 %3 %4
                     () = mosaic_gpu.tmem.commit %5
                     () = mosaic_gpu.tmem.wait %5
@@ -854,9 +925,9 @@ mod tests {
         assert_eq!(
             definition.unwrap_err(),
             KernelError::Program(ProgramError::Type(TypeError::invalid(concat!(
-                "tensor memory multiplication requires `f16` or `bf16` arrays of shape `[M, K]` and `[K, N]` ",
-                "and an `f32` reference `[M, N]`, with `M` in `{128, 256}`, positive `K` divisible by 16 ",
-                "and `N` a power of two in `[32, 256]`",
+                "tensor memory multiplication requires matching `i8`, `f16` or `bf16` or two `fp8` arrays of shape ",
+                "`[M, K]` and `[K, N]` and a reference `[M, N]`, with `M` in `{128, 256}`, positive `K` divisible by ",
+                "16, or 32 for 8-bit elements, and `N` a power of two in `[32, 256]`",
             )))),
         );
     }
@@ -902,7 +973,7 @@ mod tests {
                 lambda %0:ref<f16[128, 16]>, %1:ref<f16[16, 32]> .
                 let %2:f16[128, 16] = reference_read %0
                     %3:f16[16, 32] = reference_read %1
-                    %4:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32]
+                    %4:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32, data_type=f32]
                     %5:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %2 %3 %4
                     () = mosaic_gpu.tmem.commit %5
                     () = mosaic_gpu.tmem.wait %5
