@@ -5,7 +5,7 @@ use std::rc::Rc;
 use proc_macro2::{Literal, Span, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
-use syn::parse::{Parse, ParseStream, Parser};
+use syn::parse::{ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -35,7 +35,6 @@ const INLINE_ARGUMENT: Symbol = Symbol::new("inline");
 const INLINE_HELPERS_ARGUMENT: Symbol = Symbol::new("inline_helpers");
 const BATCH_ARGUMENT: Symbol = Symbol::new("batch");
 const EXTENSION_ARGUMENT: Symbol = Symbol::new("extension");
-const SCHEDULE_ARGUMENT: Symbol = Symbol::new("schedule");
 const REQUIRES_ARGUMENT: Symbol = Symbol::new("requires");
 const GRID_ARGUMENT: Symbol = Symbol::new("grid");
 
@@ -127,9 +126,6 @@ pub(crate) struct KernelCodeGenerator {
 
     /// Operation family selected by `extension = ...`. Only the default family supports the generated callable.
     extension: Option<syn::Path>,
-
-    /// Rust function that builds a schedule from the verified definition on request.
-    schedule: Option<Box<ScheduleFunction>>,
 
     /// Element types and static sizes shared by the callable and its definition.
     generics: syn::Generics,
@@ -254,7 +250,6 @@ impl KernelCodeGenerator {
             inline_helpers: Vec::new(),
             batch: Vec::new(),
             extension: None,
-            schedule: None,
             generics: syn::Generics::default(),
             requirement,
             grid,
@@ -351,12 +346,6 @@ impl KernelCodeGenerator {
 
         if let Some(extension) = extension {
             paths.visit_path_mut(extension);
-        }
-
-        if let Some(schedule) = &mut self.schedule {
-            paths.visit_expr_path_mut(&mut schedule.function);
-            paths.visit_type_mut(&mut schedule.output);
-            paths.visit_type_mut(&mut schedule.error);
         }
 
         for helper in &mut self.inline_helpers {
@@ -457,9 +446,7 @@ impl KernelCodeGenerator {
     fn shadows_parent_item(&self, name: &syn::Ident, scope: Option<&Scope>) -> bool {
         let name = name.unraw();
         self.inline.is_none()
-            && (name == "definition"
-                || (name == "prepare" || name == "specialize") && !self.definition_only()
-                || name == "scheduled" && self.schedule.is_some())
+            && (name == "definition" || (name == "prepare" || name == "specialize") && !self.definition_only())
             && !scope.is_some_and(|scope| scope.contains(&name))
             && !self.generics.const_params().any(|parameter| same_name(&parameter.ident, &name))
     }
@@ -948,7 +935,7 @@ impl KernelCodeGenerator {
     /// as they would next to the function. The `definition` function allows the Clippy lints that the uniform lowering
     /// triggers (e.g., `Ok(value?)` in the provenance scopes of fallible expressions).
     fn generate_definition(&self, function: &syn::ItemFn) -> syn::Result<TokenStream> {
-        let (generics, specialization, constraints) = self.generics.split_for_impl();
+        let (generics, _, constraints) = self.generics.split_for_impl();
         let Self { kernels, core, .. } = self;
         let visibility = &function.vis;
         let name = &function.sig.ident;
@@ -1182,34 +1169,6 @@ impl KernelCodeGenerator {
         let metadata = self.generate_metadata_bindings(&scope);
         let context_import = scope.context_import(core);
         let companion = (!self.definition_only()).then(|| self.generate_callable(function, true));
-        let scheduled = self.schedule.as_deref().map(|ScheduleFunction { function, output, error }| {
-            let specialization = specialization.as_turbofish();
-            let arguments = self.arguments().map(|parameter| &parameter.name).collect::<Vec<_>>();
-
-            // Resolve a bare function next to the kernel, even when an input or a generated companion shares its name.
-            let parent = (function.qself.is_none()
-                && function.path.leading_colon.is_none()
-                && function.path.segments.len() == 1)
-                .then(|| quote!(super::));
-
-            quote! {
-                /// Builds the definition and its schedule from the same argument types as [`definition`].
-                ///
-                /// # Errors
-                ///
-                /// Propagates errors from building or verifying the definition and from the schedule function.
-                #[allow(clippy::too_many_arguments)]
-                pub fn scheduled #generics(#(#arguments: &#core::ArrayType),*)
-                    -> ::core::result::Result<(#definition, #output), #error>
-                #constraints
-                {
-                    let __kernel_definition = self::definition #specialization(#(#arguments),*)?;
-                    let __kernel_schedule = #parent #function(&__kernel_definition.verify()?)?;
-                    ::core::result::Result::Ok((__kernel_definition, __kernel_schedule))
-                }
-            }
-        });
-
         Ok(quote! {
             #[doc = #module_documentation]
             #(#module_attributes)*
@@ -1218,7 +1177,6 @@ impl KernelCodeGenerator {
                 use super::*;
 
                 #companion
-                #scheduled
 
                 #[doc = #definition_documentation]
                 #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
@@ -2368,9 +2326,6 @@ struct KernelParser {
     /// Explicit operation family for the kernel definition or inline helper, if provided.
     extension: Option<syn::Path>,
 
-    /// Optional schedule function and the types returned by the generated companion.
-    schedule: Option<Box<ScheduleFunction>>,
-
     /// Optional constraint on the shapes of the arguments.
     requirement: Option<syn::Expr>,
 
@@ -2385,18 +2340,16 @@ impl KernelParser {
     /// Creates a new [`KernelParser`] from the arguments of the [`kernel`](crate::kernel) attribute. The `crate`
     /// argument selects the kernel namespace (defaulting to `::ryft::kernels`), and `inline` selects helper generation.
     /// Both modes support `inline_helpers(...)` and an explicit operation family in `extension`. For a launch,
-    /// `batch(...)` selects read-only arguments, `schedule` associates a Rust function with the verified definition,
-    /// `requires` sets a shape constraint and `grid(...)` declares the grid axes. Each [`GridAxis`] has a unique name
-    /// and is written as `name = extent`, `name = parallel(extent)`, or `name = sequential(extent)`, where `extent` is
-    /// shape metadata or `symbolic(name)`. Argument errors are collected for [`Self::extract_code_generator`] to report
-    /// alongside errors in the function.
+    /// `batch(...)` selects read-only arguments, `requires` sets a shape constraint and `grid(...)` declares the grid
+    /// axes. Each [`GridAxis`] has a unique name and is written as `name = extent`, `name = parallel(extent)`, or
+    /// `name = sequential(extent)`, where `extent` is shape metadata or `symbolic(name)`. Argument errors are collected
+    /// for [`Self::extract_code_generator`] to report alongside errors in the function.
     fn new(attributes: TokenStream) -> Self {
         let mut kernels = Attribute::<syn::Path>::new(CRATE_ARGUMENT);
         let mut inline = Attribute::<bool>::new(INLINE_ARGUMENT);
         let mut inline_helpers = None;
         let mut batch = None;
         let mut extension = None;
-        let mut schedule = None;
         let mut requirement = Attribute::<syn::Expr>::new(REQUIRES_ARGUMENT);
         let mut grid = None::<Vec<GridAxis>>;
         let parser = syn::meta::parser(|meta| match &meta.path {
@@ -2441,17 +2394,6 @@ impl KernelParser {
 
                 extension = Some(meta.value()?.parse::<syn::Path>().map_err(|error| {
                     syn::Error::new(error.span(), "kernel `extension` requires an operation family type path")
-                })?);
-
-                Ok(())
-            }
-            path if path == &SCHEDULE_ARGUMENT => {
-                if schedule.is_some() {
-                    return Err(syn::Error::new_spanned(path, "duplicate ryft attribute `schedule`"));
-                }
-
-                schedule = Some(meta.value()?.parse::<Box<ScheduleFunction>>().map_err(|error| {
-                    syn::Error::new(error.span(), "expected `schedule = path -> Result<Schedule, Error>`")
                 })?);
 
                 Ok(())
@@ -2515,7 +2457,7 @@ impl KernelParser {
             }
             _ => Err(meta.error(format_args!(
                 "unsupported `kernel` argument `{}` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
-                `batch(...)`, `extension = ...`, `schedule = ...`, `requires = ...`, or `grid(...)`)",
+                `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
                 meta.path.to_compact_string(),
             ))),
         });
@@ -2528,7 +2470,6 @@ impl KernelParser {
             inline_helpers: inline_helpers.unwrap_or_default(),
             batch,
             extension,
-            schedule,
             requirement: requirement.get(),
             grid,
             errors,
@@ -2595,24 +2536,6 @@ impl KernelParser {
         generator.generics = function.sig.generics.clone();
         generator.inline_helpers = self.inline_helpers;
         generator.extension = self.extension;
-
-        if let Some(schedule) = self.schedule {
-            if generator.parameters.iter().any(|parameter| parameter.peer.is_some()) {
-                return Err(syn::Error::new_spanned(schedule.function, "kernel `schedule` requires a local kernel"));
-            }
-
-            // Verification cannot qualify these launches until the caller supplies the runtime values.
-            if generator.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Symbolic(_)))
-                || generator.prefetches().next().is_some()
-            {
-                return Err(syn::Error::new_spanned(
-                    schedule.function,
-                    "specialize symbolic grids and prefetched scalars before calling the schedule function directly",
-                ));
-            }
-
-            generator.schedule = Some(schedule);
-        }
 
         if let Some((path, names)) = self.batch {
             if generator.definition_only() {
@@ -3227,39 +3150,6 @@ impl KernelParser {
         }
 
         Ok(())
-    }
-}
-
-/// Signature of a Rust schedule function. Its input is always a borrow of the verified kernel, but the schedule and
-/// error types belong to the caller.
-struct ScheduleFunction {
-    /// Path of the function to call with the verified kernel.
-    function: syn::ExprPath,
-
-    /// Type of the returned schedule.
-    output: syn::Type,
-
-    /// Type of the returned error.
-    error: syn::Type,
-}
-
-impl Parse for ScheduleFunction {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let function = input.parse()?;
-        input.parse::<syn::Token![->]>()?;
-        let result = input.parse::<syn::Ident>()?;
-        if result != "Result" {
-            // The caller reports the expected form of the whole argument at this span.
-            return Err(syn::Error::new(result.span(), ""));
-        }
-
-        input.parse::<syn::Token![<]>()?;
-        let output = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let error = input.parse()?;
-        input.parse::<Option<syn::Token![,]>>()?;
-        input.parse::<syn::Token![>]>()?;
-        Ok(Self { function, output, error })
     }
 }
 
@@ -4324,48 +4214,6 @@ mod tests {
             }
             .to_compact_string(),
         );
-    }
-
-    #[test]
-    fn test_kernel_code_generator_generate_kernel_impl_schedule() {
-        let module = syn::parse2::<syn::ItemMod>(KernelCodeGenerator::generate_kernel_impl(
-            quote! {
-                crate = "self::kernels",
-                extension = self::Family,
-                schedule = self::build::<WIDTH> -> Result<super::Schedule, self::Error>,
-            },
-            quote! {
-                pub fn copy<const WIDTH: usize>(
-                    #[input(data_type = F32, rank = 1)] input: &Array,
-                    #[output(data_type = F32, shape = [WIDTH])] output: &mut Array,
-                ) {
-                    output.store(input.load());
-                }
-            },
-        ))
-        .unwrap();
-
-        let (_, items) = module.content.unwrap();
-        let [syn::Item::Use(_), syn::Item::Fn(scheduled), syn::Item::Fn(definition)] = items.as_slice() else {
-            panic!("expected the imports, schedule companion and definition");
-        };
-        assert_eq!(definition.sig.ident, "definition");
-        assert_eq!(scheduled.vis, definition.vis);
-        let signature: syn::Signature = parse_quote! {
-            fn scheduled<const WIDTH: usize>(input: &super::kernels::__private::core::ArrayType)
-                -> ::core::result::Result<
-                    (super::kernels::KernelDefinition<super::Family>, super::super::Schedule),
-                    super::Error
-                >
-        };
-        assert_eq!(scheduled.sig, signature);
-
-        let body: syn::Block = parse_quote!({
-            let __kernel_definition = self::definition::<WIDTH>(input)?;
-            let __kernel_schedule = super::build::<WIDTH>(&__kernel_definition.verify()?)?;
-            ::core::result::Result::Ok((__kernel_definition, __kernel_schedule))
-        });
-        assert_eq!(*scheduled.block, body);
     }
 
     #[test]
@@ -5746,7 +5594,7 @@ mod tests {
 
     #[test]
     fn test_kernel_parser_new() {
-        let KernelParser { kernels, inline, inline_helpers, batch, extension, schedule, requirement, grid, errors } =
+        let KernelParser { kernels, inline, inline_helpers, batch, extension, requirement, grid, errors } =
             KernelParser::new(quote!());
         assert!(!inline);
         assert!(inline_helpers.is_empty());
@@ -5754,7 +5602,6 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(kernels.to_compact_string(), "::ryft::kernels");
         assert!(extension.is_none());
-        assert!(schedule.is_none());
         assert!(requirement.is_none());
         assert!(grid.is_none());
 
@@ -5802,17 +5649,8 @@ mod tests {
         assert_eq!(
             error(quote!(unknown = [1])),
             "unsupported `kernel` argument `unknown` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
-            `batch(...)`, `extension = ...`, `schedule = ...`, `requires = ...`, or `grid(...)`)",
+            `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
         );
-        assert_eq!(
-            error(quote!(schedule = build -> Result<S, E>, schedule = build -> Result<S, E>)),
-            "duplicate ryft attribute `schedule`",
-        );
-        for attributes in
-            [quote!(schedule = build), quote!(schedule = build -> S), quote!(schedule = build -> Result<S>)]
-        {
-            assert_eq!(error(attributes), "expected `schedule = path -> Result<Schedule, Error>`");
-        }
         assert_eq!(error(quote!(grid(i = 1), grid(j = 1))), "duplicate ryft attribute `grid`");
         assert_eq!(error(quote!(grid(i = 1, i = 2))), "kernel grid axis names must be unique");
         assert_eq!(error(quote!(grid(i = 1, r#i = 2))), "kernel grid axis names must be unique");
@@ -5904,27 +5742,6 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_parser_extract_code_generator_schedule() {
-        let schedule = quote!(schedule = build -> Result<Schedule, Error>);
-        let inline = parse_quote! {
-            fn copy(input: &Array) -> Array { input }
-        };
-        let error = KernelParser::new(quote!(inline, #schedule)).extract_code_generator(&inline).err().unwrap();
-        assert_eq!(error.to_string(), "inline kernel functions cannot declare `schedule`");
-
-        let unspecialized =
-            "specialize symbolic grids and prefetched scalars before calling the schedule function directly";
-        let parser = KernelParser::new(quote!(grid(i = 1, k = 2), #schedule));
-        assert_eq!(parser.extract_code_generator(&mapped_function()).err().unwrap().to_string(), unspecialized);
-
-        let symbolic = parse_quote! {
-            fn fill(#[output(data_type = I32, shape = [2])] output: &mut Array) {}
-        };
-        let parser = KernelParser::new(quote!(grid(i = symbolic(rows)), #schedule));
-        assert_eq!(parser.extract_code_generator(&symbolic).err().unwrap().to_string(), unspecialized);
-    }
-
-    #[test]
     fn test_kernel_parser_extract_code_generator_peer() {
         let function = parse_quote! {
             fn paired(
@@ -5937,10 +5754,6 @@ mod tests {
             let error = KernelParser::new(attributes).extract_code_generator(&function).err().unwrap();
             assert_eq!(error.to_string(), "peer bindings cannot be combined with `batch` or symbolic grid axes");
         }
-
-        let parser = KernelParser::new(quote!(schedule = build -> Result<Schedule, Error>));
-        let error = parser.extract_code_generator(&function).err().unwrap();
-        assert_eq!(error.to_string(), "kernel `schedule` requires a local kernel");
 
         let invalid_source = "`peer` must name an earlier local `input`";
         let invalid_access = "peer kernels do not accept `inout` or `prefetch` parameters";

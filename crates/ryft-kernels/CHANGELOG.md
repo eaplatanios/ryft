@@ -34,6 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   `KernelContextExtension::image_windows` for reading padded image windows.
 - Kernel bodies support integer shifts and leading zero counts through `ryft_core::Shift` and
   `ryft_core::CountLeadingZeros`.
+- Added `KernelDefinition::scheduled` to verify a definition and build its schedule with a Rust function over the
+  `VerifiedKernel`.
 
 ### Changed
 

@@ -6,8 +6,7 @@ use pretty_assertions::assert_eq;
 
 use ryft_core::{Array, ArrayType, DataType, TypeError};
 use ryft_kernels::{
-    KernelDefinition, KernelError, KernelInitializationError, KernelParameterAccess, KernelSchedule, PeerKernel,
-    VerifiedKernel,
+    KernelDefinition, KernelInitializationError, KernelParameterAccess, KernelSchedule, PeerKernel, VerifiedKernel,
 };
 use ryft_macros::kernel;
 
@@ -16,22 +15,17 @@ use crate::kernels_alias;
 /// Selects the portable family explicitly so the same kernel can also be checked with the host interpreter.
 type Family = kernels_alias::NoKernelExtension;
 
-/// Require a whole tile of the selected width even though the portable kernel accepts any width. The name deliberately
-/// coincides with the generated companion.
-fn scheduled<const WIDTH: usize>(kernel: &VerifiedKernel<'_>) -> Result<KernelSchedule, TypeError> {
+/// Require a whole tile of the selected width even though the portable kernel accepts any width.
+fn one_tile<const WIDTH: usize>(kernel: &VerifiedKernel<'_>) -> Result<KernelSchedule, Box<dyn Error>> {
     let tile = kernel.definition().operation().parameters()[0].referent_type();
     if tile.dimension(0).value() != Some(WIDTH) {
-        return Err(TypeError::invalid("incompatible tile width"));
+        return Err(TypeError::invalid("incompatible tile width").into());
     }
 
     Ok(KernelSchedule::new().with_maximum_scratch_bytes(WIDTH * size_of::<i32>()))
 }
 
-#[kernel(
-    crate = "self::kernels_alias",
-    extension = self::Family,
-    schedule = self::scheduled::<2> -> Result<KernelSchedule, Box<dyn Error>>,
-)]
+#[kernel(crate = "self::kernels_alias", extension = self::Family)]
 fn update(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
     state.store(state.load() + 1);
 }
@@ -45,12 +39,12 @@ fn exchange(
 }
 
 /// Omitting the family also exposes the portable callable.
-#[kernel(crate = "crate::kernels_alias", schedule = scheduled::<2> -> Result<KernelSchedule, Box<dyn Error>>)]
+#[kernel(crate = "crate::kernels_alias")]
 fn portable_update(#[inout(data_type = I32, rank = 1)] state: &mut Array) {
     state.store(state.load() + 1);
 }
 
-#[kernel(crate = "ryft_kernels", schedule = scheduled::<2> -> Result<KernelSchedule, Box<dyn Error>>)]
+#[kernel(crate = "ryft_kernels")]
 fn incomplete(#[output(data_type = I32, shape = [1])] output: &mut Array) {}
 
 #[test]
@@ -81,30 +75,23 @@ fn test_kernel_explicit_extension_peers() {
 }
 
 #[test]
-fn test_kernel_scheduled() {
+fn test_kernel_definition_scheduled() {
     let r#type = ArrayType::new_static(DataType::I32, [2]);
-    let (definition, schedule) = update::scheduled(&r#type).unwrap();
-    let (portable, portable_schedule) = portable_update::scheduled(&r#type).unwrap();
+    let (definition, schedule) = update::definition(&r#type).unwrap().scheduled(one_tile::<2>).unwrap();
+    let (portable, portable_schedule) = portable_update::definition(&r#type).unwrap().scheduled(one_tile::<2>).unwrap();
     assert_eq!(definition.semantic_key().unwrap(), portable.semantic_key().unwrap());
     assert_eq!(schedule, KernelSchedule::new().with_maximum_scratch_bytes(8));
-    assert_eq!(portable_schedule, scheduled::<2>(&portable.verify().unwrap()).unwrap());
+    assert_eq!(portable_schedule, one_tile::<2>(&portable.verify().unwrap()).unwrap());
 
-    // Only the companion asks the schedule function to accept this specialization.
+    // Only the schedule function rejects this specialization.
     let narrow = ArrayType::new_static(DataType::I32, [1]);
-    let error = portable_update::scheduled(&narrow).unwrap_err();
+    let error = portable_update::definition(&narrow).unwrap().scheduled(one_tile::<2>).unwrap_err();
     assert_eq!(error.downcast_ref::<TypeError>(), Some(&TypeError::invalid("incompatible tile width")));
     portable_update::definition(&narrow).unwrap().verify().unwrap();
     assert_eq!(portable_update(&Array::vector(vec![4i32]).unwrap()), Ok(Array::vector(vec![5i32]).unwrap()));
-}
-
-#[test]
-fn test_kernel_scheduled_errors() {
-    let scalar = ArrayType::scalar(DataType::I32);
-    let error = update::scheduled(&scalar).unwrap_err();
-    assert_eq!(error.downcast_ref::<KernelError>(), Some(&update::definition(&scalar).unwrap_err()));
 
     // Verification must reject the unwritten output before the schedule function checks the tile width.
-    let error = incomplete::scheduled().unwrap_err();
+    let error = incomplete::definition().unwrap().scheduled(one_tile::<2>).unwrap_err();
     assert_eq!(
         error.downcast_ref::<KernelInitializationError>(),
         Some(&KernelInitializationError::IncompleteBody { parameter: 0 }),

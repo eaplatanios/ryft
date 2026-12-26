@@ -239,8 +239,6 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     because each kernel program runs on one device. The call itself retains the placement of its arguments.
 ///   - The same module provides `name::prepare` to [customize a call](#customizing-a-call) and `name::specialize`
 ///     to reuse the same definition and argument checks across calls.
-///   - With a [schedule function](#scheduling-a-verified-kernel), `name::scheduled` returns the definition and the
-///     schedule built for it.
 ///
 /// A kernel with a [symbolic grid](#symbolic-grids), a [target-specific operation family](#target-specific-operations)
 /// or a peer binding generates only the definition module. To share part of a computation across kernels, call a
@@ -349,29 +347,27 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// # Scheduling a Verified Kernel
 ///
-/// Add `schedule = build -> Result<S, E>` to associate a Rust function with a local kernel. The generated
-/// `name::scheduled` takes the same types and generic arguments as `name::definition`. It builds the definition,
-/// verifies it with the default budget and calls `build` once with a shared borrow of the verified kernel. The result
-/// owns both the definition and its schedule. Calling `name` or `name::definition` never runs `build`.
+/// A schedule is not part of the kernel declaration. Write a Rust function that takes a `&VerifiedKernel` and returns
+/// the schedule type of the compiler that will receive it, and pass it to `KernelDefinition::scheduled`. The method
+/// verifies the definition with the default budget, calls the function once and returns the definition together with
+/// its schedule. Calling `name` or `name::definition` never chooses a schedule.
 ///
-/// For example, suppose `build` chooses a `KernelSchedule` after inspecting the input shapes. Adding
-/// `schedule = build -> Result<KernelSchedule, Box<dyn Error>>` to the `add` example gives two ways to build the same
-/// schedule.
+/// For example, suppose `build` chooses a `KernelSchedule` after inspecting the input shapes of the `add` example.
+/// There are two ways to build the same schedule.
 ///
 /// ```rust,ignore
-/// let (definition, schedule) = add::scheduled(&left_type, &right_type)?;
+/// let (definition, schedule) = add::definition(&left_type, &right_type)?.scheduled(build)?;
 /// let definition = add::definition(&left_type, &right_type)?;
 /// let schedule = build(&definition.verify()?)?;
 /// ```
 ///
-/// Pass the schedule to the compiler when compiling the returned definition. The type `S` can also be specific to a
-/// backend. The function takes `&VerifiedKernel<'_>` or, with `extension = Family`, `&VerifiedKernel<'_, Family>`. Its
-/// error and the errors from tracing and verification (`KernelError` and `KernelInitializationError`) must convert to
-/// `E` through `From`. The function can use a kernel's generic parameters through a path such as `build::<WIDTH>`.
+/// Pass the schedule to the compiler when compiling the returned definition. The schedule type can also be specific
+/// to a backend. The function takes `&VerifiedKernel<'_>` or, with `extension = Family`,
+/// `&VerifiedKernel<'_, Family>`. The error of verification (`KernelInitializationError`) must convert to the error
+/// type of the function through `From`.
 ///
-/// Call the function directly to use a different verification budget or to specialize a symbolic grid or prefetched
-/// scalars before verification. The attribute requires a concrete grid and no prefetched scalars. Peer kernels and
-/// inline helpers have no independent local launch to schedule.
+/// Call the function directly to use a different verification budget. Specialize a symbolic grid or prefetched
+/// scalars before either form, because verification needs their values.
 ///
 /// # Batching Inputs
 ///
@@ -480,8 +476,6 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     [packing into one byte vector](#batching-inputs).
 ///   - `extension = E` selects a [target-specific operation family](#target-specific-operations). A kernel generates
 ///     only the definition module. An inline helper requires a caller with the same family.
-///   - `schedule = path -> Result<S, E>` adds a [schedule function](#scheduling-a-verified-kernel) to the definition
-///     module.
 ///   - `inline` declares an [inline helper](#inline-helpers) without a grid, `requires` or parameter annotations.
 ///   - `inline_helpers(path, ...)` lets a caller supply only the declared generic arguments of the listed helpers.
 ///   - `crate = "path"` selects the [kernel namespace](#kernel-namespace).
@@ -1043,10 +1037,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// Use `#[kernel(extension = self::GpuOperation)]` to trace a body with a compiler's operation family. The
 /// family must implement `ryft_kernels::KernelExtension`. The macro generates `name::definition`, which returns
-/// `Result<KernelDefinition<GpuOperation>, KernelError>`, and optionally `name::scheduled`. Documentation and `#[cfg]`
-/// attributes apply to the module. Other function attributes apply to `definition`. A helper in that trace can bind
-/// `KernelOperation::Extension` through the context of its inputs. Verify the definition and pass it to a compiler that
-/// supports the family. The portable `KernelCall` interface accepts the default family only.
+/// `Result<KernelDefinition<GpuOperation>, KernelError>`. Documentation and `#[cfg]` attributes apply to the module.
+/// Other function attributes apply to `definition`. A helper in that trace can bind `KernelOperation::Extension`
+/// through the context of its inputs. Verify the definition and pass it to a compiler that supports the family.
+/// The portable `KernelCall` interface accepts the default family only.
 ///
 /// For example, `ryft_mosaic::kernels::gpu` provides `nvfp4_matmul` and `tmem_matmul` for `GpuOperation`. Both helpers
 /// can trace inside staged conditions and loops. The compiler checks operation, region and device support separately.

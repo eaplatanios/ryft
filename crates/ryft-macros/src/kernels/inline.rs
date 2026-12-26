@@ -27,10 +27,6 @@ impl KernelParser {
             self.add_error(path, "inline kernel functions cannot declare `batch`");
         }
 
-        if let Some(schedule) = self.schedule.take() {
-            self.add_error(schedule.function, "inline kernel functions cannot declare `schedule`");
-        }
-
         if signature.inputs.is_empty() {
             self.add_error(
                 &signature.ident,

@@ -315,10 +315,10 @@ fn one_buffer(kernel: &VerifiedKernel<'_>) -> Result<KernelSchedule, Box<dyn Err
 }
 ```
 
-On `square_samples`, use `#[kernel(schedule = one_buffer -> Result<KernelSchedule, Box<dyn Error>>)]`. Call
-`let (definition, schedule) = square_samples::scheduled(&samples.r#type())?;` to build the definition, verify it and
-obtain the schedule. For the three samples above, `schedule.maximum_scratch_bytes()` is `Some(12)`. The compiler can
-use less. Calling `square_samples(&samples)` still runs the portable kernel without choosing a schedule.
+Call `let (definition, schedule) = square_samples::definition(&samples.r#type())?.scheduled(one_buffer)?;` to build
+the definition, verify it and obtain the schedule. For the three samples above, `schedule.maximum_scratch_bytes()` is
+`Some(12)`. The compiler can use less. Calling `square_samples(&samples)` still runs the portable kernel without
+choosing a schedule.
 
 You can also use `let schedule = one_buffer(&definition.verify()?)?;` with an existing definition. The
 [attribute reference][kernel] explains how to use a backend's own schedule type and when to specialize the launch before

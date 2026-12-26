@@ -601,6 +601,55 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         self.body().entry_region_ref().validate_kernel_initialization(self.operation(), maximum_programs)?;
         Ok(VerifiedKernel { definition: self })
     }
+
+    /// [Verifies](Self::verify) this definition, calls `schedule` once with the verified kernel and returns the
+    /// definition together with the schedule that the function chose. The schedule type belongs to the compiler that
+    /// will receive it (e.g., a [`KernelSchedule`]), so any function over a [`VerifiedKernel`] can serve as `schedule`.
+    ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceRead, ReferenceWrite};
+    /// # use ryft_kernels::{
+    /// #     Grid, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelParameter,
+    /// #     KernelParameterAccess, KernelSchedule, VerifiedKernel,
+    /// # };
+    ///
+    /// // Budgets enough scratch for one copy of the first parameter.
+    /// fn one_buffer(kernel: &VerifiedKernel<'_>) -> Result<KernelSchedule, KernelInitializationError> {
+    ///     let samples = kernel.definition().operation().parameters()[0].referent_type();
+    ///     let bytes = samples.dimension(0).value().unwrap() * size_of::<f32>();
+    ///     Ok(KernelSchedule::new().with_maximum_scratch_bytes(bytes))
+    /// }
+    ///
+    /// let samples = ArrayType::new_static(DataType::F32, [3]);
+    /// let call = KernelCallOperation::new(
+    ///     Grid::empty(),
+    ///     vec![
+    ///         KernelParameter::whole_array(samples.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+    ///         KernelParameter::whole_array(samples, KernelParameterAccess::WriteOnly).unwrap(),
+    ///     ],
+    /// )
+    /// .unwrap();
+    /// let definition: KernelDefinition =
+    ///     KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+    ///
+    /// // The same function also accepts `&definition.verify()?` directly. This form keeps the pair together.
+    /// let (definition, schedule) = definition.scheduled(one_buffer).unwrap();
+    /// assert_eq!(schedule.maximum_scratch_bytes(), Some(12));
+    /// assert_eq!(definition.operation().parameters().len(), 2);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Propagates the errors of [`Self::verify`], converted to the error type of `schedule`, and the errors of
+    /// `schedule` itself.
+    #[inline]
+    pub fn scheduled<S, E: From<KernelInitializationError>>(
+        self,
+        schedule: impl FnOnce(&VerifiedKernel<'_, Extension>) -> Result<S, E>,
+    ) -> Result<(Self, S), E> {
+        let chosen = schedule(&self.verify()?)?;
+        Ok((self, chosen))
+    }
 }
 
 /// Immutable kernel borrow returned by [`KernelDefinition::verify`] or [`KernelDefinition::verify_with_limit`]. The

@@ -11,8 +11,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Added
 
 - Peer kernels now accept `extension = Family` to run the same typed operations on each device.
-- Added `#[kernel(schedule = path -> Result<S, E>)]` to build a definition and its schedule together with
-  `name::scheduled`. Ordinary calls still use the same portable kernel.
 - Rust helpers in `#[kernel]` can take qualified constants by value alongside staged inputs.
 - Added `left.scaled_dot(right, left_scales, right_scales)` in `#[kernel]` with the same optional accumulation type,
   `contracting`, and `batch` arguments as `dot`.
