@@ -56,7 +56,7 @@ use crate::differentiation::{
 use crate::interpretation::{InterpretableOperation, InterpretationDriver, MemberInterpretableOperation};
 use crate::macros::{check_count, impl_non_transposable_operation};
 use crate::operations::Capability;
-use crate::operations::arithmetic::{Abs, Add, Div, Mul, Rem, Sub};
+use crate::operations::arithmetic::{Abs, Add, Div, Mul, MulOperation, Rem, Sub};
 use crate::operations::assertions::Assert;
 use crate::operations::collectives::CollectiveAxes;
 use crate::operations::collectives::parallel_all_gather::ParallelAllGather;
@@ -133,6 +133,68 @@ impl<P: Parameter> BlockQuantizedValue<P> {
     pub fn with_global_scale(mut self, global_scale: P) -> Self {
         self.global_scale = Some(global_scale);
         self
+    }
+}
+
+impl<P: Parameter + Typed<Type = ArrayType>> BlockQuantizedValue<P> {
+    /// Returns the output type of [`ScaledDot::scaled_dot`] without staging the contraction. A [`BlockQuantizer`] can
+    /// use this type to preserve the placement of the portable product when substituting a specialized one. Both global
+    /// scales contribute to the placement, even when they have rank 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if the contraction or its global scaling has incompatible types or placements.
+    pub fn scaled_dot_output_type(
+        &self,
+        rhs: &Self,
+        dimensions: Option<&DotDimensionNumbers>,
+        accumulation_type: Option<DataType>,
+    ) -> Result<ArrayType, ProgramError> {
+        let output = validate_scaled_dot_inputs(self, rhs, dimensions, accumulation_type)?;
+        if self.global_scale.is_none() && rhs.global_scale.is_none() {
+            return Ok(output);
+        }
+
+        if output.static_shape().is_none() {
+            return Err(TypeError::invalid(format!(
+                "`{SCALED_DOT_OPERATION_NAME}` homogeneous global scaling requires a static output shape; \
+                 use array IR values for dynamic extents",
+            ))
+            .into());
+        }
+
+        let multiply = |lhs: &ArrayType, rhs: &ArrayType| {
+            let inputs = align_scaled_dot_types(vec![lhs.clone(), rhs.clone()])?;
+            Ok::<_, ProgramError>(MulOperation::<ArrayType>::new().infer_output_types(&inputs, &[])?.remove(0))
+        };
+
+        let data_type = output.data_type();
+        let grouped = [self, rhs]
+            .into_iter()
+            .any(|side| side.global_scale.as_ref().is_some_and(|scale| scale.r#type().rank() != 0));
+        if grouped {
+            let types = |side: &Self| BlockQuantizedValue {
+                elements: side.elements.r#type().into_owned(),
+                scales: side.scales.r#type().into_owned(),
+                global_scale: side.global_scale.as_ref().map(|scale| scale.r#type().into_owned()),
+            };
+
+            let dimensions = match dimensions {
+                Some(dimensions) => dimensions.clone(),
+                None => ScaledDotOperation::default_dimensions(self.elements.r#type().rank())?,
+            };
+
+            let result = apply_grouped_scales(&types(self), &types(rhs), &dimensions, output, multiply)?;
+            return Ok(result.with_data_type(data_type));
+        }
+
+        let scale = match (&self.global_scale, &rhs.global_scale) {
+            (Some(lhs), Some(rhs)) => multiply(&lhs.r#type(), &rhs.r#type())?,
+            (Some(scale), None) | (None, Some(scale)) => scale.r#type().into_owned(),
+            (None, None) => unreachable!(),
+        };
+
+        Ok(multiply(&output, &scale)?.with_data_type(data_type))
     }
 }
 
@@ -1778,8 +1840,8 @@ pub const SCALED_DOT_OPERATION_NAME: &str = "scaled_dot";
 /// Primitive representing a generalized block-scaled dot product operation. Its first two inputs are the left and
 /// right element arrays. The optional left and right scale arrays follow in that order, and [`Self::has_lhs_scale`]
 /// and [`Self::has_rhs_scale`] record which of them are present. Element and scale arrays may have any real numeric
-/// or Boolean element type, and all inputs must have the same rank and matching varying manual axes. Unreduced inputs
-/// are rejected.
+/// or Boolean element type. All inputs must have the same rank, reside in the same memory space and have matching
+/// varying manual axes. Their shardings must use the same mesh. Unreduced inputs are rejected.
 ///
 /// Each scale array has the same rank as its element array. Its non-contracting dimensions match the element array
 /// exactly, and the extent of every contracting element dimension is an integer multiple of at least two of the
@@ -1970,12 +2032,24 @@ impl Operation for ScaledDotOperation {
             )));
         }
 
-        // The contraction is a dot of the `bf16` dequantized element arrays, so the dot type inference rule validates
-        // the dimension numbers and placements and determines the output type.
+        // Expanding each scale over its block keeps the placement of the block dimension. A scale can supply the only
+        // mesh of its side, so infer the placement of the dequantized product before the contraction.
+        let dequantized = |elements: &ArrayType, scales: Option<&ArrayType>| {
+            let elements = elements.clone().with_data_type(DataType::BF16);
+            let Some(scales) = scales else { return Ok::<_, TypeError>(elements) };
+            if scales.sharding() == elements.sharding() && scales.memory() == elements.memory() {
+                return Ok(elements);
+            }
+
+            let expanded =
+                scales.clone().with_data_type(DataType::BF16).with_shape(elements.shape().clone()).with_layout(None);
+            Ok(MulOperation::<ArrayType>::new().infer_output_types(&[elements, expanded], &[])?.remove(0))
+        };
+
         let output_type = infer_dot_output_type(
             SCALED_DOT_OPERATION_NAME,
-            &lhs.clone().with_data_type(DataType::BF16),
-            &rhs.clone().with_data_type(DataType::BF16),
+            &dequantized(lhs, lhs_scale)?,
+            &dequantized(rhs, rhs_scale)?,
             &self.dimensions,
             DotPrecision::default(),
             Some(self.accumulation_type),
@@ -2322,71 +2396,7 @@ where
         }
 
         if grouped_global_scales {
-            let output_shape = output_type.static_shape().unwrap();
-            let batch_count = dimensions.lhs_batching_dimensions().len();
-            let lhs_rank = self.elements.r#type().rank();
-            let lhs_free_count = lhs_rank - batch_count - dimensions.lhs_contracting_dimensions().len();
-            let sides = [
-                (self, dimensions.lhs_batching_dimensions(), dimensions.lhs_contracting_dimensions(), batch_count),
-                (
-                    rhs,
-                    dimensions.rhs_batching_dimensions(),
-                    dimensions.rhs_contracting_dimensions(),
-                    batch_count + lhs_free_count,
-                ),
-            ];
-
-            for (side, batching_dimensions, contracting_dimensions, free_offset) in sides {
-                let Some(global_scale) = &side.global_scale else { continue };
-                let (global_scale, output_axes) = if global_scale.r#type().rank() == 0 {
-                    (global_scale.clone(), Vec::new())
-                } else {
-                    // The output lists batch axes first, then the left input's free axes and the right input's.
-                    // Move the singleton contracting axes to the end so the reshape can drop them.
-                    let shape = side.elements.r#type().static_shape().unwrap();
-                    let extents = shape.dimensions();
-                    let free_dimensions = (0..extents.len())
-                        .filter(|axis| !batching_dimensions.contains(axis) && !contracting_dimensions.contains(axis))
-                        .collect::<Vec<_>>();
-                    let grouped_shape = extents
-                        .iter()
-                        .enumerate()
-                        .map(|(axis, &extent)| {
-                            Dimension::Static(if contracting_dimensions.contains(&axis) { 1 } else { extent })
-                        })
-                        .collect::<Vec<_>>();
-                    let global_scale = global_scale.broadcast_to(Shape::new(grouped_shape))?;
-                    let permutation = batching_dimensions
-                        .iter()
-                        .chain(&free_dimensions)
-                        .chain(contracting_dimensions)
-                        .copied()
-                        .collect::<Vec<_>>();
-                    let global_scale = if permutation.iter().enumerate().all(|(index, &axis)| index == axis) {
-                        global_scale
-                    } else {
-                        global_scale.transpose(permutation)?
-                    };
-                    let kept_shape = batching_dimensions
-                        .iter()
-                        .chain(&free_dimensions)
-                        .map(|&axis| Dimension::Static(extents[axis]))
-                        .collect::<Vec<_>>();
-                    let output_axes = (0..batching_dimensions.len())
-                        .chain(free_offset..free_offset + free_dimensions.len())
-                        .collect::<Vec<_>>();
-                    (global_scale.reshape(Shape::new(kept_shape))?, output_axes)
-                };
-
-                let mut expanded_type = global_scale.r#type().into_owned();
-                for (axis, &extent) in output_shape.dimensions().iter().enumerate() {
-                    if !output_axes.contains(&axis) {
-                        expanded_type = expanded_type.with_inserted_dimension(axis, Dimension::Static(extent))?;
-                    }
-                }
-
-                output = output.mul(&global_scale.broadcast(expanded_type, &output_axes)?)?;
-            }
+            output = apply_grouped_scales(self, rhs, &dimensions, output, Mul::mul)?;
         }
 
         output.convert_element_type(output_type.data_type())
@@ -2547,6 +2557,111 @@ where
     }
 }
 
+/// Models the variation transitions of the value capabilities on descriptors only. The capabilities still stage the
+/// transitions themselves so their transposes sum the corresponding cotangents across devices.
+fn align_scaled_dot_types(input_types: Vec<ArrayType>) -> Result<Vec<ArrayType>, ProgramError> {
+    vary_over_missing_manual_axes(
+        input_types.clone(),
+        &input_types,
+        &manual_variation_axes(&input_types),
+        |input, axis, mesh| {
+            let input = match input.sharding() {
+                Some(sharding) if sharding.mesh() != mesh => {
+                    return Err(TypeError::invalid(format!(
+                        "`{SCALED_DOT_OPERATION_NAME}` input mesh does not match the mesh of manual axis `{axis}`",
+                    ))
+                    .into());
+                }
+                Some(_) => input,
+                None => {
+                    let rank = input.rank();
+                    input.with_sharding(Sharding::replicated(mesh.clone(), rank)).map_err(TypeError::from)?
+                }
+            };
+            Ok(ParallelVaryOperation::new(axis.to_string()).infer_output_types(&[input], &[])?.remove(0))
+        },
+    )
+}
+
+/// Multiplies a contraction by each grouped global scale along its own batching and free dimensions. Use the same
+/// dimension mapping to infer the result placement of a specialized contraction and to stage the portable one.
+fn apply_grouped_scales<V: Value<Type = ArrayType> + Broadcast + Reshape + Transpose>(
+    lhs: &BlockQuantizedValue<V>,
+    rhs: &BlockQuantizedValue<V>,
+    dimensions: &DotDimensionNumbers,
+    mut output: V,
+    multiply: impl Fn(&V, &V) -> Result<V, ProgramError>,
+) -> Result<V, ProgramError> {
+    let output_type = output.r#type().into_owned();
+    let output_shape = output_type.static_shape().unwrap();
+    let batch_count = dimensions.lhs_batching_dimensions().len();
+    let lhs_rank = lhs.elements.r#type().rank();
+    let lhs_free_count = lhs_rank - batch_count - dimensions.lhs_contracting_dimensions().len();
+    let sides = [
+        (lhs, dimensions.lhs_batching_dimensions(), dimensions.lhs_contracting_dimensions(), batch_count),
+        (
+            rhs,
+            dimensions.rhs_batching_dimensions(),
+            dimensions.rhs_contracting_dimensions(),
+            batch_count + lhs_free_count,
+        ),
+    ];
+
+    for (side, batching_dimensions, contracting_dimensions, free_offset) in sides {
+        let Some(global_scale) = &side.global_scale else { continue };
+        let (global_scale, output_axes) = if global_scale.r#type().rank() == 0 {
+            (global_scale.clone(), Vec::new())
+        } else {
+            // The output lists batch axes first, then the left input's free axes and the right input's.
+            // Move the singleton contracting axes to the end so the reshape can drop them.
+            let shape = side.elements.r#type().static_shape().unwrap();
+            let extents = shape.dimensions();
+            let free_dimensions = (0..extents.len())
+                .filter(|axis| !batching_dimensions.contains(axis) && !contracting_dimensions.contains(axis))
+                .collect::<Vec<_>>();
+            let grouped_shape = extents
+                .iter()
+                .enumerate()
+                .map(|(axis, &extent)| {
+                    Dimension::Static(if contracting_dimensions.contains(&axis) { 1 } else { extent })
+                })
+                .collect::<Vec<_>>();
+            let global_scale = global_scale.broadcast_to(Shape::new(grouped_shape))?;
+            let permutation = batching_dimensions
+                .iter()
+                .chain(&free_dimensions)
+                .chain(contracting_dimensions)
+                .copied()
+                .collect::<Vec<_>>();
+            let global_scale = if permutation.iter().enumerate().all(|(index, &axis)| index == axis) {
+                global_scale
+            } else {
+                global_scale.transpose(permutation)?
+            };
+            let kept_shape = batching_dimensions
+                .iter()
+                .chain(&free_dimensions)
+                .map(|&axis| Dimension::Static(extents[axis]))
+                .collect::<Vec<_>>();
+            let output_axes = (0..batching_dimensions.len())
+                .chain(free_offset..free_offset + free_dimensions.len())
+                .collect::<Vec<_>>();
+            (global_scale.reshape(Shape::new(kept_shape))?, output_axes)
+        };
+
+        let mut expanded_type = global_scale.r#type().into_owned();
+        for (axis, &extent) in output_shape.dimensions().iter().enumerate() {
+            if !output_axes.contains(&axis) {
+                expanded_type = expanded_type.with_inserted_dimension(axis, Dimension::Static(extent))?;
+            }
+        }
+
+        output = multiply(&output, &global_scale.broadcast(expanded_type, &output_axes)?)?;
+    }
+
+    Ok(output)
+}
+
 /// Validates both representations and infers the contraction output before any operations are staged.
 fn validate_scaled_dot_inputs<P>(
     lhs: &BlockQuantizedValue<P>,
@@ -2582,30 +2697,7 @@ where
         }
     }
 
-    // Model the raw capability's variation alignment on descriptors only. The actual value transitions are
-    // still staged by that capability, preserving their transpose and cross-device cotangent sums.
-    let input_types = vary_over_missing_manual_axes(
-        input_types.clone(),
-        &input_types,
-        &manual_variation_axes(&input_types),
-        |input, axis, mesh| {
-            let input = match input.sharding() {
-                Some(sharding) if sharding.mesh() != mesh => {
-                    return Err(TypeError::invalid(format!(
-                        "`{SCALED_DOT_OPERATION_NAME}` input mesh does not match the mesh of manual axis `{axis}`",
-                    ))
-                    .into());
-                }
-                Some(_) => input,
-                None => {
-                    let rank = input.rank();
-                    input.with_sharding(Sharding::replicated(mesh.clone(), rank)).map_err(TypeError::from)?
-                }
-            };
-            Ok(ParallelVaryOperation::new(axis.to_string()).infer_output_types(&[input], &[])?.remove(0))
-        },
-    )?;
-
+    let input_types = align_scaled_dot_types(input_types)?;
     let dimensions = match dimensions {
         Some(dimensions) => dimensions.clone(),
         None => ScaledDotOperation::default_dimensions(input_types[0].rank())?,
@@ -3040,7 +3132,9 @@ impl BlockScaledDotConfiguration {
     }
 
     /// Pairs this configuration with a [`BlockQuantizer`] for the domain's tracer type `V`. The forward and backward
-    /// rules share the quantizer, which can specialize both input preparation and contraction.
+    /// rules share the quantizer, which can specialize input preparation and contraction. This choice can change
+    /// rounding and random draws. Keep the quantizer and its numerical recipe with the configuration and random
+    /// state when resuming training from a checkpoint. Refer to [`BlockQuantizer`] for the fallback contract.
     #[inline]
     pub fn with_quantizer<V: Parameter>(self, quantizer: impl 'static + BlockQuantizer<V>) -> BlockScaledDotOptions<V> {
         BlockScaledDotOptions { configuration: self, quantizer: Some(Arc::new(quantizer)) }
@@ -3313,16 +3407,87 @@ impl BlockScaledDotConfiguration {
     }
 }
 
-/// A specialization of [`BlockQuantize`] for the normalized inputs of a [`BlockScaledDot`].
+/// The global scale of one input to a [`BlockQuantizer`]. The caller retains the scale for dequantization. An encoder
+/// that needs the maximum magnitude can read it directly for a current scale. Multiplying the rounded scale by the
+/// largest representable magnitude can change that maximum, especially for an all-zero input.
+#[derive(Debug, PartialEq)]
+pub enum BlockGlobalScale<'o, V> {
+    /// A scalar or grouped scale supplied by the caller.
+    Provided(&'o V),
+
+    /// A rank-0 scale computed by [`BlockScaleFormat::current_scale`] from the maximum magnitude over the input,
+    /// including all shards when the right-hand side input is gathered.
+    Current { scale: &'o V, maximum: &'o V },
+}
+
+impl<'o, V> BlockGlobalScale<'o, V> {
+    /// Returns the scale that the contraction applies.
+    pub fn scale(&self) -> &'o V {
+        match self {
+            Self::Provided(scale) | Self::Current { scale, .. } => scale,
+        }
+    }
+
+    /// Returns the measured maximum magnitude, or [`None`] for a caller-supplied scale.
+    pub fn maximum(&self) -> Option<&'o V> {
+        match self {
+            Self::Provided(_) => None,
+            Self::Current { maximum, .. } => Some(maximum),
+        }
+    }
+}
+
+// Only the references are copied. Deriving these implementations would require the values themselves to be copyable.
+impl<V> Copy for BlockGlobalScale<'_, V> {}
+
+impl<V> Clone for BlockGlobalScale<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// A numerical recipe for the normalized inputs and contractions of a [`BlockScaledDot`]. Use
+/// [`BlockScaledDotConfiguration::with_quantizer`] to select one for the forward and backward rules. Inputs with
+/// [`BlockScaleRule::Nvfp4`] compute their own global scales and bypass the preparation and quantization functions.
+/// The contraction can still use [`Self::scaled_dot`].
+///
+/// The portable recipe rounds stochastically with successive [`RandomState::random_uniform`] draws. A specialized
+/// recipe can instead share random bits between orientations or use a different generator. For example, the native CUDA
+/// recipe shares bits and the Transformer Engine recipe uses Philox. The same state must replay the same draws within a
+/// recipe. Return `Ok(None)` only where the documented fallback implements the selected recipe. Return an error if
+/// falling back would change its arithmetic or random draws.
 pub trait BlockQuantizer<V: Parameter>: Send + Sync {
-    /// Quantizes `input` in `[batch, rows, columns]` order with `format` along `block_axes`. The global scale has the
-    /// same meaning as in [`BlockQuantize::block_quantize_with_options`]. For stochastic rounding, use the samples of
-    /// [`RandomState::random_uniform`] starting at `state` with the input shape and data type. The caller advances the
-    /// state for subsequent draws.
+    /// Returns whether the quantizer can widen a normalized `bf16` input to `f32` while packing it. This permits
+    /// reading the original matrix directly without allocating a second matrix at computation precision. Both
+    /// [`Self::prepare_rhs`] and [`Self::quantize`] must accept the original type. Declining the latter still
+    /// runs portable quantization at computation precision.
+    fn supports_bf16_input(&self, format: BlockScaleFormat) -> bool {
+        let _ = format;
+        false
+    }
+
+    /// Rounds the right-hand side input before computing its maximum and quantizing it in either orientation. The
+    /// input has shape `[batch, rows, columns]` at computation precision, unless [`Self::supports_bf16_input`] permits
+    /// keeping it in `bf16`. For a gathered input, each device rounds its local rows before sharing the maximum. The
+    /// default preserves the input. A provided scale is unchanged.
     ///
-    /// Return the quantized elements and block scales, preserving the portable rounding and placement, or `Ok(None)`
-    /// to use the portable implementation. The caller retains the global scale. Formats that compute their own global
-    /// scales inside [`BlockQuantize`] always use the portable implementation.
+    /// The result must have the same type, including placement. Rounding leaves the straight-through derivative and the
+    /// input cotangent type unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if the recipe cannot prepare this input.
+    fn prepare_rhs(&self, input: V, format: BlockScaleFormat) -> Result<V, ProgramError> {
+        let _ = format;
+        Ok(input)
+    }
+
+    /// Quantizes `input` in `[batch, rows, columns]` order with `format` along `block_axes`. The global scale has the
+    /// same meaning as in [`BlockQuantize::block_quantize_with_options`]. For stochastic rounding, `state` marks the
+    /// start of the draw. The caller advances it by the portable draw size for subsequent calls.
+    ///
+    /// Return the elements and block scales with their original placement, or `Ok(None)` for portable quantization.
+    /// Randomness may affect the elements, but the block scales depend only on the input and its global scale.
     ///
     /// # Errors
     ///
@@ -3332,14 +3497,18 @@ pub trait BlockQuantizer<V: Parameter>: Send + Sync {
         input: &V,
         format: BlockScaleFormat,
         block_axes: &[usize],
-        global_scale: Option<&V>,
+        global_scale: Option<BlockGlobalScale<'_, V>>,
         state: Option<&RandomState<V>>,
-    ) -> Result<Option<(V, V)>, ProgramError>;
+    ) -> Result<Option<(V, V)>, ProgramError> {
+        let _ = (input, format, block_axes, global_scale, state);
+        Ok(None)
+    }
 
     /// Quantizes a normalized input and its [Hadamard transform](BlockScaledDotConfiguration::apply_hadamard_transform)
-    /// together. Both use `f32` arithmetic, independent current global scales and blocks on the last dimension. The
-    /// second output is transposed to `[batch, columns, rows]` after transforming along the rows. Stochastic rounding
-    /// uses two successive `f32` draws in the original layout, starting at `state`.
+    /// together. Each uses its own current global scale and blocks on the last dimension. The second output is
+    /// transposed to `[batch, columns, rows]` after transforming along the rows. With nearest rounding, the first
+    /// output must agree with [`Self::quantize`] for the same input. For stochastic rounding the portable recipe uses
+    /// `f32` arithmetic and two successive `f32` draws in the original layout, starting at `state`.
     ///
     /// # Errors
     ///
@@ -3364,14 +3533,15 @@ pub trait BlockQuantizer<V: Parameter>: Send + Sync {
         &self,
         input: &V,
         format: BlockScaleFormat,
-        global_scale: &V,
+        global_scale: BlockGlobalScale<'_, V>,
     ) -> Result<Option<(V, V, V)>, ProgramError> {
         let _ = (input, format, global_scale);
         Ok(None)
     }
 
-    /// Contracts two quantized normalized inputs like [`ScaledDot::scaled_dot`], including their global scales. The
-    /// product accumulates at `accumulation_type`, and the result has the shape of that contraction and `data_type`.
+    /// Contracts two quantized normalized inputs like [`ScaledDot::scaled_dot`], including their global scales.
+    /// The product accumulates at `accumulation_type`. Return the result with the shape and placement inferred by
+    /// [`BlockQuantizedValue::scaled_dot_output_type`] and the requested final `data_type`.
     ///
     /// # Errors
     ///
@@ -3519,8 +3689,11 @@ where
     /// state must be present exactly when stochastic gradient rounding is enabled and must have a generator state type.
     /// Refer to [`RandomAlgorithm::from_state_type`] for more information.
     ///
-    /// Note that this function is differentiable only with respect to `lhs` and `rhs`. The global scales and random
-    /// state receive structural zero cotangents.
+    /// This function is differentiable only with respect to `lhs` and `rhs`. The global scales and random state receive
+    /// structural zero cotangents. Before calling the composite, all inputs align over the union of their varying
+    /// manual axes, including those of the random state. This lets reverse mode sum the contributions of distinct
+    /// stochastic draws to a shared input. A quantizer sees the aligned inputs. The samples themselves affect only
+    /// the rounded elements and leave the measured maxima and block scales unchanged.
     ///
     /// # Parameters
     ///
@@ -3909,10 +4082,11 @@ where
 /// `[M, K]` and local `[N, K]` inputs, the output has shape `[M, P * N]` on every participant, where `P` is the product
 /// of the axis sizes. Both inputs must be real floating-point matrices.
 ///
-/// Each participant rounds its shard to `rhs_data_type` (`bf16`, `f16`, `f32`, or `f64`) before computing the maximum
-/// magnitude across all participants. It then quantizes complete 16×16 tiles and gathers only their packed elements and
-/// scales. The input gradient reuses these tiles. The weight gradient rounds to `rhs_data_type` before the sum-scatter,
-/// which accumulates at the original right input's cotangent type.
+/// Each participant rounds its shard to `rhs_data_type` (`bf16`, `f16`, `f32`, or `f64`) and applies any rounding
+/// selected by [`BlockQuantizer::prepare_rhs`] before computing the maximum magnitude across all participants. It then
+/// quantizes complete 16×16 tiles and gathers only their packed elements and scales. The input gradient reuses these
+/// tiles. The weight gradient rounds to `rhs_data_type` before the sum-scatter, which accumulates at the original
+/// right-hand side input's cotangent type.
 ///
 /// # Errors
 ///
@@ -4020,8 +4194,8 @@ where
             return Ok((output, residuals));
         }
 
-        let normalized = rules.normalize(&lhs, &rules.lhs_permutation, rules.lhs_canonical_shape)?;
         let format = forward_options.configuration.lhs_format;
+        let normalized = rules.normalize(&lhs, format, &rules.lhs_permutation, rules.lhs_canonical_shape)?;
         let lhs_quantized = rules.quantize(&normalized, format, [2], rules.global_scale(format, None)?, None)?;
         let output = rules.contract_inputs(&lhs_quantized, &rhs)?;
 
@@ -4384,13 +4558,61 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
         Ok(())
     }
 
-    /// Returns `value` converted to the computation type and normalized to the rank-3 `[batch, free, contracting]`
-    /// layout through `permutation`.
-    fn normalize(&self, value: &V, permutation: &[usize], shape: [usize; 3]) -> Result<V, ProgramError>
+    /// Preserves a `bf16` matrix when its only consumer packs it directly. Global maxima, Hadamard transforms and
+    /// unquantized gradient products still require the full computation precision.
+    fn quantization_input_type(&self, value: &V, format: BlockScaleFormat) -> DataType {
+        if self.computation_type == DataType::F32
+            && value.r#type().data_type() == DataType::BF16
+            && !format.has_global_scale()
+            && self.configuration.quantized_backward()
+            && !self.configuration.hadamard_transform
+            && self.quantizer.is_some_and(|quantizer| quantizer.supports_bf16_input(format))
+        {
+            DataType::BF16
+        } else {
+            self.computation_type
+        }
+    }
+
+    /// Returns `value` in the rank-3 `[batch, free, contracting]` layout through `permutation`.
+    fn normalize(
+        &self,
+        value: &V,
+        format: BlockScaleFormat,
+        permutation: &[usize],
+        shape: [usize; 3],
+    ) -> Result<V, ProgramError>
     where
         V: ConvertElementType + Reshape + Transpose,
     {
-        Self::normalize_layout(&value.convert_element_type(self.computation_type)?, permutation, shape)
+        let data_type = self.quantization_input_type(value, format);
+        Self::normalize_layout(&value.convert_element_type(data_type)?, permutation, shape)
+    }
+
+    /// Applies the weight precision of the recipe to the normalized input. Taking the maximum afterwards makes the
+    /// global scale describe the same values as the tile scales, including when the maximum is shared across devices.
+    fn normalize_rhs(&self, rhs: &V) -> Result<V, ProgramError>
+    where
+        V: ConvertElementType + Reshape + Transpose,
+    {
+        let format = self.configuration.rhs_format;
+        let rhs = self.normalize(rhs, format, &self.rhs_permutation, self.rhs_canonical_shape)?;
+        let Some(quantizer) = self.quantizer.filter(|_| format.scale_rule.nvfp4_global_scaling().is_none()) else {
+            return Ok(rhs);
+        };
+
+        let expected = rhs.r#type().into_owned();
+        let prepared = quantizer.prepare_rhs(rhs, format)?;
+        if prepared.r#type().as_ref() != &expected {
+            return Err(TypeError::invalid(format!(
+                "block quantizer must preserve the right-hand side input type `{}` but returned `{}`",
+                expected,
+                prepared.r#type(),
+            ))
+            .into());
+        }
+
+        Ok(prepared)
     }
 
     /// Groups the dimensions without widening the input before a specialized quantizer reads it.
@@ -4473,8 +4695,8 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
     {
         let configuration = self.configuration;
         let (lhs_global_scale, rhs_global_scale) = self.normalize_global_scales(lhs_global_scale, rhs_global_scale)?;
-        let lhs = self.normalize(lhs, &self.lhs_permutation, self.lhs_canonical_shape)?;
-        let rhs = self.normalize(rhs, &self.rhs_permutation, self.rhs_canonical_shape)?;
+        let lhs = self.normalize(lhs, configuration.lhs_format, &self.lhs_permutation, self.lhs_canonical_shape)?;
+        let rhs = self.normalize_rhs(rhs)?;
         let lhs_global_scale = self.global_scale(configuration.lhs_format, lhs_global_scale.as_ref())?;
         let rhs_global_scale = self.global_scale(configuration.rhs_format, rhs_global_scale.as_ref())?;
         let lhs = self.quantize(&lhs, configuration.lhs_format, [2], lhs_global_scale, None)?;
@@ -4541,11 +4763,14 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
         V: Abs + Broadcast + BlockQuantize + Clamp + ConvertElementType + Div + Mul + Reduce + Reshape + Transpose,
         V::Domain: Fill<f64, V>,
     {
-        let rhs = self.normalize(rhs, &self.rhs_permutation, self.rhs_canonical_shape)?;
+        let rhs = self.normalize_rhs(rhs)?;
         let format = self.configuration.rhs_format;
-        let scale = format.current_scale(&rhs.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?)?;
+        let maximum = rhs.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?;
+        let scale = format.current_scale(&maximum)?;
+        let global_scale = BlockGlobalScale::Current { scale: &scale, maximum: &maximum };
         if let Some(quantizer) = self.quantizer
-            && let Some((elements, scales, transposed)) = quantizer.quantize_with_transpose(&rhs, format, &scale)?
+            && let Some((elements, scales, transposed)) =
+                quantizer.quantize_with_transpose(&rhs, format, global_scale)?
         {
             format.validate_quantized_types(&rhs.r#type(), &[1, 2], &elements.r#type(), &scales.r#type())?;
             let transposed_type = rhs.r#type().transpose([0, 2, 1])?;
@@ -4562,7 +4787,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
             ));
         }
 
-        let rhs = self.quantize(&rhs, format, [1, 2], GlobalScale::Provided(scale), None)?;
+        let rhs = self.quantize_with_scale(&rhs, format, &[1, 2], Some(global_scale), None)?;
         let transposed = Self::transpose_tiles(&rhs)?;
 
         Ok((rhs, transposed))
@@ -4683,7 +4908,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
 
             let original_lhs = |lhs: &V, global_scale: Option<&V>| {
                 quantize_lhs(
-                    self.normalize(lhs, &self.lhs_permutation, self.lhs_canonical_shape)?,
+                    self.normalize(lhs, configuration.lhs_format, &self.lhs_permutation, self.lhs_canonical_shape)?,
                     configuration.lhs_format,
                     self.global_scale(configuration.lhs_format, global_scale)?,
                     None,
@@ -4692,7 +4917,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
 
             let (lhs_along_m, rhs_along_n) = match inputs {
                 BlockScaledDotBackwardInputs::Inputs { lhs, rhs, lhs_global_scale, rhs_global_scale } => {
-                    let rhs = self.normalize(rhs, &self.rhs_permutation, self.rhs_canonical_shape)?;
+                    let rhs = self.normalize_rhs(rhs)?;
                     let global_scale = self.global_scale(configuration.rhs_format, rhs_global_scale)?;
                     let rhs = self.quantize(&rhs, configuration.rhs_format, [1], global_scale, None)?;
                     (original_lhs(lhs, lhs_global_scale)?, rhs)
@@ -4729,7 +4954,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
             let [seed_along_n, seed_along_m] = if let Some(pair) = pair {
                 pair
             } else {
-                let seed = normalize_seed(self.computation_type)?;
+                let seed = normalize_seed(self.quantization_input_type(seed, gradient_format))?;
                 let along_n =
                     self.quantize(&seed, gradient_format, [2], gradient_global_scale.clone(), noise.as_ref())?;
                 let seed = if configuration.hadamard_transform {
@@ -4759,7 +4984,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
                 data_type,
             )? {
                 Some(cotangent) => Ok::<_, ProgramError>(cotangent),
-                None => self.contract(seed, input, dimensions, self.computation_type),
+                None => seed.scaled_dot(input, Some(dimensions), Some(self.computation_type)),
             };
 
             let lhs_cotangent = contract(&seed_along_n, &rhs_along_n, &lhs_dimensions, self.lhs_cotangent_type)?;
@@ -4772,8 +4997,9 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
                     let seed = normalize_seed(self.computation_type)?;
                     let (lhs_global_scale, rhs_global_scale) =
                         self.normalize_global_scales(lhs_global_scale, rhs_global_scale)?;
-                    let lhs = self.normalize(lhs, &self.lhs_permutation, self.lhs_canonical_shape)?;
-                    let rhs = self.normalize(rhs, &self.rhs_permutation, self.rhs_canonical_shape)?;
+                    let lhs =
+                        self.normalize(lhs, configuration.lhs_format, &self.lhs_permutation, self.lhs_canonical_shape)?;
+                    let rhs = self.normalize_rhs(rhs)?;
                     let lhs_global_scale = self.global_scale(configuration.lhs_format, lhs_global_scale.as_ref())?;
                     let rhs_global_scale = self.global_scale(configuration.rhs_format, rhs_global_scale.as_ref())?;
                     let lhs_cotangent = seed.dot(&rhs, &lhs_dimensions)?;
@@ -4926,37 +5152,55 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
         rounding: Option<&(RandomState<V>, V)>,
     ) -> Result<BlockQuantizedValue<V>, ProgramError>
     where
-        V: Abs + Broadcast + BlockQuantize + Clamp + Div + Mul + Reduce + Reshape,
+        V: Abs + Broadcast + BlockQuantize + Clamp + ConvertElementType + Div + Mul + Reduce + Reshape,
         V::Domain: Fill<f64, V>,
     {
         // `BlockScaleRule::Nvfp4` computes its own global scales. Groups can use a supplied maximum.
-        let global_scale = match global_scale {
+        let (scale, maximum);
+        let global_scale = match &global_scale {
             GlobalScale::None => None,
-            GlobalScale::Provided(global_scale) => Some(global_scale),
+            GlobalScale::Provided(scale) => Some(BlockGlobalScale::Provided(scale)),
             GlobalScale::Current if format.scale_rule.nvfp4_global_scaling().is_some() => None,
             GlobalScale::Current => {
-                let max_abs = value.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?;
-                Some(format.current_scale(&max_abs)?)
+                maximum = value.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?;
+                scale = format.current_scale(&maximum)?;
+                Some(BlockGlobalScale::Current { scale: &scale, maximum: &maximum })
             }
         };
 
-        let axes = block_axes.as_ref();
+        self.quantize_with_scale(value, format, block_axes.as_ref(), global_scale, rounding)
+    }
+
+    /// Packs a normalized input using an already resolved scale. A specialized encoder can read the original maximum
+    /// even when another device supplied it or the attempt to pack both orientations together declined.
+    fn quantize_with_scale(
+        &self,
+        value: &V,
+        format: BlockScaleFormat,
+        axes: &[usize],
+        global_scale: Option<BlockGlobalScale<'_, V>>,
+        rounding: Option<&(RandomState<V>, V)>,
+    ) -> Result<BlockQuantizedValue<V>, ProgramError>
+    where
+        V: BlockQuantize + ConvertElementType,
+    {
+        let scale = global_scale.as_ref().map(BlockGlobalScale::scale);
         if let Some(quantizer) = self.quantizer
             && format.scale_rule.nvfp4_global_scaling().is_none()
             && let Some((elements, scales)) =
-                quantizer.quantize(value, format, axes, global_scale.as_ref(), rounding.map(|(state, _)| state))?
+                quantizer.quantize(value, format, axes, global_scale, rounding.map(|(state, _)| state))?
         {
             format.validate_quantized_types(&value.r#type(), axes, &elements.r#type(), &scales.r#type())?;
-            return Ok(BlockQuantizedValue { elements, scales, global_scale });
+            return Ok(BlockQuantizedValue { elements, scales, global_scale: scale.cloned() });
         }
 
-        value.block_quantize_with_options(
+        value.convert_element_type(self.computation_type)?.block_quantize_with_options(
             format.block_size,
             format.element_type,
             format.scale_type,
             format.scale_rule,
             axes,
-            global_scale.as_ref(),
+            scale,
             rounding.map(|(_, samples)| samples),
         )
     }
@@ -4975,21 +5219,22 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
             + ParallelAllGather
             + ParallelReduce
             + Reduce
-            + Reshape,
+            + Reshape
+            + Transpose,
         V::Domain: Fill<f64, V>,
     {
         let [_, rows, columns] = self.rhs_canonical_shape;
         let format = self.configuration.rhs_format;
-        let local = rhs.convert_element_type(self.computation_type)?;
-        let mut maximum = local.abs()?.reduce(&[0, 1], ReductionKind::Max)?;
+        let local = self.normalize_rhs(rhs)?;
+        let mut maximum = local.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?;
         for name in axes.names() {
             maximum = maximum.parallel_reduce(ReductionKind::Max, name)?;
         }
         let scale = format.current_scale(&maximum)?;
 
-        // Use the same normalized axes and encoder as a full right input. Only the row count changes.
-        let local = local.reshape([1, rows, columns])?;
-        let mut tiled = self.quantize(&local, format, [1, 2], GlobalScale::Provided(scale), None)?;
+        // The device that owns the largest magnitude sets the scale of every shard.
+        let global_scale = BlockGlobalScale::Current { scale: &scale, maximum: &maximum };
+        let mut tiled = self.quantize_with_scale(&local, format, &[1, 2], Some(global_scale), None)?;
 
         // Gather pairs of FP4 elements as bytes so the collective needs no sub-byte data type.
         let bytes = tiled
@@ -5066,7 +5311,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
     }
 
     /// Contracts two quantized inputs with [`BlockQuantizer::scaled_dot`], if the quantizer specializes this
-    /// contraction, and checks that the result has `data_type` and the shape of [`ScaledDot::scaled_dot`]'s result.
+    /// contraction, and validates the result against the portable contraction followed by the requested conversion.
     fn specialized_dot(
         &self,
         lhs: &BlockQuantizedValue<V>,
@@ -5079,16 +5324,13 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
         let Some(output) = quantizer.scaled_dot(lhs, rhs, dimensions, accumulation_type, data_type)? else {
             return Ok(None);
         };
-        let expected = validate_scaled_dot_inputs(lhs, rhs, Some(dimensions), Some(accumulation_type))?;
+        let expected = lhs
+            .scaled_dot_output_type(rhs, Some(dimensions), Some(accumulation_type))?
+            .with_data_type(data_type);
         let output_type = output.r#type();
-        if output_type.data_type() != data_type || output_type.shape() != expected.shape() {
+        if output_type.as_ref() != &expected {
             return Err(TypeError::invalid(format!(
-                "`{}` specialized contraction must have data type `{}` and shape {} but got `{}` and {}",
-                BLOCK_SCALED_DOT_NAME,
-                data_type,
-                expected.shape(),
-                output_type.data_type(),
-                output_type.shape(),
+                "`{BLOCK_SCALED_DOT_NAME}` specialized contraction must have type `{expected}` but got `{output_type}`",
             ))
             .into());
         }
@@ -5195,7 +5437,7 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, DimensionBounds, DimensionValue, DimensionVariable,
-        LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension,
+        Layout, LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension, TiledLayout,
     };
     use crate::axes::{AxisError, NamedAxis};
     use crate::batching::batch;
@@ -5284,6 +5526,40 @@ mod tests {
         assert_eq!(
             value.with_global_scale(Array::scalar(5.0f32).unwrap()).with_global_scale(replacement.clone()),
             BlockQuantizedValue { elements, scales, global_scale: Some(replacement) },
+        );
+    }
+
+    #[test]
+    fn test_block_quantized_value_scaled_dot_output_type() {
+        let lhs = BlockQuantizedValue::new(
+            ArrayType::new_static(DataType::F4E2M1FN, [4, 16]),
+            ArrayType::new_static(DataType::F8E4M3FN, [4, 1]),
+        );
+        let rhs = BlockQuantizedValue::new(
+            ArrayType::new_static(DataType::F4E2M1FN, [16, 8]),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 8]),
+        );
+        let expected = ArrayType::new_static(DataType::F32, [4, 8]);
+        assert_eq!(lhs.scaled_dot_output_type(&rhs, None, None), Ok(expected.clone()));
+
+        // The global scale alone can make the result vary. Multiplication uses the wider scale precision, and the final
+        // conversion back to the accumulation type preserves that variation.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let varying = Sharding::replicated(mesh.clone(), 0).with_varying_manual_axes(["x"]).unwrap();
+        let lhs = lhs.with_global_scale(ArrayType::scalar(DataType::F64).with_sharding(varying).unwrap());
+        let rhs = rhs.with_global_scale(ArrayType::scalar(DataType::F32));
+        let placement = Sharding::replicated(mesh.clone(), 2).with_varying_manual_axes(["x"]).unwrap();
+        let expected = expected.with_sharding(placement).unwrap();
+        assert_eq!(lhs.scaled_dot_output_type(&rhs, None, None), Ok(expected.clone()));
+
+        // Each group on the right scales a column of the output.
+        let rhs = rhs.with_global_scale(
+            ArrayType::new_static(DataType::F32, [1, 8]).with_sharding(Sharding::replicated(mesh, 2)).unwrap(),
+        );
+        let dimensions = DotDimensionNumbers::matmul();
+        assert_eq!(
+            lhs.scaled_dot_output_type(&rhs, Some(&dimensions), Some(DataType::BF16)),
+            Ok(expected.with_data_type(DataType::BF16)),
         );
     }
 
@@ -9104,6 +9380,30 @@ mod tests {
     }
 
     #[test]
+    fn test_scaled_dot_type_inference_scale_placement() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let other = LogicalMesh::new(vec![MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let lhs = ArrayType::new_static(DataType::F32, [2, 4]);
+        let rhs = ArrayType::new_static(DataType::F32, [4, 2]);
+        let scale = ArrayType::new_static(DataType::F32, [2, 2]).with_sharding(Sharding::replicated(mesh, 2)).unwrap();
+
+        // Even an invariant scale can place the whole product on a mesh. The other input must use the same one.
+        check_operation_type_inference!(
+            operation = ScaledDotOperation::new(DotDimensionNumbers::matmul(), DataType::F32, true, false),
+            cases = [
+                {
+                    input_types = [lhs.clone(), rhs.clone(), scale.clone()],
+                    output_types = [scale.clone()],
+                },
+                {
+                    input_types = [lhs, rhs.with_sharding(Sharding::replicated(other, 2)).unwrap(), scale],
+                    error = format!("`{SCALED_DOT_OPERATION_NAME}` input shardings must use the same mesh"),
+                },
+            ],
+        );
+    }
+
+    #[test]
     fn test_scaled_dot_type_inference_manual_variation() {
         // Inside a manual region, all inputs must vary over the same manual axes, and the output varies over them too.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
@@ -10219,6 +10519,23 @@ mod tests {
                 .with_hadamard_transform(true)
                 .with_tiled_rhs_scales(true),
         );
+    }
+
+    #[test]
+    fn test_block_global_scale_scale() {
+        let maximum = Array::scalar(0.0f32).unwrap();
+        let scale = BlockScaleFormat::nvfp4().current_scale(&maximum).unwrap();
+        assert_eq!(scale, Array::scalar(f32::MIN_POSITIVE).unwrap());
+        assert_eq!(BlockGlobalScale::Provided(&scale).scale(), &scale);
+        assert_eq!(BlockGlobalScale::Current { scale: &scale, maximum: &maximum }.scale(), &scale);
+    }
+
+    #[test]
+    fn test_block_global_scale_maximum() {
+        let maximum = Array::scalar(0.0f32).unwrap();
+        let scale = BlockScaleFormat::nvfp4().current_scale(&maximum).unwrap();
+        assert_eq!(BlockGlobalScale::Provided(&scale).maximum(), None);
+        assert_eq!(BlockGlobalScale::Current { scale: &scale, maximum: &maximum }.maximum(), Some(&maximum));
     }
 
     #[test]
@@ -11340,6 +11657,52 @@ mod tests {
     }
 
     #[test]
+    fn test_block_scaled_dot_differentiation_bf16_inputs() {
+        type Input = DomainTracer<EagerArrayContext>;
+
+        // Decline every request after checking the storage type. The portable encoder needs to widen the
+        // activations and seed, while the weights must retain their extra precision in both orientations.
+        struct Quantizer;
+
+        impl BlockQuantizer<Input> for Quantizer {
+            fn supports_bf16_input(&self, format: BlockScaleFormat) -> bool {
+                !format.has_global_scale()
+            }
+
+            fn quantize(
+                &self,
+                input: &Input,
+                format: BlockScaleFormat,
+                block_axes: &[usize],
+                global_scale: Option<BlockGlobalScale<'_, Input>>,
+                state: Option<&RandomState<Input>>,
+            ) -> Result<Option<(Input, Input)>, ProgramError> {
+                let _ = (format, block_axes, global_scale, state);
+                let ty = input.r#type();
+                let expected = if ty.dimension(1).value() == Some(12) { DataType::F32 } else { DataType::BF16 };
+                assert_eq!(ty.data_type(), expected);
+                Ok(None)
+            }
+        }
+
+        let format = BlockScaleFormat::new(4, DataType::F8E4M3FN, DataType::F8E8M0FNU);
+        let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), format)
+            .with_accumulation_type(DataType::BF16);
+        let evaluate = |function: BlockScaledDot<EagerArrayContext>| {
+            let lhs = cyclic_matrix(4, 8, &[1.0, -0.5, 2.0]).convert_element_type(DataType::BF16).unwrap();
+            let rhs = cyclic_matrix(8, 12, &[1.0626, 0.5, -1.5]);
+            let seed = cyclic_matrix(4, 12, &[0.5, -1.0]).convert_element_type(DataType::BF16).unwrap();
+            let (output, pullback) = differentiate_at((lhs, rhs))
+                .vjp(|(lhs, rhs)| function.call(lhs, rhs, None, None, None, None))
+                .unwrap();
+            (output, pullback.apply_materialized(seed).unwrap())
+        };
+        let expected = evaluate(block_scaled_dot(configuration.clone()).unwrap());
+        let actual = evaluate(block_scaled_dot(configuration.with_quantizer(Quantizer)).unwrap());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn test_block_scaled_dot_differentiation_quantized_gradient_format() {
         // The inherited `MXFP8` gradient format uses blocks of two, including along the left free extent of two.
         let nvfp4 = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
@@ -11424,7 +11787,7 @@ mod tests {
                 input: &Input,
                 format: BlockScaleFormat,
                 block_axes: &[usize],
-                global_scale: Option<&Input>,
+                global_scale: Option<BlockGlobalScale<'_, Input>>,
                 state: Option<&RandomState<Input>>,
             ) -> Result<Option<(Input, Input)>, ProgramError> {
                 let Some(state) = state else { return Ok(None) };
@@ -11436,7 +11799,7 @@ mod tests {
                     format.scale_type,
                     format.scale_rule,
                     block_axes,
-                    global_scale,
+                    global_scale.map(|scale| scale.scale()),
                     Some(&noise),
                 )?;
                 Ok(Some((quantized.elements, quantized.scales)))
@@ -11478,22 +11841,10 @@ mod tests {
         // gradient of the left input, and the product of the seed with the left input for that of the right one.
         struct ContractionQuantizer {
             requests: Arc<Mutex<Vec<(DotDimensionNumbers, DataType, DataType)>>>,
-            data_type: Option<DataType>,
+            accept: bool,
         }
 
         impl BlockQuantizer<Input> for ContractionQuantizer {
-            fn quantize(
-                &self,
-                input: &Input,
-                format: BlockScaleFormat,
-                block_axes: &[usize],
-                global_scale: Option<&Input>,
-                state: Option<&RandomState<Input>>,
-            ) -> Result<Option<(Input, Input)>, ProgramError> {
-                let _ = (input, format, block_axes, global_scale, state);
-                Ok(None)
-            }
-
             fn scaled_dot(
                 &self,
                 lhs: &BlockQuantizedValue<Input>,
@@ -11503,30 +11854,33 @@ mod tests {
                 data_type: DataType,
             ) -> Result<Option<Input>, ProgramError> {
                 self.requests.lock().unwrap().push((dimensions.clone(), accumulation_type, data_type));
+                if !self.accept {
+                    return Ok(None);
+                }
+
                 let output = lhs.scaled_dot(rhs, Some(dimensions), Some(accumulation_type))?;
-                Ok(Some(output.convert_element_type(self.data_type.unwrap_or(data_type))?))
+                Ok(Some(output.convert_element_type(data_type)?))
             }
         }
 
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let quantizer = ContractionQuantizer { requests: requests.clone(), data_type: None };
+        let quantizer = ContractionQuantizer { requests: requests.clone(), accept: true };
         let specialized =
             block_scaled_dot::<EagerArrayContext>(configuration.clone().with_quantizer(quantizer)).unwrap();
         assert_eq!(gradients(&specialized, 1), (lhs_cotangent.clone(), rhs_cotangent.clone()));
         let request = |lhs: usize, rhs: usize| {
             (DotDimensionNumbers::new(vec![lhs], vec![rhs], vec![0], vec![0]), DataType::F32, DataType::F32)
         };
-        requests.lock().unwrap().dedup();
-        assert_eq!(*requests.lock().unwrap(), vec![request(2, 2), request(2, 1), request(1, 1)]);
+        let accepted = requests.lock().unwrap().clone();
+        assert_eq!(accepted, vec![request(2, 2), request(2, 2), request(2, 1), request(1, 1)]);
 
-        // A specialized contraction must have the requested data type.
-        let quantizer = ContractionQuantizer { requests, data_type: Some(DataType::F64) };
-        let rejected = block_scaled_dot::<EagerArrayContext>(configuration.with_quantizer(quantizer)).unwrap();
-        let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 1).unwrap();
-        let result = differentiate_at((lhs.clone(), rhs.clone()))
-            .with_captures(state)
-            .vjp(|(lhs, rhs), state| rejected.call(lhs, rhs, None, None, None, Some(state)));
-        assert!(result.err().unwrap().to_string().contains("specialized contraction must have data type `f32`"));
+        // Each declined contraction goes directly to the portable product. In particular, the backward rule must not
+        // offer the same contraction again at the computation precision.
+        requests.lock().unwrap().clear();
+        let quantizer = ContractionQuantizer { requests: requests.clone(), accept: false };
+        let fallback = block_scaled_dot::<EagerArrayContext>(configuration.with_quantizer(quantizer)).unwrap();
+        assert_eq!(gradients(&fallback, 1), (lhs_cotangent.clone(), rhs_cotangent.clone()));
+        assert_eq!(*requests.lock().unwrap(), accepted);
 
         // The gradients equal a reference built from the public quantization capabilities. The input gradient
         // contracts the seed, quantized along `N` with the first noise draw, with the tiled weight, which forward
@@ -11620,61 +11974,65 @@ mod tests {
             (0..count).map(|index| (index as f64 * 0.37 + phase).sin() as f32).collect::<Vec<_>>()
         };
         let (lhs, rhs, seed) = (values(512, 0.1), values(256, 0.7), values(512, 1.3));
-        let state = RandomState::from_seed(RandomAlgorithm::ThreeFry, 1).unwrap();
-        let (output, pullback) = differentiate_at((
-            ArrayIrValue::Array(Array::matrix(32, 16, lhs.clone()).unwrap()),
-            ArrayIrValue::Array(Array::matrix(16, 16, rhs.clone()).unwrap()),
-        ))
-        .with_captures(state.clone().map_parameters(ArrayIrValue::Array).unwrap())
-        .vjp(|(lhs, rhs), state| {
-            let output = shard_map(
-                |(lhs, rhs, state): (
-                    ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>,
-                    ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>,
-                    RandomState<ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>>,
-                )| function.call(lhs, rhs, None, None, None, Some(state)),
-                (
-                    ValueProjection::<ArrayType>::into_projected(lhs)?,
-                    ValueProjection::<ArrayType>::into_projected(rhs)?,
-                    RandomState::new(ValueProjection::<ArrayType>::into_projected(state.into_value())?),
-                ),
-                mesh.clone(),
-                (
+        let output_type = ArrayType::new_static(DataType::F32, [32, 16]).with_sharding(sharded_rows.clone()).unwrap();
+        let evaluate = |lhs: &[f32], rows: Sharding, state: RandomState<Array>, keys: Sharding| {
+            let (output, pullback) = differentiate_at((
+                ArrayIrValue::Array(Array::matrix(lhs.len() / 16, 16, lhs.to_vec()).unwrap()),
+                ArrayIrValue::Array(Array::matrix(16, 16, rhs.clone()).unwrap()),
+            ))
+            .with_captures(state.map_parameters(ArrayIrValue::Array).unwrap())
+            .vjp(|(lhs, rhs), state| {
+                let output = shard_map(
+                    |(lhs, rhs, state): (
+                        ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>,
+                        ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>,
+                        RandomState<ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>>,
+                    )| function.call(lhs, rhs, None, None, None, Some(state)),
+                    (
+                        ValueProjection::<ArrayType>::into_projected(lhs)?,
+                        ValueProjection::<ArrayType>::into_projected(rhs)?,
+                        RandomState::new(ValueProjection::<ArrayType>::into_projected(state.into_value())?),
+                    ),
+                    mesh.clone(),
+                    (rows, Sharding::replicated(mesh.clone(), 2), RandomState::new(keys)),
                     sharded_rows.clone(),
-                    Sharding::replicated(mesh.clone(), 2),
-                    RandomState::new(Sharding::replicated(mesh.clone(), 1)),
-                ),
-                sharded_rows.clone(),
-                ShardMapOptions::new(),
-            )?;
-            Ok::<_, ProgramError>(output.into_value())
-        })
-        .unwrap();
-        let output_type = ArrayType::new_static(DataType::F32, [32, 16]).with_sharding(sharded_rows).unwrap();
-        let (lhs_cotangent, rhs_cotangent) = pullback
-            .apply_materialized(ArrayIrValue::Array(Array::from_elements(output_type.clone(), &seed).unwrap()))
+                    ShardMapOptions::new(),
+                )?;
+                Ok::<_, ProgramError>(output.into_value())
+            })
             .unwrap();
-
-        // Each device runs the eager rules on its own shard with the same random state.
-        let shard = |lhs: &[f32], seed: &[f32]| {
+            let (lhs_cotangent, rhs_cotangent) = pullback
+                .apply_materialized(ArrayIrValue::Array(Array::from_elements(output_type.clone(), &seed).unwrap()))
+                .unwrap();
+            (output, lhs_cotangent, rhs_cotangent)
+        };
+        let shard = |lhs: &[f32], seed: &[f32], key| {
             let (output, pullback) = differentiate_at((
                 Array::matrix(16, 16, lhs.to_vec()).unwrap(),
                 Array::matrix(16, 16, rhs.clone()).unwrap(),
             ))
-            .with_captures(state.clone())
+            .with_captures(RandomState::from_seed(RandomAlgorithm::ThreeFry, key).unwrap())
             .vjp(|(lhs, rhs), state| reference.call(lhs, rhs, None, None, None, Some(state)))
             .unwrap();
             let (lhs_cotangent, rhs_cotangent) =
                 pullback.apply_materialized(Array::matrix(16, 16, seed.to_vec()).unwrap()).unwrap();
             (output, lhs_cotangent, rhs_cotangent)
         };
-        let (first_output, first_lhs_cotangent, first_rhs_cotangent) = shard(&lhs[..256], &seed[..256]);
-        let (second_output, second_lhs_cotangent, second_rhs_cotangent) = shard(&lhs[256..], &seed[256..]);
+
+        // Each device runs the eager rules on its own shard with the same random state.
+        let (output, lhs_cotangent, rhs_cotangent) = evaluate(
+            &lhs,
+            sharded_rows.clone(),
+            RandomState::from_seed(RandomAlgorithm::ThreeFry, 1).unwrap(),
+            Sharding::replicated(mesh.clone(), 1),
+        );
+        let (first_output, first_lhs_cotangent, first_rhs_cotangent) = shard(&lhs[..256], &seed[..256], 1);
+        let (second_output, second_lhs_cotangent, second_rhs_cotangent) = shard(&lhs[256..], &seed[256..], 1);
         assert_eq!(
             output,
             ArrayIrValue::Array(
                 Array::from_elements(
-                    output_type,
+                    output_type.clone(),
                     &[first_output.elements::<f32>().unwrap(), second_output.elements::<f32>().unwrap()].concat(),
                 )
                 .unwrap(),
@@ -11693,6 +12051,25 @@ mod tests {
             ),
         );
         assert_eq!(rhs_cotangent, ArrayIrValue::Array(first_rhs_cotangent.add(&second_rhs_cotangent).unwrap()));
+
+        // When only the random state varies, both devices compute the same forward product. The composite aligns both
+        // matrices before the call, so reverse mode sums both gradients across the independent draws.
+        let (output, lhs_cotangent, rhs_cotangent) = evaluate(
+            &lhs[..256],
+            Sharding::replicated(mesh.clone(), 2),
+            RandomState::new(Array::vector(vec![1u64, 0, 2, 0]).unwrap()),
+            Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
+        );
+        let (second_output, second_lhs_cotangent, second_rhs_cotangent) = shard(&lhs[..256], &seed[256..], 2);
+        assert_eq!(first_output, second_output);
+        assert_eq!(
+            output,
+            ArrayIrValue::Array(
+                Array::from_elements(output_type, &first_output.elements::<f32>().unwrap().repeat(2)).unwrap()
+            ),
+        );
+        assert_eq!(lhs_cotangent, ArrayIrValue::Array(first_lhs_cotangent.add(&second_lhs_cotangent).unwrap()));
+        assert_eq!(rhs_cotangent, ArrayIrValue::Array(first_rhs_cotangent.add(&second_rhs_cotangent).unwrap()));
     }
 
     #[test]
@@ -11706,16 +12083,9 @@ mod tests {
         struct PairedQuantizer;
 
         impl BlockQuantizer<Input> for PairedQuantizer {
-            fn quantize(
-                &self,
-                input: &Input,
-                format: BlockScaleFormat,
-                block_axes: &[usize],
-                global_scale: Option<&Input>,
-                state: Option<&RandomState<Input>>,
-            ) -> Result<Option<(Input, Input)>, ProgramError> {
-                let _ = (input, format, block_axes, global_scale, state);
-                Ok(None)
+            fn prepare_rhs(&self, input: Input, format: BlockScaleFormat) -> Result<Input, ProgramError> {
+                assert_eq!(format, BlockScaleFormat::nvfp4());
+                input.reduce_precision(8, 7)
             }
 
             fn quantize_with_hadamard(
@@ -11748,7 +12118,8 @@ mod tests {
         let plain = block_scaled_dot::<Context>(configuration.clone()).unwrap();
         let packed = parallel_block_scaled_dot::<Context>(configuration.clone(), "x", DataType::BF16).unwrap();
         let options = configuration.clone().with_quantizer(PairedQuantizer);
-        let paired = parallel_block_scaled_dot::<Context>(options, "x", DataType::BF16).unwrap();
+        let paired = parallel_block_scaled_dot::<Context>(options, "x", DataType::F32).unwrap();
+        let full_precision = parallel_block_scaled_dot::<Context>(configuration.clone(), "x", DataType::F32).unwrap();
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let rows =
             Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])
@@ -11766,7 +12137,7 @@ mod tests {
         let seed_type = ArrayType::new_static(DataType::F32, [32, 32]).with_sharding(rows.clone()).unwrap();
         let seed =
             Array::from_elements(seed_type, &(0..1024).map(|i| (i as f32 * 0.43).cos()).collect::<Vec<_>>()).unwrap();
-        let evaluate = |gathered: Option<&BlockScaledDot<Context>>| {
+        let evaluate = |gathered: Option<&BlockScaledDot<Context>>, rhs: &Array| {
             let (output, pullback) =
                 differentiate_at((ArrayIrValue::Array(lhs.clone()), ArrayIrValue::Array(rhs.clone())))
                     .vjp(|(lhs, rhs)| {
@@ -11796,9 +12167,15 @@ mod tests {
                     .unwrap();
             (output, pullback.apply_materialized(ArrayIrValue::Array(seed.clone())).unwrap())
         };
-        let expected = evaluate(None);
-        assert_eq!(evaluate(Some(&packed)), expected);
-        assert_eq!(evaluate(Some(&paired)), expected);
+        let expected = evaluate(None, &rhs);
+        assert_eq!(evaluate(Some(&packed), &rhs), expected);
+
+        // A recipe that rounds before measuring each shard must agree with explicitly rounded weights. Keeping those
+        // weights in `f32` also checks that the recipe does not narrow the weight cotangent.
+        let rounded = rhs.convert_element_type(DataType::BF16).unwrap().convert_element_type(DataType::F32).unwrap();
+        let prepared = evaluate(Some(&paired), &rhs);
+        assert_eq!(prepared.0, expected.0);
+        assert_eq!(prepared, evaluate(Some(&full_precision), &rounded));
 
         // A one-dimensional weight block would need a different encoding along the opposite axis.
         assert!(matches!(
@@ -11812,6 +12189,79 @@ mod tests {
                  and quantized gradients",
             )),
         ));
+    }
+
+    #[test]
+    fn test_block_scaled_dot_rules_prepare_rhs() {
+        struct RoundedWeights;
+
+        impl BlockQuantizer<Array> for RoundedWeights {
+            fn prepare_rhs(&self, input: Array, format: BlockScaleFormat) -> Result<Array, ProgramError> {
+                assert_eq!(format, BlockScaleFormat::nvfp4());
+                input.reduce_precision(8, 7)
+            }
+
+            fn quantize(
+                &self,
+                input: &Array,
+                format: BlockScaleFormat,
+                block_axes: &[usize],
+                global_scale: Option<BlockGlobalScale<'_, Array>>,
+                state: Option<&RandomState<Array>>,
+            ) -> Result<Option<(Array, Array)>, ProgramError> {
+                assert!(state.is_none());
+                let Some(scale) = global_scale else {
+                    assert_eq!(block_axes, &[2]);
+                    return Ok(None);
+                };
+                if let Some(maximum) = scale.maximum() {
+                    assert_eq!(maximum, &input.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?);
+                    assert_eq!(scale.scale(), &format.current_scale(maximum)?);
+                } else {
+                    assert_eq!(block_axes, &[1, 2]);
+                    assert_eq!(scale.scale(), &Array::scalar(0.25f32)?);
+                }
+                Ok(None)
+            }
+
+            fn quantize_with_transpose(
+                &self,
+                input: &Array,
+                format: BlockScaleFormat,
+                global_scale: BlockGlobalScale<'_, Array>,
+            ) -> Result<Option<(Array, Array, Array)>, ProgramError> {
+                let maximum = Array::scalar(1.0f32)?;
+                assert_eq!(input.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?, maximum);
+                assert_eq!(global_scale.maximum(), Some(&maximum));
+                assert_eq!(global_scale.scale(), &format.current_scale(&maximum)?);
+                Ok(None)
+            }
+        }
+
+        // The largest weight rounds to one. Both the ordinary and paired paths must measure that value before packing
+        // either orientation, including when the paired encoder declines.
+        let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
+        let configuration = BlockScaledDotConfiguration::nvfp4_training(dimensions);
+        let options = configuration.clone().with_quantizer(RoundedWeights);
+        let lhs = cyclic_matrix(16, 16, &[0.0]);
+        let rhs = cyclic_matrix(32, 16, &[1.003, -0.125, 0.5]);
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        let (_, ordinary) = rules.quantize_inputs(&lhs, &rhs, None, None).unwrap();
+        let (prepared, transposed) = rules.prepare_rhs(&rhs).unwrap();
+        let expected = BlockScaleFormat::nvfp4().current_scale(&Array::scalar(1.0f32).unwrap()).unwrap();
+        assert_eq!(ordinary.global_scale, Some(expected));
+        assert_eq!(prepared, ordinary);
+        assert_eq!(transposed, BlockScaledDotRules::transpose_tiles(&ordinary).unwrap());
+
+        // A caller-supplied scale is never replaced by a scale computed from the rounded weights.
+        let options = configuration
+            .with_hadamard_transform(false)
+            .with_global_scaling(BlockScaledGlobalScaling::Provided)
+            .with_quantizer(RoundedWeights);
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        let scale = Array::scalar(0.25f32).unwrap();
+        let (_, supplied) = rules.quantize_inputs(&lhs, &rhs, None, Some(&scale)).unwrap();
+        assert_eq!(supplied.global_scale, Some(scale));
     }
 
     #[test]
@@ -11841,5 +12291,53 @@ mod tests {
         assert_eq!(dequantize(1), dequantize(2));
         let quantized = rules.quantize(&weight, nvfp4, [2], GlobalScale::None, None).unwrap();
         assert_ne!(quantized.block_dequantize([2], DataType::F32).unwrap(), dequantize(2));
+    }
+
+    #[test]
+    fn test_block_scaled_dot_rules_specialized_dot() {
+        struct FixedOutput(ArrayType);
+
+        impl BlockQuantizer<ArrayType> for FixedOutput {
+            fn scaled_dot(
+                &self,
+                lhs: &BlockQuantizedValue<ArrayType>,
+                rhs: &BlockQuantizedValue<ArrayType>,
+                dimensions: &DotDimensionNumbers,
+                accumulation_type: DataType,
+                data_type: DataType,
+            ) -> Result<Option<ArrayType>, ProgramError> {
+                let _ = (lhs, rhs, dimensions, accumulation_type, data_type);
+                Ok(Some(self.0.clone()))
+            }
+        }
+
+        // A specialization may write a converted result, but it cannot drop the mesh or change the layout.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::replicated(mesh, 3);
+        let elements = ArrayType::new_static(DataType::F4E2M1FN, [1, 8, 16]).with_sharding(sharding.clone()).unwrap();
+        let scales = ArrayType::new_static(DataType::F8E4M3FN, [1, 8, 1]).with_sharding(sharding.clone()).unwrap();
+        let input = BlockQuantizedValue::new(elements, scales);
+        let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![0]);
+        let configuration = BlockScaledDotConfiguration::new(dimensions.clone(), BlockScaleFormat::nvfp4());
+        let product = |output| {
+            let options = configuration.clone().with_quantizer(FixedOutput(output));
+            let rules = BlockScaledDotRules::new(&options, &input.elements, &input.elements).unwrap();
+            rules.specialized_dot(&input, &input, &dimensions, DataType::F32, DataType::BF16)
+        };
+
+        let expected = ArrayType::new_static(DataType::BF16, [1, 8, 8]).with_sharding(sharding).unwrap();
+        assert_eq!(product(expected.clone()), Ok(Some(expected.clone())));
+        for output in [
+            expected.clone().with_data_type(DataType::F32),
+            expected.clone().with_sharding(None).unwrap(),
+            expected.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![1, 2, 0], Vec::new()))),
+        ] {
+            assert_eq!(
+                product(output.clone()),
+                Err(ProgramError::from(TypeError::invalid(format!(
+                    "`{BLOCK_SCALED_DOT_NAME}` specialized contraction must have type `{expected}` but got `{output}`",
+                )))),
+            );
+        }
     }
 }

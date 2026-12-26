@@ -229,11 +229,12 @@ pub enum ReferenceAccessMode {
     /// atomic/commutative accumulation is not supported by this mode.
     Accumulate,
 
-    /// Adds an update atomically to each selected element with device-scoped sequential consistency. Atomic accesses
-    /// share a total order consistent with [`Program`](crate::Program)-instance order (e.g., an entire array update
-    /// need not be indivisible). The caller accepts any allowed ordering, including floating-point variation. Mixing
-    /// conflicting non-atomic accesses requires synchronization. Sequential replay selects one admitted order, and this
-    /// mode retains [`EffectClass::OrderedState`] without granting generic transforms reordering rights.
+    /// Combines an update atomically with each selected element using the operation's combiner (e.g., addition or
+    /// maximum) and device-scoped sequential consistency. Atomic accesses share a total order consistent with
+    /// [`Program`](crate::Program)-instance order. An entire array update need not be indivisible. The caller accepts
+    /// any allowed ordering, including floating-point variation. Mixing conflicting non-atomic accesses requires
+    /// synchronization. Sequential replay selects one admitted order. This mode retains [`EffectClass::OrderedState`]
+    /// and implies neither a common combiner across accesses nor permission to reorder them.
     AtomicAccumulate,
 
     /// Ends the lifetime of the allocation and invalidates all of its aliases.

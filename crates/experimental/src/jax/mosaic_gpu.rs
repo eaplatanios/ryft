@@ -161,30 +161,30 @@ fn test_diagnostics_on_cuda() {
         let (compiled, valid) = compile(&case, target);
 
         // Bypass the adapter's validation so each malformed configuration reaches the native handler.
-        let compile_error = |module: &[u8], hash: &[u8], barrier: bool| {
-            let call = CustomCallOperation::new(valid.target_name(), valid.output_types().to_vec())
-                .with_attribute("module", module)
+        let compile_error = |module: Option<&[u8]>, hash: &[u8]| {
+            let mut call = CustomCallOperation::new(valid.target_name(), valid.output_types().to_vec())
                 .with_attribute("kernel_hash", hash)
                 .with_attribute("uses_xla_collective_metadata", false)
-                .with_attribute("use_custom_barrier", barrier);
+                .with_attribute("use_custom_barrier", false);
+            if let Some(module) = module {
+                call = call.with_attribute("module", module);
+            }
+
             client
                 .compile(&program(&case, &call), &test_compilation_options())
                 .err()
                 .expect("compilation must fail")
                 .to_string()
         };
+        assert!(compile_error(None, compiled.hash()).contains("Unexpected attribute: module"));
         assert!(
-            compile_error(compiled.module(), compiled.hash(), true)
-                .contains("Custom barrier is not supported on GPUs.")
-        );
-        assert!(
-            compile_error(compiled.module(), &compiled.hash()[..31], false)
+            compile_error(Some(compiled.module()), &compiled.hash()[..31])
                 .contains("Kernel hash size is 31 bytes, expected 32 bytes")
         );
 
         // A cached valid module must not mask the parse error.
         let invalid = b"not mlir bytecode";
-        assert!(compile_error(invalid, &Sha256::digest(invalid), false).contains("Failed to parse Mosaic GPU module"));
+        assert!(compile_error(Some(invalid), &Sha256::digest(invalid)).contains("Failed to parse Mosaic GPU module"));
     });
 }
 

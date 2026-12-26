@@ -1998,7 +1998,10 @@ mod gpu {
             let right = ArrayType::new_static(data_type, [k, n]);
             let definition = match product {
                 Product::TensorMemory => tensor_memory::definition(&left, &right).unwrap(),
-                Product::Wgmma => matrix_product(&[left, right], m, n, KernelOperation::Extension(GpuOperation::Wgmma)),
+                Product::Wgmma => {
+                    let operation = GpuOperation::Wgmma { accumulate: false };
+                    matrix_product(&[left, right], m, n, KernelOperation::Extension(operation))
+                }
                 Product::Dot => {
                     let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
                     matrix_product(&[left, right], m, n, ArrayOperation::Dot(dot).into())
@@ -4089,6 +4092,16 @@ mod triton {
 
     #[test]
     fn test_portable_kernels_on_cuda() {
+        /// Eight programs update the same window. The explicit mask skips its first element and the window clips
+        /// the last two additions.
+        #[kernel(grid(i = 8))]
+        fn masked_addition(
+            #[input(data_type = F32, rank = 1)] values: &Array,
+            #[inout(data_type = F32, rank = 1, block = [5], index = [0], boundary = masked)] total: &mut Array,
+        ) {
+            total.atomic_accumulate_where(values.load(), iota::<u32>(5) > 0u32);
+        }
+
         if env::var("RYFT_PJRT_RUN_TRITON_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
@@ -4105,6 +4118,20 @@ mod triton {
                         Comparison::ExactBits,
                     );
                 }
+
+                // Preserve the masked negative zero and accumulate even the smallest subnormal exactly.
+                let values = Array::vector(vec![4.0, f32::from_bits(1), 1.0, 2.0, 3.0]).unwrap();
+                let total = Array::vector(vec![-0.0f32, 0.0, -8.0]).unwrap();
+                let addition = masked_addition::definition(&values.r#type(), &total.r#type()).unwrap();
+                execute_case(
+                    client,
+                    "masked_addition",
+                    &addition,
+                    &[values, total],
+                    &[Array::vector(vec![-0.0, f32::from_bits(8), 0.0]).unwrap()],
+                    Comparison::ExactBits,
+                );
+
                 let vector = ArrayType::new_static(DataType::F32, [256]);
                 let swap = extract_negatives::definition(&vector).unwrap();
                 for values in [
