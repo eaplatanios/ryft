@@ -1,12 +1,77 @@
 //! Lowers the static subset of [`ArrayOperation`] to scalar operations on flat buffers.
 //!
-//! The compiler checks the result type against canonical type inference and verifies that the scalar implementation
-//! supports the element types, precision and metadata. Bit-preserving operations can handle storage formats without
-//! scalar arithmetic.
+//! This is the baseline for portable array operations that no native matrix instruction or product schedule implements.
+//! An array is a flat buffer of elements in row-major order. An operation lowers to scalar code that computes the
+//! output element at one flat index.
 //!
-//! The compiler assigns each output element to one thread. A thread reduces a slice or computes a dot product in a
-//! fixed order. For a view, the consuming thread computes only the requested element, avoiding a shared buffer for the
-//! intermediate result.
+//! Planning validates each operation without creating any MLIR. The compiler checks the output type against canonical
+//! type inference and verifies that the scalar implementation supports the element types, precision and metadata.
+//! Emission then evaluates the expression in one of two ways, which planning selects for each value.
+//!
+//! ```text
+//!   Materialized output of n elements, 128 computation threads
+//!
+//!   thread 0     elements   0, 128, 256, … ──┐
+//!   thread 1     elements   1, 129, 257, … ──┼──▶ shared memory ──▶ block barrier ──▶ readers
+//!     ⋮                                      │
+//!   thread 127   elements 127, 255, 383, … ──┘
+//!
+//!   Deferred output
+//!
+//!   consuming thread requests element i ──▶ evaluate the expression at i ──▶ register
+//! ```
+//!
+//! A _materialized_ output owns a buffer, normally in shared memory. Each computation thread computes the elements that
+//! it owns at a stride of one block (or of 128 threads when separate warps issue copies and matrix instructions), and a
+//! block barrier publishes them. When the operation runs between the commit and the wait of a tensor memory product,
+//! the block barrier of that wait publishes them instead. A _deferred_ output has no buffer. The consuming thread
+//! computes only the requested element, which avoids a shared allocation and a barrier for the intermediate result.
+//!
+//! # Supported Operations
+//!
+//!   | Family         | Operations                                  | Scalar Lowering                              |
+//!   | -------------- | ------------------------------------------- | -------------------------------------------- |
+//!   | Literals       | Zero, one, fill, constant                   | Exact bit pattern of each element            |
+//!   | Indices        | Iota                                        | Output coordinate as the element type        |
+//!   | Pointwise      | Arithmetic, extrema, logic, compare, select | One operation after broadcasting the inputs  |
+//!   | Rearrangement  | Transpose, reshape, broadcast               | Load from the matching input index           |
+//!   | Reduction      | Sum, product, extrema, mean, log-sum-exp    | Loop over one slice in row-major order       |
+//!   | Warp reduction | Extrema of 32, 64, 96 or 128 `U32` elements | Registers, then one native warp instruction  |
+//!   | Argmax         | `F32` input with `I32` indices              | Loop over the axis in increasing index order |
+//!   | Dot product    | Batched contraction of two inputs           | Loop over the contracted elements from zero  |
+//!
+//! Element type conversions and gradient stops are pointwise as well. Each thread normally reduces a slice or computes
+//! a dot product by itself in a fixed order. The warp reduction is the exception. Every complete warp reduces the same
+//! short vector of unsigned integers, so all threads obtain the common minimum or maximum without a shared result.
+//!
+//! _Bit-preserving_ operations (i.e., constants, fills, selections, transposes, reshapes, broadcasts and gradient
+//! stops) move elements without interpreting them, so they can handle storage formats that have no scalar arithmetic.
+//!
+//!   | Element Types                    | Admitted Operations                                                         |
+//!   | -------------------------------- | --------------------------------------------------------------------------- |
+//!   | Boolean, 32-bit and 64-bit types | Every supported operation that accepts the type                             |
+//!   | `F16`, `BF16`                    | Bit-preserving and conversions, plus `BF16` dot products in `F32`           |
+//!   | `U8`                             | Bit-preserving, plus rank-0 integer addition, multiplication and conversion |
+//!   | `F8E4M3FN`                       | Bit-preserving, plus conversion from `F32`                                  |
+//!   | `F8E5M2`, `F8E8M0FNU`            | Bit-preserving                                                              |
+//!
+//! Division accepts floating-point elements, or `U32` elements when the divisor is a positive scalar constant. The
+//! conversion to `F8E4M3FN` requires a tensor memory target and an input clamped to `[-448, 448]`, because the native
+//! instruction saturates where an ordinary conversion produces NaN.
+//!
+//! # Numerical Behavior
+//!
+//!   - **Order.** A reduction folds its slice in row-major order of the input, whatever the order of the reduced axes.
+//!     A dot product accumulates from zero and finishes before any addition that consumes it. Neither is reassociated,
+//!     because that would change the rounding of floating-point results. The warp reduction applies only to integer
+//!     extrema, whose result does not depend on the order.
+//!   - **Precision.** A dot product with `BF16` inputs widens both elements to `F32` before multiplying and accumulates
+//!     in `F32`. Literals keep their exact encoding, including NaN payloads and signed zeros.
+//!   - **Extrema.** Floating-point minima and maxima propagate NaNs and order negative zero below positive zero.
+//!   - **Accuracy.** Exponentials and reciprocal square roots accept default and highest accuracy. An explicit
+//!     tolerance is rejected because the compiler cannot guarantee it.
+//!     [`Options::with_approximate_exp`](crate::kernels::gpu::Options::with_approximate_exp) replaces only
+//!     default-accuracy `F32` exponentials with a hardware approximation.
 
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayOperation, ArrayType, ComparisonDirection, DataType, Operation,
@@ -23,7 +88,20 @@ use crate::kernels::gpu::lowering::{
     Buffer, KernelValue, Lowering, Participants, Storage, append, element_count, shape,
 };
 
-/// Checks the exact array lowering subset before any native operations are constructed.
+/// Checks that the scalar lowering implements `operation` exactly for these input and output types.
+///
+/// Planning calls this function before any native operation is constructed. [`Lowering::array`] calls it again before
+/// it emits a materialized output. It checks, in order, that every loop extent fits the signed native index range, that
+/// each element type has an implementation for this operation, that `output` equals the canonically inferred type and
+/// that the inputs share one element type. The last step checks the metadata of the individual operation.
+///
+/// Two requirements depend on more than the types, so the planner checks them separately. A conversion to `F8E4M3FN`
+/// needs a target with a saturating conversion and a bounded input. A `U32` division needs a positive constant divisor.
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] with the reason when the baseline cannot implement the operation, and the inference
+/// error when the operation does not accept its inputs.
 pub(super) fn validate(
     operation: &ArrayOperation<Array>,
     inputs: &[ArrayType],
@@ -59,6 +137,11 @@ pub(super) fn validate(
     let widened_dot = matches!(operation, ArrayOperation::Dot(dot) if dot.accumulation_type() == Some(DataType::F32))
         && matches!(inputs, [left, right] if left.data_type() == DataType::BF16 && right.data_type() == DataType::BF16);
 
+    // The planner checks that the target supports a saturating conversion and that every input is bounded.
+    let e4m3_cast = matches!(operation, ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast())
+        && matches!(inputs, [input] if input.data_type() == DataType::F32)
+        && output.data_type() == DataType::F8E4M3FN;
+
     // A tile table can store a scalar index in one byte. Keep arithmetic on packed arrays and scales unsupported.
     let byte_index = output.rank() == 0
         && output.data_type().is_integer()
@@ -68,7 +151,8 @@ pub(super) fn validate(
         match r#type.data_type() {
             DataType::Boolean | DataType::I32 | DataType::I64 | DataType::U32 | DataType::U64 => {}
             DataType::U8 if byte_index => {}
-            DataType::U8 | DataType::F8E4M3FN | DataType::F8E8M0FNU => {
+            DataType::F8E4M3FN if e4m3_cast => {}
+            DataType::U8 | DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F8E8M0FNU => {
                 if !bit_preserving {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
@@ -128,7 +212,7 @@ pub(super) fn validate(
         | ArrayOperation::Sub(_)
         | ArrayOperation::SaturatingSub(_)
         | ArrayOperation::Mul(_) => Ok(()),
-        ArrayOperation::Div(_) if is_float(output.data_type()) => Ok(()),
+        ArrayOperation::Div(_) if is_float(output.data_type()) || output.data_type() == DataType::U32 => Ok(()),
         ArrayOperation::Rsqrt(rsqrt) => validate_accuracy(operation, rsqrt.accuracy()),
         ArrayOperation::Exp(exponential) => validate_accuracy(operation, exponential.accuracy()),
         ArrayOperation::Not(_) | ArrayOperation::And(_) | ArrayOperation::Or(_) | ArrayOperation::Xor(_) => Ok(()),
@@ -202,7 +286,8 @@ pub(super) fn validate(
                         reason: "bitcasts require equal element widths".to_owned(),
                     });
                 }
-            } else if !(is_float(source) && is_float(target)
+            } else if !(e4m3_cast
+                || is_float(source) && is_float(target)
                 || source.is_integer() && (target.is_integer() || matches!(target, DataType::F32 | DataType::F64)))
             {
                 return Err(Error::Unsupported {
@@ -221,8 +306,29 @@ pub(super) fn validate(
     }
 }
 
-/// Identifies operations that use ordinary broadcasting to select one element from each input before applying
-/// [`Lowering::scalar`]. Admission checks the element types and metadata separately.
+/// Returns the number of elements in `input` if every warp can compute `reduction` in registers with
+/// [`Lowering::warp_extremum`], or [`None`] if the reduction needs its ordinary lowering.
+///
+/// The block must consist of complete warps, and the reduction must take the minimum or maximum of a whole rank-1
+/// `U32` array of 32, 64, 96 or 128 elements. The upper limit bounds the unrolled work to four elements per thread.
+/// Floating-point reductions never qualify because they keep their original order. Planning and emission both call this
+/// function with the number of threads per block, so they agree on which results are uniform and need no storage.
+pub(super) fn warp_extremum_width(threads: u32, input: &ArrayType, reduction: &ReduceOperation) -> Option<usize> {
+    if !threads.is_multiple_of(32)
+        || input.data_type() != DataType::U32
+        || reduction.axes() != [0]
+        || !matches!(reduction.kind(), ReductionKind::Min | ReductionKind::Max)
+    {
+        return None;
+    }
+
+    let shape = input.static_dimensions()?;
+    let &[count] = shape.as_slice() else { return None };
+    ((32..=128).contains(&count) && count.is_multiple_of(32)).then_some(count)
+}
+
+/// Returns whether each output element depends on one element of each input, selected by ordinary broadcasting, to
+/// which [`Lowering::scalar`] applies the operation. [`validate`] checks the element types and metadata separately.
 pub(super) fn is_pointwise(operation: &ArrayOperation<Array>) -> bool {
     matches!(
         operation,
@@ -247,7 +353,8 @@ pub(super) fn is_pointwise(operation: &ArrayOperation<Array>) -> bool {
     )
 }
 
-/// Returns the MLIR integer predicate for a comparison. Boolean elements and dimension extents use unsigned ordering.
+/// Returns the MLIR integer predicate for a comparison. MLIR integers carry no signedness, so the predicate supplies
+/// it. Boolean elements and dimension extents use unsigned ordering.
 pub(super) fn integer_predicate(direction: ComparisonDirection, signed: bool) -> IntegerComparisonPredicate {
     match (direction, signed) {
         (ComparisonDirection::Equal, _) => IntegerComparisonPredicate::Equal,
@@ -264,8 +371,15 @@ pub(super) fn integer_predicate(direction: ComparisonDirection, signed: bool) ->
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Emits an array operation. Each thread owns a disjoint set of result elements. The caller synchronizes the
-    /// threads before any thread can consume another thread's results.
+    /// Validates `operation` and emits the code that writes its complete result to the physical storage of `output`.
+    ///
+    /// Each computation thread owns a disjoint set of output elements, which [`Self::distributed`] assigns. The one
+    /// exception is a constant with differing elements, which the first thread writes alone. Nothing is emitted for
+    /// an empty output. This function emits no barrier, so the caller must synchronize the threads before any of them
+    /// consumes another thread's elements.
+    ///
+    /// Literals, iotas and argmax are emitted here only. Every other operation goes through [`Self::view_element`],
+    /// which also evaluates deferred outputs.
     pub(super) fn array(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -332,8 +446,13 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Computes one row-major element of a validated array expression. A consumer may load the element directly when
-    /// all of its sources remain available, avoiding a shared allocation and a barrier for the entire result.
+    /// Computes the element at flat row-major `index` of a validated array expression and returns it in a register.
+    ///
+    /// [`Self::array`] calls this function for each element that a thread owns. [`Self::load`] calls it for a deferred
+    /// output (i.e., [`ScalarView::Array`](crate::kernels::gpu::lowering::ScalarView::Array)), so a consumer may load
+    /// the element directly when all of its sources remain available. That avoids a shared allocation and a barrier for
+    /// the entire result. Inputs can themselves be deferred, in which case their loads recurse. `index` must lie within
+    /// `output`.
     pub(super) fn view_element(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -446,7 +565,11 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Constructs row-major coordinates. Empty dimensions occur only inside loops whose trip count is zero.
+    /// Splits a flat row-major `index` into one coordinate per dimension. For example, index 7 of shape `[2, 5]` has
+    /// the coordinates `[1, 2]`. [`Self::flat_index`] is the inverse.
+    ///
+    /// Empty dimensions occur only inside loops whose trip count is zero. Their divisor is one so that the unreachable
+    /// arithmetic stays defined.
     pub(super) fn coordinates(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -463,7 +586,8 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(coordinates)
     }
 
-    /// Converts logical coordinates into a flat physical element index.
+    /// Combines logical coordinates into the flat element index of a dense row-major buffer. Without coordinates
+    /// (i.e., for a rank-0 array) the index is zero.
     pub(super) fn flat_index(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -479,7 +603,9 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(index)
     }
 
-    /// Emits an exact scalar encoding, including NaN payloads and signed zeros.
+    /// Emits a scalar constant of type `data_type` from its exact encoding in the low bits of `bits`, including NaN
+    /// payloads and signed zeros. Floating-point constants are built as integers and then reinterpreted. Packed formats
+    /// such as `F8E4M3FN` stay integers because that is their storage type.
     pub(super) fn literal(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -496,7 +622,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Adds values using the admitted scalar element type.
+    /// Adds two values of the admitted scalar type `data_type`. Integers wrap on overflow.
     pub(super) fn add(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -511,7 +637,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Converts the output coordinate along the varying axis of an iota to the output element type.
+    /// Converts the output coordinate along the varying axis of an iota to the output element type. A 32-bit integer
+    /// keeps the low bits of the coordinate.
     pub(super) fn iota(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -532,8 +659,9 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Loads the input element that a broadcast copies to the output element at `coordinates`. Unit input axes always
-    /// read their only element, so they stretch to any output extent.
+    /// Loads the input element that a broadcast copies to the output element at `coordinates`. `output_axes` names the
+    /// output axis of each input axis in order. Unit input axes always read their only element, so they stretch to any
+    /// output extent.
     fn broadcast(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -554,7 +682,59 @@ impl<'c, 't> Lowering<'c, 't> {
         self.load(block, input, source)
     }
 
-    /// Accumulates a reduction or dot product over a static set of indices in an SCF loop with a scalar carry.
+    /// Computes the minimum or maximum of a `U32` vector in every warp and returns it as a uniform scalar.
+    ///
+    /// Each thread first reduces the elements at its own index modulo 32, then `redux.sync` combines the 32 threads
+    /// of its warp. For 128 elements this is:
+    ///
+    /// ```text
+    ///   warp thread 0    elements  0, 32, 64,  96 ──▶ register ──┐
+    ///   warp thread 1    elements  1, 33, 65,  97 ──▶ register ──┼──▶ `redux.sync` ──▶ result
+    ///     ⋮                                                      │                 in every thread
+    ///   warp thread 31   elements 31, 63, 95, 127 ──▶ register ──┘
+    /// ```
+    ///
+    /// All warps repeat the whole computation, so the result needs no shared memory. Every thread of the block
+    /// must reach this code because the native instruction names all 32 threads of the warp. `count` must come from
+    /// [`warp_extremum_width`]. The caller emits a block barrier afterwards when a later write could overwrite `input`
+    /// while another thread still reads it. In the body, `lane` is the index of the thread within its warp.
+    pub(super) fn warp_extremum(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        input: &Buffer<'c, 't>,
+        kind: ReductionKind,
+        count: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let width = self.index(block, 32)?;
+        let lane = append(block, arith::remui(self.thread, width, self.location)?)?;
+        let mut result = self.load(block, input, lane)?;
+        for start in (32..count).step_by(32) {
+            let offset = self.index(block, start)?;
+            let index = append(block, arith::addi(lane, offset, self.location)?)?;
+            let value = self.load(block, input, index)?;
+            result = self.combine(block, kind, DataType::U32, None, result, value)?;
+        }
+        let name = match kind {
+            ReductionKind::Min => "llvm.nvvm.redux.sync.umin",
+            ReductionKind::Max => "llvm.nvvm.redux.sync.umax",
+            _ => unreachable!(),
+        };
+        let mask = self.integer(block, 32, u64::from(u32::MAX))?;
+        self.integer_intrinsic(block, name, &[result, mask], 32)
+    }
+
+    /// Emits a loop over the indices `0..count` that carries one scalar and returns the final carry.
+    ///
+    /// Reductions and dot products use it to visit their elements in a fixed order. The loop runs entirely in the
+    /// calling thread. If `count` is zero, the result is the identity and no loop is emitted.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the loop.
+    ///   - `count`: Static number of iterations.
+    ///   - `data_type`: Element type of the carried scalar.
+    ///   - `identity`: Exact encoding of the initial carry (see [`reduction_identity`]).
+    ///   - `function`: Emits the loop body from the iteration index and the current carry, and returns the next carry.
     pub(super) fn accumulate(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -588,7 +768,11 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, scf::r#for(lower, upper, step, &[identity], false, body.try_into()?, self.location)?)
     }
 
-    /// Reduces a single output slice in the interpreter's row-major order, independently of the order of the axes.
+    /// Reduces the input slice that belongs to the output element at `coordinates` and returns the reduced scalar.
+    ///
+    /// The slice is folded in the interpreter's row-major order, independently of the order in which the operation
+    /// lists its axes. A log-sum-exp reduction passes over the slice twice, first for its maximum and then for the sum
+    /// of the shifted exponentials.
     fn reduce(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -629,8 +813,8 @@ impl<'c, 't> Lowering<'c, 't> {
             None
         };
 
-        // Adjacent lanes read different rows. A four-word load spreads their accesses across four shared memory banks
-        // even when the row stride is a multiple of 32 words. Fold the elements in order to preserve rounding.
+        // Adjacent threads reduce different rows. A four-word load spreads their accesses across four shared memory
+        // banks even when the row stride is a multiple of 32 words. Fold the elements in order to preserve rounding.
         let initial = reduction_identity(kind, data_type);
         let result = if matches!(input.storage, Storage::Shared(_))
             && data_type == DataType::F32
@@ -678,7 +862,9 @@ impl<'c, 't> Lowering<'c, 't> {
         self.reduction_result(block, kind, data_type, count, shift, result)
     }
 
-    /// Only a finite maximum can be subtracted safely before a logarithmic sum of exponentials.
+    /// Returns the value to subtract from each element of a log-sum-exp reduction before its exponential, which is
+    /// `maximum` if it is finite and zero otherwise. Only a finite maximum can be subtracted safely, because equal
+    /// infinities would turn into NaNs. [`Self::reduction_result`] adds the shift back.
     pub(super) fn reduction_shift(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -690,7 +876,11 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::select(finite, maximum, zero, self.location)?)
     }
 
-    /// Folds one element into the running result, preserving the order and rounding of the scalar calculation.
+    /// Folds one element into the running result of a reduction and returns the new accumulator.
+    ///
+    /// The caller supplies the elements in order, which preserves the rounding of the scalar calculation. `shift` is
+    /// present only for a log-sum-exp reduction, where each element contributes `exp(value - shift)`. Boolean `Any` and
+    /// `All` reductions are the maximum and the minimum.
     pub(super) fn combine(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -717,7 +907,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Finishes a complete slice after the last scalar update.
+    /// Turns the accumulator of a complete slice of `count` elements into the result of the reduction. With a `shift`,
+    /// this is `log(result) + shift`. A mean divides by `count`. Every other kind returns the accumulator unchanged.
     pub(super) fn reduction_result(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -755,9 +946,13 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Scans exactly the logical extent of the reduced axis in increasing index order. Carrying both the largest
-    /// element and its index avoids rereading the winning element. Type inference has established a non-empty axis
-    /// whose last index fits the `I32` result.
+    /// Returns the `I32` index of the largest `F32` element along `axis`. The first NaN wins if there is one, and
+    /// otherwise the first of several equal maxima.
+    ///
+    /// The loop scans exactly the logical extent of the reduced axis in increasing index order. Carrying both the
+    /// largest element and its index avoids rereading the winning element. `coordinates` holds the output coordinates,
+    /// which are those of the input without `axis`. Type inference has established a non-empty axis whose last index
+    /// fits the result.
     fn argmax(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -830,7 +1025,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Returns the greater element, propagating NaNs and ordering negative zero below positive zero.
+    /// Returns the greater element, propagating NaNs and ordering negative zero below positive zero. For Boolean
+    /// elements this is the logical disjunction.
     fn maximum(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -846,7 +1042,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Returns the lesser element under the same ordering as [`Self::maximum`].
+    /// Returns the lesser element under the same ordering as [`Self::maximum`], also propagating NaNs. For Boolean
+    /// elements this is the logical conjunction.
     fn minimum(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -862,7 +1059,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Broadcasts each input to the result shape and applies the scalar operation at one row-major index.
+    /// Computes the element at row-major `index` of a pointwise operation. Loads the matching element of each input,
+    /// broadcasting it to the output shape with trailing axes aligned, and applies [`Self::scalar`].
     fn pointwise(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -894,7 +1092,24 @@ impl<'c, 't> Lowering<'c, 't> {
         self.scalar(block, operation, inputs[0].r#type.data_type(), output.data_type(), &values)
     }
 
-    /// Applies a pointwise operation after resolving broadcasting and reading all inputs at the requested index.
+    /// Applies a pointwise operation to scalars that the caller has already loaded, and returns the output scalar.
+    ///
+    /// Product pipelines call this function directly for elements that they keep in registers. An exponential uses the
+    /// hardware approximation `ex2.approx.ftz` only if the option is enabled, the element type is `F32` and the
+    /// operation requests default accuracy. A conversion to `F8E4M3FN` saturates, so planning must have bounded its
+    /// input.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the scalar operations.
+    ///   - `operation`: Operation for which [`is_pointwise`] returns `true`.
+    ///   - `source`: Element type of the first input, which determines the comparison predicate and the conversion.
+    ///   - `data_type`: Element type of the output.
+    ///   - `values`: One scalar per input, in input order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if the operation is not pointwise.
     pub(super) fn scalar(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -924,8 +1139,18 @@ impl<'c, 't> Lowering<'c, 't> {
                 append(block, llvm::intr_usub_sat(values[0], values[1], values[0].r#type()?, location)?)?
             }
             ArrayOperation::Mul(_) => self.multiply(block, data_type, values[0], values[1])?,
+            ArrayOperation::Div(_) if data_type == DataType::U32 => {
+                append(block, arith::divui(values[0], values[1], location)?)?
+            }
             ArrayOperation::Div(_) => append(block, arith::divf(values[0], values[1], location)?)?,
             ArrayOperation::Rsqrt(_) => append(block, math::rsqrt(values[0], location)?)?,
+            ArrayOperation::Exp(exp)
+                if self.approximate_exp && data_type == DataType::F32 && exp.accuracy() == Accuracy::Default =>
+            {
+                let scale = self.literal(block, data_type, u64::from(std::f32::consts::LOG2_E.to_bits()))?;
+                let exponent = append(block, arith::mulf(values[0], scale, location)?)?;
+                self.intrinsic(block, "llvm.nvvm.ex2.approx.ftz", &[exponent], exponent.r#type()?)?
+            }
             ArrayOperation::Exp(_) => append(block, math::exp(values[0], location)?)?,
             ArrayOperation::Not(_) => {
                 let ones = self.literal(block, data_type, u64::MAX)?;
@@ -960,6 +1185,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     values[0]
                 } else if conversion.bitcast() {
                     append(block, arith::bitcast(values[0], target_type, location)?)?
+                } else if data_type == DataType::F8E4M3FN {
+                    let pair = self.e4m3_pair(block, values[0], values[0])?;
+                    append(block, arith::trunci(pair, target_type, location)?)?
                 } else if source.is_integer() && is_float(data_type) {
                     if source.is_signed() {
                         append(block, arith::sitofp(values[0], target_type, location)?)?
@@ -997,7 +1225,9 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// Checks products used as native loop bounds, including individual extents of empty arrays.
+/// Returns the product of `dimensions` after checking that it can serve as a native loop bound. The product and each
+/// individual extent, including the extents of empty arrays, must fit a signed 64-bit integer. `operation` only names
+/// the source of the error.
 fn checked_count(operation: &ArrayOperation<Array>, dimensions: &[usize]) -> Result<usize, Error> {
     // A zero extent eliminates all iterations even when a prefix product would overflow. Still check each extent.
     let initial = if dimensions.contains(&0) { 0usize } else { 1 };
@@ -1013,7 +1243,9 @@ fn checked_count(operation: &ArrayOperation<Array>, dimensions: &[usize]) -> Res
     })
 }
 
-/// Accepts the single implementation available for each transcendental unless an explicit error bound is required.
+/// Accepts default and highest accuracy for a transcendental operation and rejects an explicit tolerance, because the
+/// compiler cannot guarantee an error bound. Highest accuracy always selects the ordinary implementation. Default
+/// accuracy selects it as well unless the options enable the approximate `F32` exponential.
 fn validate_accuracy(operation: &ArrayOperation<Array>, accuracy: Accuracy) -> Result<(), Error> {
     match accuracy {
         Accuracy::Default | Accuracy::Highest => Ok(()),
@@ -1024,12 +1256,14 @@ fn validate_accuracy(operation: &ArrayOperation<Array>, accuracy: Accuracy) -> R
     }
 }
 
-/// Identifies scalar floating-point types admitted by the baseline.
+/// Returns whether `data_type` is stored as an MLIR floating-point type. The 8-bit formats are stored as integers, so
+/// they return `false`.
 fn is_float(data_type: DataType) -> bool {
     matches!(data_type, DataType::F16 | DataType::BF16 | DataType::F32 | DataType::F64)
 }
 
-/// Returns the common element encoding of a non-empty literal. Comparing bytes preserves signed zeros and NaN payloads.
+/// Returns the encoding shared by all elements of a literal, or [`None`] if the elements differ or the literal is
+/// empty. Comparing bytes preserves signed zeros and NaN payloads.
 pub(super) fn splat(value: &Array) -> Option<u64> {
     let bytes = value.storage_bytes();
     let width = ArrayAddressing::element_byte_width_for_data_type(value.r#type().data_type());
@@ -1044,7 +1278,7 @@ pub(super) fn element_bits(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(encoding)
 }
 
-/// Returns the exact encoding of one at the admitted scalar type.
+/// Returns the exact encoding of one for an admitted arithmetic type (i.e., `F32`, `F64`, an integer or a Boolean).
 pub(super) fn one_bits(data_type: DataType) -> u64 {
     match data_type {
         DataType::F32 => 1.0f32.to_bits().into(),
@@ -1053,7 +1287,9 @@ pub(super) fn one_bits(data_type: DataType) -> u64 {
     }
 }
 
-/// Returns the initial accumulator bits. Both means and logarithmic sums of exponentials start their sums at zero.
+/// Returns the exact encoding of the initial accumulator, which is also the accumulated result of an empty slice. Means
+/// and log-sum-exp reductions both start their sums at zero. Extrema start at the opposite end of the range of the
+/// type, which is an infinity for floating-point types.
 pub(super) fn reduction_identity(kind: ReductionKind, data_type: DataType) -> u64 {
     match kind {
         ReductionKind::Sum | ReductionKind::Mean | ReductionKind::LogSumExp | ReductionKind::Any => 0,
@@ -1093,7 +1329,7 @@ mod tests {
         KernelParameterAccess, KernelSchedule,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{Context as MlirContext, Module, Region};
+    use ryft_mlir::{Block, Context as MlirContext, Module, Region};
 
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, lower_module, producer};
     use crate::kernels::gpu::tests::{named_operations, operations};
@@ -1294,6 +1530,15 @@ mod tests {
             validate(&operation, &[scalar.clone(), scalar.clone()], &scalar),
             Err(Error::Unsupported { operation: "div", reason })
                 if reason == "operation or its metadata has no baseline scalar implementation",
+        ));
+
+        let scalar = ArrayType::scalar(DataType::U32);
+        let definition = definition(operation, vec![scalar; 2], 2);
+        let kernel = definition.verify().unwrap();
+        assert!(matches!(
+            Compiler.admit(&kernel, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+            Err(KernelCompilationError::Unsupported { operation: "div", requested, .. })
+                if requested == "unsigned division requires a positive scalar constant divisor",
         ));
     }
 
@@ -1707,6 +1952,39 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_array_exp_approximate() {
+        let context = MlirContext::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_approximate_exp(true);
+        let schedule = KernelSchedule::default();
+        for (data_type, accuracy) in
+            [(DataType::F32, Accuracy::Default), (DataType::F32, Accuracy::Highest), (DataType::F64, Accuracy::Default)]
+        {
+            let operation = ArrayOperation::Exp(ExpOperation::new().with_accuracy(accuracy));
+            let definition = definition(operation, vec![ArrayType::scalar(data_type)], 1);
+            let kernel = definition.verify().unwrap();
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            if data_type == DataType::F32 && accuracy == Accuracy::Default {
+                report.require_applied("approximate_exp").unwrap();
+                let [exp] = named_operations(&module, "llvm.call_intrinsic");
+                assert_eq!(exp.string_attribute("intrin").unwrap().string().as_str(), Ok("llvm.nvvm.ex2.approx.ftz"));
+                let scale = producer(exp.operand_value(0).unwrap());
+                assert_eq!(scale.name().as_str(), Ok("arith.mulf"));
+                let factor = producer(scale.operand_value(1).unwrap());
+                assert_eq!(
+                    integer_constant(factor.operand_value(0).unwrap()),
+                    i64::from(std::f32::consts::LOG2_E.to_bits())
+                );
+            } else {
+                assert!(report.require_applied("approximate_exp").is_err());
+                let [_] = named_operations(&module, "math.exp");
+            }
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
     fn test_lowering_array_not() {
         let mlir_context = MlirContext::new();
         for data_type in [DataType::Boolean, DataType::I32] {
@@ -1790,6 +2068,35 @@ mod tests {
                 assert_eq!(division.operand_value(0).unwrap(), reduction.result(0).unwrap().as_ref());
                 assert_eq!(integer_constant(division.operand_value(1).unwrap()), 3);
             }
+        }
+    }
+
+    #[test]
+    fn test_lowering_warp_extremum() {
+        let context = MlirContext::new();
+        for (kind, count, threads, expected) in [
+            (ReductionKind::Max, 128, 64, Some("llvm.nvvm.redux.sync.umax")),
+            (ReductionKind::Min, 32, 32, Some("llvm.nvvm.redux.sync.umin")),
+            (ReductionKind::Max, 127, 64, None),
+            (ReductionKind::Max, 128, 63, None),
+        ] {
+            let target = Target::new(9, 0).unwrap().with_threads_per_block(threads).unwrap();
+            let reduction = ArrayOperation::Reduce(ReduceOperation::new(vec![0], kind));
+            let definition = definition(reduction, vec![ArrayType::new_static(DataType::U32, [count])], 1);
+            let kernel = definition.verify().unwrap();
+            let module = Compiler
+                .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+                .unwrap();
+            if let Some(expected) = expected {
+                let [operation] = named_operations(&module, "llvm.call_intrinsic");
+                assert_eq!(operation.string_attribute("intrin").unwrap().string().as_str(), Ok(expected));
+                let block = operation.parent_block().unwrap().unwrap();
+                let next = block.operations_after(&operation).unwrap().next().unwrap().unwrap();
+                assert_eq!(next.name().as_str(), Ok("gpu.barrier"));
+            } else {
+                let [] = named_operations(&module, "llvm.call_intrinsic");
+            }
+            assert_serializes(&module);
         }
     }
 

@@ -1,11 +1,55 @@
 //! Native `NVFP4` matrix products for one Blackwell warp.
 //!
-//! The warp processes 16-by-8 output tiles and accumulates four `F32` values per thread. Each instruction contracts
-//! 64 elements in a dense product or 128 in a sparse product. Both forms consume four scales per row and column.
-//! Packing folds each scale's sign into its block of `E2M1` values so the hardware receives only the magnitude.
+//! Emission calls this module for [`GpuOperation::Nvfp4`] and [`GpuOperation::Nvfp4Sparse`], after planning has checked
+//! that the block is a single warp of 32 threads and that the matrices divide into complete native tiles. The threads
+//! load the packed inputs directly into registers, so the product needs no packing buffer in shared memory.
 //!
-//! Sparse [pair selectors](crate::kernels::gpu::operations::GpuOperation::Nvfp4Sparse) are checked before any
-//! product issues. After the last chunk the optional tensor scale multiplies the product before the addend is read.
+//! The warp processes 16-by-8 output tiles in row-major order and accumulates four `F32` values per thread. A thread
+//! owns two adjacent columns in each of two rows that are 8 apart. The entries below are thread indices. The four
+//! values of a thread hold both columns of its upper row, followed by both columns of its lower row.
+//!
+//! ```text
+//! column            0   1   2   3   4   5   6   7
+//! rows 0 and 8      0   0   1   1   2   2   3   3
+//! rows 1 and 9      4   4   5   5   6   6   7   7
+//!   ⋮
+//! rows 7 and 15    28  28  29  29  30  30  31  31
+//! ```
+//!
+//! # Contraction Chunks
+//!
+//! Each instruction contracts one chunk of 64 elements in a dense product or 128 in a sparse product. Both forms
+//! consume four scales per row and column. A fragment is one 32-bit register with 8 consecutive `E2M1` values that
+//! share a scale. The thread rows below show which thread of each group of four supplies which fragment.
+//!
+//! ```text
+//! dense chunk of either input, or 64 stored values of a sparse left-hand side input
+//! element   0       16      32      48      64
+//!           ├───────┼───────┼───────┼───────┤
+//! scale     │   0   │   1   │   2   │   3   │
+//! thread    │ 0 │ 1 │ 2 │ 3 │ 0 │ 1 │ 2 │ 3 │
+//!
+//! sparse chunk of the right-hand side input
+//! element   0               32              64              96              128
+//!           ├───────────────┼───────────────┼───────────────┼───────────────┤
+//! scale     │       0       │       1       │       2       │       3       │
+//! thread    │ 0 │ 1 │ 2 │ 3 │ 0 │ 1 │ 2 │ 3 │ 0 │ 1 │ 2 │ 3 │ 0 │ 1 │ 2 │ 3 │
+//! ```
+//!
+//! A sparse left-hand side input stores 64 of the 128 logical elements, so each of its scales still covers 16 stored
+//! values. The pair selectors name the logical elements that were retained.
+//!
+//! # Signs, Selectors and Outer Scaling
+//!
+//! The scales are signed `F8E4M3FN` values, but the instruction reads them as unsigned `E4M3`. Packing folds each
+//! scale's sign into its block of `E2M1` values so the hardware receives only the magnitude.
+//!
+//! Sparse [pair selectors](crate::kernels::gpu::operations::GpuOperation::Nvfp4Sparse) are checked before any product
+//! issues, and an invalid selector traps. After the last chunk the optional tensor scale multiplies the product before
+//! the addend is read and added. The multiplication and the addition are separate `F32` operations.
+//!
+//! [`GpuOperation::Nvfp4`]: crate::kernels::gpu::operations::GpuOperation::Nvfp4
+//! [`GpuOperation::Nvfp4Sparse`]: crate::kernels::gpu::operations::GpuOperation::Nvfp4Sparse
 
 use ryft_core::DataType;
 use ryft_mlir::dialects::{arith, llvm, scf};
@@ -14,16 +58,29 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, Type, TypeRef, Unkno
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, shape};
 
-/// LLVM intrinsic for the dense `E2M1` instruction with unsigned `E4M3` scales. Mosaic's stable dialect decoder cannot
-/// reconstruct `mma.block_scale` attributes. The intrinsic retains the same typed operands and results.
+/// LLVM intrinsic for the dense `E2M1` instruction with unsigned `E4M3` scales.
+///
+/// Emission calls both intrinsics of this module by name because Mosaic's stable dialect decoder cannot reconstruct
+/// `mma.block_scale` attributes. The intrinsic retains the same typed operands and results.
 const NVFP4_INTRINSIC: &str = "llvm.nvvm.mma.block.scale.m16n8k64.row.col.mxf4nvf4.scale.4x.f32.e2m1.e2m1.f32.ue4m3";
 
-/// LLVM intrinsic for the sparse instruction with four packed fragments per input and one metadata register.
+/// LLVM intrinsic for the sparse instruction with four packed fragments per input and one metadata register. Emission
+/// calls it by name for the same reason as [`NVFP4_INTRINSIC`].
 const NVFP4_SPARSE_INTRINSIC: &str =
     "llvm.nvvm.mma.sp.ordered.metadata.block.scale.m16n8k128.row.col.mxf4nvf4.scale.4x.f32.e2m1.e2m1.f32.ue4m3";
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Emits one warp's product, including the ordered selector check when the left-hand side input is sparse.
+    /// Emits one warp's product, including the ordered selector check when the left-hand side input is sparse, and
+    /// stores `tensor_scale * product + addend` in `output`. A final block barrier publishes the result.
+    ///
+    /// # Parameters
+    ///
+    ///   - `inputs`: The packed left-hand side input, the packed and transposed right-hand side input, their scales in
+    ///     the same order and the `F32` addend. A sparse product continues with the selectors. The tensor scale comes
+    ///     last if there is one.
+    ///   - `output`: Array of shape `[M, N]` that receives the result.
+    ///   - `tensor_scale`: Whether the last input is a scalar that multiplies the product.
+    ///   - `metadata`: Pair selectors of a sparse product. `None` selects the dense instruction.
     pub(super) fn nvfp4(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -54,7 +111,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let tiles = self.index(block, rows / 16 * (columns / 8))?;
         let chunks = self.index(block, contraction / instruction_width)?;
 
-        // Each group of four lanes handles one row in each half of the tile and one column of the right input.
+        // Each group of four threads handles one row in each half of the tile and one column of the output. The
+        // transposed right-hand side input stores that column as a row.
         let group = append(block, arith::divui(self.thread, four, self.location)?)?;
         let within = append(block, arith::remui(self.thread, four, self.location)?)?;
 
@@ -122,7 +180,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let scale = if tensor_scale { Some(self.load(&mut tile_body, inputs.last().unwrap(), zero)?) } else { None };
 
-        // A lane owns two adjacent columns in each of two rows separated by eight.
+        // A thread owns two adjacent columns in each of two rows separated by eight.
         let second_row = append(&mut tile_body, arith::addi(row, eight, self.location)?)?;
         let offset = append(&mut tile_body, arith::muli(within, two, self.location)?)?;
         let first_column = append(&mut tile_body, arith::addi(tile_column, offset, self.location)?)?;
@@ -146,8 +204,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Traps if any byte fails to encode two increasing pair indices. Every thread scans the same range, so all
-    /// threads either reach the sparse instruction or fail the same check.
+    /// Emits a loop that traps if any selector byte fails to encode two increasing pair indices. Every thread scans the
+    /// same range, so all threads either reach the sparse instruction or fail the same check.
     fn validate_nvfp4_metadata(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -184,8 +242,20 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Assembles the packed fragments, incoming accumulators, optional pair selectors and scale registers in
-    /// intrinsic order. The first block argument selects the contraction chunk and the next four carry the sums.
+    /// Emits the loads that assemble the operands of one instruction and returns them in intrinsic order.
+    ///
+    ///   | Operands                  | Dense | Sparse | Contents                                                  |
+    ///   | ------------------------- | ----- | ------ | --------------------------------------------------------- |
+    ///   | Left-hand side fragments  | 4     | 4      | Rows `row` and `row + 8` at two positions along the chunk |
+    ///   | Right-hand side fragments | 2     | 4      | Column `column` at two or four positions along the chunk  |
+    ///   | Incoming accumulators     | 4     | 4      | Block arguments one through four                          |
+    ///   | Pair selectors            | 0     | 2      | Eight 4-bit selectors in one register and a constant zero |
+    ///   | Left-hand side scales     | 3     | 3      | Four magnitudes and two byte selectors                    |
+    ///   | Right-hand side scales    | 3     | 3      | Four magnitudes and two byte selectors                    |
+    ///
+    /// The first argument of `block` selects the contraction chunk and the next four carry the sums. `row` is the upper
+    /// output row that the thread owns, `column` the output column whose right-hand side elements it supplies and
+    /// `within` the index of the thread in its group of four.
     fn nvfp4_operands(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -203,7 +273,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let lane_base = append(block, arith::muli(within, eight, self.location)?)?;
         let chunk = block.argument(0)?.as_ref();
 
-        // Compression halves the left input's physical width. Both formats supply 64 stored values per chunk.
+        // Compression halves the physical width of the left-hand side input. Both formats supply 64 stored values per
+        // chunk.
         let contraction_base = append(block, arith::muli(chunk, left_chunk_width, self.location)?)?;
         let base = append(block, arith::addi(contraction_base, lane_base, self.location)?)?;
 
@@ -216,7 +287,7 @@ impl<'c, 't> Lowering<'c, 't> {
             operands.push(self.nvfp4_fragment(block, &inputs[0], &inputs[2], source_row, source_base, 16)?);
         }
 
-        // The right input always stores the full logical contraction dimension.
+        // The right-hand side input always stores the full logical contraction dimension.
         let base = if sparse {
             let instruction_width = self.index(block, 128)?;
             let logical_base = append(block, arith::muli(chunk, instruction_width, self.location)?)?;
@@ -268,6 +339,9 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Packs eight `E2M1` elements from a single scale block and applies the sign of their common scale.
+    ///
+    /// `base` is the index of the first element along the stored contraction and `scale_span` the number of stored
+    /// elements that share a scale. The fragment must not cross a scale block.
     fn nvfp4_fragment(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -295,8 +369,9 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::xori(fragment, mask, self.location)?)
     }
 
-    /// Packs four bytes of data or scales, or eight validated 4-bit selectors, with the earliest input in the low
-    /// bits of the register.
+    /// Packs four bytes of data or scales, or eight validated 4-bit selectors, into a 32-bit register with the earliest
+    /// input in the low bits. The source bytes are consecutive in `row` from `column`. Each contributes `bits` bits,
+    /// i.e., 8 for data and scales and 4 for selectors.
     fn nvfp4_register(
         &self,
         block: &mut DetachedBlock<'c, 't>,
