@@ -39,12 +39,14 @@ use ryft_xla_sys::triton::{
 
 use crate::kernels::lowering::arrays::validate_dot;
 use crate::kernels::{
-    COMPILER_SCHEMA_VERSION, CompiledKernel, Error, InstructionCounts, Options, TRITON_VERSION, Target, XLA_VERSION,
-    lowering, lowering_sha256,
+    COMPILER_SCHEMA_VERSION, CompiledKernel, Error, Options, TRITON_VERSION, Target, XLA_VERSION, lowering,
+    lowering_sha256,
 };
 
+#[cfg(feature = "cuda")]
+use crate::kernels::CUDA_POINTER_ALIGNMENT;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-use crate::kernels::Artifact;
+use crate::kernels::{Artifact, InstructionCounts};
 
 /// Notice that MLIR prints for the alignment attribute of a pointer parameter, which only Triton's analyses read.
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
@@ -498,9 +500,13 @@ impl KernelCompiler for Compiler {
                 Target::Rocm { architecture } => ("rocm", architecture.clone(), 64),
             };
 
-            // MLIR prints a notice for the alignment attribute of each pointer parameter. The native budget covers the
-            // notices, so that they do not displace the diagnostics of the kernel.
-            let notices = parameter_types.len() * ALIGNMENT_NOTICE.len();
+            // MLIR prints a notice for the alignment attribute of each CUDA pointer. Reserve room for these notices
+            // so that they do not displace the diagnostics of the kernel.
+            let notices = match target {
+                Target::Cuda { .. } => parameter_types.len() * ALIGNMENT_NOTICE.len(),
+                Target::Rocm { .. } => 0,
+            };
+
             let mut native = NativeCompilation(RYFT_XLA_Triton_Compile_Args::new(
                 unsafe { module.to_c_api() },
                 unsafe { StringRef::from(platform).to_c_api() },
@@ -600,7 +606,7 @@ impl KernelCompiler for Compiler {
                         None => (CudaArtifactFormat::Ptx, bytes),
                     };
 
-                    Artifact::Cuda(CudaKernelArtifact::new(
+                    let artifact = CudaKernelArtifact::new(
                         format,
                         bytes,
                         "ryft_kernel",
@@ -611,7 +617,9 @@ impl KernelCompiler for Compiler {
                             1,
                             vec![CudaKernelParameterType::DevicePointer; metadata.argument_count],
                         )?,
-                    )?)
+                    )?;
+
+                    Artifact::Cuda(artifact.with_pointer_alignment(CUDA_POINTER_ALIGNMENT)?)
                 }
                 #[cfg(feature = "rocm")]
                 Target::Rocm { architecture } => {
@@ -845,8 +853,8 @@ fn cuda_ptx_version(versions: &Value) -> Option<(&'static str, bool)> {
 }
 
 /// Lowers strict `F32` additions after Triton has assigned each element to one thread. A tensor-level retry would keep
-/// the whole program in a loop until its last lane succeeds. Inline assembly before layout could also update an element
-/// more than once when the layout replicates it.
+/// the whole program in a loop until its last thread succeeds. Inline assembly before layout could also update an
+/// element more than once when the layout replicates it.
 ///
 /// The pinned CUDA lowering emits one predicated instruction per element. Preserve its predicate, including the
 /// ownership check for replicated values. Reject unfamiliar forms instead of silently flushing subnormals.
@@ -1212,19 +1220,19 @@ mod tests {
 
     /// Emits an unsupported operation while lowering the body of a staged loop.
     #[kernel(crate = "ryft_kernels", inline)]
-    fn root(value: &Array) -> Array {
-        value.sqrt()
+    fn sine(value: &Array) -> Array {
+        value.sin()
     }
 
     /// Carries the result through a region so that the outer loop must preserve the inner diagnostic.
     #[kernel(crate = "ryft_kernels")]
-    fn iterated_root(
+    fn iterated_sine(
         #[input(data_type = F32, rank = 0)] input: &Array,
         #[output(data_type = F32, shape = [])] output: &mut Array,
     ) {
         let mut value = input.load();
         for step in 0..2 {
-            value = root(value);
+            value = sine(value);
         }
         output.store(value);
     }
@@ -1758,12 +1766,12 @@ mod tests {
 
     #[test]
     fn test_compiler_admit_instruction_location() {
-        let definition = iterated_root::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let definition = iterated_sine::definition(&ArrayType::scalar(DataType::F32)).unwrap();
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
         let (id, instruction) = entry
             .instructions_in_closure()
-            .find(|(_, instruction)| instruction.operation().name() == "sqrt")
+            .find(|(_, instruction)| instruction.operation().name() == "sin")
             .unwrap();
         assert_ne!(id.region(), entry.id());
 
@@ -1779,7 +1787,7 @@ mod tests {
             let error = result.unwrap_err();
             let KernelCompilationError::Unsupported {
                 owner,
-                operation: "sqrt",
+                operation: "sin",
                 requested,
                 capability,
                 location: Some(location),
@@ -1791,12 +1799,12 @@ mod tests {
 
             assert_eq!(owner, "ryft_triton::kernels");
             assert_eq!(capability, "direct Triton lowering");
-            assert_eq!(requested, "array operation or shape is outside the portable Triton subset");
-            assert!(matches!(source.as_ref(), Error::Unsupported { operation: "sqrt", reason } if reason == requested));
+            assert_eq!(requested, "requires a device math library, which the native compiler does not link");
+            assert!(matches!(source.as_ref(), Error::Unsupported { operation: "sin", reason } if reason == requested));
             assert_eq!(location.instruction(), id);
             assert_eq!(location.provenance(), instruction.provenance());
 
-            // The loop, the call to `root` and the operation inside it each introduce one source scope.
+            // The loop, the call to `sine` and the operation inside it each introduce one source scope.
             assert_eq!(location.to_string().matches(file!()).count(), 3);
             assert!(error.to_string().ends_with(&format!(" at {location}")));
         }
@@ -2009,6 +2017,7 @@ mod tests {
         let target = Target::Cuda { major: 10, minor: 0 };
         let options = Options::default();
         let output = compiler.compile(&kernel, &target, &options, &KernelSchedule::default()).unwrap();
+        assert!(matches!(output.artifact(), Artifact::Cuda(artifact) if artifact.pointer_alignment() == 16));
 
         if linked_versions().unwrap()["assembler_version"] == "13.4.92" {
             assert!(matches!(output.artifact(), Artifact::Cuda(artifact)
@@ -2152,7 +2161,7 @@ mod tests {
 
     #[test]
     fn test_lower_ptx_atomics() {
-        // An inactive or replicated lane skips the entire retry loop. Only failed comparisons retry.
+        // A thread with an inactive or replicated element skips the entire retry loop. Only failed comparisons retry.
         let source = "@%p1 atom.global.gpu.acq_rel.add.f32 %r2, [ %rd1 + 0 ], %r3;";
         let instructions = tokens(source).unwrap();
         let bytes = lower_ptx_atomics(source, &instructions, false, true, 1024).unwrap().unwrap();

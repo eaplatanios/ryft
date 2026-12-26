@@ -16,15 +16,18 @@
 //! mask itself, which is false on the physical padding. A [`MaskedSwapOperation`](ryft_kernels::MaskedSwapOperation) or
 //! a reference swap through global memory on an active grid requires a dead old value and lowers as a
 //! [store](ryft_kernels::KernelSwapLowering::Store). Promoted windows can yield a live old value. A reference add
-//! update loads its window under the validity mask, adds the update, and stores the sum under the same mask. Atomic
-//! additions use a masked `tt.atomic_rmw` at GPU scope. To preserve subnormals in strict `F32` additions, ROCm uses
-//! `tt.atomic_cas` and CUDA lowers the scalar additions after Triton selects the participating threads. A scalar
+//! update loads its window under the validity mask, adds the update and stores the sum under the same mask. A scalar
 //! reference update is broadcast to the window.
+//!
+//! Atomic additions use a masked `tt.atomic_rmw` at GPU scope. To preserve subnormals in strict `F32` additions, CUDA
+//! lowers the scalar additions after Triton selects the participating threads. ROCm guards a scalar `tt.atomic_cas`
+//! with the window validity and the explicit mask. Triton cannot mask individual comparisons in a tensor, so ROCm
+//! declines strict `F32` additions to non-scalar windows.
 //!
 //! Sequential grid axes become `scf.for` loops inside each program, nested in declared axis order, so every program
 //! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. A flat block
 //! index such as `worker + workers * step` tiles both axes when [`BlockMapping::has_mixed_radix_tiling`] proves that
-//! every grid point addresses a distinct window. The last step can leave some or all lanes of a worker masked.
+//! every grid point addresses a distinct window. The last step can leave some or all elements of a worker masked.
 //!
 //! When [loop bounds](VerifiedKernel::loop_bounds) determine the trip count on entry, the loop becomes an `scf.for`.
 //! Only an explicit pipeline hint sets `tt.num_stages`. Even when the requested count matches the kernel default, this
@@ -89,9 +92,9 @@
 //! accesses within a thread and makes no assumption about the relative progress of different threads.
 //!
 //! Different operations can distribute the same tensor over different threads. Several threads can load a copy of an
-//! element. The NVIDIA and AMD store lowerings suppress redundant writers using the layout's free-variable masks. For a
-//! scalar all lane and warp bits are free, so only lane zero of warp zero stores it. A subsequent read can run on
-//! another thread before that store, and two stores by different threads can land in either order.
+//! element. The NVIDIA and AMD store lowerings suppress redundant writers using the layout's free-variable masks. For
+//! a scalar all bits of the thread index are free, so only thread zero stores it. A subsequent read can run on another
+//! thread before that store, and two stores by different threads can land in either order.
 //!
 //! A CTA-scoped `ttg.barrier` with both global read and write address spaces orders those accesses across the program.
 //! Triton's common conversion lowers it to `gpu.barrier`. Control flow uses scalar predicates shared by the whole
@@ -155,7 +158,7 @@ use ryft_mlir::{
     UnknownLocationRef, Value, ValueRef,
 };
 
-use crate::kernels::{Error, Options, Target};
+use crate::kernels::{CUDA_POINTER_ALIGNMENT, Error, Options, Target};
 
 use self::arrays::integer_comparison;
 use self::memory::{device_shape, greatest_common_divisor, known_multiples, known_scalars, validate_memory_ordering};
@@ -603,7 +606,7 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Broadcasts the coordinates of one axis to the physical tile, including its padding lanes.
+    /// Broadcasts the coordinates of one axis to the physical tile, including its padding elements.
     fn axis_indices(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1045,7 +1048,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(_)) => {
                     let reference = inputs[0].reference()?;
                     let update = self.update(block, operation, reference, inputs[1].native()?, &input_types[1])?;
-                    let (pointer, valid) = self.pointers(block, reference, None, true)?;
+                    let (pointer, valid) = self.pointers(block, reference, None)?;
                     let zero = append(
                         block,
                         arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), location)?,
@@ -1627,19 +1630,25 @@ pub(super) fn lower_for_target<'c, 't>(
     lowering.grid(&mut block, kernel, &pointers, &mut coordinates, active, 0)?;
     block.append_operation(tt::r#return(&[], location)?)?;
 
-    // XLA aligns every device buffer to 64 bytes. Triton forms vector loads, vector stores and asynchronous copies
-    // only from pointers whose divisibility it knows.
-    let divisibility = context.dictionary_attribute(&[context.named_attribute(
-        context.identifier("tt.divisibility"),
-        context.integer_attribute(context.signless_integer_type(32), 16),
-    )]);
-    let divisibilities = context.array_attribute(&vec![divisibility; pointer_types.len()]);
+    // Triton uses pointer divisibility to select vector loads, vector stores and asynchronous copies. Only the CUDA
+    // launcher checks the alignment of each device pointer, including when the caller supplies a slice of a buffer.
+    let divisibilities = match target {
+        Target::Cuda { .. } => {
+            let divisibility = context.dictionary_attribute(&[context.named_attribute(
+                context.identifier("tt.divisibility"),
+                context.integer_attribute(context.signless_integer_type(32), CUDA_POINTER_ALIGNMENT as i64),
+            )]);
+            Some(context.array_attribute(&vec![divisibility; pointer_types.len()]))
+        }
+        Target::Rocm { .. } => None,
+    };
+
     let signature = context.function_type(&pointer_types, &[] as &[TypeRef<'_, '_>]);
     module.body()?.append_operation(tt::func(
         "ryft_kernel",
         signature.as_ref(),
         Some("public"),
-        Some(divisibilities),
+        divisibilities,
         None,
         block.try_into()?,
         location,
@@ -1744,11 +1753,11 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArraySliceAxis, AssertOperation, Compare, ConditionOperation, Context as CoreContext, DimensionBounds,
-        DimensionFromScalarOperation, DimensionSizeOperation, DimensionType, DimensionVariable, DotAlgorithm,
-        DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClasses, MAX_DIMENSION_EXTENT,
-        Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation,
-        ReferenceWrite, ReferenceWriteOperation, Shape, TypeError, WhileOperation,
+        ArrayElement, ArraySliceAxis, AssertOperation, Compare, ConditionOperation, Context as CoreContext,
+        DimensionBounds, DimensionFromScalarOperation, DimensionSizeOperation, DimensionType, DimensionVariable,
+        DotAlgorithm, DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClasses,
+        MAX_DIMENSION_EXTENT, Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation,
+        ReferenceSwapOperation, ReferenceWrite, ReferenceWriteOperation, Shape, TypeError, WhileOperation,
     };
     use ryft_kernels::{
         BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension,
@@ -1764,11 +1773,13 @@ mod tests {
     };
     use ryft_mlir::{OpRef, OperationRef, OperationResultRef, Region, WalkOrder, WalkResult};
 
+    #[cfg(feature = "cuda")]
+    use ryft_cuda::CudaArtifactFormat;
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use ryft_kernels::KernelCompiler;
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
-    use crate::kernels::tests::native_targets;
+    use crate::kernels::tests::{native_targets, operation_cases};
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use crate::kernels::{Artifact, Compiler};
 
@@ -1930,11 +1941,11 @@ mod tests {
 
     /// Orders whole, masked and tiled additions across parameters and loop iterations.
     #[kernel(crate = "ryft_kernels")]
-    fn ordered_additions(
-        #[inout(data_type = F32, rank = 1)] state: &mut Array,
-        #[inout(data_type = F32, rank = 1)] other: &mut Array,
+    fn ordered_additions<T: ArrayElement>(
+        #[inout(data_type = T, rank = 1)] state: &mut Array,
+        #[inout(data_type = T, rank = 1)] other: &mut Array,
     ) {
-        let values = ones::<f32>([4]);
+        let values = ones::<T>([4]);
         state.atomic_accumulate(values);
         other.atomic_accumulate_where(values, iota::<u32>(4) < 3u32);
         let tiles = state.tiles([2]);
@@ -1942,7 +1953,7 @@ mod tests {
 
         #[bound(2)]
         while i < 2u32 {
-            tiles.atomic_accumulate([i], ones::<f32>([2]));
+            tiles.atomic_accumulate([i], ones::<T>([2]));
             i += 1u32;
         }
     }
@@ -2127,7 +2138,8 @@ mod tests {
         let updates = input.tiles([4]).pad(0.0);
         let tiles = state.tiles([4]).pad(0.0);
         for i in 0..input.shape()[0].div_ceil(4) {
-            let update = updates.load([i]);
+            // These small inputs use a `U32` tile index to avoid a runtime assertion before the barrier.
+            let update = updates.load([i as u32]);
             tiles.store([1], tiles.load([1]) + update);
         }
     }
@@ -2419,6 +2431,11 @@ mod tests {
         assert_eq!(first.grid, [4, 1, 1]);
         assert_eq!(first.parameter_types, vec![r#type; 3]);
         assert_eq!(first.module.to_string(), second.module.to_string());
+
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        let amd =
+            lower_for_target(&context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert!(!amd.module.to_string().contains("tt.divisibility"));
     }
 
     #[test]
@@ -2689,8 +2706,8 @@ mod tests {
         let mut values = vec![-2.0f32; 128];
         values.extend([3.0; 128]);
         values.extend((0..128).map(|index| index as f32 - 64.0));
-        let retained = Array::vector(values.iter().map(|x| x.max(0.0)).collect::<Vec<_>>()).unwrap();
-        let negatives = Array::vector(values.iter().map(|x| x.min(0.0)).collect::<Vec<_>>()).unwrap();
+        let retained = Array::vector(values.iter().map(|&x| x.max(0.0)).collect::<Vec<_>>()).unwrap();
+        let negatives = Array::vector(values.iter().map(|&x| x.min(0.0)).collect::<Vec<_>>()).unwrap();
         let input = Array::vector(values).unwrap();
         assert_eq!(extract_negatives(&input), Ok((retained, negatives)));
 
@@ -2736,34 +2753,45 @@ mod tests {
         let compiler = Compiler::new();
         let vector = ArrayType::new_static(DataType::F32, [67]);
         let state = ArrayType::new_static(DataType::F32, [4]);
+        let wide_state = ArrayType::new_static(DataType::I64, [4]);
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
-        for definition in [
+        let definitions = [
             scratch_copy::definition(&vector).unwrap(),
             async_copy::definition(&vector).unwrap(),
             async_copy::definition(&vector).unwrap().batched(2, &[Some(1), Some(1)], 10).unwrap(),
             non_positive_exp_sum::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap(),
             extract_negatives::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap(),
-            ordered_additions::definition(&state, &state).unwrap(),
             update_tiles::definition(&vector, &vector).unwrap(),
-        ] {
-            // The native bridge rejects unresolved device functions, including any external math dependencies.
-            let kernel = definition.verify().unwrap();
-            for target in native_targets() {
+            ordered_additions::definition::<i64>(&wide_state, &wide_state).unwrap(),
+        ];
+        for target in native_targets() {
+            let addition = match target {
+                Target::Cuda { .. } => ordered_additions::definition::<f32>(&state, &state).unwrap(),
+                Target::Rocm { .. } => parallel_sum::definition(&state, &ArrayType::scalar(DataType::F32)).unwrap(),
+            };
+
+            let cases = operation_cases(&target).into_iter().map(|(_, definition, _)| definition).collect::<Vec<_>>();
+            for definition in definitions.iter().chain([&addition]).chain(&cases) {
+                // The native bridge rejects unresolved device functions, including any external math dependencies.
+                let kernel = definition.verify().unwrap();
                 let compiled = compiler.compile(&kernel, &target, &options, &schedule).unwrap();
-                assert_eq!(compiled.parameter_types().len(), 2);
+                let parameter_count = definition.operation().parameters().len();
+                assert_eq!(compiled.parameter_types().len(), parameter_count);
                 match compiled.artifact() {
                     #[cfg(feature = "cuda")]
-                    Artifact::Cuda(artifact) => {
+                    Artifact::Cuda(artifact) if artifact.format() == CudaArtifactFormat::Ptx => {
                         let ptx = from_utf8(artifact.bytes()).unwrap();
                         assert!(!ptx.contains(".extern .func"));
                         if !validate_memory_ordering(&kernel).unwrap().barriers_before.is_empty() {
                             assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
                         }
                     }
+                    #[cfg(feature = "cuda")]
+                    Artifact::Cuda(artifact) => assert_eq!(artifact.format(), CudaArtifactFormat::Cubin),
                     #[cfg(feature = "rocm")]
-                    Artifact::Rocm(artifact) => assert_eq!(artifact.parameter_count(), 2),
+                    Artifact::Rocm(artifact) => assert_eq!(artifact.parameter_count(), parameter_count),
                 }
             }
         }
@@ -3429,14 +3457,13 @@ mod tests {
         assert_eq!(mask.operation().unwrap().name().as_str().unwrap(), "arith.andi");
 
         let target = Target::Rocm { architecture: "gfx942".into() };
-        let lowered =
-            lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-        let loops = operations(&lowered.module, "scf.while");
-        assert_eq!(loops.len(), 1);
-        let mask = loops[0].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
-        assert_eq!(mask.name().as_str().unwrap(), "arith.andi");
-        let explicit = mask.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap();
-        assert_eq!(explicit.operation().unwrap().name().as_str().unwrap(), "arith.cmpi");
+        assert!(matches!(
+            lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "masked_atomic_add_update", reason })
+                if reason == "strict `F32` atomic additions on ROCm require a scalar window because `tt.atomic_cas` \
+                              cannot mask individual retries",
+        ));
 
         // The first addition also needs a barrier when another iteration can precede it.
         let definition = update::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap();
@@ -3445,10 +3472,52 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_masked_atomic_add_update_rocm_scalar() {
+        #[kernel(crate = "ryft_kernels")]
+        fn update(#[inout(data_type = F32, rank = 0)] state: &mut Array) {
+            state.atomic_accumulate_where(ones::<f32>([]), zeros::<u32>([]) > 0u32);
+        }
+
+        let definition = update::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        let lowered =
+            lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+
+        // The false explicit mask must prevent the first access. A comparison with unchanged bits would still touch
+        // memory.
+        let loops = operations(&lowered.module, "scf.while");
+        assert_eq!(loops.len(), 1);
+        let mask = loops[0].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(mask.name().as_str().unwrap(), "arith.andi");
+        let explicit = mask.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap();
+        assert_eq!(explicit.operation().unwrap().name().as_str().unwrap(), "arith.cmpi");
+        let before = loops[0].region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let condition = before.terminator().unwrap().unwrap();
+        assert_eq!(condition.operand_value(0).unwrap(), before.argument(1).unwrap().as_ref());
+
+        // Only the body can access storage. The bitwise mismatch controls the next attempt.
+        assert!(operations(&lowered.module, "tt.load").is_empty());
+        let after = loops[0].region(1).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let atomics = operations(&lowered.module, "tt.atomic_cas");
+        assert_eq!(atomics.len(), 1);
+        assert_eq!(atomics[0].parent_block().unwrap(), Some(after));
+        let yielded = after.terminator().unwrap().unwrap();
+        assert_eq!(yielded.operand_value(0).unwrap(), atomics[0].result(0).unwrap().as_ref());
+        let retry = yielded.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(retry.name().as_str().unwrap(), "arith.cmpi");
+        // SAFETY: The operation name above identifies the integer comparison.
+        let comparison = unsafe { retry.cast::<CmpiOperationRef>() }.unwrap();
+        assert_eq!(comparison.predicate().unwrap(), IntegerComparisonPredicate::NotEqual);
+        assert_eq!(operations(&lowered.module, "tt.bitcast").len(), 2);
+    }
+
+    #[test]
     fn test_lower_atomic_tile_store() {
         #[kernel(crate = "ryft_kernels", grid(i = 2))]
-        fn update(
-            #[inout(data_type = U32, rank = 1)] state: &mut Array,
+        fn update<T: ArrayElement>(
+            #[inout(data_type = T, rank = 1)] state: &mut Array,
             #[inout(data_type = F32, rank = 1)] totals: &mut Array,
         ) {
             let tiles = state.tiles([2]);
@@ -3458,29 +3527,39 @@ mod tests {
             for j in 0..2 {
                 sums.reduce_sum([j], ones::<f32>([2]));
             }
-            tiles.atomic_accumulate([i], ones::<u32>([2]));
+            tiles.atomic_accumulate([i], ones::<T>([2]));
         }
 
-        let definition =
-            update::definition(&ArrayType::new_static(DataType::U32, [3]), &ArrayType::new_static(DataType::F32, [3]))
-                .unwrap();
+        let state = |data_type| ArrayType::new_static(data_type, [3]);
         let context = Context::new();
-        let kernel = definition.verify().unwrap();
-        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
-        assert!(operations(&lowered.module, "ttg.barrier").is_empty());
-        let atomics = operations(&lowered.module, "tt.atomic_rmw");
-        assert_eq!(atomics.len(), 2);
-        let reduction = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
-        assert_eq!(reduction.atomic_rmw_op().unwrap().value(), Ok(RmwOp::FloatAdd));
-        assert_eq!(reduction.sem().unwrap().value(), Ok(MemSemantic::Relaxed));
-        assert_eq!(reduction.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
-        assert!(reduction.mask().unwrap().is_some());
+        for (definition, width) in [
+            (update::definition::<u32>(&state(DataType::U32), &state(DataType::F32)).unwrap(), 32),
+            (update::definition::<i64>(&state(DataType::I64), &state(DataType::F32)).unwrap(), 64),
+        ] {
+            let kernel = definition.verify().unwrap();
 
-        let addition = unsafe { atomics[1].cast::<AtomicRmwOperationRef>() }.unwrap();
-        assert_eq!(addition.atomic_rmw_op().unwrap().value(), Ok(RmwOp::Add));
-        assert_eq!(addition.sem().unwrap().value(), Ok(MemSemantic::AcquireRelease));
-        assert_eq!(addition.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
-        assert!(addition.mask().unwrap().is_some());
+            // The restriction on ROCm concerns only strict floating-point additions.
+            for target in [Target::Cuda { major: 12, minor: 1 }, Target::Rocm { architecture: "gfx942".into() }] {
+                let lowered =
+                    lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+                        .unwrap();
+                assert!(operations(&lowered.module, "ttg.barrier").is_empty());
+                let atomics = operations(&lowered.module, "tt.atomic_rmw");
+                assert_eq!(atomics.len(), 2);
+                let reduction = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
+                assert_eq!(reduction.atomic_rmw_op().unwrap().value(), Ok(RmwOp::FloatAdd));
+                assert_eq!(reduction.sem().unwrap().value(), Ok(MemSemantic::Relaxed));
+                assert_eq!(reduction.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
+                assert!(reduction.mask().unwrap().is_some());
+
+                let addition = unsafe { atomics[1].cast::<AtomicRmwOperationRef>() }.unwrap();
+                assert_eq!(addition.atomic_rmw_op().unwrap().value(), Ok(RmwOp::Add));
+                assert_eq!(addition.sem().unwrap().value(), Ok(MemSemantic::AcquireRelease));
+                assert_eq!(addition.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
+                assert!(addition.mask().unwrap().is_some());
+                assert!(atomics[1].to_string().contains(&format!("tensor<2xi{width}>")));
+            }
+        }
     }
 
     #[test]
@@ -3545,7 +3624,7 @@ mod tests {
         // The masked update can execute on different threads from the first update. Each iteration must also wait
         // for the preceding update, including the previous iteration's.
         let array = ArrayType::new_static(DataType::F32, [4]);
-        let definition = ordered_additions::definition(&array, &array).unwrap();
+        let definition = ordered_additions::definition::<f32>(&array, &array).unwrap();
         let kernel = definition.verify().unwrap();
         let ordering = validate_memory_ordering(&kernel).unwrap();
         let mut ordered = ordering
@@ -3568,6 +3647,7 @@ mod tests {
         }
 
         let lowered = lowered.unwrap();
+
         let mut sequence = Vec::new();
         lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             let name = operation.name();
@@ -3582,6 +3662,16 @@ mod tests {
             sequence,
             ["tt.atomic_rmw", "ttg.barrier", "tt.atomic_rmw", "scf.for", "ttg.barrier", "tt.atomic_rmw"]
         );
+
+        // Even the first addition, with a whole window and no explicit mask, can have a partial retry.
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        assert!(matches!(
+            lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "reference_atomic_add_update", reason })
+                if reason == "strict `F32` atomic additions on ROCm require a scalar window because `tt.atomic_cas` \
+                              cannot mask individual retries",
+        ));
     }
 
     #[test]
@@ -3699,7 +3789,7 @@ mod tests {
         let mask = store.mask().unwrap().unwrap().cast::<OperationResultRef>().unwrap();
         assert_eq!(mask.operation().unwrap().name().as_str().unwrap(), "arith.andi");
 
-        // The masked update yields the previous carry for inactive lanes.
+        // The masked update yields the previous carry for inactive elements.
         let yields = operations(&lowered.module, "scf.yield");
         let update = yields.last().unwrap().operand_value(0).unwrap().cast::<OperationResultRef>().unwrap();
         let select = update.operation().unwrap();
@@ -4222,7 +4312,9 @@ mod tests {
         let definition = read_written_slice::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap();
         let kernel = definition.verify().unwrap();
         let compiler = Compiler::new();
-        let options = Options::default();
+
+        // Two CUDA warps copy four floats per thread before reading the slice.
+        let options = Options::default().with_warp_count(2).unwrap();
         for stages in [1, 2, 3] {
             let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             for target in native_targets() {
@@ -4230,6 +4322,11 @@ mod tests {
                 match compiled.artifact() {
                     #[cfg(feature = "cuda")]
                     Artifact::Cuda(artifact) => {
+                        assert_eq!(artifact.pointer_alignment(), 16);
+                        let counts = compiled.instruction_counts().unwrap();
+                        assert!(counts.vector_global_loads() > 0);
+                        assert!(counts.vector_global_stores() > 0);
+
                         let ptx = from_utf8(artifact.bytes()).unwrap();
                         assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
                     }
@@ -4293,7 +4390,7 @@ mod tests {
         let definition = update::definition(&array, &array).unwrap();
         assert_eq!(
             rejection(&definition),
-            ("tile_store", "atomic additions require F32, I32 or U32 elements".to_owned())
+            ("tile_store", "atomic additions require F32, I32, I64 or U32 elements".to_owned())
         );
     }
 

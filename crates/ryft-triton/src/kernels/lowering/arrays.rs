@@ -1,9 +1,15 @@
-//! Typed elementwise operations and reductions on logical arrays with power-of-two physical tiles.
+//! Typed elementwise operations, reductions, slices and concatenation on logical arrays with power-of-two physical
+//! tiles.
+//!
+//! The host interpreter in `ryft-core` defines the result of each operation. Where a native operation leaves a case
+//! undefined, such as a zero divisor, the lowering selects the canonical result. Elementwise functions use `arith` and
+//! `math` operations when Triton turns them into instructions. Others call LLVM intrinsics that both targets support.
+//! The native compiler links no device math library, so functions that need one are rejected before compilation.
 
 use ryft_core::{
     ARG_MAX_OPERATION_NAME, Accuracy, Array, ArrayOperation, ArrayType, ComparisonDirection, DOT_OPERATION_NAME,
     DataType, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotOperation, DotPrecision,
-    Operation as CoreOperation, ProgramError, ReduceOperation, ReductionKind,
+    Operation as CoreOperation, ProgramError, ReduceOperation, ReductionKind, RoundingMethod, ShiftKind,
 };
 use ryft_mlir::dialects::triton::tt;
 use ryft_mlir::dialects::{arith, math};
@@ -45,6 +51,35 @@ impl<'c, 't> Lowering<'c, 't> {
             _ => return Err(Error::Unsupported { operation: "array", reason: "unsupported constant type".into() }),
         };
         self.splat(block, scalar, data_type, shape)
+    }
+
+    /// Emits an integer or Boolean literal and broadcasts it to the requested logical tile.
+    fn integer_tile(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: i64,
+        data_type: DataType,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let element = match data_type {
+            DataType::Boolean => self.context.signless_integer_type(1),
+            DataType::I64 => self.context.signless_integer_type(64),
+            _ => self.context.signless_integer_type(32),
+        };
+        let value = append(block, arith::constant(self.context.integer_attribute(element, value), self.location)?)?;
+        self.splat(block, value, data_type, shape)
+    }
+
+    /// Emits an `F32` literal and broadcasts it to the requested logical tile.
+    fn float_tile(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: f64,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let attribute = self.context.float_attribute(self.context.float32_type(), value);
+        let value = append(block, arith::constant(attribute, self.location)?)?;
+        self.splat(block, value, DataType::F32, shape)
     }
 
     /// Emits the coordinates of a tile of type `output` along `axis`. Coordinates in the physical padding exceed the
@@ -145,8 +180,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Reduces pairs of values and logical indices. A NaN wins against every number, and equal candidates (including
-    /// two NaNs or signed zeros) keep the lower index. Padded lanes take negative infinity with an index larger than
-    /// any valid index, so even a row of negative infinities selects its first element.
+    /// two NaNs or signed zeros) keep the lower index. Padded elements take negative infinity with an index larger
+    /// than any valid index, so even a row of negative infinities selects its first element.
     fn argmax(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -221,6 +256,383 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(result.result(1)?.as_ref())
     }
 
+    /// Compares inputs of type `data_type`, ordering integers by their signedness. A NaN compares unequal to every
+    /// number, and every other comparison with a NaN is false.
+    fn compare(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        direction: ComparisonDirection,
+        left: Native<'c, 't>,
+        right: Native<'c, 't>,
+        data_type: DataType,
+    ) -> Result<Native<'c, 't>, Error> {
+        if matches!(data_type, DataType::F16 | DataType::BF16 | DataType::F32) {
+            append(block, arith::cmpf(left, right, float_comparison(direction), self.location)?)
+        } else {
+            let unsigned = matches!(data_type, DataType::Boolean | DataType::U32);
+            append(block, arith::cmpi(left, right, integer_comparison(direction, unsigned), self.location)?)
+        }
+    }
+
+    /// Computes an elementwise minimum or maximum. The `F32` forms propagate NaNs and order negative zero below
+    /// positive zero.
+    fn extremum(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        maximum: bool,
+        left: Native<'c, 't>,
+        right: Native<'c, 't>,
+        data_type: DataType,
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        match (data_type, maximum) {
+            (DataType::F32, false) => append(block, arith::minimumf(left, right, location)?),
+            (DataType::F32, true) => append(block, arith::maximumf(left, right, location)?),
+            (DataType::U32, false) => append(block, arith::minui(left, right, location)?),
+            (DataType::U32, true) => append(block, arith::maxui(left, right, location)?),
+            (_, false) => append(block, arith::minsi(left, right, location)?),
+            (_, true) => append(block, arith::maxsi(left, right, location)?),
+        }
+    }
+
+    /// Computes the elementwise sign. Zeros keep their sign bit and NaNs pass through.
+    fn sign(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: Native<'c, 't>,
+        data_type: DataType,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        let zero = self.zero_or_one(block, data_type, shape, false)?;
+        let one = self.zero_or_one(block, data_type, shape, true)?;
+        let positive = self.compare(block, ComparisonDirection::GreaterThan, value, zero, data_type)?;
+        let result = append(block, arith::select(positive, one, value, location)?)?;
+
+        let minus_one = match data_type {
+            DataType::U32 => return Ok(result),
+            DataType::F32 => self.float_tile(block, -1.0, shape)?,
+            _ => self.integer_tile(block, -1, data_type, shape)?,
+        };
+
+        let negative = self.compare(block, ComparisonDirection::LessThan, value, zero, data_type)?;
+        append(block, arith::select(negative, minus_one, result, location)?)
+    }
+
+    /// Subtracts integers and saturates at the bounds of `data_type`.
+    fn saturating_sub(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        left: Native<'c, 't>,
+        right: Native<'c, 't>,
+        data_type: DataType,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        if data_type == DataType::U32 {
+            let bounded = append(block, arith::maxui(left, right, location)?)?;
+            return append(block, arith::subi(bounded, right, location)?);
+        }
+
+        // Signed subtraction overflows only if the inputs have different signs and the wrapped difference does not
+        // have the sign of the left input.
+        let difference = append(block, arith::subi(left, right, location)?)?;
+        let opposite_signs = append(block, arith::xori(left, right, location)?)?;
+        let sign_changed = append(block, arith::xori(left, difference, location)?)?;
+        let overflow = append(block, arith::andi(opposite_signs, sign_changed, location)?)?;
+        let zero = self.zero_or_one(block, data_type, shape, false)?;
+        let overflow = self.compare(block, ComparisonDirection::LessThan, overflow, zero, data_type)?;
+
+        let minimum = i64::MIN >> (64 - data_type.bit_width());
+        let negative = self.compare(block, ComparisonDirection::LessThan, left, zero, data_type)?;
+        let maximum = self.integer_tile(block, !minimum, data_type, shape)?;
+        let minimum = self.integer_tile(block, minimum, data_type, shape)?;
+        let saturated = append(block, arith::select(negative, minimum, maximum, location)?)?;
+
+        append(block, arith::select(overflow, saturated, difference, location)?)
+    }
+
+    /// Computes a truncating integer quotient or remainder. The native operations are undefined for a zero divisor and
+    /// for the quotient of the signed minimum and -1. Dividing by one instead yields the canonical results of the
+    /// latter, and a zero divisor selects a quotient with all bits set or the dividend as the remainder.
+    fn integer_div_or_rem(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        remainder: bool,
+        left: Native<'c, 't>,
+        right: Native<'c, 't>,
+        data_type: DataType,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        let unsigned = data_type == DataType::U32;
+        let zero = self.zero_or_one(block, data_type, shape, false)?;
+        let one = self.zero_or_one(block, data_type, shape, true)?;
+        let minus_one = self.integer_tile(block, -1, data_type, shape)?;
+
+        let zero_divisor = self.compare(block, ComparisonDirection::Equal, right, zero, data_type)?;
+        let undefined = if unsigned {
+            zero_divisor
+        } else {
+            let minimum = self.integer_tile(block, i64::MIN >> (64 - data_type.bit_width()), data_type, shape)?;
+            let left_minimum = self.compare(block, ComparisonDirection::Equal, left, minimum, data_type)?;
+            let right_minus_one = self.compare(block, ComparisonDirection::Equal, right, minus_one, data_type)?;
+            let overflow = append(block, arith::andi(left_minimum, right_minus_one, location)?)?;
+            append(block, arith::ori(zero_divisor, overflow, location)?)?
+        };
+
+        let divisor = append(block, arith::select(undefined, one, right, location)?)?;
+        let result = match (remainder, unsigned) {
+            (false, false) => append(block, arith::divsi(left, divisor, location)?)?,
+            (false, true) => append(block, arith::divui(left, divisor, location)?)?,
+            (true, false) => append(block, arith::remsi(left, divisor, location)?)?,
+            (true, true) => append(block, arith::remui(left, divisor, location)?)?,
+        };
+
+        append(block, arith::select(zero_divisor, if remainder { left } else { minus_one }, result, location)?)
+    }
+
+    /// Computes `exp(value) - 1` on ROCm. For results near zero, multiplying the rounded difference by
+    /// `value / log(exp(value))` cancels the rounding error of the exponential.
+    fn exp_m1(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: Native<'c, 't>,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        let one = self.zero_or_one(block, DataType::F32, shape, true)?;
+        let half = self.float_tile(block, 0.5, shape)?;
+        let two = self.float_tile(block, 2.0, shape)?;
+
+        let exponential = append(block, math::exp(value, location)?)?;
+        let difference = append(block, arith::subf(exponential, one, location)?)?;
+        let logarithm = append(block, math::log(exponential, location)?)?;
+        let correction = append(block, arith::divf(value, logarithm, location)?)?;
+        let corrected = append(block, arith::mulf(difference, correction, location)?)?;
+
+        let above = self.compare(block, ComparisonDirection::GreaterThan, exponential, half, DataType::F32)?;
+        let below = self.compare(block, ComparisonDirection::LessThan, exponential, two, DataType::F32)?;
+        let near_zero = append(block, arith::andi(above, below, location)?)?;
+        let result = append(block, arith::select(near_zero, corrected, difference, location)?)?;
+
+        // The logarithm of one is zero. Returning the input also preserves signed zeros.
+        let unit = self.compare(block, ComparisonDirection::Equal, exponential, one, DataType::F32)?;
+        append(block, arith::select(unit, value, result, location)?)
+    }
+
+    /// Computes `log(1 + value)` on ROCm. Multiplying the logarithm by `value / ((1 + value) - 1)` cancels the rounding
+    /// error of the sum.
+    fn ln_1p(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: Native<'c, 't>,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        let one = self.zero_or_one(block, DataType::F32, shape, true)?;
+        let infinity = self.float_tile(block, f64::INFINITY, shape)?;
+
+        let sum = append(block, arith::addf(one, value, location)?)?;
+        let logarithm = append(block, math::log(sum, location)?)?;
+        let difference = append(block, arith::subf(sum, one, location)?)?;
+        let correction = append(block, arith::divf(value, difference, location)?)?;
+        let corrected = append(block, arith::mulf(logarithm, correction, location)?)?;
+
+        // The correction is undefined for an infinite sum and for a sum of one. In the latter case, returning the input
+        // also preserves signed zeros.
+        let infinite = self.compare(block, ComparisonDirection::Equal, sum, infinity, DataType::F32)?;
+        let result = append(block, arith::select(infinite, logarithm, corrected, location)?)?;
+        let unit = self.compare(block, ComparisonDirection::Equal, sum, one, DataType::F32)?;
+        append(block, arith::select(unit, value, result, location)?)
+    }
+
+    /// Computes `log(exp(left) + exp(right))` on ROCm from the larger input and the distance between the inputs.
+    fn log_add_exp(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        left: Native<'c, 't>,
+        right: Native<'c, 't>,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        let difference = append(block, arith::subf(left, right, location)?)?;
+        let distance = append(block, math::absf(difference, location)?)?;
+        let negated = append(block, arith::negf(distance, location)?)?;
+        let ratio = append(block, math::exp(negated, location)?)?;
+        let correction = self.ln_1p(block, ratio, shape)?;
+        let larger = self.extremum(block, true, left, right, DataType::F32)?;
+        let result = append(block, arith::addf(larger, correction, location)?)?;
+
+        // The difference is NaN for a NaN input and for equal infinities. The sum of the inputs is correct for both.
+        let sum = append(block, arith::addf(left, right, location)?)?;
+        let undefined = self.compare(block, ComparisonDirection::NotEqual, difference, difference, DataType::F32)?;
+        append(block, arith::select(undefined, sum, result, location)?)
+    }
+
+    /// Computes `1 / (1 + exp(-value))` from the exponential of a non-positive number, which cannot overflow.
+    fn logistic(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: Native<'c, 't>,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        let zero = self.zero_or_one(block, DataType::F32, shape, false)?;
+        let one = self.zero_or_one(block, DataType::F32, shape, true)?;
+
+        let magnitude = append(block, math::absf(value, location)?)?;
+        let negated = append(block, arith::negf(magnitude, location)?)?;
+        let exponential = append(block, math::exp(negated, location)?)?;
+        let non_negative = self.compare(block, ComparisonDirection::GreaterThanOrEqual, value, zero, DataType::F32)?;
+        let numerator = append(block, arith::select(non_negative, one, exponential, location)?)?;
+        let denominator = append(block, arith::addf(one, exponential, location)?)?;
+
+        append(block, arith::divf(numerator, denominator, location)?)
+    }
+
+    /// Applies the scalar LLVM intrinsic `name` to each element. Triton lowers the corresponding `math` operations to
+    /// calls into a device math library, which the native compiler rejects. Both targets select instructions for the
+    /// intrinsics that this module uses.
+    fn intrinsic(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        name: &str,
+        inputs: &[Native<'c, 't>],
+        output: &ArrayType,
+    ) -> Result<Native<'c, 't>, Error> {
+        let output_type = self.r#type(output.data_type(), &shape(output)?)?;
+        append(block, tt::extern_elementwise(inputs, "", "", name, true, output_type, self.location)?)
+    }
+
+    /// Shifts integers by an unsigned number of bits. The native shifts are undefined for an amount of at least the bit
+    /// width. Such an amount yields zero or, for an arithmetic right shift, copies of the most significant bit.
+    fn shift(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        kind: ShiftKind,
+        value: Native<'c, 't>,
+        amount: Native<'c, 't>,
+        data_type: DataType,
+        shape: &[usize],
+    ) -> Result<Native<'c, 't>, Error> {
+        let location = self.location;
+        let width = data_type.bit_width() as i64;
+        let shifted = match kind {
+            ShiftKind::Left => append(block, arith::shli(value, amount, location)?)?,
+            ShiftKind::RightLogical => append(block, arith::shrui(value, amount, location)?)?,
+            ShiftKind::RightArithmetic => {
+                let last = self.integer_tile(block, width - 1, data_type, shape)?;
+                let amount = append(block, arith::minui(amount, last, location)?)?;
+                return append(block, arith::shrsi(value, amount, location)?);
+            }
+        };
+
+        let width = self.integer_tile(block, width, data_type, shape)?;
+        let zero = self.zero_or_one(block, data_type, shape, false)?;
+        let in_range = integer_comparison(ComparisonDirection::LessThan, true);
+        let in_range = append(block, arith::cmpi(amount, width, in_range, location)?)?;
+        append(block, arith::select(in_range, shifted, zero, location)?)
+    }
+
+    /// Selects `extent` elements along `axis` of a tile with the logical shape `input_shape`, at the positions
+    /// `start + stride * index`. Positions outside the input select its first or last element.
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        input: Native<'c, 't>,
+        data_type: DataType,
+        input_shape: &[usize],
+        axis: usize,
+        extent: usize,
+        start: i64,
+        stride: i64,
+    ) -> Result<Native<'c, 't>, Error> {
+        let mut output_shape = input_shape.to_vec();
+        output_shape[axis] = extent;
+
+        // Tiles with equal physical shapes differ only in their padding.
+        let physical_shape = self.physical(&output_shape)?;
+        if start == 0 && stride == 1 && physical_shape == self.physical(input_shape)? {
+            return Ok(input);
+        }
+
+        let location = self.location;
+        let mut position = self.axis_indices(block, &output_shape, axis)?;
+        if stride != 1 {
+            let stride = self.integer_tile(block, stride, DataType::I64, &output_shape)?;
+            position = append(block, arith::muli(position, stride, location)?)?;
+        }
+
+        if start != 0 {
+            let start = self.integer_tile(block, start, DataType::I64, &output_shape)?;
+            position = append(block, arith::addi(position, start, location)?)?;
+        }
+
+        if start < 0 {
+            let first = self.zero_or_one(block, DataType::I64, &output_shape, false)?;
+            position = append(block, arith::maxsi(position, first, location)?)?;
+        }
+
+        // Even when every logical position is valid, the padding of the output can refer to a position after the input.
+        let last = input_shape[axis].saturating_sub(1) as i64;
+        let last = self.integer_tile(block, last, DataType::I64, &output_shape)?;
+        position = append(block, arith::minsi(position, last, location)?)?;
+
+        let position = append(block, arith::trunci(position, self.r#type(DataType::I32, &output_shape)?, location)?)?;
+        append(
+            block,
+            tt::gather(input, position, axis as i64, false, self.r#type(data_type, &output_shape)?, location)?,
+        )
+    }
+
+    /// Joins tiles along `axis`. Every input is gathered to the output shape because padding can separate the last
+    /// element of one input from the first element of the next.
+    fn concatenate(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        inputs: &[Native<'c, 't>],
+        types: &[ArrayType],
+        axis: usize,
+        output: &ArrayType,
+    ) -> Result<Native<'c, 't>, Error> {
+        let output_shape = shape(output)?;
+        let mut result = None;
+        let mut offset = 0;
+        for (input, r#type) in inputs.iter().zip(types) {
+            let input_shape = shape(r#type)?;
+            if input_shape[axis] == 0 {
+                continue;
+            }
+
+            let part = self.gather(
+                block,
+                *input,
+                output.data_type(),
+                &input_shape,
+                axis,
+                output_shape[axis],
+                -(offset as i64),
+                1,
+            )?;
+            result = Some(match result {
+                Some(previous) => {
+                    let coordinates = self.axis_indices(block, &output_shape, axis)?;
+                    let offset = self.integer_tile(block, offset as i64, DataType::I64, &output_shape)?;
+                    let earlier =
+                        self.compare(block, ComparisonDirection::LessThan, coordinates, offset, DataType::I64)?;
+                    append(block, arith::select(earlier, previous, part, self.location)?)?
+                }
+                None => part,
+            });
+            offset += input_shape[axis];
+        }
+
+        // If every input is empty along the axis, then so is the output.
+        Ok(result.unwrap_or(inputs[0]))
+    }
+
     /// Constructs admitted arithmetic over canonical logical array types.
     pub(super) fn array(
         &mut self,
@@ -243,18 +655,55 @@ impl<'c, 't> Lowering<'c, 't> {
             });
         }
 
-        let output_type = self.r#type(output.data_type(), &output_shape)?;
+        // The native compiler resolves no external device functions. ROCm computes logarithms without a library.
+        if matches!(
+            operation,
+            ArrayOperation::Pow(_)
+                | ArrayOperation::Sin(_)
+                | ArrayOperation::Cos(_)
+                | ArrayOperation::Tan(_)
+                | ArrayOperation::Tanh(_)
+                | ArrayOperation::Atan2(_)
+                | ArrayOperation::Erf(_)
+        ) || self.cuda_capability.is_some()
+            && matches!(
+                operation,
+                ArrayOperation::ExpM1(_)
+                    | ArrayOperation::Log(_)
+                    | ArrayOperation::Ln1p(_)
+                    | ArrayOperation::LogAddExp(_)
+            )
+        {
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "requires a device math library, which the native compiler does not link".into(),
+            });
+        }
+
+        let data_type = output.data_type();
+        let is_float = data_type == DataType::F32;
+        let is_integer = matches!(data_type, DataType::I32 | DataType::I64 | DataType::U32);
+        let is_bitwise = is_integer || data_type == DataType::Boolean;
+        let output_type = self.r#type(data_type, &output_shape)?;
         let location = self.location;
 
         let mut values = inputs.to_vec();
         if matches!(
             operation,
-            ArrayOperation::Add(_)
+            ArrayOperation::Min(_)
+                | ArrayOperation::Max(_)
+                | ArrayOperation::Clamp(_)
+                | ArrayOperation::Add(_)
                 | ArrayOperation::Sub(_)
+                | ArrayOperation::SaturatingSub(_)
                 | ArrayOperation::Mul(_)
                 | ArrayOperation::Div(_)
-                | ArrayOperation::Min(_)
-                | ArrayOperation::Max(_)
+                | ArrayOperation::Rem(_)
+                | ArrayOperation::LogAddExp(_)
+                | ArrayOperation::And(_)
+                | ArrayOperation::Or(_)
+                | ArrayOperation::Xor(_)
+                | ArrayOperation::Shift(_)
                 | ArrayOperation::Compare(_)
                 | ArrayOperation::Select(_)
         ) {
@@ -295,63 +744,99 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             ArrayOperation::Iota(iota) => self.iota(block, operation, iota.dimension(), output)?,
             ArrayOperation::IotaLike(iota) => self.iota(block, operation, iota.dimension(), output)?,
-            ArrayOperation::ArgMax(reduction) => self.argmax(block, inputs[0], &types[0], reduction.axis(), output)?,
-            ArrayOperation::Add(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::addf(values[0], values[1], location)?)?
+            ArrayOperation::Min(_) | ArrayOperation::Max(_) if is_float || is_integer => {
+                let maximum = matches!(operation, ArrayOperation::Max(_));
+                self.extremum(block, maximum, values[0], values[1], data_type)?
             }
-            ArrayOperation::Add(_) if matches!(output.data_type(), DataType::I64 | DataType::I32 | DataType::U32) => {
-                append(block, arith::addi(values[0], values[1], location)?)?
+            ArrayOperation::Clamp(_) if is_float || is_integer => {
+                let raised = self.extremum(block, true, values[1], values[0], data_type)?;
+                self.extremum(block, false, raised, values[2], data_type)?
             }
-            ArrayOperation::Sub(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::subf(values[0], values[1], location)?)?
+            ArrayOperation::Sign(_) if is_float || is_integer => {
+                self.sign(block, inputs[0], data_type, &output_shape)?
             }
-            ArrayOperation::SaturatingSub(_) => {
-                return Err(Error::Unsupported {
-                    operation: operation.name(),
-                    reason: "integer saturation has no portable Triton implementation".into(),
-                });
+            ArrayOperation::Neg(_) if is_float => append(block, arith::negf(inputs[0], location)?)?,
+            ArrayOperation::Neg(_) if is_integer => {
+                let zero = self.zero_or_one(block, data_type, &output_shape, false)?;
+                append(block, arith::subi(zero, inputs[0], location)?)?
             }
-            ArrayOperation::Mul(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::mulf(values[0], values[1], location)?)?
+            ArrayOperation::Abs(_) if is_float => append(block, math::absf(inputs[0], location)?)?,
+            ArrayOperation::Abs(_) if is_integer => append(block, math::absi(inputs[0], location)?)?,
+            ArrayOperation::Add(_) if is_float => append(block, arith::addf(values[0], values[1], location)?)?,
+            ArrayOperation::Add(_) if is_integer => append(block, arith::addi(values[0], values[1], location)?)?,
+            ArrayOperation::Sub(_) if is_float => append(block, arith::subf(values[0], values[1], location)?)?,
+            ArrayOperation::Sub(_) if is_integer => append(block, arith::subi(values[0], values[1], location)?)?,
+            ArrayOperation::SaturatingSub(_) if is_integer => {
+                self.saturating_sub(block, values[0], values[1], data_type, &output_shape)?
             }
-            ArrayOperation::Mul(_) if matches!(output.data_type(), DataType::I32 | DataType::U32) => {
-                append(block, arith::muli(values[0], values[1], location)?)?
+            ArrayOperation::Mul(_) if is_float => append(block, arith::mulf(values[0], values[1], location)?)?,
+            ArrayOperation::Mul(_) if is_integer => append(block, arith::muli(values[0], values[1], location)?)?,
+            ArrayOperation::Div(_) if is_float => append(block, arith::divf(values[0], values[1], location)?)?,
+            ArrayOperation::Rem(_) if is_float => append(block, arith::remf(values[0], values[1], location)?)?,
+            ArrayOperation::Div(_) | ArrayOperation::Rem(_) if is_integer => {
+                let remainder = matches!(operation, ArrayOperation::Rem(_));
+                self.integer_div_or_rem(block, remainder, values[0], values[1], data_type, &output_shape)?
             }
-            ArrayOperation::Div(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::divf(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Neg(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::negf(inputs[0], location)?)?
-            }
-            ArrayOperation::Max(_) if output.data_type() == DataType::F32 => {
-                append(block, arith::maximumf(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Min(_) if output.data_type() == DataType::I32 => {
-                append(block, arith::minsi(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Max(_) if output.data_type() == DataType::I32 => {
-                append(block, arith::maxsi(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Min(_) if output.data_type() == DataType::U32 => {
-                append(block, arith::minui(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Max(_) if output.data_type() == DataType::U32 => {
-                append(block, arith::maxui(values[0], values[1], location)?)?
-            }
-            ArrayOperation::Rsqrt(rsqrt)
-                if output.data_type() == DataType::F32 && rsqrt.accuracy() == Accuracy::Default =>
-            {
-                append(block, math::rsqrt(inputs[0], location)?)?
-            }
-            ArrayOperation::Exp(exp) if output.data_type() == DataType::F32 => {
-                if exp.accuracy() != Accuracy::Default {
+            ArrayOperation::Sqrt(sqrt) if is_float => {
+                // This form rounds correctly, unlike `math.sqrt`, which Triton approximates on CUDA.
+                if matches!(sqrt.accuracy(), Accuracy::Tolerance(_)) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
-                        reason: "only default exponential accuracy is supported".into(),
+                        reason: "Triton has no qualified error tolerance".into(),
                     });
                 }
+                append(block, tt::precise_sqrt(inputs[0], output_type, location)?)?
+            }
+            ArrayOperation::Rsqrt(rsqrt) if is_float && rsqrt.accuracy() == Accuracy::Default => {
+                append(block, math::rsqrt(inputs[0], location)?)?
+            }
+            ArrayOperation::Exp(exp) if is_float => {
+                validate_default_accuracy(operation.name(), exp.accuracy())?;
                 append(block, math::exp(inputs[0], location)?)?
             }
+            ArrayOperation::ExpM1(exp_m1) if is_float => {
+                validate_default_accuracy(operation.name(), exp_m1.accuracy())?;
+                self.exp_m1(block, inputs[0], &output_shape)?
+            }
+            ArrayOperation::Log(log) if is_float => {
+                validate_default_accuracy(operation.name(), log.accuracy())?;
+                append(block, math::log(inputs[0], location)?)?
+            }
+            ArrayOperation::Ln1p(ln_1p) if is_float => {
+                validate_default_accuracy(operation.name(), ln_1p.accuracy())?;
+                self.ln_1p(block, inputs[0], &output_shape)?
+            }
+            ArrayOperation::LogAddExp(_) if is_float => self.log_add_exp(block, values[0], values[1], &output_shape)?,
+            ArrayOperation::Logistic(logistic) if is_float => {
+                validate_default_accuracy(operation.name(), logistic.accuracy())?;
+                self.logistic(block, inputs[0], &output_shape)?
+            }
+            ArrayOperation::Floor(_) if is_float => self.intrinsic(block, "llvm.floor.f32", &[inputs[0]], output)?,
+            ArrayOperation::Ceil(_) if is_float => self.intrinsic(block, "llvm.ceil.f32", &[inputs[0]], output)?,
+            ArrayOperation::Round(round) if is_float => {
+                let name = match round.rounding_method() {
+                    RoundingMethod::ToNearestEven => "llvm.roundeven.f32",
+                    RoundingMethod::AwayFromZero => "llvm.round.f32",
+                };
+                self.intrinsic(block, name, &[inputs[0]], output)?
+            }
+            ArrayOperation::Not(_) if is_bitwise => {
+                let ones = self.integer_tile(block, -1, data_type, &output_shape)?;
+                append(block, arith::xori(inputs[0], ones, location)?)?
+            }
+            ArrayOperation::And(_) if is_bitwise => append(block, arith::andi(values[0], values[1], location)?)?,
+            ArrayOperation::Or(_) if is_bitwise => append(block, arith::ori(values[0], values[1], location)?)?,
+            ArrayOperation::Xor(_) if is_bitwise => append(block, arith::xori(values[0], values[1], location)?)?,
+            ArrayOperation::Shift(shift) if is_integer => {
+                self.shift(block, shift.kind(), values[0], values[1], data_type, &output_shape)?
+            }
+            ArrayOperation::CountLeadingZeros(_) if is_integer => {
+                // The second input requests the bit width as the result for zero instead of an undefined value.
+                let zero_is_undefined = self.zero_or_one(block, DataType::Boolean, &output_shape, false)?;
+                let name = if data_type == DataType::I64 { "llvm.ctlz.i64" } else { "llvm.ctlz.i32" };
+                self.intrinsic(block, name, &[inputs[0], zero_is_undefined], output)?
+            }
+            ArrayOperation::ArgMax(reduction) => self.argmax(block, inputs[0], &types[0], reduction.axis(), output)?,
             ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast() => {
                 match (types[0].data_type(), output.data_type()) {
                     (DataType::F16 | DataType::BF16, DataType::F32) | (DataType::F32, DataType::F64) => {
@@ -374,37 +859,19 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
             ArrayOperation::Compare(operation) => {
-                if matches!(types[0].data_type(), DataType::F16 | DataType::BF16 | DataType::F32) {
-                    append(
-                        block,
-                        arith::cmpf(values[0], values[1], float_comparison(operation.direction()), location)?,
-                    )?
-                } else {
-                    append(
-                        block,
-                        arith::cmpi(
-                            values[0],
-                            values[1],
-                            integer_comparison(
-                                operation.direction(),
-                                matches!(types[0].data_type(), DataType::Boolean | DataType::U32),
-                            ),
-                            location,
-                        )?,
-                    )?
-                }
+                self.compare(block, operation.direction(), values[0], values[1], types[0].data_type())?
             }
             ArrayOperation::Select(_) => append(block, arith::select(values[0], values[1], values[2], location)?)?,
             ArrayOperation::Reshape(_) => {
                 let input_shape = shape(&types[0])?;
 
-                // A singleton has no physical padding. Inserting or removing one leaves every padded and valid lane at
-                // the same linear position, even when another axis has a non-power-of-two extent.
+                // A singleton has no physical padding. Inserting or removing one leaves every padded and valid element
+                // at the same linear position, even when another axis has a non-power-of-two extent.
                 let unpadded = input_shape.iter().chain(&output_shape).all(|extent| extent.is_power_of_two());
                 if !unpadded && input_shape.iter().filter(|&&n| n != 1).ne(output_shape.iter().filter(|&&n| n != 1)) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
-                        reason: "reshape would change the positions of padded lanes".into(),
+                        reason: "reshape would change the positions of padded elements".into(),
                     });
                 }
 
@@ -421,6 +888,26 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             ArrayOperation::BroadcastLike(broadcast) => {
                 self.broadcast(block, operation, inputs[0], &types[0], broadcast.output_axes(), output)?
+            }
+            ArrayOperation::Concatenate(_) | ArrayOperation::Slice(_) if data_type == DataType::Boolean => {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "only numeric tiles can be gathered".into(),
+                });
+            }
+            ArrayOperation::Concatenate(concatenation) => {
+                self.concatenate(block, inputs, types, concatenation.axis(), output)?
+            }
+            ArrayOperation::Slice(slice) => {
+                let mut value = inputs[0];
+                let mut current_shape = shape(&types[0])?;
+                for (axis, &extent) in output_shape.iter().enumerate() {
+                    let start = slice.start_indices()[axis] as i64;
+                    let stride = slice.strides()[axis] as i64;
+                    value = self.gather(block, value, data_type, &current_shape, axis, extent, start, stride)?;
+                    current_shape[axis] = extent;
+                }
+                value
             }
             ArrayOperation::Transpose(operation) => {
                 let permutation = operation.permutation().normalize(output_shape.len()).map_err(ProgramError::from)?;
@@ -530,8 +1017,8 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
         }
 
-        // The eager sum starts from positive zero. Include it even when there are no padded lanes, so a sum of negative
-        // zeros has the same sign for every tile width.
+        // The eager sum starts from positive zero. Include it even when there are no padded elements, so a sum of
+        // negative zeros has the same sign for every tile width.
         if !maximum {
             let zero = self.splat(block, identity, accumulator, &current_shape)?;
             result = append(block, arith::addf(zero, result, location)?)?;
@@ -616,13 +1103,18 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
+/// Rejects explicit accuracy requests for functions that Triton approximates without a documented error bound.
+fn validate_default_accuracy(operation: &'static str, accuracy: Accuracy) -> Result<(), Error> {
+    if accuracy == Accuracy::Default {
+        Ok(())
+    } else {
+        Err(Error::Unsupported { operation, reason: "only the default accuracy is supported".into() })
+    }
+}
+
 /// Accepts only a single product of the original inputs with `F32` accumulation. An algorithm that would additionally
 /// round its inputs, decompose them, or permit imprecise accumulation requires a different lowering.
-pub(in crate::kernels) fn validate_dot(
-    operation: &DotOperation,
-    types: &[ArrayType],
-    output: &ArrayType,
-) -> Result<(), Error> {
+pub(crate) fn validate_dot(operation: &DotOperation, types: &[ArrayType], output: &ArrayType) -> Result<(), Error> {
     if operation.dimensions() != &DotDimensionNumbers::matmul() || types.iter().any(|r#type| r#type.rank() != 2) {
         return Err(Error::Unsupported {
             operation: DOT_OPERATION_NAME,
@@ -710,14 +1202,19 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayElement, BroadcastLikeOperation, BroadcastOperation, CompareOperation, ConvertElementTypeOperation,
-        ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation, Layout, MaxOperation, MinOperation, Reduce,
-        SelectOperation, StridedLayout, TransposeOperation, Typed, f16,
+        AbsOperation, AndOperation, ArrayElement, Atan2Operation, BroadcastLikeOperation, BroadcastOperation,
+        CeilOperation, ClampOperation, CompareOperation, ConcatenateOperation, ConvertElementTypeOperation,
+        CosOperation, CountLeadingZerosOperation, DivOperation, ErfOperation, ExpM1Operation, ExpOperation,
+        FillLikeOperation, FloorOperation, IotaLikeOperation, IotaOperation, Layout, Ln1pOperation, LogAddExpOperation,
+        LogOperation, LogisticOperation, MaxOperation, MinOperation, NegOperation, NotOperation, OrOperation,
+        PowOperation, Reduce, RemOperation, RoundOperation, SaturatingSubOperation, SelectOperation, ShiftOperation,
+        SignOperation, SinOperation, SliceOperation, SqrtOperation, StridedLayout, SubOperation, TanOperation,
+        TanhOperation, Tolerance, TransposeOperation, Typed, XorOperation, f16,
     };
     use ryft_kernels::KernelSchedule;
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::{CmpiOperation, CmpiOperationRef, IntegerComparisonPredicate};
-    use ryft_mlir::dialects::triton::tt::{END_ATTRIBUTE, START_ATTRIBUTE};
+    use ryft_mlir::dialects::triton::tt::{END_ATTRIBUTE, START_ATTRIBUTE, SYMBOL_ATTRIBUTE};
     use ryft_mlir::{Context, OpRef, OperationResultRef};
 
     #[cfg(feature = "cuda")]
@@ -731,6 +1228,9 @@ mod tests {
     use crate::kernels::{Artifact, Compiler};
 
     use super::*;
+
+    /// Compute capability of the CUDA target in most tests.
+    const CUDA: Option<(u32, u32)> = Some((12, 1));
 
     /// Reduces the last logical axis, including rows that require physical padding.
     #[kernel(crate = "ryft_kernels")]
@@ -776,13 +1276,16 @@ mod tests {
     }
 
     /// Lowers an operation on typed block arguments and checks its inferred result type. Captures operation names,
-    /// integer literals and range bounds for tests of constants and coordinates.
+    /// integer literals and range bounds for tests of constants and coordinates. A call to an external function is
+    /// named after its symbol. A target without a CUDA capability is a ROCm target.
     fn lowered_array(
+        cuda_capability: Option<(u32, u32)>,
         operation: ArrayOperation<Array>,
         types: Vec<ArrayType>,
     ) -> Result<(Vec<String>, Vec<i64>), Error> {
         let context = Context::new();
         let mut lowering = lowering(&context);
+        lowering.cuda_capability = cuda_capability;
         let arguments = types
             .iter()
             .map(|r#type| (lowering.r#type(r#type.data_type(), &shape(r#type).unwrap()).unwrap(), lowering.location))
@@ -797,7 +1300,7 @@ mod tests {
         let mut literals = Vec::new();
         for native in block.operations()? {
             let native = native?;
-            let name = native.name().as_str().unwrap().to_owned();
+            let mut name = native.name().as_str().unwrap().to_owned();
             if name == "arith.constant"
                 && let Ok(attribute) = native.integer_attribute("value")
             {
@@ -805,6 +1308,8 @@ mod tests {
             } else if name == "tt.make_range" {
                 literals.push(native.integer_attribute(START_ATTRIBUTE)?.signless_value());
                 literals.push(native.integer_attribute(END_ATTRIBUTE)?.signless_value());
+            } else if name == "tt.extern_elementwise" {
+                name = native.string_attribute(SYMBOL_ATTRIBUTE)?.string().as_str().unwrap().to_owned();
             }
             names.push(name);
         }
@@ -898,19 +1403,200 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_array_elementwise() {
+        // Rank-0 inputs keep the splats of literals out of the compositions.
+        let (f32, i32, i64) = (DataType::F32, DataType::I32, DataType::I64);
+        let (u32, boolean) = (DataType::U32, DataType::Boolean);
+        let min = ArrayOperation::Min(MinOperation::new());
+        let max = ArrayOperation::Max(MaxOperation::new());
+        let clamp = ArrayOperation::Clamp(ClampOperation::new());
+        let sign = ArrayOperation::Sign(SignOperation::new());
+        let neg = ArrayOperation::Neg(NegOperation::new());
+        let abs = ArrayOperation::Abs(AbsOperation::new());
+        let sub = ArrayOperation::Sub(SubOperation::new());
+        let saturating_sub = ArrayOperation::SaturatingSub(SaturatingSubOperation::new());
+        let div = ArrayOperation::Div(DivOperation::new());
+        let rem = ArrayOperation::Rem(RemOperation::new());
+        let sqrt = ArrayOperation::Sqrt(SqrtOperation::new());
+        let accurate_sqrt = ArrayOperation::Sqrt(SqrtOperation::new().with_accuracy(Accuracy::Highest));
+        let logistic = ArrayOperation::Logistic(LogisticOperation::new());
+        let floor = ArrayOperation::Floor(FloorOperation::new());
+        let ceil = ArrayOperation::Ceil(CeilOperation::new());
+        let round = ArrayOperation::Round(RoundOperation::new());
+        let round_away = RoundOperation::new().with_rounding_method(RoundingMethod::AwayFromZero);
+        let round_away = ArrayOperation::Round(round_away);
+        let not = ArrayOperation::Not(NotOperation::new());
+        let and = ArrayOperation::And(AndOperation::new());
+        let or = ArrayOperation::Or(OrOperation::new());
+        let xor = ArrayOperation::Xor(XorOperation::new());
+        let shift_left = ArrayOperation::Shift(ShiftOperation::new(ShiftKind::Left));
+        let shift_right_logical = ArrayOperation::Shift(ShiftOperation::new(ShiftKind::RightLogical));
+        let shift_right_arithmetic = ArrayOperation::Shift(ShiftOperation::new(ShiftKind::RightArithmetic));
+        let count_leading_zeros = ArrayOperation::CountLeadingZeros(CountLeadingZerosOperation::new());
+
+        let (i32_min, i32_max) = (i64::from(i32::MIN), i64::from(i32::MAX));
+        let saturating = "subi xori xori andi constant cmpi cmpi constant constant select select";
+        let signed_div = "constant constant constant cmpi constant cmpi cmpi andi ori select divsi select";
+        let signed_rem = "constant constant constant cmpi constant cmpi cmpi andi ori select remsi select";
+        for (operation, inputs, names, literals) in [
+            (&min, vec![f32; 2], "minimumf", vec![]),
+            (&max, vec![f32; 2], "maximumf", vec![]),
+            (&clamp, vec![f32; 3], "maximumf minimumf", vec![]),
+            (&clamp, vec![i32; 3], "maxsi minsi", vec![]),
+            (&clamp, vec![u32; 3], "maxui minui", vec![]),
+            (&sign, vec![f32], "constant constant cmpf select constant cmpf select", vec![]),
+            (&sign, vec![i32], "constant constant cmpi select constant cmpi select", vec![0, 1, -1]),
+            (&sign, vec![u32], "constant constant cmpi select", vec![0, 1]),
+            (&neg, vec![f32], "negf", vec![]),
+            (&neg, vec![i32], "constant subi", vec![0]),
+            (&abs, vec![f32], "math.absf", vec![]),
+            (&abs, vec![i32], "math.absi", vec![]),
+            (&sub, vec![u32; 2], "subi", vec![]),
+            (&saturating_sub, vec![i32; 2], saturating, vec![0, i32_max, i32_min]),
+            (&saturating_sub, vec![i64; 2], saturating, vec![0, i64::MAX, i64::MIN]),
+            (&saturating_sub, vec![u32; 2], "maxui subi", vec![]),
+            (&div, vec![f32; 2], "divf", vec![]),
+            (&div, vec![i32; 2], signed_div, vec![0, 1, -1, i32_min]),
+            (&div, vec![i64; 2], signed_div, vec![0, 1, -1, i64::MIN]),
+            (&div, vec![u32; 2], "constant constant constant cmpi select divui select", vec![0, 1, -1]),
+            (&rem, vec![f32; 2], "remf", vec![]),
+            (&rem, vec![i32; 2], signed_rem, vec![0, 1, -1, i32_min]),
+            (&rem, vec![u32; 2], "constant constant constant cmpi select remui select", vec![0, 1, -1]),
+            (&sqrt, vec![f32], "tt.precise_sqrt", vec![]),
+            (&accurate_sqrt, vec![f32], "tt.precise_sqrt", vec![]),
+            (&logistic, vec![f32], "constant constant math.absf negf math.exp cmpf select addf divf", vec![]),
+            (&floor, vec![f32], "llvm.floor.f32", vec![]),
+            (&ceil, vec![f32], "llvm.ceil.f32", vec![]),
+            (&round, vec![f32], "llvm.roundeven.f32", vec![]),
+            (&round_away, vec![f32], "llvm.round.f32", vec![]),
+            (&not, vec![i32], "constant xori", vec![-1]),
+            (&not, vec![boolean], "constant xori", vec![-1]),
+            (&and, vec![boolean; 2], "andi", vec![]),
+            (&and, vec![u32; 2], "andi", vec![]),
+            (&or, vec![boolean; 2], "ori", vec![]),
+            (&or, vec![i64; 2], "ori", vec![]),
+            (&xor, vec![boolean; 2], "xori", vec![]),
+            (&xor, vec![i32; 2], "xori", vec![]),
+            (&shift_left, vec![i32; 2], "shli constant constant cmpi select", vec![32, 0]),
+            (&shift_right_logical, vec![i64; 2], "shrui constant constant cmpi select", vec![64, 0]),
+            (&shift_right_arithmetic, vec![u32; 2], "constant minui shrsi", vec![31]),
+            (&shift_right_arithmetic, vec![i64; 2], "constant minui shrsi", vec![63]),
+            (&count_leading_zeros, vec![u32], "constant llvm.ctlz.i32", vec![0]),
+            (&count_leading_zeros, vec![i64], "constant llvm.ctlz.i64", vec![0]),
+        ] {
+            let types = inputs.iter().map(|&data_type| ArrayType::scalar(data_type)).collect();
+            let lowered = lowered_array(CUDA, operation.clone(), types).unwrap();
+            assert_eq!(
+                (lowered.0.join(" ").replace("arith.", "").as_str(), lowered.1),
+                (names, literals),
+                "{operation} on {inputs:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_logarithms() {
+        // Only ROCm computes logarithms without a device math library.
+        for (operation, input_count, names) in [
+            (
+                ArrayOperation::ExpM1(ExpM1Operation::new()),
+                1,
+                "constant constant constant math.exp subf math.log divf mulf cmpf cmpf andi select cmpf select",
+            ),
+            (ArrayOperation::Log(LogOperation::new()), 1, "math.log"),
+            (
+                ArrayOperation::Ln1p(Ln1pOperation::new()),
+                1,
+                "constant constant addf math.log subf divf mulf cmpf select cmpf select",
+            ),
+            (
+                ArrayOperation::LogAddExp(LogAddExpOperation::new()),
+                2,
+                "subf math.absf negf math.exp constant constant addf math.log subf divf mulf cmpf select cmpf select \
+                 maximumf addf addf cmpf select",
+            ),
+        ] {
+            let types = vec![ArrayType::scalar(DataType::F32); input_count];
+            let lowered = lowered_array(None, operation.clone(), types.clone()).unwrap();
+            assert_eq!((lowered.0.join(" ").replace("arith.", "").as_str(), lowered.1), (names, vec![]));
+            assert!(matches!(
+                lowered_array(CUDA, operation.clone(), types),
+                Err(Error::Unsupported { operation: name, reason })
+                    if name == operation.name()
+                        && reason == "requires a device math library, which the native compiler does not link",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_device_libraries() {
+        for (operation, input_count) in [
+            (ArrayOperation::Pow(PowOperation::new()), 2),
+            (ArrayOperation::Sin(SinOperation::new()), 1),
+            (ArrayOperation::Cos(CosOperation::new()), 1),
+            (ArrayOperation::Tan(TanOperation::new()), 1),
+            (ArrayOperation::Tanh(TanhOperation::new()), 1),
+            (ArrayOperation::Atan2(Atan2Operation::new()), 2),
+            (ArrayOperation::Erf(ErfOperation::new()), 1),
+        ] {
+            let types = vec![ArrayType::new_static(DataType::F32, [4]); input_count];
+            for cuda_capability in [CUDA, None] {
+                assert!(matches!(
+                    lowered_array(cuda_capability, operation.clone(), types.clone()),
+                    Err(Error::Unsupported { operation: name, reason })
+                        if name == operation.name()
+                            && reason == "requires a device math library, which the native compiler does not link",
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_accuracy_rejections() {
+        let highest = Accuracy::Highest;
+        let tolerance = Accuracy::Tolerance(Tolerance::new(0.0, 0.0, 1).unwrap());
+        let default = "only the default accuracy is supported";
+        for (operation, expected) in [
+            (
+                ArrayOperation::Sqrt(SqrtOperation::new().with_accuracy(tolerance)),
+                "Triton has no qualified error tolerance",
+            ),
+            (ArrayOperation::ExpM1(ExpM1Operation::new().with_accuracy(highest)), default),
+            (ArrayOperation::Log(LogOperation::new().with_accuracy(highest)), default),
+            (ArrayOperation::Ln1p(Ln1pOperation::new().with_accuracy(tolerance)), default),
+            (ArrayOperation::Logistic(LogisticOperation::new().with_accuracy(highest)), default),
+        ] {
+            assert!(matches!(
+                lowered_array(None, operation.clone(), vec![ArrayType::scalar(DataType::F32)]),
+                Err(Error::Unsupported { operation: name, reason }) if name == operation.name() && reason == expected,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_unsupported_element_types() {
+        // Arithmetic on narrow floating types requires an explicit conversion to `F32`.
+        assert!(matches!(
+            lowered_array(CUDA, ArrayOperation::Abs(AbsOperation::new()), vec![ArrayType::scalar(DataType::BF16)]),
+            Err(Error::Unsupported { operation: "abs", reason })
+                if reason == "array operation or shape is outside the portable Triton subset",
+        ));
+    }
+
+    #[test]
     fn test_lowering_array_scalar_broadcasting() {
         // Comparisons and selects broadcast rank-0 inputs, including the predicate, to the output shape.
         let tile = ArrayType::new_static(DataType::F32, [4]);
         let scalar = ArrayType::scalar(DataType::F32);
         let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::GreaterThan));
         assert_eq!(
-            lowered_array(compare, vec![tile.clone(), scalar.clone()]).unwrap(),
+            lowered_array(CUDA, compare, vec![tile.clone(), scalar.clone()]).unwrap(),
             (vec!["tt.splat".to_owned(), "arith.cmpf".to_owned()], vec![]),
         );
 
         let select = ArrayOperation::Select(SelectOperation::new());
         assert_eq!(
-            lowered_array(select, vec![ArrayType::scalar(DataType::Boolean), scalar, tile]).unwrap(),
+            lowered_array(CUDA, select, vec![ArrayType::scalar(DataType::Boolean), scalar, tile]).unwrap(),
             (vec!["tt.splat".to_owned(), "tt.splat".to_owned(), "arith.select".to_owned()], vec![]),
         );
     }
@@ -926,11 +1612,11 @@ mod tests {
                 [(ArrayOperation::Min(MinOperation::new()), min), (ArrayOperation::Max(MaxOperation::new()), max)]
             {
                 let types = vec![tile.clone(), ArrayType::scalar(data_type)];
-                assert_eq!(lowered_array(operation, types).unwrap().0, ["tt.splat", instruction]);
+                assert_eq!(lowered_array(CUDA, operation, types).unwrap().0, ["tt.splat", instruction]);
             }
 
             let cast = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(converted, false));
-            assert!(lowered_array(cast, vec![tile]).unwrap().0.is_empty());
+            assert!(lowered_array(CUDA, cast, vec![tile]).unwrap().0.is_empty());
         }
     }
 
@@ -939,6 +1625,7 @@ mod tests {
         // Canonical inference promotes a Boolean input to `F32`, which the native comparison cannot express.
         assert!(matches!(
             lowered_array(
+                CUDA,
                 ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan)),
                 vec![ArrayType::new_static(DataType::F32, [4]), ArrayType::new_static(DataType::Boolean, [4])],
             ),
@@ -951,7 +1638,7 @@ mod tests {
     fn test_lowering_array_fill_like() {
         let fill = ArrayOperation::FillLike(FillLikeOperation::new(Array::scalar(2.5f32).unwrap()).unwrap());
         assert_eq!(
-            lowered_array(fill, vec![ArrayType::new_static(DataType::F32, [2, 3])]).unwrap(),
+            lowered_array(CUDA, fill, vec![ArrayType::new_static(DataType::F32, [2, 3])]).unwrap(),
             (
                 vec!["arith.constant".to_owned(), "arith.bitcast".to_owned(), "tt.splat".to_owned()],
                 vec![i64::from(2.5f32.to_bits() as i32)],
@@ -963,13 +1650,13 @@ mod tests {
         let nan = Array::scalar(f32::from_bits(0xffc0_0001)).unwrap();
         let fill = ArrayOperation::FillLike(FillLikeOperation::new(nan).unwrap());
         assert_eq!(
-            lowered_array(fill, vec![ArrayType::scalar(DataType::F32)]).unwrap(),
+            lowered_array(CUDA, fill, vec![ArrayType::scalar(DataType::F32)]).unwrap(),
             (vec!["arith.constant".to_owned(), "arith.bitcast".to_owned()], vec![i64::from(0xffc0_0001u32 as i32)]),
         );
 
         let fill = ArrayOperation::FillLike(FillLikeOperation::new(Array::scalar(-7i64).unwrap()).unwrap());
         assert_eq!(
-            lowered_array(fill, vec![ArrayType::new_static(DataType::I64, [4])]).unwrap(),
+            lowered_array(CUDA, fill, vec![ArrayType::new_static(DataType::I64, [4])]).unwrap(),
             (vec!["arith.constant".to_owned(), "tt.splat".to_owned()], vec![-7]),
         );
     }
@@ -986,11 +1673,12 @@ mod tests {
             let lowered = (names.into_iter().map(str::to_owned).collect::<Vec<_>>(), vec![0, 4]);
 
             assert_eq!(
-                lowered_array(ArrayOperation::Iota(IotaOperation::new(output, 1).unwrap()), vec![]).unwrap(),
+                lowered_array(CUDA, ArrayOperation::Iota(IotaOperation::new(output, 1).unwrap()), vec![]).unwrap(),
                 lowered,
             );
             assert_eq!(
                 lowered_array(
+                    CUDA,
                     ArrayOperation::IotaLike(IotaLikeOperation::new(1, data_type).unwrap()),
                     vec![ArrayType::new_static(DataType::Boolean, [2, 4])],
                 )
@@ -1004,6 +1692,7 @@ mod tests {
     fn test_lowering_array_iota_like_unsupported_data_type() {
         assert!(matches!(
             lowered_array(
+                CUDA,
                 ArrayOperation::IotaLike(IotaLikeOperation::new(0, DataType::I16).unwrap()),
                 vec![ArrayType::new_static(DataType::F32, [4])],
             ),
@@ -1016,21 +1705,21 @@ mod tests {
     fn test_lowering_array_exp_and_conversion_rejections() {
         let exponential = ArrayOperation::Exp(ExpOperation::new());
         assert!(matches!(
-            lowered_array(exponential, vec![ArrayType::scalar(DataType::F64)]),
+            lowered_array(CUDA, exponential, vec![ArrayType::scalar(DataType::F64)]),
             Err(Error::Unsupported { operation: "exp", reason })
                 if reason == "F64 tiles support only conversions and sum reductions"
         ));
 
         let accurate = ArrayOperation::Exp(ExpOperation::new().with_accuracy(Accuracy::Highest));
         assert!(matches!(
-            lowered_array(accurate, vec![ArrayType::scalar(DataType::F32)]),
+            lowered_array(CUDA, accurate, vec![ArrayType::scalar(DataType::F32)]),
             Err(Error::Unsupported { operation: "exp", reason })
-                if reason == "only default exponential accuracy is supported"
+                if reason == "only the default accuracy is supported"
         ));
 
         let conversion = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::I64, false));
         assert!(matches!(
-            lowered_array(conversion, vec![ArrayType::scalar(DataType::F32)]),
+            lowered_array(CUDA, conversion, vec![ArrayType::scalar(DataType::F32)]),
             Err(Error::Unsupported { reason, .. }) if reason == "unsupported tile element conversion"
         ));
     }
@@ -1048,6 +1737,7 @@ mod tests {
 
             assert_eq!(
                 lowered_array(
+                    CUDA,
                     ArrayOperation::BroadcastLike(BroadcastLikeOperation::new(output_axes.clone())),
                     vec![value.clone(), exemplar],
                 )
@@ -1055,14 +1745,19 @@ mod tests {
                 lowered,
             );
             assert_eq!(
-                lowered_array(ArrayOperation::Broadcast(BroadcastOperation::new(output, output_axes)), vec![value])
-                    .unwrap(),
+                lowered_array(
+                    CUDA,
+                    ArrayOperation::Broadcast(BroadcastOperation::new(output, output_axes)),
+                    vec![value]
+                )
+                .unwrap(),
                 lowered,
             );
         }
 
         assert_eq!(
             lowered_array(
+                CUDA,
                 ArrayOperation::BroadcastLike(BroadcastLikeOperation::new(vec![])),
                 vec![ArrayType::scalar(DataType::F32), ArrayType::new_static(DataType::F32, [2, 4])],
             )
@@ -1075,6 +1770,7 @@ mod tests {
     fn test_lowering_array_broadcast_like_unordered_axes() {
         assert!(matches!(
             lowered_array(
+                CUDA,
                 ArrayOperation::BroadcastLike(BroadcastLikeOperation::new(vec![1, 0])),
                 vec![ArrayType::new_static(DataType::F32, [4, 2]), ArrayType::new_static(DataType::F32, [2, 4])],
             ),
@@ -1084,9 +1780,73 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_array_concatenate() {
+        // The physical output has 16 elements. Positions before or after an input select its first or last element, and
+        // the final comparison takes the first three elements from the first input.
+        let concatenate = ArrayOperation::Concatenate(ConcatenateOperation::<ArrayType>::new(0, 1).unwrap());
+        let types = vec![ArrayType::new_static(DataType::F32, [3]), ArrayType::new_static(DataType::F32, [6])];
+        let (names, literals) = lowered_array(CUDA, concatenate, types).unwrap();
+        let coordinates = "tt.make_range tt.reshape arith.extsi tt.broadcast";
+        assert_eq!(
+            names.join(" "),
+            format!(
+                "{coordinates} arith.constant tt.splat arith.minsi arith.trunci tt.gather \
+                 {coordinates} arith.constant tt.splat arith.addi arith.constant tt.splat arith.maxsi \
+                 arith.constant tt.splat arith.minsi arith.trunci tt.gather \
+                 {coordinates} arith.constant tt.splat arith.cmpi arith.select",
+            ),
+        );
+        assert_eq!(literals, [0, 16, 2, 0, 16, -3, 0, 5, 0, 16, 3]);
+    }
+
+    #[test]
+    fn test_lowering_array_slice() {
+        // The first case only turns the last element into padding of a tile with the same physical shape.
+        let coordinates = "tt.make_range tt.reshape arith.extsi tt.broadcast";
+        let bounded = "arith.constant tt.splat arith.minsi arith.trunci tt.gather";
+        for (extent, start, limit, stride, names, literals) in [
+            (4, 0, 3, 1, String::new(), vec![]),
+            (6, 0, 2, 1, format!("{coordinates} {bounded}"), vec![0, 2, 5]),
+            (
+                7,
+                1,
+                7,
+                3,
+                format!(
+                    "{coordinates} arith.constant tt.splat arith.muli arith.constant tt.splat arith.addi {bounded}",
+                ),
+                vec![0, 2, 3, 1, 6],
+            ),
+        ] {
+            let slice = SliceOperation::new(vec![start], vec![limit]).with_strides(vec![stride]).unwrap();
+            let types = vec![ArrayType::new_static(DataType::F32, [extent])];
+            let lowered = lowered_array(CUDA, ArrayOperation::Slice(slice), types).unwrap();
+            assert_eq!((lowered.0.join(" "), lowered.1), (names, literals));
+        }
+    }
+
+    #[test]
+    fn test_lowering_array_boolean_gather() {
+        for (operation, input_count) in [
+            (ArrayOperation::Concatenate(ConcatenateOperation::<ArrayType>::new(0, 1).unwrap()), 2),
+            (ArrayOperation::Slice(SliceOperation::new(vec![1], vec![3usize])), 1),
+        ] {
+            assert!(matches!(
+                lowered_array(
+                    CUDA,
+                    operation.clone(),
+                    vec![ArrayType::new_static(DataType::Boolean, [4]); input_count],
+                ),
+                Err(Error::Unsupported { operation: name, reason })
+                    if name == operation.name() && reason == "only numeric tiles can be gathered",
+            ));
+        }
+    }
+
+    #[test]
     fn test_lowering_array_scalar_transpose() {
         let transpose = ArrayOperation::Transpose(TransposeOperation::default());
-        assert_eq!(lowered_array(transpose, vec![ArrayType::scalar(DataType::F32)]).unwrap(), (vec![], vec![]));
+        assert_eq!(lowered_array(CUDA, transpose, vec![ArrayType::scalar(DataType::F32)]).unwrap(), (vec![], vec![]));
     }
 
     #[test]
@@ -1129,13 +1889,16 @@ mod tests {
         }
 
         let identity = ArrayOperation::Reduce(ReduceOperation::new(vec![], ReductionKind::Sum));
-        assert_eq!(lowered_array(identity, vec![ArrayType::new_static(DataType::F32, [2])]).unwrap(), (vec![], vec![]));
+        assert_eq!(
+            lowered_array(CUDA, identity, vec![ArrayType::new_static(DataType::F32, [2])]).unwrap(),
+            (vec![], vec![])
+        );
     }
 
     #[test]
     fn test_lowering_array_dot() {
         let inputs = vec![ArrayType::new_static(DataType::F32, [2, 2]); 2];
-        let default = lowered_array(ArrayOperation::Dot(DotOperation::matmul()), inputs.clone()).unwrap();
+        let default = lowered_array(CUDA, ArrayOperation::Dot(DotOperation::matmul()), inputs.clone()).unwrap();
         assert_eq!(default.0, ["arith.constant", "tt.splat", "tt.dot"]);
 
         // Every precision that rounds the inputs or relaxes the `F32` accumulation is rejected.
@@ -1150,7 +1913,11 @@ mod tests {
             DotPrecision::from(f32.with_component_counts(2, 2).with_primitive_operation_count(3)),
         ] {
             assert!(matches!(
-                lowered_array(ArrayOperation::Dot(DotOperation::matmul().with_precision(precision)), inputs.clone()),
+                lowered_array(
+                    CUDA,
+                    ArrayOperation::Dot(DotOperation::matmul().with_precision(precision)),
+                    inputs.clone(),
+                ),
                 Err(Error::Unsupported { operation: "dot", reason }) if reason == format!(
                     "precision `{precision}` requires conversions or accumulation other than an IEEE F32 dot",
                 ),
@@ -1160,16 +1927,17 @@ mod tests {
         // `F32` is the default accumulation type for `F32` inputs. The compiler can represent `F16` and `I64` tiles,
         // but it cannot use either type as a dot accumulator.
         let explicit = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
-        assert_eq!(lowered_array(explicit, inputs.clone()).unwrap(), default);
+        assert_eq!(lowered_array(CUDA, explicit, inputs.clone()).unwrap(), default);
 
         let narrow = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F16));
         assert!(matches!(
-            lowered_array(narrow, inputs),
+            lowered_array(CUDA, narrow, inputs),
             Err(Error::Unsupported { operation: "dot", reason })
                 if reason == "requires matching `F16`, `BF16` or `F32` inputs with `F32` accumulation and output",
         ));
         assert!(matches!(
             lowered_array(
+                CUDA,
                 ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::I64)),
                 vec![ArrayType::new_static(DataType::I64, [2, 2]); 2],
             ),
@@ -1179,7 +1947,7 @@ mod tests {
 
         let batched = DotOperation::new(DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]));
         assert!(matches!(
-            lowered_array(ArrayOperation::Dot(batched), vec![ArrayType::new_static(DataType::F32, [2, 2, 2]); 2]),
+            lowered_array(CUDA, ArrayOperation::Dot(batched), vec![ArrayType::new_static(DataType::F32, [2, 2, 2]); 2]),
             Err(Error::Unsupported { operation: "dot", reason })
                 if reason == "only rank-2 matrix multiplications are supported",
         ));
@@ -1242,7 +2010,10 @@ mod tests {
         let transposed = left.clone().with_layout(Layout::Strided(StridedLayout::new(vec![2, 32])));
         assert_eq!(
             rejection(&half_product::definition(&left, &transposed).unwrap()),
-            ("parameter", "requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays".to_owned()),
+            (
+                "parameter",
+                "requires unsharded dense row-major F16, BF16, F32, I32, I64 or U32 device arrays".to_owned()
+            ),
         );
     }
 
@@ -1387,7 +2158,7 @@ mod tests {
         let matrix = ArrayType::new_static(DataType::F32, [2, 3]);
         assert_eq!(
             rejection(&flatten::definition(&matrix).unwrap()),
-            ("reshape", "reshape would change the positions of padded lanes".to_owned()),
+            ("reshape", "reshape would change the positions of padded elements".to_owned()),
         );
     }
 

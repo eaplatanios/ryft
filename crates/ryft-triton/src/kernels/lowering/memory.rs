@@ -6,7 +6,8 @@ use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, ComparisonDirection, DataType, Dimension,
     DimensionOperation, EffectClass, Instruction, InstructionId, Memory, Operation as CoreOperation, ReferenceAccess,
-    ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot, RegionId, RegionRef, Typed,
+    ReferenceAccessMode, ReferenceAccessOperation, ReferenceRegionInputBinding, ReferenceRoot, RegionId, RegionRef,
+    Typed,
 };
 use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, BlockMapping, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelCallOperation,
@@ -137,9 +138,8 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         reference: &Reference<'c, 't>,
         mask: Option<Native<'c, 't>>,
-        masked: bool,
     ) -> Result<(Native<'c, 't>, Native<'c, 't>), Error> {
-        if masked && let Some(inside) = uniform_axes(reference) {
+        if let Some(inside) = uniform_axes(reference) {
             return self.uniform_pointers(block, reference, &inside, mask);
         }
 
@@ -165,12 +165,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 })?;
         }
 
-        // Masked operations can use the root pointer for invalid lanes, even on an empty allocation. A compare-and-swap
-        // requires a nonempty allocation. Keep its individually bounded coordinates so the no-op comparisons of clipped
-        // lanes do not all contend for the first element.
-        if masked {
-            offset = append(block, arith::select(valid, offset, zero, self.location)?)?;
-        }
+        // Invalid elements use the root pointer. The memory operation must still exclude them with the mask.
+        offset = append(block, arith::select(valid, offset, zero, self.location)?)?;
 
         let pointer = if reference.shape.is_empty() {
             reference.pointer
@@ -295,7 +291,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 })?;
         }
 
-        // An invalid window addresses the root pointer, which no lane dereferences.
+        // An invalid window addresses the root pointer, which no thread dereferences.
         let origin = append(block, arith::select(valid, origin, zero, location)?)?;
         let mut offset = self.splat(block, origin, DataType::I64, &reference.shape)?;
         if let Some(elements) = elements {
@@ -331,7 +327,7 @@ impl<'c, 't> Lowering<'c, 't> {
         mask: Option<Native<'c, 't>>,
         other: Native<'c, 't>,
     ) -> Result<Native<'c, 't>, Error> {
-        let (pointer, mask) = self.pointers(block, reference, mask, true)?;
+        let (pointer, mask) = self.pointers(block, reference, mask)?;
         append(
             block,
             tt::load(
@@ -364,7 +360,7 @@ impl<'c, 't> Lowering<'c, 't> {
         value: Native<'c, 't>,
         mask: Option<Native<'c, 't>>,
     ) -> Result<(), Error> {
-        let (pointer, mask) = self.pointers(block, reference, mask, true)?;
+        let (pointer, mask) = self.pointers(block, reference, mask)?;
         block.append_operation(tt::store(pointer, value, Some(mask), None, false, self.location)?)?;
         Ok(())
     }
@@ -380,29 +376,35 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let mode = match reference.data_type {
             DataType::F32 => tt::RmwOp::FloatAdd,
-            DataType::I32 | DataType::U32 => tt::RmwOp::Add,
+            DataType::I32 | DataType::I64 | DataType::U32 => tt::RmwOp::Add,
             _ => {
                 return Err(Error::Unsupported {
                     operation: operation.name(),
-                    reason: "atomic additions require F32, I32 or U32 elements".into(),
+                    reason: "atomic additions require F32, I32, I64 or U32 elements".into(),
                 });
             }
         };
 
+        let (pointer, mask) = self.pointers(block, reference, mask)?;
         let semantics = atomic_semantics(operation);
         if self.cuda_capability.is_none()
             && reference.data_type == DataType::F32
             && semantics == tt::MemSemantic::AcquireRelease
         {
-            // Even a masked-off compare-and-swap needs an address.
-            if reference.allocation.contains(&0) {
-                return Ok(());
+            // Even an initially full tile can have a partial mask after a failed comparison. Triton has no masked
+            // compare-and-swap, and writing unchanged bits would still access an inactive element.
+            if !reference.shape.is_empty() {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "strict `F32` atomic additions on ROCm require a scalar window because `tt.atomic_cas` \
+                             cannot mask individual retries"
+                        .into(),
+                });
             }
-            let (pointer, mask) = self.pointers(block, reference, mask, false)?;
-            return self.atomic_add_f32(block, pointer, value, mask, &reference.shape);
+
+            return self.atomic_add_f32(block, pointer, value, mask);
         }
 
-        let (pointer, mask) = self.pointers(block, reference, mask, true)?;
         block.append_operation(tt::atomic_rmw(
             mode,
             pointer,
@@ -417,68 +419,50 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Preserves subnormal operands and results, which a native global F32 addition can flush to zero.
+    /// Adds one scalar on ROCm with a compare-and-swap, because a native global `F32` addition can flush subnormal
+    /// operands and results to zero.
     fn atomic_add_f32(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         pointer: Native<'c, 't>,
         value: Native<'c, 't>,
         mask: Native<'c, 't>,
-        shape: &[usize],
     ) -> Result<(), Error> {
         let location = self.location;
-        let float = value.r#type()?;
-        let integer = self.r#type(DataType::I32, shape)?;
-        let zero = self.context.float_attribute(self.context.float32_type(), 0.0);
-        let zero = append(block, arith::constant(zero, location)?)?;
-        let zero = self.splat(block, zero, DataType::F32, shape)?;
-        let types = [float, mask.r#type()?];
+        let zero = self.zero_or_one(block, DataType::F32, &[], false)?;
+        let types = [value.r#type()?, mask.r#type()?];
         let arguments = types.map(|element| (element, location));
+
+        // Test the window validity and the explicit mask before touching storage. Only a failed comparison can reenter
+        // the body.
         let mut before = self.context.block(&arguments);
         let expected = before.argument(0)?.as_ref();
         let active = before.argument(1)?.as_ref();
-        let sum = append(&mut before, arith::addf(expected, value, location)?)?;
+        before.append_operation(scf::condition(active, &[expected, active], location)?)?;
 
-        // Triton has no masked compare-and-swap. Inactive lanes propose the expected bits unchanged at
-        // an in-bounds address. The verifier permits only atomic accesses to this parameter.
-        let desired = append(&mut before, arith::select(active, sum, expected, location)?)?;
+        let mut after = self.context.block(&arguments);
+        let expected = after.argument(0)?.as_ref();
+        let sum = append(&mut after, arith::addf(expected, value, location)?)?;
         let previous = append(
-            &mut before,
+            &mut after,
             tt::atomic_cas(
                 pointer,
                 expected,
-                desired,
+                sum,
                 tt::MemSemantic::AcquireRelease,
                 tt::MemSyncScope::Gpu,
-                float,
+                types[0],
                 location,
             )?,
         )?;
 
-        // Match the hardware comparison even for NaNs and signed zeros. Retry only the lanes that failed.
-        let left = append(&mut before, tt::bitcast(previous, integer, location)?)?;
-        let right = append(&mut before, tt::bitcast(expected, integer, location)?)?;
+        // Match the hardware comparison even for NaNs and signed zeros.
+        let integer = self.context.signless_integer_type(32).as_ref();
+        let left = append(&mut after, tt::bitcast(previous, integer, location)?)?;
+        let right = append(&mut after, tt::bitcast(expected, integer, location)?)?;
         let failed =
-            append(&mut before, arith::cmpi(left, right, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
-        let retry = append(&mut before, arith::andi(active, failed, location)?)?;
-        let mut any = retry;
-        if !shape.is_empty() {
-            let count = self.physical(shape)?.iter().product();
-            let flat = self.r#type(DataType::Boolean, &[count])?;
-            let lanes = append(&mut before, tt::reshape(retry, false, false, flat, location)?)?;
-            let boolean = self.context.signless_integer_type(1).as_ref();
-            let mut combine = self.context.block(&[(boolean, location); 2]);
-            let left = combine.argument(0)?.as_ref();
-            let right = combine.argument(1)?.as_ref();
-            let result = append(&mut combine, arith::ori(left, right, location)?)?;
-            combine.append_operation(tt::reduce_return(&[result], location)?)?;
-            any = append(&mut before, tt::reduce(&[lanes], 0, &[boolean], combine.try_into()?, location)?)?;
-        }
-
-        before.append_operation(scf::condition(any, &[previous, retry], location)?)?;
-        let mut after = self.context.block(&arguments);
-        let values = [after.argument(0)?.as_ref(), after.argument(1)?.as_ref()];
-        after.append_operation(scf::r#yield(&values, location)?)?;
+            append(&mut after, arith::cmpi(left, right, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
+        after.append_operation(scf::r#yield(&[previous, failed], location)?)?;
         block.append_operation(scf::r#while(
             &[zero, mask],
             &types,
@@ -915,7 +899,7 @@ fn known_scalar(
 
 /// The verifier separates writable program windows. Within one program, direct stores into a common view require no
 /// cross-thread ordering if their intervals on at least one axis are disjoint. Use the entire logical tile, including
-/// masked lanes, so the proof is independent of the runtime row and the number of valid tail lanes.
+/// masked elements, so the proof is independent of the runtime row and the number of valid tail elements.
 fn disjoint_tile_stores(
     body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
     accesses: &[(InstructionId, ReferenceAccess)],
@@ -957,26 +941,28 @@ fn disjoint_tile_stores(
     })
 }
 
-/// Returns whether `accesses`, which are all the accesses of one parameter, are a single tile store in the body of a
-/// loop of `body` that writes a different tile in every iteration. The stores of such a loop need no ordering: no two
-/// of them write the same element. The proof needs one axis along which the start of the tile is the loop counter,
-/// which a checked conversion, a clamp to a constant and a product with a constant can follow in that order. The
-/// counter must start at a known constant and grow by a positive constant in each iteration, and the product must be
-/// at least the extent of the tile. A clamped counter must select a tile outside of the destination, which stores
-/// nothing.
+/// Returns whether a parameter's only access is a tile store in a loop of the entry region that writes a different
+/// tile in every iteration, so that its stores need no ordering. The body must be a region of only that loop. The
+/// proof needs one axis along which the start of the tile is the loop counter, which a checked conversion, a clamp to a
+/// constant and a product with a constant can follow in that order. The counter must start at a known constant and
+/// grow by a positive constant in each iteration, and the product must be at least the extent of the tile. A clamped
+/// counter must select a tile outside of the destination, which stores nothing.
 fn iteration_disjoint_tile_store(
     body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
     accesses: &[(InstructionId, ReferenceAccess)],
+    bindings: &HashMap<ReferenceRoot, Vec<&ReferenceRegionInputBinding>>,
     values: &[Option<i64>],
 ) -> bool {
-    let [(id, _)] = accesses else { return false };
-    let Some(r#while) = body.instructions().iter().find(|instruction| {
-        matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
-            && instruction.regions().get(1) == Some(&id.region())
-    }) else {
-        return false;
-    };
+    let [(id, access)] = accesses else { return false };
 
+    // Each loop that shares a body can supply a different destination, counter and bound. Only a single binding
+    // directly from the entry loop lets us use that loop's constants to rule out wraparound.
+    let Some([binding]) = bindings.get(&access.root()).map(Vec::as_slice) else { return false };
+    if binding.instruction().region() != body.id() || binding.region_index() != 1 {
+        return false;
+    }
+
+    let r#while = &body.instructions()[binding.instruction().index()];
     let KernelOperation::Portable(ArrayIrOperation::While(operation)) = r#while.operation() else { return false };
     let Some(bound) = operation.iteration_bound().and_then(|bound| i64::try_from(bound).ok()) else { return false };
     let Ok(region) = body.with_id(id.region()) else { return false };
@@ -1160,10 +1146,10 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
 
     // Direct accesses by instruction, in program order within each region, together with the roots of the body that
     // they reach. Roots of nested region inputs resolve through the bindings of their attachments.
-    let mut bindings = HashMap::<ReferenceRoot, Vec<ReferenceRoot>>::new();
+    let mut bindings = HashMap::<ReferenceRoot, Vec<&ReferenceRegionInputBinding>>::new();
     for binding in analysis.region_input_bindings() {
         // Bound inputs are reference-typed inputs of the attached region, which the analysis resolved.
-        bindings.entry(analysis.root_of(binding.input()).unwrap()).or_default().push(binding.root());
+        bindings.entry(analysis.root_of(binding.input()).unwrap()).or_default().push(binding);
     }
 
     let mut accesses = BTreeMap::<InstructionId, Vec<(ReferenceAccess, ReferenceRoot)>>::new();
@@ -1171,7 +1157,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         let mut roots = vec![access.root()];
         while let Some(root) = roots.pop() {
             match bindings.get(&root) {
-                Some(bound) => roots.extend(bound),
+                Some(bound) => roots.extend(bound.iter().map(|binding| binding.root())),
                 None => accesses.entry(access.instruction()).or_default().push((*access, root)),
             }
         }
@@ -1185,8 +1171,8 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
 
     let mut ordering = MemoryOrdering::default();
 
-    // Successive additions can use different lanes, even across parameters. Only strict additions
-    // participate in the program order.
+    // Successive additions can use different threads, even across parameters. Only strict additions participate in the
+    // program order.
     let mut additions = HashSet::new();
     for (&id, effects) in &accesses {
         if effects.iter().any(|(access, _)| access.mode() == ReferenceAccessMode::AtomicAccumulate)
@@ -1247,7 +1233,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             let values = scalar_values.get_or_insert_with(|| known_scalars(body));
             if !repeats
                 && (disjoint_tile_stores(body, &parameter_accesses, values)
-                    || iteration_disjoint_tile_store(body, &parameter_accesses, values))
+                    || iteration_disjoint_tile_store(body, &parameter_accesses, &bindings, values))
             {
                 continue;
             }
@@ -1455,14 +1441,16 @@ fn order_read_write_values(
 
 /// Checks the common device storage contract for global parameters and private scratch windows.
 pub(super) fn device_shape(r#type: &ArrayType, operation: &'static str) -> Result<Vec<usize>, Error> {
-    if !matches!(r#type.data_type(), DataType::F16 | DataType::BF16 | DataType::F32 | DataType::I32 | DataType::U32)
-        || r#type.memory() != Memory::Device
+    if !matches!(
+        r#type.data_type(),
+        DataType::F16 | DataType::BF16 | DataType::F32 | DataType::I32 | DataType::I64 | DataType::U32,
+    ) || r#type.memory() != Memory::Device
         || r#type.sharding().is_some()
         || !r#type.has_contiguous_row_major_layout()
     {
         return Err(Error::Unsupported {
             operation,
-            reason: "requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays".into(),
+            reason: "requires unsharded dense row-major F16, BF16, F32, I32, I64 or U32 device arrays".into(),
         });
     }
     shape(r#type)
@@ -1480,9 +1468,14 @@ fn unordered(operation: &'static str, accesses: &str) -> Error {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Add, ArraySliceAxis, REFERENCE_READ_OPERATION_NAME, ReferenceRead, ReferenceWrite};
+    use ryft_core::{
+        Add, AddOperation, ArrayElement, ArraySliceAxis, DimensionBounds, DimensionFromScalarOperation, DimensionType,
+        IotaOperation, Placeholder, ProgramBuilder, REFERENCE_READ_OPERATION_NAME, ReferenceRead, ReferenceWrite,
+        WhileOperation,
+    };
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelDefinition, KernelInitializationError, MappingExpression, ParameterWindow,
+        BoundaryPolicy, Grid, GridAxis, KernelDefinition, KernelInitializationError, MappingExpression,
+        ParameterWindow, TileStoreOperation,
     };
     use ryft_macros::kernel;
     use ryft_mlir::{Context, DialectHandle, Operation, WalkOrder, WalkResult};
@@ -1494,10 +1487,10 @@ mod tests {
 
     /// Replaces six columns of one row, leaving the other rows unchanged.
     #[kernel(crate = "ryft_kernels")]
-    fn update_cache(
-        #[input(data_type = I32, rank = 0)] row: &Array,
-        #[input(data_type = I32, rank = 1)] values: &Array,
-        #[inout(data_type = I32, rank = 2)] cache: &mut Array,
+    fn update_cache<T: ArrayElement>(
+        #[input(data_type = T, rank = 0)] row: &Array,
+        #[input(data_type = T, rank = 1)] values: &Array,
+        #[inout(data_type = T, rank = 2)] cache: &mut Array,
     ) {
         let destination = cache.dynamic_index(0, row.load()).tiles([4]);
         let source = values.tiles([4]).pad(0);
@@ -1661,8 +1654,8 @@ mod tests {
 
     #[test]
     fn test_validate_memory_ordering_flat_workers() {
-        // 10,001 logical blocks exceed the enumeration budget. Only lane zero of block 10,000 is active, and the
-        // remaining workers in the final round have no elements to access.
+        // 10,001 logical blocks exceed the enumeration budget. Only the first element of block 10,000 is active,
+        // and the remaining workers in the final round have no elements to access.
         let definition = copy_flat::definition(&ArrayType::new_static(DataType::U32, [320_001])).unwrap();
         let verified = definition.verify().unwrap();
         let ordering = validate_memory_ordering(&verified).unwrap();
@@ -1728,34 +1721,49 @@ mod tests {
 
     #[test]
     fn test_lower_dynamic_row_stores() {
-        let row = ArrayType::new_static(DataType::I32, []);
-        let values = Array::vector(vec![-10i32, -11, -12, -13, -14, -15]).unwrap();
-        let original = (0..18).collect::<Vec<i32>>();
-        let cache = Array::matrix(3, 6, original.clone()).unwrap();
-        let definition = update_cache::definition(&row, &values.r#type(), &cache.r#type()).unwrap();
+        /// Checks the interpreted and the lowered kernel for one element type, whose row index can be any value.
+        fn check<T: ArrayElement + From<i32>>(minimum: T, maximum: T, tile: &str) {
+            let elements = |values: &[i32]| values.iter().map(|&value| T::from(value)).collect::<Vec<_>>();
+            let row = Array::scalar(minimum).unwrap().r#type().into_owned();
+            let values = Array::vector(elements(&[-10, -11, -12, -13, -14, -15])).unwrap();
+            let original = (0..18).collect::<Vec<i32>>();
+            let cache = Array::matrix(3, 6, elements(&original)).unwrap();
+            let definition = update_cache::definition::<T>(&row, &values.r#type(), &cache.r#type()).unwrap();
 
-        for (index, target) in [(1, 1), (-1, 2), (-3, 0), (-100, 0), (100, 2), (i32::MIN, 0), (i32::MAX, 2)] {
-            let index = Array::scalar(index).unwrap();
-            let mut expected = original.clone();
-            expected[6 * target..6 * (target + 1)].copy_from_slice(&[-10, -11, -12, -13, -14, -15]);
-            assert_eq!(
-                definition.interpret(vec![index, values.clone(), cache.clone()], 1),
-                Ok(vec![Array::matrix(3, 6, expected).unwrap()]),
-            );
+            for (index, target) in [
+                (T::from(1), 1),
+                (T::from(-1), 2),
+                (T::from(-3), 0),
+                (T::from(-100), 0),
+                (T::from(100), 2),
+                (minimum, 0),
+                (maximum, 2),
+            ] {
+                let index = Array::scalar(index).unwrap();
+                let mut expected = original.clone();
+                expected[6 * target..6 * (target + 1)].copy_from_slice(&[-10, -11, -12, -13, -14, -15]);
+                assert_eq!(
+                    definition.interpret(vec![index, values.clone(), cache.clone()], 1),
+                    Ok(vec![Array::matrix(3, 6, elements(&expected)).unwrap()]),
+                );
+            }
+
+            let batched = definition.batched(2, &[Some(0), Some(0), Some(0)], 10).unwrap();
+            for definition in [&definition, &batched] {
+                let module = lowered_module(definition);
+                assert_eq!(module.matches("tt.load").count(), 3);
+                assert_eq!(module.matches("tt.store").count(), 2);
+                assert!(!module.contains("ttg.barrier"));
+                assert_eq!(module.matches("arith.maxsi").count(), 1);
+                assert!(module.contains("arith.extsi"));
+                assert!(module.contains("arith.minsi"));
+                assert!(module.contains(tile));
+                assert!(!module.contains("tt.assert"));
+            }
         }
 
-        let batched = definition.batched(2, &[Some(0), Some(0), Some(0)], 10).unwrap();
-        for definition in [&definition, &batched] {
-            let module = lowered_module(definition);
-            assert_eq!(module.matches("tt.load").count(), 3);
-            assert_eq!(module.matches("tt.store").count(), 2);
-            assert!(!module.contains("ttg.barrier"));
-            assert_eq!(module.matches("arith.maxsi").count(), 1);
-            assert!(module.contains("arith.extsi"));
-            assert!(module.contains("arith.minsi"));
-            assert!(module.contains("tensor<4xi32>"));
-            assert!(!module.contains("tt.assert"));
-        }
+        check(i32::MIN, i32::MAX, "tensor<4x!tt.ptr<i32>>");
+        check(i64::MIN, i64::MAX, "tensor<4x!tt.ptr<i64>>");
     }
 
     #[test]
@@ -1841,6 +1849,27 @@ mod tests {
             }
         }
 
+        /// Repeats a loop that stores one row in each iteration.
+        #[kernel(crate = "ryft_kernels")]
+        fn nested(
+            #[input(data_type = U32, rank = 0)] counts: &Array,
+            #[inout(data_type = F32, rank = 2)] values: &mut Array,
+        ) {
+            let rows = values.tiles([1, 4]);
+            let count = counts.load().reshape([]);
+            let mut pass = 0u32;
+            #[bound(2)]
+            while pass < 2u32 {
+                let mut visit = 0u32;
+                #[bound(3)]
+                while visit < count {
+                    rows.store([visit, 0u32], full::<f32>([1, 4], 1.0));
+                    visit += 1u32;
+                }
+                pass += 1u32;
+            }
+        }
+
         let count = ArrayType::new_static(DataType::U32, []);
         let values = ArrayType::new_static(DataType::F32, [3, 4]);
 
@@ -1850,5 +1879,106 @@ mod tests {
 
         let repeating = repeating::definition(&count, &values).unwrap();
         assert_eq!(validate_memory_ordering(&repeating.verify().unwrap()).unwrap().barriers_before.len(), 1);
+
+        // The second pass stores the same rows again, although no two iterations of a single pass do.
+        let nested = nested::definition(&count, &values).unwrap();
+        assert_eq!(validate_memory_ordering(&nested.verify().unwrap()).unwrap().barriers_before.len(), 1);
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_shared_loop_tile_store() {
+        let destination = Array::matrix(1, 6, vec![0u32; 6]).unwrap();
+        let parameter =
+            KernelParameter::whole_array(destination.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter; 2]).unwrap();
+        let reference = call.parameters()[0].body_type();
+        let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::U32));
+
+        let mut condition = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        condition.add_input(reference.clone());
+        condition.add_input(scalar.clone());
+        condition.add_input(scalar.clone());
+        let predicate = condition.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
+        let condition = condition
+            .build::<Vec<ArrayIrValue<Array>>, ArrayIrValue<Array>>(vec![predicate], vec![Placeholder; 3], Placeholder)
+            .unwrap();
+
+        // The row counter wraps after two increments. The column advances by one element, so the third store assigns
+        // columns 2 and 3 to different threads than the first store.
+        let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let target = body.add_input(reference);
+        let row = body.add_input(scalar.clone());
+        let column = body.add_input(scalar);
+        let bounds = DimensionBounds::non_negative(Some(1usize << 32)).unwrap();
+        let mut inputs = vec![target];
+        for (name, input) in [("row", row), ("column", column)] {
+            let conversion = DimensionFromScalarOperation::new(DimensionType::new(name, bounds));
+            inputs.push(body.add_instruction(conversion, vec![], vec![input], None).unwrap()[0]);
+        }
+
+        let values = ArrayOperation::Iota(IotaOperation::new(ArrayType::new_static(DataType::U32, [1, 4]), 1).unwrap());
+        inputs.push(body.add_instruction(values, vec![], vec![], None).unwrap()[0]);
+        let store = TileStoreOperation::new(vec![1, 4], BoundaryPolicy::Masked).unwrap();
+        body.add_instruction(store, vec![], inputs, None).unwrap();
+
+        let step = body.add_constant(ArrayIrValue::Array(Array::scalar(1u32 << 31).unwrap()));
+        let one = body.add_constant(ArrayIrValue::Array(Array::scalar(1u32).unwrap()));
+        let row = body.add_instruction(AddOperation::new(), vec![], vec![row, step], None).unwrap()[0];
+        let column = body.add_instruction(AddOperation::new(), vec![], vec![column, one], None).unwrap()[0];
+        let body = body
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                vec![target, row, column],
+                vec![Placeholder; 3],
+                vec![Placeholder; 3],
+            )
+            .unwrap();
+
+        // Only the first loop has a bound small enough to rule out wraparound.
+        let mut entry = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let condition = entry.import_program(condition);
+        let body = entry.import_program(body);
+        let zero = entry.add_constant(ArrayIrValue::Array(Array::scalar(0u32).unwrap()));
+        for (parameter, bound) in call.parameters().iter().zip([2, 3]) {
+            let reference = entry.add_input(parameter.body_type());
+            let operation = WhileOperation::new().with_iteration_bound(bound).unwrap();
+            entry.add_instruction(operation, vec![condition, body], vec![reference, zero, zero], None).unwrap();
+        }
+
+        let definition =
+            KernelDefinition::new(call, entry.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
+        let kernel = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&kernel).unwrap();
+        assert_eq!(ordering.barriers_before, HashSet::from([InstructionId::new(body, 3)]));
+        if DialectHandle::triton_ttg().is_ok() {
+            assert_eq!(lowered_module(&definition).matches("ttg.barrier").count(), 2);
+        }
+
+        assert_eq!(
+            definition.interpret(vec![destination.clone(), destination], 1),
+            Ok(vec![
+                Array::matrix(1, 6, vec![0u32, 1, 2, 3, 0, 0]).unwrap(),
+                Array::matrix(1, 6, vec![0u32, 1, 0, 1, 2, 3]).unwrap(),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_device_shape() {
+        for data_type in [DataType::F16, DataType::BF16, DataType::F32, DataType::I32, DataType::I64, DataType::U32] {
+            assert_eq!(device_shape(&ArrayType::new_static(data_type, [2, 3]), "parameter").unwrap(), [2, 3]);
+        }
+
+        // The lowering has no unsigned 64-bit arithmetic, so it must not treat `U64` elements as signed.
+        for r#type in [
+            ArrayType::new_static(DataType::U64, [2, 3]),
+            ArrayType::new_static(DataType::F64, [2, 3]),
+            ArrayType::new_static(DataType::I64, [2, 3]).with_memory(Memory::Host { pinned: false }),
+        ] {
+            assert!(matches!(
+                device_shape(&r#type, "parameter"),
+                Err(Error::Unsupported { operation: "parameter", reason })
+                    if reason == "requires unsharded dense row-major F16, BF16, F32, I32, I64 or U32 device arrays",
+            ));
+        }
     }
 }

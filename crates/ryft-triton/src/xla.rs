@@ -24,7 +24,7 @@ use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter
 #[cfg(feature = "rocm")]
 use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
 
-use crate::kernels::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
+use crate::kernels::{COMPILER_SCHEMA_VERSION, CUDA_POINTER_ALIGNMENT, CompiledKernel, Target};
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::kernels::{Artifact, Compiler};
@@ -51,8 +51,8 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
         }
 
         Ok(format!(
-            "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; \
-             CUDA envelope 1 with binary image and effective input and output layouts; \
+            "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; CUDA envelope 1 with binary image, \
+             effective input and output layouts and {CUDA_POINTER_ALIGNMENT}-byte pointer alignment; \
              ROCm envelope 1; static global pointers",
         )
         .into_bytes())
@@ -116,7 +116,8 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
     fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_>, call: &CustomCallOperation) -> bool {
         match call.target_name() {
             #[cfg(feature = "cuda")]
-            CUDA_KERNEL_CUSTOM_CALL_TARGET => CudaKernelCustomCallAdapter::from_custom_call(kernel, call).is_ok(),
+            CUDA_KERNEL_CUSTOM_CALL_TARGET => CudaKernelCustomCallAdapter::from_custom_call(kernel, call)
+                .is_ok_and(|(_, artifact)| artifact.pointer_alignment() == CUDA_POINTER_ALIGNMENT),
             #[cfg(feature = "rocm")]
             ROCM_KERNEL_CUSTOM_CALL_TARGET => RocmKernelCustomCallAdapter::from_custom_call(kernel, call).is_ok(),
             _ => false,
@@ -255,27 +256,28 @@ mod tests {
     }
 
     #[cfg(feature = "cuda-13")]
-    mod barrier_execution {
+    mod execution {
         use std::env::var;
         use std::num::NonZeroUsize;
 
         use pretty_assertions::assert_eq;
 
         use ryft_core::{
-            ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
-            StagedFunction,
+            Array, ArrayOperation, ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis,
+            MeshAxisType, StagedFunction, Typed,
         };
-        use ryft_kernels::{KernelCallContext, KernelSchedule};
+        use ryft_kernels::{KernelCallContext, KernelDefinition, KernelSchedule};
         use ryft_macros::kernel;
         use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform, Value as PjrtValue};
         use ryft_xla::{
             Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, Session, Type, Value,
         };
 
+        use crate::kernels::tests::operation_cases;
         use crate::kernels::{Compiler, Options as TritonOptions, Target};
         use crate::xla::TritonCustomCallAdapter;
 
-        /// Writes a workgroup tile and copies a slice whose elements are assigned to different lanes.
+        /// Writes a workgroup tile and copies a slice whose elements are assigned to different threads.
         #[kernel(crate = "ryft_kernels", requires = input.shape()[0] == 256)]
         fn read_written_slice(
             #[input(data_type = F32, rank = 1)] input: &Array,
@@ -286,12 +288,13 @@ mod tests {
             output.store(intermediate.slice([64..192]).load());
         }
 
-        #[test]
-        fn test_triton_custom_call_adapter_executes_read_written_slice() {
+        /// Returns a session whose mesh is the first CUDA device, together with the compiler target of that device,
+        /// or [`None`] if the environment does not enable these tests.
+        fn session() -> Option<(Session, Target)> {
             if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1")
                 || var("RYFT_TEST_EXECUTION_PLATFORM").ok().as_deref() != Some("cuda-13")
             {
-                return;
+                return None;
             }
 
             let client = Platform::Cuda
@@ -313,49 +316,90 @@ mod tests {
             )
             .unwrap();
 
-            let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+            Some((Session::builder().client(client).build().unwrap().with_device_mesh(mesh), target))
+        }
 
-            let r#type = ArrayType::new_static(DataType::F32, [256]);
-            let definition = read_written_slice::definition(&r#type).unwrap();
-            let values = (0..256).map(|value| value as f32).collect::<Vec<_>>();
-            let input = XlaArray::from_host_buffer(
-                &session,
-                r#type.clone(),
-                None,
-                None,
-                values.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>(),
+        /// Compiles a kernel for the device of `session`, executes it and copies its outputs to the host.
+        fn execute(
+            session: &Session,
+            target: &Target,
+            schedule: KernelSchedule,
+            definition: &KernelDefinition,
+            inputs: &[Array],
+        ) -> Vec<Array> {
+            let binding = KernelCompilerBinding::new(
+                Compiler::new(),
+                target.clone(),
+                TritonOptions::default(),
+                schedule,
+                TritonCustomCallAdapter,
+                1024,
             )
             .unwrap();
 
+            let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+                |_, _, inputs: Vec<CompilationTracer<Session>>| {
+                    Ok(inputs[0].context().call_kernel(definition, &inputs)?)
+                },
+                vec![],
+                inputs.iter().map(|input| Type::Array(input.r#type().into_owned())).collect(),
+                CompilationOptions::new(session.device_mesh().unwrap().clone()).with_kernel_compiler_binding(binding),
+            )
+            .unwrap();
+            let compiled = staged.lower(session).unwrap().compile(session).unwrap();
+
+            let inputs = inputs
+                .iter()
+                .map(|input| {
+                    let input_type = input.r#type().into_owned();
+                    let bytes = input.logical_bytes();
+                    Value::Array(XlaArray::from_host_buffer(session, input_type, None, None, bytes).unwrap())
+                })
+                .collect();
+            let outputs = compiled.executable().execute(session, inputs).unwrap();
+            outputs
+                .iter()
+                .map(|output| {
+                    let Value::Array(output) = output else { panic!("expected an array output") };
+                    output.copy_to_host().unwrap()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn test_triton_custom_call_adapter_executes_read_written_slice() {
+            let Some((session, target)) = session() else { return };
+            let definition = read_written_slice::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap();
+            let inputs = [Array::vector((0..256).map(|value| value as f32).collect::<Vec<_>>()).unwrap()];
+            let expected = definition.interpret(inputs.to_vec(), 1).unwrap();
             for stages in [1, 2, 3] {
                 let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
-                let binding = KernelCompilerBinding::new(
-                    Compiler::new(),
-                    target.clone(),
-                    TritonOptions::default(),
-                    schedule,
-                    TritonCustomCallAdapter,
-                    1024,
-                )
-                .unwrap();
+                assert_eq!(execute(&session, &target, schedule, &definition, &inputs), expected);
+            }
+        }
 
-                let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
-                    |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                        Ok(inputs[0].context().call_kernel(&definition, &inputs)?)
-                    },
-                    vec![],
-                    vec![Type::Array(r#type.clone())],
-                    CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
-                )
-                .unwrap();
-                let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+        #[test]
+        fn test_triton_custom_call_adapter_executes_array_operations() {
+            let Some((session, target)) = session() else { return };
+            for (operation, definition, inputs) in operation_cases(&target) {
+                let expected = definition.interpret(inputs.clone(), 1).unwrap().remove(0);
+                let output = execute(&session, &target, KernelSchedule::default(), &definition, &inputs).remove(0);
+                if expected.r#type().data_type() != DataType::F32 {
+                    assert_eq!(output, expected, "{operation}");
+                    continue;
+                }
 
-                let outputs = compiled.executable().execute(&session, vec![Value::Array(input.clone())]).unwrap();
-                let [Value::Array(intermediate), Value::Array(output)] = outputs.as_slice() else {
-                    panic!("expected two array outputs")
-                };
-                assert_eq!(intermediate.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
-                assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), values[64..192]);
+                // Only the logistic function uses an approximate exponential. The target can change NaN payloads.
+                let approximate = matches!(operation, ArrayOperation::Logistic(_));
+                let output = output.elements::<f32>().unwrap();
+                for (output, expected) in output.into_iter().zip(expected.elements::<f32>().unwrap()) {
+                    assert!(
+                        output.to_bits() == expected.to_bits()
+                            || output.is_nan() && expected.is_nan()
+                            || approximate && (output - expected).abs() <= 1e-5 * expected.abs(),
+                        "{operation}: {output:?} differs from {expected:?}",
+                    );
+                }
             }
         }
     }
@@ -377,7 +421,8 @@ mod tests {
             String::from_utf8(TritonCustomCallAdapter.configuration_key().unwrap()).unwrap(),
             format!(
                 "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; \
-                 CUDA envelope 1 with binary image and effective input and output layouts; \
+                 CUDA envelope 1 with binary image, effective input and output layouts and \
+                 16-byte pointer alignment; \
                  ROCm envelope 1; static global pointers",
             ),
         );
@@ -393,6 +438,13 @@ mod tests {
         let operation = TritonCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
         assert_eq!(operation.target_name(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
         assert!(TritonCustomCallAdapter.accepts_cached_call(&verified, &operation));
+
+        // Earlier versions could cache the same image without its alignment requirement.
+        let (adapter, artifact) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
+        assert_eq!(artifact.pointer_alignment(), 16);
+        let unaligned = adapter.custom_call(&verified, &artifact.with_pointer_alignment(1).unwrap()).unwrap();
+        assert!(!TritonCustomCallAdapter.accepts_cached_call(&verified, &unaligned));
+
         assert_eq!(
             &operation.attributes()[operation.attributes().len() - 2..],
             &[

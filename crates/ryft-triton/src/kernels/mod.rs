@@ -4,13 +4,14 @@
 //! [`VerifiedKernel::compile`](ryft_kernels::VerifiedKernel::compile). The compiler checks that it can implement the
 //! kernel's semantics, builds TTIR and invokes the linked native compiler without creating a GPU context.
 //!
-//! Triton admits static dense `F16`, `BF16`, `F32`, `I32` and `U32` arrays, masked windows, private `F32` scratch,
-//! reductions, bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts workgroup
-//! barriers for supported cross-thread accesses. `F16`, `BF16` and `F32` dot products accumulate in `F32`.
+//! Triton admits static dense `F16`, `BF16`, `F32`, `I32`, `I64`, and `U32` arrays, masked windows, private `F32`
+//! scratch, reductions, bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts
+//! workgroup barriers for supported cross-thread accesses. `F16`, `BF16` and `F32` dot products accumulate in `F32`.
 //! Unsupported effects fail before native compilation.
 //!
 //! The resulting [`CompiledKernel`] owns its [`Artifact`] and records the logical parameter types in launch order.
-//! Execution uses the corresponding platform runtime. To check compatibility at deployment without probing the native
+//! Execution uses the corresponding platform runtime. CUDA launches require every pointer to be aligned to 16 bytes
+//! so that Triton can vectorize loads and stores. To check compatibility at deployment without probing the native
 //! toolchain, pass the [configuration key](CompiledKernel::configuration_key) to [`Compiler::from_configuration`].
 
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,10 @@ pub fn lowering_sha256() -> String {
 /// configurations from earlier development builds are rejected by their contents (e.g., their source revisions), not
 /// by this number. After the first release, every incompatible change to the recorded configuration increments it.
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
+
+/// Byte alignment that CUDA launch validation enforces for every pointer Triton can vectorize.
+/// The [lowering digest](lowering_sha256) includes this requirement in the compiler configuration.
+pub(crate) const CUDA_POINTER_ALIGNMENT: u64 = 16;
 
 /// Source revision that owns the native pipeline and its Triton patches.
 pub const XLA_VERSION: &str = ryft_xla_sys::XLA_COMMIT;
@@ -362,6 +367,7 @@ pub struct InstructionCounts {
 
 impl InstructionCounts {
     /// Counts the instructions among the `tokens` of a PTX module.
+    #[cfg(any(feature = "cuda", test))]
     pub(crate) fn of(tokens: &[&str]) -> Self {
         let mut counts = Self::default();
         for token in tokens {
@@ -509,12 +515,147 @@ pub(crate) mod tests {
 
     #[cfg(feature = "cuda")]
     use ryft_core::DataType;
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use ryft_core::{
+        AbsOperation, AndOperation, Array, ArrayIrOperation, ArrayOperation, CeilOperation, ClampOperation,
+        ConcatenateOperation, Context, CountLeadingZerosOperation, DivOperation, ExpM1Operation, FloorOperation,
+        Ln1pOperation, LogAddExpOperation, LogOperation, LogisticOperation, MaxOperation, MinOperation, NegOperation,
+        NotOperation, Operation, OrOperation, ReferenceRead, ReferenceWrite, RemOperation, RoundOperation,
+        RoundingMethod, SaturatingSubOperation, ShiftKind, ShiftOperation, SignOperation, SliceOperation,
+        SqrtOperation, SubOperation, Typed, XorOperation,
+    };
     #[cfg(feature = "cuda")]
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 
     use super::*;
+
+    /// Returns array operations that `target` supports, each with a kernel that applies it to whole arrays and with
+    /// inputs for that kernel. The inputs cover signed zeros, NaNs, infinities, subnormal numbers, rounding ties,
+    /// integer overflow, zero divisors, shift amounts outside the bit width and padded tiles.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub(crate) fn operation_cases(target: &Target) -> Vec<(ArrayOperation<Array>, KernelDefinition, Vec<Array>)> {
+        let (infinity, nan) = (f32::INFINITY, f32::NAN);
+        let float = Array::vector(vec![
+            -infinity, -8388609.0, -2.5, -1.5, -0.5, -1e-40, -0.0, 0.0, 1e-40, 0.49999997, 0.5, 2.5, 7.75, 8388609.0,
+            infinity, nan,
+        ])
+        .unwrap();
+        let divisor = Array::vector(vec![
+            2.0, 3.0, 1.0, -1.0, infinity, 1.0, 5.0, 0.0, 3e-41, 0.1, -0.5, nan, -2.5, 3.3, 1.0, 1.0,
+        ])
+        .unwrap();
+        let lower = Array::scalar(-1.0f32).unwrap();
+        let upper = Array::scalar(2.0f32).unwrap();
+        let distance = Array::vector(vec![
+            -infinity, -8388609.0, -2.0, 1.5, 0.5, 1e-40, 0.0, 90.0, 0.0, 0.5, -30.0, nan, 7.5, 1.0, infinity, 0.0,
+        ])
+        .unwrap();
+
+        let (low, high) = (i32::MIN, i32::MAX);
+        let signed = Array::vector(vec![low, low, low, high, high, -7, -7, 7, 7, 0, 0, -1, 1, 5, 40, 1 << 20]).unwrap();
+        let signed_right = Array::vector(vec![-1, 0, 1, -1, 0, 2, -2, -2, 3, 0, 5, 31, 32, 33, low, high]).unwrap();
+        let (low, high) = (i64::MIN, i64::MAX);
+        let wide = Array::vector(vec![low, low, low, high, high, -7, -7, 7, 7, 0, 0, -1, 1, 5, 40, 1 << 40]).unwrap();
+        let wide_right = Array::vector(vec![-1, 0, 1, -1, 0, 2, -2, -2, 3, 0, 5, 63, 64, 65, low, high]).unwrap();
+        let unsigned = Array::vector(vec![u32::MAX, u32::MAX, 0, 0, 7, 1 << 31, 5, 1 << 31]).unwrap();
+        let unsigned_right = Array::vector(vec![0u32, 1, 0, 1, 2, 31, u32::MAX, 32]).unwrap();
+
+        let rows = Array::matrix(3, 5, (0..15).collect::<Vec<i32>>()).unwrap();
+        let row = Array::matrix(1, 5, vec![-1, -2, -3, -4, -5]).unwrap();
+        let wide_rows = Array::matrix(3, 5, (0..15).map(|value| value << 33).collect::<Vec<i64>>()).unwrap();
+
+        let mut cases = vec![
+            (ArrayOperation::Min(MinOperation::new()), vec![&float, &divisor]),
+            (ArrayOperation::Max(MaxOperation::new()), vec![&float, &divisor]),
+            (ArrayOperation::Clamp(ClampOperation::new()), vec![&lower, &float, &upper]),
+            (ArrayOperation::Clamp(ClampOperation::new()), vec![&signed_right, &signed, &signed]),
+            (ArrayOperation::Clamp(ClampOperation::new()), vec![&wide_right, &wide, &wide]),
+            (ArrayOperation::Rem(RemOperation::new()), vec![&float, &divisor]),
+            (ArrayOperation::Logistic(LogisticOperation::new()), vec![&float]),
+            (ArrayOperation::Sqrt(SqrtOperation::new()), vec![&float]),
+            (ArrayOperation::Floor(FloorOperation::new()), vec![&float]),
+            (ArrayOperation::Ceil(CeilOperation::new()), vec![&float]),
+            (
+                ArrayOperation::Concatenate(ConcatenateOperation::<ArrayType>::new(0, 2).unwrap()),
+                vec![&rows, &row, &rows],
+            ),
+            (
+                ArrayOperation::Concatenate(ConcatenateOperation::<ArrayType>::new(0, 2).unwrap()),
+                vec![&wide_rows, &wide_rows],
+            ),
+            (ArrayOperation::Slice(SliceOperation::new(vec![1, 2], vec![3usize, 5])), vec![&rows]),
+            (
+                ArrayOperation::Slice(
+                    SliceOperation::new(vec![0, 1], vec![2usize, 5]).with_strides(vec![1, 3]).unwrap(),
+                ),
+                vec![&rows],
+            ),
+        ];
+
+        for method in [RoundingMethod::ToNearestEven, RoundingMethod::AwayFromZero] {
+            let round = RoundOperation::new().with_rounding_method(method);
+            cases.push((ArrayOperation::Round(round), vec![&float]));
+        }
+
+        for value in [&float, &signed, &wide] {
+            cases.push((ArrayOperation::Neg(NegOperation::new()), vec![value]));
+            cases.push((ArrayOperation::Abs(AbsOperation::new()), vec![value]));
+        }
+
+        for value in [&float, &signed, &wide, &unsigned] {
+            cases.push((ArrayOperation::Sign(SignOperation::new()), vec![value]));
+        }
+
+        for (left, right) in [(&signed, &signed_right), (&wide, &wide_right), (&unsigned, &unsigned_right)] {
+            cases.push((ArrayOperation::Sub(SubOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::SaturatingSub(SaturatingSubOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Div(DivOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Rem(RemOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Not(NotOperation::new()), vec![left]));
+            cases.push((ArrayOperation::And(AndOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Or(OrOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Xor(XorOperation::new()), vec![left, right]));
+            for kind in [ShiftKind::Left, ShiftKind::RightLogical, ShiftKind::RightArithmetic] {
+                cases.push((ArrayOperation::Shift(ShiftOperation::new(kind)), vec![left, right]));
+            }
+            cases.push((ArrayOperation::CountLeadingZeros(CountLeadingZerosOperation::new()), vec![left]));
+        }
+
+        if matches!(target, Target::Rocm { .. }) {
+            cases.push((ArrayOperation::ExpM1(ExpM1Operation::new()), vec![&float]));
+            cases.push((ArrayOperation::Log(LogOperation::new()), vec![&float]));
+            cases.push((ArrayOperation::Ln1p(Ln1pOperation::new()), vec![&float]));
+            cases.push((ArrayOperation::LogAddExp(LogAddExpOperation::new()), vec![&float, &distance]));
+        }
+
+        cases
+            .into_iter()
+            .map(|(operation, inputs)| {
+                let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+                let output_type = operation.infer_output_types(&input_types, &[]).unwrap().remove(0);
+                let parameters = input_types
+                    .into_iter()
+                    .map(|r#type| (r#type, KernelParameterAccess::ReadOnly))
+                    .chain([(output_type, KernelParameterAccess::WriteOnly)])
+                    .map(|(r#type, access)| KernelParameter::whole_array(r#type, access).unwrap())
+                    .collect();
+                let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+                let definition = KernelDefinition::trace(call, |(references, _)| {
+                    let (output, inputs) = references.split_last().unwrap();
+                    let inputs = inputs.iter().map(|input| input.read()).collect::<Result<Vec<_>, _>>()?;
+                    let operation = ArrayIrOperation::from(operation.clone());
+                    output.write(&inputs[0].context().bind(operation, vec![], &inputs)?.remove(0))
+                })
+                .unwrap();
+
+                (operation, definition, inputs.into_iter().cloned().collect())
+            })
+            .collect()
+    }
 
     /// Returns one representative architecture for each enabled artifact backend.
     #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -546,6 +687,8 @@ pub(crate) mod tests {
                     )
                     .unwrap(),
                 )
+                .unwrap()
+                .with_pointer_alignment(CUDA_POINTER_ALIGNMENT)
                 .unwrap(),
             ),
             parameter_types,
