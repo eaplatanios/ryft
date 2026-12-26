@@ -1,13 +1,13 @@
 //! Fused MXFP8 block quantization for XLA on Blackwell GPUs.
 
 use ryft_core::{
-    ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizer, BlockScaleFormat, BlockScaleRule, ConvertElementType,
-    CustomCall, CustomCallOperation, DataType, ProgramError, RandomState, ReferenceRead, ReferenceWrite, Sharding,
-    Transpose, TypeError, Typed, ValueProjection,
+    ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat, BlockScaleRule,
+    ConvertElementType, CustomCall, CustomCallOperation, DataType, DotDimensionNumbers, ProgramError, RandomState,
+    ReferenceRead, ReferenceWrite, Sharding, Transpose, TypeError, Typed, ValueProjection,
 };
 use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 
-use crate::xla::cublaslt::{Tracer, is_whole_device_array};
+use crate::xla::cublaslt::{Tracer, is_whole_device_array, scaled_matmul};
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 use crate::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterBinding,
@@ -22,6 +22,12 @@ use crate::{
 /// `[1, rows, columns]` with both dimensions positive multiples of 32. For quantized backward products without
 /// a Hadamard transform, [`ryft_core::BlockScaledDot`] can pass `bf16` matrices directly. The kernel widens each
 /// value to `f32` as it reads it. Other shapes and stochastic rounding use the portable operations.
+///
+/// A product that accumulates in `f32`, like each quantized backward product, contracts the packed inputs with
+/// cuBLASLt, which writes the result at its final data type. No `f32` result is then stored and converted in a separate
+/// pass. This requires a contracted extent that is a multiple of 128 and a result with a multiple of eight columns for
+/// `bf16` or four columns for `f32`. The session loads `libcublasLt` when it first executes such a product. Other
+/// products use [`ryft_core::ScaledDot`].
 ///
 /// Compile [`Self::SOURCE`] to PTX with `nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false` and provide the image to
 /// [`Self::new`]. Attach the quantizer with [`ryft_core::BlockScaledDotConfiguration::with_quantizer`] and use a
@@ -73,6 +79,47 @@ impl BlockQuantizer<Tracer> for Mxfp8Quantizer {
             elements.bitcast_element_type(format.element_type())?,
             scales.bitcast_element_type(format.scale_type())?,
         )))
+    }
+
+    fn scaled_dot(
+        &self,
+        lhs: &BlockQuantizedValue<Tracer>,
+        rhs: &BlockQuantizedValue<Tracer>,
+        dimensions: &DotDimensionNumbers,
+        accumulation_type: DataType,
+        data_type: DataType,
+    ) -> Result<Option<Tracer>, ProgramError> {
+        // `scaled_matmul` also contracts NVFP4 inputs, which this quantizer does not pack.
+        if lhs.elements.r#type().data_type() != DataType::F8E4M3FN {
+            return Ok(None);
+        }
+
+        // cuBLASLt contracts the last dimension of both matrices, which is where the kernel stores the contracting
+        // dimension of each orientation. Transposing a column-blocked input again cancels the transpose that restored
+        // its logical layout.
+        let stored = |side: &BlockQuantizedValue<Tracer>, contracting: &[usize]| {
+            Ok::<_, ProgramError>(match (contracting, side.elements.r#type().rank()) {
+                ([2], _) => Some(side.clone()),
+                ([1], 3) => Some(BlockQuantizedValue {
+                    elements: side.elements.transpose([0, 2, 1])?,
+                    scales: side.scales.transpose([0, 2, 1])?,
+                    global_scale: side.global_scale.clone(),
+                }),
+                _ => None,
+            })
+        };
+
+        let Some(lhs) = stored(lhs, dimensions.lhs_contracting_dimensions())? else { return Ok(None) };
+        let Some(rhs) = stored(rhs, dimensions.rhs_contracting_dimensions())? else { return Ok(None) };
+
+        let dimensions = DotDimensionNumbers::new(
+            vec![2],
+            vec![2],
+            dimensions.lhs_batching_dimensions().to_vec(),
+            dimensions.rhs_batching_dimensions().to_vec(),
+        );
+
+        scaled_matmul(&lhs, &rhs, &dimensions, accumulation_type, data_type)
     }
 }
 
@@ -130,7 +177,7 @@ impl Pack {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let input = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?
                 .convert_element_type(DataType::F32)?;
-            for (axis, outputs) in [2, 1].into_iter().zip(references[1..].chunks_exact(2)) {
+            for (axis, outputs) in [2, 1].into_iter().zip(references[1..].as_chunks::<2>().0) {
                 let packed = input.block_quantize_with_options(
                     format.block_size(),
                     format.element_type(),
@@ -191,10 +238,13 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array, LogicalMesh, Memory, MeshAxis, MeshAxisType, ParameterProjection, RandomAlgorithm, StagedFunction,
-        composite,
+        Array, LogicalMesh, Memory, MeshAxis, MeshAxisType, ParameterProjection, RandomAlgorithm, ScaledDot,
+        StagedFunction, composite,
     };
     use ryft_xla::{CompilationOptions, Error as XlaError, Platform, Session, Type};
+
+    #[cfg(feature = "cuda-13")]
+    use ryft_xla::{Array as XlaArray, Value as XlaValue};
 
     #[cfg(feature = "cuda-13")]
     use crate::xla::tests::{check_pack_launch, packing_session};
@@ -246,13 +296,19 @@ mod tests {
         let matrix = |ty, m, n| ArrayType::new_static(ty, [1, m, n]).with_sharding(sharding(3)?);
         let types = [
             matrix(DataType::F32, 64, 160)?,
+            matrix(DataType::BF16, 128, 256)?,
+            matrix(DataType::BF16, 256, 128)?,
             RandomAlgorithm::ThreeFry.state_type().with_sharding(sharding(1)?)?,
             ArrayType::scalar(DataType::F32).with_sharding(sharding(0)?)?,
+            matrix(DataType::F4E2M1FN, 128, 64)?,
+            matrix(DataType::F8E4M3FN, 128, 4)?,
         ];
+
         let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
             |_, _, arguments| {
                 let function = composite(|arguments: Vec<Tracer>| {
-                    let [input, state, scale]: [Tracer; 3] = arguments.try_into().unwrap();
+                    let [input, wide, tall, state, scale, nvfp4, nvfp4_scales]: [Tracer; 7] =
+                        arguments.try_into().unwrap();
                     let state = RandomState::new(state);
                     let quantizer = Mxfp8Quantizer::new(b".target sm_100a".as_slice());
                     let format = BlockScaleFormat::mxfp8();
@@ -263,7 +319,34 @@ mod tests {
 
                     let (rows, row_scales) = pack(&[2], None, None)?.unwrap();
                     let (columns, column_scales) = pack(&[1], None, None)?.unwrap();
-                    Ok(vec![rows, row_scales, columns, column_scales])
+
+                    // Only a product that accumulates in `f32` over whole tiles of 128 elements uses cuBLASLt. It keeps
+                    // the placement of the portable contraction at the final data type.
+                    let quantized = |input: &Tracer, axis: usize| {
+                        let (elements, scales) = quantizer.quantize(input, format, &[axis], None, None)?.unwrap();
+                        Ok::<_, ProgramError>(BlockQuantizedValue::new(elements, scales))
+                    };
+                    let (lhs, rhs) = (quantized(&wide, 2)?, quantized(&tall, 1)?);
+                    let dimensions = DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]);
+                    let product = |lhs, rhs, dimensions, accumulation_type| {
+                        quantizer.scaled_dot(lhs, rhs, dimensions, accumulation_type, DataType::BF16)
+                    };
+                    assert!(product(&lhs, &rhs, &dimensions, DataType::BF16)?.is_none());
+                    let narrow = BlockQuantizedValue::new(rows.clone(), row_scales.clone());
+                    let row_dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![0]);
+                    assert!(product(&narrow, &narrow, &row_dimensions, DataType::F32)?.is_none());
+
+                    // cuBLASLt could contract these NVFP4 inputs, which the quantizer does not pack.
+                    let other = BlockQuantizedValue::new(nvfp4, nvfp4_scales).with_global_scale(scale.clone());
+                    assert!(product(&other, &other, &row_dimensions, DataType::F32)?.is_none());
+
+                    let output = product(&lhs, &rhs, &dimensions, DataType::F32)?.unwrap();
+                    let portable = lhs.scaled_dot(&rhs, Some(&dimensions), Some(DataType::F32))?;
+                    assert_eq!(
+                        output.r#type().into_owned(),
+                        portable.r#type().into_owned().with_data_type(DataType::BF16)
+                    );
+                    Ok(vec![rows, row_scales, columns, column_scales, output])
                 });
                 let outputs = function.call(arguments.project_parameters::<ArrayType>()?)?;
                 Ok(outputs.into_iter().map(|output| output.into_value()).collect())
@@ -274,13 +357,96 @@ mod tests {
         )?;
 
         // The kernel transposes its second pair, but both logical encodings keep the input shape and variation.
+        // The product has the free dimensions of its two sides.
         let expected = [
             matrix(DataType::F8E4M3FN, 64, 160)?,
             matrix(DataType::F8E8M0FNU, 64, 5)?,
             matrix(DataType::F8E4M3FN, 64, 160)?,
             matrix(DataType::F8E8M0FNU, 2, 160)?,
+            matrix(DataType::BF16, 128, 128)?,
         ];
         assert_eq!(staged.output_types(), expected.map(Type::from));
+
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_mxfp8_quantizer_scaled_dot_execution() -> Result<(), XlaError> {
+        let Some((session, ptx)) = packing_session(Mxfp8Quantizer::SOURCE)? else { return Ok(()) };
+
+        // Every 32 by 32 region holds multiples of one half with magnitudes up to three, times a power of two that
+        // differs from its neighbors. Each block of either orientation then has its own scale and quantizes exactly,
+        // and every `f32` sum of products is exact.
+        let matrix = |rows: usize, columns: usize| {
+            let values = (0..rows * columns)
+                .map(|index| {
+                    let (row, column) = (index / columns, index % columns);
+                    let value = ((index * 7 + row * 3) % 13) as f32 / 2.0 - 3.0;
+                    value * 2f32.powi(((row / 32 + 2 * (column / 32)) % 4) as i32)
+                })
+                .collect::<Vec<_>>();
+            let array = Array::from_elements(ArrayType::new_static(DataType::F32, [1, rows, columns]), &values);
+            (values, array.unwrap().convert_element_type(DataType::BF16).unwrap())
+        };
+        let ((wide, wide_input), (tall, tall_input)) = (matrix(64, 128), matrix(128, 64));
+        let product = |term: &dyn Fn(usize, usize, usize) -> f32| {
+            let elements = (0..64 * 64)
+                .map(|index| (0..128).map(|k| term(index / 64, index % 64, k)).sum::<f32>())
+                .collect::<Vec<_>>();
+            let array = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 64, 64]), &elements);
+            array.unwrap().convert_element_type(DataType::BF16).unwrap()
+        };
+
+        // The products contract two row-blocked inputs, a row-blocked with a column-blocked input, and two
+        // column-blocked inputs. The kernel stores each column-blocked input transposed.
+        let cases = [(0, 2, 0, 2), (0, 2, 1, 1), (1, 1, 1, 1)];
+        let expected = [
+            product(&|i, j, k| wide[i * 128 + k] * wide[j * 128 + k]),
+            product(&|i, j, k| wide[i * 128 + k] * tall[k * 64 + j]),
+            product(&|i, j, k| tall[k * 64 + i] * tall[k * 64 + j]),
+        ];
+        let inputs = [wide_input, tall_input];
+        let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, arguments| {
+                let quantizer = Mxfp8Quantizer::new(ptx.clone());
+                let function = composite(move |arguments: Vec<Tracer>| {
+                    let quantized = |input: usize, axis: usize| {
+                        let format = BlockScaleFormat::mxfp8();
+                        let (elements, scales) =
+                            quantizer.quantize(&arguments[input], format, &[axis], None, None)?.unwrap();
+                        Ok::<_, ProgramError>(BlockQuantizedValue::new(elements, scales))
+                    };
+                    cases
+                        .into_iter()
+                        .map(|(lhs, lhs_axis, rhs, rhs_axis)| {
+                            let (lhs, rhs) = (quantized(lhs, lhs_axis)?, quantized(rhs, rhs_axis)?);
+                            let dimensions = DotDimensionNumbers::new(vec![lhs_axis], vec![rhs_axis], vec![0], vec![0]);
+                            Ok(quantizer.scaled_dot(&lhs, &rhs, &dimensions, DataType::F32, DataType::BF16)?.unwrap())
+                        })
+                        .collect::<Result<Vec<_>, ProgramError>>()
+                });
+                let outputs = function.call(arguments.project_parameters::<ArrayType>()?)?;
+                Ok(outputs.into_iter().map(|output| output.into_value()).collect())
+            },
+            vec![],
+            inputs.iter().map(|input| Type::from(input.r#type().into_owned())).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )?;
+        let executable = staged.lower(&session)?.compile(&session)?.into_executable();
+        let arguments = inputs
+            .iter()
+            .map(|input| {
+                XlaArray::from_host_buffer(&session, input.r#type().into_owned(), None, None, input.storage_bytes())
+                    .map(XlaValue::Array)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = executable.execute(&session, arguments)?;
+        assert_eq!(outputs.len(), expected.len());
+        for (output, expected) in outputs.iter().zip(expected) {
+            assert_eq!(output.as_array().unwrap().copy_to_host()?, expected);
+        }
+
         Ok(())
     }
 
@@ -324,6 +490,7 @@ mod tests {
                 check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), vec![input.clone()])?;
             }
         }
+
         Ok(())
     }
 }

@@ -1085,7 +1085,7 @@ mod tests {
         assert_eq!(
             Array::matrix(2, 1, vec![true, false]).unwrap().binary_logical(
                 &Array::matrix(1, 3, vec![true, false, true]).unwrap(),
-                "xor",
+                XOR_OPERATION_NAME,
                 xor,
             ),
             Array::matrix(2, 3, vec![false, true, false, true, false, true]),
@@ -1095,7 +1095,7 @@ mod tests {
         assert_eq!(
             Array::scalar(u4::new(0b1100).unwrap())
                 .unwrap()
-                .binary_logical(&Array::scalar(u4::new(0b1010).unwrap()).unwrap(), "xor", xor)
+                .binary_logical(&Array::scalar(u4::new(0b1010).unwrap()).unwrap(), XOR_OPERATION_NAME, xor)
                 .unwrap()
                 .elements::<u4>(),
             Ok(vec![u4::new(0b0110).unwrap()]),
@@ -1106,7 +1106,7 @@ mod tests {
             ArrayType::new_static(DataType::Boolean, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![2])));
         let strided = Array::new(strided_type.clone(), vec![1, 0, 0])
             .unwrap()
-            .binary_logical(&Array::new(strided_type.clone(), vec![0, 0, 1]).unwrap(), "xor", xor)
+            .binary_logical(&Array::new(strided_type.clone(), vec![0, 0, 1]).unwrap(), XOR_OPERATION_NAME, xor)
             .unwrap();
         assert_eq!(strided.r#type().as_ref(), &strided_type);
         assert_eq!(strided.storage_bytes(), [1, 0, 1]);
@@ -1117,7 +1117,7 @@ mod tests {
             (Array::scalar(true).unwrap(), Array::scalar(1u8).unwrap(), "`bool` and `u8`"),
         ] {
             assert!(matches!(
-                left.binary_logical(&right, "xor", xor),
+                left.binary_logical(&right, XOR_OPERATION_NAME, xor),
                 Err(ProgramError::Type(TypeError::Invalid { message }))
                     if message == format!("cannot apply `xor` to arrays of element data types {data_types}"),
             ));
@@ -1135,9 +1135,12 @@ mod tests {
              axis, as `align_manual_variation` does",
         )
         .into());
-        assert_eq!(invariant.binary_logical(&varying, "xor", xor), expected);
-        assert_eq!(varying.binary_logical(&invariant, "xor", xor), expected);
-        assert_eq!(varying.binary_logical(&varying, "xor", xor), Array::from_elements(varying_type, &[false]));
+        assert_eq!(invariant.binary_logical(&varying, XOR_OPERATION_NAME, xor), expected);
+        assert_eq!(varying.binary_logical(&invariant, XOR_OPERATION_NAME, xor), expected);
+        assert_eq!(
+            varying.binary_logical(&varying, XOR_OPERATION_NAME, xor),
+            Array::from_elements(varying_type, &[false])
+        );
         let empty_type = ArrayType::new_static(DataType::Boolean, [0]);
         let empty = Array::from_elements::<bool>(empty_type.clone(), &[]).unwrap();
         let varying_empty = Array::from_elements::<bool>(
@@ -1147,6 +1150,6 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(empty.binary_logical(&varying_empty, "xor", xor), expected);
+        assert_eq!(empty.binary_logical(&varying_empty, XOR_OPERATION_NAME, xor), expected);
     }
 }

@@ -30,7 +30,7 @@ use ryft_xla::{
 };
 use serde_json::json;
 
-use super::{DirectExpertProjector, append, binding};
+use super::{DirectExpertProjector, append, binding, target};
 
 /// Shared and grouped integer controls followed by the corresponding rounding probes.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -78,7 +78,7 @@ fn weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayComp
 
 /// Even rows have three terms whose sum depends on the order of `F32` additions. Rotate their positions through columns
 /// whose activation is one. Vary the spacing in powers of two so that the three terms can fall in one, two or three
-/// accumulator lanes. Odd rows have mixed signs, fractional products and a wider range of exponents on alternate pairs.
+/// partial sums. Odd rows have mixed signs, fractional products and a wider range of exponents on alternate pairs.
 fn rounding_weights(
     seed: &ArrayCompilationTracer,
     shape: [usize; 3],
@@ -314,7 +314,7 @@ fn compare(
         select_gate_up(session, &resident, &stack, &routes, &[initial, second], cuda, reload)?;
     } else if matches!(trial, Trial::Paired) {
         let direct_options = options.clone().with_kernel_compiler_binding(binding(session.client())?);
-        let projector = DirectExpertProjector::for_device(session.client(), true)?;
+        let projector = DirectExpertProjector::new(true, target(session.client())?);
         let (direct, direct_report) = compile(&projector, direct_options.clone(), Consumer::Standalone)?;
         assert_eq!(
             direct.compiled_program().invocation().runtime_requirements(),
@@ -470,7 +470,7 @@ fn select_gate_up(
     let projector;
     let direct = match binding {
         Some(binding) => {
-            projector = DirectExpertProjector::for_device(session.client(), false)?;
+            projector = DirectExpertProjector::new(false, target(session.client())?);
             gate_up_region("direct", options.with_kernel_compiler_binding(binding), &projector)
         }
         None => KernelRegion::unsupported("direct", "requires cuTile"),

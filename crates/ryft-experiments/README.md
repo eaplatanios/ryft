@@ -289,24 +289,23 @@ kernels return their `F32` sums to XLA. As in the ordinary grouped dot, conversi
 expert-first to token-first order. XLA can then retain the rounding for a standalone result and omit it when the decoder
 sums over experts in `F32`.
 
-`DirectExpertProjector::for_device` uses the product precision and addition order observed for the target and shape.
-With eight selected experts, two contractions differ between the B200 and the DGX Spark.
+`DirectExpertProjector::new` takes the target of the device and uses the product precision and addition order observed
+for that target and shape. With eight selected experts, two contractions differ between the B200 and the DGX Spark.
 
-| Projection | Rows × depth per expert | B200 (`sm_100`) | DGX Spark (`sm_121`) |
-| --- | --- | --- | --- |
-| Mini gate and up | 2304 × 2304 | `BF16` matrix products accumulated in `F32` | 32 interleaved sums per row |
-| Reduced down | 128 × 64 | Two adjacent `BF16` products per lane | Four adjacent `BF16` products per lane |
+| Projection       | Rows × depth | B200 (`sm_100`)                        | DGX Spark (`sm_121`)                  |
+|------------------|--------------|----------------------------------------|---------------------------------------|
+| Mini gate and up | 2304 × 2304  | `BF16` matrix products summed in `F32` | 32 interleaved sums per row           |
+| Reduced down     | 128 × 64     | Two adjacent `BF16` products per sum   | Four adjacent `BF16` products per sum |
 
 On both devices the reduced decoder passes the `F32` sums of its 128 × 128 gate and up projection directly to the
-activation to match the ordinary decoder. A standalone call returns `BF16`. The default `DirectExpertProjector::new`
-also rounds to `BF16` before the activation.
+activation to match the ordinary decoder. A standalone call returns `BF16`.
 
-On both devices Mini down rounds each product to `BF16` and accumulates four adjacent products at a time in each of
-96 partial sums. It reduces three groups of 32 separately, then adds the first and third totals before the second.
-The tiny and reduced profiles also round products to `BF16`, with a single group per row. Other devices use the
-default projector settings. Shapes and compiler or library choices can change the reduction order and affect later
-routing. Check bitwise agreement on the target before relying on a direct kernel. Packed batches keep the dense
-projector.
+On both devices Mini down rounds each product to `BF16` and accumulates four adjacent products at a time in each of 96
+partial sums. It reduces three groups of 32 separately, then adds the first and third totals before the second. The tiny
+and reduced profiles also round products to `BF16`, with a single group per row. Other devices use the DGX Spark order
+and round the reduced gate and up sums to `BF16` before the activation. Shapes and compiler or library choices can
+change the reduction order and affect later routing. Check bitwise agreement on the target before relying on a direct
+kernel. Packed batches keep the dense projector.
 
 The independent `prepared_vocabulary` control uses ordinary routing. It retains the `F32` master and stores only the
 usable rows in a separate `BF16` matrix. Refresh that matrix when replacing the decoder. Charge

@@ -2975,6 +2975,10 @@ pub struct BlockScaledDotConfiguration {
     /// [`BlockScaleFormat`] of the right-hand side input.
     rhs_format: BlockScaleFormat,
 
+    /// Precision to which the product rounds the right-hand side input before reading it, or [`None`] to quantize the
+    /// input as provided. Refer to [`Self::with_rhs_precision`] for more information.
+    rhs_precision: Option<DataType>,
+
     /// Explicit format of the output cotangents in quantized backward contractions,
     /// or [`None`] to use the left-hand side input format.
     gradient_format: Option<BlockScaleFormat>,
@@ -3016,6 +3020,7 @@ impl BlockScaledDotConfiguration {
             accumulation_type: DataType::F32,
             lhs_format: format,
             rhs_format: format,
+            rhs_precision: None,
             gradient_format: None,
             global_scaling: BlockScaledGlobalScaling::Provided,
             quantized_backward: None,
@@ -3071,6 +3076,23 @@ impl BlockScaledDotConfiguration {
     #[inline]
     pub fn with_rhs_format(mut self, format: BlockScaleFormat) -> Self {
         self.rhs_format = format;
+        self
+    }
+
+    /// Returns this configuration with the provided precision of the right-hand side input, which must be one of
+    /// `bf16`, `f16`, `f32`, and `f64`. The product rounds the input to the values that this data type represents
+    /// before anything else reads it. The rounded values therefore determine the maximum of the input, including a
+    /// maximum shared across devices, its quantization in both orientations, and the values that unquantized backward
+    /// contractions read. For example, `bf16` quantizes `f32` weights as if they were stored in `bf16`.
+    ///
+    /// The precision rounds the input without converting it. The rounding is that of [`ReducePrecision`], so values
+    /// whose magnitude is below the smallest normal value of the precision become zero, and it is skipped for an input
+    /// whose data type has no more exponent or mantissa bits than the precision. The input keeps its data type and its
+    /// gradient keeps the cotangent type of the original input. The derivative is straight-through, so the gradient is
+    /// not rounded. A provided global scale is unchanged. Refer to [`Self::rhs_precision`] for more information.
+    #[inline]
+    pub fn with_rhs_precision(mut self, rhs_precision: DataType) -> Self {
+        self.rhs_precision = Some(rhs_precision);
         self
     }
 
@@ -3162,6 +3184,16 @@ impl BlockScaledDotConfiguration {
     #[inline]
     pub fn rhs_format(&self) -> BlockScaleFormat {
         self.rhs_format
+    }
+
+    /// Returns the precision to which the product rounds the right-hand side input, if this configuration
+    /// selects one. With [`None`], the product rounds the input to the precision that its [`BlockQuantizer`]
+    /// [declares](BlockQuantizer::rhs_precision), and quantizes the input as provided when there is none. Calls return
+    /// an error when the quantizer declares a different precision than this configuration selects, except for a
+    /// right-hand side format with [`BlockScaleRule::Nvfp4`], which bypasses the declared precision.
+    #[inline]
+    pub fn rhs_precision(&self) -> Option<DataType> {
+        self.rhs_precision
     }
 
     /// Returns the format of the output cotangents in quantized backward contractions. Uses the left-hand side input
@@ -3382,6 +3414,16 @@ impl BlockScaledDotConfiguration {
             .into());
         }
 
+        if let Some(rhs_precision) = self.rhs_precision
+            && !matches!(rhs_precision, DataType::BF16 | DataType::F16 | DataType::F32 | DataType::F64)
+        {
+            return Err(TypeError::invalid(format!(
+                "`{}` right-hand side precision must be one of `bf16`, `f16`, `f32`, and `f64` but got `{}`",
+                BLOCK_SCALED_DOT_NAME, rhs_precision,
+            ))
+            .into());
+        }
+
         if !self.quantized_backward()
             && (self.stochastic_gradient_rounding || self.hadamard_transform || self.tiled_rhs_scales)
         {
@@ -3448,8 +3490,8 @@ impl<V> Clone for BlockGlobalScale<'_, V> {
 
 /// A numerical recipe for the normalized inputs and contractions of a [`BlockScaledDot`]. Use
 /// [`BlockScaledDotConfiguration::with_quantizer`] to select one for the forward and backward rules. Inputs with
-/// [`BlockScaleRule::Nvfp4`] compute their own global scales and bypass the preparation and quantization functions.
-/// The contraction can still use [`Self::scaled_dot`].
+/// [`BlockScaleRule::Nvfp4`] compute their own global scales and bypass [`Self::rhs_precision`] and the quantization
+/// functions. The contraction can still use [`Self::scaled_dot`].
 ///
 /// The portable recipe rounds stochastically with successive [`RandomState::random_uniform`] draws. A specialized
 /// recipe can instead share random bits between orientations or use a different generator. For example, the native CUDA
@@ -3458,28 +3500,25 @@ impl<V> Clone for BlockGlobalScale<'_, V> {
 /// falling back would change its arithmetic or random draws.
 pub trait BlockQuantizer<V: Parameter>: Send + Sync {
     /// Returns whether the quantizer can widen a normalized `bf16` input to `f32` while packing it. This permits
-    /// reading the original matrix directly without allocating a second matrix at computation precision. Both
-    /// [`Self::prepare_rhs`] and [`Self::quantize`] must accept the original type. Declining the latter still
-    /// runs portable quantization at computation precision.
+    /// reading the original matrix directly without allocating a second matrix at computation precision.
+    /// [`Self::quantize`] must accept the original type. If the quantizer declines that call, portable quantization
+    /// still runs at computation precision.
     fn supports_bf16_input(&self, format: BlockScaleFormat) -> bool {
         let _ = format;
         false
     }
 
-    /// Rounds the right-hand side input before computing its maximum and quantizing it in either orientation. The
-    /// input has shape `[batch, rows, columns]` at computation precision, unless [`Self::supports_bf16_input`] permits
-    /// keeping it in `bf16`. For a gathered input, each device rounds its local rows before sharing the maximum. The
-    /// default preserves the input. A provided scale is unchanged.
+    /// Returns the precision at which the recipe reads the right-hand side input in `format`, or [`None`] when it reads
+    /// the input as provided. The precision must be one of `bf16`, `f16`, `f32`, and `f64`. Declare one when the recipe
+    /// narrows the input after the product has measured its maximum, so that the maximum describes the values that the
+    /// recipe packs.
     ///
-    /// The result must have the same type, including placement. Rounding leaves the straight-through derivative and the
-    /// input cotangent type unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ProgramError`] if the recipe cannot prepare this input.
-    fn prepare_rhs(&self, input: V, format: BlockScaleFormat) -> Result<V, ProgramError> {
+    /// The product rounds the input to this precision when its configuration selects none, with the semantics of
+    /// [`BlockScaledDotConfiguration::with_rhs_precision`]. It returns an error for a configuration that selects
+    /// a different precision, and it does not call this function for a format with [`BlockScaleRule::Nvfp4`].
+    fn rhs_precision(&self, format: BlockScaleFormat) -> Option<DataType> {
         let _ = format;
-        Ok(input)
+        None
     }
 
     /// Quantizes `input` in `[batch, rows, columns]` order with `format` along `block_axes`. The global scale has the
@@ -3665,8 +3704,8 @@ where
 
     /// Validates the provided inputs, aligns their manual variation, and stages one block-scaled dot product call,
     /// whose output has the [accumulation type](BlockScaledDotConfiguration::accumulation_type) and the shape of the
-    /// corresponding [`Dot`] output. For [`parallel_block_scaled_dot`], the shape and computation type use the gathered
-    /// right-hand side at the chosen precision.
+    /// corresponding [`Dot`] output. For [`parallel_block_scaled_dot`], the shape uses the gathered right-hand side
+    /// input.
     ///
     /// The left-hand side and right-hand side inputs must be real floating-point arrays with static shapes and the
     /// extents that the dimension numbers require. They are quantized at `f64` when either is `f64`, and at `f32`
@@ -3868,9 +3907,11 @@ where
 /// Creates a differentiable block-scaled generalized dot product operation, which is the Ryft analogue of JAX's
 /// [`jax.nn.scaled_dot_general`](https://docs.jax.dev/en/latest/_autosummary/jax.nn.scaled_dot_general.html). Its
 /// primal quantizes both inputs along their contracting dimensions with the formats in `options` and contracts the
-/// resulting representations with [`ScaledDot`], including their global scales. Its reverse mode differentiation rule
-/// saves the input representations selected by [`BlockScaledDotResidualPolicy`] and computes the input gradients with
-/// one of two policies:
+/// resulting representations with [`ScaledDot`], including their global scales. With a
+/// [right-hand side precision](BlockScaledDotConfiguration::with_rhs_precision), the primal and the backward
+/// contractions read the right-hand side input rounded to that precision. Its reverse mode differentiation rule saves
+/// the input representations selected by [`BlockScaledDotResidualPolicy`] and computes the input gradients with one of
+/// two policies:
 ///
 ///   - **Unquantized Backward Contractions:** With original inputs, contract the output cotangent with the other
 ///     input at `f32` (or `f64`), so that quantization acts as a straight-through estimator. When both the gradient
@@ -3924,9 +3965,10 @@ where
 ///
 /// # Errors
 ///
-/// Returns a [`ProgramError`] for formats that [`BlockQuantize`] does not support, an accumulation type other than
-/// `bf16`, `f16`, `f32`, and `f64`, quantized backward options without quantized backward contractions, or Hadamard
-/// transforms of formats with global scales under [provided](BlockScaledGlobalScaling::Provided) global scaling.
+/// Returns a [`ProgramError`] for formats that [`BlockQuantize`] does not support, an accumulation type or a right-hand
+/// side precision other than `bf16`, `f16`, `f32`, and `f64`, quantized backward options without quantized backward
+/// contractions, or Hadamard transforms of formats with global scales under
+/// [provided](BlockScaledGlobalScaling::Provided) global scaling.
 pub fn block_scaled_dot<D>(
     options: impl Into<BlockScaledDotOptions<DomainTracer<D>>>,
 ) -> Result<BlockScaledDot<D>, ProgramError>
@@ -3948,6 +3990,7 @@ where
         + ManualVariationAlignment<ArrayType>
         + Random
         + Reduce
+        + ReducePrecision
         + Rem
         + Reshape
         + Select
@@ -4082,22 +4125,20 @@ where
 /// `[M, K]` and local `[N, K]` inputs, the output has shape `[M, P * N]` on every participant, where `P` is the product
 /// of the axis sizes. Both inputs must be real floating-point matrices.
 ///
-/// Each participant rounds its shard to `rhs_data_type` (`bf16`, `f16`, `f32`, or `f64`) and applies any rounding
-/// selected by [`BlockQuantizer::prepare_rhs`] before computing the maximum magnitude across all participants. It then
-/// quantizes complete 16×16 tiles and gathers only their packed elements and scales. The input gradient reuses these
-/// tiles. The weight gradient rounds to `rhs_data_type` before the sum-scatter, which accumulates at the original
-/// right-hand side input's cotangent type.
+/// Each participant rounds its shard to the product's
+/// [right-hand side precision](BlockScaledDotConfiguration::with_rhs_precision), if any, before computing the maximum
+/// magnitude across all participants. It then quantizes complete 16×16 tiles and gathers only their packed elements and
+/// scales. The input gradient reuses these tiles. The sum-scatter accumulates the weight gradient at the cotangent type
+/// of the right-hand side input, without rounding it.
 ///
 /// # Errors
 ///
 /// Returns a [`ProgramError`] for an invalid [`block_scaled_dot`] configuration or when the configuration does not
 /// contract the last dimensions with current scaling, tiled `NVFP4` weights and quantized backward contractions using
-/// the original activation, or for an unsupported `rhs_data_type`. Calls require bound axes and whole tiles on each
-/// participant.
+/// the original activation. Calls require bound axes and whole tiles on each participant.
 pub fn parallel_block_scaled_dot<D>(
     options: impl Into<BlockScaledDotOptions<DomainTracer<D>>>,
     axes: impl Into<CollectiveAxes>,
-    rhs_data_type: DataType,
 ) -> Result<BlockScaledDot<D>, ProgramError>
 where
     D: Domain<Type = ArrayType>,
@@ -4146,21 +4187,6 @@ where
         .into());
     }
 
-    // Preserve both rounding points even when a compiler folds consecutive conversions through the narrower type.
-    // This also keeps the local maximum in the same units as a gather of rounded weights.
-    let (exponent_bits, mantissa_bits) = match rhs_data_type {
-        DataType::BF16 => (8, 7),
-        DataType::F16 => (5, 10),
-        DataType::F32 => (8, 23),
-        DataType::F64 => (11, 52),
-        _ => {
-            return Err(TypeError::invalid(format!(
-                "gathered right input must use `bf16`, `f16`, `f32`, or `f64`, but got `{rhs_data_type}`",
-            ))
-            .into());
-        }
-    };
-
     let forward_options = options.clone();
     let axes = axes.into();
     let gather_axes = axes.clone();
@@ -4175,10 +4201,9 @@ where
             return Err(TypeError::invalid("a gathered right input requires two real floating-point matrices").into());
         }
 
-        let local = rhs.convert_element_type(rhs_data_type)?.reduce_precision(exponent_bits, mantissa_bits)?;
-        let rules = BlockScaledDotRules::new(&forward_options, &lhs_type, &local.r#type())?;
-        let rhs = rules.gather_rhs(&local, &gather_axes)?;
-        let gathered_type = rhs.elements.r#type().without_dimension(0)?.0.with_data_type(rhs_data_type);
+        let rules = BlockScaledDotRules::new(&forward_options, &lhs_type, &rhs_type)?;
+        let rhs = rules.gather_rhs(&rhs, &gather_axes)?;
+        let gathered_type = rhs.elements.r#type().without_dimension(0)?.0.with_data_type(rhs_type.data_type());
         let rules = BlockScaledDotRules::new(&forward_options, &lhs_type, &gathered_type)?;
 
         // Gather each tile just once. The backward product can transpose the gathered bytes locally.
@@ -4228,13 +4253,13 @@ where
                 let (backward_inputs, gathered_type) = match quantized_inputs.as_slice() {
                     [rhs] => (
                         BlockScaledDotBackwardInputs::Tiled { lhs: &inputs[0], rhs, lhs_global_scale: None },
-                        rhs.elements.r#type().without_dimension(0)?.0.with_data_type(rhs_data_type),
+                        rhs.elements.r#type().without_dimension(0)?.0.with_data_type(rhs_type.data_type()),
                     ),
                     [lhs, rhs] => {
                         let transposed = rhs.elements.r#type().without_dimension(0)?.0;
                         (
                             BlockScaledDotBackwardInputs::Prepared { lhs, rhs },
-                            transposed.transpose([1, 0])?.with_data_type(rhs_data_type),
+                            transposed.transpose([1, 0])?.with_data_type(rhs_type.data_type()),
                         )
                     }
                     _ => unreachable!("a gathered product saves one or both quantized inputs"),
@@ -4243,10 +4268,7 @@ where
                 let rules = BlockScaledDotRules::new(&backward_options, &lhs_type, &gathered_type)?;
                 let (lhs, rhs) =
                     rules.backward(backward_inputs, None, state.into_iter().next().map(RandomState::new), &seed)?;
-                let rhs = rhs
-                    .reduce_precision(exponent_bits, mantissa_bits)?
-                    .convert_element_type(rhs_type.cotangent()?.data_type())?
-                    .parallel_sum_scatter_tiled(&axes, 0)?;
+                let rhs = rhs.parallel_sum_scatter_tiled(&axes, 0)?;
 
                 cotangents.0 = MaybeZero::Value(lhs);
                 cotangents.1 = MaybeZero::Value(rhs);
@@ -4589,30 +4611,58 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
         Self::normalize_layout(&value.convert_element_type(data_type)?, permutation, shape)
     }
 
-    /// Applies the weight precision of the recipe to the normalized input. Taking the maximum afterwards makes the
-    /// global scale describe the same values as the tile scales, including when the maximum is shared across devices.
+    /// Applies the weight precision of the configuration or, when it selects none, of the recipe to the normalized
+    /// input. Taking the maximum afterwards makes the global scale describe the same values as the tile scales,
+    /// including when the maximum is shared across devices.
     fn normalize_rhs(&self, rhs: &V) -> Result<V, ProgramError>
     where
-        V: ConvertElementType + Reshape + Transpose,
+        V: ConvertElementType + ReducePrecision + Reshape + Transpose,
     {
         let format = self.configuration.rhs_format;
+        let input_type = rhs.r#type().data_type();
         let rhs = self.normalize(rhs, format, &self.rhs_permutation, self.rhs_canonical_shape)?;
-        let Some(quantizer) = self.quantizer.filter(|_| format.scale_rule.nvfp4_global_scaling().is_none()) else {
-            return Ok(rhs);
-        };
+        let configured = self.configuration.rhs_precision;
+        let declared = self
+            .quantizer
+            .filter(|_| format.scale_rule.nvfp4_global_scaling().is_none())
+            .and_then(|quantizer| quantizer.rhs_precision(format));
 
-        let expected = rhs.r#type().into_owned();
-        let prepared = quantizer.prepare_rhs(rhs, format)?;
-        if prepared.r#type().as_ref() != &expected {
+        if let (Some(configured), Some(declared)) = (configured, declared)
+            && configured != declared
+        {
             return Err(TypeError::invalid(format!(
-                "block quantizer must preserve the right-hand side input type `{}` but returned `{}`",
-                expected,
-                prepared.r#type(),
+                "`{BLOCK_SCALED_DOT_NAME}` right-hand side precision `{configured}` differs from the precision \
+                 `{declared}` of the block quantizer",
             ))
             .into());
         }
 
-        Ok(prepared)
+        let bits = |data_type: DataType| match data_type {
+            DataType::BF16 => Some((8, 7)),
+            DataType::F16 => Some((5, 10)),
+            DataType::F32 => Some((8, 23)),
+            DataType::F64 => Some((11, 52)),
+            _ => None,
+        };
+
+        let Some(precision) = configured.or(declared) else { return Ok(rhs) };
+        let Some((exponent_bits, mantissa_bits)) = bits(precision) else {
+            return Err(TypeError::invalid(format!(
+                "`{BLOCK_SCALED_DOT_NAME}` block quantizer right-hand side precision must be one of `bf16`, `f16`, \
+                 `f32`, and `f64` but got `{precision}`",
+            ))
+            .into());
+        };
+
+        // Weights whose data type has no more exponent or mantissa bits than the precision are already at that
+        // precision, so leave them unchanged and stage nothing.
+        if bits(input_type).is_some_and(|(exponent, mantissa)| exponent <= exponent_bits && mantissa <= mantissa_bits) {
+            return Ok(rhs);
+        }
+
+        // Reduce the precision instead of converting through the narrower type, because a compiler can fold consecutive
+        // conversions and drop the rounding.
+        rhs.reduce_precision(exponent_bits, mantissa_bits)
     }
 
     /// Groups the dimensions without widening the input before a specialized quantizer reads it.
@@ -4672,6 +4722,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
             + Mul
             + ManualVariationAlignment<ArrayType>
             + Reduce
+            + ReducePrecision
             + Reshape
             + Transpose,
         V::Domain: Context<Operation: From<ScaledDotOperation>> + Fill<f64, V>,
@@ -4690,7 +4741,17 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
         rhs_global_scale: Option<&V>,
     ) -> Result<(BlockQuantizedValue<V>, BlockQuantizedValue<V>), ProgramError>
     where
-        V: Abs + Broadcast + BlockQuantize + Clamp + ConvertElementType + Div + Mul + Reduce + Reshape + Transpose,
+        V: Abs
+            + Broadcast
+            + BlockQuantize
+            + Clamp
+            + ConvertElementType
+            + Div
+            + Mul
+            + Reduce
+            + ReducePrecision
+            + Reshape
+            + Transpose,
         V::Domain: Fill<f64, V>,
     {
         let configuration = self.configuration;
@@ -4760,7 +4821,17 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
     /// discarding the tile, sharing the same global and block scales between contractions.
     fn prepare_rhs(&self, rhs: &V) -> Result<(BlockQuantizedValue<V>, BlockQuantizedValue<V>), ProgramError>
     where
-        V: Abs + Broadcast + BlockQuantize + Clamp + ConvertElementType + Div + Mul + Reduce + Reshape + Transpose,
+        V: Abs
+            + Broadcast
+            + BlockQuantize
+            + Clamp
+            + ConvertElementType
+            + Div
+            + Mul
+            + Reduce
+            + ReducePrecision
+            + Reshape
+            + Transpose,
         V::Domain: Fill<f64, V>,
     {
         let rhs = self.normalize_rhs(rhs)?;
@@ -4846,6 +4917,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
             + ManualVariationAlignment<ArrayType>
             + Random
             + Reduce
+            + ReducePrecision
             + Rem
             + Reshape
             + Select
@@ -5219,6 +5291,7 @@ impl<'o, V: Value<Type = ArrayType>> BlockScaledDotRules<'o, V> {
             + ParallelAllGather
             + ParallelReduce
             + Reduce
+            + ReducePrecision
             + Reshape
             + Transpose,
         V::Domain: Fill<f64, V>,
@@ -10418,6 +10491,7 @@ mod tests {
         assert_eq!(configuration.accumulation_type(), DataType::F32);
         assert_eq!(configuration.lhs_format(), mxfp8);
         assert_eq!(configuration.rhs_format(), mxfp8);
+        assert_eq!(configuration.rhs_precision(), None);
         assert_eq!(configuration.gradient_format(), mxfp8);
         assert_eq!(configuration.global_scaling(), BlockScaledGlobalScaling::Provided);
         assert_eq!(BlockScaledGlobalScaling::default(), BlockScaledGlobalScaling::Provided);
@@ -10431,6 +10505,7 @@ mod tests {
             .with_accumulation_type(DataType::BF16)
             .with_lhs_format(nvfp4)
             .with_rhs_format(mxfp4)
+            .with_rhs_precision(DataType::BF16)
             .with_gradient_format(nvfp4)
             .with_global_scaling(BlockScaledGlobalScaling::Current)
             .with_quantized_backward(true)
@@ -10441,6 +10516,7 @@ mod tests {
         assert_eq!(configuration.accumulation_type(), DataType::BF16);
         assert_eq!(configuration.lhs_format(), nvfp4);
         assert_eq!(configuration.rhs_format(), mxfp4);
+        assert_eq!(configuration.rhs_precision(), Some(DataType::BF16));
         assert_eq!(configuration.gradient_format(), nvfp4);
         assert_eq!(configuration.global_scaling(), BlockScaledGlobalScaling::Current);
         assert!(configuration.quantized_backward());
@@ -10768,6 +10844,13 @@ mod tests {
             Err(error) if error == ProgramError::from(TypeError::invalid(format!(
                 "`{BLOCK_SCALED_DOT_NAME}` accumulation type must be one of `bf16`, `f16`, `f32`, and `f64` but \
                  got `i32`",
+            ))),
+        ));
+        assert!(matches!(
+            block_scaled_dot::<EagerArrayContext>(configuration.clone().with_rhs_precision(DataType::I32)),
+            Err(error) if error == ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_SCALED_DOT_NAME}` right-hand side precision must be one of `bf16`, `f16`, `f32`, and `f64` \
+                 but got `i32`",
             ))),
         ));
         assert!(matches!(
@@ -12078,14 +12161,14 @@ mod tests {
         type Matrix = ProjectedValue<ArrayType, DomainTracer<EagerArrayIrContext>>;
         type Input = DomainTracer<Context>;
 
-        // Model a backend that supplies transformed activations and leaves the gathered weights to the
-        // portable quantizer. Both saved orientations must preserve their manual variation.
+        // Model a backend that reads `bf16` weights, supplies transformed activations and leaves the gathered weights
+        // to the portable quantizer. Both saved orientations must preserve their manual variation.
         struct PairedQuantizer;
 
         impl BlockQuantizer<Input> for PairedQuantizer {
-            fn prepare_rhs(&self, input: Input, format: BlockScaleFormat) -> Result<Input, ProgramError> {
+            fn rhs_precision(&self, format: BlockScaleFormat) -> Option<DataType> {
                 assert_eq!(format, BlockScaleFormat::nvfp4());
-                input.reduce_precision(8, 7)
+                Some(DataType::BF16)
             }
 
             fn quantize_with_hadamard(
@@ -12115,11 +12198,12 @@ mod tests {
         let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
         let configuration =
             BlockScaledDotConfiguration::nvfp4_training(dimensions).with_stochastic_gradient_rounding(false);
-        let plain = block_scaled_dot::<Context>(configuration.clone()).unwrap();
-        let packed = parallel_block_scaled_dot::<Context>(configuration.clone(), "x", DataType::BF16).unwrap();
+        let rounding = configuration.clone().with_rhs_precision(DataType::BF16);
+        let plain = block_scaled_dot::<Context>(rounding.clone()).unwrap();
+        let packed = parallel_block_scaled_dot::<Context>(rounding, "x").unwrap();
         let options = configuration.clone().with_quantizer(PairedQuantizer);
-        let paired = parallel_block_scaled_dot::<Context>(options, "x", DataType::F32).unwrap();
-        let full_precision = parallel_block_scaled_dot::<Context>(configuration.clone(), "x", DataType::F32).unwrap();
+        let paired = parallel_block_scaled_dot::<Context>(options, "x").unwrap();
+        let full_precision = parallel_block_scaled_dot::<Context>(configuration.clone(), "x").unwrap();
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let rows =
             Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])
@@ -12146,11 +12230,8 @@ mod tests {
                                 if let Some(gathered) = gathered {
                                     gathered.call(lhs, rhs, None, None, None, None)
                                 } else {
-                                    // Gathering before the conversion makes the reference sum the rounded weight
-                                    // gradients at the full precision of the original weights.
-                                    let rhs =
-                                        rhs.parallel_all_gather_tiled("x", 0)?.convert_element_type(DataType::BF16)?;
-                                    plain.call(lhs, rhs, None, None, None, None)
+                                    // The reference reads the gathered weights with the same configuration.
+                                    plain.call(lhs, rhs.parallel_all_gather_tiled("x", 0)?, None, None, None, None)
                                 }
                             },
                             (
@@ -12167,23 +12248,22 @@ mod tests {
                     .unwrap();
             (output, pullback.apply_materialized(ArrayIrValue::Array(seed.clone())).unwrap())
         };
+        // With the same configuration, the gathered product equals the plain product on the gathered weights for the
+        // output and both cotangents.
         let expected = evaluate(None, &rhs);
         assert_eq!(evaluate(Some(&packed), &rhs), expected);
 
-        // A recipe that rounds before measuring each shard must agree with explicitly rounded weights. Keeping those
-        // weights in `f32` also checks that the recipe does not narrow the weight cotangent.
-        let rounded = rhs.convert_element_type(DataType::BF16).unwrap().convert_element_type(DataType::F32).unwrap();
-        let prepared = evaluate(Some(&paired), &rhs);
-        assert_eq!(prepared.0, expected.0);
-        assert_eq!(prepared, evaluate(Some(&full_precision), &rounded));
+        // A recipe that declares its precision must agree with the configured precision and with explicitly rounded
+        // weights. Keeping those weights in `f32` also checks that the weight cotangent keeps their type and is not
+        // rounded, because `bf16` cannot represent it.
+        let rounded = rhs.reduce_precision(8, 7).unwrap();
+        assert_eq!(evaluate(Some(&paired), &rhs), expected);
+        assert_eq!(evaluate(Some(&full_precision), &rounded), expected);
+        assert_ne!(expected.1.1, expected.1.1.reduce_precision(8, 7).unwrap());
 
         // A one-dimensional weight block would need a different encoding along the opposite axis.
         assert!(matches!(
-            parallel_block_scaled_dot::<Context>(
-                configuration.with_tiled_rhs_scales(false),
-                "x",
-                DataType::BF16,
-            ),
+            parallel_block_scaled_dot::<Context>(configuration.with_tiled_rhs_scales(false), "x"),
             Err(error) if error == ProgramError::from(TypeError::invalid(
                 "a gathered right input requires a floating-point matrix with current scaling, tiled NVFP4 weights \
                  and quantized gradients",
@@ -12192,13 +12272,13 @@ mod tests {
     }
 
     #[test]
-    fn test_block_scaled_dot_rules_prepare_rhs() {
-        struct RoundedWeights;
+    fn test_block_scaled_dot_rules_normalize_rhs() {
+        struct RoundedWeights(DataType);
 
         impl BlockQuantizer<Array> for RoundedWeights {
-            fn prepare_rhs(&self, input: Array, format: BlockScaleFormat) -> Result<Array, ProgramError> {
+            fn rhs_precision(&self, format: BlockScaleFormat) -> Option<DataType> {
                 assert_eq!(format, BlockScaleFormat::nvfp4());
-                input.reduce_precision(8, 7)
+                Some(self.0)
             }
 
             fn quantize(
@@ -12238,30 +12318,137 @@ mod tests {
             }
         }
 
-        // The largest weight rounds to one. Both the ordinary and paired paths must measure that value before packing
-        // either orientation, including when the paired encoder declines.
+        // The largest weight rounds to one at `bf16`. With a configured precision, the portable recipe must measure
+        // that value and pack both orientations exactly as it does for explicitly rounded weights.
         let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
-        let configuration = BlockScaledDotConfiguration::nvfp4_training(dimensions);
-        let options = configuration.clone().with_quantizer(RoundedWeights);
+        let configuration = BlockScaledDotConfiguration::nvfp4_training(dimensions.clone());
         let lhs = cyclic_matrix(16, 16, &[0.0]);
         let rhs = cyclic_matrix(32, 16, &[1.003, -0.125, 0.5]);
+        let rounded = rhs.reduce_precision(8, 7).unwrap();
+        let options = configuration.clone().into();
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        let (_, expected) = rules.quantize_inputs(&lhs, &rounded, None, None).unwrap();
+        assert_eq!(expected.global_scale, Some(Array::scalar(1.0f32 / 2688.0).unwrap()));
+        let options = configuration.clone().with_rhs_precision(DataType::BF16).into();
         let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
         let (_, ordinary) = rules.quantize_inputs(&lhs, &rhs, None, None).unwrap();
         let (prepared, transposed) = rules.prepare_rhs(&rhs).unwrap();
-        let expected = BlockScaleFormat::nvfp4().current_scale(&Array::scalar(1.0f32).unwrap()).unwrap();
-        assert_eq!(ordinary.global_scale, Some(expected));
+        assert_eq!(ordinary, expected);
         assert_eq!(prepared, ordinary);
         assert_eq!(transposed, BlockScaledDotRules::transpose_tiles(&ordinary).unwrap());
 
-        // A caller-supplied scale is never replaced by a scale computed from the rounded weights.
+        // Weights that are all zero keep the smallest positive scale.
+        let (_, zero) = rules.quantize_inputs(&lhs, &cyclic_matrix(32, 16, &[0.0]), None, None).unwrap();
+        assert_eq!(zero.global_scale, Some(Array::scalar(f32::MIN_POSITIVE).unwrap()));
+
+        // A recipe that declares the same precision sees the rounded weights and their maximum on both the ordinary and
+        // paired paths, including when the paired encoder declines.
+        let options = configuration.clone().with_quantizer(RoundedWeights(DataType::BF16));
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        assert_eq!(rules.quantize_inputs(&lhs, &rhs, None, None).unwrap().1, ordinary);
+        assert_eq!(rules.prepare_rhs(&rhs).unwrap(), (prepared, transposed));
+
+        // At `f16` the largest weight rounds to `1 + 2^-10`, which `bf16` cannot represent, so the recipe must measure
+        // and pack that value.
+        let largest = 1.0f32 + 1.0 / 1024.0;
+        let wide = cyclic_matrix(32, 16, &[1.001, -0.125, 0.5]);
+        let kept = cyclic_matrix(32, 16, &[largest, -0.125, 0.5]);
+        let options = configuration.clone().into();
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        let expected = rules.quantize_inputs(&lhs, &kept, None, None).unwrap();
+        assert_eq!(expected.1.global_scale, Some(Array::scalar(largest / 2688.0).unwrap()));
+        let options = configuration.clone().with_rhs_precision(DataType::F16).into();
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        assert_eq!(rules.quantize_inputs(&lhs, &wide, None, None), Ok(expected));
+
+        // A format with `BlockScaleRule::Nvfp4` bypasses the recipe, including the precision that it declares, so only
+        // the configured precision applies to it.
+        let rule = BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerGroup);
+        let grouped = configuration.clone().with_rhs_format(BlockScaleFormat::nvfp4().with_scale_rule(rule));
+        let options = grouped.clone().into();
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        let expected = rules.quantize_inputs(&lhs, &rounded, None, None).unwrap();
+        let options = grouped.with_rhs_precision(DataType::BF16).with_quantizer(RoundedWeights(DataType::F16));
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        assert_eq!(rules.quantize_inputs(&lhs, &rhs, None, None), Ok(expected));
+
+        // Weights that are natively `bf16` are already at that precision, so the configured precision stages nothing
+        // after their normalization.
+        let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
+            |rhs: Tracer<_>| {
+                let options = configuration.clone().with_rhs_precision(DataType::BF16).into();
+                let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type())?;
+
+                rules.normalize_rhs(&rhs)
+            },
+            ArrayType::new_static(DataType::BF16, [32, 16]),
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:bf16[32, 16] .
+                let %1:f32[32, 16] = convert_element_type [data_type=f32] %0
+                    %2:f32[1, 32, 16] = reshape [shape=[1, 32, 16]] %1
+                in (%2)
+            "}
+            .trim_end(),
+        );
+
+        // A configuration cannot select another precision than the one that the recipe reads, and a recipe cannot
+        // declare a precision outside the supported data types.
         let options = configuration
+            .clone()
+            .with_rhs_precision(DataType::F16)
+            .with_quantizer(RoundedWeights(DataType::BF16));
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        assert_eq!(
+            rules.quantize_inputs(&lhs, &rhs, None, None),
+            Err(ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_SCALED_DOT_NAME}` right-hand side precision `f16` differs from the precision `bf16` of the \
+                 block quantizer",
+            )))),
+        );
+        let options = configuration.clone().with_quantizer(RoundedWeights(DataType::I32));
+        let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+        assert_eq!(
+            rules.quantize_inputs(&lhs, &rhs, None, None),
+            Err(ProgramError::from(TypeError::invalid(format!(
+                "`{BLOCK_SCALED_DOT_NAME}` block quantizer right-hand side precision must be one of `bf16`, `f16`, \
+                 `f32`, and `f64` but got `i32`",
+            )))),
+        );
+
+        // A matching configuration is accepted. A caller-supplied scale is never replaced by a scale computed from the
+        // rounded weights.
+        let options = configuration
+            .with_rhs_precision(DataType::BF16)
             .with_hadamard_transform(false)
             .with_global_scaling(BlockScaledGlobalScaling::Provided)
-            .with_quantizer(RoundedWeights);
+            .with_quantizer(RoundedWeights(DataType::BF16));
         let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
         let scale = Array::scalar(0.25f32).unwrap();
         let (_, supplied) = rules.quantize_inputs(&lhs, &rhs, None, Some(&scale)).unwrap();
         assert_eq!(supplied.global_scale, Some(scale));
+
+        // Unquantized backward contractions read the rounded weights for the input gradient. The weight gradient is
+        // straight-through, so it keeps the type of the original weights and is not rounded.
+        let configuration = BlockScaledDotConfiguration::new(dimensions, BlockScaleFormat::nvfp4());
+        let lhs = cyclic_matrix(16, 16, &[1.003, 0.25, -0.5]);
+        let seed = cyclic_matrix(16, 32, &[1.003, -0.5]);
+        let backward = |options: BlockScaledDotOptions<Array>, rhs: &Array| {
+            let rules = BlockScaledDotRules::new(&options, &lhs.r#type(), &rhs.r#type()).unwrap();
+            let inputs =
+                BlockScaledDotBackwardInputs::Inputs { lhs: &lhs, rhs, lhs_global_scale: None, rhs_global_scale: None };
+
+            rules.backward(inputs, None, None, &seed).unwrap()
+        };
+        let (lhs_cotangent, rhs_cotangent) =
+            backward(configuration.clone().with_rhs_precision(DataType::BF16).into(), &rhs);
+        assert_ne!(lhs_cotangent, backward(configuration.clone().into(), &rhs).0);
+        assert_eq!((lhs_cotangent, rhs_cotangent.clone()), backward(configuration.into(), &rounded));
+        assert_eq!(rhs_cotangent.r#type().data_type(), DataType::F32);
+        assert_ne!(rhs_cotangent, rhs_cotangent.reduce_precision(8, 7).unwrap());
     }
 
     #[test]

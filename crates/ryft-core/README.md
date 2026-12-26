@@ -231,8 +231,8 @@ Differentiating the mean of the batched losses gives one gradient for the shared
   the native kernel in the enclosing operation family. See the [XLA kernel rules][kernel-rules].
 - The [block-scaled dot product][quantization] computes gradients with quantized inputs. For `NVFP4` training,
   `BlockScaledDotConfiguration::nvfp4_training` uses a current scale for each input and rounds gradients stochastically.
-  A quantizer selected with `with_quantizer` can round weights before measuring them or change how random bits are used.
-  To replay a training step, restore the same recipe and random state.
+  `with_rhs_precision` rounds weights before measuring them. A quantizer selected with `with_quantizer` can change how
+  random bits are used. To replay a training step, restore the same recipe and random state.
 - The [layer example][layer] differentiates `y = wx + b` with respect to the weight and bias while holding the input
   fixed. The gradient has the same fields as the layer.
 

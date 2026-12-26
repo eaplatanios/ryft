@@ -23,25 +23,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The CUDA guide now shows how to check compiled kernels against the interpreter and how to check the tuner's reference
   against independent results.
 - cuTile now supports `atomic_accumulate` and `reduce_sum` on tile views, including overlapping and clipped windows.
+  Atomic additions preserve subnormal `F32` inputs and results. Strict `F32` additions start from a device-scoped load
+  and retry in groups of at most 512 elements.
 - cuTile now lowers rounding to the nearest integer, log-add-exp, integer shifts, leading zero counts, `argmin`, slices,
   concatenations, `stop_gradient` and `tag`. Slices and concatenations join up to 16 aligned blocks per axis.
-- Added `CudaPeerKernel::submit_with_protocol` to order whole launches with counted signals and waits. A pair of devices
-  can also copy disjoint windows between accessible outputs before publishing them.
 - Added `xla::Mxfp8Quantizer` for `sm_100a`. One launch reads a `bf16` or `f32` matrix and quantizes its rows and
   columns independently for the forward and backward products, with either standard MXFP8 scales or scales rounded
   up to prevent clipping.
+- `xla::Mxfp8Quantizer` now contracts the packed inputs of each product that accumulates in `f32` over whole tiles of
+  128 contracted elements with cuBLASLt, which writes the result at its final data type. A quantized backward product
+  with a `bf16` cotangent no longer stores a full-size `f32` result and converts it.
 - Added `xla::Nvfp4Quantizer` for fused block scaling, ThreeFry stochastic rounding and packing on `sm_100a`. Training
   can pack rows and Hadamard-transformed columns directly from `bf16` and write both orientations of local weight tiles
-  in one pass.
+  in one pass. The packed arrays retain replicated meshes and manual variation. A random key alone cannot add variation
+  to a scale.
 - Added `xla::Nvfp4Recipe` and `Nvfp4Quantizer::with_recipe`. `Nvfp4Recipe::Native` rounds the output cotangent with the
-  stochastic conversion instruction of `sm_100a`, one ThreeFry word per four elements and reciprocal scales. Its codes
-  differ from those of the portable implementation.
-- `Nvfp4Recipe::Native` now contracts the packed operands with cuBLASLt, which scales and converts each result in the
-  same call. The paired packer stores block scales in the order the product reads for activations and cotangents whose
-  dimensions are multiples of 128.
+  stochastic conversion instruction of `sm_100a`, one ThreeFry word per four elements and reciprocal scales. It divides
+  by tiny scales whose reciprocals overflow. Its codes differ from those of the portable implementation.
+- `Nvfp4Recipe::Native` now contracts the packed inputs with cuBLASLt, which scales and converts each result in the same
+  call. The paired packer stores block scales in the order the product reads for activations and cotangents whose
+  dimensions are multiples of 128. The products retain replicated meshes and manual variation, and unsupported output
+  strides use the portable contraction. The runtime checks buffer alignment and the stream's CUDA context before
+  submitting a product.
 - Added the `transformer-engine` feature with `xla::TransformerEngineQuantizer` and
-  `xla::transformer_engine_runtime_provider`. They quantize the operands of `NVFP4` training with a
-  Transformer Engine 2.22 library that the session loads from a trusted path, and contract them with cuBLASLt.
+  `xla::transformer_engine_runtime_provider`. They quantize the inputs of `NVFP4` training with a Transformer Engine
+  2.22 library that the session loads from a trusted path, and contract them with cuBLASLt. The quantizer declares
+  `BF16` as its weight precision, so its products compute current scales after rounding weights to `BF16`. Their forward
+  and backward preparations use the same measured maximum, including when gathering weights across devices.
 
 ### Changed
 
@@ -56,7 +64,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - cuTile now ends a zero-based, unit-step `U32` loop at the smaller of its invariant runtime limit and its bound.
 - cuTile can accumulate a matrix product directly into a loop-carried sum when the addition is its only use. This can
   change floating-point rounding.
-- cuTile now retries strict `F32` atomic additions in smaller groups, starting from a device-scoped load.
 
 ### Fixed
 
@@ -65,14 +72,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed the error for a counted loop whose index selects a tile inside a nested condition or loop.
 - On macOS, cuTile no longer reports a spurious permission error when the compiler exits as the supervisor stops its
   process group.
-- `atomic_accumulate` now preserves subnormal `F32` operands and results.
-- `Nvfp4Quantizer` initializes random words for idle threads of partial tiles. Its native recipe handles overflowing
-  reciprocals of tiny scales in both orientations. Recompile the PTX from `Nvfp4Quantizer::SOURCE` to use these fixes.
-- `TransformerEngineQuantizer` computes current scales after rounding weights to `BF16`. Its forward and backward
-  preparations use the same measured maximum, including when gathering weights across devices.
-- The `NVFP4` packers and cuBLASLt products retain replicated meshes and manual variation. A random key alone cannot
-  add variation to a scale. Unsupported output strides use the portable contraction. The runtime checks buffer alignment
-  and the stream's CUDA context before submitting a product.
 
 ## [0.0.1] - 2026-12-21
 

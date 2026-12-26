@@ -1184,7 +1184,9 @@ impl Lowering {
                     | ArrayOperation::Not(_)
                     | ArrayOperation::And(_)
                     | ArrayOperation::Or(_)
-                    | ArrayOperation::Xor(_),
+                    | ArrayOperation::Xor(_)
+                    | ArrayOperation::Shift(_)
+                    | ArrayOperation::CountLeadingZeros(_),
                 ) => {}
                 ArrayIrOperation::ReferenceRead(read) if read.transforms().is_empty() => {}
                 _ => return Ok(1),
@@ -4126,6 +4128,14 @@ mod tests {
         let parameter = Parameter::from_type(&matrix).unwrap();
         assert_eq!(module.grid(), [6, 1, 1]);
         assert_eq!(module.parameters(), &[parameter.clone(), parameter]);
+
+        let shift = ArrayOperation::Shift(ShiftOperation::new(ShiftKind::Left));
+        let shifted = fragment_definition(&shift, &[matrix.clone(), matrix.clone()], &matrix);
+        assert_eq!(lowered(&shifted).grid(), [6, 1, 1]);
+
+        let leading_zeros = ArrayOperation::CountLeadingZeros(CountLeadingZerosOperation::new());
+        let counted = fragment_definition(&leading_zeros, std::slice::from_ref(&matrix), &matrix);
+        assert_eq!(lowered(&counted).grid(), [6, 1, 1]);
 
         // Padding both axes exceeds the physical limit even though the logical size fits. Subdivision must not bypass
         // the original read's admission check.
@@ -10192,18 +10202,30 @@ mod tests {
             Array::vector(vec![0i64, 1, 2, 3, 0x5a, 0x7f, 0x80, 0xffff, i64::MAX, i64::MIN, -1, -2]).unwrap();
 
         let mut cases = Vec::new();
+
         for data_type in [DataType::BF16, DataType::F16, DataType::F32, DataType::F64] {
             let values = convert(&floats, data_type);
             for method in [RoundingMethod::ToNearestEven, RoundingMethod::AwayFromZero] {
                 let round = RoundOperation::new().with_rounding_method(method);
                 cases.push((ArrayOperation::Round(round), vec![values.clone()]));
             }
+
             for other in [f64::NEG_INFINITY, -1.0, 0.0, f64::INFINITY] {
                 let other = convert(&Array::scalar(other).unwrap(), data_type);
                 cases.push((ArrayOperation::LogAddExp(LogAddExpOperation::new()), vec![values.clone(), other]));
             }
         }
-        for data_type in [DataType::I8, DataType::U8, DataType::I16, DataType::I32, DataType::U32, DataType::I64] {
+
+        for data_type in [
+            DataType::I8,
+            DataType::U8,
+            DataType::I16,
+            DataType::U16,
+            DataType::I32,
+            DataType::U32,
+            DataType::I64,
+            DataType::U64,
+        ] {
             let values = convert(&integers, data_type);
             let width = data_type.bit_width() as i64;
             for amount in [0, 1, width - 1, width, -1] {

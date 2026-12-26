@@ -1,11 +1,11 @@
-//! NVFP4 matrix products of [cuBLASLt](https://docs.nvidia.com/cuda/cublas/#using-the-cublaslt-api) on resident XLA
-//! buffers.
+//! NVFP4 and MXFP8 matrix products of [cuBLASLt](https://docs.nvidia.com/cuda/cublas/#using-the-cublaslt-api) on
+//! resident XLA buffers.
 //!
 //! [`scaled_matmul`] stages a custom call that contracts two block-quantized matrices and writes the result at its
-//! final data type. The product of the two global scales reaches cuBLASLt as a device-resident factor, so no `f32`
-//! result is stored, scaled and converted in a separate pass. The CUDA kernel runtime registers the handler and loads
-//! the library when a program first executes such a call. A session keeps one library handle per CUDA context because
-//! releasing a handle waits for the device.
+//! final data type. The product of the two NVFP4 global scales reaches cuBLASLt as a device-resident factor, so no
+//! `f32` result is stored, scaled and converted in a separate pass. The CUDA kernel runtime registers the handler and
+//! loads the library when a program first executes such a call. A session keeps one library handle per CUDA context
+//! because releasing a handle waits for the device.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -34,7 +34,7 @@ use crate::{CudaStream, CudaVersion, Error};
 /// Value of a staged XLA program in which a [`ryft_core::BlockQuantizer`] stages its calls.
 pub(super) type Tracer = DomainTracer<ProjectedContext<Session, ArrayType>>;
 
-/// Custom call target of the cuBLASLt product of two NVFP4 matrices.
+/// Custom call target of the cuBLASLt product of two NVFP4 or two MXFP8 matrices.
 pub(super) const SCALED_MATMUL_CUSTOM_CALL_TARGET: &str = "ryft.cuda.cublaslt.scaled_matmul";
 
 /// Name of the native type through which the product handler borrows its [`CublasLtRuntime`].
@@ -43,8 +43,8 @@ pub(super) const CUBLASLT_RUNTIME_TYPE_NAME: &str = "ryft.cuda.cublaslt.runtime"
 /// Type ID under which a session supplies its [`CublasLtRuntime`] to the product handler.
 pub(super) const CUBLASLT_RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::from_name(CUBLASLT_RUNTIME_TYPE_NAME);
 
-/// Number of contracted elements that one tile of block scales covers. cuBLASLt accepts NVFP4 inputs whose contracted
-/// extent is a multiple of it.
+/// Number of contracted NVFP4 elements that one tile of block scales covers. cuBLASLt accepts NVFP4 inputs whose
+/// contracted extent is a multiple of it.
 const TILE_COLUMNS: usize = 64;
 
 /// Number of rows that one tile of block scales covers.
@@ -52,6 +52,9 @@ pub(super) const TILE_ROWS: usize = 128;
 
 /// `CUBLAS_STATUS_SUCCESS`.
 const SUCCESS: i32 = 0;
+
+/// `CUBLAS_STATUS_NOT_SUPPORTED`.
+const NOT_SUPPORTED: i32 = 15;
 
 /// `CUBLAS_OP_T`.
 const OPERATION_TRANSPOSE: i32 = 1;
@@ -65,6 +68,9 @@ const DATA_TYPE_32F: i32 = 0;
 /// `CUDA_R_16BF`.
 const DATA_TYPE_16BF: i32 = 14;
 
+/// `CUDA_R_8F_E4M3`.
+const DATA_TYPE_8F_E4M3: i32 = 28;
+
 /// `CUDA_R_4F_E2M1`.
 const DATA_TYPE_4F_E2M1: i32 = 33;
 
@@ -73,6 +79,9 @@ const POINTER_MODE_DEVICE: i32 = 1;
 
 /// `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`.
 const MATRIX_SCALE_VEC16_UE4M3: i32 = 1;
+
+/// `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`.
+const MATRIX_SCALE_VEC32_UE8M0: i32 = 2;
 
 /// `CUBLASLT_MATMUL_DESC_POINTER_MODE`.
 const DESCRIPTOR_POINTER_MODE: i32 = 2;
@@ -102,7 +111,8 @@ const PREFERENCE_MIN_ALIGNMENT_BYTES: [i32; 4] = [5, 6, 7, 8];
 const DEFAULT_ALIGNMENT_BYTES: u32 = 256;
 
 /// Required alignment of matrix rows and scale tiles for
-/// [block-scaled `FP4` products](https://docs.nvidia.com/cuda/cublas/index.html#cublasltmatmul).
+/// [block-scaled `FP4` products](https://docs.nvidia.com/cuda/cublas/index.html#cublasltmatmul). MXFP8 products keep
+/// the same bound.
 const MATRIX_ALIGNMENT_BYTES: usize = 16;
 
 // We represent opaque C types as structs with a particular structure that is following the convention
@@ -238,7 +248,7 @@ impl CublasLt {
     fn load(version: CudaVersion) -> Result<Self, FfiError> {
         let name = format!("libcublasLt.so.{}", version.major());
         let unavailable = |what: &str, error: libloading::Error| {
-            FfiError::unavailable(format!("failed to {what} for NVFP4 matrix products: {error}"))
+            FfiError::unavailable(format!("failed to {what} for block-scaled matrix products: {error}"))
         };
 
         // SAFETY: Load only the vendor library of the PJRT plugin's CUDA version from the trusted search path.
@@ -304,7 +314,7 @@ impl CublasLt {
             unsafe { CStr::from_ptr(name) }.to_string_lossy()
         };
         let message = format!("`{operation}` failed with {name} ({status})");
-        Err(if status == 15 { FfiError::unimplemented(message) } else { FfiError::internal(message) })
+        Err(if status == NOT_SUPPORTED { FfiError::unimplemented(message) } else { FfiError::internal(message) })
     }
 
     /// Records a failed destructor call for [`Error::take_cleanup_errors`] without masking a submission error.
@@ -454,16 +464,17 @@ pub(super) unsafe fn invocation_stream(
     Ok((stream, current))
 }
 
-/// Returns the number of bytes of the tiled block scales of a matrix with `rows` rows and `columns` contracted
-/// elements.
+/// Returns the number of bytes of the tiled block scales of an NVFP4 matrix with `rows` rows and `columns` contracted
+/// elements. An MXFP8 matrix has the count of an NVFP4 matrix with as many blocks.
 pub(super) const fn tiled_scale_count(rows: usize, columns: usize) -> usize {
     rows.div_ceil(TILE_ROWS) * (columns / TILE_COLUMNS) * 512
 }
 
-/// Arranges the block scales `[1, rows, blocks]` of a matrix in the order in which cuBLASLt reads the scales of
-/// 16-element blocks, and returns them as a vector. A tile holds the scales of 128 rows and 4 consecutive blocks.
-/// Within a tile, the scale of block `b` in row `r` has the offset `16 * (r % 32) + 4 * (r / 32) + b`. Tiles are
-/// ordered by their rows and then by their blocks. Rows that complete the last tiles hold zeros.
+/// Arranges the block scales `[1, rows, blocks]` of a matrix in the order in which cuBLASLt reads the scales of NVFP4
+/// and MXFP8 blocks, and returns them as a vector. A tile holds the scales of 128 rows and 4 consecutive blocks. Within
+/// a tile, the scale of block `b` in row `r` has the offset `16 * (r % 32) + 4 * (r / 32) + b`. Tiles are ordered by
+/// their rows and then by their blocks. Rows that complete the last tiles hold zeros, or ones for `f8e8m0fnu` scales,
+/// which have no zero.
 pub(super) fn tile_scales<V>(scales: &V) -> Result<V, ProgramError>
 where
     V: Value<Type = ArrayType> + Pad + Reshape + Transpose,
@@ -477,9 +488,11 @@ where
     let scales = if rows.is_multiple_of(TILE_ROWS) {
         scales.clone()
     } else {
-        // This padding constant has no tangent and can inherit the scales' manual variation directly.
-        let zero = scales.domain().fill(&scales.r#type().scalar_like()?, 0.0f64)?;
-        scales.pad(&zero, &[0; 3], &[0, (tiles * TILE_ROWS - rows) as i64, 0], &[0; 3])?
+        // The conversion of zero to `f8e8m0fnu` is NaN, so such scales are padded with ones. This padding constant has
+        // no tangent and can inherit the scales' manual variation directly.
+        let padding = if scales.r#type().data_type() == DataType::F8E8M0FNU { 1.0f64 } else { 0.0f64 };
+        let padding = scales.domain().fill(&scales.r#type().scalar_like()?, padding)?;
+        scales.pad(&padding, &[0; 3], &[0, (tiles * TILE_ROWS - rows) as i64, 0], &[0; 3])?
     };
     scales
         .reshape([tiles, 4, 32, blocks / 4, 4])?
@@ -516,14 +529,16 @@ pub(super) fn is_whole_device_array(ty: &ArrayType) -> bool {
     ty.memory() == Memory::Device && ty.has_contiguous_row_major_layout() && !partitioned
 }
 
-/// Stages the product `[1, M, K] × [1, N, K] → [1, M, N]` of two NVFP4 matrices with cuBLASLt, which accumulates in
-/// `f32`, multiplies by both global scales and writes the result at `data_type`. The rounding equals that of an `f32`
-/// result that is scaled and then converted.
+/// Stages the product `[1, M, K] × [1, N, K] → [1, M, N]` of two NVFP4 or two MXFP8 matrices with cuBLASLt, which
+/// accumulates in `f32`, multiplies by both NVFP4 global scales and writes the result at `data_type`. The rounding
+/// equals that of an `f32` result that is scaled and then converted.
 ///
 /// Returns `Ok(None)` for a contraction that this call does not accept. It requires unsharded or replicated device
-/// arrays that are non-empty, `f4e2m1fn` elements with one `f8e4m3fn` scale per 16 contracted elements, a contracted
-/// extent that is a multiple of 64, scalar `f32` global scales and accumulation in `f32`. The result must have a
-/// multiple of eight columns for `bf16` or four columns for `f32`.
+/// arrays that are non-empty and accumulation in `f32`. NVFP4 inputs have `f4e2m1fn` elements with one `f8e4m3fn`
+/// scale per 16 contracted elements, a contracted extent that is a multiple of 64 and scalar `f32` global scales. MXFP8
+/// inputs have `f8e4m3fn` elements with one `f8e8m0fnu` scale per 32 contracted elements, a contracted extent that is a
+/// multiple of 128 and no global scales. The result must have a multiple of eight columns for `bf16` or four columns
+/// for `f32`.
 pub(super) fn scaled_matmul(
     lhs: &BlockQuantizedValue<Tracer>,
     rhs: &BlockQuantizedValue<Tracer>,
@@ -540,27 +555,39 @@ pub(super) fn scaled_matmul(
         return Ok(None);
     }
 
-    let (Some(lhs_scale), Some(rhs_scale)) = (&lhs.global_scale, &rhs.global_scale) else { return Ok(None) };
+    let element_type = lhs.elements.r#type().data_type();
+    let (block_size, scale_type, global_scales) = match (element_type, &lhs.global_scale, &rhs.global_scale) {
+        (DataType::F4E2M1FN, Some(lhs_scale), Some(rhs_scale)) => {
+            (16, DataType::F8E4M3FN, Some([lhs_scale, rhs_scale]))
+        }
+        (DataType::F8E4M3FN, None, None) => (32, DataType::F8E8M0FNU, None),
+        _ => return Ok(None),
+    };
 
     // The handler receives local buffers, so every input must be whole on each device.
-    let values = [&lhs.elements, &rhs.elements, &lhs.scales, &rhs.scales, lhs_scale, rhs_scale];
+    let mut values = vec![&lhs.elements, &rhs.elements, &lhs.scales, &rhs.scales];
+    values.extend(global_scales.into_iter().flatten());
     if !values.into_iter().all(|value| is_whole_device_array(&value.r#type())) {
         return Ok(None);
     }
 
     let shape = |value: &Tracer| value.r#type().static_dimensions().unwrap_or_default();
-    let Some([m, n, k]) = product_shape(&shape(&lhs.elements), &shape(&rhs.elements), data_type) else {
+    let Some([m, n, k]) = product_shape(&shape(&lhs.elements), &shape(&rhs.elements), block_size, data_type) else {
         return Ok(None);
     };
 
-    let quantized = |side: &BlockQuantizedValue<Tracer>, scale: &Tracer, rows: usize| {
-        side.elements.r#type().data_type() == DataType::F4E2M1FN
-            && side.scales.r#type().data_type() == DataType::F8E4M3FN
-            && shape(&side.scales) == [1, rows, k / 16]
-            && scale.r#type().rank() == 0
-            && scale.r#type().data_type() == DataType::F32
+    let quantized = |side: &BlockQuantizedValue<Tracer>, rows: usize| {
+        side.elements.r#type().data_type() == element_type
+            && side.scales.r#type().data_type() == scale_type
+            && shape(&side.scales) == [1, rows, k / block_size]
     };
-    if !quantized(lhs, lhs_scale, m) || !quantized(rhs, rhs_scale, n) {
+    if !quantized(lhs, m)
+        || !quantized(rhs, n)
+        || !global_scales
+            .into_iter()
+            .flatten()
+            .all(|scale| scale.r#type().rank() == 0 && scale.r#type().data_type() == DataType::F32)
+    {
         return Ok(None);
     }
 
@@ -570,9 +597,17 @@ pub(super) fn scaled_matmul(
         .scaled_dot_output_type(rhs, Some(dimensions), Some(accumulation_type))?
         .with_data_type(data_type);
 
-    // The first factor is the product of both global scales. The second multiplies the previous contents of the result.
-    // This constant zero has no tangent and can inherit the first factor's manual variation directly.
-    let alpha = lhs_scale.mul(rhs_scale)?.reshape([1])?;
+    // The first factor is the product of both global scales, or one for inputs without them. The second multiplies the
+    // previous contents of the result. The constants have no tangent, so the one can inherit the manual variation of
+    // the left scales and the zero that of the first factor directly.
+    let alpha = match global_scales {
+        Some([lhs_scale, rhs_scale]) => lhs_scale.mul(rhs_scale)?,
+        None => {
+            let one = lhs.scales.r#type().scalar_like()?.with_data_type(DataType::F32);
+            lhs.scales.domain().fill(&one, 1.0f64)?
+        }
+    }
+    .reshape([1])?;
     let zero = alpha.domain().fill(&alpha.r#type(), 0.0f64)?;
     let factors = Tracer::concatenate(&[alpha, zero], 0)?;
 
@@ -584,10 +619,16 @@ pub(super) fn scaled_matmul(
     Ok(Tracer::custom_call(&operation, inputs)?.pop())
 }
 
-/// Returns `[M, N, K]` when the two input shapes and the result type admit a block-scaled product. cuBLASLt reads both
-/// matrices with leading dimension `K` and writes the transposed result with leading dimension `N`. Only those two
-/// strides must be multiples of 16 bytes. The last tile of `M` rows may be incomplete.
-fn product_shape<E: Copy + TryInto<usize>>(lhs: &[E], rhs: &[E], data_type: DataType) -> Option<[usize; 3]> {
+/// Returns `[M, N, K]` when the two input shapes and the result type admit a product of matrices whose blocks hold
+/// `block_size` contracted elements. cuBLASLt reads both matrices with leading dimension `K` and writes the transposed
+/// result with leading dimension `N`. Only those two strides must be multiples of 16 bytes. The last tile of `M` rows
+/// may be incomplete.
+fn product_shape<E: Copy + TryInto<usize>>(
+    lhs: &[E],
+    rhs: &[E],
+    block_size: usize,
+    data_type: DataType,
+) -> Option<[usize; 3]> {
     // Staging uses `usize` extents. Read the signed FFI extents in place to avoid allocations on each invocation.
     let matrix = |shape: &[E]| {
         let &[batch, rows, columns] = shape else { return None };
@@ -595,9 +636,10 @@ fn product_shape<E: Copy + TryInto<usize>>(lhs: &[E], rhs: &[E], data_type: Data
         Some((rows, columns))
     };
 
+    // A tile holds the scales of four consecutive blocks, and the contracted extent must fill whole tiles.
     let (m, k) = matrix(lhs)?;
     let (n, rhs_k) = matrix(rhs)?;
-    if m == 0 || n == 0 || k == 0 || k != rhs_k || !k.is_multiple_of(TILE_COLUMNS) {
+    if m == 0 || n == 0 || k == 0 || k != rhs_k || !k.is_multiple_of(4 * block_size) {
         return None;
     }
 
@@ -653,23 +695,30 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     let FfiInput::Buffer { buffer: lhs } = frame.input(0)?;
     let FfiInput::Buffer { buffer: rhs } = frame.input(1)?;
     let FfiOutput::Buffer { buffer: output } = frame.output(0)?;
+    let (block_size, element_type, scale_type, scale_mode) = match lhs.element_type() {
+        FfiBufferType::F4E2M1FN => (16, DATA_TYPE_4F_E2M1, FfiBufferType::F8E4M3FN, MATRIX_SCALE_VEC16_UE4M3),
+        FfiBufferType::F8E4M3FN => (32, DATA_TYPE_8F_E4M3, FfiBufferType::F8E8M0FNU, MATRIX_SCALE_VEC32_UE8M0),
+        _ => return Err(FfiError::invalid_argument("cuBLASLt product requires `f4e2m1fn` or `f8e4m3fn` elements")),
+    };
     let (data_type, output_type) = match output.element_type() {
         FfiBufferType::BF16 => (DataType::BF16, DATA_TYPE_16BF),
         FfiBufferType::F32 => (DataType::F32, DATA_TYPE_32F),
         _ => return Err(FfiError::invalid_argument("cuBLASLt product requires a `bf16` or `f32` result")),
     };
-    let Some([m, n, k]) = product_shape(lhs.dimensions(), rhs.dimensions(), data_type) else {
-        return Err(FfiError::invalid_argument(
-            "cuBLASLt product requires non-empty `[1, M, K]` and `[1, N, K]` inputs, a multiple of 64 contracted \
+    let Some([m, n, k]) = product_shape(lhs.dimensions(), rhs.dimensions(), block_size, data_type) else {
+        return Err(FfiError::invalid_argument(format!(
+            "cuBLASLt product requires non-empty `[1, M, K]` and `[1, N, K]` inputs, a multiple of {} contracted \
              elements and a multiple of 16 bytes per output row",
-        ));
+            4 * block_size,
+        )));
     };
 
-    lhs.validate_type_and_shape(FfiBufferType::F4E2M1FN, &[1, m, k], "cuBLASLt")?;
-    rhs.validate_type_and_shape(FfiBufferType::F4E2M1FN, &[1, n, k], "cuBLASLt")?;
+    rhs.validate_type_and_shape(lhs.element_type(), &[1, n, k], "cuBLASLt")?;
 
-    let lhs_scales = input(frame, 2, FfiBufferType::F8E4M3FN, &[tiled_scale_count(m, k)])?;
-    let rhs_scales = input(frame, 3, FfiBufferType::F8E4M3FN, &[tiled_scale_count(n, k)])?;
+    // The scales of either block size fill the tiles of an NVFP4 matrix with as many blocks.
+    let scale_columns = k / block_size * 16;
+    let lhs_scales = input(frame, 2, scale_type, &[tiled_scale_count(m, scale_columns)])?;
+    let rhs_scales = input(frame, 3, scale_type, &[tiled_scale_count(n, scale_columns)])?;
     let factors = input(frame, 4, FfiBufferType::F32, &[2])?;
 
     output.validate_type_and_shape(output.element_type(), &[1, m, n], "cuBLASLt")?;
@@ -713,8 +762,7 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
             "cublasLtMatmulDescCreate",
         )?;
         let integer = size_of::<i32>();
-        let (transpose, pointer_mode, scale_mode) =
-            (OPERATION_TRANSPOSE, POINTER_MODE_DEVICE, MATRIX_SCALE_VEC16_UE4M3);
+        let (transpose, pointer_mode) = (OPERATION_TRANSPOSE, POINTER_MODE_DEVICE);
         set(product.descriptor, DESCRIPTOR_TRANSPOSE_A, (&raw const transpose).cast(), integer)?;
         set(product.descriptor, DESCRIPTOR_POINTER_MODE, (&raw const pointer_mode).cast(), integer)?;
         set(product.descriptor, DESCRIPTOR_A_SCALE_MODE, (&raw const scale_mode).cast(), integer)?;
@@ -724,7 +772,7 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         set(product.descriptor, DESCRIPTOR_B_SCALE_POINTER, (&raw const lhs_scales).cast(), pointer)?;
 
         let (m, n, k) = (m as u64, n as u64, k as u64);
-        let layouts = [(DATA_TYPE_4F_E2M1, k, n), (DATA_TYPE_4F_E2M1, k, m), (output_type, n, m)];
+        let layouts = [(element_type, k, n), (element_type, k, m), (output_type, n, m)];
         for (layout, (data_type, rows, columns)) in product.layouts.iter_mut().zip(layouts) {
             api.check(
                 (api.layout_create)(layout, data_type, rows, columns, rows as i64),
@@ -732,7 +780,8 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
             )?;
         }
 
-        // The NVFP4 algorithms need no workspace, which keeps every allocation of the product in XLA's buffers.
+        // The NVFP4 and MXFP8 algorithms need no workspace, which keeps every allocation of the product in XLA's
+        // buffers.
         api.check((api.preference_create)(&mut product.preference), "cublasLtMatmulPreferenceCreate")?;
         let workspace = 0u64;
         api.check(
@@ -769,7 +818,7 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         )?;
         if count == 0 || result.workspace_size != 0 {
             return Err(FfiError::unimplemented(
-                "cuBLASLt has no NVFP4 algorithm without a workspace for this product",
+                "cuBLASLt has no block-scaled algorithm without a workspace for this product",
             ));
         }
         api.check(result.state, "cublasLtMatmulAlgoGetHeuristic")?;
@@ -825,7 +874,7 @@ mod tests {
     };
     use ryft_pjrt::extensions::ffi::{
         XLA_FFI_Buffer, XLA_FFI_DataType_BF16, XLA_FFI_DataType_F4E2M1FN, XLA_FFI_DataType_F8E4M3FN,
-        XLA_FFI_DataType_F32,
+        XLA_FFI_DataType_F8E8M0FNU, XLA_FFI_DataType_F32,
     };
     use ryft_xla::{CompilationOptions, Error as XlaError, Platform, Type};
 
@@ -882,6 +931,17 @@ mod tests {
             for block in 0..blocks {
                 let expected = if row < rows { values[row * blocks + block] } else { 0.0 };
                 assert_eq!(tiled[offset(row, block, blocks)], expected);
+            }
+        }
+
+        // `f8e8m0fnu` has no zero, so the rows that complete the last tile of such scales hold ones, whose code is 127.
+        let codes = (0..rows * blocks).map(|index| (index % 127) as u8).collect::<Vec<_>>();
+        let scales = Array::new(ArrayType::new_static(DataType::F8E8M0FNU, [1, rows, blocks]), codes.clone()).unwrap();
+        let tiled = tile_scales(&scales).unwrap();
+        for row in 0..256 {
+            for block in 0..blocks {
+                let expected = if row < rows { codes[row * blocks + block] } else { 127 };
+                assert_eq!(tiled.storage_bytes()[offset(row, block, blocks)], expected);
             }
         }
 
@@ -944,6 +1004,10 @@ mod tests {
             ArrayType::new_static(DataType::F8E4M3FN, [1, 0, 4]),
             ArrayType::scalar(DataType::F32),
             ArrayType::scalar(DataType::BF16),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 130, 128]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [1, 130, 4]),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 256, 128]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [1, 256, 4]),
         ];
         let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
             |_, _, arguments| {
@@ -960,7 +1024,11 @@ mod tests {
                         empty_scales,
                         scale,
                         wide_scale,
-                    ]: [Tracer; 10] = arguments.try_into().unwrap();
+                        bytes,
+                        byte_scales,
+                        rhs_bytes,
+                        rhs_byte_scales,
+                    ]: [Tracer; 14] = arguments.try_into().unwrap();
                     let quantized = |elements: &Tracer, scales: &Tracer, scale: &Tracer| {
                         BlockQuantizedValue::new(elements.clone(), scales.clone()).with_global_scale(scale.clone())
                     };
@@ -1002,7 +1070,27 @@ mod tests {
                     assert_eq!(single.r#type().into_owned(), ArrayType::new_static(DataType::F32, [1, 130, 256]));
                     let output = product(&lhs, &rhs)?.unwrap();
                     assert_eq!(output.r#type().into_owned(), ArrayType::new_static(DataType::BF16, [1, 130, 256]));
-                    Ok(vec![output, single])
+
+                    // MXFP8 matrices have one `f8e8m0fnu` scale per 32 contracted elements, whose extent is a multiple
+                    // of 128, and no global scales.
+                    let mxfp8_lhs = BlockQuantizedValue::new(bytes.clone(), byte_scales);
+                    let mxfp8_rhs = BlockQuantizedValue::new(rhs_bytes, rhs_byte_scales);
+                    assert!(product(&mxfp8_lhs.clone().with_global_scale(scale.clone()), &mxfp8_rhs)?.is_none());
+                    assert!(product(&BlockQuantizedValue::new(bytes, lhs.scales.clone()), &mxfp8_rhs)?.is_none());
+                    let half = |side: &BlockQuantizedValue<Tracer>| {
+                        let elements = side.elements.slice_axis(2, 0, 64, 1)?;
+                        Ok::<_, ProgramError>(BlockQuantizedValue::new(elements, side.scales.slice_axis(2, 0, 2, 1)?))
+                    };
+                    assert!(product(&half(&mxfp8_lhs)?, &half(&mxfp8_rhs)?)?.is_none());
+
+                    // Both sides have the format of the left one. These MXFP8 elements have the shape, the block scales
+                    // and the global scale of an NVFP4 right-hand side.
+                    let mixed = quantized(&mxfp8_rhs.elements.slice_axis(2, 0, 64, 1)?, &rhs.scales, &scale);
+                    assert!(product(&lhs, &mixed)?.is_none());
+
+                    let mxfp8 = product(&mxfp8_lhs, &mxfp8_rhs)?.unwrap();
+                    assert_eq!(mxfp8.r#type().into_owned(), ArrayType::new_static(DataType::BF16, [1, 130, 256]));
+                    Ok(vec![output, single, mxfp8])
                 });
                 Ok(function.call(arguments)?.into_iter().map(|output| output.into_value()).collect())
             },
@@ -1087,10 +1175,14 @@ mod tests {
     #[test]
     fn test_product_shape() {
         let lhs = [1i64, 130, 64];
-        assert_eq!(product_shape(&lhs, &[1, 256, 64], DataType::F32), Some([130, 256, 64]));
-        assert_eq!(product_shape(&lhs, &[1, -256, 64], DataType::F32), None);
-        assert_eq!(product_shape(&lhs, &[1, 256, 128], DataType::F32), None);
-        assert_eq!(product_shape(&lhs, &[1, i64::MAX - 7, 64], DataType::F32), None);
+        assert_eq!(product_shape(&lhs, &[1, 256, 64], 16, DataType::F32), Some([130, 256, 64]));
+        assert_eq!(product_shape(&lhs, &[1, -256, 64], 16, DataType::F32), None);
+        assert_eq!(product_shape(&lhs, &[1, 256, 128], 16, DataType::F32), None);
+        assert_eq!(product_shape(&lhs, &[1, i64::MAX - 7, 64], 16, DataType::F32), None);
+
+        // Four blocks of 32 elements fill a tile of 128 contracted elements.
+        assert_eq!(product_shape(&lhs, &[1, 256, 64], 32, DataType::F32), None);
+        assert_eq!(product_shape(&[1i64, 130, 128], &[1, 256, 128], 32, DataType::F32), Some([130, 256, 128]));
     }
 
     #[test]
@@ -1144,6 +1236,48 @@ mod tests {
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "cuBLASLt requires 16-byte aligned matrix and block scale buffers",
         ));
+
+        // The element type of the left matrix selects the format. An MXFP8 tile covers 128 contracted elements.
+        inputs[0] = buffer(XLA_FFI_DataType_F8E4M3FN, &[1, 130, 64]);
+        inputs[1] = buffer(XLA_FFI_DataType_F8E4M3FN, &[1, 132, 64]);
+        assert!(matches!(
+            with_cuda_test_frame(&[], &mut inputs, &mut outputs, execute_scaled_matmul),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt product requires non-empty `[1, M, K]` and `[1, N, K]` inputs, a multiple of \
+                               128 contracted elements and a multiple of 16 bytes per output row",
+        ));
+        inputs[0] = buffer(XLA_FFI_DataType_F32, &[1, 130, 64]);
+        assert!(matches!(
+            with_cuda_test_frame(&[], &mut inputs, &mut outputs, execute_scaled_matmul),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt product requires `f4e2m1fn` or `f8e4m3fn` elements",
+        ));
+
+        // The right matrix must have the element type of the left one.
+        inputs[0] = buffer(XLA_FFI_DataType_F4E2M1FN, &[1, 130, 64]);
+        assert!(matches!(
+            with_cuda_test_frame(&[], &mut inputs, &mut outputs, execute_scaled_matmul),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt buffer differs from its declared element type or shape",
+        ));
+
+        // MXFP8 scales are `f8e8m0fnu`. The scale buffers have the size that these matrices require. With their type
+        // corrected, the frame passes every type and shape check and fails at the address of the left matrix.
+        inputs[0] = buffer(XLA_FFI_DataType_F8E4M3FN, &[1, 130, 128]);
+        inputs[1] = buffer(XLA_FFI_DataType_F8E4M3FN, &[1, 132, 128]);
+        assert!(matches!(
+            with_cuda_test_frame(&[], &mut inputs, &mut outputs, execute_scaled_matmul),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt buffer differs from its declared element type or shape",
+        ));
+        inputs[2] = buffer(XLA_FFI_DataType_F8E8M0FNU, &[1024]);
+        inputs[3] = buffer(XLA_FFI_DataType_F8E8M0FNU, &[1024]);
+        inputs[0].as_mut().unwrap().data = ptr::without_provenance_mut(0x104);
+        assert!(matches!(
+            with_cuda_test_frame(&[], &mut inputs, &mut outputs, execute_scaled_matmul),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt requires 16-byte aligned matrix and block scale buffers",
+        ));
     }
 
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -1160,93 +1294,103 @@ mod tests {
         // in `f32`. The left matrix has an incomplete tile of rows, and both have two tiles of blocks.
         const VALUES: [f32; 16] =
             [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
-        const SCALES: [(u8, f32); 4] = [(0x38, 1.0), (0x40, 2.0), (0x30, 0.5), (0x28, 0.25)];
-        let (m, n, k) = (130, 256, 128);
-        let codes = |rows: usize, seed: usize| {
-            (0..rows * k).map(|index| ((index * 7 + index / k * 3 + seed) % 16) as u8).collect::<Vec<_>>()
-        };
-        let scales = |rows: usize, seed: usize| {
-            (0..rows * k / 16).map(|index| (index * 5 + index / (k / 16) + seed) % 4).collect::<Vec<_>>()
-        };
-        let (lhs_codes, rhs_codes) = (codes(m, 1), codes(n, 4));
-        let (lhs_scales, rhs_scales) = (scales(m, 0), scales(n, 3));
-        let (lhs_scale, rhs_scale) = (0.5f32, 4.0f32);
-        let value = |codes: &[u8], scales: &[usize], row: usize, column: usize| {
-            VALUES[codes[row * k + column] as usize] * SCALES[scales[row * (k / 16) + column / 16]].1
-        };
-        let mut expected = vec![0.0f32; m * n];
-        for row in 0..m {
-            for column in 0..n {
-                let sum = (0..k)
-                    .map(|index| {
-                        value(&lhs_codes, &lhs_scales, row, index) * value(&rhs_codes, &rhs_scales, column, index)
-                    })
-                    .sum::<f32>();
-                expected[row * n + column] = sum * lhs_scale * rhs_scale;
+        const SCALES: [f32; 4] = [1.0, 2.0, 0.5, 0.25];
+        const MAGNITUDES: [u8; 8] = [0x00, 0x30, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c];
+        let (m, n) = (130, 256);
+        for (block_size, element_type, scale_type, scale_codes, global_scales) in [
+            (16, DataType::F4E2M1FN, DataType::F8E4M3FN, [0x38, 0x40, 0x30, 0x28], Some([0.5f32, 4.0f32])),
+            (32, DataType::F8E4M3FN, DataType::F8E8M0FNU, [127, 128, 126, 125], None),
+        ] {
+            let k = 8 * block_size;
+            let codes = |rows: usize, seed: usize| {
+                (0..rows * k).map(|index| ((index * 7 + index / k * 3 + seed) % 16) as u8).collect::<Vec<_>>()
+            };
+            let scales = |rows: usize, seed: usize| {
+                (0..rows * 8)
+                    .map(|index| (index * 5 + index / 8 + index / 256 + index % 8 / 4 + seed) % 4)
+                    .collect::<Vec<_>>()
+            };
+            let (lhs_codes, rhs_codes) = (codes(m, 1), codes(n, 4));
+            let (lhs_scales, rhs_scales) = (scales(m, 0), scales(n, 3));
+            let factor = global_scales.map_or(1.0, |[lhs_scale, rhs_scale]| lhs_scale * rhs_scale);
+            let value = |codes: &[u8], scales: &[usize], row: usize, column: usize| {
+                VALUES[codes[row * k + column] as usize] * SCALES[scales[row * 8 + column / block_size]]
+            };
+            let mut expected = vec![0.0f32; m * n];
+            for row in 0..m {
+                for column in 0..n {
+                    let sum = (0..k)
+                        .map(|index| {
+                            value(&lhs_codes, &lhs_scales, row, index) * value(&rhs_codes, &rhs_scales, column, index)
+                        })
+                        .sum::<f32>();
+                    expected[row * n + column] = sum * factor;
+                }
             }
+
+            // NVFP4 stores two codes per byte with the first in the low half. MXFP8 stores each value as one `f8e4m3fn`
+            // byte.
+            let packed = |codes: &[u8]| match block_size {
+                16 => codes.chunks(2).map(|pair| pair[0] | pair[1] << 4).collect::<Vec<_>>(),
+                _ => codes.iter().map(|&code| MAGNITUDES[code as usize % 8] | (code / 8) << 7).collect(),
+            };
+            let bytes = |scales: &[usize]| scales.iter().map(|&index| scale_codes[index]).collect::<Vec<_>>();
+            let mut buffers = vec![packed(&lhs_codes), bytes(&lhs_scales), packed(&rhs_codes), bytes(&rhs_scales)];
+            let mut types = buffers
+                .iter()
+                .zip([m, m, n, n])
+                .map(|(buffer, rows)| ArrayType::new_static(DataType::U8, [1, rows, buffer.len() / rows]))
+                .collect::<Vec<_>>();
+            for scale in global_scales.into_iter().flatten() {
+                buffers.push(scale.to_ne_bytes().to_vec());
+                types.push(ArrayType::scalar(DataType::F32));
+            }
+            let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+                |_, _, arguments| {
+                    let arguments = arguments.project_parameters::<ArrayType>()?;
+                    let function = composite(move |arguments: Vec<Tracer>| {
+                        let quantized = |side: usize, rows: usize| {
+                            let elements =
+                                arguments[2 * side].bitcast_element_type(element_type)?.reshape([1, rows, k])?;
+                            let scales = arguments[2 * side + 1].bitcast_element_type(scale_type)?;
+                            let value = BlockQuantizedValue::new(elements, scales);
+                            Ok::<_, ProgramError>(match arguments.get(4 + side) {
+                                Some(scale) => value.with_global_scale(scale.clone()),
+                                None => value,
+                            })
+                        };
+                        let (lhs, rhs) = (quantized(0, m)?, quantized(1, n)?);
+                        let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![0]);
+                        Ok(vec![
+                            scaled_matmul(&lhs, &rhs, &dimensions, DataType::F32, DataType::F32)?.unwrap(),
+                            scaled_matmul(&lhs, &rhs, &dimensions, DataType::F32, DataType::BF16)?.unwrap(),
+                        ])
+                    });
+                    Ok(function.call(arguments)?.into_iter().map(|output| output.into_value()).collect())
+                },
+                vec![],
+                types.iter().cloned().map(Type::from).collect(),
+                CompilationOptions::new(session.mesh([])?),
+            )
+            .unwrap();
+            let executable = staged.lower(&session)?.compile(&session)?.into_executable();
+            let inputs = types
+                .iter()
+                .zip(&buffers)
+                .map(|(ty, bytes)| {
+                    Ok(XlaValue::Array(XlaArray::from_host_buffer(&session, ty.clone(), None, None, bytes)?))
+                })
+                .collect::<Result<Vec<_>, XlaError>>()?;
+            let outputs = executable.execute(&session, inputs)?;
+            let XlaValue::Array(single) = &outputs[0] else { panic!("expected an array output") };
+            let single = single.copy_to_host()?;
+            assert_eq!(single.elements::<f32>()?, expected);
+
+            // The `bf16` result rounds the scaled `f32` result once.
+            let XlaValue::Array(rounded) = &outputs[1] else { panic!("expected an array output") };
+            assert_eq!(rounded.copy_to_host()?, single.convert_element_type(DataType::BF16).unwrap());
         }
 
-        // The first element of each pair is in the low half of its byte.
-        let packed = |codes: &[u8]| codes.chunks(2).map(|pair| pair[0] | pair[1] << 4).collect::<Vec<_>>();
-        let bytes = |scales: &[usize]| scales.iter().map(|&index| SCALES[index].0).collect::<Vec<_>>();
-        let types = [
-            ArrayType::new_static(DataType::U8, [1, m, k / 2]),
-            ArrayType::new_static(DataType::U8, [1, m, k / 16]),
-            ArrayType::new_static(DataType::U8, [1, n, k / 2]),
-            ArrayType::new_static(DataType::U8, [1, n, k / 16]),
-            ArrayType::scalar(DataType::F32),
-            ArrayType::scalar(DataType::F32),
-        ];
-        let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
-            |_, _, arguments| {
-                let arguments = arguments.project_parameters::<ArrayType>()?;
-                let function = composite(move |arguments: Vec<Tracer>| {
-                    let quantized = |elements: &Tracer, scales: &Tracer, scale: &Tracer, rows: usize| {
-                        let elements = elements.bitcast_element_type(DataType::F4E2M1FN)?.reshape([1, rows, k])?;
-                        let scales = scales.bitcast_element_type(DataType::F8E4M3FN)?;
-                        Ok::<_, ProgramError>(
-                            BlockQuantizedValue::new(elements, scales).with_global_scale(scale.clone()),
-                        )
-                    };
-                    let lhs = quantized(&arguments[0], &arguments[1], &arguments[4], m)?;
-                    let rhs = quantized(&arguments[2], &arguments[3], &arguments[5], n)?;
-                    let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![0]);
-                    Ok(vec![
-                        scaled_matmul(&lhs, &rhs, &dimensions, DataType::F32, DataType::F32)?.unwrap(),
-                        scaled_matmul(&lhs, &rhs, &dimensions, DataType::F32, DataType::BF16)?.unwrap(),
-                    ])
-                });
-                Ok(function.call(arguments)?.into_iter().map(|output| output.into_value()).collect())
-            },
-            vec![],
-            types.iter().cloned().map(Type::from).collect(),
-            CompilationOptions::new(session.mesh([])?),
-        )
-        .unwrap();
-        let executable = staged.lower(&session)?.compile(&session)?.into_executable();
-        let buffers = [
-            packed(&lhs_codes),
-            bytes(&lhs_scales),
-            packed(&rhs_codes),
-            bytes(&rhs_scales),
-            lhs_scale.to_ne_bytes().to_vec(),
-            rhs_scale.to_ne_bytes().to_vec(),
-        ];
-        let inputs = types
-            .iter()
-            .zip(&buffers)
-            .map(|(ty, bytes)| {
-                Ok(XlaValue::Array(XlaArray::from_host_buffer(&session, ty.clone(), None, None, bytes)?))
-            })
-            .collect::<Result<Vec<_>, XlaError>>()?;
-        let outputs = executable.execute(&session, inputs)?;
-        let XlaValue::Array(single) = &outputs[0] else { panic!("expected an array output") };
-        let single = single.copy_to_host()?;
-        assert_eq!(single.elements::<f32>()?, expected);
-
-        // The `bf16` result rounds the scaled `f32` result once.
-        let XlaValue::Array(rounded) = &outputs[1] else { panic!("expected an array output") };
-        assert_eq!(rounded.copy_to_host()?, single.convert_element_type(DataType::BF16).unwrap());
         Ok(())
     }
 }

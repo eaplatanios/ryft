@@ -458,9 +458,9 @@ pub const COUNT_LEADING_ZEROS_OPERATION_NAME: &str = "count_leading_zeros";
 
 define_elementwise_operation!(
     @unary
-    /// [`Operation`] that counts the zero bits above the most significant set bit of each element while preserving
-    /// the array metadata. Only integer inputs are supported, and inputs that still carry partial sums are rejected.
-    /// Refer to [`CountLeadingZeros`] for the corresponding value-level semantics.
+    /// [`Operation`] that counts the zero bits above the most significant set bit of each element while preserving the
+    /// array metadata. Only integer inputs are supported, and inputs that still carry partial sums are rejected. Refer
+    /// to [`CountLeadingZeros`] for the corresponding value-level semantics.
     CountLeadingZerosOperation,
     COUNT_LEADING_ZEROS_OPERATION_NAME,
     CountLeadingZeros,
@@ -559,8 +559,10 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::arrays::{
-        Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, DataType, DimensionValue, i1, i2, i4, u1, u4,
+        Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, DataType, DimensionValue, LogicalMesh,
+        MeshAxis, MeshAxisType, Sharding, i1, i2, i4, u1, u4,
     };
+    use crate::axes::NamedAxis;
     use crate::contexts::EagerContext;
     use crate::differentiation::{
         DifferentiableOperation, DifferentiationContext, DifferentiationDual, DifferentiationError,
@@ -600,7 +602,7 @@ mod tests {
         let operation = ShiftOperation::<ArrayType>::new(ShiftKind::Left);
         assert_eq!(operation.kind(), ShiftKind::Left);
         assert_eq!(operation.to_string(), "shift [kind=left]");
-        assert_eq!(ShiftOperation::<DataType>::new(ShiftKind::RightLogical).to_string(), "shift [kind=right_logical]",);
+        assert_eq!(ShiftOperation::<DataType>::new(ShiftKind::RightLogical).to_string(), "shift [kind=right_logical]");
         assert_eq!(
             ShiftOperation::<ArrayType>::new(ShiftKind::RightArithmetic).to_string(),
             "shift [kind=right_arithmetic]",
@@ -622,15 +624,17 @@ mod tests {
                 },
                 {
                     input_types = [DataType::I32, DataType::U32],
-                    error = "`shift` requires inputs of the same data type but got `i32` and `u32`",
+                    error = format!(
+                        "`{SHIFT_OPERATION_NAME}` requires inputs of the same data type but got `i32` and `u32`",
+                    ),
                 },
                 {
                     input_types = [DataType::Boolean, DataType::Boolean],
-                    error = "`shift` does not support input data type `bool`",
+                    error = format!("`{SHIFT_OPERATION_NAME}` does not support input data type `bool`"),
                 },
                 {
                     input_types = [DataType::I32, DataType::F32],
-                    error = "`shift` does not support input data type `f32`",
+                    error = format!("`{SHIFT_OPERATION_NAME}` does not support input data type `f32`"),
                 },
                 {
                     input_types = [DataType::I32],
@@ -655,16 +659,20 @@ mod tests {
                         ArrayType::new_static(DataType::I32, [2]),
                         ArrayType::new_static(DataType::I32, [3]),
                     ],
-                    error = "`shift` input types are not broadcast-compatible; failed to broadcast shape `[3]` to \
-                             shape `[2]`",
+                    error = format!(
+                        "`{SHIFT_OPERATION_NAME}` input types are not broadcast-compatible; failed to broadcast shape \
+                         `[3]` to shape `[2]`",
+                    ),
                 },
                 {
                     input_types = [ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I64)],
-                    error = "`shift` requires inputs of the same data type but got `i32` and `i64`",
+                    error = format!(
+                        "`{SHIFT_OPERATION_NAME}` requires inputs of the same data type but got `i32` and `i64`",
+                    ),
                 },
                 {
                     input_types = [ArrayType::scalar(DataType::C64), ArrayType::scalar(DataType::C64)],
-                    error = "`shift` does not support input data type `c64`",
+                    error = format!("`{SHIFT_OPERATION_NAME}` does not support input data type `c64`"),
                 },
             ],
         );
@@ -780,7 +788,7 @@ mod tests {
                 &[],
             ),
             Err(DifferentiationError::Program(ProgramError::UnsupportedOperation { message }))
-                if message == "operation `shift` is not transposable",
+                if message == format!("operation `{SHIFT_OPERATION_NAME}` is not transposable"),
         ));
     }
 
@@ -827,6 +835,34 @@ mod tests {
         assert_eq!(
             value.shift_left(&ArrayIrValue::Dimension(DimensionValue::constant(1).unwrap())),
             Err(ProgramError::Type(TypeError::invalid("expected array type but got dimension type"))),
+        );
+    }
+
+    #[test]
+    fn test_shift_for_tracers_manual_variation() {
+        // Traced shifts align manual variation before staging by inserting `parallel_vary` on the invariant input.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let invariant = ArrayType::scalar(DataType::I32).with_sharding(Sharding::replicated(mesh.clone(), 0)).unwrap();
+        let varying = ArrayType::scalar(DataType::I32)
+            .with_sharding(Sharding::replicated(mesh.clone(), 0).with_varying_manual_axes(["m"]).unwrap())
+            .unwrap();
+        let (output, program) = TracingContext::<Array, ArrayOperation<Array>>::trace_with_named_axes(
+            |(value, amount)| value.shift_left(&amount),
+            (invariant, varying.clone()),
+            vec![("m".to_string(), NamedAxis::Mesh { axis: 0, size: 2, mesh, checks_manual_variation: true })],
+        )
+        .unwrap();
+        assert_eq!(output, varying);
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i32[][sharding={mesh<['m'=2:manual]>, []}], \
+                    %1:i32[][sharding={mesh<['m'=2:manual]>, [], varying_manual={'m'}}] .
+                let %2:i32[][sharding={mesh<['m'=2:manual]>, [], varying_manual={'m'}}] = \
+                    parallel_vary [axis_name=\"m\"] %0
+                    %3:i32[][sharding={mesh<['m'=2:manual]>, [], varying_manual={'m'}}] = shift [kind=left] %2 %1
+                in (%3)"
+            },
         );
     }
 
@@ -882,7 +918,7 @@ mod tests {
         let amount = Array::vector(vec![0i64, 63, 64]).unwrap();
         assert_eq!(
             value.shift_left(&amount),
-            Array::from_elements(ArrayType::new_static(DataType::I64, [2, 3]), &[1i64, i64::MIN, 0, -3, i64::MIN, 0],),
+            Array::from_elements(ArrayType::new_static(DataType::I64, [2, 3]), &[1i64, i64::MIN, 0, -3, i64::MIN, 0]),
         );
 
         // The `std::ops` sugar delegates to the fallible capability.
@@ -891,9 +927,9 @@ mod tests {
 
         assert_eq!(
             value.shift_left(&Array::scalar(1i32).unwrap()),
-            Err(ProgramError::Type(TypeError::invalid(
-                "`shift` requires inputs of the same data type but got `i64` and `i32`",
-            ))),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "`{SHIFT_OPERATION_NAME}` requires inputs of the same data type but got `i64` and `i32`",
+            )))),
         );
     }
 
@@ -928,7 +964,7 @@ mod tests {
             (value.clone() << amount.clone()).into_inner(),
             vec![Array::scalar(-16i32).unwrap(), Array::scalar(6i32).unwrap()],
         );
-        assert_eq!((value >> amount).into_inner(), vec![Array::scalar(-4i32).unwrap(), Array::scalar(1i32).unwrap()],);
+        assert_eq!((value >> amount).into_inner(), vec![Array::scalar(-4i32).unwrap(), Array::scalar(1i32).unwrap()]);
     }
 
     #[test]
@@ -952,11 +988,11 @@ mod tests {
                 },
                 {
                     input_data_types = [DataType::Boolean],
-                    error = "`count_leading_zeros` does not support input data type `bool`",
+                    error = format!("`{COUNT_LEADING_ZEROS_OPERATION_NAME}` does not support input data type `bool`"),
                 },
                 {
                     input_data_types = [DataType::F32],
-                    error = "`count_leading_zeros` does not support input data type `f32`",
+                    error = format!("`{COUNT_LEADING_ZEROS_OPERATION_NAME}` does not support input data type `f32`"),
                 },
             ],
         );
@@ -1040,7 +1076,7 @@ mod tests {
                 &[],
             ),
             Err(DifferentiationError::Program(ProgramError::UnsupportedOperation { message }))
-                if message == "operation `count_leading_zeros` is not transposable",
+                if message == format!("operation `{COUNT_LEADING_ZEROS_OPERATION_NAME}` is not transposable"),
         ));
     }
 
@@ -1082,9 +1118,9 @@ mod tests {
 
         assert_eq!(
             Array::scalar(1.0f32).unwrap().count_leading_zeros(),
-            Err(ProgramError::Type(
-                TypeError::invalid("`count_leading_zeros` does not support input data type `f32`",)
-            )),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "`{COUNT_LEADING_ZEROS_OPERATION_NAME}` does not support input data type `f32`",
+            )))),
         );
     }
 

@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Use `--compare-gate-up` to isolate the single-row gate and up projection or `--compare-down` to also
   measure direct grouped down. Both require bitwise agreement with the ordinary step on logits, prefix
   and returned state.
+- `DirectExpertProjector::new` takes the device target. The direct Mini gate and up and reduced down projections follow
+  the reduction order observed on B200. On B200 and DGX Spark they also keep the reduced decoder's `F32` gate and up
+  sums for the activation. Standalone results remain `BF16`.
 - `Inkling2Trainer::save` and `Inkling2Trainer::load` use `ryft_checkpoints::Checkpointer` to transfer training state
   between the device and storage one parameter at a time. The `inkling_2_training` binary can checkpoint and resume a
   run.
@@ -36,10 +39,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `inkling_2_decode` requests full F32 products for F32 runs and both sides of cuTile append comparisons.
   Other BF16 runs keep the backend default. Use `--f32-dot-precision` to override the reported setting.
   The append timing comparison now rejects any differing logit bits.
-
-### Fixed
-
-- The Inkling 2 trainer splits its per-step ThreeFry key through `RandomState`, preserving the checkpointed stream.
-- `inkling_2_decode` now matches the observed B200 reduction order for Mini gate and up and reduced down.
-  `DirectExpertProjector::for_device` also preserves the reduced decoder's `F32` gate and up sums for the
-  activation on B200 and DGX Spark. Standalone results remain `BF16`.

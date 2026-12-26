@@ -3,16 +3,14 @@
 use ryft_core::{
     Abs, Add, And, ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat,
     BlockScaleRule, BlockScaledDotConfiguration, Broadcast, Compare, ComparisonDirection, Concatenate,
-    ConvertElementType, CustomCall, CustomCallOperation, DataType, Div, DomainTracer, DotDimensionNumbers, Fill,
-    Minimum, Mul, Pad, ProgramError, ProjectedContext, ProjectedValue, RandomAlgorithm, RandomState, Reduce,
-    ReductionKind, ReferenceRead, ReferenceWrite, Reshape, Select, Sharding, Transpose, TypeError, Typed, Value,
-    ValueProjection,
+    ConvertElementType, CustomCall, CustomCallOperation, DataType, Div, DotDimensionNumbers, Fill, Minimum, Mul, Pad,
+    ProgramError, ProjectedValue, RandomAlgorithm, RandomState, Reduce, ReductionKind, ReferenceRead, ReferenceWrite,
+    Reshape, Select, Sharding, Transpose, TypeError, Typed, Value, ValueProjection,
 };
 use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelTracer};
-use ryft_xla::Session;
 
 use crate::xla::cublaslt::{
-    TILE_ROWS, is_whole_device_array, scaled_matmul, tile_scales, tiled_scale_count, untile_scales,
+    TILE_ROWS, Tracer, is_whole_device_array, scaled_matmul, tile_scales, tiled_scale_count, untile_scales,
 };
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 use crate::{
@@ -232,14 +230,13 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         accumulation_type: DataType,
         data_type: DataType,
     ) -> Result<Option<Tracer>, ProgramError> {
-        if self.recipe != Nvfp4Recipe::Native {
+        // `scaled_matmul` also contracts MXFP8 inputs, which this quantizer does not pack.
+        if self.recipe != Nvfp4Recipe::Native || lhs.elements.r#type().data_type() != DataType::F4E2M1FN {
             return Ok(None);
         }
         scaled_matmul(lhs, rhs, dimensions, accumulation_type, data_type)
     }
 }
-
-type Tracer = DomainTracer<ProjectedContext<Session, ArrayType>>;
 
 /// Layout of the output buffers of one launch.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -691,10 +688,10 @@ fn round_natively(
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, LogicalMesh, MeshAxis, MeshAxisType, Operation};
-
-    #[cfg(feature = "cuda-13")]
-    use ryft_xla::Error as XlaError;
+    use ryft_core::{
+        Array, LogicalMesh, MeshAxis, MeshAxisType, Operation, ParameterProjection, StagedFunction, composite,
+    };
+    use ryft_xla::{CompilationOptions, Error as XlaError, Platform, Session, Type};
 
     #[cfg(feature = "cuda-13")]
     use crate::xla::tests::{check_pack_launch, packing_session};
@@ -996,6 +993,45 @@ mod tests {
         let sharding = Sharding::replicated(mesh, 3).with_varying_manual_axes(["a"]).unwrap();
         let types = vec![matrix.with_sharding(sharding).unwrap(), scale, state];
         assert!(Pack::new(types, Layout::Columns, Nvfp4Recipe::Portable).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_nvfp4_quantizer_scaled_dot() -> Result<(), XlaError> {
+        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
+        let types = [
+            ArrayType::new_static(DataType::F4E2M1FN, [1, 128, 64]),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 128, 4]),
+            ArrayType::scalar(DataType::F32),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 128, 128]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [1, 128, 4]),
+        ];
+        let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, arguments| {
+                let arguments = arguments.project_parameters::<ArrayType>()?;
+                let function = composite(|arguments: Vec<Tracer>| {
+                    let [elements, scales, scale, bytes, byte_scales]: [Tracer; 5] = arguments.try_into().unwrap();
+                    let nvfp4 = BlockQuantizedValue::new(elements, scales).with_global_scale(scale);
+                    let mxfp8 = BlockQuantizedValue::new(bytes, byte_scales);
+                    let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![0]);
+                    let product = |recipe, value: &BlockQuantizedValue<Tracer>| {
+                        let quantizer = Nvfp4Quantizer::new(Vec::new()).with_recipe(recipe);
+                        quantizer.scaled_dot(value, value, &dimensions, DataType::F32, DataType::F32)
+                    };
+
+                    // Only the native recipe contracts with cuBLASLt, which could also contract the MXFP8 inputs that
+                    // the quantizer does not pack.
+                    assert!(product(Nvfp4Recipe::Portable, &nvfp4)?.is_none());
+                    assert!(product(Nvfp4Recipe::Native, &mxfp8)?.is_none());
+                    Ok(vec![product(Nvfp4Recipe::Native, &nvfp4)?.unwrap()])
+                });
+                Ok(function.call(arguments)?.into_iter().map(|output| output.into_value()).collect())
+            },
+            vec![],
+            types.into_iter().map(Type::from).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )?;
+        assert_eq!(staged.output_types(), [Type::from(ArrayType::new_static(DataType::F32, [1, 128, 128]))]);
+        Ok(())
     }
 
     #[test]

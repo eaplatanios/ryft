@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use ryft_core::{ProgramError, Typed};
 use ryft_cuda::kernels::cutile::{Compiler, Options, Target};
-use ryft_cuda::xla::CuTileCustomCallAdapter;
+use ryft_cuda::xla::{CuTileCustomCallAdapter, DeviceExtension};
 use ryft_kernels::{KernelCallContext, KernelSchedule};
 use ryft_macros::kernel;
 use ryft_xla::{ArrayCompilationTracer, KernelCompilerBinding};
@@ -85,14 +85,16 @@ pub fn append(
     Ok((keys, values))
 }
 
-/// Both the compiler and the projection kernels use the first addressable device.
-fn target(client: &ryft_pjrt::Client<'_>) -> Result<Target, Box<dyn Error>> {
+/// Returns the cuTile target of the first addressable CUDA device. Pass it to [`DirectExpertProjector::new`], so the
+/// projection kernels follow the device that the [compiler binding](binding) targets.
+///
+/// # Errors
+///
+/// Returns an error if the client has no addressable device or the device reports no supported compute capability.
+pub fn target(client: &ryft_pjrt::Client<'_>) -> Result<Target, Box<dyn Error>> {
     let device = client.addressable_devices()?.into_iter().next().ok_or("no addressable device")?;
-    let ryft_pjrt::Value::String(capability) = device.attribute("compute_capability")? else {
-        return Err("the device does not report its compute capability".into());
-    };
-    let (major, minor) = capability.split_once('.').ok_or("malformed compute capability")?;
-    Ok(Target::new(major.parse()?, minor.parse()?)?)
+    let capability = device.cuda_compute_capability()?;
+    Ok(Target::new(capability.major(), capability.minor())?)
 }
 
 /// Targets the first addressable CUDA device using the assembler selected by `RYFT_CUTILE_TILEIRAS`.

@@ -29,7 +29,7 @@ use libloading::os::unix::{Library as UnixLibrary, RTLD_GLOBAL, RTLD_NOW};
 use ryft_core::{
     ArrayType, BlockGlobalScale, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat, Concatenate,
     ConvertElementType, CustomCall, CustomCallOperation, DataType, DotDimensionNumbers, Fill, Mul, ProgramError,
-    RandomAlgorithm, RandomState, ReducePrecision, Reshape, Slice, TypeError, Typed, Value,
+    RandomAlgorithm, RandomState, Reshape, Slice, TypeError, Typed, Value,
 };
 use ryft_pjrt::Client;
 use ryft_pjrt::extensions::ffi::{
@@ -276,8 +276,6 @@ impl TransformerEngine {
         }
 
         // Check the entry points first, so that a library without them is reported on a host without a CUDA driver.
-        let driver = CudaDriver::load(version).map_err(|error| unavailable(error.to_string()))?;
-
         let create_tensor = symbol!("nvte_create_tensor");
         let destroy_tensor = symbol!("nvte_destroy_tensor");
         let set_tensor_parameter = symbol!("nvte_set_tensor_param_v2");
@@ -287,6 +285,8 @@ impl TransformerEngine {
         let transform_maxima = symbol!("nvte_hadamard_transform_amax");
         let quantize_with_transform = symbol!("nvte_quantize_with_hadamard_transform");
         let quantize = symbol!("nvte_quantize_v2");
+
+        let driver = CudaDriver::load(version).map_err(|error| unavailable(error.to_string()))?;
 
         Ok(Self {
             _library: library,
@@ -943,14 +943,10 @@ fn transform(domain: &<Tracer as Value>::Domain) -> Result<Tracer, ProgramError>
 }
 
 impl BlockQuantizer<Tracer> for TransformerEngineQuantizer {
-    fn prepare_rhs(&self, input: Tracer, format: BlockScaleFormat) -> Result<Tracer, ProgramError> {
-        if format != BlockScaleFormat::nvfp4() || input.r#type().data_type() != DataType::F32 {
-            return Err(Self::unsupported("these weights"));
-        }
-
-        // Keep the `f32` exponent and round to the seven explicit mantissa bits of `bf16`. The maximum reduction can
-        // consume the rounded values directly, including before a reduction across devices.
-        input.reduce_precision(8, 7)
+    fn rhs_precision(&self, format: BlockScaleFormat) -> Option<DataType> {
+        // The library packs `bf16` weights. Rounding them first lets the maximum reduction consume the values that the
+        // library reads, including before a reduction across devices.
+        (format == BlockScaleFormat::nvfp4()).then_some(DataType::BF16)
     }
 
     fn quantize(
@@ -1058,16 +1054,16 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Abs, Array, BlockScaledDotConfiguration, LogicalMesh, MeshAxis, MeshAxisType, ParameterProjection,
-        ProjectedContext, Reduce, ReductionKind, Sharding, ShardingDimension, StagedFunction, block_scaled_dot,
+        Abs, BlockScaledDotConfiguration, LogicalMesh, MeshAxis, MeshAxisType, ParameterProjection, ProjectedContext,
+        Reduce, ReducePrecision, ReductionKind, Sharding, ShardingDimension, StagedFunction, block_scaled_dot,
         composite, differentiate_in_parent_at,
     };
-    use ryft_xla::{
-        Array as XlaArray, CompilationOptions, Platform, RuntimeExtensions, Session, Type, Value as XlaValue,
-    };
+    use ryft_xla::{CompilationOptions, Platform, RuntimeExtensions, Session, Type};
 
     #[cfg(feature = "cuda-13")]
-    use ryft_core::CompilationCacheDomain;
+    use ryft_core::{Array, CompilationCacheDomain};
+    #[cfg(feature = "cuda-13")]
+    use ryft_xla::{Array as XlaArray, Value as XlaValue};
 
     use crate::xla::CUDA_KERNEL_CUSTOM_CALL_TARGET;
 
@@ -1117,7 +1113,7 @@ mod tests {
                 let pack = composite(|weights: Tracer| {
                     let quantizer = TransformerEngineQuantizer::new();
                     let format = BlockScaleFormat::nvfp4();
-                    let weights = quantizer.prepare_rhs(weights, format)?;
+                    let weights = weights.reduce_precision(8, 7)?;
                     let maximum = weights.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?;
                     let scale = format.current_scale(&maximum)?;
                     let current = BlockGlobalScale::Current { scale: &scale, maximum: &maximum };
@@ -1213,48 +1209,6 @@ mod tests {
     }
 
     #[test]
-    fn test_transformer_engine_quantizer_prepare_rhs() -> Result<(), XlaError> {
-        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
-        let weights = ArrayType::new_static(DataType::F32, [1, 1, 4]);
-        let staged = StagedFunction::<Session, Type, (Type, Type)>::stage(
-            |_, _, input| {
-                let function = composite(|input: Tracer| {
-                    let quantizer = TransformerEngineQuantizer::new();
-                    let format = BlockScaleFormat::nvfp4();
-                    let rounded = quantizer.prepare_rhs(input, format)?;
-                    let maximum = rounded.abs()?.reduce(&[0, 1, 2], ReductionKind::Max)?;
-                    Ok((rounded, format.current_scale(&maximum)?))
-                });
-                let (rounded, scale) = function.call(input.project_parameters::<ArrayType>()?)?;
-                Ok((rounded.into_value(), scale.into_value()))
-            },
-            vec![],
-            weights.clone().into(),
-            CompilationOptions::new(session.mesh([])?),
-        )?;
-        let compiled = staged.lower(&session)?.compile(&session)?;
-
-        let execute = |values: [f32; 4]| -> Result<_, XlaError> {
-            let input = Array::from_elements(weights.clone(), &values)?;
-            let input = XlaArray::from_host_buffer(&session, weights.clone(), None, None, input.storage_bytes())?;
-            let (output, scale) = compiled.executable().execute(&session, XlaValue::Array(input))?;
-            let output = output.as_array().unwrap().copy_to_host()?.elements::<f32>()?;
-            let scale = scale.as_array().unwrap().copy_to_host()?.elements::<f32>()?;
-            Ok((output, scale))
-        };
-
-        // The largest magnitude rounds down to one. The two ties round in opposite directions.
-        let (rounded, scale) = execute([1.003, -0.5, 0.501953125, 0.505859375])?;
-        assert_eq!(rounded, [1.0, -0.5, 0.5, 0.5078125]);
-        assert_eq!(scale, [1.0 / 2688.0]);
-
-        let (rounded, scale) = execute([0.0; 4])?;
-        assert_eq!(rounded, [0.0; 4]);
-        assert_eq!(scale, [f32::MIN_POSITIVE]);
-        Ok(())
-    }
-
-    #[test]
     fn test_transformer_engine_quantizer() -> Result<(), XlaError> {
         let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
         let types = [
@@ -1286,7 +1240,10 @@ mod tests {
                     }
                     assert!(quantizer.quantize_with_hadamard(&matrix, format, None)?.is_some());
 
-                    // Weights keep one scale per tile, and rows keep one scale per block.
+                    // The product rounds weights to the precision that the library reads. Weights keep one scale per
+                    // tile, and rows keep one scale per block.
+                    assert_eq!(quantizer.rhs_precision(format), Some(DataType::BF16));
+                    assert_eq!(quantizer.rhs_precision(BlockScaleFormat::mxfp4()), None);
                     let supplied = BlockGlobalScale::Provided(&scale);
                     let (elements, tiles, transpose) =
                         quantizer.quantize_with_transpose(&weights, format, supplied)?.unwrap();

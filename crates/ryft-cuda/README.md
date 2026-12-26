@@ -319,14 +319,6 @@ Pass the local input types to the kernel's `definition` function. Compile the re
 `Compiler::compile_peer` for the default options or `Compiler::compile_peer_with_options` to supply the same cuTile
 settings for all ranks. Use `collectives::CudaPeerKernel` to upload the local arrays, submit work and download results.
 
-Use `PeerKernel::verify_protocol` to check counted signals and waits once and reuse the resulting protocol with
-`submit_with_protocol`. Supply a single-process `DeviceMesh` whose device IDs are the CUDA ordinals in rank order.
-The launcher checks the kernel definition, device assignment and peer bindings before submission. CUDA events order
-dependent launches and the launcher publishes all outputs together. On a pair of devices, `Load`, `Store` and
-`MulticastStore` can also copy disjoint output windows after both launches. The device that writes the destination
-must have read access to the source. A peer output is readable on both devices, while a private output is readable
-only on its owner.
-
 Await completion before reading any rank's outputs. Keep all primary contexts free of resets and stream capture until
 shutdown. Canceling or dropping a submission drains all ranks and discards their results. If completion is unknown,
 discard the session. The launcher retains its allocations and mappings until process exit in that case.
@@ -403,6 +395,13 @@ matrices directly. The kernel widens each value to `f32` as it reads it, avoidin
 live together, so peak memory still depends on the projection shape and the compiler's buffer reuse. Unsupported shapes,
 placements and stochastic rounding use the portable operations. Recompile the PTX when updating the source to include
 both entry points.
+
+A product that accumulates in `f32`, like each quantized backward product, contracts the packed inputs with cuBLASLt
+directly. The product writes its result at the final data type, so a `bf16` cotangent needs no full-size `f32`
+intermediate. For `[1, M, K] × [1, N, K] → [1, M, N]`, use positive extents with `K` a multiple of 128 and `N` a
+multiple of 8 for `bf16` or 4 for `f32`. Other products use `ScaledDot` with the same packed inputs. The session loads
+`libcublasLt` when it first executes such a product. The handler makes the same checks as for the
+[NVFP4 products](#fused-nvfp4-quantization).
 
 ### Fused NVFP4 Quantization
 
@@ -501,9 +500,10 @@ let options = BlockScaledDotConfiguration::nvfp4_training(dimensions)
 ```
 
 Transformer Engine rounds `f32` weights to `bf16` before determining the current maximum, including before a maximum
-across devices. Both orientations use this maximum. A caller-supplied scale remains unchanged. The library accepts
-whole device matrices whose dimensions are multiples of 128. With `parallel_block_scaled_dot`, each local weight
-shard must satisfy that requirement. Otherwise gather the weights before the product.
+across devices. Both orientations use this maximum. A caller-supplied scale remains unchanged. The quantizer declares
+this precision, so the product returns an error if `with_rhs_precision` selects another one. The library accepts whole
+device matrices whose dimensions are multiples of 128. With `parallel_block_scaled_dot`, each local weight shard must
+satisfy that requirement. Otherwise gather the weights before the product.
 
 The codes and block scales are those of the library and can differ from both recipes of `Nvfp4Quantizer`. For
 stochastic rounding, the two words of the state supply the seed and offset of the library's Philox generator. When
@@ -776,8 +776,9 @@ The compiler accepts tiles with up to four axes and 1,048,576 elements after pad
 compiler splits eligible maps larger than 4,096 padded elements into blocks of at most 1,024 elements. It fills the
 contiguous dimensions first and masks the last partial block along each axis. All parameters must be whole arrays of the
 same shape. The body must end with its only write. It may contain direct reads, negation, absolute value, addition,
-subtraction, multiplication and bitwise operations. Transformed references, constants in the program and operations that
-mix elements keep the original partition. Large unsplit tiles can exceed the compiler timeout.
+subtraction, multiplication, bitwise operations, shifts and leading zero counts. Transformed references, constants in
+the program and operations that mix elements keep the original partition. Large unsplit tiles can exceed the compiler
+timeout.
 
 For example, the bitwise complement of a `[1024, 1024]` array of `i64` values compiles as 1,024 blocks, each processing
 one row. The kernel still takes full arrays. An explicit grid gives the caller control of the partition.

@@ -3789,8 +3789,8 @@ mod triton {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayIrType, CompilationCacheDomain, CompilationTracer, CustomCallInputOutputAlias, Device, DeviceMesh,
-        LogicalMesh, MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction,
+        ArrayElement, ArrayIrType, CompilationCacheDomain, CompilationTracer, CustomCallInputOutputAlias, Device,
+        DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction,
     };
     use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
     use ryft_cuda::{
@@ -4095,11 +4095,24 @@ mod triton {
         /// Eight programs update the same window. The explicit mask skips its first element and the window clips
         /// the last two additions.
         #[kernel(grid(i = 8))]
-        fn masked_addition(
-            #[input(data_type = F32, rank = 1)] values: &Array,
-            #[inout(data_type = F32, rank = 1, block = [5], index = [0], boundary = masked)] total: &mut Array,
+        fn masked_addition<T: ArrayElement>(
+            #[input(data_type = T, rank = 1)] values: &Array,
+            #[inout(data_type = T, rank = 1, block = [5], index = [0], boundary = masked)] total: &mut Array,
         ) {
             total.atomic_accumulate_where(values.load(), iota::<u32>(5) > 0u32);
+        }
+
+        /// Replaces one row of `cache` in two tiles, of which the second is clipped at the end of the row.
+        #[kernel]
+        fn replace_row(
+            #[input(data_type = I64, rank = 0)] row: &Array,
+            #[input(data_type = I64, rank = 1)] values: &Array,
+            #[inout(data_type = I64, rank = 2)] cache: &mut Array,
+        ) {
+            let destination = cache.dynamic_index(0, row.load()).tiles([4]);
+            let source = values.tiles([4]).pad(0);
+            destination.store([0i32], source.load([0i32]));
+            destination.store([1i32], source.load([1i32]));
         }
 
         if env::var("RYFT_PJRT_RUN_TRITON_KERNELS").ok().as_deref() != Some("1") {
@@ -4122,7 +4135,7 @@ mod triton {
                 // Preserve the masked negative zero and accumulate even the smallest subnormal exactly.
                 let values = Array::vector(vec![4.0, f32::from_bits(1), 1.0, 2.0, 3.0]).unwrap();
                 let total = Array::vector(vec![-0.0f32, 0.0, -8.0]).unwrap();
-                let addition = masked_addition::definition(&values.r#type(), &total.r#type()).unwrap();
+                let addition = masked_addition::definition::<f32>(&values.r#type(), &total.r#type()).unwrap();
                 execute_case(
                     client,
                     "masked_addition",
@@ -4132,6 +4145,39 @@ mod triton {
                     Comparison::ExactBits,
                 );
 
+                // Every addition to the second element carries into its upper 32 bits.
+                let values = Array::vector(vec![4i64, i64::from(u32::MAX), 1, 2, 3]).unwrap();
+                let total = Array::vector(vec![i64::MIN, 1, -8]).unwrap();
+                let addition = masked_addition::definition::<i64>(&values.r#type(), &total.r#type()).unwrap();
+                execute_case(
+                    client,
+                    "masked_addition",
+                    &addition,
+                    &[values, total],
+                    &[Array::vector(vec![i64::MIN, 1 + 8 * i64::from(u32::MAX), 0]).unwrap()],
+                    Comparison::ExactBits,
+                );
+
+                // Keeping only the lower 32 bits of the last two row indices would select the first row.
+                let values = Array::vector((1..7i64).map(|value| (value << 40) + value).collect::<Vec<_>>()).unwrap();
+                let original = (0..18i64).map(|value| value - (1 << 33)).collect::<Vec<_>>();
+                let cache = Array::matrix(3, 6, original.clone()).unwrap();
+                for (row, target) in [(i64::MIN, 0), (-2, 1), (1 << 32, 2), (i64::MAX - i64::from(u32::MAX), 2)] {
+                    let row = Array::scalar(row).unwrap();
+                    let replacement =
+                        replace_row::definition(&row.r#type(), &values.r#type(), &cache.r#type()).unwrap();
+                    let mut expected = original.clone();
+                    expected[6 * target..6 * (target + 1)].copy_from_slice(&values.elements::<i64>().unwrap());
+                    execute_case(
+                        client,
+                        "replace_row",
+                        &replacement,
+                        &[row, values.clone(), cache.clone()],
+                        &[Array::matrix(3, 6, expected).unwrap()],
+                        Comparison::ExactBits,
+                    );
+                }
+
                 let vector = ArrayType::new_static(DataType::F32, [256]);
                 let swap = extract_negatives::definition(&vector).unwrap();
                 for values in [
@@ -4139,8 +4185,8 @@ mod triton {
                     vec![-2.0; 256],
                     vec![3.0; 256],
                 ] {
-                    let kept = values.iter().map(|value| value.max(0.0)).collect::<Vec<_>>();
-                    let negatives = values.iter().map(|value| value.min(0.0)).collect::<Vec<_>>();
+                    let kept = values.iter().map(|&value| value.max(0.0)).collect::<Vec<_>>();
+                    let negatives = values.iter().map(|&value| value.min(0.0)).collect::<Vec<_>>();
                     execute_case(
                         client,
                         "extract_negatives",

@@ -52,12 +52,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `parallel_block_scaled_dot` for row-sharded `NVFP4` weights. Each device packs complete tiles with a shared
   maximum before gathering their elements and scales. The backward pass sums and scatters weight gradients at the
   precision of the original weight cotangents.
+- Added `BlockScaledDotConfiguration::with_rhs_precision` to round the right-hand side input of a block-scaled dot
+  product (e.g., `f32` weights to `bf16`) before measuring its maximum, including across shards, and quantizing it.
+  The input and its gradient keep their data types, and the gradient is not rounded.
 - Added `BlockScaledDotConfiguration::with_quantizer` for specializing block scaling, stochastic rounding and packing.
-  A `BlockQuantizer` can round weights before measuring their maximum across shards, read the measured maximum through
-  `BlockGlobalScale` and prepare both orientations together. A quantizer that supports `bf16` inputs can widen
-  their values during packing. It can also specialize each contraction, whose result must preserve the placement
-  inferred by `BlockQuantizedValue::scaled_dot_output_type`. A declined contraction uses the portable implementation
-  directly.
+  A `BlockQuantizer` can declare the precision at which it reads weights, read the measured maximum through
+  `BlockGlobalScale` and prepare both orientations together. A quantizer that supports `bf16` inputs can widen their
+  values during packing. It can also specialize each contraction, whose result must preserve the placement inferred by
+  `BlockQuantizedValue::scaled_dot_output_type`. A declined contraction uses the portable implementation directly.
 
 ### Changed
 
@@ -77,12 +79,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - With linear `f8e4m3fn` block scales, the portable `f32` recipe now uses `f64` division to preserve rounding
   at the global and block scales. Combining both divisors could change the packed elements at a midpoint.
 - `ScaledDotOperation` now accounts for the placement of block scales even when only a scale carries a mesh.
-
-### Changed
-
-- Eager `ArrayReference` accesses now combine nested views into one slice when placement permits. Reads then copy only
-  the selected elements, and partial writes copy the root once. Dense slices copy contiguous ranges in bulk. Whole
-  slices and complete replacements share storage when their types match.
 
 ## [0.0.4] - 2026-12-21
 

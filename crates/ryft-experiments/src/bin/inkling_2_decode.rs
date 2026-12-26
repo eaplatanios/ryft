@@ -21,7 +21,7 @@ use ryft_core::{
 };
 use ryft_experiments::inkling_2::Inkling2Batch;
 #[cfg(feature = "cutile")]
-use ryft_experiments::inkling_2_decode::{DirectExpertProjector, append};
+use ryft_experiments::inkling_2_decode::{DirectExpertProjector, append, target};
 use ryft_models::inkling::{INKLING_2_MINI_CHECKPOINT_FILE, inkling_2_mini_manifest};
 use ryft_models::{
     DecoderInputs, ExpertProjector, FloatingExpertProjector, Inkling2Cache, Inkling2Configuration, Inkling2Decoder,
@@ -754,7 +754,7 @@ fn compile_step(
     let projector: &dyn ExpertProjector<ArrayCompilationTracer> = match variant {
         #[cfg(feature = "cutile")]
         Variant::DirectShared | Variant::DirectGrouped => {
-            &DirectExpertProjector::for_device(session.client(), variant == Variant::DirectGrouped)?
+            &DirectExpertProjector::new(variant == Variant::DirectGrouped, target(session.client())?)
         }
         Variant::Ordinary | Variant::PreparedVocabulary | Variant::Append if inputs.0.is_quantized() => {
             &QuantizedExpertProjector::new(compute_type)
@@ -765,13 +765,16 @@ fn compile_step(
         #[cfg(not(feature = "cutile"))]
         _ => unreachable!("checked the feature before initializing XLA"),
     };
+
     let function = CompiledFunction::<StepInputs<ArrayType>, StepOutputs<ArrayType>>::compile(
         |_, _, (decoder, tokens, active, cache)| {
             let model = decoder.bind(configuration, projector)?;
+
             #[cfg(feature = "cutile")]
             if variant == Variant::Append {
                 return Ok(model.decode_step(&tokens, &active, &cache, Some(&mut append))?);
             }
+
             Ok(model.decode_step(&tokens, &active, &cache, None)?)
         },
         vec![],
@@ -779,6 +782,7 @@ fn compile_step(
         session,
         options,
     )?;
+
     Ok(function.into_executable())
 }
 
