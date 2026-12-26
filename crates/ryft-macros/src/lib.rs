@@ -239,6 +239,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     because each kernel program runs on one device. The call itself retains the placement of its arguments.
 ///   - The same module provides `name::prepare` to [customize a call](#customizing-a-call) and `name::specialize`
 ///     to reuse the same definition and argument checks across calls.
+///   - With a [schedule function](#scheduling-a-verified-kernel), `name::scheduled` returns the definition and the
+///     schedule built for it.
 ///
 /// A kernel with a [symbolic grid](#symbolic-grids), a [target-specific operation family](#target-specific-operations)
 /// or a peer binding generates only the definition module. To share part of a computation across kernels, call a
@@ -342,8 +344,34 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// runtime requirements before submitting work.
 ///
 /// To supply differentiation or batching rules for XLA tracers, wrap the ordinary kernel function in `ryft::composite`.
-/// An ordinary call has no implicit derivative. A symbolic grid or an explicit operation family still generates only
-/// `definition`.
+/// An ordinary call has no implicit derivative. A symbolic grid or an explicit operation family generates only the
+/// definition module.
+///
+/// # Scheduling a Verified Kernel
+///
+/// Add `schedule = build -> Result<S, E>` to associate a Rust function with a local kernel. The generated
+/// `name::scheduled` takes the same types and generic arguments as `name::definition`. It builds the definition,
+/// verifies it with the default budget and calls `build` once with a shared borrow of the verified kernel. The result
+/// owns both the definition and its schedule. Calling `name` or `name::definition` never runs `build`.
+///
+/// For example, suppose `build` chooses a `KernelSchedule` after inspecting the input shapes. Adding
+/// `schedule = build -> Result<KernelSchedule, Box<dyn Error>>` to the `add` example gives two ways to build the same
+/// schedule.
+///
+/// ```rust,ignore
+/// let (definition, schedule) = add::scheduled(&left_type, &right_type)?;
+/// let definition = add::definition(&left_type, &right_type)?;
+/// let schedule = build(&definition.verify()?)?;
+/// ```
+///
+/// Pass the schedule to the compiler when compiling the returned definition. The type `S` can also be specific to a
+/// backend. The function takes `&VerifiedKernel<'_>` or, with `extension = Family`, `&VerifiedKernel<'_, Family>`. Its
+/// error and the errors from tracing and verification (`KernelError` and `KernelInitializationError`) must convert to
+/// `E` through `From`. The function can use a kernel's generic parameters through a path such as `build::<WIDTH>`.
+///
+/// Call the function directly to use a different verification budget or to specialize a symbolic grid or prefetched
+/// scalars before verification. The attribute requires a concrete grid and no prefetched scalars. Peer kernels and
+/// inline helpers have no independent local launch to schedule.
 ///
 /// # Batching Inputs
 ///
@@ -452,6 +480,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     [packing into one byte vector](#batching-inputs).
 ///   - `extension = E` selects a [target-specific operation family](#target-specific-operations). A kernel generates
 ///     only the definition module. An inline helper requires a caller with the same family.
+///   - `schedule = path -> Result<S, E>` adds a [schedule function](#scheduling-a-verified-kernel) to the definition
+///     module.
 ///   - `inline` declares an [inline helper](#inline-helpers) without a grid, `requires` or parameter annotations.
 ///   - `inline_helpers(path, ...)` lets a caller supply only the declared generic arguments of the listed helpers.
 ///   - `crate = "path"` selects the [kernel namespace](#kernel-namespace).
@@ -505,8 +535,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// With any peer binding, pass only the local input types to `name::definition` to construct a `PeerKernel`. All
 /// devices must supply their local inputs before execution begins. A kernel can gather at most one input. A gather
-/// excludes staging any other input. Peer kernels require a concrete grid and portable operations. They do not support
-/// `batch`, `inout`, or `prefetch`.
+/// excludes staging any other input. With `extension = Family`, the definition is a `PeerKernel<Family>` and each
+/// device uses that operation family. Peer kernels require a concrete grid and exclude `batch`, `inout` and `prefetch`.
 ///
 /// The `input`, `output`, and `inout` annotations may also declare the window of their parameter that each program
 /// accesses. The default window covers the whole array.
@@ -633,6 +663,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `value.clamp(minimum, maximum)`                     | elementwise clamping                                  |
 ///   | `+`, `-`, `*`, `/`, `%`, and unary `-`              | elementwise arithmetic                                |
 ///   | `&`, `\|`, `^`, and `!`                             | elementwise logic (`&&` and `\|\|` are rejected)      |
+///   | `<<` and `>>`                                       | elementwise shifts of integers                        |
 ///   | `==`, `!=`, `<`, `<=`, `>`, and `>=`                | comparison, including grid coordinates with literals  |
 ///   | `value as T`                                        | element type conversion to the Rust scalar type `T`   |
 ///   | `select(mask, on_true, on_false)`                   | elementwise selection                                 |
@@ -646,13 +677,18 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `iota::<T>(extent)`                                 | vector that counts up from zero                       |
 ///   | `iota_nd::<T>(shape, axis)`                         | tile that counts up from zero along `axis`            |
 ///
-/// The unary math functions are `abs`, `ceil`, `conjugate`, `cos`, `erf`, `exp`, `exp_m1`, `floor`, `ln_1p`, `log`,
-/// `logistic`, `round`, `rsqrt`, `sign`, `sin`, `sqrt`, `tan`, and `tanh`. The binary math functions are `atan2`,
-/// `complex`, `log_add_exp`, `maximum`, `minimum`, `pow`, and `saturating_sub`. `round()` resolves ties to even.
+/// The unary math functions are `abs`, `ceil`, `conjugate`, `cos`, `count_leading_zeros`, `erf`, `exp`, `exp_m1`,
+/// `floor`, `ln_1p`, `log`, `logistic`, `round`, `rsqrt`, `sign`, `sin`, `sqrt`, `tan`, and `tanh`. The binary math
+/// functions are `atan2`, `complex`, `log_add_exp`, `maximum`, `minimum`, `pow`, `saturating_sub`, `shift_left`,
+/// `shift_right`, `shift_right_arithmetic`, and `shift_right_logical`. `round()` resolves ties to even.
 /// `round_with_method(RoundingMethod::AwayFromZero)` resolves them away from zero. Its argument is a Rust path to a
 /// rounding method (e.g., an imported variant or `ryft_core::RoundingMethod::ToNearestEven`). `real.complex(imaginary)`
 /// requires identical array types with `f32` or `f64` elements and produces `c64` or `c128` elements, respectively.
 /// Conjugation negates the imaginary component of a complex array.
+///
+/// Shifts require integer inputs of the same type. `<<` is `shift_left`. `>>` is `shift_right`, which is arithmetic for
+/// signed elements and logical for unsigned elements. Unlike in Rust, an amount that is negative or at least the bit
+/// width is valid. The result is then zero, or `-1` for an arithmetic right shift of a negative value.
 ///
 /// The reductions are `sum`, `product`, `mean`, `log_sum_exp`, `max`, `min`, `any`, and `all`. The longer
 /// `reduce_*` forms (e.g., `reduce_product`) also work. Append `_keep_dims` to keep each reduced dimension at extent 1.
@@ -1006,11 +1042,11 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// # Target-Specific Operations
 ///
 /// Use `#[kernel(extension = self::GpuOperation)]` to trace a body with a compiler's operation family. The
-/// family must implement `ryft_kernels::KernelExtension`. The macro generates only `name::definition`, which returns
-/// `Result<KernelDefinition<GpuOperation>, KernelError>`. Documentation and `#[cfg]` attributes apply to the module.
-/// Other function attributes apply to `definition`. A helper in that trace can bind `KernelOperation::Extension`
-/// through the context of its inputs. Verify the definition and pass it to a compiler that supports the family.
-/// The portable `KernelCall` interface accepts the default family only.
+/// family must implement `ryft_kernels::KernelExtension`. The macro generates `name::definition`, which returns
+/// `Result<KernelDefinition<GpuOperation>, KernelError>`, and optionally `name::scheduled`. Documentation and `#[cfg]`
+/// attributes apply to the module. Other function attributes apply to `definition`. A helper in that trace can bind
+/// `KernelOperation::Extension` through the context of its inputs. Verify the definition and pass it to a compiler that
+/// supports the family. The portable `KernelCall` interface accepts the default family only.
 ///
 /// For example, `ryft_mosaic::kernels::gpu` provides `nvfp4_matmul` and `tmem_matmul` for `GpuOperation`. Both helpers
 /// can trace inside staged conditions and loops. The compiler checks operation, region and device support separately.

@@ -751,6 +751,12 @@ mod tests {
         generator.generics = parse_quote!(<const prepare: usize>);
         scope.static_indices.push(parse_quote!(definition));
         assert_eq!(generate(&generator, Some(&scope)), quote!([r#prepare, definition]).to_string());
+
+        // Only a kernel with a schedule function generates `scheduled`.
+        let shape = parse_quote!([scheduled]);
+        assert_eq!(generator.generate_shape(&shape, None).unwrap().to_string(), quote!([scheduled]).to_string());
+        generator.schedule = Some(parse_quote!(build -> Result<S, E>));
+        assert_eq!(generator.generate_shape(&shape, None).unwrap().to_string(), quote!([super::scheduled]).to_string());
     }
 
     #[test]
