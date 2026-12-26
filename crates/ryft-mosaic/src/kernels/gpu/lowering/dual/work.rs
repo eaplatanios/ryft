@@ -1,0 +1,338 @@
+//! Identifies the products that update two sums and a global tile. The two schedules use the same dependencies,
+//! including when the kernel writes the sums in the opposite order. Storage and issue order are chosen later.
+//!
+//! ```text
+//! projection 0 ─┬─ row expressions ── first rows ─┬─ update 0 ─── sum 0
+//! projection 1 ─┘                │                └─ transpose ── reduction
+//!                                └── second rows ─── update 1 ─── sum 1
+//! ```
+//!
+//! The first rows are identified by their two consumers. With block scales, each orientation must be encoded
+//! independently. A transpose of the codes alone would change which elements share a scale.
+
+use ryft_core::{ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, Typed};
+use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
+
+use crate::kernels::gpu::lowering::memory::{Reduction, plan_collective_reduction, plan_reduction};
+use crate::kernels::gpu::lowering::tiles::transpose_input;
+use crate::kernels::gpu::lowering::validation::read_only;
+use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::quantization::QuantizationOperation;
+use crate::kernels::gpu::scheduling::dependencies::Producers;
+
+/// The two-block recognizer requires two projections, two updates and one reduction. Keep the instruction
+/// identities as well as the row inputs. At 128 channels all five products can have the same shape.
+pub(super) struct ProductLoop {
+    /// Loop that contains the products. All other instructions in this type belong to the body of this loop.
+    instruction: InstructionId,
+
+    /// Index from each value of the loop body to the instruction that computes it.
+    producers: Producers,
+
+    /// Products from which the row expressions compute the transformed matrices. If the updates reuse the changing
+    /// tiles of the projections, each projection has the position of its update in `sums`. Otherwise, they follow
+    /// program order, except that the only block-scaled product comes first.
+    projections: [InstructionId; 2],
+
+    /// Running sums, starting with the one whose product shares its rows with the reduction.
+    sums: [Sum; 2],
+
+    /// Product that the only tile store adds to global memory. Its left-hand side input is the transpose of the rows of
+    /// the first sum.
+    reduction: InstructionId,
+
+    /// Global parameter and transfer layout of the store that consumes `reduction`.
+    destination: Reduction,
+
+    /// Number of columns in each sum and in the reduction, which is 128, 256 or 512.
+    channels: usize,
+
+    /// Number of block-scaled products among the five, which is zero, one or five. A single one is always the first
+    /// projection.
+    scaled: usize,
+}
+
+/// The position of a loop carry, the rows before quantization and the product added to the carry.
+#[derive(Copy, Clone)]
+struct Sum {
+    /// Index of the sum in the loop state, which applies to the inputs and the outputs of both the loop and its body.
+    position: usize,
+
+    /// Transformed matrix that the product reads on its left-hand side, before any block quantization.
+    rows: AtomId,
+
+    /// Product in the loop body that each iteration adds to the sum.
+    product: InstructionId,
+}
+
+impl ProductLoop {
+    /// Resolves every changed carry other than the counter and accounts for the only store.
+    ///
+    /// # Parameters
+    ///
+    ///   - `kernel`: Kernel that contains the loop.
+    ///   - `id`: Loop to match, which must be an instruction of `kernel`.
+    ///   - `counter`: Position of the iteration counter in the loop state.
+    ///   - `collective`: Whether both blocks issue each product together, which also permits block-scaled products.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first requirement that the loop does not meet, along with the instruction that needs it. The
+    /// compiler reports an unsupported instruction at its source even when the work cannot use either schedule.
+    pub(super) fn new<Extension: KernelExtension + Into<GpuOperation>>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        id: InstructionId,
+        counter: usize,
+        collective: bool,
+    ) -> Result<Self, (InstructionId, &'static str)> {
+        let program = kernel.definition().body();
+        let body = program.region_ref(program.instruction(id).unwrap().regions()[1]).unwrap();
+        let instructions = body.instructions();
+        let mut store = None;
+        let mut products = Vec::with_capacity(5);
+        let mut scaled = 0;
+        for (index, op) in instructions.iter().enumerate() {
+            let instruction = InstructionId::new(body.id(), index);
+            let unsupported = (
+                instruction,
+                "cannot schedule a nested region, an unsupported extension or an additional effect in the product loop",
+            );
+            match op.operation() {
+                KernelOperation::TileStore(_) if store.is_none() => store = Some(instruction),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_))) => {
+                    products.push(instruction)
+                }
+                KernelOperation::Extension(extension) if collective => match extension.clone().into() {
+                    GpuOperation::BlockScaledMatmul => {
+                        scaled += 1;
+                        products.push(instruction);
+                    }
+                    GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize) => {}
+                    _ => return Err(unsupported),
+                },
+                operation if read_only(operation) && op.regions().is_empty() => {}
+                _ => return Err(unsupported),
+            }
+        }
+
+        if products.len() != 5 || !matches!(scaled, 0 | 1 | 5) {
+            return Err((id, "requires five products with zero, one or five block-scaled products"));
+        }
+
+        let store = store.ok_or((id, "requires one tile reduction"))?;
+        let destination =
+            if collective { plan_collective_reduction(kernel, store) } else { plan_reduction(kernel, store) };
+        let destination = destination.ok_or((store, "requires a complete, aligned `F32` tile reduction"))?;
+
+        let producers = Producers::new(body.atoms().len(), instructions);
+
+        let product = |atom| {
+            let producer = InstructionId::new(body.id(), producers.get(atom)?);
+            products.contains(&producer).then_some(producer)
+        };
+
+        let array = |value: AtomId| body.atoms()[value.index()].r#type().as_array_type().ok().cloned();
+
+        let is_matrix = |value: AtomId, shape: [usize; 2]| {
+            array(value)
+                .and_then(|r#type| r#type.static_dimensions())
+                .is_some_and(|dimensions| dimensions == shape)
+        };
+
+        let rows = |product: InstructionId| {
+            let inputs = instructions[product.index()].inputs();
+            if scaled != 5 {
+                return Ok(inputs[0]);
+            }
+
+            if let Some(encoder) = producers.get(inputs[0]).map(|index| &instructions[index])
+                && encoder.outputs() == [inputs[0], inputs[2]]
+                && let KernelOperation::Extension(operation) = encoder.operation()
+                && matches!(operation.clone().into(), GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize))
+            {
+                return Ok(encoder.inputs()[0]);
+            }
+
+            Err((product, "requires codes and scales from the same `MXFP8` quantization"))
+        };
+
+        let unsupported = (store, "requires a product of transposed rows as the reduction input");
+        let output = *instructions[store.index()].inputs().last().ok_or(unsupported)?;
+        let reduction = product(output).ok_or(unsupported)?;
+        let first = transpose_input(body, rows(reduction)?).ok_or(unsupported)?;
+        let shape = array(output).and_then(|r#type| r#type.static_dimensions());
+        let channels = match (collective, shape.as_deref()) {
+            (_, Some([128, 128])) if scaled != 5 => 128,
+            (_, Some([128, 256])) => 256,
+            (true, Some([128, 512])) => 512,
+            _ => return Err((store, "requires a reduction with 128 rows and a supported channel count")),
+        };
+
+        // Place the sum that shares its rows with the reduction first, independent of instruction order.
+        let unsupported = (id, "requires exactly two carried sums, one sharing its rows with the reduction");
+        let mut sums = [None; 2];
+        for (position, (&input, &output)) in body.input_ids().iter().zip(body.output_ids()).enumerate() {
+            if input == output || position == counter {
+                continue;
+            }
+
+            let (_, contribution) = producers.addition(instructions, input, output).ok_or(unsupported)?;
+            let product = product(contribution).ok_or(unsupported)?;
+            if !is_matrix(input, [128, channels]) {
+                return Err(unsupported);
+            }
+
+            let rows = rows(product)?;
+            let slot = usize::from(rows != first);
+            if sums[slot].replace(Sum { position, rows, product }).is_some() {
+                return Err(unsupported);
+            }
+        }
+
+        let [Some(a), Some(b)] = sums else { return Err(unsupported) };
+
+        // Exclude the three consumers by identity. Dense projections must reuse the changing tiles of
+        // their corresponding updates. Encoded projections instead issue before the ordinary ones.
+        let unsupported = (id, "requires projections with compatible types and shared matrix inputs");
+        products.retain(|product| ![a.product, b.product, reduction].contains(product));
+        let &[x, y] = products.as_slice() else { return Err(unsupported) };
+        let mut projections = [x, y];
+        let narrow = collective && array(a.rows).ok_or(unsupported)?.data_type() == DataType::F8E4M3FN;
+        if scaled == 5 || narrow {
+            if projections.iter().any(|id| !is_matrix(instructions[id.index()].outputs()[0], [128, 128])) {
+                return Err(unsupported);
+            }
+
+            if scaled == 1 {
+                let index = projections
+                    .iter()
+                    .position(|id| matches!(instructions[id.index()].operation(), KernelOperation::Extension(_)))
+                    .ok_or(unsupported)?;
+                projections.swap(0, index);
+            }
+        } else {
+            if scaled != 0 {
+                return Err(unsupported);
+            }
+
+            let tile = |id: InstructionId| instructions[id.index()].inputs()[1];
+            if tile(a.product) == tile(b.product) {
+                return Err((b.product, "requires distinct changing tiles for the two updates"));
+            }
+
+            let input = |id| transpose_input(body, tile(id));
+            if input(x).ok_or(unsupported)? != tile(a.product) {
+                projections.swap(0, 1);
+            }
+            if input(projections[0]) != Some(tile(a.product)) || input(projections[1]) != Some(tile(b.product)) {
+                return Err(unsupported);
+            }
+        }
+
+        Ok(Self { instruction: id, producers, projections, sums: [a, b], reduction, destination, channels, scaled })
+    }
+
+    /// Returns the loop binding these inputs and outputs.
+    pub(super) fn instruction(&self) -> InstructionId {
+        self.instruction
+    }
+
+    /// Returns the producer in this loop's body, including for operations with multiple outputs.
+    pub(super) fn producer(&self, value: AtomId) -> Option<InstructionId> {
+        Some(InstructionId::new(self.reduction.region(), self.producers.get(value)?))
+    }
+
+    /// Returns the projections in the order used by the row expressions.
+    pub(super) fn projections(&self) -> [InstructionId; 2] {
+        self.projections
+    }
+
+    /// Returns the input and output positions of the running sums.
+    pub(super) fn positions(&self) -> [usize; 2] {
+        self.sums.map(|sum| sum.position)
+    }
+
+    /// Returns each transformed left-hand side before encoding.
+    pub(super) fn rows(&self) -> [AtomId; 2] {
+        self.sums.map(|sum| sum.rows)
+    }
+
+    /// Returns the products that update the sums.
+    pub(super) fn updates(&self) -> [InstructionId; 2] {
+        self.sums.map(|sum| sum.product)
+    }
+
+    /// Returns the product sent to the reduction store.
+    pub(super) fn reduction(&self) -> InstructionId {
+        self.reduction
+    }
+
+    /// Returns the checked global tile and reduction layout.
+    pub(super) fn destination(&self) -> Reduction {
+        self.destination
+    }
+
+    /// Returns the number of columns in each sum and the reduction.
+    pub(super) fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Returns the number of products that require block scales.
+    pub(super) fn scaled(&self) -> usize {
+        self.scaled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelOperation, KernelSchedule};
+
+    use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
+    use crate::kernels::gpu::lowering::dual::tests::target;
+    use crate::kernels::gpu::operations::GpuOperation;
+    use crate::kernels::gpu::scheduling::LoopSchedule;
+    use crate::kernels::gpu::scheduling::collective::COLLECTIVE_THREADS;
+    use crate::kernels::gpu::{Compiler, Mma, Options};
+
+    #[test]
+    fn test_product_loop_new() {
+        let target = target(COLLECTIVE_THREADS);
+        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Collective);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+
+        // The wrong scales are well typed. Only the reduction reads them with the transposed codes.
+        let definition = scaled_definition::<1>();
+        let kernel = definition.verify().unwrap();
+        let (reduction, _) = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .filter(|(_, op)| matches!(op.operation(), KernelOperation::Extension(GpuOperation::BlockScaledMatmul)))
+            .last()
+            .unwrap();
+        let reason = "cannot apply `Collective` (requires codes and scales from the same `MXFP8` quantization)";
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &schedule),
+            Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
+                if location.instruction() == reduction && requested == reason,
+        ));
+
+        // Matching codes and scales still need to encode the transpose. This time the store has the wrong input.
+        let definition = scaled_definition::<3>();
+        let kernel = definition.verify().unwrap();
+        let (store, _) = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .find(|(_, op)| matches!(op.operation(), KernelOperation::TileStore(_)))
+            .unwrap();
+        let reason = "cannot apply `Collective` (requires a product of transposed rows as the reduction input)";
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &schedule),
+            Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
+                if location.instruction() == store && requested == reason,
+        ));
+    }
+}
