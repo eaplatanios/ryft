@@ -299,8 +299,8 @@ fails to compile, and the `loop_schedule` setting of the report gives the reason
 For individual choices, build a [`Schedule`][schedule] from the verified kernel. [`LoopWork::new`][loop-work] indexes
 its loops, loads and products. Start from `Schedule::ordinary` and add choices such as the depth of one copy pipeline,
 the warps that compute a row or an L2 prefetch. A schedule records instruction positions and a digest of the kernel,
-so the compiler rejects it for any other definition. A kernel can also name the function that builds its schedule
-with `#[kernel(schedule = ...)]`. The [scheduling module][scheduling] lists every choice, and the
+so the compiler rejects it for any other definition. `KernelDefinition::scheduled` verifies a definition and calls
+the function that builds its schedule in one step. The [scheduling module][scheduling] lists every choice, and the
 [schedule example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/mosaic_schedule.rs)
 stages two loads of one loop,
 

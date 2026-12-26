@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added tensor memory operations in bounded loop bodies. A loop can keep an accumulator across iterations or allocate
   and release it in each iteration.
 - Added `TmemOperation::Store` to write a whole array into tensor memory and `TmemOperation::AllocateInput` and
-  `TmemOperation::MmaFromTmem` to reuse a left input there across products.
+  `TmemOperation::MmaFromTmem` to reuse an `F16`, `BF16`, `I8`, `F8E4M3FN` or `F8E5M2` left input there across products.
 - Added support for dynamic shared memory above 48 KiB per block. XLA checks the target limit against each selected
   device.
 - Added prefetching of complete tiles from read-only inputs across loop iterations. The compiler report identifies
@@ -21,6 +21,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added per-loop pipeline stages and reports of each loop's shared and tensor memory use. Requesting more than
   one stage on a loop diagnoses tile loads that cannot run ahead. Sequential loops can reuse storage across
   different tile shapes and depths. Nested loops keep their live slots and barriers separate.
+- Added overlapping copies and products for counted loops that accumulate explicit tensor memory products of tiles,
+  with one or two blocks per cluster. Request at least two stages with `KernelSchedule::with_pipeline_stages` and enable
+  `Options::with_tma`. The compiler report gives the stages of each loop or the reason why its steps do not overlap.
+  The product before the loop overlaps too if it reads the preceding tiles.
+- Added direct masked stores of tensor memory loads whose mask selects whole rows. They need no shared memory for the
+  tile.
+- Added asynchronous stores of explicit tensor memory products. With `Options::with_tma` and 128 threads per block, the
+  compiler writes complete `F16` and `BF16` output tiles in slabs of 64 columns through up to two shared slots of 16 KiB
+  if they fit. The compiler report lists each such store.
 - Added a 192-thread launch for tensor memory products with separate warps for matrix instructions and copies.
 - Added direct matrix reads of tiles packed in 8 × 8 cells, including transposed tiles.
 - Added `Mma::Tmem` for portable matrix products with `F32` accumulation. The compiler reports where it places the
@@ -38,7 +47,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `Options::with_approximate_exp` to opt into hardware approximation for default-accuracy `F32` exponentials.
 - Added atomic `F32` and `U32` tile additions to global arrays, including runtime destinations in bounded loops.
   A single addition to an entire `U32` parameter can use an asynchronous bulk reduction.
-- Added bulk `F32` tile reductions with `reduce_sum` and a relaxed element-wise fallback for partial tiles.
+- Added bulk `F32` tile reductions with `reduce_sum` and a relaxed element-wise fallback for partial tiles. The compiler
+  report identifies each atomic update or reduction that uses a bulk transfer outside the paired product schedules.
   Two-block schedules share projections between two tensor memory accumulators and a reduction, including collective
   products with up to 512 channels. The collective schedule accepts `BF16` products, `BF16` or `F8E4M3FN` projections
   with `F8E4M3FN` updates, and `MXFP8` or `NVFP4` projections with `MXFP8` updates.
@@ -46,6 +56,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `F8E4M3FN` left-hand side input with an `F8E5M2` right-hand side input.
 - Added `Target::with_ptx_version` to enable native `F32` atomic addition with subnormal support on compatible targets.
 - Added `Mma::Warp` to multiply `BF16` matrices with `F32` accumulation in 16 × 8 warp fragments.
+- Added `Options::with_loop_schedule` to require a product pipeline or keep ordinary lowering. The compiler report
+  identifies the selected schedule, the order of its products and the storage used by each copy ring.
+- Added `Schedule` for assigning products, copies and warp roles to verified work. `Schedule::ordinary` keeps the
+  lowering of each product and combines copy rings, prefetches, product groups, warp roles, WGMMA commits, a dynamic
+  grid, a dependent launch, barrier tests and register limits through its `with_*` methods. `Schedule::pipeline`,
+  `Schedule::independent` and `Schedule::collective` select the product schedules. Authors can pin storage, change the
+  issue order and select when to publish a result. The collective schedule checks arrivals, waits and storage lifetimes
+  across both blocks.
+- Added `ExplicitKernel::trace` for assigning reference reads, writes and arithmetic to warps, including branches,
+  bounded loops, and tile pipelines. It returns a `Schedule` that accepts further choices. `MatrixRef` selects panels,
+  layout transforms and tensor memory inputs. `WarpRoles::assign_strip` keeps intermediate values in registers.
+- Added the unsafe `NativeBlock` for calling pure LLVM intrinsics on `F32` elements. A kernel that uses it requires
+  `Schedule::with_unverified_native_code` and compiles only for the device.
+- Added `ExplicitKernel::exchange` to exchange values with other devices in the middle of a kernel.
+  `MosaicGpuCustomCallAdapter::bind_peers` now accepts explicit kernels, up to eight devices when a kernel accesses only
+  its own arrays, and several blocks per device when the protocol starts with the kernel.
+- Added runtime tile selection along leading axes of read-only inputs for asynchronous copies.
+  `ExplicitKernel::warp_specialized_pipeline` can delay scratch reuse independently for each input.
+- Added tile prefetches into L2, dependent grid signals and Blackwell cluster launch control for distributing work.
+- Added `AtomicOperation` for integer extrema and bitwise updates, and packed `F16` and `BF16` additions and extrema on
+  global parameters.
+- Added `format_tmem_sparse_metadata`, `TmemOperation::CopySparseMetadata` and `TmemOperation::MmaSparse` for 2:4 sparse
+  products on Blackwell with one or two blocks. `TmemOperation::MmaSparseBlockScaled` accepts FP8 inputs with one scale
+  per 64 logical contraction positions.
+- Explicit Hopper warpgroup products now accept mixed `F8E4M3FN` and `F8E5M2` inputs.
+  `GpuOperation::Wgmma { accumulate: true }` starts from a supplied accumulator and `Schedule::with_wgmma` controls
+  issue, commit and wait positions within each product.
+- Explicit Hopper and Blackwell products now accept two signed `I8` matrices with an `I32` sum, and `F16`, `F8E4M3FN`
+  or `F8E5M2` matrices with an `F16` sum. The accumulator selects the type through the new `data_type` field of
+  `TmemOperation::Allocate`. `TmemOperation::Mma` also multiplies any pair of `F8E4M3FN` and `F8E5M2` matrices
+  without block scales.
+- Added signed `I8` storage, bit-preserving array operations and conversion to `F32` for mixed matrix products.
+- Added array lowerings for `clamp`, `sign`, `abs`, `pow`, `exp_m1`, square roots, logarithms, rounding, trigonometric,
+  hyperbolic, logistic and error functions, shifts, leading zero counts, slices and concatenations. Division and
+  remainder accept signed, unsigned and floating-point elements with any divisor.
+- Added `GpuOperation::WarpMma` for warp products with an initial `F32` accumulator and host interpretation of GPU
+  operations, including tensor memory products.
+- Added `Compiler::interpret` to check admission before host replay. It rejects unchecked native code, unsafe register
+  redistribution and collective orders that skip verification.
+- Added `MosaicGpuCustomCallAdapter::bind_peers` for kernels on a pair of devices that read and write each other's
+  buffers directly. Each device runs one block, with the signals, waits and transfers of the protocol before and after
+  the whole kernel body.
 
 ### Changed
 
@@ -66,6 +118,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   type. Multiple warps can now reduce a shared `NVFP4` maximum before encoding a tile.
 - A product pipeline can now use TMA to load strided `BF16` and `F16` windows directly for either orientation of a
   right-hand side input.
+- Array operations, complete writes, tile stores and loads of other accumulators can now synchronize the block between
+  the commit and the wait of a tensor memory operation. A kernel can store one result while the next product runs.
 - A `BF16` product pipeline can now divide a wide sum across blocks and keep part of an invariant input in shared
   memory. Two projections feeding the same update can each produce 16 columns.
 - The block-scaled product pipeline can now rescale an exclusive sum by row before adding an `MXFP8` product. Loops with
@@ -73,6 +127,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A warp encoding a 64-element `NVFP4` row with its own outer scale now computes each input once and packs two
   consecutive values per lane. For wider `BF16` rows with a multiple of 64 elements and their own outer scale, each
   lane packs a pair after the row maximum is known.
+
+### Fixed
+
+- Local tensor memory accelerator (TMA) copies on Hopper and GB10 no longer request a block group that requires tensor
+  memory matrix instructions. LLVM can now select the ordinary copy instruction on both targets.
 
 ## [0.0.1] - 2026-12-21
 

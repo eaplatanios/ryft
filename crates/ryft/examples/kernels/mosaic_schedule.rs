@@ -24,7 +24,7 @@ fn stage_tiles(kernel: &VerifiedKernel<'_>) -> Result<Schedule, GpuError> {
 }
 
 /// Adds three adjacent pairs. The middle two tiles each contribute twice.
-#[kernel(schedule = stage_tiles -> Result<Schedule, Box<dyn Error>>)]
+#[kernel]
 fn sum(#[input(data_type = F32, rank = 1)] source: &Array, #[output(data_type = F32, shape = [4])] output: &mut Array) {
     let tiles = source.tiles([4]).pad(0.0);
     let mut total = zeros::<f32>([4]);
@@ -38,9 +38,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let input = Array::vector((1..=16).map(|value| value as f32).collect::<Vec<_>>())?;
     assert_eq!(sum(&input)?.elements::<f32>()?, [42.0, 48.0, 54.0, 60.0]);
 
-    // `sum::scheduled` builds the definition and runs `stage_tiles` on it once. Direct callers can also pass a verified
+    // `scheduled` verifies the definition and runs `stage_tiles` on it once. Direct callers can also pass a verified
     // definition to `stage_tiles`. Neither path changes the portable kernel that computed the sum above.
-    let (definition, selection) = sum::scheduled(&input.r#type())?;
+    let (definition, selection) = sum::definition(&input.r#type())?.scheduled(stage_tiles)?;
     let kernel = definition.verify()?;
     let target = Target::new(9, 0)?;
     let options = Options::default().with_loop_schedule(selection);

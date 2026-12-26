@@ -340,7 +340,7 @@ pub struct KernelOperation {
     operation: PortableKernelOperation<KernelExtension>,
 
     /// Protocol of a native peer call, whose remote inputs hold their local sources until the runtime maps them.
-    peers: Option<Arc<PeerCall>>,
+    peers: Option<Arc<PeerKernelCall>>,
 }
 
 impl KernelOperation {
@@ -1018,8 +1018,35 @@ impl KernelCall for XlaArray {
 ///
 /// Use [`KernelCallContext::call_kernel`] for an ordinary call. Kernel calls have no implicit derivative. To
 /// differentiate a call, supply explicit derivative programs, a registered rule source, or a pure fallback program.
+///
+/// # Peer Kernels
+///
+/// A [`PeerKernel`] can be staged in three ways. All of them go inside a [`shard_map`](ryft_core::shard_map()) over
+/// a checked manual mesh axis, take the local inputs of one device and return its outputs in the same order. They
+/// differ in which exchanges they perform and in who performs them.
+///
+///   - [`Self::stage_peer_kernel`] performs only the exchanges that the kernel's [bindings](PeerBinding) declare.
+///     XLA collectives supply the remote inputs before the local call and deliver peer and multicast outputs after
+///     it. Use it for a kernel that needs no explicit [steps](ryft_kernels::PeerStep).
+///   - [`Self::stage_peer_protocol`] takes the [`PeerProtocol`] that [`PeerKernel::verify_protocol`] returns for such
+///     steps. It first stages the protocol's kernel exactly as [`Self::stage_peer_kernel`] does and then adds the
+///     protocol's [transfers](PeerProtocol::transfers) between windows of the outputs as further XLA collectives. The
+///     axis comes from the protocol's mesh. A protocol without transfers stages the same program as the first method.
+///   - [`PeerKernelBinding::stage`] runs the same verified protocol inside the native kernel instead of through XLA
+///     collectives. Only this form can serve a kernel with [exchange points](PeerKernel::exchange_points), because
+///     a collective cannot run in the middle of a body.
+///
+/// ```text
+///   stage_peer_kernel      collectives for remote inputs ─► local call ─► collectives for peer outputs
+///   stage_peer_protocol    collectives for remote inputs ─► local call ─► collectives for peer outputs ─► transfers
+///   PeerKernelBinding      one native call that signals, waits and transfers between the ranks itself
+/// ```
 pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operation = Operation> {
-    /// Stages a [`PeerKernel`] inside a [`shard_map`](ryft_core::shard_map()) over the checked manual mesh axis `axis`.
+    /// Stages a [`PeerKernel`] inside a [`shard_map`](ryft_core::shard_map()) over the checked manual mesh axis `axis`,
+    /// performing only the exchanges that its [bindings](PeerBinding) declare. For a kernel with explicit
+    /// [steps](ryft_kernels::PeerStep), use [`Self::stage_peer_protocol`] instead, which calls this function and then
+    /// adds the transfers.
+    ///
     /// Each device supplies its local `inputs` in [`PeerKernel::local_inputs`] order. Its rank is its coordinate on
     /// `axis`. The outputs follow [`PeerKernel::interpret`] order, including the complete gathered input before the
     /// declared outputs when present. Gathered inputs and multicast outputs are invariant on `axis`.
@@ -1074,7 +1101,15 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
                 CollectiveOptions::tiled(),
                 ParallelAllGatherOutputVariance::Invariant,
             )?;
-            restore_peer_layout(gathered, value)
+
+            // The gather clears the layout because it changes the shape. Restore the explicit row-major layout of
+            // the input, keeping the new extent and manual variation.
+            if let Some(layout) = <&ArrayType>::try_from(value.r#type().as_ref())?.layout() {
+                let output = <&ArrayType>::try_from(gathered.r#type().as_ref())?.clone().with_layout(layout.clone());
+                gathered.cast(Type::Array(output), &[])
+            } else {
+                Ok(gathered)
+            }
         }
 
         // A collective can only run before or after the call. This check also covers [`Self::stage_peer_protocol`].
@@ -1162,9 +1197,11 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
         Ok(outputs)
     }
 
-    /// Stages a verified [`PeerProtocol`] in a [`shard_map`](ryft_core::shard_map()) over its manual mesh axis. Each
-    /// device runs the local body once. XLA then transfers windows of the resulting arrays in the order established by
-    /// [`PeerKernel::verify_protocol`]. The next call can consume these outputs as ordinary inputs.
+    /// Stages a verified [`PeerProtocol`] in a [`shard_map`](ryft_core::shard_map()) over its manual mesh axis. This
+    /// stages the protocol's kernel with [`Self::stage_peer_kernel`], so each device runs the local body once and the
+    /// exchanges of its [bindings](PeerBinding) happen as usual. XLA then transfers windows of the resulting arrays in
+    /// the order established by [`PeerKernel::verify_protocol`]. The next call can consume these outputs as ordinary
+    /// inputs.
     ///
     /// The mesh supplies logical rank order. Use the protocol's [mesh](PeerProtocol::mesh) for compilation to select
     /// the same physical devices. Every participant enters the same collectives. XLA owns the buffers through their
@@ -1245,7 +1282,16 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
                 updated
             };
 
-            outputs[destination.slot()] = restore_peer_layout(updated.into_value(), output.value())?;
+            // Updating the flattened window cleared the layout. Restore the explicit row-major layout of the output,
+            // keeping the manual variation of the update.
+            let updated = updated.into_value();
+            outputs[destination.slot()] = match output.r#type().layout() {
+                Some(layout) => {
+                    let r#type = <&ArrayType>::try_from(updated.r#type().as_ref())?.clone().with_layout(layout.clone());
+                    updated.cast(Type::Array(r#type), &[])?
+                }
+                None => updated,
+            };
         }
 
         Ok(outputs)
@@ -1471,23 +1517,6 @@ pub trait KernelStagingContext: Context<Type = Type, Constant = Constant, Operat
 
 impl<C: Context<Type = Type, Constant = Constant, Operation = Operation>> KernelStagingContext for C {}
 
-/// Restores an explicit row-major layout after gathering or updating a flat window. Shape changes clear layout
-/// metadata. Keep the new extent and manual variation when restoring the original layout.
-fn restore_peer_layout<C: StagingContext<Type = Type>>(
-    value: Tracer<C>,
-    original: &Tracer<C>,
-) -> Result<Tracer<C>, ProgramError>
-where
-    Tracer<C>: Cast<Type>,
-{
-    if let Some(layout) = <&ArrayType>::try_from(original.r#type().as_ref())?.layout() {
-        let output = <&ArrayType>::try_from(value.r#type().as_ref())?.clone().with_layout(layout.clone());
-        value.cast(Type::Array(output), &[])
-    } else {
-        Ok(value)
-    }
-}
-
 /// A native compiler binding paired with a verified communication protocol. Use the backend's constructor to obtain
 /// one, pass [its compiler](Self::binding) to the compilation options, and [stage](Self::stage) inside a single checked
 /// manual [`shard_map`](ryft_core::shard_map()). All ranks must enter the same call.
@@ -1557,7 +1586,7 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
             });
         }
 
-        binding.peers = Some(Arc::new(PeerCall {
+        binding.peers = Some(Arc::new(PeerKernelCall {
             mesh: mesh.clone(),
             definition: kernel.definition().semantic_key()?,
             configuration: binding.configuration.clone(),
@@ -1622,7 +1651,7 @@ impl<Extension: PortableKernelExtension + Into<KernelExtension>> PeerKernelBindi
 
 /// Immutable evidence shared by the call and its compiler. The compiler configuration identifies the protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PeerCall {
+struct PeerKernelCall {
     /// Devices in rank order.
     mesh: DeviceMesh,
 
@@ -1636,7 +1665,7 @@ struct PeerCall {
     counters: u32,
 }
 
-impl PeerCall {
+impl PeerKernelCall {
     /// Checks that this call is the only caller of `body` in one top-level checked manual shard map on the original
     /// mesh. A conditional or loop inside the manual region could make one rank miss the rendezvous. Require a single
     /// caller directly in the entry region and check the actual mesh again after all program transformations.
@@ -2008,7 +2037,7 @@ pub struct KernelCompilerBinding {
     compile: Arc<CompileKernel>,
 
     /// Present only for a native peer call staged through the matching protocol.
-    peers: Option<Arc<PeerCall>>,
+    peers: Option<Arc<PeerKernelCall>>,
 
     /// Present only when individual kernels have their own bindings.
     assignments: Option<Arc<KernelAssignments>>,
