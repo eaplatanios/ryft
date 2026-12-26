@@ -287,16 +287,43 @@ enum Layout {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
+    #[cfg(feature = "xla")]
+    use std::path::PathBuf;
+
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayType, Context, ConvertElementType};
-    use ryft_kernels::{
-        Grid, KernelCallOperation, KernelCompiler, KernelParameter, KernelParameterAccess, KernelSchedule,
+    use ryft_core::{
+        Add, ArraySliceAxis, ArrayType, Broadcast, Compare, Context, ConvertElementType, DimensionToScalar, Mul,
+        ReferenceView, Select,
     };
+    use ryft_kernels::MappingExpression::{Constant, GridCoordinate};
+    use ryft_kernels::{
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition, KernelParameter,
+        KernelParameterAccess, KernelSchedule, ParameterWindow, VerifiedKernel,
+    };
+    use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
+    use ryft_mlir::{
+        Context as MlirContext, Operation, OperationRef, OperationResultRef, Type, Value, ValueRef,
+        VectorTypeDimension, VectorTypeRef, WalkOrder, WalkResult,
+    };
+
+    #[cfg(feature = "xla")]
+    use ryft_core::{CompilationTracer, MeshAxis, MeshAxisType, StagedFunction};
+    #[cfg(feature = "xla")]
+    use ryft_kernels::KernelCallContext;
+    #[cfg(feature = "xla")]
+    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_plugin};
+    #[cfg(feature = "xla")]
+    use ryft_xla::{Array as XlaArray, CompilationOptions, KernelCompilerBinding, Session, Value as XlaValue};
 
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::wgmma_accumulate_definition;
     use crate::kernels::gpu::{Compiler, ExplicitKernel, Options, Target};
+
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
 
@@ -310,6 +337,644 @@ mod tests {
             .collect::<Vec<_>>();
         parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
         KernelCallOperation::new(Grid::empty(), parameters).unwrap()
+    }
+
+    // Ports of the Blackwell matrix product examples of Pallas at JAX revision
+    // `532b404d77afa5b5748d1d100b61af2b43439488`.
+    //
+    // | Pallas source                                           | Kernel            | Tests                           |
+    // | ------------------------------------------------------- | ----------------- | ------------------------------- |
+    // | `ops/gpu/blackwell_matmul_mgpu.py`                      | `matmul`          | `test_blackwell_matmul`         |
+    // | `ops/gpu/blackwell_ragged_dot_mgpu.py`                  | `ragged_dot`      | `test_blackwell_ragged_dot`     |
+    // | `mgpu_examples_test.py`, `matmul0` to `4` and `matmul6` | `matmul`          | `test_tutorial_matmul*`         |
+    // | `mgpu_examples_test.py`, `matmul5`                      | `buffered_matmul` | `test_tutorial_matmul_buffered` |
+    //
+    // Every program computes one output tile, except in `buffered_matmul`. Each contraction step copies one slice of
+    // both inputs to shared memory and adds their product to an accumulator in tensor memory. After the last step, the
+    // program stores the accumulator. With two blocks in a cluster, each block copies half of both slices and stores
+    // half of the tile. The first block issues the products for both.
+    //
+    // ```text
+    //  global memory         shared memory        tensor memory         global memory
+    // ┌──────────────┐ copy ┌──────────────┐
+    // │ rows of A    ├─────►│ slice of A   ├─┐
+    // └──────────────┘      └──────────────┘ │  ┌─────────────┐ store ┌─────────────┐
+    //                                product ├─►│ accumulator ├──────►│ output tile │
+    // ┌──────────────┐ copy ┌──────────────┐ │  └─────────────┘       └─────────────┘
+    // │ columns of B ├─────►│ slice of B   ├─┘
+    // └──────────────┘      └──────────────┘
+    // ```
+    //
+    // Pallas writes a different kernel for each assignment of tiles to blocks. Here the kernel fixes only the order of
+    // the tiles, and the compiler configuration selects the assignment. In `matmul5`, one warpgroup stores a tile while
+    // another one computes the next tile. All threads of a Ryft block follow the same program order instead, so the
+    // store overlaps only the first product of the next tile.
+
+    /// Order in which consecutive programs visit the output tiles.
+    #[derive(Clone, Copy)]
+    enum Order {
+        /// Uses one grid axis per output axis and follows the order in which the hardware launches blocks.
+        Grid,
+
+        /// Follows [`KernelContextExtension::snake_tile_indices`] along a single grid axis, in strips of `width` tiles
+        /// of the minor axis.
+        Snake { minor_axis: usize, width: usize },
+    }
+
+    impl Order {
+        /// Returns the grid that covers an output of `shape` tiles and the output window of each program.
+        fn output(self, shape: [usize; 2], tile: [usize; 2]) -> (Grid, ParameterWindow) {
+            let (axes, indices) = match self {
+                Self::Grid => (shape.map(GridAxis::parallel).to_vec(), vec![GridCoordinate(0), GridCoordinate(1)]),
+                Self::Snake { minor_axis, width } => {
+                    let [minor, major] = [shape[minor_axis], shape[1 - minor_axis]];
+                    let strip = GridCoordinate(0) / Constant(major * width);
+                    let offset = GridCoordinate(0) % Constant(major * width);
+                    let start = strip.clone() * Constant(width);
+                    let extent = Constant(minor).saturating_sub(start.clone()).min(Constant(width)).max(Constant(1));
+
+                    // The bounds of these expressions must prove that every window lies in the output. The two minima
+                    // never change a value. At most one direction is non-zero, and a maximum has a tighter bound than a
+                    // sum.
+                    let forward = (offset.clone() / extent.clone()).min(Constant(major - 1));
+                    let backward = Constant(major - 1).saturating_sub(forward.clone());
+                    let odd = strip % Constant(2);
+                    let major_index = (forward * (Constant(1) - odd.clone())).max(backward * odd);
+                    let minor_index = (start + offset % extent).min(Constant(minor - 1));
+
+                    let mut indices = vec![major_index];
+                    indices.insert(minor_axis, minor_index);
+                    (vec![GridAxis::parallel(minor * major)], indices)
+                }
+            };
+
+            let window = ParameterWindow::BlockIndices {
+                block_shape: tile.to_vec(),
+                boundary: BoundaryPolicy::InBounds,
+                indices,
+            };
+            (Grid::new(axes).unwrap(), window)
+        }
+
+        /// Stages the row and column of the output tile that [`output`](Self::output) assigns to the calling program.
+        fn indices<C>(self, coordinates: &[Tracer<C>], shape: [usize; 2]) -> Result<[Tracer<C>; 2], ProgramError>
+        where
+            C: NamedAxes
+                + StagingContext<
+                    Type = ArrayIrType,
+                    Constant = ArrayIrValue<Array>,
+                    Operation = KernelOperation<GpuOperation>,
+                >,
+        {
+            match self {
+                Self::Grid => {
+                    let index = |axis: usize| coordinates[axis].to_scalar()?.convert_element_type(DataType::U32);
+                    Ok([index(0)?, index(1)?])
+                }
+                Self::Snake { minor_axis, width } => {
+                    coordinates[0].context().snake_tile_indices(&coordinates[0], shape, minor_axis, width)
+                }
+            }
+        }
+    }
+
+    /// Assignment of the programs to blocks.
+    #[derive(Clone, Copy)]
+    enum Traversal {
+        /// Launches one block or cluster per program.
+        Static,
+
+        /// Also lets a running block or cluster take over programs whose launch is still pending.
+        Dynamic,
+
+        /// Launches the given number of blocks or clusters, which divide the programs evenly in advance.
+        Resident(usize),
+    }
+
+    /// Describes a read-only parameter that every program can access as a whole.
+    fn input(data_type: DataType, shape: Vec<usize>) -> (ArrayType, KernelParameterAccess, ParameterWindow) {
+        (ArrayType::new_static(data_type, shape), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)
+    }
+
+    /// Stages one tensor memory operation.
+    fn tmem<C>(context: &C, operation: TmemOperation, inputs: &[Tracer<C>]) -> Result<Vec<Tracer<C>>, ProgramError>
+    where
+        C: StagingContext<
+                Type = ArrayIrType,
+                Constant = ArrayIrValue<Array>,
+                Operation = KernelOperation<GpuOperation>,
+            >,
+    {
+        context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation)), vec![], inputs)
+    }
+
+    /// Multiplies two tiles and waits until the accumulator holds the result.
+    fn multiply<C>(
+        left: &MatrixRef<'_, C>,
+        right: &MatrixRef<'_, C>,
+        accumulator: &Tracer<C>,
+        accumulate: bool,
+    ) -> Result<(), ProgramError>
+    where
+        C: NamedAxes
+            + StagingContext<
+                Type = ArrayIrType,
+                Constant = ArrayIrValue<Array>,
+                Operation = KernelOperation<GpuOperation>,
+            >,
+    {
+        let token = [TmemOperation::Mma { accumulate }.issue(left, right, None, None, accumulator)?];
+        tmem(accumulator.context(), TmemOperation::Commit, &token)?;
+        tmem(accumulator.context(), TmemOperation::Wait, &token)?;
+        Ok(())
+    }
+
+    /// Multiplies an `[m, k]` matrix by a `[k, n]` matrix.
+    ///
+    /// # Parameters
+    ///
+    ///   - `data_type`: Element type of both inputs and the output, either `F16` or `BF16`. Sums use `F32`.
+    ///   - `shape`: Extents `[m, n, k]`, which must be multiples of the extents of `tile`.
+    ///   - `tile`: Rows and columns of an output tile and the number of contraction elements per step. Use 128 rows per
+    ///     block of the cluster.
+    ///   - `order`: Order in which consecutive programs visit the output tiles.
+    fn matmul(
+        data_type: DataType,
+        [m, n, k]: [usize; 3],
+        [rows, columns, depth]: [usize; 3],
+        order: Order,
+    ) -> KernelDefinition<GpuOperation> {
+        let tiles = [m / rows, n / columns];
+        let (grid, window) = order.output(tiles, [rows, columns]);
+        let parameters = vec![
+            input(data_type, vec![m, k]),
+            input(data_type, vec![k, n]),
+            (ArrayType::new_static(data_type, [m, n]), KernelParameterAccess::WriteOnly, window),
+        ];
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+
+        KernelDefinition::trace(call, |(references, coordinates)| {
+            let [left, right, output] = references.as_slice() else { unreachable!() };
+            let context = left.context();
+            let [row, column] = order.indices(&coordinates, tiles)?;
+            let allocation =
+                TmemOperation::Allocate { rows: rows as u16, columns: columns as u16, data_type: DataType::F32 };
+            let accumulator = tmem(context, allocation, &[])?.remove(0);
+
+            // The first product replaces the contents of the accumulator, so nothing has to clear it.
+            let step = context.scalar::<i64>(0)?;
+            let left_tile = MatrixRef::tile(left, [rows, depth], [&row, &step])?;
+            let right_tile = MatrixRef::tile(right, [depth, columns], [&step, &column])?;
+            multiply(&left_tile, &right_tile, &accumulator, false)?;
+
+            let state = vec![accumulator, left.clone(), right.clone(), row, column];
+            let state = context.for_loop(1..k / depth, None, state, |step, state| {
+                let [accumulator, left, right, row, column] = state.as_slice() else { unreachable!() };
+                let left_tile = MatrixRef::tile(left, [rows, depth], [row, &step])?;
+                let right_tile = MatrixRef::tile(right, [depth, columns], [&step, column])?;
+                multiply(&left_tile, &right_tile, accumulator, true)?;
+                Ok(state)
+            })?;
+
+            output.write(&MatrixRef::tmem(&state[0])?.load()?.convert_element_type(data_type)?)?;
+            tmem(context, TmemOperation::Release, &state[..1])?;
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Multiplies an `[m, k]` matrix by a `[k, n]` matrix of `F16` elements using two accumulators.
+    ///
+    /// One program computes a whole row of output tiles from left to right and alternates between the accumulators. It
+    /// loads and stores each finished tile while the first product of the next tile runs in the other accumulator.
+    /// Pallas instead computes one tile per iteration of a persistent loop and uses a separate barrier to signal that a
+    /// store has finished. Here the block barriers order the store before the accumulator is reused.
+    ///
+    /// # Parameters
+    ///
+    ///   - `shape`: Extents `[m, n, k]`, which must be multiples of the extents of `tile`.
+    ///   - `tile`: Rows and columns of an output tile and the number of contraction elements per step.
+    fn buffered_matmul([m, n, k]: [usize; 3], [rows, columns, depth]: [usize; 3]) -> KernelDefinition<GpuOperation> {
+        let (grid, window) = Order::Grid.output([m / rows, 1], [rows, n]);
+        let parameters = vec![
+            input(DataType::F16, vec![m, k]),
+            input(DataType::F16, vec![k, n]),
+            (ArrayType::new_static(DataType::F16, [m, n]), KernelParameterAccess::WriteOnly, window),
+        ];
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+
+        KernelDefinition::trace(call, |(references, coordinates)| {
+            let [left, right, output] = references.as_slice() else { unreachable!() };
+            let context = left.context();
+            let [row, _] = Order::Grid.indices(&coordinates, [m / rows, 1])?;
+            let step = context.scalar::<i64>(0)?;
+            let allocation =
+                TmemOperation::Allocate { rows: rows as u16, columns: columns as u16, data_type: DataType::F32 };
+            let accumulators = [tmem(context, allocation, &[])?.remove(0), tmem(context, allocation, &[])?.remove(0)];
+            let store = |tile: usize| {
+                let result = MatrixRef::tmem(&accumulators[tile % 2])?.load()?.convert_element_type(DataType::F16)?;
+                let window = [ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(tile * columns, columns, 1)];
+                ReferenceView::new(output.clone())?.slice(&window)?.write(&result)
+            };
+
+            for tile in 0..n / columns {
+                let accumulator = &accumulators[tile % 2];
+                let column = context.scalar::<u32>(tile)?;
+                let left_tile = MatrixRef::tile(left, [rows, depth], [&row, &step])?;
+                let right_tile = MatrixRef::tile(right, [depth, columns], [&step, &column])?;
+                let product = TmemOperation::Mma { accumulate: false };
+                let token = [product.issue(&left_tile, &right_tile, None, None, accumulator)?];
+                tmem(context, TmemOperation::Commit, &token)?;
+                if tile > 0 {
+                    store(tile - 1)?;
+                }
+                tmem(context, TmemOperation::Wait, &token)?;
+
+                let state = vec![accumulator.clone(), left.clone(), right.clone(), row.clone(), column];
+                context.for_loop(1..k / depth, None, state, |step, state| {
+                    let [accumulator, left, right, row, column] = state.as_slice() else { unreachable!() };
+                    let left_tile = MatrixRef::tile(left, [rows, depth], [row, &step])?;
+                    let right_tile = MatrixRef::tile(right, [depth, columns], [&step, column])?;
+                    multiply(&left_tile, &right_tile, accumulator, true)?;
+                    Ok(state)
+                })?;
+            }
+
+            store(n / columns - 1)?;
+            for accumulator in accumulators {
+                tmem(context, TmemOperation::Release, &[accumulator])?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Configurations of [`buffered_matmul`], as the blocks in a cluster, the columns and contraction elements of a
+    /// tile and the tiles per program. A third tile reuses the accumulator of the first one. The cluster uses smaller
+    /// tiles because the kernel unrolls the loop over the tiles, and two tiles of 64 columns would exceed the shared
+    /// memory of its blocks.
+    const BUFFERED_CASES: [(usize, usize, usize); 2] = [(1, 64, 3), (2, 32, 2)];
+
+    /// Stages the number of rows in one group of [`ragged_dot`].
+    fn group_size<C>(sizes: &Tracer<C>, group: &Tracer<C>) -> Result<Tracer<C>, ProgramError>
+    where
+        C: NamedAxes
+            + StagingContext<
+                Type = ArrayIrType,
+                Constant = ArrayIrValue<Array>,
+                Operation = KernelOperation<GpuOperation>,
+            >,
+    {
+        sizes.context().tile_load(sizes, [1], std::slice::from_ref(group), None::<i32>)?.reshape([])
+    }
+
+    /// Stages the product of a tile's rows with the right matrix of one group of [`ragged_dot`]. The result must have
+    /// one use, which then stores it directly from tensor memory.
+    ///
+    /// # Parameters
+    ///
+    ///   - `group`: Index of the group.
+    ///   - `inputs`: Accumulator, left matrix, right matrices, tile row and tile column.
+    ///   - `steps`: Number of steps along the contraction.
+    ///   - `tile`: Rows and columns of an output tile and the number of contraction elements per step.
+    fn group_product<C>(
+        group: &Tracer<C>,
+        inputs: &[Tracer<C>],
+        steps: usize,
+        [rows, columns, depth]: [usize; 3],
+    ) -> Result<Tracer<C>, ProgramError>
+    where
+        C: NamedAxes
+            + StagingContext<
+                Type = ArrayIrType,
+                Constant = ArrayIrValue<Array>,
+                Operation = KernelOperation<GpuOperation>,
+            >,
+    {
+        let [accumulator, left, right, row, column] = inputs else { unreachable!() };
+        let context = group.context();
+        let step = context.scalar::<i64>(0)?;
+        let base = group.convert_element_type(DataType::I64)?.mul(&context.scalar::<i64>(steps)?)?;
+        let left_tile = MatrixRef::tile(left, [rows, depth], [row, &step])?;
+        let right_tile = MatrixRef::tile(right, [depth, columns], [&base, column])?;
+        multiply(&left_tile, &right_tile, accumulator, false)?;
+
+        let state = [inputs, &[base]].concat();
+        let state = context.for_loop(1..steps, None, state, |step, state| {
+            let [accumulator, left, right, row, column, base] = state.as_slice() else { unreachable!() };
+            let left_tile = MatrixRef::tile(left, [rows, depth], [row, &step])?;
+            let right_tile = MatrixRef::tile(right, [depth, columns], [&base.add(&step)?, column])?;
+            multiply(&left_tile, &right_tile, accumulator, true)?;
+            Ok(state)
+        })?;
+
+        MatrixRef::tmem(&state[0])?.load()?.convert_element_type(DataType::F16)
+    }
+
+    /// Multiplies consecutive groups of rows of an `[m, k]` matrix by different `[k, n]` matrices of `F16` elements.
+    ///
+    /// The parameters are the left matrix, the right matrices concatenated along their rows, the `I32` number of rows
+    /// in each group and the output. The sizes must add up to `m`. A program computes its whole tile once for every
+    /// group that reaches it. The product of the first one initializes the tile. The product of each later group
+    /// replaces all rows from the first row of the group onward, so every row ends with the product of its own group.
+    /// Both stores read tensor memory directly, so the tile needs no shared memory.
+    ///
+    /// # Parameters
+    ///
+    ///   - `shape`: Extents `[m, n, k]` and the number of groups. The extents must be multiples of the extents of
+    ///     `tile`.
+    ///   - `tile`: Rows and columns of an output tile and the number of contraction elements per step. Use 128 rows per
+    ///     block of the cluster.
+    ///   - `order`: Order in which consecutive programs visit the output tiles.
+    fn ragged_dot(
+        [m, n, k, groups]: [usize; 4],
+        [rows, columns, depth]: [usize; 3],
+        order: Order,
+    ) -> KernelDefinition<GpuOperation> {
+        let tiles = [m / rows, n / columns];
+        let (grid, window) = order.output(tiles, [rows, columns]);
+        let parameters = vec![
+            input(DataType::F16, vec![m, k]),
+            input(DataType::F16, vec![groups * k, n]),
+            input(DataType::I32, vec![groups]),
+            (ArrayType::new_static(DataType::F16, [m, n]), KernelParameterAccess::WriteOnly, window),
+        ];
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+
+        KernelDefinition::trace(call, |(references, coordinates)| {
+            let [left, right, sizes, output] = references.as_slice() else { unreachable!() };
+            let context = left.context();
+            let [row, column] = order.indices(&coordinates, tiles)?;
+            let first_row = row.convert_element_type(DataType::I32)?.mul(&context.scalar::<i32>(rows)?)?;
+            let end_row = first_row.add(&context.scalar::<i32>(rows)?)?;
+
+            // Skip the groups that end before the tile. The last group needs no test because it ends with the matrix.
+            let mut start = context.scalar::<i32>(0)?;
+            let mut group = start.clone();
+            let mut end = start.clone();
+            for index in 0..groups - 1 {
+                let index = context.scalar::<i32>(index)?;
+                end = end.add(&group_size(sizes, &index)?)?;
+                let skip = end.less_than_or_equal(&first_row)?;
+                start = skip.select(&end, &start)?;
+                group = skip.select(&index.add(&context.scalar::<i32>(1)?)?, &group)?;
+            }
+
+            let allocation =
+                TmemOperation::Allocate { rows: rows as u16, columns: columns as u16, data_type: DataType::F32 };
+            let accumulator = tmem(context, allocation, &[])?.remove(0);
+            let inputs = [&accumulator, left, right, &row, &column].map(Clone::clone);
+            output.write(&group_product(&group, &inputs, k / depth, [rows, columns, depth])?)?;
+
+            let end = start.add(&group_size(sizes, &group)?)?;
+            let mut state = vec![end, group, end_row, first_row, sizes.clone(), output.clone()];
+            state.extend(inputs);
+            let state = context.while_loop(
+                groups,
+                None,
+                state,
+                |_, state| state[0].less_than(&state[2]),
+                |context, mut state| {
+                    let [start, group, _, first_row, sizes, output, inputs @ ..] = state.as_slice() else {
+                        unreachable!()
+                    };
+                    let group = group.add(&context.scalar::<i32>(1)?)?;
+                    let mask = context.iota::<i32>([rows, 1], 0)?.add(first_row)?.greater_than_or_equal(start)?;
+                    let mask = mask.broadcast_to([rows, columns])?;
+                    let product = group_product(&group, inputs, k / depth, [rows, columns, depth])?;
+                    context.masked_store(output, &product, &mask)?;
+                    let end = start.add(&group_size(sizes, &group)?)?;
+                    state.splice(..2, [end, group]);
+                    Ok(state)
+                },
+            )?;
+
+            tmem(context, TmemOperation::Release, &state[6..7])?;
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Returns a Blackwell target with room for the shared memory of every example.
+    fn target(blocks: usize, threads: u32) -> Target {
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(threads).unwrap();
+        let target = target.with_blocks_per_cluster(blocks as u32).unwrap();
+        target.with_maximum_shared_memory_bytes(227 * 1024).unwrap()
+    }
+
+    /// Returns the compiler configuration that copies the input tiles with TMA and assigns the programs as requested.
+    fn schedule(kernel: &VerifiedKernel<'_, GpuOperation>, traversal: Traversal) -> (Options, KernelSchedule) {
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::new();
+        match traversal {
+            Traversal::Static => (options, schedule),
+            Traversal::Dynamic => {
+                let dynamic = Schedule::ordinary(&LoopWork::new(kernel).unwrap()).with_dynamic_grid().unwrap();
+                (options.with_loop_schedule(dynamic), schedule)
+            }
+            Traversal::Resident(count) => {
+                (options, schedule.with_persistent_workers(NonZeroUsize::new(count).unwrap()))
+            }
+        }
+    }
+
+    /// Asynchronous operation or wait, with the thread that performs it and the number of blocks of the cluster that
+    /// do.
+    type Event = (&'static str, i64, usize);
+
+    /// Structure of the generated launch.
+    #[derive(Debug, PartialEq)]
+    struct Launch {
+        /// Number of launched blocks.
+        blocks: i64,
+
+        /// Number of blocks per cluster.
+        blocks_per_cluster: i64,
+
+        /// Whether running blocks request further programs from the hardware.
+        dynamic: bool,
+
+        /// Number of 32-column strips that each thread loads from tensor memory.
+        loads: usize,
+
+        /// Number of these strips that each thread loads between the commit of a product and its wait.
+        overlapping_loads: usize,
+
+        /// Number of slabs of 64 columns that each block writes to global memory with TMA.
+        slabs: usize,
+
+        /// Events in program order, split at loop boundaries, with the number of loops around each part.
+        events: Vec<(usize, Vec<Event>)>,
+    }
+
+    impl Launch {
+        /// Compiles the kernel and inspects the module.
+        fn new(definition: &KernelDefinition<GpuOperation>, target: &Target, traversal: Traversal) -> Self {
+            let kernel = definition.verify().unwrap();
+            let (options, schedule) = schedule(&kernel, traversal);
+            let context = MlirContext::new();
+            let module = Compiler.module(&context, &kernel, target, &options, &schedule).unwrap();
+            let mut launch = Self {
+                blocks: 0,
+                blocks_per_cluster: 1,
+                dynamic: false,
+                loads: 0,
+                overlapping_loads: 0,
+                slabs: 0,
+                events: vec![],
+            };
+
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                let kind = match operation.name().as_str().unwrap() {
+                    "nvvm.cp.async.bulk.tensor.shared.cluster.global" => "copy",
+                    "llvm.call_intrinsic"
+                        if operation.string_attribute("intrin").unwrap().string().as_str()
+                            == Ok("llvm.nvvm.tcgen05.mma.shared") =>
+                    {
+                        "product"
+                    }
+                    "nvvm.tcgen05.commit" => "commit",
+                    "nvvm.mbarrier.try_wait.parity" => "wait",
+                    name => {
+                        launch.dynamic |= name == "nvvm.clusterlaunchcontrol.try.cancel";
+                        launch.slabs += usize::from(name == "nvvm.cp.async.bulk.tensor.global.shared.cta");
+                        if name == "nvvm.tcgen05.ld" {
+                            let words = operation.result(0).unwrap().r#type().unwrap().cast::<VectorTypeRef>().unwrap();
+                            let VectorTypeDimension::Fixed(columns) = words.dimension(0).unwrap() else {
+                                unreachable!()
+                            };
+                            let last = launch.events.last().and_then(|(_, events)| events.last());
+                            launch.loads += columns / 32;
+                            if last.is_some_and(|(kind, ..)| *kind == "commit") {
+                                launch.overlapping_loads += columns / 32;
+                            }
+                        }
+                        if name == "gpu.launch" {
+                            launch.blocks = constant(operation.operand_value(1).unwrap());
+                            if target.blocks_per_cluster() > 1 {
+                                launch.blocks_per_cluster = constant(operation.operand_value(7).unwrap());
+                            }
+                        }
+                        return WalkResult::Advance;
+                    }
+                };
+
+                // Every thread waits for the response to a dynamic request, so that wait has no guard.
+                let guard = operation.parent_operation().unwrap().unwrap();
+                if guard.name().as_str() != Ok("scf.if") {
+                    return WalkResult::Advance;
+                }
+
+                // Threads compare their index with a constant. Another comparison selects the first block of a cluster.
+                let mut comparison = producer(guard.operand_value(0).unwrap());
+                let first_block = comparison.name().as_str() == Ok("arith.andi");
+                if first_block {
+                    comparison = producer(comparison.operand_value(0).unwrap());
+                }
+
+                let limit = constant(comparison.operand_value(1).unwrap());
+                let predicate = comparison.integer_attribute("predicate").unwrap().signless_value();
+                let thread = if predicate == IntegerComparisonPredicate::Equal as i64 { limit } else { limit - 1 };
+                let blocks = if first_block { 1 } else { target.blocks_per_cluster() as usize };
+
+                let mut loops = 0;
+                let mut parent = guard.parent_operation().unwrap();
+                while let Some(operation) = parent {
+                    loops += usize::from(matches!(operation.name().as_str(), Ok("scf.for" | "scf.while")));
+                    parent = operation.parent_operation().unwrap();
+                }
+
+                if launch.events.last().is_none_or(|(depth, _)| *depth != loops) {
+                    launch.events.push((loops, vec![]));
+                }
+                launch.events.last_mut().unwrap().1.push((kind, thread, blocks));
+                WalkResult::Advance
+            });
+            launch
+        }
+    }
+
+    /// Returns the operation that defines `value`.
+    fn producer<'o, 'c, 't>(value: ValueRef<'o, 'c, 't>) -> OperationRef<'o, 'c, 't> {
+        value.cast::<OperationResultRef>().unwrap().operation().unwrap()
+    }
+
+    /// Returns the value of an integer constant.
+    fn constant(value: ValueRef<'_, '_, '_>) -> i64 {
+        producer(value).integer_attribute("value").unwrap().signless_value()
+    }
+
+    /// Returns the events of one step along the contraction, where `issuer` is the thread that issues the products. A
+    /// step copies both slices, waits for them, issues four products of 16 contraction elements and waits for their
+    /// sum. Only the first block of a cluster issues products.
+    fn step_events(issuer: i64, blocks: usize) -> Vec<Event> {
+        let mut step = vec![("copy", 0, blocks), ("copy", 0, blocks), ("wait", 0, blocks)];
+        step.extend([("product", issuer, 1); 4]);
+        step.extend([("commit", issuer, 1), ("wait", issuer, blocks)]);
+        step
+    }
+
+    /// Returns the events of [`matmul`], where `loops` counts the loops around its contraction loop.
+    fn matmul_events(loops: usize, issuer: i64, blocks: usize) -> Vec<(usize, Vec<Event>)> {
+        let step = step_events(issuer, blocks);
+        vec![(loops, step.clone()), (loops + 1, step)]
+    }
+
+    /// Returns the events of [`ragged_dot`], where `loops` counts the loops around the product of the first group. The
+    /// contraction loop of that product and the loop over the later groups have the same depth.
+    fn ragged_dot_events(loops: usize, blocks: usize) -> Vec<(usize, Vec<Event>)> {
+        let step = step_events(0, blocks);
+        vec![(loops, step.clone()), (loops + 1, [step.clone(), step.clone()].concat()), (loops + 2, step)]
+    }
+
+    /// Returns `count` pseudorandom elements between -1 and 1. All sums of up to 256 products of them are exact in
+    /// `BF16`.
+    fn elements(count: usize, seed: u32) -> Vec<i32> {
+        (0..count as u32)
+            .map(|index| (((index ^ seed).wrapping_mul(0x9e37_79b1) >> 16) % 3) as i32 - 1)
+            .collect()
+    }
+
+    /// Converts integers to a matrix with the given number of columns.
+    fn matrix(data_type: DataType, columns: usize, elements: &[i32]) -> Array {
+        let elements = elements.iter().map(|&element| element as f32).collect::<Vec<_>>();
+        let matrix = Array::matrix(elements.len() / columns, columns, elements).unwrap();
+        matrix.convert_element_type(data_type).unwrap()
+    }
+
+    /// Interprets a kernel and compares its output with integer sums. `groups` holds the number of rows in each group
+    /// of a ragged product.
+    fn assert_product(
+        definition: &KernelDefinition<GpuOperation>,
+        data_type: DataType,
+        [m, n, k]: [usize; 3],
+        groups: Option<&[i32]>,
+    ) {
+        let sizes = groups.map_or(vec![m as i32], <[i32]>::to_vec);
+        let left = elements(m * k, 1);
+        let right = elements(sizes.len() * k * n, 2);
+
+        let mut expected: Vec<i32> = Vec::with_capacity(m * n);
+        let mut rows = left.chunks(k);
+        for (&size, right) in sizes.iter().zip(right.chunks(k * n)) {
+            for row in rows.by_ref().take(size as usize) {
+                for column in 0..n {
+                    expected.push((0..k).map(|index| row[index] * right[index * n + column]).sum());
+                }
+            }
+        }
+
+        let mut inputs = vec![matrix(data_type, k, &left), matrix(data_type, n, &right)];
+        if groups.is_some() {
+            inputs.push(Array::vector(sizes).unwrap());
+        }
+
+        // Report the row and column of the first wrong element, since a comparison of the matrices would print both.
+        let output = definition.interpret(inputs, 4).unwrap().remove(0);
+        let output = output.convert_element_type(DataType::F32).unwrap().elements::<f32>().unwrap();
+        let mismatch = output.iter().zip(&expected).position(|(&actual, &expected)| actual != expected as f32);
+        assert_eq!(output.len(), expected.len());
+        assert_eq!(mismatch.map(|index| [index / n, index % n]), None);
     }
 
     #[test]
@@ -459,5 +1124,218 @@ mod tests {
         let expected = Array::matrix(64, 16, vec![0.25f32; 64 * 16]).unwrap();
         let inputs = vec![accumulator, left, right];
         assert_eq!(Compiler.interpret(&kernel, &target, &options, &schedule, inputs, 1).unwrap(), vec![expected]);
+    }
+
+    #[test]
+    fn test_blackwell_matmul() {
+        // Blocks and clusters request tiles dynamically and visit them along the columns of a snake traversal.
+        let order = Order::Snake { minor_axis: 1, width: 1 };
+        for (data_type, blocks, columns, k) in [(DataType::F16, 1, 64, 192), (DataType::BF16, 2, 128, 128)] {
+            let tile = [128 * blocks, columns, 64];
+            let shape = [2 * tile[0], 2 * tile[1], k];
+            let definition = matmul(data_type, shape, tile, order);
+            assert_product(&definition, data_type, shape, None);
+            assert_eq!(
+                Launch::new(&definition, &target(blocks, 128), Traversal::Dynamic),
+                Launch {
+                    blocks: 4 * blocks as i64,
+                    blocks_per_cluster: blocks as i64,
+                    dynamic: true,
+                    loads: columns / 32,
+                    overlapping_loads: 0,
+                    slabs: columns / 64,
+                    events: matmul_events(1, 0, blocks),
+                },
+            );
+        }
+
+        // Two blocks have no room for a shared copy of a tile of the size that Pallas uses.
+        let definition = matmul(DataType::BF16, [1024, 1024, 256], [256, 256, 64], order);
+        let launch = Launch::new(&definition, &target(2, 128), Traversal::Dynamic);
+        assert_eq!((launch.blocks, launch.loads), (32, 8));
+    }
+
+    #[test]
+    fn test_blackwell_ragged_dot() {
+        // Groups can cover several tiles, start inside a tile or at its boundary, share a tile with others and be
+        // empty. With two blocks they can also start in either half of a tile or at the row where the second block
+        // takes over.
+        let order = Order::Snake { minor_axis: 1, width: 1 };
+        let small = vec![5, 11, 16, 0, 1, 31, 64, 7, 25, 40, 3, 9, 12, 20, 2, 10];
+        for (blocks, sizes, traversal, launched, loops) in [
+            (1, vec![256], Traversal::Static, 4, 0),
+            (1, vec![100, 0, 156], Traversal::Resident(3), 3, 1),
+            (1, small, Traversal::Dynamic, 4, 1),
+            (2, vec![512], Traversal::Static, 8, 0),
+            (2, vec![100, 0, 28, 72, 230, 82], Traversal::Dynamic, 8, 1),
+        ] {
+            let tile = [128 * blocks, 64 * blocks, 64];
+            let [m, n, k] = [2 * tile[0], 2 * tile[1], 128];
+            let definition = ragged_dot([m, n, k, sizes.len()], tile, order);
+            assert_product(&definition, DataType::F16, [m, n, k], Some(&sizes));
+            assert_eq!(
+                Launch::new(&definition, &target(blocks, 128), traversal),
+                Launch {
+                    blocks: launched,
+                    blocks_per_cluster: blocks as i64,
+                    dynamic: matches!(traversal, Traversal::Dynamic),
+                    loads: 2 * tile[1] / 32,
+                    overlapping_loads: 0,
+                    slabs: tile[1] / 64,
+                    events: ragged_dot_events(loops, blocks),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn test_tutorial_matmul() {
+        let snake = Order::Snake { minor_axis: 0, width: 1 };
+        for (blocks, tiles, columns, k, order, launches) in [
+            // `matmul0` to `matmul2`: One block runs all steps. With 128 threads it writes the accumulator in slabs of
+            // 64 columns. With 192 threads, a warp of its own issues the products and each thread stores its row in
+            // strips of 32 columns.
+            (
+                1,
+                [3, 1],
+                64,
+                192,
+                Order::Grid,
+                vec![(128, Traversal::Static, 3, 0, 0), (192, Traversal::Static, 3, 0, 128)],
+            ),
+            // `matmul3` and `matmul4`: Two blocks share each tile. Resident clusters compute more than one tile.
+            (
+                2,
+                [2, 2],
+                128,
+                128,
+                Order::Grid,
+                vec![(128, Traversal::Static, 8, 0, 0), (128, Traversal::Resident(3), 6, 1, 0)],
+            ),
+            // `matmul6`: Resident clusters follow a snake traversal.
+            (2, [2, 2], 128, 128, snake, vec![(128, Traversal::Resident(3), 6, 1, 0)]),
+        ] {
+            let tile = [128 * blocks, columns, 64];
+            let shape = [tiles[0] * tile[0], tiles[1] * tile[1], k];
+            let definition = matmul(DataType::F16, shape, tile, order);
+            assert_product(&definition, DataType::F16, shape, None);
+            for (threads, traversal, launched, loops, issuer) in launches {
+                assert_eq!(
+                    Launch::new(&definition, &target(blocks, threads), traversal),
+                    Launch {
+                        blocks: launched,
+                        blocks_per_cluster: blocks as i64,
+                        dynamic: false,
+                        loads: columns / 32,
+                        overlapping_loads: 0,
+                        slabs: if threads == 128 { columns / 64 } else { 0 },
+                        events: matmul_events(loops, issuer, blocks),
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_tutorial_matmul_buffered() {
+        for (blocks, width, tiles) in BUFFERED_CASES {
+            let tile = [128 * blocks, width, width];
+            let shape = [2 * tile[0], tiles * width, 2 * width];
+            let definition = buffered_matmul(shape, tile);
+            assert_product(&definition, DataType::F16, shape, None);
+
+            // The compiler copies matrices with TMA only if their rows span 128 bytes. The program writes each tile to
+            // a slice of its output window, so the threads store their own rows.
+            let mut step = if width == 64 { vec![("copy", 0, 1), ("copy", 0, 1), ("wait", 0, 1)] } else { vec![] };
+            step.resize(step.len() + width / 16, ("product", 0, 1));
+            step.extend([("commit", 0, 1), ("wait", 0, blocks)]);
+            assert_eq!(
+                Launch::new(&definition, &target(blocks, 128), Traversal::Static),
+                Launch {
+                    blocks: 2 * blocks as i64,
+                    blocks_per_cluster: blocks as i64,
+                    dynamic: false,
+                    loads: tiles * width / 32,
+                    overlapping_loads: (tiles - 1) * width / 32,
+                    slabs: 0,
+                    events: vec![vec![(0, step.clone()), (1, step)]; tiles].concat(),
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a Blackwell GPU and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_tutorial_matmul_buffered_gpu() {
+        let path = PathBuf::from(std::env::var_os("PJRT_PLUGIN_CUDA_13_LIB").unwrap());
+        let options = ClientOptions::GPU(GpuClientOptions {
+            allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+            ..Default::default()
+        });
+        let session = Session::builder().plugin(load_plugin(&path).unwrap()).client_options(options).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let session = session.with_device_mesh(mesh.clone());
+
+        for (blocks, width, tiles) in BUFFERED_CASES {
+            let tile = [128 * blocks, width, width];
+            let [m, n, k] = [2 * tile[0], tiles * width, 2 * width];
+            let definition = buffered_matmul([m, n, k], tile);
+            let (options, schedule) = schedule(&definition.verify().unwrap(), Traversal::Static);
+            let target = target(blocks, 128);
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                target,
+                options,
+                schedule,
+                MosaicGpuCustomCallAdapter,
+                2,
+            )
+            .unwrap();
+            let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+                |_, _, inputs: Vec<CompilationTracer<Session>>| {
+                    Ok(inputs[0].context().call_kernel(&definition, &inputs)?)
+                },
+                vec![],
+                definition.operation().input_types(),
+                CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
+            )
+            .unwrap();
+            let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+
+            let inputs =
+                vec![matrix(DataType::F16, k, &elements(m * k, 1)), matrix(DataType::F16, n, &elements(k * n, 2))];
+            let arguments = inputs.iter().map(|input| {
+                let r#type = input.r#type().into_owned();
+                XlaValue::Array(
+                    XlaArray::from_host_buffer(&session, r#type, None, None, input.storage_bytes()).unwrap(),
+                )
+            });
+            let outputs = compiled.executable().execute(&session, arguments.collect()).unwrap();
+            let [XlaValue::Array(output)] = outputs.as_slice() else { panic!("expected one array") };
+            let output = output.copy_to_host_bytes().unwrap();
+            let expected = definition.interpret(inputs, 2).unwrap().remove(0);
+
+            // All sums are small integers, so the compiled kernel and the interpreter must agree exactly. Report the
+            // position of the first wrong byte, since a comparison of the buffers would print both.
+            let expected = expected.storage_bytes();
+            assert_eq!(output.len(), expected.len());
+            assert_eq!(output.iter().zip(expected).position(|(actual, expected)| actual != expected), None);
+        }
+    }
+
+    #[test]
+    fn test_tutorial_matmul_snake_traversal() {
+        // Each strip holds two rows of tiles. The last one is narrower, and the second one runs from right to left.
+        let order = Order::Snake { minor_axis: 0, width: 2 };
+        let definition = matmul(DataType::F16, [5 * 128, 3 * 64, 128], [128, 64, 64], order);
+        let window = definition.operation().parameters()[2].mapping();
+        let mut visits = [[0; 3]; 5];
+        for program in 0..15 {
+            let coordinate = DimensionValue::constant(program).unwrap();
+            let tile = window.evaluate(&[coordinate], &[5 * 128, 3 * 64]).unwrap();
+            visits[tile.starts()[0] / 128][tile.starts()[1] / 64] = program;
+        }
+        assert_eq!(visits, [[0, 2, 4], [1, 3, 5], [10, 8, 6], [11, 9, 7], [12, 13, 14]]);
     }
 }

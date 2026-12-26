@@ -298,8 +298,9 @@ mod tests {
         ReferenceWrite, Sub, Transpose, Typed, bf16,
     };
     use ryft_kernels::{
-        Grid, KernelCompilationError, KernelCompiler, KernelError, KernelOperation, KernelParameter,
-        KernelParameterAccess, KernelReferenceTarget, KernelSchedule, KernelSetting,
+        Grid, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelError,
+        KernelInitializationError, KernelOperation, KernelParameter, KernelParameterAccess, KernelReferenceTarget,
+        KernelSchedule, KernelSetting,
     };
 
     use crate::kernels::gpu::scheduling::LoopSchedule;
@@ -307,6 +308,76 @@ mod tests {
     use crate::kernels::gpu::{Compiler, MatrixRef, Options};
 
     use super::*;
+
+    #[test]
+    fn test_explicit_kernel_trace() {
+        // All four warps compute C + A B. Only the middle two warps multiply the result by the original C.
+        let accumulator = Array::matrix(32, 16, [1.0f32, 2.0, -1.0, 0.5].repeat(128)).unwrap();
+        let left = Array::matrix(32, 16, vec![bf16::from_f32(1.0); 32 * 16]).unwrap();
+        let right = Array::matrix(16, 16, vec![bf16::from_f32(0.5); 16 * 16]).unwrap();
+        let parameters = vec![
+            KernelParameter::whole_array(accumulator.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap(),
+            KernelParameter::whole_array(left.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(right.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let trace = |wait| {
+            ExplicitKernel::trace(call.clone(), &target, |kernel, references, _| {
+                let context = references[0].context();
+                let tile = context.scratch::<bf16>([32, 16], 16)?;
+                let token = context.async_copy(&references[1], &tile)?;
+                let accumulator = references[0].read()?;
+                let right = references[2].read()?;
+                if wait {
+                    context.wait(&token)?;
+                }
+
+                let inputs = [accumulator, tile.read()?, right];
+                let product = context.bind(KernelOperation::Extension(GpuOperation::WarpMma), vec![], &inputs)?;
+                let adjusted = kernel.warps(1..3, || product[0].mul(&inputs[0]))?;
+                let zero = context.scalar::<i64>(0)?;
+                context.tile_store(&references[0], [32, 16], &[zero.clone(), zero], &adjusted)
+            })
+        };
+        assert!(matches!(
+            trace(false),
+            Err(Error::Initialization(KernelInitializationError::PendingCopyAccess { .. })),
+        ));
+
+        let (definition, choice) = trace(true).unwrap();
+        let expected = Array::matrix(32, 16, [9.0f32, 20.0, -7.0, 4.25].repeat(128)).unwrap();
+        assert_eq!(definition.interpret(vec![accumulator, left, right], 1), Ok(vec![expected]));
+
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let entry = work.entry();
+        let rows = entry.rows_feeding(entry.store(0).unwrap().input()).unwrap();
+        let [row] = rows.as_slice() else { panic!() };
+        let plan = Schedule::ordinary(&work).with_rows(128, |roles| roles.assign(1..3, row)).unwrap();
+
+        assert_eq!(choice, plan);
+        let schedule = KernelSchedule::new();
+        let options = Options::default();
+        let automatic = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+        let options = options.with_loop_schedule(choice);
+        let explicit = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let id = row.instruction();
+        let setting = format!("row_warps[{},{}]", id.region().index(), id.index());
+        assert_eq!(report.settings()[&setting], KernelSetting::Applied("1..3, strip width 1, shared memory".into()));
+        assert_ne!(Compiler.code_generation_key(&target, &options, &report).unwrap(), key);
+        assert_ne!(explicit.module(), automatic.module());
+
+        let target = target.with_threads_per_block(64).unwrap();
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &schedule),
+            Err(KernelCompilationError::Compiler(Error::Invalid { message }))
+                if message == "the schedule requires one block of 128 threads",
+        ));
+    }
 
     #[test]
     fn test_explicit_kernel_trace_dead_instruction() {
