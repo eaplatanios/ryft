@@ -6,20 +6,21 @@ use std::error::Error;
 #[cfg(feature = "mosaic")]
 use std::num::NonZeroUsize;
 
+use ryft::kernels::KernelCall;
+use ryft::{ConvertElementType, DataType, Div, OneLike, ProgramError, ZeroLike, kernel};
+
 #[cfg(feature = "mosaic")]
 use ryft::ArrayType;
-use ryft::kernels::KernelCall;
 #[cfg(feature = "mosaic")]
 use ryft::kernels::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelDefinition, KernelError, KernelExtension, KernelSchedule,
 };
 #[cfg(feature = "mosaic")]
-use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options, Target};
+use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, LoopSchedule, Mma, Options, Target};
 #[cfg(feature = "mosaic")]
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 #[cfg(feature = "mosaic")]
 use ryft::xla::{KernelCompilerBinding, KernelExtension as XlaKernelExtension};
-use ryft::{ConvertElementType, DataType, Div, OneLike, ProgramError, ZeroLike, kernel};
 
 use super::kernels::{ROWS, query_visits, reverse_mask};
 
@@ -186,7 +187,10 @@ pub(super) fn configuration() -> Result<(Target, Options, KernelSchedule), Box<d
         .with_threads_per_block(448)?
         .with_blocks_per_cluster(2)?
         .with_maximum_shared_memory_bytes(227 * 1024)?;
-    let options = Options::default().with_mma(Mma::Tmem).with_approximate_exp(true);
+    let options = Options::default()
+        .with_mma(Mma::Tmem)
+        .with_approximate_exp(true)
+        .with_loop_schedule(LoopSchedule::Collective);
     let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
     Ok((target, options, schedule))
 }
@@ -227,7 +231,7 @@ mod tests {
             [gradients_definition::<ROWS, 256, 2>(60032, 32)?, gradients_definition::<ROWS, 512, 8>(60032, 32)?]
         {
             let kernel = definition.verify_with_limit(0)?;
-            Compiler.report(&kernel, &target, &options, &schedule).require_applied("product_pipeline")?;
+            Compiler.report(&kernel, &target, &options, &schedule).require_applied("collective_protocol")?;
             kernel.compile(&Compiler, &target, &options, &schedule)?;
         }
         Ok(())

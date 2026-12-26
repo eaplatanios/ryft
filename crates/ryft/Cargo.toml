@@ -168,6 +168,11 @@ path = "examples/kernels/mosaic.rs"
 required-features = ["mosaic"]
 
 [[example]]
+name = "kernels_mosaic_schedule"
+path = "examples/kernels/mosaic_schedule.rs"
+required-features = ["mosaic"]
+
+[[example]]
 name = "kernels_packed_inputs"
 path = "examples/kernels/packed_inputs.rs"
 

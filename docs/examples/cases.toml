@@ -116,6 +116,9 @@ tempfile = { version = "3.27.0" }
 [dependency-sets.xla-cuda-13]
 ryft = { default-features = false, features = ["cuda-13"] }
 
+[dependency-sets.transformer-engine-cuda-13]
+ryft = { default-features = false, features = ["transformer-engine", "cuda-13"] }
+
 [dependency-sets.xla-cuda-13-tempfile]
 ryft = { default-features = false, features = ["cuda-13"] }
 tempfile = { version = "3.27.0" }
@@ -2223,6 +2226,15 @@ group = "host"
 check = "run"
 
 [[cases]]
+id = "macros-scheduling-a-verified-kernel"
+owner = "ryft-macros"
+markdown = { path = "crates/ryft-macros/README.md", heading = "Scheduling a Verified Kernel", index = 1 }
+dependencies = "reference"
+group = "host"
+check = "check-only"
+library = true
+
+[[cases]]
 id = "macros-packing-inputs-for-one-transfer"
 owner = "ryft-macros"
 markdown = { path = "crates/ryft-macros/README.md", heading = "Packing Inputs for One Transfer", index = 1 }
@@ -2454,9 +2466,16 @@ check = "excerpt"
 of = "example-kernels-loops"
 
 [[cases]]
-id = "kernels-coordinating-multiple-inputs"
+id = "kernels-coordinating-multiple-inputs-1"
 owner = "ryft-kernels"
 markdown = { path = "crates/ryft-kernels/README.md", heading = "Coordinating Multiple Inputs", index = 1 }
+check = "excerpt"
+of = "example-kernels-loops"
+
+[[cases]]
+id = "kernels-coordinating-multiple-inputs-2"
+owner = "ryft-kernels"
+markdown = { path = "crates/ryft-kernels/README.md", heading = "Coordinating Multiple Inputs", index = 2 }
 check = "excerpt"
 of = "example-kernels-loops"
 
@@ -2854,6 +2873,52 @@ environment = """\
   64-bit Linux with two GPUs of compute capability 8.0 or newer with peer access, CUDA 13, cuBLAS 13 and NCCL 2.10.3 \
   or newer"""
 
+# The next three blocks are statements that a caller places in a function returning a `Result`. They are neither a
+# program nor a library on their own, so the tool cannot type check them.
+
+[[cases]]
+id = "cuda-fused-mxfp8-quantization"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "Fused MXFP8 Quantization", index = 1 }
+dependencies = "xla-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+manual = true
+environment = """\
+  an enclosing function and `mxfp8.ptx` in the working directory, compiled with `nvcc` for `sm_100a`. Executing the \
+  projection also needs Linux with a GPU of compute capability 10.0 and the CUDA 13 PJRT plugin"""
+type-check = false
+library = true
+
+[[cases]]
+id = "cuda-fused-nvfp4-quantization"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "Fused NVFP4 Quantization", index = 1 }
+dependencies = "xla-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+manual = true
+environment = """\
+  an enclosing function and `nvfp4.ptx` in the working directory, compiled with `nvcc` for `sm_100a`. Executing the \
+  projection also needs Linux with a GPU of compute capability 10.0 and the CUDA 13 PJRT plugin"""
+type-check = false
+library = true
+
+[[cases]]
+id = "cuda-nvfp4-quantization-with-transformer-engine"
+owner = "ryft-cuda"
+markdown = { path = "crates/ryft-cuda/README.md", heading = "NVFP4 Quantization with Transformer Engine", index = 1 }
+dependencies = "transformer-engine-cuda-13"
+group = "xla-cpu"
+check = "environment-required"
+manual = true
+environment = """\
+  an enclosing function that supplies a CUDA PJRT `client`. Executing a product also needs Linux with a GPU that the \
+  NVFP4 kernels of Transformer Engine support, `libtransformer_engine.so` from version 2.22 at the path in the block, \
+  NVRTC and cuBLASLt"""
+type-check = false
+library = true
+
 [[cases]]
 id = "cuda-cutile-compilation"
 owner = "ryft-cuda"
@@ -3096,6 +3161,13 @@ check = "run"
 id = "example-kernels-mosaic"
 owner = "ryft"
 example = "kernels_mosaic"
+group = "xla-cpu"
+check = "run"
+
+[[cases]]
+id = "example-kernels-mosaic-schedule"
+owner = "ryft"
+example = "kernels_mosaic_schedule"
 group = "xla-cpu"
 check = "run"
 

@@ -1,6 +1,7 @@
 //! Runs the loop forms of the `ryft-kernels` README in the host interpreter: a staged range loop that accumulates
-//! matrix products, serial and pipelined loads of a few rows, a pipeline over pairs of matrix chunks, a blocked matrix
-//! product that traces two contraction steps together and a windowed pipeline over a long weighted reduction.
+//! matrix products, serial and pipelined loads of a few rows, a pipeline over pairs of matrix chunks, an explicitly
+//! traced pipeline over selected blocks, a blocked matrix product that traces two contraction steps together and a
+//! windowed pipeline over a long weighted reduction.
 //!
 //! ```sh
 //! cargo run -p ryft --no-default-features --example kernels_loops
@@ -8,7 +9,11 @@
 
 use std::error::Error;
 
-use ryft::{Array, ArrayType, DataType, bf16, kernel};
+use ryft::kernels::{
+    Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelError, KernelParameter,
+    KernelParameterAccess, TileStream,
+};
+use ryft::{Add, Array, ArrayType, DataType, Dot, DotDimensionNumbers, ReferenceWrite, bf16, kernel};
 
 /// Adds one `[8, 16]` product per leading tile. The staged range loop traces its body once.
 #[kernel]
@@ -76,6 +81,29 @@ fn pipelined_product(
     output.store(total);
 }
 
+/// Traces the product of the second row of blocks of a `[128, 96]` matrix and the third column of blocks of a
+/// `[96, 192]` matrix. Each of the three steps contracts 32 elements.
+fn selected_blocks_product() -> Result<KernelDefinition, KernelError> {
+    let input = KernelParameterAccess::ReadOnly;
+    let parameters = vec![
+        KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [128, 96]), input)?,
+        KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [96, 192]), input)?,
+        KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [64, 64]), KernelParameterAccess::WriteOnly)?,
+    ];
+    KernelDefinition::trace(KernelCallOperation::new(Grid::empty(), parameters)?, |(references, _)| {
+        let [a, b, output] = references.try_into().unwrap_or_else(|_| unreachable!());
+        let context = a.context();
+        let mut total = context.zeros::<f32>([64, 64])?;
+        let left = TileStream::blocks(&a, &[64, 32], &[[1, 0], [1, 1], [1, 2]]);
+        let right = TileStream::blocks(&b, &[32, 64], &[[0, 2], [1, 2], [2, 2]]);
+        context.tile_pipeline_group([left, right], 3, 2, |_, [left, right]| {
+            total = total.add(&left.dot(&right, &DotDimensionNumbers::matmul())?)?;
+            Ok(())
+        })?;
+        output.write(&total)
+    })
+}
+
 /// Multiplies `[16, 32]` by `[32, 16]` in `[8, 8]` tiles. Grouping the rows in pairs places the two programs that read
 /// the same right tile next to each other in grid order.
 #[kernel(grid(row = grouped(2, 2), column = 2))]
@@ -134,6 +162,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let right = (0..256 * 128).map(|index| (index / (128 * 128) + 1) as f32).collect::<Vec<_>>();
     let right = Array::matrix(256, 128, right)?;
     assert_eq!(pipelined_product(&left, &right)?.elements::<f32>()?, vec![384.0; 128 * 128]);
+
+    // Every element of a block holds its number in row-major block order, starting at 1. The left row holds blocks 4, 5
+    // and 6, and the right column holds blocks 3, 6 and 9. Every output element is 32 * (4 * 3 + 5 * 6 + 6 * 9) = 3072.
+    let left = (0..128 * 96).map(|index| (index / 96 / 64 * 3 + index % 96 / 32 + 1) as f32).collect();
+    let right = (0..96 * 192).map(|index| (index / 192 / 32 * 3 + index % 192 / 64 + 1) as f32).collect();
+    let inputs = vec![Array::matrix(128, 96, left)?, Array::matrix(96, 192, right)?];
+    let products = selected_blocks_product()?.interpret(inputs, 1)?;
+    assert_eq!(products, [Array::matrix(64, 64, vec![3072.0f32; 64 * 64])?]);
 
     // Every element of the right matrix is 1, so each output element sums the 32 entries of one left row.
     let left = Array::matrix(16, 32, (0..16 * 32).map(|index| (index / 32) as f32).collect())?;

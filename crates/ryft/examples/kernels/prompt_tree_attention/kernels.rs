@@ -120,6 +120,15 @@ pub(super) fn forward<Index: ArrayElement, const WIDTH: usize, const SIZE: usize
     // A finite minimum keeps the rescaling well-defined when the first tile has no visible keys for this row.
     // Mask the weights explicitly too, since subtracting equal minima would give an exponential of one.
     let mut maximum = full::<f32>([ROWS, 1], -3.4028235e38);
+
+    // The sums are relative to a reference that follows the maximum only once it trails by more than 5.5. Most
+    // iterations then leave the sums unscaled, and Mosaic GPU skips the round trip of the weighted sum through tensor
+    // memory. The weights stay below 245, though the largest one is no longer exactly one before rounding to `BF16`.
+    // `lead` is the exponential of the remaining difference, which converts the normalizer back for the saved
+    // statistics. The loop computes it because the product pipeline of Mosaic GPU only accepts divisions of row
+    // values after the loop.
+    let mut reference = full::<f32>([ROWS, 1], -3.4028235e38);
+    let mut lead = full::<f32>([ROWS, 1], 1.0);
     let mut normalizer = zeros::<f32>([ROWS, 1]);
     let mut weighted = zeros::<f32>([ROWS, SIZE]);
 
@@ -140,18 +149,21 @@ pub(super) fn forward<Index: ArrayElement, const WIDTH: usize, const SIZE: usize
 
             let scores = select(allowed, query.dot::<f32>(key.transpose([1, 0])), -3.4028235e38);
             let next = maximum.maximum(scores.max_keep_dims([1]));
-            let weights = select(allowed, (scores - next).exp(), 0.0);
-            let decay = (maximum - next).exp();
+            let moved = select(next > reference + 5.5, next, reference);
+            let weights = select(allowed, (scores - moved).exp(), 0.0);
+            let decay = (reference - moved).exp();
             normalizer = normalizer * decay + weights.sum_keep_dims([1]);
             weighted = weighted * decay + (weights as bf16).dot::<f32>(value);
+            lead = (next - moved).exp();
             maximum = next;
+            reference = moved;
             slot += 1u32;
         }
     }
 
     outputs.store((weighted / normalizer) as bf16);
     maxima.store(maximum.reshape([1, ROWS]));
-    normalizers.store(normalizer.reshape([1, ROWS]));
+    normalizers.store((normalizer / lead).reshape([1, ROWS]));
 }
 
 /// Multiplies each score cotangent by its key and sums over the visible keys.

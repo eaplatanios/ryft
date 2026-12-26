@@ -27,7 +27,7 @@
 //! Use `--balanced` to keep the `BF16` forward pass and replay its scores in `BF16`, then use `E4M3` for the remaining
 //! four products in the fused backward pass. A power of two from 1 to 32 lifts small probabilities and score
 //! derivatives before rounding. Each query chooses this multiplier from its own saved normalizer. The kernel
-//! compensates in the other operands and in the final query gradient, without sharing scales across tokens.
+//! compensates in the other inputs and in the final query gradient, without sharing scales across tokens.
 //!
 //! On a B200, `--cuda --hybrid` packs queries and keys once in `NVFP4` and reuses those rows for score replay.
 //! The online forward pass also saves `E4M3` copies of queries, keys and values. The fused backward pass rounds
@@ -129,7 +129,7 @@ mod kernels;
 #[allow(clippy::too_many_arguments)]
 mod fused;
 
-// The `E4M3` backward pass also takes the two `BF16` operands for replaying the scores.
+// The `E4M3` backward pass also takes the two `BF16` inputs for replaying the scores.
 #[allow(clippy::too_many_arguments)]
 mod balanced;
 
@@ -787,6 +787,18 @@ mod tests {
         // The two query heads share a key/value head. The second branch crosses a tile boundary, so its last queries
         // receive contributions from both key tiles. The final padding token sees only itself.
         let inputs = example::<16>(Precision::Bf16, true)?;
+        let outputs = attention::<u8, 16, 32, 4, _>(&inputs)?;
+        check::<16>(&inputs, &outputs)
+    }
+
+    #[test]
+    fn test_attention_fused_large_scores() -> Result<(), Box<dyn Error>> {
+        // Queries that are 256 times larger spread the scores of a row over more than 5.5, so that a later key tile
+        // moves the reference of the online softmax.
+        let mut inputs = example::<16>(Precision::Bf16, true)?;
+        let queries = inputs[0].elements::<bf16>()?;
+        let queries = queries.iter().map(|query| bf16::from_f32(query.to_f32() * 256.0)).collect::<Vec<_>>();
+        inputs[0] = Array::from_elements(ArrayType::new_static(DataType::BF16, [TOKENS, HEADS, 16]), &queries)?;
         let outputs = attention::<u8, 16, 32, 4, _>(&inputs)?;
         check::<16>(&inputs, &outputs)
     }

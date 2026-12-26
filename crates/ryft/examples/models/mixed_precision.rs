@@ -1,7 +1,7 @@
-//! Trace the down projection of a feed-forward layer with a custom reverse rule. The projection and the gradient
-//! passed to preceding layers use `BF16` operands. The weight gradient uses `FP8` operands and returns an `F32`
-//! array for the optimizer. This keeps rounding in that product from changing earlier gradients in the same
-//! backward pass. It can still change later optimizer steps. Check the loss over training before adopting the rule.
+//! Trace the down projection of a feed-forward layer with a custom reverse rule. The projection and the gradient passed
+//! to preceding layers use `BF16` inputs. The weight gradient uses `FP8` inputs and returns an `F32` array for the
+//! optimizer. This keeps rounding in that product from changing earlier gradients in the same backward pass. It can
+//! still change later optimizer steps. Check the loss over training before adopting the rule.
 //!
 //! Run the example on the host. Tracing uses only shapes and data types. Look for two `BF16` products followed by
 //! the conversions to `f8e4m3fn` and a third product with `F32` accumulation.
@@ -19,13 +19,14 @@ use ryft::{
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // Save the same operands for the reverse rule that the forward product sees.
+    // Save the same inputs for the reverse rule that the forward product sees.
     let forward = |(input, weights): (ArrayTracer, ArrayTracer)| {
         let axes = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
         let weights = weights.convert_element_type(DataType::BF16)?;
         let output = input.dot(&weights, &axes)?;
         Ok((output, (input, weights)))
     };
+
     let projection = composite(move |inputs| Ok(forward(inputs)?.0)).with_vjp(
         forward,
         |(input, weights), cotangent: ArrayTracer| {
@@ -40,12 +41,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let program = trace_with_context(
         |_, (input, weights, cotangent)| {
             let (output, pullback) =
-                differentiate_in_parent_at((input, weights)).vjp(|operands| projection.call(operands))?;
+                differentiate_in_parent_at((input, weights)).vjp(|inputs| projection.call(inputs))?;
             Ok((output, pullback.apply_materialized(cotangent)?))
         },
         (input, weights, cotangent),
     )?;
+
     println!("{}", program.into_flat_program());
+
     Ok(())
 }
 

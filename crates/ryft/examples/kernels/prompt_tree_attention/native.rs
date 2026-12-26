@@ -22,7 +22,7 @@ use super::{GROUPS, HEADS, MEMBERS, Precision, TOKENS, balanced, fused, sum_head
 pub(super) const SIZE: usize = 256;
 
 /// Number of output tiles per head. Keeping the stride constant lets Mosaic prove that each input window
-/// is complete, so an invariant matrix operand can borrow its original storage.
+/// is complete, so an invariant matrix input can borrow its original storage.
 const ROW_TILES: usize = TOKENS / ROWS;
 
 /// Each cell of a staged MXFP8 input contains eight rows of sixteen consecutive bytes.
@@ -875,11 +875,11 @@ fn encode(input: &ArrayCompilationTracer, width: usize, nvfp4: bool) -> Result<P
     let definition = packing_definition(&input.r#type(), width, nvfp4).map_err(ProgramError::custom)?;
     let context = input.value().context();
     let packed = context.call_projected_kernel(&definition, std::slice::from_ref(&input))?;
-    Ok(operands(&packed))
+    Ok(packed_inputs(&packed))
 }
 
-/// Restore the unused outer factor of an MXFP8 operand without storing another array.
-fn operands(values: &[ArrayCompilationTracer]) -> Packed {
+/// Restore the unused outer factor of an MXFP8 input without storing another array.
+fn packed_inputs(values: &[ArrayCompilationTracer]) -> Packed {
     let outer = values.get(2).unwrap_or(&values[1]);
     [values[0].clone(), values[1].clone(), outer.clone()]
 }
@@ -1429,7 +1429,7 @@ pub(super) fn attention(
         let count = if precision == Precision::Mxfp8 { 2 } else { 3 };
         assert_eq!(saved.len(), 2 * count);
         let (query, key) = saved.split_at(count);
-        (operands(query), operands(key))
+        (packed_inputs(query), packed_inputs(key))
     };
 
     let value = encode(&inputs[2], SIZE, precision == Precision::Nvfp4)?;

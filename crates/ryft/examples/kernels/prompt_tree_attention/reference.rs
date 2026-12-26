@@ -8,14 +8,16 @@ use ryft::{
     Array, BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockScaleFormat, BlockScaleRule, ConvertElementType,
     DataType, Nvfp4GlobalScaling, ProgramError, Typed, bf16, f8e4m3fn, f8e5m2,
 };
+
 #[cfg(feature = "mosaic")]
 use ryft::{ArrayType, Reshape};
 
-#[cfg(feature = "mosaic")]
-use super::native::SIZE;
 use super::{GROUPS, HEADS, MEMBERS, Precision, TOKENS, check_metrics, parent};
 
-/// Checks the products with ordinary FP8 inputs. Round and immediately undo each gain on its own operand,
+#[cfg(feature = "mosaic")]
+use super::native::SIZE;
+
+/// Checks the products with ordinary FP8 inputs. Round and immediately undo each gain on its own input,
 /// independently of the kernel's factored correction and output scales.
 pub(super) fn check_fp8<const CHANNELS: usize>(
     inputs: &[Array],
@@ -69,14 +71,22 @@ pub(super) fn check_fp8<const CHANNELS: usize>(
             let maximum = scores.iter().map(|&(_, score)| score).fold(f32::NEG_INFINITY, f32::max);
             let sum = scores.iter().map(|&(_, score)| (score - maximum).exp()).sum::<f32>();
 
-            // The forward pass rounds the numerator at each tile's prefix maximum. Rescale each contribution directly
-            // to the final maximum, independently of the kernel's running sum.
+            // The forward pass rounds the numerator at each tile's reference. The hybrid forward pass uses the prefix
+            // maximum. The `BF16` forward pass of the balanced mode moves its reference to the prefix maximum only once
+            // it trails by more than 5.5. Rescale each contribution directly to the final maximum, independently of the
+            // kernel's running sum.
+            let lag = if hybrid { 0.0 } else { 5.5 };
             let mut prefix = f32::NEG_INFINITY;
+            let mut reference = f32::NEG_INFINITY;
             for tile in scores.chunk_by(|a, b| a.0 / 64 == b.0 / 64).rev() {
                 prefix = tile.iter().map(|&(_, score)| score).fold(prefix, f32::max);
-                let factor = (prefix - maximum).exp();
+                if prefix > reference + lag {
+                    reference = prefix;
+                }
+
+                let factor = (reference - maximum).exp();
                 for &(key, score) in tile {
-                    let weight = (score - prefix).exp();
+                    let weight = (score - reference).exp();
                     let numerator = if hybrid { round(weight, 256.0)? } else { bf16::from_f32(weight).to_f32() };
                     let offset = (key * GROUPS + group) * CHANNELS;
                     for i in 0..CHANNELS {
@@ -85,6 +95,7 @@ pub(super) fn check_fp8<const CHANNELS: usize>(
                     }
                 }
             }
+
             for value in &mut output[start..start + CHANNELS] {
                 *value /= sum;
             }
@@ -163,15 +174,15 @@ pub(super) fn check(
 
     let width = precision.gradient_width();
     let tiles = TOKENS / width;
-    let operands = |input: &Array, heads, channels| -> Result<_, ProgramError> {
+    let matrices = |input: &Array, heads, channels| -> Result<_, ProgramError> {
         let matrix = input.convert_element_type(DataType::F32)?.reshape([tiles, width, heads, SIZE])?;
         let (rows, outer) = channel_rows(&matrix, heads, Some(channels))?;
         Ok((rows, outer, decode(&matrix, 1, format)?))
     };
-    let (queries, query_outer, query_columns) = operands(&inputs[0], HEADS, score_format)?;
-    let (keys, key_outer, key_columns) = operands(&inputs[1], GROUPS, score_format)?;
-    let (values, value_outer, value_columns) = operands(&inputs[2], GROUPS, format)?;
-    let (cotangents, cotangent_outer, cotangent_columns) = operands(&inputs[3], HEADS, format)?;
+    let (queries, query_outer, query_columns) = matrices(&inputs[0], HEADS, score_format)?;
+    let (keys, key_outer, key_columns) = matrices(&inputs[1], GROUPS, score_format)?;
+    let (values, value_outer, value_columns) = matrices(&inputs[2], GROUPS, format)?;
+    let (cotangents, cotangent_outer, cotangent_columns) = matrices(&inputs[3], HEADS, format)?;
 
     // Invisible positions stay zero in both orientations.
     let mut probabilities = vec![0f32; TOKENS * HEADS * TOKENS];

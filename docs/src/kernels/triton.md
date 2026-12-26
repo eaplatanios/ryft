@@ -100,12 +100,12 @@ The device must match that exact compute capability.
 ### Supported Operations
 
 The last line comes from `square_doubles`, which squares `F64` samples. The kernel is valid, and the host interpreter
-could run it, but Triton admits only static, unsharded, dense row-major device arrays of `F16`, `BF16`, `F32`, `I32` or
-`U32` as parameters. Admission names the contract it cannot implement, so you can tell that the data type is the problem
-and not the target. The README lists the [array
-operations](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#array-operations) and [windows
-and copies](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#windows-and-copies) that Triton
-admits. When an instruction in the body is the problem, the error also gives its location in your source.
+could run it, but Triton admits only static, unsharded, dense row-major device arrays of `F16`, `BF16`, `F32`, `I32`,
+`I64` or `U32` as parameters. Admission names the contract it cannot implement, so you can tell that the data type is
+the problem and not the target. The README lists the
+[array operations](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#array-operations) and
+[windows and copies](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#windows-and-copies)
+that Triton admits. When an instruction in the body is the problem, the error also gives its location in your source.
 
 ### Lowering, Compilation and Execution
 

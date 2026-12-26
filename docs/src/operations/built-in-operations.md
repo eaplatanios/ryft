@@ -87,6 +87,10 @@ $x - 0.5 = [-2.5, -0.5, 2.5]$ becomes $[-2, -0, 2]$. Rust's `f32::round` rounds 
 $[-3, -1, 3]$. `round_with_method` takes a [`RoundingMethod`](../api/ryft/enum.RoundingMethod.html) that names the rule
 for ties.
 
+[Bit manipulation](../api/ryft/operations/bit_manipulation/index.html) operations shift the bits of integers and count
+their leading zeros. Unlike in Rust, a shift amount that is negative or at least the bit width is valid. The result is
+then zero, or `-1` for an arithmetic right shift of a negative value.
+
 ### Comparison, Logic and Selection
 
 [Comparisons](../api/ryft/operations/comparisons/index.html) return Boolean arrays of the broadcast shape of their
@@ -184,7 +188,7 @@ Support](../reference/platform-support.md) lists which platforms and modes have 
 
 | Task | Families | Chapter |
 |---|---|---|
-| Elementwise Math | [arithmetic](../api/ryft/operations/arithmetic/index.html), [exponential](../api/ryft/operations/exponential/index.html), [trigonometric](../api/ryft/operations/trigonometric/index.html), [special](../api/ryft/operations/special/index.html), [rounding](../api/ryft/operations/rounding/index.html), [extrema](../api/ryft/operations/extrema/index.html), [complex](../api/ryft/operations/complex/index.html) | This page |
+| Elementwise Math | [arithmetic](../api/ryft/operations/arithmetic/index.html), [exponential](../api/ryft/operations/exponential/index.html), [trigonometric](../api/ryft/operations/trigonometric/index.html), [special](../api/ryft/operations/special/index.html), [rounding](../api/ryft/operations/rounding/index.html), [extrema](../api/ryft/operations/extrema/index.html), [bit manipulation](../api/ryft/operations/bit_manipulation/index.html), [complex](../api/ryft/operations/complex/index.html) | This page |
 | Comparison and Selection | [comparisons](../api/ryft/operations/comparisons/index.html), [logical](../api/ryft/operations/logical/index.html), [control flow](../api/ryft/operations/control_flow/index.html) | [Control Flow](control-flow.md) |
 | Reductions and Scans | [reductions](../api/ryft/operations/reductions/index.html), [cumulative](../api/ryft/operations/cumulative/index.html), [sorting](../api/ryft/operations/sorting/index.html), [softmax](../api/ryft/operations/softmax/index.html) | This page |
 | Linear Algebra | [dot](../api/ryft/operations/dot/index.html), [einsum](../api/ryft/operations/einsum/index.html), [linear algebra](../api/ryft/operations/linear_algebra/index.html), [attention](../api/ryft/operations/attention/index.html) | [Dot Products and Einsum](dot-products-and-einsum.md), [Linear Algebra](linear-algebra.md) |

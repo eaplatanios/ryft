@@ -20,12 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   training.
 - Added the `models` feature, which exposes `ryft-models` through `ryft::models`. With `mosaic`, the `kernels_grouped`
   example shows how to select `MosaicNvfp4ExpertKernel` for grouped projections and their gradients.
-- Added the `models_mixed_precision` example, which uses a custom reverse rule to quantize only the operands of
+- Added the `models_mixed_precision` example, which uses a custom reverse rule to quantize only the inputs of
   a projection's weight gradient to `FP8`.
 - Added the `kernels_prompt_tree_attention` example for grouped-query attention over shared prompt prefixes. It checks
   the output and all three gradients with `BF16` products or reconstructed `NVFP4` inputs. On a B200 it also supports
   native `MXFP8` and `NVFP4` products and a mixed mode that uses `NVFP4` for scores and `MXFP8` for the other products.
   The optional `--online` schedule combines normalization with the output and approximates the backward correction.
+- Added the `kernels_mosaic_schedule` example. It runs a portable kernel on the host and compiles it with a three-stage
+  copy pipeline for Mosaic GPU.
 
 ### Changed
 

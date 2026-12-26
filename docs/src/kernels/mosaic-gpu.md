@@ -243,6 +243,12 @@ and the accumulator reference to `MmaFromTmem` with `accumulate` set to `true`. 
 return both references unchanged. After the loop, load the accumulator, write it to the output and release both
 allocations. A false initial predicate leaves the initial sum intact.
 
+A kernel that computes several tiles can alternate between two accumulators. Commit the first product of the next tile
+into one accumulator, then load the finished tile from the other one and write it to the output before you wait. Array
+operations, complete writes, tile stores and loads of other accumulators can run between the commit and the wait. Wait
+before any other work that needs a block barrier. Kernel verification rejects a load of the accumulator that the pending
+product writes.
+
 ### Prefetching Tiles Across Iterations
 
 Suppose the right-hand side input contains seven `BF16` tiles of shape `[64, 32]`, stacked along the first axis. Load
@@ -269,10 +275,34 @@ Sequential loops can reuse storage after all copies and products complete. A nes
 parent's tiles are still live. If two loops reuse a packed matrix input, each loop reports the bytes it uses. The
 block reserves the buffer once. Use `CompiledKernel::shared_memory_bytes` to check the block budget.
 
+A loop that adds one explicit tensor memory product to an accumulator in each iteration can also overlap its copies
+with its products. Write it with `for_loop` over a constant range, enable `Options::with_tma` and request at least two
+stages. The rest of the body can contain only index arithmetic. The compiler copies the tiles of later iterations while
+earlier products run and replaces the wait of each iteration with one wait after the loop. Each stage holds both tiles,
+so two `F16` tiles of shape `[128, 128]` take 64 KiB per stage. The report has one `product_loop[region,instruction]`
+entry per such loop, which gives the stages or the reason why the loop runs in order.
+
 For output tiles already in shared memory, a single block can issue a bulk transfer to global memory. The compiler
 uses this path for a complete, contiguous tile of at least 32 KiB when the store is the only use of a write-only
 parameter. The block waits for completion before reusing the tile. Products that write directly from tensor memory
 keep their direct stores.
+
+### Choosing a Loop Schedule
+
+The compiler chooses how the threads of a block share the work of a loop. To require one family, pass a
+[`LoopSchedule`][loop-schedule] to [`Options::with_loop_schedule`][with-loop-schedule]. `Ordinary` keeps the matrix
+instructions and copy pipelines described above. `ProductPipeline`, `Independent` and `Collective` name the three
+product schedules for tensor memory, and each requires its own number of blocks per cluster and threads per block.
+A request changes neither the launch nor the arithmetic of the kernel. A kernel that does not match a required family
+fails to compile, and the `loop_schedule` setting of the report gives the reason.
+
+For individual choices, build a [`Schedule`][schedule] from the verified kernel. [`LoopWork::new`][loop-work] indexes
+its loops, loads and products. Start from `Schedule::ordinary` and add choices such as the depth of one copy pipeline,
+the warps that compute a row or an L2 prefetch. A schedule records instruction positions and a digest of the kernel,
+so the compiler rejects it for any other definition. A kernel can also name the function that builds its schedule
+with `#[kernel(schedule = ...)]`. The [scheduling module][scheduling] lists every choice, and the
+[schedule example](https://github.com/eaplatanios/ryft/blob/main/crates/ryft/examples/kernels/mosaic_schedule.rs)
+stages two loads of one loop,
 
 ## Running on a GPU
 
@@ -315,5 +345,10 @@ storage required by the kernel, including alignment gaps and barriers.
 - [CUDA](cuda.md) and [Triton](triton.md) compile the same kernel with the other two GPU compilers.
 
 [global-scaling]: ../api/ryft_core/operations/quantization/enum.Nvfp4GlobalScaling.html
+[loop-schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/enum.LoopSchedule.html
+[loop-work]: ../api/ryft_mosaic/kernels/gpu/scheduling/struct.LoopWork.html#method.new
 [scale-selection]: ../api/ryft_core/operations/quantization/enum.Nvfp4ScaleSelection.html
+[schedule]: ../api/ryft_mosaic/kernels/gpu/scheduling/struct.Schedule.html
+[scheduling]: ../api/ryft_mosaic/kernels/gpu/scheduling/index.html
 [while-loop]: ../api/ryft_kernels/authoring/trait.KernelContextExtension.html#method.while_loop
+[with-loop-schedule]: ../api/ryft_mosaic/kernels/gpu/struct.Options.html#method.with_loop_schedule
