@@ -1,5 +1,90 @@
-//! Block quantization. A lane encodes one or two values of a distributed tile or a complete register row.
-//! Each `NVFP4` block reduces adjacent errors first. Reconstruction needs no collective.
+//! Emits the encoding of `F32` and `BF16` values into the block-scaled formats `NVFP4` and `MXFP8`, and the
+//! reconstruction of `BF16` tiles from them.
+//!
+//! This module belongs to the emission phase. It implements every [`QuantizationOperation`] on tiles, and it encodes
+//! rows that a product pipeline holds in registers. Its only part in planning is to recognize the inputs that the
+//! encoder reads exactly once, so that a pointwise expression can feed the encoder without being stored first.
+//!
+//! # Formats
+//!
+//! Both formats divide each row into blocks of consecutive elements and store one scale per block. An `NVFP4` block has
+//! 16 `F4E2M1FN` elements, packed two per byte with the earlier element in the low four bits, and one `F8E4M3FN` scale.
+//! An outer `F32` scale per row or per tile multiplies the reconstructed values.
+//!
+//! ```text
+//!               byte 0    byte 1    byte 2             byte 7
+//!             ┌────┬────┬────┬────┬────┬────┬─────┬─────┬─────┐
+//!   elements  │ q1 │ q0 │ q3 │ q2 │ q5 │ q4 │ ... │ q15 │ q14 │   8 bytes, high four bits first
+//!             └────┴────┴────┴────┴────┴────┴─────┴─────┴─────┘
+//!             ┌─────────┐
+//!   scale     │    s    │   1 byte, `F8E4M3FN`                    x[i] ≈ (q[i] * s) * outer
+//!             └─────────┘
+//! ```
+//!
+//! An `MXFP8` block has 32 `F8E4M3FN` elements and one `F8E8M0FNU` scale. The scale byte `c` is a biased exponent that
+//! represents `2^(c - 127)`. There is no outer scale.
+//!
+//! ```text
+//!               byte 0    byte 1    byte 2        byte 31
+//!             ┌─────────┬─────────┬─────────┬─────┬─────────┐
+//!   elements  │   q0    │   q1    │   q2    │ ... │   q31   │   32 bytes
+//!             └─────────┴─────────┴─────────┴─────┴─────────┘
+//!             ┌─────────┐
+//!   scale     │    c    │   1 byte, `F8E8M0FNU`                 x[i] ≈ q[i] * 2^(c - 127)
+//!             └─────────┘
+//! ```
+//!
+//! # Scale Selection
+//!
+//! `NVFP4` first finds the largest magnitude `amax` of each group, which is a row for [`Nvfp4GlobalScaling::PerSlice`]
+//! and the whole tile for [`Nvfp4GlobalScaling::PerGroup`]. The caller can also supply the maximum of a group that
+//! spans several tiles. Three factors follow from `amax`, and each one rounds separately.
+//!
+//!   | Factor      | `PerSlice`              | `PerGroup`              |
+//!   | ----------- | ----------------------- | ----------------------- |
+//!   | Outer scale | `amax * (1 / 1536)`     | `amax / 2688`           |
+//!   | Encoder `e` | `1536 / amax`           | `2688 / amax`           |
+//!   | Decoder `d` | `1 / e`                 | `1 / e`                 |
+//!
+//! For a target element magnitude `t`, the scale `s` of a block with largest magnitude `bmax` is `bmax * (e * (1 / t))`
+//! rounded to `F8E4M3FN`. Each element is `x * (1 / (s * d))` rounded to `F4E2M1FN`. [`Nvfp4ScaleSelection::Six`] uses
+//! `t = 6`. [`Nvfp4ScaleSelection::FourOverSix`] encodes the block for both 6 and 4, and it keeps 4 only if the sum of
+//! the absolute reconstruction errors is strictly smaller.
+//!
+//! `MXFP8` lowers the biased `F32` exponent of `bmax` by eight, because the largest finite `F8E4M3FN` value has
+//! exponent eight, and never goes below one. The scale and its reciprocal are therefore exact powers of two.
+//!
+//! # Rounding and Saturation
+//!
+//! Inputs must be finite. The encoder widens `BF16` inputs to `F32` exactly. Elements and `F8E4M3FN` scales round once
+//! to the nearest value with ties to even, saturate at the largest finite magnitude of the format (6 for `F4E2M1FN` and
+//! 448 for `F8E4M3FN`) and keep the sign of zero. The encoder `e` and the reciprocal `1 / (s * d)` saturate at
+//! `f32::MAX`, so a group or a block of zeros still has finite factors.
+//!
+//! These rules follow the recipes of [`ryft_core::BlockScaleRule`], which are `Nvfp4` for `NVFP4` and `Standard` for
+//! `MXFP8`. For `NVFP4`, each division also rounds to nearest, and the errors are summed in adjacent pairs as a
+//! balanced binary tree. Other rounding or another summation order can change the scale that wins near a boundary.
+//!
+//! # Division of Work
+//!
+//! Only the computation threads take part. Statistics of a block or a group combine through warp shuffles, so encoding
+//! a tile requires whole warps, and a thread without a value to store still takes part in the shuffles.
+//!
+//!   | Encoded Input                                             | Values per Thread | Threads per Block of Elements |
+//!   | --------------------------------------------------------- | ----------------- | ----------------------------- |
+//!   | `NVFP4`, `PerSlice`, rows of 64 elements                  | 2, read once      | 8                             |
+//!   | `NVFP4`, `PerSlice`, `BF16` rows of a multiple of 64      | 2, read again     | 8                             |
+//!   | `NVFP4`, any other tile                                   | 1                 | 16                            |
+//!   | `MXFP8` tile                                              | 1                 | 32                            |
+//!   | `MXFP8` register row of 32, 64 or 128 elements            | the complete row  | 1                             |
+//!
+//! The first `NVFP4` entry keeps its values in registers while it finds the maximum of the row. The other two first
+//! make a pass over the group to find its maximum, unless the caller supplies it, and then read the values again. When
+//! one group covers a whole tile of more than 32 elements, the available computation warps share that first pass and
+//! exchange their partial maxima through shared memory.
+//!
+//! A register row needs no communication between threads. Neither does reconstruction, because each element depends
+//! only on its own code, its block scale and its outer scale, all of which any thread can read.
 
 use ryft_core::{ArrayType, DataType, Nvfp4GlobalScaling, Nvfp4ScaleSelection};
 use ryft_mlir::dialects::arith::{FloatingPointComparisonPredicate, IntegerComparisonPredicate};
@@ -14,13 +99,24 @@ use crate::kernels::gpu::lowering::{
 };
 use crate::kernels::gpu::quantization::QuantizationOperation;
 
-/// Each lane retains two consecutive values while the warp reduces a 64-element row.
-pub(super) fn pairs_nvfp4(input: &ArrayType, scaling: Nvfp4GlobalScaling) -> bool {
+/// Returns whether `NVFP4` quantization of `input` reads each element exactly once. This holds for rows of 64 elements
+/// with one outer scale per row. Each of the 32 threads of a warp then retains two consecutive values in registers
+/// while the warp finds the maximum of the row, and it encodes them without reading the input again.
+///
+/// Planning uses the answer to let the encoder consume a deferred pointwise expression without repeating its work.
+/// Emission uses it to select the single-pass encoder.
+pub(super) fn single_pass_nvfp4(input: &ArrayType, scaling: Nvfp4GlobalScaling) -> bool {
     scaling == Nvfp4GlobalScaling::PerSlice && matches!(input.static_dimensions().as_deref(), Some([_, 64]))
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Emits the complete tile operation and publishes its outputs to the next consumer in the kernel.
+    /// Emits a complete [`QuantizationOperation`] on a tile and returns its outputs in the order of the operation's
+    /// results. The computation threads write the outputs, and the closing block barrier publishes them to the next
+    /// consumer in the kernel.
+    ///
+    /// Planning must have assigned a buffer to every output. `inputs` holds the arrays of the instruction, which are
+    /// the tile and the optional group maximum when encoding, or the elements, block scales and outer scales (`NVFP4`
+    /// only) when reconstructing.
     pub(super) fn quantization(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -53,8 +149,28 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(outputs.iter().map(|buffer| Lowered::Array(buffer.clone().unwrap())).collect())
     }
 
-    /// Encodes one lane's row of finite `F32` values. The first block's `E8M0` scale occupies the low byte of the
-    /// returned word. Unused bytes are zero.
+    /// Rounds two range-limited `F32` values to `F8E4M3FN` with ties to even, preserving signed zeros. Returns an `i16`
+    /// with the code of `low` in the low byte and the code of `high` in the high byte.
+    ///
+    /// The native instruction saturates on overflow. It packs its first operand into the high byte, which is why the
+    /// operands appear in reverse order.
+    pub(super) fn e4m3_pair(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        low: KernelValue<'c, 't>,
+        high: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let positive_zero = self.integer(block, 1, 0)?;
+        self.integer_intrinsic(block, "llvm.nvvm.ff.to.e4m3x2.rn", &[high, low, positive_zero], 16)
+    }
+
+    /// Encodes the row of finite `F32` values that the current thread holds in registers as `MXFP8`. Returns the
+    /// `F8E4M3FN` codes as a vector of `width` bytes, followed by a 32-bit word with one `F8E8M0FNU` scale per block of
+    /// 32 elements. The scale of the first block occupies the low byte of the word. Unused bytes are zero.
+    ///
+    /// `values` must be a vector of `width` elements, where `width` is 32, 64 or 128. The thread owns every element of
+    /// each block, so this function needs no communication between threads and writes no memory. The caller stores the
+    /// result in the layout of its product.
     pub(super) fn quantize_mxfp8_row(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -67,10 +183,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let pair = self.mlir_context.signless_integer_type(16);
         let dimensions = [VectorTypeDimension::Fixed(width / 2)];
         let pairs = self.mlir_context.vector_type(pair, &dimensions, location)?;
-        let convert = self.mlir_context.string_attribute("llvm.nvvm.ff.to.e4m3x2.rn");
 
-        // Keep the sign of a rounded zero. LLVM requires an explicit `pzo` operand on this intrinsic.
-        let positive_zero = self.integer(block, 1, 0)?;
         let mut codes = append(block, llvm::undef(pairs, location)?)?;
         let mut scales = self.integer(block, 32, 0)?;
 
@@ -96,25 +209,10 @@ impl<'c, 't> Lowering<'c, 't> {
             let byte = append(block, arith::shli(exponent, shift, location)?)?;
             scales = append(block, arith::ori(scales, byte, location)?)?;
 
-            // PTX packs the first operand into the high byte. The earlier column belongs in the low byte.
             for (i, &[low, high]) in elements.as_chunks::<2>().0.iter().enumerate() {
                 let low = append(block, arith::mulf(low, inverse, location)?)?;
                 let high = append(block, arith::mulf(high, inverse, location)?)?;
-                let code = append(
-                    block,
-                    llvm::call_intrinsic(
-                        &[high, low, positive_zero],
-                        &[],
-                        Some(pair.as_ref()),
-                        convert.as_ref(),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        location,
-                    )?,
-                )?;
+                let code = self.e4m3_pair(block, low, high)?;
 
                 let index = self.integer(block, 32, (group * 16 + i) as u64)?;
                 codes = append(block, llvm::insert_element(codes, code, index, pairs.as_ref(), location)?)?;
@@ -128,8 +226,20 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((append(block, vector::bit_cast(arguments, location)?)?, scales))
     }
 
-    /// Computes three separately rounded scale factors per group. Compute warps reduce a single group together.
-    /// Independent groups keep their maxima in registers.
+    /// Encodes a tile as `NVFP4`. Writes the packed elements, the block scales and one outer scale per group to the
+    /// three output buffers, without the block barrier that publishes them.
+    ///
+    /// A group is a row or the whole tile, as determined by the leading extent of the outer scales. The function
+    /// computes three separately rounded factors per group (i.e., the outer scale, the encoder and the decoder) and
+    /// then encodes the blocks of the group through [`Self::nvfp4_codes`]. The group maximum comes from one of four
+    /// places.
+    ///
+    ///   - Rows that satisfy [`single_pass_nvfp4`] reduce the two values that each thread already holds.
+    ///   - A second input supplies the maximum directly.
+    ///   - A single group with more than 32 elements is split among the computation warps. Each warp stores its partial
+    ///     maximum in shared memory, and every warp then combines all of them.
+    ///   - Otherwise, one warp owns each group and keeps its maximum in registers. A warp encodes several groups in
+    ///     turn if the tile has more groups than there are computation warps.
     fn quantize_nvfp4(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -150,7 +260,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let width = self.index(block, count)?;
         let last = self.index(block, count - 1)?;
 
-        // The final half warp may have no block to encode. Keep all lanes in the shuffle and mask its stores.
+        // The number of elements in a group is a multiple of 16 but not always of 32, so half of the final warp may
+        // have no block to encode. Clamp the reads of those threads to the last element, which keeps all 32 threads in
+        // the shuffles without changing the maximum. The encoder masks their stores.
         let position = |body: &mut DetachedBlock<'c, 't>, start, offset| {
             let offset = append(body, arith::minui(offset, last, location)?)?;
             append(body, arith::addi(start, offset, location)?)
@@ -169,7 +281,8 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         let factors = |lowering: &Self, body: &mut DetachedBlock<'c, 't>, group, first, maximum| {
-            // Taking the reciprocal of the stored outer scale changes the winning target near rounding boundaries.
+            // Compute the encoder from the maximum. Taking the reciprocal of the stored outer scale instead changes the
+            // winning target near rounding boundaries.
             let shared = global_scaling == Nvfp4GlobalScaling::PerGroup;
             let denominator = lowering.float32(body, if shared { 2688.0 } else { 1536.0 })?;
             let scale = if shared {
@@ -187,30 +300,56 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok::<_, Error>([scale, encoder, decoder])
         };
 
-        if pairs_nvfp4(&input.r#type, global_scaling) {
+        let load_pair = |lowering: &Self, body: &mut DetachedBlock<'c, 't>, index| {
+            let low = append(body, arith::addi(index, index, location)?)?;
+            let one = lowering.index(body, 1)?;
+            let high = append(body, arith::addi(low, one, location)?)?;
+            let low = lowering.quantization_input(body, input, low)?;
+            let high = lowering.quantization_input(body, input, high)?;
+            Ok::<_, Error>([low, high])
+        };
+        let store_pair =
+            |lowering: &Self, body: &mut DetachedBlock<'c, 't>, index, values: [KernelValue<'c, 't>; 2], factors| {
+                let (bits, packed) = lowering.nvfp4_codes(body, &values, factors, scale_selection)?;
+                let byte =
+                    append(body, arith::trunci(packed, lowering.mlir_context.signless_integer_type(8), location)?)?;
+                lowering.store(body, elements, index, byte)?;
+                lowering.store_group(body, scales, index, bits, 8)
+            };
+
+        if single_pass_nvfp4(&input.r#type, global_scaling) {
             return self.distributed(block, groups * 32, |lowering, body, thread| {
                 let group = append(body, arith::divui(thread, warp, location)?)?;
                 let lane = append(body, arith::remui(thread, warp, location)?)?;
-                let low = append(body, arith::addi(thread, thread, location)?)?;
-                let one = lowering.index(body, 1)?;
-                let high = append(body, arith::addi(low, one, location)?)?;
-                let low = lowering.quantization_input(body, input, low)?;
-                let high = lowering.quantization_input(body, input, high)?;
+                let [low, high] = load_pair(lowering, body, thread)?;
                 let a = append(body, math::absf(low, location)?)?;
                 let b = append(body, math::absf(high, location)?)?;
                 let maximum = append(body, arith::maximumf(a, b, location)?)?;
                 let maximum = lowering.reduce_lanes(body, maximum, 32, false)?;
                 let factors = factors(lowering, body, group, lane, maximum)?;
-                let (bits, packed) = lowering.nvfp4_codes(body, &[low, high], factors, scale_selection)?;
-                let byte =
-                    append(body, arith::trunci(packed, lowering.mlir_context.signless_integer_type(8), location)?)?;
-                lowering.store(body, elements, thread, byte)?;
-                lowering.store_group(body, scales, thread, bits, 8)
+                store_pair(lowering, body, thread, [low, high], factors)
             });
         }
 
         let encode = |lowering: &mut Self, body: &mut DetachedBlock<'c, 't>, group, start, first, maximum| {
             let factors = factors(lowering, body, group, first, maximum)?;
+
+            // A full warp packs 64 values. On wider rows each thread reads its pair again after the maximum pass and
+            // adds the two adjacent errors locally before reducing across eight threads.
+            if input.r#type.data_type() == DataType::BF16
+                && global_scaling == Nvfp4GlobalScaling::PerSlice
+                && count.is_multiple_of(64)
+            {
+                let bytes = lowering.index(body, count / 2)?;
+                return lowering.strided(body, first, count / 2, stride, |lowering, body, offset| {
+                    let index = lowering.row_major_index(body, group, bytes, offset)?;
+                    let values = load_pair(lowering, body, index)?;
+                    store_pair(lowering, body, index, values, factors)
+                });
+            }
+
+            // Each thread encodes one value here. The thread with the even element fetches the code of the odd element
+            // from its neighbor and stores the packed byte for both.
             lowering.strided(body, first, count.next_multiple_of(32), stride, |lowering, body, offset| {
                 let index = position(body, start, offset)?;
                 let value = lowering.quantization_input(body, input, index)?;
@@ -237,8 +376,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 encode(lowering, body, zero, zero, lowering.thread, maximum)
             })
         } else if warps > 1 {
-            // Each participating warp owns at least 16 elements, so its packed bytes can hold an `F32` maximum.
-            // All readers must finish before the encoder reuses the buffer.
+            // Borrow the output buffer of the packed elements for the partial maxima. Each participating warp owns at
+            // least 16 elements, so its 8 or more packed bytes can hold an `F32` maximum. All readers must finish
+            // before the encoder overwrites the buffer, which the second block barrier below ensures.
             let r#type = ArrayType::new_static(DataType::F32, [warps]);
             let (view, _) = memref_type(self.mlir_context, &r#type, true)?;
             let view = append(block, memref::view(elements.memref(), zero, &[], view, location)?)?;
@@ -253,7 +393,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 })
             })?;
 
-            // Cycling through the slots gives every power-of-two shuffle group all maxima, possibly with repeats.
+            // Cycling through the slots gives every shuffle group all of the maxima, possibly with repeats, even when
+            // the number of warps is not a power of two.
             let slots = self.index(block, warps)?;
             let index = append(block, arith::remui(self.thread, slots, location)?)?;
             self.barrier(block)?;
@@ -274,8 +415,29 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Chooses the scale for a 16-element block. A lane contributes either one value or a pair of consecutive values.
-    /// In the latter case it performs the first step of each reduction locally, in the same order.
+    /// Encodes the current thread's part of a 16-element `NVFP4` block. Returns the `F8E4M3FN` scale of the block,
+    /// which is the same in every participating thread, followed by the `F4E2M1FN` codes of the thread's own values.
+    /// Both are 32-bit words with the result in the low bits. Two codes share the low byte, with the first in its low
+    /// four bits.
+    ///
+    /// `values` holds either one value or a pair of consecutive values, so a block spans 16 or 8 consecutive threads,
+    /// all of which must call this function together. The factors are the outer scale, the encoder and the decoder of
+    /// the group.
+    ///
+    /// For [`Nvfp4ScaleSelection::FourOverSix`] the sum of the absolute errors must follow the same balanced tree over
+    /// adjacent elements as the reference, because another order can round differently and change the selected target.
+    /// Each block therefore reduces adjacent errors first. A thread with a pair adds its two errors locally, which is
+    /// the first level of the tree, and the shuffles perform the remaining levels in the same order.
+    ///
+    /// ```text
+    ///                                                                 One Value   Pair of Values
+    ///                                                                 per Thread  per Thread
+    ///   elements  0     1     2     3     4     5     6     7    ...
+    ///   pairs     └──┬──┘     └──┬──┘     └──┬──┘     └──┬──┘         distance 1  local
+    ///   fours        └─────┬─────┘           └─────┬─────┘            distance 2  distance 1
+    ///   eights             └───────────┬───────────┘                  distance 4  distance 2
+    ///   block                          └────────────────────── ...    distance 8  distance 4
+    /// ```
     fn nvfp4_codes(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -319,7 +481,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 });
 
                 if selection == Nvfp4ScaleSelection::FourOverSix {
-                    // Comparing magnitudes keeps the final multiply separate from subtraction.
+                    // The restored value has the sign of the input, so the difference of the magnitudes gives the
+                    // error. Taking the magnitude also keeps the final multiplication separate from the subtraction.
+                    // Fusing the two would round differently.
                     let restored = self.decode(body, code, DataType::F4E2M1FN)?;
                     let restored = append(body, arith::mulf(restored, block_scale, location)?)?;
                     let restored = append(body, arith::mulf(restored, scale, location)?)?;
@@ -349,7 +513,9 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((bits, code))
     }
 
-    /// Encodes one distributed `MXFP8` block per warp.
+    /// Encodes a tile as `MXFP8`. Each warp encodes one block of 32 elements at a time with one element per thread, and
+    /// it finds the maximum of the block through warp shuffles. The first thread of the warp stores the block scale.
+    /// The caller publishes both outputs with a block barrier.
     fn quantize_mxfp8(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -372,8 +538,11 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Computes the standard `MXFP8` scale directly from the biased exponent. The least scale is `2^-126` even for zero
-    /// and subnormal blocks. The largest finite `F8E4M3FN` value has exponent eight.
+    /// Computes the standard `MXFP8` scale of a block from the non-negative `F32` maximum of its magnitudes. Returns
+    /// the `F8E8M0FNU` code of the scale as a 32-bit word, followed by the reciprocal of the scale as an `F32` value.
+    ///
+    /// The code comes directly from the biased exponent of the maximum, minus eight because the largest finite
+    /// `F8E4M3FN` value has exponent eight. The least scale is `2^-126` even for zero and subnormal blocks.
     fn mxfp8_scale(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -397,7 +566,8 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((exponent, inverse))
     }
 
-    /// Widens a single input exactly before computing group statistics and rounding.
+    /// Loads one element of the unquantized tile as `F32`. A `BF16` element widens exactly, so all group statistics and
+    /// roundings use `F32` arithmetic. The caller must establish that `index` is in bounds.
     fn quantization_input(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -412,7 +582,11 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Combines adjacent pairs first, matching the summation order used by four-over-six scale selection.
+    /// Reduces one `F32` value per thread over aligned groups of `lanes` consecutive threads of a warp. Every thread of
+    /// the group receives the sum if `sum` is set and the maximum otherwise. All threads of the group must participate.
+    ///
+    /// `lanes` must be a power of two of at most 32. The threads exchange values at distances 1, 2, 4 and so on, which
+    /// combines adjacent pairs first and matches the summation order used by four-over-six scale selection.
     fn reduce_lanes(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -431,8 +605,10 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(value)
     }
 
-    /// Exchanges a register with the peer whose lane differs in the specified bit.
-    fn shuffle(
+    /// Exchanges a register with another thread of the same warp and returns the value of that peer. The index of the
+    /// peer within the warp is the index of the current thread with the bits of `bit` flipped, so `bit` is a mask
+    /// (e.g., 4 for the peer at distance four) and not a bit position. Both threads must participate.
+    pub(super) fn shuffle(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         value: KernelValue<'c, 't>,
@@ -443,7 +619,9 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, gpu::shuffle(value, offset, width, gpu::ShuffleMode::Xor, self.location)?)
     }
 
-    /// Stores the low byte from the first lane of each contiguous group.
+    /// Stores one byte for each group of `count` consecutive values of `index`. Only the thread whose `index` is a
+    /// multiple of `count` stores the low byte of its `value`, at position `index / count` of `output`. The caller uses
+    /// this function for results that all threads of a group share, such as a block scale.
     fn store_group(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -463,7 +641,8 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Divides positive factors with the same finite saturation as the host encoder, including all-zero blocks.
+    /// Divides a positive numerator by a non-negative denominator and limits the quotient to `f32::MAX`. This is the
+    /// same finite saturation as in the host encoder. It gives blocks and groups of zeros a finite factor.
     fn saturated_divide(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -475,8 +654,9 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::minimumf(quotient, maximum, self.location)?)
     }
 
-    /// Mosaic lowers ordinary division to `div.full.f32` and reciprocals to `rcp.approx.f32`. An error of a single ulp
-    /// can change the winning block scale, so request round-to-nearest explicitly.
+    /// Divides two `F32` values and rounds the quotient to nearest. Mosaic lowers ordinary division to `div.full.f32`
+    /// and reciprocals to `rcp.approx.f32`. An error of a single ulp can change the winning block scale, so this
+    /// function requests round-to-nearest explicitly through `llvm.nvvm.div.rn.f`.
     fn precise_divide(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -500,13 +680,17 @@ impl<'c, 't> Lowering<'c, 't> {
         )
     }
 
-    /// Emits a constant rounded once to the computation type.
+    /// Emits an `F32` constant with the exact bits of `value`. The compiler has already rounded the value once to
+    /// `F32`, which is the type of all computations in this module.
     fn float32(&self, block: &mut DetachedBlock<'c, 't>, value: f32) -> Result<KernelValue<'c, 't>, Error> {
         self.literal(block, DataType::F32, u64::from(value.to_bits()))
     }
 
-    /// Encodes a finite magnitude with saturation and round-to-nearest-even, retaining the original sign of zero. Keep
-    /// the low bits of an `i32` until packing so the same code can cross a warp shuffle.
+    /// Encodes a finite `F32` value as `F4E2M1FN` or `F8E4M3FN`. The magnitude saturates at the largest finite value of
+    /// the format and rounds once to nearest with ties to even. The sign is retained, including the sign of zero.
+    ///
+    /// Returns the code in the low bits of an `i32`, with zeros above it. The code keeps this type until packing so
+    /// that it can cross a warp shuffle.
     fn encode(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -522,7 +706,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let shift = self.integer(block, 32, (32 - data_type.bit_width()) as u64)?;
         let sign = append(block, arith::shrui(sign, shift, location)?)?;
 
-        // Round the discarded tail by adding just under half a unit, plus one when the retained bit is odd.
+        // Round the discarded tail by adding just under half a unit, plus one when the last retained bit is odd. The
+        // subtraction that follows converts the `F32` exponent bias to the bias of the target format.
         let maximum = self.float32(block, maximum)?;
         let magnitude = append(block, math::absf(value, location)?)?;
         let magnitude = append(block, arith::minimumf(magnitude, maximum, location)?)?;
@@ -553,7 +738,11 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::ori(sign, code, location)?)
     }
 
-    /// Expands one sign, exponent and mantissa to `F32`. Subnormals share the first normal binade's spacing.
+    /// Expands the sign, exponent and mantissa of one `F4E2M1FN` or `F8E4M3FN` code to `F32` without rounding.
+    ///
+    /// `code` is an `i32` with the code in its low bits. Higher bits are ignored, so a packed byte can supply its low
+    /// four bits directly. Subnormal codes have the same spacing as the smallest normal ones. The two `F8E4M3FN` codes
+    /// with all magnitude bits set decode to NaN. `F4E2M1FN` has no NaN.
     fn decode(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -596,7 +785,12 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::bitcast(bits, float, location)?)
     }
 
-    /// Reconstructs a tile directly into the consumer's `BF16` buffer. The outer scale applies after the block scale.
+    /// Reconstructs a tile directly into the consumer's `BF16` buffer. The input is `NVFP4` if `outer` is present and
+    /// `MXFP8` otherwise.
+    ///
+    /// Each computation thread reconstructs whole elements on its own. It multiplies the element by its block scale and
+    /// then by its outer scale in `F32` and rounds to `BF16` once at the end. Invalid codes and scales produce NaN. No
+    /// step communicates between threads, and the caller publishes the output with a block barrier.
     fn dequantize(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -660,7 +854,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// Returns the largest finite magnitude, smallest normal magnitude and number of fraction bits.
+/// Returns the largest finite magnitude, the smallest normal magnitude and the number of fraction bits of `F4E2M1FN` or
+/// `F8E4M3FN`. No other data type is valid.
 fn format_parameters(data_type: DataType) -> (f32, f32, u64) {
     match data_type {
         DataType::F4E2M1FN => (6.0, 1.0, 1),
@@ -673,7 +868,7 @@ fn format_parameters(data_type: DataType) -> (f32, f32, u64) {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{f4e2m1fn, f8e4m3fn};
+    use ryft_core::{ArrayElement, bf16, f4e2m1fn, f8e4m3fn};
     use ryft_kernels::KernelSchedule;
     use ryft_macros::kernel;
     use ryft_mlir::dialects::{builtin, func};
@@ -691,8 +886,8 @@ mod tests {
 
     /// Reuses both kinds of outer scale in the same launch, with one consumer in each orientation.
     #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
-    fn nvfp4(
-        #[input(data_type = F32, rank = 2)] input: &Array,
+    fn nvfp4<T: ArrayElement>(
+        #[input(data_type = T, rank = 2)] input: &Array,
         #[output(data_type = BF16, shape = [input.shape()[0], input.shape()[1]])] activations: &mut Array,
         #[output(data_type = BF16, shape = [input.shape()[1], input.shape()[0]])] weights: &mut Array,
     ) {
@@ -708,7 +903,7 @@ mod tests {
     #[test]
     fn test_lowering_quantization_nvfp4() {
         let context = Context::new();
-        let definition = nvfp4::definition(&ArrayType::new_static(DataType::F32, [1, 48])).unwrap();
+        let definition = nvfp4::definition::<f32>(&ArrayType::new_static(DataType::F32, [1, 48])).unwrap();
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(32).unwrap();
         let module = Compiler
@@ -770,35 +965,42 @@ mod tests {
     #[test]
     fn test_lowering_quantization_nvfp4_pairs() {
         let context = Context::new();
-        let definition = nvfp4::definition(&ArrayType::new_static(DataType::F32, [2, 64])).unwrap();
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(32).unwrap();
-        let module = Compiler
-            .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
-            .unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
 
-        assert_eq!(module.verify(), Ok(true));
+        // For a single 192-element row all four warps find the maximum, but only three pack the result.
+        for definition in [
+            nvfp4::definition::<f32>(&ArrayType::new_static(DataType::F32, [2, 64])).unwrap(),
+            nvfp4::definition::<bf16>(&ArrayType::new_static(DataType::BF16, [2, 128])).unwrap(),
+            nvfp4::definition::<bf16>(&ArrayType::new_static(DataType::BF16, [1, 192])).unwrap(),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let module = Compiler
+                .module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+                .unwrap();
 
-        // Each per-row candidate packs two local nibbles before selection. The shared maximum still
-        // uses one element per lane and obtains the high nibble from its neighbor after selection.
-        let sources = operations(&module)
-            .into_iter()
-            .filter(|op| op.name().as_str() == Ok("arith.ori"))
-            .map(|op| producer(op.operand_value(1).unwrap()))
-            .filter(|op| op.name().as_str() == Ok("arith.shli"))
-            .map(|op| {
-                assert_eq!(integer_constant(op.operand_value(1).unwrap()), 4);
-                producer(op.operand_value(0).unwrap()).name().as_str().unwrap().to_owned()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(sources, ["arith.ori", "arith.ori", "gpu.shuffle"]);
-        assert_serializes(&module);
+            assert_eq!(module.verify(), Ok(true));
+
+            // Each per-row candidate packs two local nibbles before selection. The shared maximum still
+            // uses one element per lane and obtains the high nibble from its neighbor after selection.
+            let sources = operations(&module)
+                .into_iter()
+                .filter(|op| op.name().as_str() == Ok("arith.ori"))
+                .map(|op| producer(op.operand_value(1).unwrap()))
+                .filter(|op| op.name().as_str() == Ok("arith.shli"))
+                .map(|op| {
+                    assert_eq!(integer_constant(op.operand_value(1).unwrap()), 4);
+                    producer(op.operand_value(0).unwrap()).name().as_str().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(sources, ["arith.ori", "arith.ori", "gpu.shuffle"]);
+            assert_serializes(&module);
+        }
     }
 
     #[test]
     fn test_lowering_quantization_shared_maximum() {
         let context = Context::new();
-        let definition = nvfp4::definition(&ArrayType::new_static(DataType::F32, [3, 48])).unwrap();
+        let definition = nvfp4::definition::<f32>(&ArrayType::new_static(DataType::F32, [3, 48])).unwrap();
         let kernel = definition.verify().unwrap();
         let reductions = |threads| {
             let target = Target::new(10, 0).unwrap().with_threads_per_block(threads).unwrap();
@@ -878,7 +1080,7 @@ mod tests {
     #[test]
     fn test_lowering_quantization_partial_warp() {
         let context = Context::new();
-        let definition = nvfp4::definition(&ArrayType::new_static(DataType::F32, [1, 16])).unwrap();
+        let definition = nvfp4::definition::<f32>(&ArrayType::new_static(DataType::F32, [1, 16])).unwrap();
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(16).unwrap();
         let result = Compiler.module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default());

@@ -463,6 +463,8 @@ impl CudaKernelCustomCallAdapter {
             .collect::<Result<Vec<_>, _>>()?;
 
         let launch = output.launch_dimensions();
+        let input_count = input_layouts.len() + usize::from(self.assertions);
+        let output_count = outputs.len() + usize::from(self.assertions);
         let envelope = CudaEnvelope {
             version: Self::ENVELOPE_VERSION,
             format: output.format().to_string(),
@@ -480,10 +482,10 @@ impl CudaKernelCustomCallAdapter {
             assertions: self.assertions,
             argument_bindings,
             parameter_types,
-            input_count: input_layouts.len() + usize::from(self.assertions),
-            output_count: outputs.len() + usize::from(self.assertions),
             input_layouts,
             output_layouts,
+            input_count,
+            output_count,
         };
 
         let mut operation = CustomCallOperation::new(self.target_name.clone(), outputs)

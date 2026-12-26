@@ -29,6 +29,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `xla::Nvfp4Recipe` and `Nvfp4Quantizer::with_recipe`. `Nvfp4Recipe::Native` rounds the output cotangent with the
   stochastic conversion instruction of `sm_100a`, one ThreeFry word per four elements and reciprocal scales. Its codes
   differ from those of the portable implementation.
+- `Nvfp4Recipe::Native` now contracts the packed operands with cuBLASLt, which scales and converts each result in the
+  same call. Matrices whose dimensions are multiples of 128 store their block scales in the order that the product
+  reads.
+- Added the `transformer-engine` feature with `xla::TransformerEngineQuantizer` and
+  `xla::transformer_engine_runtime_provider`. They quantize the operands of `NVFP4` training with a
+  Transformer Engine 2.22 library that the session loads from a trusted path, and contract them with cuBLASLt.
 
 ### Changed
 

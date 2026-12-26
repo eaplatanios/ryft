@@ -1,9 +1,47 @@
 //! Direct tensor core reads of packed cells and strided matrix windows.
 //!
-//! Ordinary products can read 8 by 8 cells in either orientation. A product pipeline can also transfer 16-bit
-//! matrices directly into swizzled column groups. Block-scaled products can read an `MXFP8` operand in 8 by 16
-//! cells with the contraction varying fastest. In each case, the matrix descriptor addresses the original shared
-//! copy. Other consumers still need their ordinary array layout.
+//! A tensor memory product normally packs its right-hand side input into a separate shared buffer. That copy is
+//! unnecessary when the tile already lies in shared memory as packed cells or as a strided matrix window that the
+//! hardware can address. This module recognizes such tiles during planning ([`plan_tiles`]) and computes the descriptor
+//! fields and offsets that address them during emission ([`TileLayout`]).
+//!
+//! # Supported Layouts
+//!
+//!   | Layout            | Element Types                       | Contracting Axis | Accepted By                     |
+//!   | ----------------- | ----------------------------------- | ---------------- | ------------------------------- |
+//!   | 8-by-8 cells      | `BF16`, `F16`                       | Rows or columns  | Ordinary and pipeline products  |
+//!   | 8-by-16 cells     | `F8E4M3FN` elements of `MXFP8`      | Columns          | Block-scaled pipeline products  |
+//!   | 128-byte swizzle  | `BF16`, `F16`, `F8E4M3FN`, `F8E5M2` | Rows or columns  | Pipeline and two-block products |
+//!   | 64-byte swizzle   | `F8E4M3FN`, `F8E5M2`                | Rows or columns  | Collective products             |
+//!
+//! The following example shows a matrix of 32 rows and 64 columns in 8-by-8 cells of 16-bit elements. Cells are
+//! numbered in memory order, 128 bytes apart. A cell stores its rows one after another, so each 16-byte row holds eight
+//! consecutive columns.
+//!
+//! ```text
+//!               columns 0–7   columns 8–15          columns 56–63
+//!              ┌─────────────┬──────────────┬─────┬───────────────┐
+//! rows 0–7     │ cell 0      │ cell 4       │  …  │ cell 28       │
+//! rows 8–15    │ cell 1      │ cell 5       │  …  │ cell 29       │
+//! rows 16–23   │ cell 2      │ cell 6       │  …  │ cell 30       │
+//! rows 24–31   │ cell 3      │ cell 7       │  …  │ cell 31       │
+//!              └─────────────┴──────────────┴─────┴───────────────┘
+//! ```
+//!
+//! In units of 16 bytes, the next eight rows are 8 units away and the next eight columns are 32 units away. A product
+//! can contract either axis of the matrix by exchanging the two strides. Cells of 8 rows and 16 columns are also 128
+//! bytes long, but consecutive cells cover consecutive columns, so the contraction varies fastest.
+//!
+//! A swizzled matrix comes from a tensor map copy instead. It consists of column groups of 128 or 64 bytes per row.
+//! Each group stores all rows of the matrix before the next group starts.
+//!
+//! # Which Copy a Product Reads
+//!
+//! In each case, the matrix descriptor addresses the original shared copy, before any reshape or transpose in the
+//! kernel. Other consumers still need their ordinary layout. Outside a product pipeline, a product can therefore read
+//! the cells directly only if nothing else uses the tile or any value derived from it. Planning records those products
+//! in [`MatrixPlan::tiles`]. It records the layouts that only a product pipeline can use in
+//! [`MatrixPlan::shared_tiles`].
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, RegionRef,
@@ -13,32 +51,61 @@ use ryft_kernels::{KernelExtension, KernelOperation};
 
 use crate::kernels::gpu::lowering::MatrixPlan;
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
-use crate::kernels::gpu::lowering::pipeline::MATRIX_COLUMNS;
+use crate::kernels::gpu::lowering::pipeline::{panel_columns, swizzle_columns};
 use crate::kernels::gpu::lowering::validation::tmem_operation;
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
 
-/// The right-hand side input of a matrix product whose shared tile already has the native cell layout.
+/// A matrix input whose shared tile already has a native layout.
+///
+/// [`plan_tiles`] creates one for each eligible product, and the two-block schedules create more for the matrices that
+/// they stage. The emitter of a product then asks it for the shared copy to read, the constant fields of the matrix
+/// descriptor and the distance to each 32-byte step along the contraction.
 #[derive(Copy, Clone)]
 pub(super) struct TileLayout {
-    /// Physical shared copy before the shape changes.
+    /// Physical shared copy that the descriptor addresses, before the shape changes in the kernel.
     source: ValueId,
 
     /// Physical layout of the shared copy.
     storage: TileStorage,
 
-    /// Logical size of the contracting axis.
+    /// Extent of the contracting axis in elements.
     contraction: usize,
 
     /// Whether consecutive elements of a cell belong to consecutive output columns.
     contiguous_columns: bool,
 
-    /// First output column of this product when it computes a slice of the result.
+    /// First output column of this product when it computes a slice of the result. Always a multiple of eight.
     column_offset: usize,
 }
 
 impl TileLayout {
-    /// Selects the first column of a product that starts on a cell boundary.
+    /// Describes a matrix transferred in swizzled groups.
+    ///
+    /// `rows` and `columns` are the extents of the matrix in shared memory. They stay fixed when a second product reads
+    /// the same tile with the other axis contracting. `contiguous_columns` selects that axis. If it is true, the memory
+    /// rows contract and each row holds consecutive output columns. Otherwise, the memory columns contract.
+    pub(super) fn swizzled_matrix(
+        source: ValueId,
+        rows: usize,
+        columns: usize,
+        contiguous_columns: bool,
+        data_type: DataType,
+    ) -> Self {
+        let group = panel_columns(data_type, columns);
+        debug_assert!(rows.is_multiple_of(8) && columns.is_multiple_of(group));
+        Self {
+            source,
+            storage: TileStorage::Swizzled { rows, swizzle: group * (data_type.bit_width() / 8) },
+            contraction: if contiguous_columns { rows } else { columns },
+            contiguous_columns,
+            column_offset: 0,
+        }
+    }
+
+    /// Selects the first output column of a product that computes a slice of the result. The offset must be a cell
+    /// boundary, i.e., a multiple of eight. Only cell layouts apply it, so [`Self::offset`] ignores it for a swizzled
+    /// matrix.
     pub(super) fn with_column_offset(mut self, offset: usize) -> Self {
         debug_assert!(offset.is_multiple_of(8));
         self.column_offset = offset;
@@ -52,10 +119,10 @@ impl TileLayout {
 
     /// Whether the producer must swizzle the source while copying it to shared memory.
     pub(super) fn swizzled(self) -> bool {
-        matches!(self.storage, TileStorage::Swizzled(_))
+        matches!(self.storage, TileStorage::Swizzled { .. })
     }
 
-    /// Returns the logical size of the contracting axis.
+    /// Returns the extent of the contracting axis in elements.
     pub(super) fn contraction(self) -> usize {
         self.contraction
     }
@@ -65,46 +132,119 @@ impl TileLayout {
         self.contiguous_columns
     }
 
-    /// Encodes the two strides and version one. The caller supplies the shared address.
+    /// Returns the constant descriptor fields, i.e., the two strides, version one and any swizzle. The caller supplies
+    /// the shared address.
     pub(super) fn descriptor(self) -> u64 {
-        let [stride, leading, swizzle] = match self.storage {
-            TileStorage::Cells([columns, contraction]) => [columns, contraction, 0],
-            // Eight rows span 64 units of 16 bytes. Only the transposed instruction advances between
-            // groups using the leading dimension. Its counterpart selects the group in the base address.
-            TileStorage::Swizzled(rows) => [64, if self.contiguous_columns { rows * 8 } else { 0 }, 2],
-        };
-        (1 << 46) | ((stride as u64) << 32) | ((leading as u64) << 16) | ((swizzle as u64) << 61)
+        match self.storage {
+            TileStorage::Cells([stride, leading]) => (1 << 46) | ((stride as u64) << 32) | ((leading as u64) << 16),
+            TileStorage::Swizzled { rows, swizzle } => swizzled_descriptor(rows, self.contiguous_columns, swizzle),
+        }
     }
 
-    /// Returns the address increment in 16-byte units for an issue contracting 32 bytes.
-    pub(super) fn offset(self, group: usize) -> usize {
+    /// Returns the distance from the start of the tile to the elements that issue number `group` contracts, in units of
+    /// 16 bytes. Each issue contracts 32 bytes, i.e., `32 / element_bytes` elements.
+    pub(super) fn offset(self, group: usize, element_bytes: usize) -> usize {
         match self.storage {
             TileStorage::Cells([columns, contraction]) => self.column_offset / 8 * columns + group * 2 * contraction,
-            TileStorage::Swizzled(_) if self.contiguous_columns => group * 16 * 8,
-            TileStorage::Swizzled(rows) => group / 4 * rows * 8 + group % 4 * 2,
+            TileStorage::Swizzled { rows, swizzle } => {
+                swizzled_offset(rows, self.contiguous_columns, swizzle, element_bytes, group)
+            }
         }
     }
 }
 
-/// Layouts that support direct tensor core reads from a copy slot.
+/// Layouts that support direct tensor core reads from a copy slot. The [module documentation](self) describes both.
 #[derive(Copy, Clone)]
 enum TileStorage {
-    /// Strides between cells along the output and contracting axes, in 16-byte units.
+    /// Unswizzled cells of 128 bytes. The two entries are the strides between cells along the output and contracting
+    /// axes, in units of 16 bytes.
     Cells([usize; 2]),
 
-    /// Number of rows in each 64-column group produced by a 128-byte-swizzled TMA transfer.
-    Swizzled(usize),
+    /// Swizzled column groups, as a TMA copy writes them. Each group holds `rows` matrix rows of `swizzle` bytes, where
+    /// `swizzle` is 64 or 128.
+    Swizzled { rows: usize, swizzle: usize },
 }
 
 impl MatrixPlan {
-    /// Returns the layout for a product reading a complete tile from the copy ring.
+    /// Returns the layout for a product pipeline reading a complete tile from the copy ring. `None` means that planning
+    /// found no native layout for the right-hand side input of the product.
     pub(super) fn product_tile(&self, id: InstructionId) -> Option<TileLayout> {
         self.tiles.get(&id).or_else(|| self.shared_tiles.get(&id)).copied()
     }
 }
 
-/// Recognizes a chain from one copied row to a right-hand side input. All shape changes stay local to the product's
+/// Returns the constant descriptor fields of a matrix in swizzled groups of `swizzle` bytes per row, either 64 or 128.
+///
+/// The stride spans eight rows. Only a transposed input uses the leading dimension to advance between swizzle groups.
+/// The other orientation selects the group in the base address, which [`swizzled_offset`] computes.
+pub(super) fn swizzled_descriptor(rows: usize, transpose: bool, swizzle: usize) -> u64 {
+    let mode = match swizzle {
+        64 => 4,
+        128 => 2,
+        _ => unreachable!(),
+    };
+    let sectors = swizzle / 16;
+    let leading = if transpose { rows * sectors } else { 0 };
+    (1 << 46) | ((8 * sectors as u64) << 32) | ((leading as u64) << 16) | (mode << 61)
+}
+
+/// Returns the distance from the start of a swizzled matrix to the elements that issue number `group` contracts, in
+/// units of 16 bytes. Each issue contracts `32 / element_bytes` elements.
+///
+/// A transposed input contracts over the rows, so each issue skips that many complete rows of a swizzle group.
+/// Otherwise, an issue advances by 32 bytes within a row and moves to the next swizzle group once the row ends.
+pub(super) fn swizzled_offset(
+    rows: usize,
+    transpose: bool,
+    swizzle: usize,
+    element_bytes: usize,
+    group: usize,
+) -> usize {
+    let sectors = swizzle / 16;
+    if transpose {
+        group * (32 / element_bytes) * sectors
+    } else {
+        let groups = swizzle / 32;
+        group / groups * rows * sectors + group % groups * 2
+    }
+}
+
+/// Returns the matrix before a transpose that exchanges its two axes, or `None` if `body` does not produce `value` with
+/// such a transpose.
+pub(super) fn transpose_input<Extension: KernelExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    value: AtomId,
+) -> Option<AtomId> {
+    let op = body.instructions().iter().find(|op| op.outputs() == [value])?;
+    let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Transpose(transpose))) = op.operation()
+    else {
+        return None;
+    };
+    (transpose.permutation().normalize(2).ok()? == [1, 0]).then_some(op.inputs()[0])
+}
+
+/// Finds the products of a region that can read their right-hand side input directly from a loaded tile.
+///
+/// Planning calls this function for the regions of a kernel that uses tensor memory with one block per cluster. It
+/// recognizes a chain from one copied row to a right-hand side input. All shape changes stay local to the product's
 /// region, so no layout metadata crosses control flow or changes the interpretation of another use.
+///
+/// ```text
+/// cells          tile load ─▶ reshape ─▶ transpose ─▶ reshape ─▶ matrix ┄▶ transpose ┄▶ product
+/// plain matrix   tile load ─▶ matrix ┄▶ transpose ┄▶ product
+/// ```
+///
+/// The second form is a matrix that a product pipeline can copy in swizzled groups. The final transpose is optional in
+/// both forms and decides which axis contracts. Only `F8E4M3FN` cells require it.
+///
+/// # Parameters
+///
+///   - `region`: Region to search. Nothing changes if it contains no tile load.
+///   - `uses`: Number of uses of each atom in the region.
+///   - `matrix`: Receives the layouts in [`MatrixPlan::tiles`] and [`MatrixPlan::shared_tiles`].
+///   - `depths`: Number of deferred operations behind each atom, where zero requires storage. When an ordinary product
+///     reads its tile directly, the function gives storage to the tile alone and defers the shape changes after it. It
+///     does the same for a plain tile whose only transpose becomes a view.
 pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     uses: &[usize],
@@ -161,21 +301,22 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
             && let KernelOperation::TileLoad(load) = load.operation()
             && let &[rows, columns] = load.block_shape()
             && rows.is_multiple_of(8)
-            && columns.is_multiple_of(MATRIX_COLUMNS)
-            && matches!(
-                region.atoms()[restored.index()].r#type().as_array_type().unwrap().data_type(),
-                DataType::BF16 | DataType::F16
-            )
         {
-            let contiguous_columns = right == restored;
-            let layout = TileLayout {
-                source: ValueId::new(region.id(), restored),
-                storage: TileStorage::Swizzled(rows),
-                contraction: if contiguous_columns { rows } else { columns },
-                contiguous_columns,
-                column_offset: 0,
-            };
-            matrix.shared_tiles.insert(id, layout);
+            // The block-scaled path expects ordinary `F8E4M3FN` rows or the explicit cell layout below.
+            let data_type = region.atoms()[restored.index()].r#type().as_array_type().unwrap().data_type();
+            let fp8 = matches!(data_type, DataType::F8E4M3FN | DataType::F8E5M2)
+                && matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(_)))
+                );
+
+            if (matches!(data_type, DataType::BF16 | DataType::F16) || fp8)
+                && columns.is_multiple_of(swizzle_columns(data_type))
+            {
+                let source = ValueId::new(region.id(), restored);
+                let layout = TileLayout::swizzled_matrix(source, rows, columns, right == restored, data_type);
+                matrix.shared_tiles.insert(id, layout);
+            }
         }
 
         // A plain transpose can pack directly from the original rows. Other users can still read the source tile
@@ -204,8 +345,8 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
         let cell_type = region.atoms()[cells.index()].r#type();
         let Some(shape) = cell_type.as_array_type().unwrap().static_shape() else { continue };
 
-        // A block-scaled product can use the raw copy only in the pipeline. Its ordinary path still packs
-        // the restored matrix. Consecutive FP8 cells span sixteen elements along the contracting axis.
+        // A block-scaled product can use the raw copy only in the pipeline. Its ordinary path still packs the restored
+        // matrix. Consecutive `F8E4M3FN` cells span sixteen elements along the contracting axis.
         if array.data_type() == DataType::F8E4M3FN {
             if restored != right
                 && rows.is_multiple_of(8)

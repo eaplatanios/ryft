@@ -264,26 +264,44 @@ impl CublasLt {
             };
         }
 
+        let context_get_current = symbol!(driver, "cuCtxGetCurrent");
+        let context_push_current = symbol!(driver, "cuCtxPushCurrent_v2");
+        let context_pop_current = symbol!(driver, "cuCtxPopCurrent_v2");
+        let stream_get_context = symbol!(driver, "cuStreamGetCtx");
+        let create = symbol!("cublasLtCreate");
+        let destroy = symbol!("cublasLtDestroy");
+        let status_name = symbol!("cublasLtGetStatusName");
+        let descriptor_create = symbol!("cublasLtMatmulDescCreate");
+        let descriptor_destroy = symbol!("cublasLtMatmulDescDestroy");
+        let descriptor_set_attribute = symbol!("cublasLtMatmulDescSetAttribute");
+        let layout_create = symbol!("cublasLtMatrixLayoutCreate");
+        let layout_destroy = symbol!("cublasLtMatrixLayoutDestroy");
+        let preference_create = symbol!("cublasLtMatmulPreferenceCreate");
+        let preference_destroy = symbol!("cublasLtMatmulPreferenceDestroy");
+        let preference_set_attribute = symbol!("cublasLtMatmulPreferenceSetAttribute");
+        let heuristic = symbol!("cublasLtMatmulAlgoGetHeuristic");
+        let matmul = symbol!("cublasLtMatmul");
+
         Ok(Self {
-            context_get_current: symbol!(driver, "cuCtxGetCurrent"),
-            context_push_current: symbol!(driver, "cuCtxPushCurrent_v2"),
-            context_pop_current: symbol!(driver, "cuCtxPopCurrent_v2"),
-            stream_get_context: symbol!(driver, "cuStreamGetCtx"),
-            _driver: driver,
-            create: symbol!("cublasLtCreate"),
-            destroy: symbol!("cublasLtDestroy"),
-            status_name: symbol!("cublasLtGetStatusName"),
-            descriptor_create: symbol!("cublasLtMatmulDescCreate"),
-            descriptor_destroy: symbol!("cublasLtMatmulDescDestroy"),
-            descriptor_set_attribute: symbol!("cublasLtMatmulDescSetAttribute"),
-            layout_create: symbol!("cublasLtMatrixLayoutCreate"),
-            layout_destroy: symbol!("cublasLtMatrixLayoutDestroy"),
-            preference_create: symbol!("cublasLtMatmulPreferenceCreate"),
-            preference_destroy: symbol!("cublasLtMatmulPreferenceDestroy"),
-            preference_set_attribute: symbol!("cublasLtMatmulPreferenceSetAttribute"),
-            heuristic: symbol!("cublasLtMatmulAlgoGetHeuristic"),
-            matmul: symbol!("cublasLtMatmul"),
             _library: library,
+            _driver: driver,
+            context_get_current,
+            context_push_current,
+            context_pop_current,
+            stream_get_context,
+            create,
+            destroy,
+            status_name,
+            descriptor_create,
+            descriptor_destroy,
+            descriptor_set_attribute,
+            layout_create,
+            layout_destroy,
+            preference_create,
+            preference_destroy,
+            preference_set_attribute,
+            heuristic,
+            matmul,
         })
     }
 

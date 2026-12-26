@@ -261,17 +261,27 @@ impl TransformerEngine {
             };
         }
 
+        let create_tensor = symbol!("nvte_create_tensor");
+        let destroy_tensor = symbol!("nvte_destroy_tensor");
+        let set_tensor_parameter = symbol!("nvte_set_tensor_param_v2");
+        let create_quantization = symbol!("nvte_create_quantization_config");
+        let destroy_quantization = symbol!("nvte_destroy_quantization_config");
+        let set_quantization_attribute = symbol!("nvte_set_quantization_config_attribute");
+        let transform_maxima = symbol!("nvte_hadamard_transform_amax");
+        let quantize_with_transform = symbol!("nvte_quantize_with_hadamard_transform");
+        let quantize = symbol!("nvte_quantize_v2");
+
         Ok(Self {
-            create_tensor: symbol!("nvte_create_tensor"),
-            destroy_tensor: symbol!("nvte_destroy_tensor"),
-            set_tensor_parameter: symbol!("nvte_set_tensor_param_v2"),
-            create_quantization: symbol!("nvte_create_quantization_config"),
-            destroy_quantization: symbol!("nvte_destroy_quantization_config"),
-            set_quantization_attribute: symbol!("nvte_set_quantization_config_attribute"),
-            transform_maxima: symbol!("nvte_hadamard_transform_amax"),
-            quantize_with_transform: symbol!("nvte_quantize_with_hadamard_transform"),
-            quantize: symbol!("nvte_quantize_v2"),
             _library: library,
+            create_tensor,
+            destroy_tensor,
+            set_tensor_parameter,
+            create_quantization,
+            destroy_quantization,
+            set_quantization_attribute,
+            transform_maxima,
+            quantize_with_transform,
+            quantize,
         })
     }
 

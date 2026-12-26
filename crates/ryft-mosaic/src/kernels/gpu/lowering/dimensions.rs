@@ -1,8 +1,43 @@
 //! Dimension arithmetic, scalar conversions and block mappings.
 //!
-//! A dimension travels through the program as a uniform MLIR index. The compiler checks dimension arithmetic in both
-//! the kernel body and each block mapping before lowering. Arithmetic whose bounds require a runtime assertion needs
-//! ordered failure handling. A checked scalar conversion traps before using an invalid extent.
+//! A dimension (e.g., an extent, a grid coordinate or a window start) travels through the program as an MLIR `index`
+//! value in a register. It is _uniform_, which means that every thread of the block computes the same value, so it
+//! needs no shared memory. Extents are never negative, so divisions, extrema and comparisons of dimensions are
+//! unsigned.
+//!
+//! # Failure Handling
+//!
+//! Planning checks dimension arithmetic in both the kernel body and each block mapping before emission. It admits an
+//! operation only if the declared bounds of its inputs prove that it cannot fail at runtime. For example, it rejects a
+//! subtraction whose result could be negative, because such arithmetic requires a runtime assertion and the device code
+//! has no ordered failure handling. Powers have no native lowering.
+//!
+//! A conversion from an integer scalar is the one checked operation that runs on the device. If the element type can
+//! represent a value outside the declared bounds, every thread compares the scalar with both ends of the range and
+//! traps before it uses an invalid extent.
+//!
+//! # Block Mappings
+//!
+//! Each kernel parameter owns a [`BlockMapping`], a small dimension program that turns the coordinates of one grid
+//! point into the first element of the parameter's window along each axis. Consider an `F32` parameter of shape
+//! `[4, 10]` with block shape `[2, 4]`, masked boundaries and a grid of extents `[2, 3]`. Its mapping multiplies each
+//! coordinate by the block extent. At the grid point `(1, 2)` it produces the starts `[2, 8]`. The diagram names the
+//! other windows by their grid point and shades the valid part of this one.
+//!
+//! ```text
+//!   grid coordinate 1 ──▶ multiply by 2 ──▶ row start 2
+//!   grid coordinate 2 ──▶ multiply by 4 ──▶ column start 8
+//!
+//!            column 0        4        8    10   12
+//!                   ┌────────┬────────┬────┬┄┄┄┄┐
+//!            row 0  │ (0, 0) │ (0, 1) │ (0, 2)  ┆
+//!                   ├────────┼────────┼────┼┄┄┄┄┤
+//!            row 2  │ (1, 0) │ (1, 1) │▒▒▒▒│    ┆ ◀── window of grid point (1, 2)
+//!                   └────────┴────────┴────┴┄┄┄┄┘
+//! ```
+//!
+//! The starts depend only on the grid point. Emission then clips the window to the array, so this window keeps the
+//! extents `[2, 4]` but only its first two columns are valid. Its first element has the flat index `2 * 10 + 8 = 28`.
 
 use ryft_core::{
     ArrayIrOperation, ArrayIrValue, Atom, ComparisonDirection, DataType, DimensionFromScalarOperation,
@@ -17,7 +52,10 @@ use crate::kernels::gpu::lowering::arrays::integer_predicate;
 use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append};
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Lowers dimension arithmetic when the type bounds prove that it cannot fail at runtime.
+    /// Emits the native `index` arithmetic for a dimension operation and returns its uniform result.
+    ///
+    /// Returns the error of [`validate_dimension`] unless the type bounds prove that the operation cannot fail at
+    /// runtime. `inputs` holds one value per operation input.
     pub(super) fn dimension(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -30,6 +68,8 @@ impl<'c, 't> Lowering<'c, 't> {
             DimensionOperation::Add(_) => append(block, arith::addi(inputs[0], inputs[1], self.location)?),
             DimensionOperation::Sub(_) => append(block, arith::subi(inputs[0], inputs[1], self.location)?),
             DimensionOperation::SaturatingSub(_) => {
+                // Raise the left-hand side input to the right-hand side input first so that the unsigned subtraction
+                // cannot underflow.
                 let maximum = append(block, arith::maxui(inputs[0], inputs[1], self.location)?)?;
                 append(block, arith::subi(maximum, inputs[1], self.location)?)
             }
@@ -42,7 +82,13 @@ impl<'c, 't> Lowering<'c, 't> {
         }
     }
 
-    /// Reads the scalar in every thread and traps before any out-of-bounds value can be used as an index.
+    /// Converts an integer scalar to a dimension. Reads the scalar in every thread and traps before any out-of-bounds
+    /// value can be used as an index.
+    ///
+    /// The scalar is widened to 64 bits with its own signedness and compared with both ends of the inclusive range that
+    /// the element type, the declared bounds and the maximum dimension extent all admit. The check is omitted if every
+    /// value of an unsigned element type is valid (e.g., a `U8` scalar with the bounds `0..256`). Reading a scalar from
+    /// shared memory also emits a block barrier, so a later write can reuse its storage.
     pub(super) fn dimension_from_scalar(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -54,6 +100,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let value = self.widen_index_scalar(block, value, data_type)?;
 
         if !operation.is_infallible_for(data_type) {
+            // Planning rejects a conversion whose range is empty.
             let range = operation.input_extent_range(data_type).unwrap();
             let lower = self.literal(block, DataType::I64, *range.start() as u64)?;
             let upper = self.literal(block, DataType::I64, *range.end() as u64)?;
@@ -72,7 +119,8 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::index_cast(value, self.mlir_context.index_type(), self.location)?)
     }
 
-    /// Compares non-negative dimension extents and publishes the Boolean result.
+    /// Compares two non-negative dimension extents with unsigned ordering, stores the Boolean result in the scalar
+    /// buffer `output` and publishes it with a block barrier.
     pub(super) fn compare_dimensions(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -87,8 +135,18 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Lowers the canonical flat mapping program to start indices, preserving instruction order and constant values.
-    /// Specialize scalar prefetch first, then supply one dimension binding per declared mapping input.
+    /// Emits the dimension program of a block mapping and returns the start of the parameter's window along each axis,
+    /// in elements.
+    ///
+    /// [`Self::grid`] calls this function once per parameter at each grid point and passes the starts to
+    /// [`Self::window`], which adds them to the origin and clips the valid extents. The program is lowered as a flat
+    /// list, preserving instruction order and constant values. Scalar prefetch must be specialized first, so that
+    /// `coordinates` supplies one value per declared mapping input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the number of coordinates differs from the number of mapping inputs, or the error
+    /// of [`validate_dimension`] for arithmetic that could fail.
     pub(super) fn mapping(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -127,8 +185,15 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// Checks the arithmetic shared by kernel bodies and block mappings. A scalar conversion can trap at the conversion
-/// site. Checked dimension arithmetic also needs to preserve the order of its possible failures.
+/// Checks that dimension arithmetic in a kernel body or a block mapping has a native lowering that cannot fail.
+///
+/// An operation whose input bounds do not prove success (e.g., a subtraction that could be negative) carries an
+/// execution effect for its runtime assertion, and this function rejects it. A scalar conversion can trap at the
+/// conversion site, but checked dimension arithmetic also needs to preserve the order of its possible failures.
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] for arithmetic that requires a runtime check and for powers.
 pub(super) fn validate_dimension(operation: &DimensionOperation<DimensionValue>) -> Result<(), Error> {
     if operation.effects().has_execution_effects() {
         return Err(Error::Unsupported {

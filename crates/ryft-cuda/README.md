@@ -388,8 +388,14 @@ differ from the portable ones, while the block scales, the forward product and r
 Record the recipe with the run and keep it when restarting from a checkpoint. The quantizer returns an error when it
 cannot round with the selected recipe.
 
+The native recipe also contracts the packed operands with cuBLASLt directly. Each product scales and converts its result
+in the same call, so it needs no full-size `f32` intermediate, and it returns the same bits as `ScaledDot` for the same
+operands. Matrices whose dimensions are multiples of 128 store their block scales in the order that this product reads.
+The session loads `libcublasLt` when it first executes such a product. To return to the portable packers and
+`ScaledDot`, construct the quantizer without `with_recipe`.
+
 The local weight encoder writes both orientations of each square tile and keeps a single scale per tile. With
-`block_scaled_dot_with_gathered_rhs`, devices agree on the global maximum before packing their local tiles. They gather
+`parallel_block_scaled_dot`, devices agree on the global maximum before packing their local tiles. They gather
 just one orientation and transpose it locally for the input gradient.
 
 Use finite inputs and positive finite global scales. The kernels accept complete local matrices whose dimensions are
@@ -404,6 +410,39 @@ not guarantee bitwise agreement across GPU or compiler versions.
 export XLA_FLAGS="--xla_gpu_deterministic_ops=true --xla_gpu_exclude_nondeterministic_ops=true \
 --xla_allow_excess_precision=false --xla_gpu_enable_command_buffer="
 ```
+
+### NVFP4 Quantization with Transformer Engine
+
+With the `transformer-engine` feature, [`TransformerEngineQuantizer`][transformer-engine] quantizes with the NVFP4
+kernels of NVIDIA [Transformer Engine][transformer-engine-library] 2.22 and contracts with cuBLASLt. The feature
+compiles a C++ exception guard, links no library and requires `panic = "unwind"`. A session loads
+`libtransformer_engine.so`, which the Python package of Transformer Engine installs, from the path of its runtime
+provider when a program first requires it. NVRTC must be on the library search path.
+
+```rust
+use ryft::cuda::xla::{TransformerEngineQuantizer, runtime_provider, transformer_engine_runtime_provider};
+use ryft::xla::{RuntimeExtensions, Session};
+use ryft::{BlockScaledDotConfiguration, DotDimensionNumbers};
+
+// SAFETY: The caller trusts this library and controls every submitted program.
+let engine = unsafe { transformer_engine_runtime_provider("/opt/te/libtransformer_engine.so") };
+
+// SAFETY: The caller submits no kernel images and excludes graph capture.
+let cuda = unsafe { runtime_provider() };
+let extensions = RuntimeExtensions::new().with_provider(engine)?.with_provider(cuda)?;
+let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+
+let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
+let options = BlockScaledDotConfiguration::nvfp4_training(dimensions)
+    .with_quantizer(TransformerEngineQuantizer::new());
+```
+
+The codes and block scales are those of the library and differ from both recipes of `Nvfp4Quantizer`. The stochastic
+rounding of a matrix reads the state that the product receives as the seed and the offset of the library's Philox
+generator, so equal states replay equal codes. The library quantizes whole device matrices whose dimensions are
+multiples of 128. Gather row-sharded weights before the product instead of using `parallel_block_scaled_dot`.
+The quantizer returns an error when the library cannot serve a request. Removing `with_quantizer` returns the
+projection to the portable implementation, and building without the feature removes the bridge.
 
 ## cuTile Compilation
 
@@ -812,6 +851,8 @@ RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
 [nvfp4]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.rs
 [nvfp4-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.cu
+[transformer-engine]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/transformer_engine.rs
+[transformer-engine-library]: https://github.com/NVIDIA/TransformerEngine
 [capture]: https://docs.rs/ryft-cuda/latest/ryft_cuda/struct.CudaKernelGraph.html#method.capture
 [compatibility]: https://docs.nvidia.com/cuda/archive/13.0.0/blackwell-compatibility-guide/index.html
 [cutile-ir]: https://crates.io/crates/cutile-ir
