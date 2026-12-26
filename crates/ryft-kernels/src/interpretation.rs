@@ -671,17 +671,16 @@ impl KernelCallOperation {
             .collect()
     }
 
-    /// Replays a body with checked inputs and the output types of the original call. Scalar prefetch inputs have
-    /// already been specialized away. Ordinary replay qualifies the body here, while scheduled replay uses the
-    /// qualification shared by all interleavings.
-    fn replay<Extension>(
-        &self,
+    /// Starts a body with checked inputs. Scalar prefetch inputs have already been specialized away. Ordinary replay
+    /// qualifies the body here and runs every grid point. Scheduled replay uses the qualification shared by all
+    /// interleavings and leaves its bodies suspended, as does a body that stops at its exchange points.
+    fn launch<'o, Extension>(
+        &'o self,
         eager: &EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>,
-        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        body: RegionRef<'o, ArrayIrValue<Array>, KernelOperation<Extension>>,
         mut inputs: impl Iterator<Item = Array>,
-        output_types: &[ArrayIrType],
         options: &KernelExecutionOptions<'_>,
-    ) -> Result<Vec<Array>, ProgramError>
+    ) -> Result<KernelLaunch<'o, Extension>, ProgramError>
     where
         EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>: Domain<
                 Type = ArrayIrType,
@@ -693,6 +692,13 @@ impl KernelCallOperation {
             KernelExtension + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
     {
         debug_assert!(self.prefetch_types().is_empty());
+
+        // Without the other devices, a received array would silently keep its previous contents.
+        if !options.exchanges && body.instructions().iter().any(|instruction| instruction.operation().is_exchange()) {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "a kernel with exchange points requires `PeerProtocol::interpret`".to_owned(),
+            });
+        }
 
         let mut scheduled_points;
         let mut generated_points;
@@ -766,10 +772,7 @@ impl KernelCallOperation {
         let remaining_steps = Rc::new(Cell::new(options.maximum_steps.unwrap_or(0)));
         let provenance = Rc::new(ProvenanceState::new());
 
-        // Keep the context alive across a failed step, which consumes its interpreter. The context owns the allocation
-        // records needed to clean up that grid point.
-        let mut replays = Vec::new();
-
+        let mut bodies = Vec::new();
         for (point_index, coordinate) in points.into_iter().enumerate() {
             let mut validity = BTreeMap::new();
             let mut publications = Vec::new();
@@ -862,6 +865,7 @@ impl KernelCallOperation {
                     region_allocations: RefCell::new(Vec::new()),
                     coordinate,
                     scheduled: options.scheduled.is_some(),
+                    exchanges: options.exchanges,
                     maximum_steps: options.maximum_steps,
                     remaining_steps: remaining_steps.clone(),
                     nan_checks: options.nan_checks,
@@ -872,81 +876,162 @@ impl KernelCallOperation {
                 }),
             };
 
-            if options.scheduled.is_some() {
-                debug_assert!(publications.is_empty());
-                let interpreter = RegionInterpreter::new(context.clone(), body, windows)?;
-                replays.push((context, 0, Some(interpreter)));
+            if options.scheduled.is_some() || options.exchanges {
+                let interpreter = Some(RegionInterpreter::new(context.clone(), body, windows)?);
+                bodies.push(SuspendedBody { context, position: 0, interpreter, publications });
                 continue;
             }
 
             context.charge_step(self.name())?;
             context.replay_region(body, windows, true)?;
             context.validate_no_pending_copies(None)?;
-
-            for (source, destination) in publications {
-                copy_window(&source, &destination, &mut initialization.borrow_mut())?;
-                initialization.borrow_mut().remove(&source.id());
-            }
+            context.publish_windows(publications)?;
         }
 
-        if let Some(scheduled) = options.scheduled {
-            // A failed step consumes its interpreter. Catch errors here so every grid point still releases its roots.
-            let scheduled_result = (|| -> Result<(), ProgramError> {
-                let instruction_count = body.instructions().len();
-                for &program in scheduled.order {
-                    // The scheduler emits each instruction occurrence once, in program order within a point.
-                    let (context, position, slot) = &mut replays[program];
-                    if *position == 0 {
-                        context.charge_step(self.name())?;
-                    }
+        Ok(KernelLaunch { operation: self, body, roots, bodies })
+    }
+}
 
-                    context.state.instruction.set(Some(InstructionId::new(body.id(), *position)));
+/// One grid point stopped between two instructions of its body.
+struct SuspendedBody<'o, Extension: KernelExtension>
+where
+    KernelContext<Extension>: Context<Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
+{
+    /// Owner of the allocation records. A failed step consumes the interpreter, but cleanup still needs these records.
+    context: KernelContext<Extension>,
 
-                    let interpreter = slot.take().unwrap().step()?;
+    /// Index of the next instruction.
+    position: usize,
 
-                    *position += 1;
-                    if *position == instruction_count {
-                        context.validate_no_pending_copies(None)?;
-                        interpreter.finish()?;
-                        context.release_region_allocations(0, None)?;
-                    } else {
-                        *slot = Some(interpreter);
-                    }
-                }
+    /// Values of the instructions that ran so far, or [`None`] once the body finished or failed.
+    interpreter: Option<RegionInterpreter<'o, KernelContext<Extension>>>,
 
-                // Empty bodies have no instruction occurrences, but entering each body still costs a step.
-                for (context, position, slot) in &mut replays {
-                    if let Some(interpreter) = slot.take() {
-                        if *position == 0 {
-                            context.charge_step(self.name())?;
-                        }
+    /// Private tiles and the parameter windows that receive them after the last instruction.
+    publications: Vec<(ArrayReference<Array>, ArrayReference<Array>)>,
+}
 
-                        context.validate_no_pending_copies(None)?;
-                        interpreter.finish()?;
-                        context.release_region_allocations(0, None)?;
-                    }
-                }
+/// Parameter storage of one launch and the bodies that still have instructions to run.
+pub(crate) struct KernelLaunch<'o, Extension: KernelExtension>
+where
+    KernelContext<Extension>: Context<Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
+{
+    /// Call that declares the parameters.
+    operation: &'o KernelCallOperation,
 
-                Ok(())
-            })();
+    /// Instructions shared by all bodies.
+    body: RegionRef<'o, ArrayIrValue<Array>, KernelOperation<Extension>>,
 
-            if let Err(error) = scheduled_result {
-                // Release every surviving handle, preserving the first error even if cleanup also fails.
-                for (context, _, _) in replays {
-                    let _ = context.release_region_allocations(0, None);
-                }
+    /// One storage root per parameter in declaration order.
+    roots: Vec<ArrayReference<Array>>,
 
-                return Err(error);
-            }
-        }
+    /// Suspended grid points in row-major order. The list is empty when the launch already ran every body.
+    bodies: Vec<SuspendedBody<'o, Extension>>,
+}
 
-        self.parameters()
+impl<'o, Extension> KernelLaunch<'o, Extension>
+where
+    EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>: Domain<
+            Type = ArrayIrType,
+            Value = ArrayIrValue<Array>,
+            Constant = ArrayIrValue<Array>,
+            Operation = KernelOperation<Extension>,
+        >,
+    Extension: KernelExtension + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
+{
+    /// Returns the storage of the outputs in the order of [`Self::finish`]. A peer protocol reads and writes it while
+    /// the body is suspended.
+    pub(crate) fn outputs(&self) -> impl Iterator<Item = &ArrayReference<Array>> {
+        self.operation
+            .parameters()
             .iter()
-            .zip(roots)
+            .zip(&self.roots)
             .filter(|(parameter, _)| parameter.access() != KernelParameterAccess::ReadOnly)
+            .map(|(_, root)| root)
+    }
+
+    /// Runs the instructions selected by `order`, which lists the grid point of each step.
+    fn interleave(&mut self, order: &[usize]) -> Result<(), ProgramError> {
+        self.release_on_error(|launch| {
+            // The scheduler emits each instruction occurrence once, in program order within a point.
+            for &program in order {
+                launch.step(program)?;
+                if launch.bodies[program].position == launch.body.instructions().len() {
+                    launch.finish_body(program)?;
+                }
+            }
+
+            // Empty bodies have no instruction occurrences, but entering each body still costs a step.
+            for program in 0..launch.bodies.len() {
+                if launch.bodies[program].interpreter.is_some() {
+                    launch.finish_body(program)?;
+                }
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Runs the only body up to and including its next exchange point, or to its end after the last one. The group then
+    /// stores the received arrays before the next call, so the instruction itself has nothing left to do.
+    pub(crate) fn resume(&mut self) -> Result<(), ProgramError> {
+        self.release_on_error(|launch| {
+            let instructions = launch.body.instructions();
+            while let Some(instruction) = instructions.get(launch.bodies[0].position) {
+                launch.step(0)?;
+                if instruction.operation().is_exchange() {
+                    return Ok(());
+                }
+            }
+            launch.finish_body(0)
+        })
+    }
+
+    /// Returns the completed outputs with the placement of `output_types`.
+    pub(crate) fn finish(self, output_types: &[ArrayIrType]) -> Result<Vec<Array>, ProgramError> {
+        self.outputs()
             .zip(output_types)
-            .map(|((_, root), r#type)| with_sharding_of(root.freeze()?, <&ArrayType>::try_from(r#type)?))
+            .map(|(root, r#type)| with_sharding_of(root.freeze()?, <&ArrayType>::try_from(r#type)?))
             .collect()
+    }
+
+    /// Runs one instruction of one body.
+    fn step(&mut self, program: usize) -> Result<(), ProgramError> {
+        let SuspendedBody { context, position, interpreter, .. } = &mut self.bodies[program];
+        if *position == 0 {
+            context.charge_step(self.operation.name())?;
+        }
+
+        context.state.instruction.set(Some(InstructionId::new(self.body.id(), *position)));
+        *interpreter = Some(interpreter.take().unwrap().step()?);
+        *position += 1;
+        Ok(())
+    }
+
+    /// Checks one body after its last instruction and publishes its private tiles.
+    fn finish_body(&mut self, program: usize) -> Result<(), ProgramError> {
+        let SuspendedBody { context, position, interpreter, publications } = &mut self.bodies[program];
+        if *position == 0 {
+            context.charge_step(self.operation.name())?;
+        }
+
+        context.validate_no_pending_copies(None)?;
+        interpreter.take().unwrap().finish()?;
+        context.release_region_allocations(0, None)?;
+        context.publish_windows(std::mem::take(publications))
+    }
+
+    /// Releases every surviving handle if `run` fails, preserving the first error even if cleanup also fails.
+    fn release_on_error(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError> {
+        let result = run(self);
+        if result.is_err() {
+            for body in &self.bodies {
+                let _ = body.context.release_region_allocations(0, None);
+            }
+        }
+        result
     }
 }
 
@@ -990,14 +1075,9 @@ where
         // The body of a staged call is replayed in the simplified form that a definition of it holds, so the
         // interpretation of a program does not depend on whether that program was simplified first.
         let body = driver.region(0)?.to_program().into_simplified()?;
-        self.replay(
-            context,
-            body.entry_region_ref(),
-            arrays,
-            &output_types,
-            &KernelExecutionOptions::new(DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS),
-        )
-        .map(|outputs| outputs.into_iter().map(ArrayIrValue::Array).collect())
+        let options = KernelExecutionOptions::new(DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS);
+        let outputs = self.launch(context, body.entry_region_ref(), arrays, &options)?.finish(&output_types)?;
+        Ok(outputs.into_iter().map(ArrayIrValue::Array).collect())
     }
 }
 
@@ -1030,14 +1110,34 @@ where
         &self.definition
     }
 
+    /// Returns the types of the completed outputs, including their placement.
+    #[inline]
+    pub(crate) fn output_types(&self) -> &[ArrayIrType] {
+        &self.output_types
+    }
+
+    /// Starts the body without running it so that a peer protocol can run its steps at each exchange point.
+    /// Qualification is subject to the supplied budget.
+    pub(crate) fn suspend(&self, qualification_budget: usize) -> Result<KernelLaunch<'_, Extension>, ProgramError> {
+        self.launch(&KernelExecutionOptions { exchanges: true, ..KernelExecutionOptions::new(qualification_budget) })
+    }
+
     /// Replays this invocation under the supplied qualification and execution limits.
     fn replay(&self, options: KernelExecutionOptions<'_>) -> Result<Vec<Array>, ProgramError> {
-        self.definition.operation().replay(
+        let mut launch = self.launch(&options)?;
+        if let Some(scheduled) = options.scheduled {
+            launch.interleave(scheduled.order)?;
+        }
+        launch.finish(&self.output_types)
+    }
+
+    /// Binds the inputs of this invocation to fresh parameter storage.
+    fn launch(&self, options: &KernelExecutionOptions<'_>) -> Result<KernelLaunch<'_, Extension>, ProgramError> {
+        self.definition.operation().launch(
             &EagerContext::new(),
             self.definition.body().entry_region_ref(),
             self.inputs.iter().cloned(),
-            &self.output_types,
-            &options,
+            options,
         )
     }
 
@@ -1127,6 +1227,9 @@ struct KernelExecutionOptions<'o> {
 
     /// The interleaving and shared launch data supplied by the scheduler. With [`None`], grid points run one at a time.
     scheduled: Option<ScheduledReplay<'o>>,
+
+    /// Whether the caller resumes the body after each exchange point. Any other replay rejects such a body.
+    exchanges: bool,
 }
 
 impl KernelExecutionOptions<'_> {
@@ -1140,6 +1243,7 @@ impl KernelExecutionOptions<'_> {
             infinity_checks: false,
             trace: None,
             scheduled: None,
+            exchanges: false,
         }
     }
 
@@ -1172,7 +1276,7 @@ struct KernelTraceState {
 /// body passes initialization qualification. Portable operations use their ordinary eager rules, and [`KernelDriver`]
 /// routes nested regions and operations bound by those rules through the same context.
 #[derive(Clone)]
-struct KernelContext<Extension: KernelExtension> {
+pub(crate) struct KernelContext<Extension: KernelExtension> {
     /// Canonical eager arithmetic and reference semantics.
     eager: EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>,
 
@@ -1398,9 +1502,9 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
     fn validate_consumption_scope(&self, operation: &'static str, id: ReferenceId) -> Result<(), ProgramError> {
         let scope = self.state.region_scope.get();
 
-        // Scheduled replay steps the body directly at scope zero. Like a region entered through `replay_region`, it
-        // owns only its local allocations, even when a rule supplies a previously unseen handle.
-        if (scope != 0 || self.state.scheduled)
+        // Suspended bodies run directly at scope zero. Like a region entered through `replay_region`, they own only
+        // their local allocations, even when a rule supplies a previously unseen handle.
+        if (scope != 0 || self.state.scheduled || self.state.exchanges)
             && !self
                 .state
                 .region_allocations
@@ -1413,6 +1517,19 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Copies the valid elements of each private tile back to its parameter window and retires the tile.
+    fn publish_windows(
+        &self,
+        publications: Vec<(ArrayReference<Array>, ArrayReference<Array>)>,
+    ) -> Result<(), ProgramError> {
+        let mut initialization = self.state.initialization.borrow_mut();
+        for (source, destination) in publications {
+            copy_window(&source, &destination, &mut initialization)?;
+            initialization.remove(&source.id());
+        }
         Ok(())
     }
 
@@ -1990,7 +2107,7 @@ where
         });
 
         match semantics {
-            KernelExtensionMemorySemantics::Synchronous => {
+            KernelExtensionMemorySemantics::Synchronous | KernelExtensionMemorySemantics::Exchange => {
                 if allocations.next().is_some() || accesses.any(|(_, mode)| mode.is_consuming()) {
                     return Err(ProgramError::MalformedProgram(format!(
                         "extension `{reported_name}` cannot allocate or consume references with synchronous memory \
@@ -2159,7 +2276,7 @@ where
         // must be live on entry and survive the rule, including references without declared accesses.
         let mut reservations = Vec::new();
         let excluded_input = match semantics {
-            KernelExtensionMemorySemantics::Synchronous => {
+            KernelExtensionMemorySemantics::Synchronous | KernelExtensionMemorySemantics::Exchange => {
                 self.validate_scheduled_accesses(effects, selected_references, false)?;
                 self.validate_reservations(effects, reported_name, inputs, selected_references, None, None)?;
                 self.validate_unmasked_inputs(effects, reported_name, selected_references)?;
@@ -2272,7 +2389,7 @@ where
         }
 
         match semantics {
-            KernelExtensionMemorySemantics::Synchronous => {
+            KernelExtensionMemorySemantics::Synchronous | KernelExtensionMemorySemantics::Exchange => {
                 let outputs = extension.interpret(&self.eager, driver, inputs)?;
                 let outputs =
                     self.validate_extension_outputs(reported_name, outputs, &expected_output_types, live_inputs, None)?;
@@ -2932,6 +3049,9 @@ struct KernelContextState {
     /// Whether replay runs under an explicit instruction schedule from the schedule explorer.
     scheduled: bool,
 
+    /// Whether the body stays suspended at its exchange points while a peer protocol runs.
+    exchanges: bool,
+
     /// Optional host step limit of the whole invocation, retained for exact diagnostics.
     maximum_steps: Option<usize>,
 
@@ -2963,8 +3083,8 @@ enum ParameterRootAccess {
     /// Declared [`KernelParameterAccess::ReadOnly`], which admits only [`ReferenceAccessMode::Read`] accesses.
     ReadOnly,
 
-    /// Declared [`KernelParameterAccess::ReadWrite`] whose static body summary observes no mutating accesses, so
-    /// qualification waived parallel disjointness and dynamic bindings may only read it.
+    /// Declared [`KernelParameterAccess::ReadWrite`] whose static body summary observes no mutating accesses,
+    /// so qualification waived parallel disjointness and dynamic bindings may only read it.
     Unmutated,
 
     /// Declared [`KernelParameterAccess::ReadWrite`] whose static body summary mutates it exclusively through
@@ -4718,6 +4838,7 @@ mod tests {
                 region_allocations: RefCell::new(Vec::new()),
                 coordinate: vec![],
                 scheduled: false,
+                exchanges: false,
                 maximum_steps: Some(100),
                 remaining_steps: Rc::new(Cell::new(100)),
                 nan_checks: false,
@@ -7671,6 +7792,24 @@ mod tests {
                 provenance: Provenance::scope(scope, Provenance::unknown()),
             }),
         );
+    }
+
+    #[test]
+    fn test_kernel_definition_interpret_rejects_exchange_points() {
+        let definition = KernelDefinition::<TestExtension>::trace(float_copy_call(), |(references, _)| {
+            let operation = KernelOperation::Extension(TestExtension::Exchange { publish: 0, receive: 1 });
+            references[1].context().bind(operation, vec![], &[references[1].clone()]).map(drop)
+        })
+        .unwrap();
+        let expected = Err(ProgramError::UnsupportedOperation {
+            message: "a kernel with exchange points requires `PeerProtocol::interpret`".to_owned(),
+        });
+        let inputs = vec![Array::scalar(3.0f32).unwrap()];
+        assert_eq!(definition.interpret(inputs.clone(), 1), expected);
+
+        let mut trace = Vec::new();
+        assert_eq!(definition.interpret_with_trace(inputs, &KernelDebugOptions::new(), &mut trace), expected);
+        assert!(trace.is_empty());
     }
 
     #[test]

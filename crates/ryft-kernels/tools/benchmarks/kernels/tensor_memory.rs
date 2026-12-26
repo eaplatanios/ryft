@@ -1,7 +1,7 @@
 //! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
 //! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. Separate device
-//! tests check opt-in shared memory, pipelined products across loop iterations, packed attention tiles, centered
-//! projections, split output channels and `MXFP8` and `NVFP4` products with per-block scales.
+//! tests check opt-in shared memory, `I32` and `F16` accumulators, pipelined products across loop iterations, packed
+//! attention tiles, centered projections, split output channels and `MXFP8` and `NVFP4` products with per-block scales.
 
 use std::env;
 use std::num::NonZeroUsize;
@@ -21,9 +21,10 @@ use ryft::mosaic::kernels::gpu::{
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{KernelCompilerBinding, KernelExtension as XlaKernelExtension};
 use ryft::{
-    Add, Array, ArrayElement, ArrayIrType, ArrayType, BlockQuantizedValue, Compare, Context, DataType, Dot,
-    DotDimensionNumbers, ParameterProjection, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, ScaledDot,
-    Slice, StagingContext, Tracer, Transpose, Typed, ValueProjection, bf16, f4e2m1fn, f8e4m3fn, f8e8m0fnu, f16, kernel,
+    Add, Array, ArrayElement, ArrayIrType, ArrayType, BlockQuantizedValue, Compare, Context, ConvertElementType,
+    DataType, Dot, DotDimensionNumbers, ParameterProjection, ProgramError, ProjectedValue, ReferenceRead,
+    ReferenceWrite, ScaledDot, Slice, StagingContext, Tracer, Transpose, Typed, ValueProjection, bf16, f4e2m1fn,
+    f8e4m3fn, f8e8m0fnu, f16, kernel,
 };
 
 use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
@@ -414,6 +415,75 @@ where
     Ok(())
 }
 
+/// Continue a product from an initial matrix. The element type of the result selects the type of the accumulator. If
+/// `transfer` is a store or copy, use it to place the left matrix in tensor memory before the product.
+fn continued_product(sample: &Sample, transfer: Option<TmemOperation>) -> KernelDefinition<GpuOperation> {
+    KernelDefinition::trace(product_call(sample), |(references, _)| {
+        let [left, right, initial, output] = references.as_slice() else { unreachable!() };
+        let context = left.context();
+        let left_type = sample.inputs()[0].r#type();
+        let columns = left_type.dimension(1).value().unwrap() as u16;
+        let input = TmemOperation::AllocateInput { rows: ROWS as u16, columns, data_type: left_type.data_type() };
+        let data_type = sample.expected()[0].r#type().data_type();
+        let allocation = TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type };
+
+        let mut left = left.read()?;
+        let mut product = TmemOperation::Mma { accumulate: true };
+        if let Some(transfer) = transfer {
+            let input = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
+            let inputs = [left, input.clone()];
+            if transfer == TmemOperation::Copy {
+                issue_and_wait(transfer, &inputs)?;
+            } else {
+                context.bind(Extension(Tmem(transfer)), vec![], &inputs)?;
+            }
+            left = input;
+            product = TmemOperation::MmaFromTmem { accumulate: true };
+        }
+
+        let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+        context.bind(Extension(Tmem(TmemOperation::Store)), vec![], &[initial.read()?, accumulator.clone()])?;
+        issue_and_wait(product, &[left.clone(), right.read()?, accumulator.clone()])?;
+
+        let result = context.bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(&accumulator))?;
+        output.write(&result[0])?;
+        context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[accumulator])?;
+        if transfer.is_some() {
+            context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[left])?;
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// Multiply matrices whose integer elements span `period` consecutive values centered at zero, then add `initial`. Sums
+/// wrap like `I32` accumulators.
+fn continued_sample(inputs: [DataType; 2], accumulator: DataType, period: usize, initial: i32) -> Sample {
+    // The smallest left matrix of `I8` elements that tensor memory accepts has 64 columns.
+    let contraction = 64;
+    let matrix =
+        |count, factor| (0..count).map(|i| (factor * i % period) as i32 - period as i32 / 2).collect::<Vec<_>>();
+    let left = matrix(ROWS * contraction, 73);
+    let right = matrix(contraction * COLUMNS, 131);
+    let expected = (0..ROWS * COLUMNS).map(|i| {
+        let row = &left[i / COLUMNS * contraction..][..contraction];
+        row.iter()
+            .enumerate()
+            .fold(initial, |sum, (k, left)| sum.wrapping_add(left * right[k * COLUMNS + i % COLUMNS]))
+    });
+    let expected = expected.collect::<Vec<_>>();
+
+    let encode = |rows, values: Vec<i32>, data_type| {
+        Array::matrix(rows, values.len() / rows, values).unwrap().convert_element_type(data_type).unwrap()
+    };
+    let inputs = vec![
+        encode(ROWS, left, inputs[0]),
+        encode(contraction, right, inputs[1]),
+        encode(ROWS, vec![initial; ROWS * COLUMNS], accumulator),
+    ];
+    Sample::new(inputs, vec![encode(ROWS, expected, accumulator)])
+}
+
 /// Keep the left-hand side input and accumulator in tensor memory across a runtime number of iterations.
 fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
     KernelDefinition::trace(product_call(sample), |(references, _)| {
@@ -421,7 +491,8 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
         let context = left.context();
         let input =
             TmemOperation::AllocateInput { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::BF16 };
-        let allocation = TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16 };
+        let allocation =
+            TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::F32 };
         let operand = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
         let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
 
@@ -654,7 +725,7 @@ fn explicit_scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
         let columns = sample.inputs()[3].r#type().static_shape().unwrap().dimensions()[0] as u16;
 
         // Tensor memory allocations must be issued in nonincreasing column order.
-        let allocation = TmemOperation::Allocate { rows, columns };
+        let allocation = TmemOperation::Allocate { rows, columns, data_type: DataType::F32 };
         let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
         for (index, rows) in [(2, rows), (3, columns)] {
             let source = references[index].read()?;
@@ -944,6 +1015,42 @@ fn test_dynamic_shared_memory_on_cuda() {
 
 #[test]
 #[ignore = "requires a CUDA 13 device with tensor memory"]
+fn test_tensor_memory_accumulation_type_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+
+        // Sums can cross either limit of `I32`. All partial sums of the floating-point products are exact in `F16`.
+        let mut cases = vec![
+            (continued_sample([DataType::I8; 2], DataType::I32, 251, i32::MAX), None),
+            (continued_sample([DataType::I8; 2], DataType::I32, 251, i32::MIN), Some(TmemOperation::Store)),
+            (continued_sample([DataType::I8; 2], DataType::I32, 251, i32::MIN), Some(TmemOperation::Copy)),
+            (continued_sample([DataType::F16; 2], DataType::F16, 7, 1024), None),
+        ];
+        for left in [DataType::F8E4M3FN, DataType::F8E5M2] {
+            for right in [DataType::F8E4M3FN, DataType::F8E5M2] {
+                for accumulator in [DataType::F16, DataType::F32] {
+                    for transfer in [None, Some(TmemOperation::Store), Some(TmemOperation::Copy)] {
+                        cases.push((continued_sample([left, right], accumulator, 7, 1024), transfer));
+                    }
+                }
+            }
+        }
+        for (sample, transfer) in cases {
+            let definition = continued_product(&sample, transfer);
+            assert_eq!(definition.interpret(sample.inputs().to_vec(), 1).unwrap(), sample.expected());
+            let options = Options::default();
+            let (_, program) =
+                compile_product(runner, "continued", &definition, target.clone(), options, KernelSchedule::default());
+            check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+        }
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with tensor memory"]
 fn test_tensor_memory_loop_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
@@ -964,9 +1071,9 @@ fn test_tensor_memory_loop_on_cuda() {
                 let copies = report
                     .settings()
                     .values()
-                    .filter(|setting| matches!(setting, KernelSetting::Applied(name) if name == "cp.async"))
+                    .filter(|setting| matches!(setting, KernelSetting::Applied(name) if name == "cp.async.bulk"))
                     .count();
-                assert_eq!(copies, 2);
+                assert_eq!(copies, 2, "{report:?}");
             }
 
             let (_, program) =

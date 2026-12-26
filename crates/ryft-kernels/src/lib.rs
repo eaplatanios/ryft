@@ -104,7 +104,10 @@
 //! `chunk_elements` to one or more peer inputs or to a single gather to request [bounded staging](PeerStaging) during
 //! execution. The program reads the copies only when all of its staged windows are ready. An `#[output(peer, ...)]`
 //! reference writes a complete output for the other device in a pair. Neither body may read that output during the
-//! call.
+//! call. [`PeerKernel::verify_protocol`] checks that [signals](PeerSignal) and [waits](PeerStep::Wait) order
+//! conflicting [transfers](PeerTransfer) and make incoming outputs visible before each rank reads its results. Use
+//! [`PeerProtocol::interpret`] to evaluate the verified steps on the host. The body of a compiler-specific kernel can
+//! also pause at [exchange points](PeerKernel::exchange_points) while the protocol exchanges values.
 //!
 //! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
 //! inputs in binding order and a function for checking and packing the outputs. This allows a caller to choose how to
@@ -560,8 +563,8 @@ pub mod transforms;
 pub mod validation;
 
 pub use authoring::{
-    KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill, KernelRead,
-    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStream,
+    Im2Col, KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill, KernelRead,
+    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStep, TileStream, planar_snake,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
@@ -600,7 +603,10 @@ pub use operations::{
     KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
-pub use peers::{PeerBinding, PeerKernel, PeerStaging};
+pub use peers::{
+    PeerAccess, PeerBinding, PeerKernel, PeerProtocol, PeerReduction, PeerSignal, PeerStaging, PeerStep, PeerTransfer,
+    PeerWindow,
+};
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};
 pub use readback::{KernelReadback, KernelReadbackBuffer, KernelReadbackBuffers};
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};

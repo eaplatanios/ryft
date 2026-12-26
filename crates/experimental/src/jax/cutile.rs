@@ -267,10 +267,10 @@ unsafe extern "C" fn cutile_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut 
 /// Executes the cuTile vector-add program on `7 + 35` and asserts the exact device result.
 fn execute_cutile_add(client: &Client<'_>, executable: &LoadedExecutable<'_>, device: &Device<'_>) {
     let lhs = client
-        .buffer(7i32.to_ne_bytes().as_slice(), BufferType::I32, &[1], None, device.clone(), None)
+        .buffer(7i32.to_ne_bytes().as_slice(), BufferType::I32, [1], None, device.clone(), None)
         .unwrap();
     let rhs = client
-        .buffer(35i32.to_ne_bytes().as_slice(), BufferType::I32, &[1], None, device.clone(), None)
+        .buffer(35i32.to_ne_bytes().as_slice(), BufferType::I32, [1], None, device.clone(), None)
         .unwrap();
     let execution_inputs = [ExecutionInput::from(lhs), ExecutionInput::from(rhs)];
     let inputs = ExecutionDeviceInputs::from(execution_inputs.as_slice());
@@ -350,13 +350,13 @@ fn test_cutile_cubin_on_xla_ffi_cuda_stream() {
             // independent compilations, including the enclosing executable's ahead-of-time persistence path.
             for _ in 0..8 {
                 let executable = client.compile(&test_program(), &options).unwrap();
-                execute_cutile_add(&client, &executable, &device);
+                execute_cutile_add(client, &executable, &device);
 
                 let serialized = executable.executable().unwrap().serialize().unwrap();
                 let reloaded = client
                     .deserialize_and_load_executable(serialized.data(), Some(&options), &LoadOptions::default())
                     .unwrap();
-                execute_cutile_add(&client, &reloaded, &device);
+                execute_cutile_add(client, &reloaded, &device);
                 drop(reloaded);
                 drop(executable);
 

@@ -174,10 +174,13 @@ def attach_tensor_memory(db, records, uuid):
         rows = list(group)
         n = len(rows)
 
-        # Compilation can run unrelated kernels before each shape. Every activity from the first invocation through the
-        # final changed-input check must belong to this shape's invocation or validation loops.
-        position = events.index(calls[offset][0])
+        # Compilation can run unrelated kernels before each shape. Each program uploads its own operands immediately
+        # before its first check and again before checking the replacement inputs.
         inputs = [4096, 1024] * count
+        position = events.index(calls[offset][0]) - len(inputs)
+        if position < 0:
+            raise ValueError("missing initial tensor memory input uploads")
+
         times = [[] for _ in rows]
         for iteration, first in enumerate([0, *range(rounds), 0, 0]):
             for index in range(n):
@@ -186,7 +189,7 @@ def attach_tensor_memory(db, records, uuid):
                 call = calls[offset]
                 offset += 1
 
-                uploads = [(1, size) for size in inputs] if iteration == rounds + 2 else []
+                uploads = [(1, size) for size in inputs] if iteration in (0, rounds + 2) else []
                 checks = [(2, size) for size in [16384, *inputs]] if iteration == 0 or iteration > rounds else []
                 stop = position + len(uploads) + len(call) + len(checks)
                 active = events[position:stop]

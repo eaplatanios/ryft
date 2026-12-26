@@ -49,9 +49,10 @@ with 512 channels.
 - `cutile` visits tiles in 256-entry windows using `U8` indices. `absolute` uses one counted loop over the same
   ordered visits using `U32` indices with clamping enabled. Both use eight worker warps and own 128 output
   rows locally and 64 globally.
-- `mosaic` always owns 128 rows. The local layer uses the example's windowed indices. The global layer uses one counted
-  loop with absolute indices, avoiding the cost of unrolling a long sequence of windows. The compiler splits 512 output
-  channels across blocks and repeats the score products.
+- `mosaic` always owns 128 rows and uses the hardware approximation for `F32` exponentials. The local layer uses the
+  example's windowed indices. The global layer uses one counted loop with absolute indices, avoiding the cost of
+  unrolling a long sequence of windows. The compiler splits 512 output channels across blocks and repeats the score
+  products.
 - `fused` uses the same Mosaic forward pass. Each backward program owns a tile of keys and values and visits every
   query head that shares them before advancing to the next query tile. It scans from the first key to the largest
   subtree end without a backward visit table. Both layers use 128-by-128 tiles and two pipeline stages. Two blocks

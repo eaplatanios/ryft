@@ -229,6 +229,17 @@ CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --no
     kernels::tensor_memory::test_dynamic_shared_memory_on_cuda
 ```
 
+The [accumulator test](kernels/tensor_memory.rs) adds a product to an initial matrix stored in tensor memory. The `I8`
+products start at the limits of `I32` and must wrap on overflow. An `F16` product accumulates in `F16`, and all four
+pairs of `F8E4M3FN` and `F8E5M2` matrices accumulate in both `F16` and `F32`. The 8-bit products read the left matrix
+from shared memory or from tensor memory after a store or copy. Every result, including host interpretation, must match
+the integer reference exactly.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_tensor_memory_accumulation_type_on_cuda
+```
+
 The [loop test](kernels/tensor_memory.rs) keeps the left matrix and accumulator in tensor memory. Each iteration reads
 two different tiles and doubles the accumulator between products. The test compares one and three pipeline stages with
 the same host reference for runtime limits −1, 0, 1, 3, 7 and 8. The negative limit skips the loop. Seven iterations

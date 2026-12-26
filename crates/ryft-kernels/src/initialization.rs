@@ -41,6 +41,10 @@
 //!     pending copy reservations across its destination view without establishing coverage because its tile position is
 //!     dynamic. An atomic tile store also requires the destination view to be initialized. Its updates exclude padding
 //!     in a masked parameter window.
+//!   - **Exchange Points:** A [point](KernelExtensionMemorySemantics::Exchange) reads every published parameter and
+//!     writes every received one completely. The verifier of a [peer protocol](crate::PeerKernel::verify_protocol)
+//!     checks that the group really stores those elements. A point must suspend the entry region of a kernel with one
+//!     program and name whole write-only parameters with in-bounds windows. No copy can be pending there.
 //!   - **Masked Accesses:** A [`MaskedLoadOperation`](crate::MaskedLoadOperation),
 //!     [`MaskedStoreOperation`](crate::MaskedStoreOperation), [`MaskedSwapOperation`](crate::MaskedSwapOperation), or
 //!     [`MaskedAtomicAddUpdateOperation`](crate::MaskedAtomicAddUpdateOperation) whose mask is statically known from
@@ -324,6 +328,9 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
             .static_extents()
             .ok_or(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })?;
         let points = call.grid().points(&extents).map_err(KernelError::from)?;
+
+        self.validate_exchange_points(call, &extensions, points.len())?;
+
         let parameter_addressing = call
             .parameters()
             .iter()
@@ -1076,6 +1083,14 @@ impl<'o> Initialization<'o> {
             KernelExtensionMemorySemantics::Synchronous => {
                 self.analyze_accesses(region, instruction_id, bindings, None, false)?;
             }
+            KernelExtensionMemorySemantics::Exchange => {
+                // The other devices know nothing about the copies of this body, so none can be in flight.
+                if let Some((&token, _)) = self.pending_copies.first_key_value() {
+                    return Err(KernelInitializationError::PendingCopyAccess { instruction: instruction_id, token });
+                }
+
+                self.analyze_accesses(region, instruction_id, bindings, None, false)?;
+            }
             KernelExtensionMemorySemantics::Allocation { output_index }
             | KernelExtensionMemorySemantics::Asynchronous { completion_output_index: output_index, .. } => {
                 let r#type = region.atoms()[instruction.outputs()[output_index].index()].r#type();
@@ -1666,7 +1681,7 @@ impl<'o> Initialization<'o> {
 
 /// Set of initialized elements in the logical row-major order of an array. The default set is empty.
 #[derive(Clone, Default)]
-struct InitializedRanges {
+pub(crate) struct InitializedRanges {
     /// Non-empty ranges in increasing order. Overlapping and adjacent ranges are merged, so each consecutive pair is
     /// separated by at least one uninitialized element.
     ranges: Vec<Range<usize>>,
@@ -1683,7 +1698,7 @@ impl InitializedRanges {
     }
 
     /// Returns whether every element of `selection` is initialized. An empty selection is always covered.
-    fn covers(&self, selection: &Range<usize>) -> bool {
+    pub(crate) fn covers(&self, selection: &Range<usize>) -> bool {
         if selection.is_empty() {
             return true;
         }
@@ -1696,7 +1711,7 @@ impl InitializedRanges {
     }
 
     /// Marks every element of `selection` as initialized.
-    fn insert(&mut self, selection: Range<usize>) {
+    pub(crate) fn insert(&mut self, selection: Range<usize>) {
         if selection.is_empty() {
             return;
         }
@@ -1903,6 +1918,16 @@ trait RegionRefKernelStructureExtension {
         operation: &Self::Extension,
     ) -> Result<ExtensionDeclaration, KernelInitializationError>;
 
+    /// Checks that each [exchange point](KernelExtensionMemorySemantics::Exchange) in `extensions` suspends the only
+    /// program of the launch in its entry region, and that it names whole write-only parameters. The other devices
+    /// address these arrays directly, so they cannot resolve a window or a view of the body.
+    fn validate_exchange_points(
+        self,
+        call: &KernelCallOperation,
+        extensions: &BTreeMap<InstructionId, ExtensionDeclaration>,
+        programs: usize,
+    ) -> Result<(), KernelInitializationError>;
+
     /// Returns the index of the input of this region that `atom` forwards unchanged on every path, or [`None`] if no
     /// such input can be proved. Cache the result relative to the region so that shared branches can reuse it even when
     /// their callers pass different values.
@@ -2036,6 +2061,19 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         };
 
         match semantics {
+            KernelExtensionMemorySemantics::Exchange => {
+                let transfers = |mode| matches!(mode, ReferenceAccessMode::Read | ReferenceAccessMode::Write);
+                if allocations.next().is_some()
+                    || aliases.next().is_some()
+                    || accesses.len() != instruction.inputs().len()
+                    || !accesses.iter().all(|&(_, mode)| transfers(mode))
+                {
+                    return Err(KernelInitializationError::InvalidExtension {
+                        instruction: instruction_id,
+                        message: "an exchange point can only read or write its whole references".to_owned(),
+                    });
+                }
+            }
             KernelExtensionMemorySemantics::Synchronous => {
                 if allocations.next().is_some() || accesses.iter().any(|(_, mode)| mode.is_consuming()) {
                     return Err(KernelInitializationError::InvalidExtension {
@@ -2161,6 +2199,42 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         }
 
         Ok((semantics, accesses))
+    }
+
+    fn validate_exchange_points(
+        self,
+        call: &KernelCallOperation,
+        extensions: &BTreeMap<InstructionId, ExtensionDeclaration>,
+        programs: usize,
+    ) -> Result<(), KernelInitializationError> {
+        let points = extensions.iter().filter(|(_, (kind, _))| *kind == KernelExtensionMemorySemantics::Exchange);
+        for (&instruction, _) in points {
+            let invalid = |message: &str| {
+                Err(KernelInitializationError::InvalidExtension { instruction, message: message.to_owned() })
+            };
+
+            if instruction.region() != self.id() || programs != 1 {
+                return invalid("an exchange point must suspend the entry region of a kernel with one program");
+            }
+
+            let point = &self.instructions()[instruction.index()];
+            let whole = point.inputs().iter().enumerate().all(|(position, input)| {
+                let descriptor = point.operation().reference_access_descriptor(position);
+                let parameter = self.input_ids().iter().position(|id| id == input);
+                parameter.and_then(|index| call.parameters().get(index)).is_some_and(|parameter| {
+                    parameter.access() == KernelParameterAccess::WriteOnly
+                        && parameter.mapping().boundary_policy() == BoundaryPolicy::InBounds
+                        && parameter.referent_type().shape() == parameter.r#type().shape()
+                        && descriptor.is_none_or(|descriptor| descriptor.transforms().is_empty())
+                })
+            });
+
+            if !whole {
+                return invalid("an exchange point requires references to whole write-only parameters");
+            }
+        }
+
+        Ok(())
     }
 
     fn forwarded_input_index(
@@ -2387,6 +2461,16 @@ mod tests {
             })
         }
 
+        fn reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
+            match self {
+                Self::SynchronousAlias | Self::SynchronousShapeMismatchAlias | Self::SynchronousNonReferenceAlias => {
+                    (output_index == 0).then_some(0)
+                }
+                Self::AliasedAllocation => (output_index == 1).then_some(0),
+                _ => None,
+            }
+        }
+
         fn effects(&self) -> Cow<'_, Effects> {
             let declarations = match self {
                 Self::WithNestedRegion
@@ -2417,16 +2501,6 @@ mod tests {
                 }
             };
             Cow::Owned(Effects::new(EffectClasses::NONE, declarations).unwrap())
-        }
-
-        fn reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
-            match self {
-                Self::SynchronousAlias | Self::SynchronousShapeMismatchAlias | Self::SynchronousNonReferenceAlias => {
-                    (output_index == 0).then_some(0)
-                }
-                Self::AliasedAllocation => (output_index == 1).then_some(0),
-                _ => None,
-            }
         }
     }
 
@@ -5827,6 +5901,101 @@ mod tests {
             Err(KernelInitializationError::InvalidCopyTokenAccess {
                 instruction: InstructionId::new(region, 2),
                 token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 1), output_index: 0 },
+            }),
+        );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization_exchange_points() {
+        let exchange = |publish, receive| KernelOperation::Extension(TestExtension::Exchange { publish, receive });
+        let output = call(2, 2, 1);
+
+        // A received array counts as completely initialized, while a published one must be initialized already.
+        let received = build_body(&output, |builder, inputs| {
+            builder.add_instruction(exchange(0, 1), vec![], vec![inputs[0]], None).unwrap();
+            builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap();
+        });
+        received.entry_region_ref().validate_kernel_initialization(&output, 1).unwrap();
+
+        let published = build_body(&output, |builder, inputs| {
+            builder.add_instruction(exchange(1, 0), vec![], vec![inputs[0]], None).unwrap();
+        });
+        let region = published.entry_region_ref();
+        assert_eq!(
+            region.validate_kernel_initialization(&output, 1),
+            Err(KernelInitializationError::UninitializedRead {
+                instruction: InstructionId::new(region.id(), 0),
+                root: ReferenceRoot::RegionInput { region: region.id(), input_index: 0 },
+            }),
+        );
+
+        let pending = copy_body(&output, |builder, _, destination, token| {
+            builder.add_instruction(exchange(0, 1), vec![], vec![destination], None).unwrap();
+            builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
+        });
+        let region = pending.entry_region_ref();
+        assert_eq!(
+            region.validate_kernel_initialization(&output, 1),
+            Err(KernelInitializationError::PendingCopyAccess {
+                instruction: InstructionId::new(region.id(), 2),
+                token: ReferenceRoot::Allocation { instruction: InstructionId::new(region.id(), 1), output_index: 0 },
+            }),
+        );
+
+        // Two programs, a partial or masked window of an output, an input and a local array cannot take part in an
+        // exchange.
+        let whole = "an exchange point requires references to whole write-only parameters";
+        let single = "an exchange point must suspend the entry region of a kernel with one program";
+        let scalar = KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly);
+        let input = KernelCallOperation::new(Grid::empty(), vec![scalar.unwrap()]).unwrap();
+        for (call, operation, message) in [
+            (call(4, 2, 2), exchange(0, 1), single),
+            (call(4, 2, 1), exchange(0, 1), whole),
+            (masked_call(2, 2, 1, KernelParameterAccess::WriteOnly), exchange(0, 1), whole),
+            (input, exchange(1, 0), whole),
+        ] {
+            let body = build_body(&call, |builder, inputs| {
+                builder.add_instruction(operation, vec![], vec![inputs[0]], None).unwrap();
+            });
+            let region = body.entry_region_ref();
+            assert_eq!(
+                region.validate_kernel_initialization(&call, 4),
+                Err(KernelInitializationError::InvalidExtension {
+                    instruction: InstructionId::new(region.id(), 0),
+                    message: message.to_owned(),
+                }),
+            );
+        }
+
+        let empty = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
+        let operation = TestExtension::Exchange { publish: 1, receive: 0 };
+        let local = extension_body(operation, Some(Array::scalar(0i32).unwrap()));
+        let region = local.entry_region_ref();
+        assert_eq!(
+            region.validate_kernel_initialization(&empty, 1),
+            Err(KernelInitializationError::InvalidExtension {
+                instruction: InstructionId::new(region.id(), 1),
+                message: whole.to_owned(),
+            }),
+        );
+
+        // A branch may never reach its point, so the number of runs would depend on the data.
+        let mut branch = TestBuilder::<TestExtension>::new();
+        let reference = branch.add_input(output.body_input_types()[0].clone());
+        branch.add_instruction(exchange(0, 1), vec![], vec![reference], None).unwrap();
+        let branch: TestProgram<TestExtension> = branch.build(vec![], vec![Placeholder], vec![]).unwrap();
+        let body = build_body(&output, |builder, inputs| {
+            let predicate = builder.add_constant(TestValue::Array(Array::scalar(true).unwrap()));
+            let branch = builder.import_program(branch);
+            let input_ids = vec![predicate, inputs[0]];
+            builder.add_instruction(ConditionOperation::new(), vec![branch, branch], input_ids, None).unwrap();
+        });
+        let region = body.entry_region_ref();
+        assert_eq!(
+            region.validate_kernel_initialization(&output, 1),
+            Err(KernelInitializationError::InvalidExtension {
+                instruction: InstructionId::new(region.instructions()[0].regions()[0], 0),
+                message: single.to_owned(),
             }),
         );
     }

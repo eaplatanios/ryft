@@ -187,9 +187,12 @@ use `ptxas` and can produce byte-identical cubins. To include the dense and pack
 exceeded the 120-second compiler timeout for the fully unrolled 32-step coordinated definition with 148 workers. The
 short GPU tests compile that definition with both assemblers.
 
-On Linux, `--panels` runs both native GPU tests before timing. They check short contractions, incomplete waves and
-bitwise agreement with the ordinary Tile IR implementation on two B200s. The generated path also checks all combinations
-of one to three input slots and one to four result slots.
+On Linux, `--panels` runs both [native GPU tests](products.rs) on two B200s before timing. They cover short contractions
+and incomplete waves. Both PTX implementations of the gathered product must agree bit for bit with the unrolled Tile IR
+pipeline. All three round each panel product before adding it to the sum. The ordinary Tile IR loop can accumulate the
+next product directly into the running sum, so the tests compare it with the pipeline for one panel and check its
+persistent grid against its ordinary grid for five panels. The generated PTX also runs with every combination of one to
+three input slots and one to four result slots.
 
 Each native case explicitly binds its PTX entry to a verified definition. The runner restores the compiled kernel from
 its manifest, cubin and binding before launching it. It checks the block dimensions `[192, 1, 1]` to reject an ordinary

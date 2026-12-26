@@ -86,7 +86,7 @@ impl Case {
             let binding = KernelCompilerBinding::new(
                 gpu::Compiler,
                 gpu::Target::new(10, 0)?.with_threads_per_block(192)?.with_maximum_shared_memory_bytes(227 * 1024)?,
-                gpu::Options::default().with_mma(gpu::Mma::Tmem),
+                gpu::Options::default().with_mma(gpu::Mma::Tmem).with_approximate_exp(true),
                 schedule.with_pipeline_stages(NonZeroUsize::new(stages).unwrap()),
                 MosaicGpuCustomCallAdapter,
                 1024,

@@ -467,6 +467,9 @@ where
                 | KernelOperation::MaskedSwap(_)
                 | KernelOperation::MaskedAtomicAddUpdate(_)
                 | KernelOperation::WindowMask(_) => (1, false),
+                KernelOperation::Extension(_) if operation.is_exchange() => {
+                    return Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason: "exchange points" }));
+                }
                 KernelOperation::Extension(extension) => {
                     let cost = validate_extension_replay_cost(extension).map_err(ProgramError::custom)?;
 
@@ -2469,6 +2472,21 @@ mod tests {
                 Err(ProgramError::custom(KernelSchedulingError::Unsupported {
                     reason: "extension operations of unknown replay cost",
                 })),
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_definition_interpret_interleavings_rejects_exchange_points() {
+        let definition = KernelDefinition::<TestExtension>::trace(scalar_output_call(), |(references, _)| {
+            let operation = KernelOperation::Extension(TestExtension::Exchange { publish: 0, receive: 1 });
+            references[0].context().bind(operation, vec![], &references).map(drop)
+        })
+        .unwrap();
+        for options in extension_step_budgets() {
+            assert_eq!(
+                definition.interpret_interleavings(vec![], &options, 1),
+                Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason: "exchange points" })),
             );
         }
     }

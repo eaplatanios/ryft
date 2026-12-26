@@ -158,7 +158,7 @@ def tensor_memory_trace(db):
         fields = [4096, 1024] * products
         for iteration, first in enumerate([0, *range(36), 0, 0]):
             for offset in range(variants):
-                if iteration == 38:
+                if iteration in (0, 38):
                     copy(1, fields)
                 variant = (first + offset) % variants
                 for _ in range(products if variant == variants - 1 else 1):
@@ -317,6 +317,10 @@ class BenchmarkTest(unittest.TestCase):
         with closing(sqlite3.connect(self.output / (job["id"] + ".sqlite"))) as db:
             for fault in ("UPDATE Devices SET uuid = '2'",
                           "DELETE FROM DriverCalls WHERE start=(SELECT max(start) FROM DriverCalls)",
+                          "DELETE FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE start="
+                          "(SELECT min(start) FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE copyKind=1)",
+                          "UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=CASE bytes WHEN 4096 THEN 1024 ELSE 4096 END "
+                          "WHERE start IN (SELECT start FROM CUPTI_ACTIVITY_KIND_MEMCPY ORDER BY start LIMIT 2)",
                           "UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=0 WHERE bytes=16384",
                           "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET graphNodeId=1",
                           "UPDATE DriverCalls SET shared=999 WHERE start=(SELECT min(start) FROM DriverCalls "

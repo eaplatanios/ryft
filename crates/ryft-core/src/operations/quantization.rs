@@ -3511,7 +3511,8 @@ pub trait BlockQuantizer<V: Parameter>: Send + Sync {
     /// Returns the precision at which the recipe reads the right-hand side input in `format`, or [`None`] when it reads
     /// the input as provided. The precision must be one of `bf16`, `f16`, `f32`, and `f64`. Declare one when the recipe
     /// narrows the input after the product has measured its maximum, so that the maximum describes the values that the
-    /// recipe packs.
+    /// recipe packs. The right-hand side is that of the whole block-scaled product before quantization, not the
+    /// quantized `rhs` of [`Self::scaled_dot`].
     ///
     /// The product rounds the input to this precision when its configuration selects none, with the semantics of
     /// [`BlockScaledDotConfiguration::with_rhs_precision`]. It returns an error for a configuration that selects

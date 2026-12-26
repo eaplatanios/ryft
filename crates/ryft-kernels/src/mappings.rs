@@ -371,25 +371,6 @@ impl BlockMapping {
             return None;
         }
 
-        let constant_extent = |atom: AtomId| -> Option<(usize, Option<usize>)> {
-            if let Atom::Constant(ArrayIrValue::Dimension(value)) = &self.program.atoms()[atom.index()] {
-                return Some((value.extent(), None));
-            }
-
-            let (index, instruction) = self
-                .program
-                .instructions()
-                .iter()
-                .enumerate()
-                .find(|(_, instruction)| instruction.outputs() == [atom])?;
-
-            if let ArrayIrOperation::Dimension(DimensionOperation::Constant(constant)) = instruction.operation() {
-                return Some((constant.value().extent(), Some(index)));
-            }
-
-            None
-        };
-
         let mut used_instructions = vec![false; self.program.instructions().len()];
         let input_indices = self
             .program
@@ -397,7 +378,7 @@ impl BlockMapping {
             .iter()
             .zip(&self.block_shape)
             .map(|(&output, &extent)| {
-                if let Some((0, constant_instruction)) = constant_extent(output) {
+                if let Some((0, constant_instruction)) = self.constant_extent(output) {
                     if let Some(constant_instruction) = constant_instruction {
                         used_instructions[constant_instruction] = true;
                     }
@@ -427,7 +408,7 @@ impl BlockMapping {
                 let inputs = instruction.inputs();
                 for (value, factor) in [(inputs[0], inputs[1]), (inputs[1], inputs[0])] {
                     if let Some(input) = self.program.input_ids().iter().position(|&input| input == value)
-                        && let Some((factor_extent, constant_instruction)) = constant_extent(factor)
+                        && let Some((factor_extent, constant_instruction)) = self.constant_extent(factor)
                         && factor_extent == extent
                     {
                         if let Some(constant_instruction) = constant_instruction {
@@ -443,6 +424,26 @@ impl BlockMapping {
             .collect::<Option<Vec<_>>>()?;
 
         used_instructions.iter().all(|&used| used).then_some(input_indices)
+    }
+
+    /// Returns the value of a constant atom and the position of the instruction that produces it, if any.
+    fn constant_extent(&self, atom: AtomId) -> Option<(usize, Option<usize>)> {
+        if let Atom::Constant(ArrayIrValue::Dimension(value)) = &self.program.atoms()[atom.index()] {
+            return Some((value.extent(), None));
+        }
+
+        let (index, instruction) = self
+            .program
+            .instructions()
+            .iter()
+            .enumerate()
+            .find(|(_, instruction)| instruction.outputs() == [atom])?;
+
+        if let ArrayIrOperation::Dimension(DimensionOperation::Constant(constant)) = instruction.operation() {
+            return Some((constant.value().extent(), Some(index)));
+        }
+
+        None
     }
 
     /// Returns the number of consecutive block positions along each array axis for a recognized tiling. The starts
@@ -470,19 +471,56 @@ impl BlockMapping {
     }
 
     /// Returns whether every access through this mapping selects a complete aligned block of an array of `shape`.
-    /// Checks the last position on every axis of a [recognized tiling](Self::tiling_counts). The array may extend
-    /// beyond those positions. Programs may visit the same block, so this does not prove disjointness or coverage.
-    /// Use the owning call's specialized grid. Grid axes and blocks must have positive extents.
+    /// Checks the last position on every axis of a [recognized tiling](Self::tiling_counts). For any other mapping,
+    /// such as one that follows a [planar snake](crate::planar_snake), each start must be a multiple of its block
+    /// extent, and the bounds of the starts over `grid` must keep every block inside the array.
+    ///
+    /// The array may extend beyond the last block. Programs may visit the same block, so this does not prove
+    /// disjointness or coverage. Use the owning call's specialized grid. Grid axes and blocks must have positive
+    /// extents.
     pub fn has_complete_tiles(&self, grid: &Grid, shape: &[usize]) -> bool {
-        shape.len() == self.rank()
-            && grid.axes().iter().all(|axis| axis.extent().value().is_some_and(|extent| extent > 0))
-            && self.tiling_counts(grid).is_some_and(|counts| {
-                counts
-                    .iter()
-                    .zip(&self.block_shape)
-                    .zip(shape)
-                    .all(|((&count, &width), &extent)| width > 0 && count > 0 && count <= extent / width)
-            })
+        if shape.len() != self.rank()
+            || grid.axes().len() != self.program.input_ids().len()
+            || self.block_shape.contains(&0)
+            || grid.axes().iter().any(|axis| axis.extent().value().is_none_or(|extent| extent == 0))
+        {
+            return false;
+        }
+
+        if let Some(counts) = self.tiling_counts(grid) {
+            return counts
+                .iter()
+                .zip(&self.block_shape)
+                .zip(shape)
+                .all(|((&count, &width), &extent)| count <= extent / width);
+        }
+
+        let is_aligned = |output: AtomId, width: usize| {
+            let is_multiple = |atom| self.constant_extent(atom).is_some_and(|(value, _)| value.is_multiple_of(width));
+            width == 1
+                || is_multiple(output)
+                || self.program.instructions().iter().any(|instruction| {
+                    instruction.outputs() == [output]
+                        && matches!(instruction.operation(), ArrayIrOperation::Dimension(DimensionOperation::Mul(_)))
+                        && instruction.inputs().iter().any(|&factor| is_multiple(factor))
+                })
+        };
+
+        if self
+            .program
+            .output_ids()
+            .iter()
+            .zip(&self.block_shape)
+            .any(|(&output, &width)| !is_aligned(output, width))
+        {
+            return false;
+        }
+
+        let extents = grid.axes().iter().map(|axis| axis.extent().clone()).collect::<Vec<_>>();
+        let shape = Shape::new(shape.iter().map(|&extent| Dimension::Static(extent)).collect());
+        let mapping = self.clone().with_boundary_policy(BoundaryPolicy::InBounds);
+
+        mapping.has_total_windows_for_grid(&extents, &shape)
     }
 
     /// Proves that the non-empty static `grid` tiles a rectangle of disjoint logical blocks starting at the origin,
@@ -2121,6 +2159,19 @@ mod tests {
         assert!(shared.has_complete_tiles(&grid, &[24, 8]));
         assert!(!shared.has_complete_tiles(&grid, &[23, 8]));
         assert!(!shared.has_mixed_radix_tiling(&grid));
+
+        // The rows of odd columns run backward. Their bounds prove that every block fits.
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::parallel(2)]).unwrap();
+        let backward = Constant(2).saturating_sub(GridCoordinate(0));
+        let row = (GridCoordinate(0) * (Constant(1) - GridCoordinate(1))).max(backward * GridCoordinate(1));
+        let snake = indexed_mapping(&grid, vec![4, 8], vec![row, GridCoordinate(1)]);
+        assert_eq!(snake.tiling_counts(&grid), None);
+        assert!(snake.has_complete_tiles(&grid, &[12, 16]));
+        assert!(!snake.has_complete_tiles(&grid, &[11, 16]));
+        assert!(!snake.has_complete_tiles(&grid, &[12, 15]));
+
+        // Row four is not the start of a block with eight rows, even though the block fits.
+        assert!(!snake.with_block_shape(vec![8, 8]).unwrap().has_complete_tiles(&grid, &[16, 16]));
     }
 
     #[test]

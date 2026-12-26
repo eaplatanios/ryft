@@ -1501,6 +1501,54 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     /// in source order after their copies finish. A stream can [index tiles at runtime](TileStream::indexed) and
     /// [delay reuse](TileStream::with_release_delay) of its own buffer after the consumer returns.
     ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceView, ReferenceWrite};
+    /// # use ryft_kernels::{
+    /// #     Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+    /// #     KernelParameterAccess, KernelReferenceTarget, TileStream,
+    /// # };
+    ///
+    /// let rows = ArrayType::new_static(DataType::I32, [3, 2]);
+    /// let weights = ArrayType::new_static(DataType::I32, [6]);
+    /// let call = KernelCallOperation::new(
+    ///     Grid::empty(),
+    ///     vec![
+    ///         KernelParameter::whole_array(rows.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+    ///         KernelParameter::whole_array(weights, KernelParameterAccess::ReadOnly).unwrap(),
+    ///         KernelParameter::whole_array(rows, KernelParameterAccess::WriteOnly).unwrap(),
+    ///     ],
+    /// )
+    /// .unwrap();
+    ///
+    /// let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+    ///     // Both streams yield three tiles of shape `[2]`. The first drops the leading axis of the matrix and the
+    ///     // second splits the vector into pairs.
+    ///     let rows = TileStream::rows(&references[0]);
+    ///     let weights = TileStream::chunks(&references[1], 0, 2);
+    ///     let output = ReferenceView::new(references[2].clone())?;
+    ///
+    ///     // Two stages give each stream two scratch buffers. Each slot holds one tile of every stream, so the copies
+    ///     // of step `i + 1` are in flight while the consumer of step `i` runs. A slot is refilled only after its
+    ///     // consumer returns.
+    ///     //
+    ///     //   slot 0    copy r0 w0 ── wait ── consume 0 ── copy r2 w2 ──────────────── wait ── consume 2
+    ///     //   slot 1    copy r1 w1 ────────────────────── wait ── consume 1
+    ///     //
+    ///     // The bound of three tiles must cover the three steps.
+    ///     references[0].context().tile_pipeline_group([rows, weights], 3, 2, |index, [row, weight]| {
+    ///         // The tiles arrive in the order of the streams, after both copies of this step have finished.
+    ///         // They are immutable snapshots, so they stay valid when the slot is refilled.
+    ///         output.clone().index(0, index)?.write(&(row * weight))
+    ///     })
+    /// })
+    /// .unwrap();
+    ///
+    /// let rows = Array::matrix(3, 2, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+    /// let weights = Array::vector(vec![1i32, 2, 2, 3, 3, 4]).unwrap();
+    /// let expected = Array::matrix(3, 2, vec![1i32, 4, 6, 12, 15, 24]).unwrap();
+    /// assert_eq!(definition.interpret(vec![rows, weights], 1).unwrap(), vec![expected]);
+    /// ```
+    ///
     /// # Errors
     ///
     /// Rejects empty groups, unequal tile counts, partial chunks, out-of-bounds blocks, invalid index types and release
@@ -1534,6 +1582,57 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     /// ```text
     /// slot 0    copy A0 ── wait A0 ── release ── copy B0 ── wait B0 ── release
     /// slot 1    copy A1 ───────────────── wait A1 ── release ── copy B1 ── wait B1 ── release
+    /// ```
+    ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceView, ReferenceWrite};
+    /// # use ryft_kernels::{
+    /// #     Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+    /// #     KernelParameterAccess, KernelReferenceTarget, TileStream,
+    /// # };
+    ///
+    /// let vector = ArrayType::new_static(DataType::I32, [4]);
+    /// let call = KernelCallOperation::new(
+    ///     Grid::empty(),
+    ///     vec![
+    ///         KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+    ///         KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap(),
+    ///     ],
+    /// )
+    /// .unwrap();
+    ///
+    /// let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+    ///     // Phase A reads the first two elements and phase B the last two. Both yield scalar tiles from the same
+    ///     // kind of storage, so they can share the two slots.
+    ///     let source = &references[0];
+    ///     let first = source.slice_ranges(&[Some(0..2)])?;
+    ///     let second = source.slice_ranges(&[Some(2..4)])?;
+    ///     let phases = [[TileStream::rows(&first)], [TileStream::rows(&second)]];
+    ///     let output = ReferenceView::new(references[1].clone())?;
+    ///
+    ///     // The bound of four tiles covers the steps of both phases together.
+    ///     source.context().tile_pipeline_phases(&phases, 4, 2, |phase, index, step| {
+    ///         // The copy of this tile started before the callback. Waiting returns an immutable snapshot.
+    ///         let tile = step.wait(0)?;
+    ///
+    ///         // Releasing hands the slot to the step two positions ahead and starts its copy at once.
+    ///         //
+    ///         //   (A, 0)    slot 0 starts copying B0, while phase A still has a step left
+    ///         //   (A, 1)    slot 1 starts copying B1
+    ///         //   (B, 0)    nothing is left to copy
+    ///         //   (B, 1)    nothing is left to copy, and the pipeline drains
+    ///         //
+    ///         // Without phases, a second pipeline could issue its first copy only after the first had drained.
+    ///         step.release(0)?;
+    ///
+    ///         // The snapshot outlives the release. Work placed here overlaps the copy that the release started.
+    ///         output.clone().index(0, 2 * phase + index)?.write(&tile)
+    ///     })
+    /// })
+    /// .unwrap();
+    ///
+    /// let input = Array::vector(vec![2i32, 3, 5, 7]).unwrap();
+    /// assert_eq!(definition.interpret(vec![input.clone()], 1).unwrap(), vec![input]);
     /// ```
     ///
     /// # Errors
