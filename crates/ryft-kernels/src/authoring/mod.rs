@@ -36,6 +36,8 @@
 //!     [`KernelContextExtension::tile_reduce_sum`] access tiles at dynamic offsets.
 //!     [`KernelContextExtension::async_copy`] starts a copy between references and [`KernelContextExtension::wait`]
 //!     completes it.
+//!   - [`planar_snake`] maps a linear work index to a pair of tile indices in alternating strips. [`Im2Col`] loads
+//!     channels from padded, overlapping image windows.
 //!   - [`KernelContextExtension::masked_load`], [`KernelContextExtension::masked_load_or`],
 //!     [`KernelContextExtension::masked_store`], [`KernelContextExtension::masked_swap`], and
 //!     [`KernelContextExtension::masked_atomic_accumulate`] stage the masked accesses of [`memory`](crate::memory).
@@ -78,7 +80,7 @@ use ryft_core::{
 use crate::authoring::control_flow::{
     bind_loop, carry_signature, grouped_loop, range_bounds, range_loop, step_index, validate_carries,
 };
-use crate::authoring::pipelines::{tile_pipeline, tile_pipeline_loop, tile_pipeline_map};
+use crate::authoring::pipelines::{tile_pipeline, tile_pipeline_loop, tile_pipeline_map, tile_pipeline_phases};
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
 use crate::contracts::{KernelContract, KernelContractError, KernelEnvironment, KernelNumerics};
 use crate::grids::{Grid, GridAxis, GridExecution};
@@ -95,9 +97,11 @@ use crate::validation::KernelParameterAccess;
 pub mod control_flow;
 pub mod pipelines;
 pub mod references;
+pub mod tiles;
 
-pub use pipelines::TileStream;
+pub use pipelines::{TileStep, TileStream};
 pub use references::{KernelRead, KernelWrite};
+pub use tiles::{Im2Col, planar_snake};
 
 /// Operation family over [`ArrayIrType`] that represents a [`KernelDefinition`] as a call operation and an attached
 /// body program with `Constant` literals. The default [`NoKernelExtension`] covers portable kernels. A backend can
@@ -1492,20 +1496,22 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         self.tile_pipeline_group([TileStream::rows(source)], maximum_tiles, stages, |i, [value]| consume(i, value))
     }
 
-    /// Stages one copy per [stream](TileStream) at each step. Each of the `stages` slots owns a separate scratch
-    /// buffer for every stream. The consumer receives all tiles in source order after their copies finish. The
-    /// slot becomes available for reuse only when the consumer returns.
+    /// Prefetches one tile per [stream](TileStream) at each step. Each of the `stages` slots owns a scratch buffer per
+    /// asynchronous copy or an array for a [dynamic block](TileStream::dynamic_blocks). The consumer receives all tiles
+    /// in source order after their copies finish. A stream can [index tiles at runtime](TileStream::indexed) and
+    /// [delay reuse](TileStream::with_release_delay) of its own buffer after the consumer returns.
     ///
     /// # Errors
     ///
-    /// Rejects empty groups, unequal tile counts, partial chunks and errors from [`Self::tile_pipeline`].
+    /// Rejects empty groups, unequal tile counts, partial chunks, out-of-bounds blocks, invalid index types and release
+    /// delays of `stages` or more. Propagates errors from [`Self::tile_pipeline`].
     #[inline]
     fn tile_pipeline_group<const N: usize>(
         &self,
         sources: [TileStream<'_, Self::Value>; N],
         maximum_tiles: usize,
         stages: usize,
-        consume: impl FnMut(usize, [Self::Value; N]) -> Result<(), ProgramError>,
+        mut consume: impl FnMut(usize, [Self::Value; N]) -> Result<(), ProgramError>,
     ) -> Result<(), ProgramError>
     where
         Self: StagingContext,
@@ -1514,7 +1520,43 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             + From<WaitOperation>
             + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
     {
-        tile_pipeline(self, sources, maximum_tiles, stages, consume)
+        tile_pipeline(self, &[sources], maximum_tiles, stages, |_, index, step| consume(index, step.wait_all()?))
+    }
+
+    /// Runs one or more phases with a shared ring of `stages` slots. Each phase supplies one [stream](TileStream)
+    /// per input. The callback receives the phase number, the step within that phase and the current [tiles](TileStep).
+    /// Wait for each input before releasing it. Release can start a prefetch for the next phase while the current phase
+    /// is still computing. Only the last phase drains the ring.
+    ///
+    /// For example, with two stages and two steps per phase, releasing the first input of phase A at step zero starts
+    /// copying the first input of phase B. The next wait for slot zero belongs to phase B.
+    ///
+    /// ```text
+    /// slot 0    copy A0 ── wait A0 ── release ── copy B0 ── wait B0 ── release
+    /// slot 1    copy A1 ───────────────── wait A1 ── release ── copy B1 ── wait B1 ── release
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Requires at least one phase and at most `maximum_tiles` steps in total. For each input, all phases must have the
+    /// same tile type and use the same storage (scratch or array). Each step must wait for and release each input once.
+    /// Manual releases cannot use [delays](TileStream::with_release_delay). Propagates errors from [group
+    /// validation](Self::tile_pipeline_group) and the callback.
+    fn tile_pipeline_phases<const N: usize>(
+        &self,
+        phases: &[[TileStream<'_, Self::Value>; N]],
+        maximum_tiles: usize,
+        stages: usize,
+        consume: impl FnMut(usize, usize, &mut TileStep<'_, Self::Value>) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError>
+    where
+        Self: StagingContext,
+        Self::Operation: From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+    {
+        tile_pipeline_phases(self, phases, maximum_tiles, stages, consume)
     }
 
     /// Stages a bounded [`WhileOperation`] over fixed windows of tiles. The body is traced once for a full window and
@@ -1568,10 +1610,11 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         )
     }
 
-    /// Produces one immutable array per group of input tiles and consumes the results in order. Up to `results`
-    /// arrays can be outstanding. The input slot is free after `produce` returns, independently of the result's
-    /// lifetime. For example, the next matrix product can start before the preceding product is added to a sum.
-    /// A compiler may use the data dependency between producer and consumer to synchronize asynchronous work.
+    /// Produces one immutable array per group of input tiles and consumes the results in order. Up to `results` arrays
+    /// can be outstanding. Each input's [release delay](TileStream::with_release_delay) counts calls to `produce`,
+    /// independently of the result's lifetime. For example, the next matrix product can start before the preceding
+    /// product is added to a sum. A compiler may use the data dependency between producer and consumer to synchronize
+    /// asynchronous work.
     ///
     /// # Errors
     ///
@@ -1602,7 +1645,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     ///
     /// # Errors
     ///
-    /// Rejects [`TileStream::chunks`] and propagates group validation, window and loop state errors.
+    /// Rejects any selection other than [`TileStream::rows`]. Propagates group validation, window and loop state
+    /// errors.
     #[inline]
     fn tile_pipeline_group_loop<F, const N: usize>(
         &self,

@@ -777,7 +777,9 @@ on every device. Use `multicast` on a single output and declare the shape of one
 two devices has counts for four bins, each receives eight counts.
 
 ```rust
-use ryft::{Array, Typed, kernel};
+use ryft::kernels::PeerSignal::Multicast;
+use ryft::kernels::PeerStep::{Run, Signal, Wait};
+use ryft::{Array, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, Typed, kernel};
 
 #[kernel]
 fn publish_counts(
@@ -794,14 +796,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let results = kernel.interpret([&first, &second], 1)?;
     let counts = Array::vector(vec![10u32, 0, 1, 0, 0, 2, 0, 4])?;
     assert_eq!(results, [vec![counts.clone()], vec![counts]]);
+
+    // Each rank sends one signal to both ranks, then waits until both writes are visible.
+    let steps = [Run, Signal(&[Multicast { semaphore: 0, count: 1 }]), Wait { semaphore: 0, count: 2 }];
+    let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual)?])?;
+    let mesh = DeviceMesh::new(logical_mesh, vec![Device::new(0, 0), Device::new(1, 0)])?;
+    let protocol = kernel.verify_protocol(&mesh, [&steps, &steps])?;
+    assert_eq!(protocol.interpret([&first, &second], 1)?, results);
     Ok(())
 }
 ```
 
-Each device must initialize its entire shard with stores. No device can read the output during the call. After all
-devices finish successfully, every device receives the concatenation along the first axis in rank order. Other outputs
-stay local. Use `ranks = N` for groups of up to eight devices. The shard must be a non-empty `I32` or `U32` array of
-positive rank. The multicast output must be the only peer binding.
+Each device must initialize its entire shard with stores. No kernel body can read the output. After all devices finish
+successfully, every device receives the concatenation along the first axis in rank order. Other outputs stay local. Use
+`ranks = N` for groups of up to eight devices. The shard must be a non-empty `I32` or `U32` array of positive rank. The
+multicast output must be the only peer binding.
+
+Use [`verify_protocol`][peers] to check when each rank can read the completed array. The order of the devices in the
+mesh determines their ranks. Each rank runs the whole body once. Every semaphore starts at zero on every rank. A
+multicast increments the same semaphore on every rank, including the sender. Moving `Signal` before `Run` still balances
+both counters, but the verifier rejects the resulting race because a signal could reach the other rank before the sender
+wrote its four bins.
+
+A batch of signals publishes all prior writes to its destinations without requiring a particular arrival order. `Wait`
+consumes its count and leaves any surplus for a later wait. `Observe` checks the same threshold without consuming it.
+Here, waiting for just one signal would be insufficient because each rank could satisfy that wait with its own signal.
+
+After a window is initialized, `Load` and `Store` can copy its elements between ranks. `MulticastStore` writes to every
+device, and `LoadReduce` combines the same window on all devices into a local output. For example,
+`PeerWindow::new(1, 4)` selects the start of the second shard in `counts`. The first argument is the parameter index in
+the kernel declaration, and the offset counts elements. Overlapping writes and reads on different ranks require a signal
+and wait between them.
+
+The returned `PeerProtocol` runs on the host with `interpret` and also describes a device launch. It provides the steps
+of each rank and the resolved transfers. Each backend checks the device links and operations it supports. An ordinary
+kernel launch uses its own synchronization.
+
+In XLA, pass the verified protocol and local inputs to [`KernelStagingContext::stage_peer_protocol`][xla-staging] inside
+a `shard_map` over the protocol's manual axis. Each rank runs its local kernel once. XLA exchanges the requested windows
+of the results, which you can pass directly to the next kernel.
+
+An explicit Mosaic GPU kernel can also exchange values in the middle of its body. For example, a kernel can compute a
+partial sum on each device, add the partial sums of all devices and continue with the total. Values in registers, shared
+memory and tensor memory remain available, so the kernel does not have to load its inputs again.
+
+```text
+  body     write `partial` ─► exchange ┐                                       ┌► read `total`
+                                       │                                       │
+  steps    Run ────────────────────────┴► signal ─► wait ─► add the partials ──┴► Run
+```
+
+The body calls [`ExplicitKernel::exchange`][mosaic-exchange] with the outputs it publishes and the outputs it receives.
+Each rank then needs one `Run` for every part of the body, with the usual steps in between. The verifier checks that
+these steps completely fill the received outputs before the body reads them. Such a kernel runs natively on two to eight
+devices through a `PeerKernelBinding`. XLA collectives cannot run inside a body, so `stage_peer_protocol` rejects it.
+
+The unsafe `unverified_protocol` constructor opts out of the dependency proof for one explicit launch plan. It still
+checks rank counts, memory bounds, semaphore counts and progress. The caller must ensure that each launch orders
+conflicting accesses and publishes writes before readers use them. The protocol reports `is_verified() == false`,
+the host interpreter refuses it, and automatic selection never chooses it.
 
 ## Compiling and Verifying a Kernel
 
@@ -1133,8 +1186,33 @@ Omit `results` to use the input tiles throughout the body. For a source without 
 step count and disappears from each tile. Sources can have different ranks, shapes and element types. The step counts
 must agree. Windowed pipelines accept groups of leading-axis streams without explicit result buffering.
 
-The tracing API uses `TileStream::rows` and `TileStream::chunks` with `KernelContextExtension::tile_pipeline_group`,
-`tile_pipeline_group_loop` or `tile_pipeline_map`. The last accepts separate producer and consumer closures.
+The tracing API accepts `TileStream::rows`, `TileStream::chunks`, `TileStream::blocks`, `TileStream::dynamic_blocks` and
+`TileStream::indexed` in `KernelContextExtension::tile_pipeline_group` and `tile_pipeline_map`. Use `tile_pipeline_map`
+for separate producer and consumer closures and `tile_pipeline_group_loop` for windowed groups of leading rows. Use
+`tile_pipeline_phases` to run several groups in sequence over the same slots, so that releasing an input of one phase
+can start a copy for the next.
+
+Use block coordinates when the streams follow different paths. For example, a matrix product can traverse one row of
+blocks in the left input and one column in the right. Each pair of blocks has a contraction width of 32.
+
+```rust
+let left = TileStream::blocks(&a, &[64, 32], &[[1, 0], [1, 1], [1, 2]]);
+let right = TileStream::blocks(&b, &[32, 64], &[[0, 2], [1, 2], [2, 2]]);
+```
+
+The first step reads `a[64..128, 0..32]` and `b[0..32, 128..192]`. Each stream can repeat or skip blocks. The tracer
+checks that every block fits before staging any of the copies.
+
+When the coordinates come from input data, put the tile axes first. With a source of shape `[pages, heads, 64, 32]`,
+`TileStream::indexed(&source, &indices)` selects a `[64, 32]` tile per pair of scalar index tracers in `indices`. For
+example, `[[page.clone(), first], [page, second]]` reads two heads from the same page. Each negative index counts from
+the end of its axis once, then each coordinate clamps to the valid range. `TileStream::dynamic_blocks` also takes
+runtime coordinates, but it keeps the rank of the source and reads elements outside the source as zero.
+
+Use `stream.with_release_delay(1)` to keep the stream's slot for one more step. With three stages, both streams
+initially copy steps zero through two. A stream with the default delay can start copying step three after step zero
+finishes. The delayed stream starts that copy after step one finishes. The delay must be smaller than the stage count.
+In `tile_pipeline_map` it counts calls to the producer, independently of the pending results.
 
 ### Carrying State Across Tile Windows
 
@@ -1304,11 +1382,13 @@ independent calculation after the launch completes.
 [mappings]: https://docs.rs/crate/ryft-kernels/latest/source/src/mappings.rs
 [mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
 [mosaic-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/mosaic.rs
+[mosaic-exchange]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/authoring/explicit.rs
 [mosaic-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations
 [operations]: https://docs.rs/crate/ryft-kernels/latest/source/src/operations.rs
 [paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
 [paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
+[peers]: https://docs.rs/crate/ryft-kernels/latest/source/src/peers.rs
 [pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
 [prompt-tree-attention]: https://docs.rs/crate/ryft/latest/source/examples/kernels/prompt_tree_attention/main.rs
 [readback]: https://docs.rs/crate/ryft-kernels/latest/source/src/readback.rs
