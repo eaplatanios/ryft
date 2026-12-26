@@ -28,7 +28,7 @@ use ryft_core::{
     And, Array as CoreArray, ArrayIrType, ArrayIrValue, ArrayReference, ArrayType, AssertionValue, CaptureConstant,
     CaptureReference, Compare, CompareOperation, ComparisonDirection, Concretizable, ConstantOperation, Context,
     DataType, DimensionType, DimensionValue, EagerContext, LiteralIdentity, Neg, Not, Or, Parameter, Placed, Placement,
-    ProgramError, ProjectedContext, ProjectedValue, ReferenceId, ReferenceType, ScalarOperand, Type as CoreType,
+    ProgramError, ProjectedContext, ProjectedValue, ReferenceId, ReferenceType, ScalarOperand, Shift, Type as CoreType,
     TypeError, TypeIdentityRenaming, Typed, Value as CoreValue, ValueDirectDispatch, ValueDomainDispatch,
     ValueProjection, WhilePredicate, Xor, impl_tracer_operator,
 };
@@ -667,6 +667,24 @@ impl std::ops::BitXor for Value {
     #[inline]
     fn bitxor(self, right: Self) -> Self {
         Xor::xor(&self, &right).expect("`xor` operation failed")
+    }
+}
+
+impl std::ops::Shl for Value {
+    type Output = Self;
+
+    #[inline]
+    fn shl(self, right: Self) -> Self {
+        Shift::shift_left(&self, &right).expect("`shift` operation failed")
+    }
+}
+
+impl std::ops::Shr for Value {
+    type Output = Self;
+
+    #[inline]
+    fn shr(self, right: Self) -> Self {
+        Shift::shift_right(&self, &right).expect("`shift` operation failed")
     }
 }
 
@@ -2131,6 +2149,31 @@ mod tests {
         let truths = Value::Array(array(&session, &mesh, DataType::Boolean, &[1u8, 1, 0, 0], &[4]));
         let mixed = Value::Array(array(&session, &mesh, DataType::Boolean, &[1u8, 0, 1, 0], &[4]));
         assert_eq!(read::<u8>(&(truths ^ mixed)), [0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn test_value_shl() {
+        let client = execution_client();
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = mesh_on(client, 0);
+        let value = Value::Array(array(&session, &mesh, DataType::I8, &[-128i8, -3, 3], &[3]));
+        let amount = Value::Array(array(&session, &mesh, DataType::I8, &[1i8, 1, 8], &[3]));
+        assert_eq!(read::<i8>(&(value << amount)), [0, -6, 0]);
+    }
+
+    #[test]
+    fn test_value_shr() {
+        let client = execution_client();
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = mesh_on(client, 0);
+
+        // The shift is arithmetic for signed data types and logical for unsigned data types.
+        let value = Value::Array(array(&session, &mesh, DataType::I8, &[-128i8, -3, 3], &[3]));
+        let amount = Value::Array(array(&session, &mesh, DataType::I8, &[1i8, 1, 8], &[3]));
+        assert_eq!(read::<i8>(&(value >> amount)), [-64, -2, 0]);
+        let value = Value::Array(array(&session, &mesh, DataType::U8, &[128u8, 253, 3], &[3]));
+        let amount = Value::Array(array(&session, &mesh, DataType::U8, &[1u8, 1, 8], &[3]));
+        assert_eq!(read::<u8>(&(value >> amount)), [64, 126, 0]);
     }
 
     #[test]

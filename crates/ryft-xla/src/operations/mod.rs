@@ -12,25 +12,26 @@ use ryft_core::{
     AxisIndexOperation, BroadcastLikeOperation, BroadcastOperation, CallOperation, CastOperation, CeilOperation,
     CholeskyOperation, ClampOperation, CompareOperation, ComplexOperation, CompositeConversion, CompositeOperation,
     CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, ConjugateOperation, ConstantOperation,
-    ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation, CumulativeOperation, CustomCallOperation,
-    DataType, Dimension, DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation,
-    DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation, DimensionOperation, DimensionPowOperation,
-    DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation, DimensionType,
-    DimensionValue, DivOperation, DotOperation, DropoutOperation, DynamicBroadcastOperation, DynamicReshapeOperation,
-    DynamicSliceOperation, DynamicUpdateSliceOperation, ErfOperation, ExpM1Operation, ExpOperation, FillLikeOperation,
-    FloorOperation, GatherOperation, GuardOperation, HermitianEigendecompositionOperation, ImaginaryOperation,
-    IotaLikeOperation, IotaOperation, LiftedCustomRules, LinearCallOperation, Ln1pOperation, LogAddExpOperation,
-    LogOperation, LogisticOperation, MaxOperation, MinOperation, MulOperation, NegOperation, NotOperation,
-    OneLikeOperation, OneOperation, Operation as CoreOperation, OperationProvider, OrOperation, PadOperation,
-    ParallelAllGatherOperation, ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation,
-    ParallelPermuteOperation, ParallelRaggedAllToAllOperation, ParallelReduceOperation, ParallelSumScatterOperation,
-    ParallelVaryOperation, PlaceOperation, PowOperation, PrintOperation, ProgramError, QrOperation, RaggedDotOperation,
-    RealOperation, ReduceOperation, ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor,
-    ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation,
-    ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RemOperation,
-    RematerializeOperation, ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation,
-    RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation,
-    ScatterReductionKind, SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation,
+    ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation, CountLeadingZerosOperation,
+    CumulativeOperation, CustomCallOperation, DataType, Dimension, DimensionAddOperation, DimensionDivOperation,
+    DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation,
+    DimensionOperation, DimensionPowOperation, DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation,
+    DimensionToScalarOperation, DimensionType, DimensionValue, DivOperation, DotOperation, DropoutOperation,
+    DynamicBroadcastOperation, DynamicReshapeOperation, DynamicSliceOperation, DynamicUpdateSliceOperation,
+    ErfOperation, ExpM1Operation, ExpOperation, FillLikeOperation, FloorOperation, GatherOperation, GuardOperation,
+    HermitianEigendecompositionOperation, ImaginaryOperation, IotaLikeOperation, IotaOperation, LiftedCustomRules,
+    LinearCallOperation, Ln1pOperation, LogAddExpOperation, LogOperation, LogisticOperation, MaxOperation,
+    MinOperation, MulOperation, NegOperation, NotOperation, OneLikeOperation, OneOperation, Operation as CoreOperation,
+    OperationProvider, OrOperation, PadOperation, ParallelAllGatherOperation, ParallelAllToAllOperation,
+    ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation, ParallelRaggedAllToAllOperation,
+    ParallelReduceOperation, ParallelSumScatterOperation, ParallelVaryOperation, PlaceOperation, PowOperation,
+    PrintOperation, ProgramError, QrOperation, RaggedDotOperation, RealOperation, ReduceOperation,
+    ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessOperation,
+    ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
+    ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RemOperation, RematerializeOperation,
+    ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation, RsqrtOperation,
+    SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation, ScatterReductionKind,
+    SelectOperation, ShardMapOperation, Sharding, ShardingDimension, ShiftOperation, SignOperation, SinOperation,
     SingularValueDecompositionOperation, SliceOperation, SortOperation, SqrtOperation, StopGradientOperation,
     SubOperation, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
     TriangularSolveOperation, UnavailableCustomRules, UpdateSliceOperation, Value, ValueProjection, WhileOperation,
@@ -54,6 +55,7 @@ use crate::{
 pub mod arithmetic;
 pub mod assertions;
 pub mod attention;
+pub mod bit_manipulation;
 pub mod calls;
 pub mod collectives;
 pub mod comparisons;
@@ -388,6 +390,8 @@ impl Operation {
                 | ArrayOperation::And(_)
                 | ArrayOperation::Or(_)
                 | ArrayOperation::Xor(_)
+                | ArrayOperation::Shift(_)
+                | ArrayOperation::CountLeadingZeros(_)
                 | ArrayOperation::Complex(_)
                 | ArrayOperation::Real(_)
                 | ArrayOperation::Imaginary(_)
@@ -1014,6 +1018,8 @@ impl_from_for_array_operation!(NotOperation<ArrayType>);
 impl_from_for_array_operation!(AndOperation<ArrayType>);
 impl_from_for_array_operation!(OrOperation<ArrayType>);
 impl_from_for_array_operation!(XorOperation<ArrayType>);
+impl_from_for_array_operation!(ShiftOperation<ArrayType>);
+impl_from_for_array_operation!(CountLeadingZerosOperation<ArrayType>);
 impl_from_for_array_operation!(ComplexOperation<ArrayType>);
 impl_from_for_array_operation!(RealOperation<ArrayType>);
 impl_from_for_array_operation!(ImaginaryOperation<ArrayType>);
@@ -1119,6 +1125,8 @@ where
             Self::And(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Or(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Xor(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Shift(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::CountLeadingZeros(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Complex(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Real(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Imaginary(operation) => operation.lower(context, input_values, input_types, output_types),

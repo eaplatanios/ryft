@@ -362,7 +362,7 @@ pub struct SessionCompilationOptions {
     /// Explicit compiler and custom call adapter used to select retained portable kernel calls.
     kernel_compiler_binding: Option<KernelCompilerBinding>,
 
-    /// Default input precision for ordinary `F32` dots, or `None` to inherit the session setting.
+    /// Default input precision for `F32` dots, or `None` to inherit the session setting.
     default_f32_dot_precision: Option<DotInputPrecision>,
 
     /// Backend representation used to lower ragged dots, or [`None`] to fall back to the session setting (which
@@ -422,10 +422,10 @@ impl SessionCompilationOptions {
         self
     }
 
-    /// Requests `precision` for both inputs of ordinary [dots](ryft_core::DotOperation) when both have type `F32` and
-    /// default precision. An explicit algorithm or a non-default precision on either input takes precedence. A
-    /// session without this setting uses [`DotInputPrecision::Default`]. Ragged dots keep their own lowering behavior,
-    /// including when decomposed into dense dots.
+    /// Requests `precision` for both inputs of [dots](ryft_core::DotOperation) when both have type `F32` and default
+    /// precision. An explicit algorithm or a non-default precision on either input takes precedence. The setting also
+    /// applies to [ragged dots](ryft_core::RaggedDotOperation) with two `F32` inputs, which carry no precision of their
+    /// own. A session without this setting uses [`DotInputPrecision::Default`].
     ///
     /// Set this to [`DotInputPrecision::Highest`] when comparing an ordinary reference with a kernel that requires full
     /// `F32` products. A separately compiled kernel keeps its own `dot` precision. Matching input precision alone
@@ -782,8 +782,8 @@ impl CompilationOptions {
         self
     }
 
-    /// Overrides the [session default](SessionCompilationOptions::with_default_f32_dot_precision) for ordinary `F32`
-    /// dots in this compilation. Use [`DotInputPrecision::Default`] to restore the backend default.
+    /// Overrides the [session default](SessionCompilationOptions::with_default_f32_dot_precision) for `F32` dots in
+    /// this compilation. Use [`DotInputPrecision::Default`] to restore the backend default.
     pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
         self.session_options = self.session_options.with_default_f32_dot_precision(precision);
         self

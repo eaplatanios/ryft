@@ -21,8 +21,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   runtime identifier share one private runtime.
 - Added support for kernel extensions in `KernelTuner::prepare_contract`. Stage the calls with `KernelRegion::new`
   and provide a compiler binding for each extension family.
+- Added `KernelStagingContext::stage_peer_protocol` to transfer or reduce windows of completed outputs between kernel
+  calls on a manual mesh axis. Both this method and `stage_peer_kernel` support kernel extensions.
+- Added `PeerKernelBinding` for compilers that let the kernels on a pair of devices read and write each other's buffers
+  directly. The signals, waits and transfers of the protocol run before and after each device's kernel body, as well as
+  at its exchange points. Kernels that access only their own buffers can run on up to eight devices.
 - Added the lowering of `SingularValueDecompositionOperation` to a loop of one-sided Jacobi rotations, with outputs of
   `NaN` for matrices whose decomposition does not converge.
+- Added the lowering of `ShiftOperation` to `stablehlo.shift_left`, `stablehlo.shift_right_logical` and
+  `stablehlo.shift_right_arithmetic`, and the lowering of `CountLeadingZerosOperation` to
+  `stablehlo.count_leading_zeros`. `Array` and `Value` also support `<<` and `>>`.
 - Added `DistributedRuntime::reserve_key_prefix` for libraries that coordinate processes through the key-value store.
 - Added `InputExtentBucketing::with_static_shapes` to compile each bucket for the static extents at its bounds.
   Buckets support functions that call portable kernels and inputs split unevenly across several devices.
@@ -37,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   may still require a key.
 - Moving a loop to a different source line preserves cached contract measurements. Compiler reports on a cache hit
   use the current source locations.
+- `with_default_f32_dot_precision` now also applies to ragged dots with two `F32` inputs. They previously used the
+  backend default, which can round inputs before multiplying them. Tuning records made with a non-default precision are
+  measured again.
 
 ## [0.0.2] - 2026-12-21
 

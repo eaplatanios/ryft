@@ -1356,7 +1356,7 @@ pub struct LoweringOptions {
     /// Whether the entry function exports the runtime ordered I/O token chain as an extra input and output.
     export_effects: bool,
 
-    /// Operand precision of ordinary `F32` dots that leave both operands at the default.
+    /// Operand precision of `F32` dots that leave both operands at the default.
     default_f32_dot_precision: DotInputPrecision,
 
     /// Representation of ragged dots.
@@ -1571,8 +1571,8 @@ impl LoweringOptions {
         self
     }
 
-    /// Requests `precision` for ordinary dots with two `F32` inputs and default precision. This has the same semantics
-    /// as the [session setting](crate::SessionCompilationOptions::with_default_f32_dot_precision).
+    /// Requests `precision` for dots with two `F32` inputs and default precision. This has the same semantics as the
+    /// [session setting](crate::SessionCompilationOptions::with_default_f32_dot_precision).
     #[inline]
     pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
         self.default_f32_dot_precision = precision;
@@ -1727,7 +1727,7 @@ impl LoweringOptions {
         self.export_effects
     }
 
-    /// Returns the default input precision of ordinary `F32` dots.
+    /// Returns the default input precision of `F32` dots.
     #[inline]
     pub fn default_f32_dot_precision(&self) -> DotInputPrecision {
         self.default_f32_dot_precision

@@ -112,8 +112,8 @@ pub use kernels::{
     KernelCandidateReport, KernelCompilationReport, KernelCompilerBinding, KernelCustomCall, KernelCustomCallAdapter,
     KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRegion, KernelRuntime,
     KernelSelectionOptions, KernelSelectionReport, KernelStagingContext, KernelTarget, KernelTuner, KernelTuningBudget,
-    KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, PreparedKernel,
-    SessionKernelTuningRunner,
+    KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, PeerKernelBinding,
+    PreparedKernel, SessionKernelTuningRunner,
 };
 pub use lowering::{
     ArrayTypeLoweringExtension, BoundaryInputDimension, BoundaryMapping, BoundaryOutputDimension, CompositeReplacement,

@@ -1104,9 +1104,11 @@ impl Session {
         }
 
         // Preserve existing measurements for the backend default, including explicit resets of a session override.
+        // Records from before ragged dots followed this setting use the name `default_f32_dot_precision`. They were
+        // compared with a different reference and must not be reused.
         let precision = merged_session.default_f32_dot_precision().unwrap_or_default();
         if precision != DotInputPrecision::Default {
-            let field = serde_json::to_vec(&("default_f32_dot_precision", precision))?;
+            let field = serde_json::to_vec(&("f32_dot_precision", precision))?;
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field);
         }

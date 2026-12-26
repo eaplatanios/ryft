@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, CUSTOM_CALL_OPERATION_NAME, CustomCallArrayAttribute, CustomCallAttribute, CustomCallOperation,
-    Dimension, EffectClass, Layout, Memory, ProgramError, Shape,
+    DataType, Dimension, EffectClass, Layout, Memory, ProgramError, Shape,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
@@ -13,6 +13,7 @@ use ryft_mlir::{
     Value as MlirValue, ValueRef,
 };
 
+use crate::kernels::PEER_COUNTERS_ATTRIBUTE;
 use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::lower_storage_padding;
 use crate::operations::assertions::lower_output_extent_validation;
@@ -402,8 +403,9 @@ fn custom_call_token_class(operation: &CustomCallOperation) -> Result<Option<Eff
 /// Calls in that class therefore remain ordered even when their array results do not carry a data dependency, and their
 /// handlers receive a trailing token argument and result. An [`EffectClass::UnorderedIo`] call is only marked
 /// `has_side_effect = true`, which keeps it alive without ordering it and gives its handler the same ABI without tokens
-/// as a pure call, matching JAX's `has_side_effect=True`. The XLA runtime resolves handlers through the target name at
-/// execution time (e.g., handlers registered with
+/// as a pure call, matching JAX's `has_side_effect=True`. A native peer call with [`PEER_COUNTERS_ATTRIBUTE`] is marked
+/// the same way, and its handler receives a zeroed counter buffer as an additional trailing input that a private output
+/// aliases. The XLA runtime resolves handlers through the target name at execution time (e.g., handlers registered with
 /// [`Client::register_ffi_handler`](ryft_pjrt::Client::register_ffi_handler)).
 #[allow(clippy::too_many_arguments)]
 fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
@@ -434,7 +436,10 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
 
     // The annotations that lowering consumes are not part of the configuration that the kernel receives.
     let attributes = lower_custom_call_attributes(
-        operation.attributes().iter().filter(|(name, _)| name != RUNTIME_REQUIREMENTS_ATTRIBUTE),
+        operation
+            .attributes()
+            .iter()
+            .filter(|(name, _)| name != RUNTIME_REQUIREMENTS_ATTRIBUTE && name != PEER_COUNTERS_ATTRIBUTE),
         mlir_context,
         location,
     )?;
@@ -447,7 +452,6 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         operands.push(Vec::new());
         results.push(Vec::new());
     }
-    let memory_layouts = Some(CustomCallMemoryLayouts { operands, results });
 
     let mut lowered_inputs = input_values.to_vec();
     if let Some(token_class) = token_class {
@@ -462,7 +466,7 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         lowered_output_types.push(mlir_context.stable_hlo_token_type()?.as_ref());
     }
 
-    let output_operand_aliases = operation
+    let mut output_operand_aliases = operation
         .input_output_aliases()
         .iter()
         .map(|alias| {
@@ -472,10 +476,29 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    // Peer counters must start at zero for every invocation, including concurrent executions of one executable.
+    // Alias a private output to the zero input so XLA owns writable storage until the collective completes.
+    let peer_counters = operation.attributes().iter().find_map(|(name, value)| match value {
+        CustomCallAttribute::U32(words) if name == PEER_COUNTERS_ATTRIBUTE => Some(*words),
+        _ => None,
+    });
+
+    if let Some(words) = peer_counters {
+        let counters = ArrayType::new_static(DataType::U32, [words as usize]);
+        operands.push(custom_call_layout(&counters)?);
+        results.push(custom_call_layout(&counters)?);
+        let alias =
+            mlir_context.stable_hlo_output_operand_alias(&[lowered_output_types.len()], lowered_inputs.len(), &[])?;
+        output_operand_aliases.push(alias);
+        lowered_inputs.push(counters.lower_i64_splat(0, block, location)?);
+        lowered_output_types.push(counters.lower(mlir_context, location)?.as_ref());
+    }
+
+    let memory_layouts = Some(CustomCallMemoryLayouts { operands, results });
     let lowered = block.append_operation(stable_hlo::custom_call(
         lowered_inputs.as_slice(),
         operation.target_name(),
-        operation.has_side_effect(),
+        operation.has_side_effect() || peer_counters.is_some(),
         Some(configuration.as_ref()),
         CustomCallApiVersion::TypedFfi,
         &[],
@@ -2310,6 +2333,43 @@ mod tests {
                     if operation == CUSTOM_CALL_OPERATION_NAME && reason == expected_reason,
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_custom_call_peer_counters() -> Result<(), Error> {
+        // The counters stay out of the foreign attributes and become a zeroed input that a private output aliases.
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let module = mlir_context.module(location)?;
+        let mut block = module.body()?;
+        let r#type = test_matrix_type(2, 3);
+        let input = r#type.lower_i64_splat(0, &mut block, location)?;
+        let operation = CustomCallOperation::new("ryft.test.peers", vec![r#type.clone()])
+            .with_attribute("scale", 2i64)
+            .with_attribute(PEER_COUNTERS_ATTRIBUTE, 3u32);
+        let outputs = lower_custom_call(
+            &operation,
+            &[input],
+            std::slice::from_ref(&r#type),
+            std::slice::from_ref(&r#type),
+            &mut EffectTokens::default(),
+            &mut block,
+            &mlir_context,
+            location,
+        )?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
+                "%0 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<2x3xf32>",
+                "%c = stablehlo.constant dense<0> : tensor<ui32>",
+                "%1 = stablehlo.broadcast_in_dim %c, dims = [] : (tensor<ui32>) -> tensor<3xui32>",
+                r#"%2:2 = stablehlo.custom_call @ryft.test.peers(%0, %1) {api_version = 4 : i32, backend_config = {scale = 2 : i64}, has_side_effect = true, operand_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<0> : tensor<1xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>], result_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<0> : tensor<1xindex>]} : (tensor<2x3xf32>, tensor<3xui32>) -> (tensor<2x3xf32>, tensor<3xui32>)"#,
+            ],
+        );
+        assert_eq!(outputs, vec![operations[4].result(0)?.as_ref()]);
         Ok(())
     }
 

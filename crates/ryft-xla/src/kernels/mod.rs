@@ -38,7 +38,9 @@
 //! [`KernelStagingContext::stage_peer_kernel`]. It records ordinary XLA collectives around the local kernel, so the
 //! communication pattern and participant axis are part of the enclosing program. Pass the local inputs in declaration
 //! order. Replicate the output of a gather or multicast on the participant axis. Shard outputs that vary by rank on
-//! that axis.
+//! that axis. [`KernelStagingContext::stage_peer_protocol`] also transfers windows of the completed outputs in a
+//! verified order. A [`PeerKernelBinding`] runs the protocol inside the native kernel instead and is required for
+//! [exchange points](ryft_kernels::PeerKernel::exchange_points).
 //!
 //! A compiler binding can supply a private [`KernelRuntime`] for locally compiled calls. The session initializes
 //! it on first use. With a [disk cache](ryft_core::DiskCache), the binding can reuse authenticated local kernel
@@ -180,7 +182,7 @@ pub use selection::{
 };
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRuntime,
-    KernelStagingContext, KernelTarget,
+    KernelStagingContext, KernelTarget, PeerKernelBinding,
 };
 pub use tuning::{
     KernelTuner, KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner,
@@ -277,6 +279,9 @@ impl Hash for KernelCallError {
 
 /// Reserved prefix for Ryft kernel custom call attributes.
 const KERNEL_ATTRIBUTE_PREFIX: &str = "ryft.kernel.";
+
+/// Number of private U32 counters appended to each side of a native peer custom call during lowering.
+pub(crate) const PEER_COUNTERS_ATTRIBUTE: &str = "ryft.kernel.peer_counters";
 
 /// Custom call attribute recording the schema version of a Ryft kernel call.
 const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";
