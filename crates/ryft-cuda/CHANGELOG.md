@@ -66,7 +66,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - On macOS, cuTile no longer reports a spurious permission error when the compiler exits as the supervisor stops its
   process group.
 - `atomic_accumulate` now preserves subnormal `F32` operands and results.
-- `Nvfp4Quantizer` initializes random words for idle lanes of partial tiles. Its native recipe handles overflowing
+- `Nvfp4Quantizer` initializes random words for idle threads of partial tiles. Its native recipe handles overflowing
   reciprocals of tiny scales in both orientations. Recompile the PTX from `Nvfp4Quantizer::SOURCE` to use these fixes.
 - `TransformerEngineQuantizer` computes current scales after rounding weights to `BF16`. Its forward and backward
   preparations use the same measured maximum, including when gathering weights across devices.

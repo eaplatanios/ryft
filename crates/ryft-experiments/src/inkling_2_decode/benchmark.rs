@@ -314,7 +314,7 @@ fn compare(
         select_gate_up(session, &resident, &stack, &routes, &[initial, second], cuda, reload)?;
     } else if matches!(trial, Trial::Paired) {
         let direct_options = options.clone().with_kernel_compiler_binding(binding(session.client())?);
-        let projector = DirectExpertProjector::new(true);
+        let projector = DirectExpertProjector::for_device(session.client(), true)?;
         let (direct, direct_report) = compile(&projector, direct_options.clone(), Consumer::Standalone)?;
         assert_eq!(
             direct.compiled_program().invocation().runtime_requirements(),
@@ -467,9 +467,12 @@ fn select_gate_up(
     let options = CompilationOptions::new(mesh.clone());
     let floating = FloatingExpertProjector::new(DataType::BF16);
     let ordinary = gate_up_region("ordinary", options.clone(), &floating);
-    let projector = DirectExpertProjector::new(false);
+    let projector;
     let direct = match binding {
-        Some(binding) => gate_up_region("direct", options.with_kernel_compiler_binding(binding), &projector),
+        Some(binding) => {
+            projector = DirectExpertProjector::for_device(session.client(), false)?;
+            gate_up_region("direct", options.with_kernel_compiler_binding(binding), &projector)
+        }
         None => KernelRegion::unsupported("direct", "requires cuTile"),
     };
     let budget = KernelTuningBudget::new(2, 4, 32, Duration::from_secs(300))?;

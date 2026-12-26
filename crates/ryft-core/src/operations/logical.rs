@@ -438,10 +438,13 @@ pub trait LogicalOperations<T = <Self as Capability>::Universe>: Capability + No
 
 impl<T, V: Not<T> + And<T> + Or<T> + Xor<T>> LogicalOperations<T> for V {}
 
-/// Infers the output data type of the binary logical operation named `operation`, which is the data type that both of
-/// its inputs must share. These operations do not promote their inputs, because a bitwise result depends on the width
-/// and the signedness in which each input is taken.
-fn infer_binary_logical_data_types(operation: &str, input_types: &[DataType]) -> Result<Vec<DataType>, TypeError> {
+/// Infers the output data type of the binary logical or bitwise operation named `operation`, which is the data type
+/// that both of its inputs must share. These operations do not promote their inputs, because a bitwise result depends
+/// on the width and the signedness in which each input is taken.
+pub(crate) fn infer_binary_logical_data_types(
+    operation: &str,
+    input_types: &[DataType],
+) -> Result<Vec<DataType>, TypeError> {
     if input_types[0] != input_types[1] {
         return Err(TypeError::invalid(format!(
             "`{}` requires inputs of the same data type but got `{}` and `{}`",

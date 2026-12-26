@@ -17,8 +17,7 @@ use std::time::Instant;
 use ryft_checkpoints::{CheckpointError, Importer, ParameterHandler, SafetensorsCheckpoint, XlaArrayHandler};
 use ryft_core::{
     ArgMax, Array as HostArray, ArrayAddressing, ArrayType, ConvertElementType, DataType, DotInputPrecision, Execution,
-    MeshAxis, MeshAxisType, Neg, ParameterPath, Parameterized, ProgramError, Reduce, Select, Slice, Softmax, Typed,
-    bf16,
+    MeshAxis, MeshAxisType, Neg, ParameterPath, Parameterized, Reduce, Select, Slice, Softmax, Typed, bf16,
 };
 use ryft_experiments::inkling_2::Inkling2Batch;
 #[cfg(feature = "cutile")]
@@ -577,31 +576,6 @@ fn step_options(
     Ok(options)
 }
 
-/// Stages the same decoder body for the timing and feedback paths.
-fn stage_step(
-    configuration: &Inkling2Configuration,
-    (decoder, tokens, active, cache): StepInputs<ArrayCompilationTracer>,
-    variant: Variant,
-    projector: &impl ExpertProjector<ArrayCompilationTracer>,
-) -> Result<StepOutputs<ArrayCompilationTracer>, ProgramError> {
-    match variant {
-        Variant::Ordinary | Variant::PreparedVocabulary => {
-            decoder.bind(configuration, projector)?.decode_step(&tokens, &active, &cache, None)
-        }
-        #[cfg(feature = "cutile")]
-        Variant::Append => {
-            decoder.bind(configuration, projector)?.decode_step(&tokens, &active, &cache, Some(&mut append))
-        }
-        #[cfg(feature = "cutile")]
-        Variant::DirectShared | Variant::DirectGrouped => {
-            let direct = DirectExpertProjector::new(variant == Variant::DirectGrouped);
-            decoder.bind(configuration, &direct)?.decode_step(&tokens, &active, &cache, None)
-        }
-        #[cfg(not(feature = "cutile"))]
-        _ => unreachable!("checked the feature before initializing XLA"),
-    }
-}
-
 /// Compile selection separately so consuming logits on the device cannot change the decoder's `BF16` lowering. For
 /// greedy decoding the maximum log probability is exactly the selected token's model log probability.
 fn compile_greedy(
@@ -777,13 +751,28 @@ fn compile_step(
 ) -> Result<Step, Box<dyn Error>> {
     let options = step_options(session, options, variant)?;
     let compute_type = configuration.compute_type();
+    let projector: &dyn ExpertProjector<ArrayCompilationTracer> = match variant {
+        #[cfg(feature = "cutile")]
+        Variant::DirectShared | Variant::DirectGrouped => {
+            &DirectExpertProjector::for_device(session.client(), variant == Variant::DirectGrouped)?
+        }
+        Variant::Ordinary | Variant::PreparedVocabulary | Variant::Append if inputs.0.is_quantized() => {
+            &QuantizedExpertProjector::new(compute_type)
+        }
+        Variant::Ordinary | Variant::PreparedVocabulary | Variant::Append => {
+            &FloatingExpertProjector::new(compute_type)
+        }
+        #[cfg(not(feature = "cutile"))]
+        _ => unreachable!("checked the feature before initializing XLA"),
+    };
     let function = CompiledFunction::<StepInputs<ArrayType>, StepOutputs<ArrayType>>::compile(
-        |_, _, inputs| {
-            Ok(if inputs.0.is_quantized() {
-                stage_step(configuration, inputs, variant, &QuantizedExpertProjector::new(compute_type))?
-            } else {
-                stage_step(configuration, inputs, variant, &FloatingExpertProjector::new(compute_type))?
-            })
+        |_, _, (decoder, tokens, active, cache)| {
+            let model = decoder.bind(configuration, projector)?;
+            #[cfg(feature = "cutile")]
+            if variant == Variant::Append {
+                return Ok(model.decode_step(&tokens, &active, &cache, Some(&mut append))?);
+            }
+            Ok(model.decode_step(&tokens, &active, &cache, None)?)
         },
         vec![],
         inputs.clone().map_parameters(|array| array.r#type().into_owned())?,

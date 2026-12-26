@@ -708,6 +708,7 @@ impl<A: Value<Type = ArrayType>> ArrayOperation<A> {
             | Self::And(_)
             | Self::Or(_)
             | Self::Xor(_)
+            | Self::Shift(_)
             | Self::Complex(_)
             | Self::Compare(_)
             | Self::Select(_)) => {

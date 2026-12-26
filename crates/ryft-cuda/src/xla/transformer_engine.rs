@@ -275,7 +275,9 @@ impl TransformerEngine {
             };
         }
 
+        // Check the entry points first, so that a library without them is reported on a host without a CUDA driver.
         let driver = CudaDriver::load(version).map_err(|error| unavailable(error.to_string()))?;
+
         let create_tensor = symbol!("nvte_create_tensor");
         let destroy_tensor = symbol!("nvte_destroy_tensor");
         let set_tensor_parameter = symbol!("nvte_set_tensor_param_v2");

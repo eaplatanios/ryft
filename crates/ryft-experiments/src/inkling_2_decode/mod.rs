@@ -85,21 +85,27 @@ pub fn append(
     Ok((keys, values))
 }
 
+/// Both the compiler and the projection kernels use the first addressable device.
+fn target(client: &ryft_pjrt::Client<'_>) -> Result<Target, Box<dyn Error>> {
+    let device = client.addressable_devices()?.into_iter().next().ok_or("no addressable device")?;
+    let ryft_pjrt::Value::String(capability) = device.attribute("compute_capability")? else {
+        return Err("the device does not report its compute capability".into());
+    };
+    let (major, minor) = capability.split_once('.').ok_or("malformed compute capability")?;
+    Ok(Target::new(major.parse()?, minor.parse()?)?)
+}
+
 /// Targets the first addressable CUDA device using the assembler selected by `RYFT_CUTILE_TILEIRAS`.
 ///
 /// # Errors
 ///
 /// Returns an error if the device, compute capability or configured assembler is unavailable or invalid.
 pub fn binding(client: &ryft_pjrt::Client<'_>) -> Result<KernelCompilerBinding, Box<dyn Error>> {
-    let device = client.addressable_devices()?.into_iter().next().ok_or("no addressable device")?;
-    let ryft_pjrt::Value::String(capability) = device.attribute("compute_capability")? else {
-        return Err("the device does not report its compute capability".into());
-    };
-    let (major, minor) = capability.split_once('.').ok_or("malformed compute capability")?;
+    let target = target(client)?;
     let path = PathBuf::from(std::env::var_os("RYFT_CUTILE_TILEIRAS").ok_or("missing RYFT_CUTILE_TILEIRAS")?);
     Ok(KernelCompilerBinding::new(
         Compiler::new(path),
-        Target::new(major.parse()?, minor.parse()?)?,
+        target,
         Options::default(),
         KernelSchedule::default(),
         CuTileCustomCallAdapter,

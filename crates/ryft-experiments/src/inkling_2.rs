@@ -32,7 +32,7 @@ use ryft_checkpoints::{
 };
 use ryft_core::{
     Array as HostArray, ArrayType, BlockScaleFormat, DataType, Differentiate, MeshAxis, MeshAxisType, Parameter,
-    Parameterized, ParameterizedFamily, ProgramError, ProjectedContext, Random, RandomAlgorithm, Typed, Value,
+    Parameterized, ParameterizedFamily, ProgramError, ProjectedContext, RandomAlgorithm, RandomState, Typed, Value,
     ZeroLike,
 };
 use ryft_macros::Parameterized as ParameterizedDerive;
@@ -618,7 +618,8 @@ struct StepCaptures<P: Parameter> {
 /// Using the step number directly as that counter would reuse the second projection's key on the next step.
 fn step_random_state(seed: u64, step: usize) -> Result<HostArray, ProgramError> {
     let parent = HostArray::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[seed, step as u64])?;
-    Ok(parent.split_rng_key(1)?.1.remove(0))
+    let (_, [state]) = RandomState::new(parent).split()?;
+    Ok(state.into_value())
 }
 
 /// Uploads the arrays of `structure` to the device mesh of `array_handler`, one at a time.
@@ -884,8 +885,8 @@ mod tests {
         assert_eq!(step_random_state(3, 1), Ok(next.clone()));
 
         // The next step starts a distinct stream even after the previous step made both projections.
-        let (_, previous) = first.split_rng_key(2).unwrap();
-        let (_, current) = next.split_rng_key(2).unwrap();
-        assert_ne!(previous[1], current[0]);
+        let (_, [_, previous]) = RandomState::new(first).split().unwrap();
+        let (_, [current, _]) = RandomState::new(next).split().unwrap();
+        assert_ne!(previous, current);
     }
 }

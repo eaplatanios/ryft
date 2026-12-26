@@ -2,13 +2,12 @@
 
 use ryft_core::{
     ArrayType, BlockGlobalScale, BlockQuantize, BlockQuantizer, BlockScaleFormat, BlockScaleRule, ConvertElementType,
-    CustomCall, CustomCallOperation, DataType, DomainTracer, ProgramError, ProjectedContext, RandomState,
-    ReferenceRead, ReferenceWrite, Sharding, Transpose, TypeError, Typed, ValueProjection,
+    CustomCall, CustomCallOperation, DataType, ProgramError, RandomState, ReferenceRead, ReferenceWrite, Sharding,
+    Transpose, TypeError, Typed, ValueProjection,
 };
 use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
-use ryft_xla::Session;
 
-use crate::xla::cublaslt::is_whole_device_array;
+use crate::xla::cublaslt::{Tracer, is_whole_device_array};
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 use crate::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterBinding,
@@ -42,8 +41,6 @@ impl Mxfp8Quantizer {
         Self { ptx: ptx.into() }
     }
 }
-
-type Tracer = DomainTracer<ProjectedContext<Session, ArrayType>>;
 
 impl BlockQuantizer<Tracer> for Mxfp8Quantizer {
     fn supports_bf16_input(&self, format: BlockScaleFormat) -> bool {
@@ -197,7 +194,7 @@ mod tests {
         Array, LogicalMesh, Memory, MeshAxis, MeshAxisType, ParameterProjection, RandomAlgorithm, StagedFunction,
         composite,
     };
-    use ryft_xla::{CompilationOptions, Error as XlaError, Platform, Type};
+    use ryft_xla::{CompilationOptions, Error as XlaError, Platform, Session, Type};
 
     #[cfg(feature = "cuda-13")]
     use crate::xla::tests::{check_pack_launch, packing_session};

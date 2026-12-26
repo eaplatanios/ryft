@@ -14,6 +14,7 @@ use crate::programs::{Operation, ProgramError, TypeError, Typed, f64_bits};
 pub mod arithmetic;
 pub mod assertions;
 pub mod attention;
+pub mod bit_manipulation;
 pub mod call;
 pub mod collectives;
 pub mod comparisons;
@@ -63,6 +64,10 @@ pub use attention::{
     DOT_PRODUCT_ATTENTION_COMPOSITE_NAME, DOT_PRODUCT_ATTENTION_COMPOSITE_VERSION,
     DOT_PRODUCT_ATTENTION_DIFFERENTIABLE_COMPOSITE_NAME, DifferentiableDotProductAttention, DotProductAttention,
     differentiable_dot_product_attention, dot_product_attention,
+};
+pub use bit_manipulation::{
+    BitManipulationOperations, COUNT_LEADING_ZEROS_OPERATION_NAME, CountLeadingZeros, CountLeadingZerosOperation,
+    SHIFT_OPERATION_NAME, Shift, ShiftKind, ShiftOperation,
 };
 pub use call::{
     CALL_OPERATION_NAME, CallOperation, CallOperationKey, CallTypeBindings, CallTypeBindingsKey,
@@ -186,8 +191,8 @@ pub use manipulation::{
     UPDATE_SLICE_OPERATION_NAME, UpdateSlice, UpdateSliceOperation,
 };
 pub use quantization::{
-    BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat, BlockScaleRule,
-    BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotOptions, BlockScaledDotResidualPolicy,
+    BlockDequantize, BlockGlobalScale, BlockQuantize, BlockQuantizedValue, BlockQuantizer, BlockScaleFormat,
+    BlockScaleRule, BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotOptions, BlockScaledDotResidualPolicy,
     BlockScaledDotResiduals, BlockScaledGlobalScaling, Nvfp4GlobalScaling, Nvfp4ScaleSelection,
     SCALED_DOT_OPERATION_NAME, ScaledDot, ScaledDotOperation, block_scaled_dot, parallel_block_scaled_dot,
 };
@@ -631,6 +636,12 @@ mod tests {
         assert_integer_bundles::<i8>();
         assert_integer_bundles::<i128>();
         assert_integer_bundles::<usize>();
+
+        fn assert_bit_manipulation_bundle<V: BitManipulationOperations>() {}
+
+        assert_bit_manipulation_bundle::<i8>();
+        assert_bit_manipulation_bundle::<i128>();
+        assert_bit_manipulation_bundle::<usize>();
     }
 
     #[test]

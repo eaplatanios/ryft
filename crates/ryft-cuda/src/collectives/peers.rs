@@ -32,7 +32,7 @@ use std::mem::size_of_val;
 use std::ptr;
 
 use ryft_core::{Array, ArrayAddressing, ArrayType, DeviceMesh};
-use ryft_kernels::{KernelParameterAccess, PeerBinding, PeerProtocol};
+use ryft_kernels::{KernelParameterAccess, PeerBinding, PeerKernel, PeerProtocol};
 
 use crate::collectives::storage::{Multicast, Storage, validate_devices};
 use crate::collectives::{
@@ -225,27 +225,7 @@ impl CudaPeerKernel {
         protocol: &PeerProtocol<'_, N>,
     ) -> Result<CudaCollectiveSubmission<'_>, Error> {
         let group = self.group.as_ref().unwrap();
-        let kernel = group.kernel.definition();
-        Rank::validate_mesh(&group.ranks, protocol.mesh())?;
-        if protocol.kernel().peers() != kernel.peers() {
-            return Err(Error::invalid_argument("CUDA peer protocol requires the same peer bindings"));
-        }
-
-        // Clones share the bodies and block mappings. Deserialization gives their programs fresh identities,
-        // so compare semantic keys when the original identities are unavailable.
-        let source = protocol.kernel().definition();
-        let compiled = kernel.definition();
-        if source.operation() != compiled.operation()
-            || source.body().entry_region().content_identity() != compiled.body().entry_region().content_identity()
-        {
-            let source = source.semantic_key().map_err(|error| Error::invalid_argument(error.to_string()))?;
-            let compiled = compiled.semantic_key().map_err(|error| Error::invalid_argument(error.to_string()))?;
-            if source != compiled {
-                return Err(Error::invalid_argument("CUDA peer protocol requires the same kernel definition"));
-            }
-        }
-
-        let copies = group.output_copies(protocol)?;
+        let copies = Rank::output_copies(&group.ranks, group.kernel.definition(), protocol)?;
 
         self.state.submit(generation, || {
             group.submit_protocol(protocol, &copies)?;
@@ -593,49 +573,6 @@ impl Group {
         })
     }
 
-    /// Resolves checked windows to device addresses before queuing any work. Only the destination's original writer
-    /// has write access. Its stream can read remote peer outputs as well as its own private outputs.
-    fn output_copies<const N: usize>(&self, protocol: &PeerProtocol<'_, N>) -> Result<Vec<OutputCopy>, Error> {
-        let kernel = protocol.kernel();
-        let shared = |parameter| kernel.peers().contains(&PeerBinding::Output { parameter });
-        let mut copies = Vec::with_capacity(protocol.transfers().len());
-        for transfer in protocol.transfers() {
-            if transfer.reduction().is_some() {
-                return Err(Error::invalid_argument("CUDA peer protocols do not support load reductions"));
-            }
-            if N != 2 || kernel.multicast_output().is_some() {
-                return Err(Error::invalid_argument("CUDA output copies require a pair of ranks and unicast buffers"));
-            }
-
-            let source = transfer.source();
-            let destination = transfer.destination();
-            let owner = source.owners().trailing_zeros() as usize;
-            let from = self.ranks[owner].outputs[source.slot()].1 + source.bytes().start as u64;
-            let bytes = source.bytes().len();
-            for (index, rank) in self.ranks.iter().enumerate() {
-                if destination.owners() & (1 << index) == 0 {
-                    continue;
-                }
-
-                let to = rank.outputs[destination.slot()].1 + destination.bytes().start as u64;
-                if from == to {
-                    continue;
-                }
-                if from.abs_diff(to) < bytes as u64 {
-                    return Err(Error::invalid_argument("CUDA output copies require disjoint windows"));
-                }
-
-                let writer = if shared(destination.parameter()) { 1 - index } else { index };
-                if owner != writer && !shared(source.parameter()) {
-                    return Err(Error::invalid_argument("CUDA output copy cannot read a private output on the peer"));
-                }
-                copies.push(OutputCopy { writer, source: from, destination: to, bytes });
-            }
-        }
-
-        Ok(copies)
-    }
-
     /// A wait captures the producer's latest event record when enqueued. Each body runs after its prerequisites have
     /// recorded completion. The submission publishes all ranks together, so its completion check also satisfies every
     /// terminal wait in [`PeerProtocol::after`].
@@ -744,11 +681,9 @@ impl Group {
     /// Launches every copy and kernel on one rank's compute stream after any required producers.
     fn launch_serial(&self, rank: &Rank, producers: u8) -> Result<(), Error> {
         rank.select(&self.driver)?;
-        if producers != 0 {
-            for (index, producer) in self.ranks.iter().enumerate() {
-                if producers & (1 << index) != 0 {
-                    self.wait(rank, producer)?;
-                }
+        for (index, producer) in self.ranks.iter().enumerate() {
+            if producers & (1 << index) != 0 {
+                self.wait(rank, producer)?;
             }
         }
 
@@ -902,6 +837,7 @@ impl Completion for Group {
 }
 
 /// A validated transfer between outputs whose addresses stay mapped for the duration of the submission.
+#[derive(Debug, PartialEq, Eq)]
 struct OutputCopy {
     /// Rank with write access to the destination and read access to the source.
     writer: usize,
@@ -977,6 +913,77 @@ impl Rank {
         }
 
         Ok(())
+    }
+
+    /// Checks the protocol against the ranks' devices and the compiled `kernel`. Then resolves the checked windows to
+    /// device addresses before queuing any work. Only the destination's original writer has write access. Its stream
+    /// can read remote peer outputs as well as its own private outputs.
+    fn output_copies<const N: usize>(
+        ranks: &[Self],
+        kernel: &PeerKernel,
+        protocol: &PeerProtocol<'_, N>,
+    ) -> Result<Vec<OutputCopy>, Error> {
+        Self::validate_mesh(ranks, protocol.mesh())?;
+        if protocol.kernel().peers() != kernel.peers() {
+            return Err(Error::invalid_argument("CUDA peer protocol requires the same peer bindings"));
+        }
+
+        // Clones share the bodies and block mappings. Deserialization gives their programs fresh identities,
+        // so compare semantic keys when the original identities are unavailable.
+        let source = protocol.kernel().definition();
+        let compiled = kernel.definition();
+        if source.operation() != compiled.operation()
+            || source.body().entry_region().content_identity() != compiled.body().entry_region().content_identity()
+        {
+            let source = source.semantic_key().map_err(|error| Error::invalid_argument(error.to_string()))?;
+            let compiled = compiled.semantic_key().map_err(|error| Error::invalid_argument(error.to_string()))?;
+            if source != compiled {
+                return Err(Error::invalid_argument("CUDA peer protocol requires the same kernel definition"));
+            }
+        }
+
+        let kernel = protocol.kernel();
+        let shared = |parameter| kernel.peers().contains(&PeerBinding::Output { parameter });
+        let mut copies = Vec::with_capacity(protocol.transfers().len());
+        for transfer in protocol.transfers() {
+            if transfer.reduction().is_some() {
+                return Err(Error::invalid_argument("CUDA peer protocols do not support load reductions"));
+            }
+
+            if N != 2 || kernel.multicast_output().is_some() {
+                return Err(Error::invalid_argument("CUDA output copies require a pair of ranks and unicast buffers"));
+            }
+
+            let source = transfer.source();
+            let destination = transfer.destination();
+            let owner = source.owners().trailing_zeros() as usize;
+            let from = ranks[owner].outputs[source.slot()].1 + source.bytes().start as u64;
+            let bytes = source.bytes().len();
+            for (index, rank) in ranks.iter().enumerate() {
+                if destination.owners() & (1 << index) == 0 {
+                    continue;
+                }
+
+                let to = rank.outputs[destination.slot()].1 + destination.bytes().start as u64;
+
+                if from == to {
+                    continue;
+                }
+
+                if from.abs_diff(to) < bytes as u64 {
+                    return Err(Error::invalid_argument("CUDA output copies require disjoint windows"));
+                }
+
+                let writer = if shared(destination.parameter()) { 1 - index } else { index };
+                if owner != writer && !shared(source.parameter()) {
+                    return Err(Error::invalid_argument("CUDA output copy cannot read a private output on the peer"));
+                }
+
+                copies.push(OutputCopy { writer, source: from, destination: to, bytes });
+            }
+        }
+
+        Ok(copies)
     }
 
     /// Creates a stream independent of the legacy default stream in this rank's current context.
@@ -1195,14 +1202,15 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Device, LogicalMesh, MeshAxis, MeshAxisType};
+    use ryft_core::{DataType, Device, LogicalMesh, MeshAxis, MeshAxisType};
+    use ryft_kernels::PeerStep::{Load, LoadReduce, MulticastStore, Run, Signal, Store, Wait};
+    use ryft_kernels::{PeerReduction, PeerSignal, PeerStep, PeerWindow};
+    use ryft_macros::kernel;
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    use ryft_core::{ArrayElement, DataType, Typed, bf16};
+    use ryft_core::{ArrayElement, Typed, bf16};
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    use ryft_kernels::{KernelPending, KernelSchedule, PeerKernel, PeerSignal, PeerStep, PeerWindow};
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    use ryft_macros::kernel;
+    use ryft_kernels::{KernelPending, KernelSchedule};
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     use crate::kernels::cutile::{Compiler, Options, Target};
@@ -1233,8 +1241,6 @@ mod tests {
     #[test]
     #[ignore = "requires two NVLink-connected B200 GPUs and the CUDA 13.5 toolchain"]
     fn test_cuda_peer_kernel_submit_gpu() {
-        use PeerStep::{Load, MulticastStore, Run, Signal, Store, Wait};
-
         /// Subtracts a peer input that follows the output in the physical signature. Swapping the inputs must reverse
         /// the sign of every non-zero result.
         #[kernel(crate = "ryft_kernels")]
@@ -1897,6 +1903,98 @@ mod tests {
                     if message == "peer mesh must list the group's CUDA ordinals on process zero in rank order",
             ));
         }
+    }
+
+    #[test]
+    fn test_rank_output_copies() {
+        /// Writes one private output and one output on the peer.
+        #[kernel(crate = "ryft_kernels")]
+        fn exchange(
+            #[input(data_type = I32, rank = 1)] local: &Array,
+            #[output(data_type = I32, shape = [local.shape()[0]])] output: &mut Array,
+            #[input(peer = local)] remote: &Array,
+            #[output(peer, data_type = I32, shape = [local.shape()[0]])] sent: &mut Array,
+        ) {
+            let values = local.load();
+            output.store(values + remote.load());
+            sent.store(values);
+        }
+
+        // Each rank holds the private output and then the peer output, 0x1000 bytes apart.
+        let vector = ArrayType::new_static(DataType::I32, [128]);
+        let ranks = [(7, 0x1000), (1, 0x3000), (5, 0x5000)].map(|(device, base)| Rank {
+            device,
+            outputs: vec![(vector.clone(), base, 512), (vector.clone(), base + 0x1000, 512)],
+            ..Rank::default()
+        });
+        let mesh = |count: usize| {
+            let axis = MeshAxis::new("device", count, MeshAxisType::Manual).unwrap();
+            let devices = ranks[..count].iter().map(|rank| Device::new(rank.device as usize, 0)).collect();
+            DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices).unwrap()
+        };
+        let (pair_mesh, trio_mesh) = (mesh(2), mesh(3));
+
+        // Rank one writes first. Rank zero acquires that write, runs, transfers and publishes back to rank one.
+        let wait = Wait { semaphore: 0, count: 1 };
+        let publish = Signal(&[PeerSignal::Single { rank: 1, semaphore: 0, count: 1 }]);
+        let right = [Run, Signal(&[PeerSignal::Single { rank: 0, semaphore: 0, count: 1 }]), wait];
+        let left = |transfers: &[PeerStep<'static>]| [&[wait, Run][..], transfers, &[publish][..]].concat();
+        let window = |offset| PeerWindow::new(3, offset);
+        let private = Store { rank: 1, source: PeerWindow::new(1, 0), destination: PeerWindow::new(1, 4), elements: 4 };
+
+        let pair = exchange::definition(&vector).unwrap();
+        let restored: PeerKernel = serde_json::from_slice(&serde_json::to_vec(&pair).unwrap()).unwrap();
+        let steps = left(&[
+            Store { rank: 1, source: window(1), destination: window(10), elements: 4 },
+            Load { rank: 1, source: window(10), destination: window(20), elements: 4 },
+            MulticastStore { source: window(20), destination: window(30), elements: 4 },
+        ]);
+
+        // Each destination is written by the other rank, including both destinations of the multicast store. An
+        // equivalent deserialized kernel resolves the same copies.
+        for kernel in [&pair, &restored] {
+            let protocol = kernel.verify_protocol(&pair_mesh, [&steps[..], &right[..]]).unwrap();
+            assert_eq!(
+                Rank::output_copies(&ranks[..2], &pair, &protocol),
+                Ok(vec![
+                    OutputCopy { writer: 0, source: 0x2004, destination: 0x4028, bytes: 16 },
+                    OutputCopy { writer: 1, source: 0x4028, destination: 0x2050, bytes: 16 },
+                    OutputCopy { writer: 1, source: 0x2050, destination: 0x2078, bytes: 16 },
+                    OutputCopy { writer: 0, source: 0x2050, destination: 0x4078, bytes: 16 },
+                ]),
+            );
+        }
+
+        let body = pair.definition().clone();
+        let inputs = PeerKernel::new(body.clone(), vec![PeerBinding::Input { parameter: 2, source: 0 }]).unwrap();
+        let multicast = PeerKernel::new(body.clone(), vec![PeerBinding::MulticastOutput { parameter: 3 }]).unwrap();
+        let shorter = exchange::definition(&ArrayType::new_static(DataType::I32, [64])).unwrap();
+        let sum = LoadReduce { source: window(1), destination: window(10), elements: 4, reduction: PeerReduction::Sum };
+        let overlap = Store { rank: 0, source: window(1), destination: window(2), elements: 4 };
+        for (compiled, kernel, transfers, expected) in [
+            (&pair, &inputs, vec![], "CUDA peer protocol requires the same peer bindings"),
+            (&pair, &shorter, vec![], "CUDA peer protocol requires the same kernel definition"),
+            (&pair, &pair, vec![sum], "CUDA peer protocols do not support load reductions"),
+            (&multicast, &multicast, vec![private], "CUDA output copies require a pair of ranks and unicast buffers"),
+            (&pair, &pair, vec![private], "CUDA output copy cannot read a private output on the peer"),
+            (&pair, &pair, vec![overlap], "CUDA output copies require disjoint windows"),
+        ] {
+            let protocol = kernel.verify_protocol(&pair_mesh, [&left(&transfers)[..], &right[..]]).unwrap();
+            assert!(matches!(
+                Rank::output_copies(&ranks[..2], compiled, &protocol),
+                Err(Error::InvalidArgument { message, .. }) if message == expected,
+            ));
+        }
+
+        // A summed input is the binding that lets the same body run on three ranks.
+        let trio = PeerKernel::new_with_ranks(body, vec![PeerBinding::SummedInput { parameter: 2, source: 0 }], 3);
+        let trio = trio.unwrap();
+        let protocol = trio.verify_protocol(&trio_mesh, [&left(&[private])[..], &right[..], &[Run][..]]).unwrap();
+        assert!(matches!(
+            Rank::output_copies(&ranks, &trio, &protocol),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA output copies require a pair of ranks and unicast buffers",
+        ));
     }
 
     #[test]

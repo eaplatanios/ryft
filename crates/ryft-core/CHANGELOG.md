@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   batches of `f32` and `f64` matrices.
 - Added the `LinearAlgebraOperations` bundle which bundles together `Triangle`, `TriangularSolve`, `Cholesky`, `Qr`,
   `HermitianEigendecomposition`, `SingularValueDecomposition`, and `MatrixNorm`, and which `ArrayOperations` includes.
+- Added `Shift` and `ShiftOperation` for left, logical right and arithmetic right shifts of integers, and
+  `CountLeadingZeros` and `CountLeadingZerosOperation`. A shift amount that is negative or at least the bit width shifts
+  every bit out. Arrays and tracers also support `<<` and `>>`, where `>>` is arithmetic for signed and logical for
+  unsigned elements. `ArrayOperations` includes both capabilities through the new `BitManipulationOperations` bundle.
 - Added the `filesystems` module, which `ryft-checkpoints` contained previously. `FileSystemPath` reads and
   writes files through a `FileSystem`, which can be a `LocalFileSystem` or, with the new `object-store` feature, an
   `ObjectStoreFileSystem`. `TransferContext` applies `MemoryLimits` and cancellation to the transfers of one operation
@@ -48,11 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `parallel_block_scaled_dot` for row-sharded `NVFP4` weights. Each device packs complete tiles with a shared
   maximum before gathering their elements and scales. The backward pass sums and scatters weight gradients at the
   precision of the original weight cotangents.
-- Added `BlockScaledDotConfiguration::with_quantizer` for specializing block scaling, stochastic rounding
-  and packing. A quantizer can prepare the forward and backward orientations together using the same
-  `BlockScaledDotConfiguration::apply_hadamard_transform` and `BlockScaleFormat::current_scale` as the
-  portable implementation. `BlockQuantizer::scaled_dot` lets it also contract the quantized operands of the
-  forward product and of both gradients.
+- Added `BlockScaledDotConfiguration::with_quantizer` for specializing block scaling, stochastic rounding and packing.
+  A `BlockQuantizer` can round weights before measuring their maximum across shards, read the measured maximum through
+  `BlockGlobalScale` and prepare both orientations together. A quantizer that supports `bf16` inputs can widen
+  their values during packing. It can also specialize each contraction, whose result must preserve the placement
+  inferred by `BlockQuantizedValue::scaled_dot_output_type`. A declined contraction uses the portable implementation
+  directly.
 
 ### Changed
 
@@ -71,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of unsharded columns. Both nearest-even and stochastic rounding keep the same element grid.
 - With linear `f8e4m3fn` block scales, the portable `f32` recipe now uses `f64` division to preserve rounding
   at the global and block scales. Combining both divisors could change the packed elements at a midpoint.
+- `ScaledDotOperation` now accounts for the placement of block scales even when only a scale carries a mesh.
 
 ### Changed
 

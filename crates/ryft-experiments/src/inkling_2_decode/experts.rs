@@ -2,13 +2,16 @@
 //! in its original row-major layout. Each program produces a disjoint tile of one expert's output. It never writes the
 //! weights or allocates storage for a gathered matrix.
 
+use std::error::Error;
+
 use ryft_core::{
     ArrayElement, ArrayType, ConvertElementType, DataType, Memory, ProgramError, Reshape, Transpose, TypeError, Typed,
     bf16,
 };
+use ryft_cuda::kernels::cutile::Target;
 use ryft_kernels::{KernelCallContext, KernelDefinition, KernelError};
 use ryft_macros::kernel;
-use ryft_models::{ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
+use ryft_models::{ExpertProjection, ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
 use ryft_xla::ArrayCompilationTracer;
 
 /// Four rows let Mini gate and up issue four consecutive loads per lane with a small register footprint.
@@ -20,7 +23,7 @@ const DOWN_ROWS: usize = 1;
 /// The original number of output rows per block for the other profiles.
 const DEFAULT_ROWS: usize = 8;
 
-/// Number of partial sums combined by one warp reduction on the Spark.
+/// Number of partial sums combined by one warp reduction.
 const LANES: usize = 32;
 
 /// Other shapes retain the original tile width.
@@ -31,10 +34,13 @@ const MAX_ELEMENTS: usize = i32::MAX as usize;
 
 /// Directly contracts the selected gate and up projections during one-token decoding. Optionally also contracts the
 /// selected down projections, which receive a different activation vector for each slot. The caller supplies the
-/// model's sorted `I32` routes and dense `BF16` operands. Both projections accumulate in `F32` and return `BF16`
-/// results. The profiled down kernels round each product to `BF16` before summing and expose the `F32` sum to XLA so it
-/// can simplify the final conversion as in the ordinary step. The reductions follow the one-token Spark profiles. Other
-/// shapes, devices or library algorithms may round products or combine partial sums differently.
+/// model's sorted `I32` routes and dense `BF16` operands. Both standalone projections accumulate in `F32` and return
+/// `BF16`. The profiled down kernels round each product to `BF16` before summing and expose the `F32` sum to XLA so it
+/// can simplify the final conversion as in the ordinary step.
+///
+/// Use [`Self::for_device`] to select the profiled reduction order. On `sm_100` and `sm_121` this also passes the
+/// reduced model's `F32` gate and up sums directly to the activation in [`ExpertProjector::project_routed`], matching
+/// the ordinary decoder. Other shapes, devices or library algorithms may combine partial sums differently.
 ///
 /// Use this projector with the [cuTile compiler binding](super::binding) on one CUDA device. Dense projections and the
 /// optional ordinary down projection use [`FloatingExpertProjector`] at `BF16`. Select that projector directly for
@@ -46,13 +52,28 @@ pub struct DirectExpertProjector {
 
     /// Whether the selected down projection also reads the resident stack directly.
     grouped: bool,
+
+    /// The target used to select a measured reduction order, if known.
+    target: Option<Target>,
 }
 
 impl DirectExpertProjector {
     /// Creates a projector that reads the gate and up matrices directly. Set `grouped` to also read the
-    /// down matrices directly instead of gathering them for the ordinary grouped dot.
+    /// down matrices directly instead of gathering them for the ordinary grouped dot. Without an explicit
+    /// device the projector uses the DGX Spark reduction order and rounds the gate and up sums to `BF16`
+    /// before the activation.
     pub fn new(grouped: bool) -> Self {
-        Self { ordinary: FloatingExpertProjector::new(DataType::BF16), grouped }
+        Self { ordinary: FloatingExpertProjector::new(DataType::BF16), grouped, target: None }
+    }
+
+    /// Like [`Self::new`], with the reduction order and activation precision profiled for the device used
+    /// by [`super::binding`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client has no addressable device or no supported CUDA compute capability.
+    pub fn for_device(client: &ryft_pjrt::Client<'_>, grouped: bool) -> Result<Self, Box<dyn Error>> {
+        Ok(Self { target: Some(super::target(client)?), ..Self::new(grouped) })
     }
 
     /// Whether the configured one-token step has the batch size, precision and dimensions of both direct
@@ -95,7 +116,9 @@ impl ExpertProjector<ArrayCompilationTracer> for DirectExpertProjector {
         weights: &ArrayCompilationTracer,
         indices: &ArrayCompilationTracer,
     ) -> Result<ArrayCompilationTracer, ProgramError> {
-        stage(input, weights, indices, false)
+        stage(input, weights, indices, false, self.target)?
+            .convert_element_type(DataType::BF16)?
+            .transpose([1, 0, 2])
     }
 
     fn project_selected_grouped(
@@ -106,10 +129,57 @@ impl ExpertProjector<ArrayCompilationTracer> for DirectExpertProjector {
         indices: &ArrayCompilationTracer,
     ) -> Result<ArrayCompilationTracer, ProgramError> {
         if self.grouped {
-            stage(input, weights, indices, true)
+            // Keep the conversion before the singleton transpose. XLA can then simplify it together with
+            // the expert sum as it does for the ordinary grouped dot.
+            stage(input, weights, indices, true, self.target)?
+                .convert_element_type(DataType::BF16)?
+                .transpose([1, 0, 2])
         } else {
             self.ordinary.project_selected_grouped(layer, input, weights, indices)
         }
+    }
+
+    fn project_routed(
+        &self,
+        visit: (usize, usize),
+        input: &ArrayCompilationTracer,
+        indices: &ArrayCompilationTracer,
+        routing: &ArrayCompilationTracer,
+        active: Option<&ArrayCompilationTracer>,
+        projections: [ExpertProjection<'_, ArrayCompilationTracer>; 2],
+        activate: &dyn Fn(
+            &ArrayCompilationTracer,
+            &ArrayCompilationTracer,
+        ) -> Result<ArrayCompilationTracer, ProgramError>,
+    ) -> Result<ArrayCompilationTracer, ProgramError> {
+        Routed(self).project_routed(visit, input, indices, routing, active, projections, activate)
+    }
+}
+
+/// Keep the ordinary routing checks, activation and expert sum. Only the activation can consume the shared
+/// kernel's sum directly. The reduced decoder slices its gate and up channels in `F32`, so rounding
+/// here as in the standalone call would change the activation and later routing.
+struct Routed<'a>(&'a DirectExpertProjector);
+
+impl ExpertProjector<ArrayCompilationTracer> for Routed<'_> {
+    fn project_selected_shared(
+        &self,
+        _layer: usize,
+        input: &ArrayCompilationTracer,
+        weights: &ArrayCompilationTracer,
+        indices: &ArrayCompilationTracer,
+    ) -> Result<ArrayCompilationTracer, ProgramError> {
+        stage(input, weights, indices, false, self.0.target)?.transpose([1, 0, 2])
+    }
+
+    fn project_selected_grouped(
+        &self,
+        layer: usize,
+        input: &ArrayCompilationTracer,
+        weights: &ArrayCompilationTracer,
+        indices: &ArrayCompilationTracer,
+    ) -> Result<ArrayCompilationTracer, ProgramError> {
+        self.0.project_selected_grouped(layer, input, weights, indices)
     }
 }
 
@@ -158,45 +228,89 @@ fn validate(
     Ok([selected, depth])
 }
 
-/// Preserves the route order and leaves the model's activation and final expert sum outside the kernel.
+/// Returns the kernel result in `[expert, token, row]` order. The consumer determines where to round the sum.
 fn stage(
     input: &ArrayCompilationTracer,
     weights: &ArrayCompilationTracer,
     indices: &ArrayCompilationTracer,
     grouped: bool,
+    target: Option<Target>,
 ) -> Result<ArrayCompilationTracer, ProgramError> {
     let shape = validate(&input.r#type(), &weights.r#type(), &indices.r#type(), grouped)?;
     let input = if grouped { input.reshape(shape)? } else { input.clone() };
-    let definition =
-        definition(&input.r#type(), &weights.r#type(), &indices.r#type(), grouped).map_err(ProgramError::custom)?;
+    let definition = definition(&input.r#type(), &weights.r#type(), &indices.r#type(), grouped, target)
+        .map_err(ProgramError::custom)?;
     let inputs = [input, weights.clone(), indices.clone()];
     let outputs = inputs[0].value().context().call_projected_kernel(&definition, &inputs)?;
     let [output] = <[_; 1]>::try_from(outputs)
         .map_err(|_| ProgramError::MalformedProgram("expected one projection output".to_owned()))?;
-    // The ordinary grouped dot rounds in [expert, token, row] order. Keep the conversion
-    // before the singleton transpose so XLA can simplify it together with the expert sum.
-    output.convert_element_type(DataType::BF16)?.transpose([1, 0, 2])
+    Ok(output)
 }
 
-/// Match the XLA contraction for each measured Spark profile. Mini gate and up uses cuBLASLt. The remaining profiled
-/// contractions fuse a `BF16` multiply with an `F32` reduction. The vector width and the number of warps that
-/// contribute to each row determine the order of additions.
+/// Match XLA's contraction for each profiled shape. Both devices retain the reduced gate and up sum in `F32`
+/// for the activation. On `sm_100`, Mini gate and up uses a matrix product and reduced down adds two products
+/// per lane. On `sm_121` the corresponding kernels use interleaved partial sums and four products per lane.
 fn definition(
     input: &ArrayType,
     weights: &ArrayType,
     indices: &ArrayType,
     grouped: bool,
+    target: Option<Target>,
 ) -> Result<KernelDefinition, KernelError> {
+    let capability = target.map(Target::compute_capability);
+    let sm_100 = capability == Some((10, 0));
+    let f32_activation = matches!(capability, Some((10, 0) | (12, 1)));
+
     let define = match (grouped, indices.static_dimensions().as_deref(), weights.static_dimensions().as_deref()) {
         (false, Some([2]), Some([_, 64, 32])) => project::definition::<bf16, DEFAULT_ROWS, 64, 1, 1>,
+        (false, Some([8]), Some([_, 128, 128])) if f32_activation => {
+            project::definition::<f32, DEFAULT_ROWS, 128, 1, 1>
+        }
         (false, Some([8]), Some([_, 128, 128])) => project::definition::<bf16, DEFAULT_ROWS, 128, 1, 1>,
+        (false, Some([8]), Some([_, 2304, 2304])) if sm_100 => project_shared::definition::<32, 256>,
         (false, Some([8]), Some([_, 2304, 2304])) => project::definition::<bf16, MINI_ROWS, LANES, 4, 0>,
         (true, Some([2]), Some([_, 32, 32])) => project::definition::<f32, DEFAULT_ROWS, 32, 1, 1>,
+        (true, Some([8]), Some([_, 128, 64])) if sm_100 => project::definition::<f32, DEFAULT_ROWS, 64, 1, 1>,
         (true, Some([8]), Some([_, 128, 64])) => project::definition::<f32, DEFAULT_ROWS, 128, 1, 1>,
         (true, Some([8]), Some([_, 2304, 1152])) => project::definition::<f32, DOWN_ROWS, 128, 3, 3>,
         _ => project::definition::<bf16, DEFAULT_ROWS, DEFAULT_DEPTH, 1, 0>,
     };
     define(input, weights, indices)
+}
+
+/// Pad the single activation to a full tensor core tile. The masked store keeps only the first row, rounded
+/// once to `BF16` after the entire contraction.
+#[kernel(
+    crate = "ryft_kernels",
+    grid(slot = indices.shape()[0], tile = weights.shape()[1].div_ceil(ROWS)),
+    requires = indices.shape()[0] > 0 && weights.shape()[0] > 0 && weights.shape()[0] <= MAX_ELEMENTS
+        && weights.shape()[1] > 0 && weights.shape()[2] > 0 && input.shape()[1] == weights.shape()[2]
+        && input.shape()[0] == 1,
+)]
+fn project_shared<const ROWS: usize, const DEPTH: usize>(
+    #[input(data_type = BF16, rank = 2)] input: &Array,
+    #[input(data_type = BF16, rank = 3)] weights: &Array,
+    #[input(data_type = I32, rank = 1, block = [1], index = [slot])] indices: &Array,
+    #[output(
+        data_type = BF16,
+        shape = [indices.shape()[0], 1, weights.shape()[1]],
+        block = [1, 16, ROWS],
+        index = [slot, 0, tile],
+        boundary = masked,
+    )]
+    output: &mut Array,
+) {
+    let route = indices.load().reshape([]);
+    let expert = route.maximum(0i32).minimum(scalar::<i32>(weights.shape()[0] - 1)) as u32;
+    let vectors = input.tiles([16, DEPTH]).pad(0.0);
+    let matrices = weights.tiles([1, ROWS, DEPTH]).pad(0.0);
+    let mut result = zeros::<f32>([16, ROWS]);
+    for part in 0..weights.shape()[2].div_ceil(DEPTH) {
+        let vector = vectors.load([0u32, part as u32]);
+        let matrix = matrices.load([expert, tile as u32, part as u32]).reshape([ROWS, DEPTH]);
+        result += vector.dot::<f32>(matrix.transpose([1, 0]));
+    }
+    output.store(result.reshape([1, 16, ROWS]) as bf16);
 }
 
 /// Each block covers `ROWS` rows and loads `UNROLL` tiles of `DEPTH` columns per iteration. A non-zero `WARPS`
@@ -294,17 +408,17 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Array, ArrayIrType, ArrayType, DataType, Device, DeviceMesh, EffectClass, EffectClasses, Layout, LogicalMesh,
-        Memory, TiledLayout, Transpose, TypeError, Typed, bf16,
+        Array, ArrayIrType, ArrayType, ConvertElementType, DataType, Device, DeviceMesh, EffectClass, EffectClasses,
+        Layout, LogicalMesh, Memory, Reshape, Slice, TiledLayout, Transpose, TypeError, Typed, bf16,
     };
     use ryft_cuda::kernels::cutile::{Compiler, Options, Target};
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
-    use ryft_models::{ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
+    use ryft_models::{ExpertProjection, ExpertProjector, FloatingExpertProjector, Inkling2Configuration};
     use ryft_xla::{ArrayCompilationTracer, CompilationOptions, StagedFunction, stage};
 
     use super::{
         DEFAULT_ROWS, DOWN_ROWS, DirectExpertProjector, LANES, MAX_ELEMENTS, MINI_ROWS, definition, fits, project,
-        validate,
+        project_shared, validate,
     };
 
     fn staged(projector: &dyn ExpertProjector<ArrayCompilationTracer>, grouped: bool, selected: bool) -> String {
@@ -372,6 +486,40 @@ mod tests {
     }
 
     #[test]
+    fn test_direct_expert_projector_project_routed() {
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::new(0, 0)]).unwrap();
+        let input = ArrayType::new_static(DataType::BF16, [1, 128]);
+        let indices = ArrayType::new_static(DataType::I32, [8]);
+        let routing = ArrayType::new_static(DataType::F32, [1, 8]);
+        let gate_up = ArrayType::new_static(DataType::BF16, [16, 128, 128]);
+        let down = ArrayType::new_static(DataType::BF16, [16, 128, 64]);
+
+        let projector =
+            DirectExpertProjector { target: Some(Target::new(10, 0).unwrap()), ..DirectExpertProjector::new(true) };
+        let staged = stage::<_, ArrayType, _>(
+            |(input, indices, routing, gate_up, down)| {
+                let standalone = projector.project_selected_shared(0, &input, &gate_up, &indices).unwrap();
+                assert_eq!(standalone.r#type().data_type(), DataType::BF16);
+
+                let projections = [ExpertProjection::Floating(&gate_up), ExpertProjection::Floating(&down)];
+                let activate = |output: &ArrayCompilationTracer, _: &ArrayCompilationTracer| {
+                    assert_eq!(output.r#type().data_type(), DataType::F32);
+                    output.slice_axis(1, 0, 128, 2)?.convert_element_type(DataType::BF16)
+                };
+                let indices = indices.reshape([1, 8]).unwrap();
+                projector.project_routed((0, 0), &input, &indices, &routing, None, projections, &activate).unwrap()
+            },
+            (input.clone(), indices, routing, gate_up, down),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        assert_eq!(
+            staged.source_program().program().entry_region_ref().output_types(),
+            vec![ArrayIrType::Array(input)]
+        );
+    }
+
+    #[test]
     fn test_validate() {
         let weights = ArrayType::new_static(DataType::BF16, [4, 9, 131]);
         let indices = ArrayType::new_static(DataType::I32, [3]);
@@ -403,12 +551,20 @@ mod tests {
 
     #[test]
     fn test_definition_small_projections() {
-        for (grouped, selected, rows, depth) in
-            [(false, 2, 64, 32), (false, 8, 128, 128), (true, 2, 32, 32), (true, 8, 128, 64)]
-        {
+        let spark = Some(Target::new(12, 1).unwrap());
+        let b200 = Some(Target::new(10, 0).unwrap());
+        for (grouped, selected, rows, depth, target, output) in [
+            (false, 2, 64, 32, spark, DataType::BF16),
+            (false, 8, 128, 128, None, DataType::BF16),
+            (false, 8, 128, 128, spark, DataType::F32),
+            (false, 8, 128, 128, b200, DataType::F32),
+            (true, 2, 32, 32, spark, DataType::F32),
+            (true, 8, 128, 64, spark, DataType::F32),
+            (true, 8, 128, 64, b200, DataType::F32),
+        ] {
             // The product in column 3 rounds to 130/128 in `BF16`. Accumulating the exact product instead would leave a
-            // residual of 1/16384. The next two rows distinguish adjacent additions. The last sum must stay in `F32`
-            // until the model decides whether to round it to `BF16`.
+            // residual of 1/16384. The next two rows distinguish adjacent additions. The fourth sum must stay in
+            // `F32` until the model decides whether to round it to `BF16`.
             let mut vector = vec![bf16::ONE; depth];
             vector[3] = bf16::from_f32(129.0 / 128.0);
             let count = if grouped { selected } else { 1 };
@@ -420,21 +576,33 @@ mod tests {
             values[depth..depth + 3].copy_from_slice(&[large, -large, bf16::ONE]);
             values[2 * depth..2 * depth + 3].copy_from_slice(&[large, bf16::ONE, -large]);
             values[3 * depth..3 * depth + 2].copy_from_slice(&[bf16::ONE, bf16::from_f32(1.0 / 256.0)]);
+
+            // In reduced down, columns 0 and 2 cancel within one four-product lane. With two products per
+            // lane, column 4 joins column 0 first and loses the unit.
+            values[4 * depth] = large;
+            values[4 * depth + 2] = -large;
+            values[4 * depth + 4] = bf16::ONE;
+
             let weights =
                 Array::from_elements(ArrayType::new_static(DataType::BF16, [selected, rows, depth]), &values).unwrap();
             let indices = Array::vector(vec![0i32; selected]).unwrap();
-            let kernel = definition(&input.r#type(), &weights.r#type(), &indices.r#type(), grouped).unwrap();
+            let kernel = definition(&input.r#type(), &weights.r#type(), &indices.r#type(), grouped, target).unwrap();
             let actual = kernel.interpret(vec![input, weights, indices], selected * rows / DEFAULT_ROWS).unwrap();
+
             // Tiny down adds columns 0 and 2 before 1. The other profiles add 0 and 1 first.
             let expected = if grouped && depth == 32 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-            let values = if grouped {
+            let retained = output == DataType::F32;
+            let values = if retained {
                 actual[0].elements::<f32>().unwrap()
             } else {
                 actual[0].elements::<bf16>().unwrap().into_iter().map(bf16::to_f32).collect()
             };
             for row in values.chunks_exact(rows) {
                 assert_eq!(&row[..3], &expected);
-                assert_eq!(row[3], if grouped { 1.0 + 1.0 / 256.0 } else { 1.0 });
+                assert_eq!(row[3], if retained { 1.0 + 1.0 / 256.0 } else { 1.0 });
+                if grouped && depth == 64 {
+                    assert_eq!(row[4], if target == spark { 1.0 } else { 0.0 });
+                }
             }
         }
     }
@@ -460,7 +628,7 @@ mod tests {
                     Array::from_elements(ArrayType::new_static(DataType::BF16, [1, rows, 131]), &elements).unwrap();
                 ordinary.project_selected_grouped(0, &grouped, &weights, &indices).unwrap()
             };
-            let definition = definition(&input.r#type(), &weights.r#type(), &indices.r#type(), rows > 1).unwrap();
+            let definition = definition(&input.r#type(), &weights.r#type(), &indices.r#type(), rows > 1, None).unwrap();
             let actual = definition.interpret(vec![input, weights.clone(), indices.clone()], 10).unwrap();
             assert_eq!(actual, vec![expected.transpose([1, 0, 2]).unwrap()]);
         }
@@ -543,35 +711,41 @@ mod tests {
         values[2 * depth + 1] = bf16::from_f32(1.0 / 128.0);
         let weights = Array::from_elements(ArrayType::new_static(DataType::BF16, [1, 3, depth]), &values).unwrap();
         let indices = Array::vector(vec![0i32]).unwrap();
-        let definition =
-            project::definition::<bf16, MINI_ROWS, LANES, 4, 0>(&input.r#type(), &weights.r#type(), &indices.r#type())
-                .unwrap();
-        let actual = definition.interpret(vec![input, weights, indices], 1).unwrap();
-        assert_eq!(
-            actual[0].elements::<bf16>().unwrap().into_iter().map(bf16::to_bits).collect::<Vec<_>>(),
-            vec![0x3f81, 0x3f80, 0x3f82]
-        );
+        for define in
+            [project::definition::<bf16, MINI_ROWS, LANES, 4, 0>, project_shared::definition::<MINI_ROWS, LANES>]
+        {
+            let definition = define(&input.r#type(), &weights.r#type(), &indices.r#type()).unwrap();
+            let actual = definition.interpret(vec![input.clone(), weights.clone(), indices.clone()], 1).unwrap();
+            assert_eq!(
+                actual[0].elements::<bf16>().unwrap().into_iter().map(bf16::to_bits).collect::<Vec<_>>(),
+                vec![0x3f81, 0x3f80, 0x3f82]
+            );
+        }
     }
 
     #[test]
     fn test_project_admission() {
         // The compiler verifies Tile IR before probing the assembler. No device or large allocation is required.
         let compiler = Compiler::new(PathBuf::from("/non-existent/ryft/tileiras"));
-        let target = Target::new(12, 1).unwrap();
-        for (experts, outputs, depth, selected) in [
-            (128, 2304, 2304, 8),
-            (128, 2304, 1152, 8),
-            (16, 128, 128, 8),
-            (16, 128, 64, 8),
-            (4, 64, 32, 2),
-            (4, 32, 32, 2),
-            (5, 9, 131, 3),
+        let spark = Target::new(12, 1).unwrap();
+        let b200 = Target::new(10, 0).unwrap();
+        for (target, experts, outputs, depth, selected) in [
+            (spark, 128, 2304, 2304, 8),
+            (b200, 128, 2304, 2304, 8),
+            (spark, 128, 2304, 1152, 8),
+            (spark, 16, 128, 128, 8),
+            (b200, 16, 128, 128, 8),
+            (spark, 16, 128, 64, 8),
+            (b200, 16, 128, 64, 8),
+            (spark, 4, 64, 32, 2),
+            (spark, 4, 32, 32, 2),
+            (spark, 5, 9, 131, 3),
         ] {
             let weights = ArrayType::new_static(DataType::BF16, [experts, outputs, depth]);
             let indices = ArrayType::new_static(DataType::I32, [selected]);
             for rows in [1, selected] {
                 let input = ArrayType::new_static(DataType::BF16, [rows, depth]);
-                let definition = definition(&input, &weights, &indices, rows > 1).unwrap();
+                let definition = definition(&input, &weights, &indices, rows > 1, Some(target)).unwrap();
                 let kernel = definition.verify().unwrap();
                 // Only the local read and write effects of the body may remain after verification.
                 assert_eq!(kernel.effects().classes(), EffectClasses::single(EffectClass::OrderedState));

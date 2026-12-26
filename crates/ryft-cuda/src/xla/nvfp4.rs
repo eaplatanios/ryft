@@ -212,6 +212,7 @@ impl BlockQuantizer<Tracer> for Nvfp4Quantizer {
         if format != BlockScaleFormat::nvfp4() {
             return Ok(None);
         }
+
         let global_scale = global_scale.scale();
         let types = vec![input.r#type().into_owned(), global_scale.r#type().into_owned()];
         let Some(pack) = Pack::new(types, Layout::TransposedTiles, Nvfp4Recipe::Portable)? else { return Ok(None) };
@@ -691,6 +692,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{Array, LogicalMesh, MeshAxis, MeshAxisType, Operation};
+
     #[cfg(feature = "cuda-13")]
     use ryft_xla::Error as XlaError;
 
@@ -699,8 +701,9 @@ mod tests {
 
     use super::*;
 
+    /// Returns a subnormal `bf16` matrix, both global scales and a random state for a paired stochastic packing call.
+    /// Row zero and transformed column four start with the same two magnitudes. The second tile is all zeros.
     fn subnormal_inputs() -> Vec<Array> {
-        // Row zero and transformed column four start with the same two magnitudes. The second tile is all zeros.
         let mut values = vec![0.0f32; 32 * 16];
         values[..4].copy_from_slice(&[0.75, 0.25, -0.0, -0.25]);
         for row in 0..16 {
@@ -1057,7 +1060,7 @@ mod tests {
             check_pack_launch(&session, &pack.definition, pack.custom_call(&ptx).unwrap(), inputs)
         };
 
-        // In both cases only two lanes of each 16-lane row group have valid columns in the last tile.
+        // In both cases only two threads of each row group of 16 have valid columns in the last tile.
         for columns in [16, 144] {
             let values = (0..16 * columns).map(|index| (index % 97) as f32 / 8.0 - 6.0).collect::<Vec<_>>();
             let input = Array::from_elements(ArrayType::new_static(DataType::F32, [1, 16, columns]), &values)

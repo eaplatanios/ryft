@@ -36,3 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `inkling_2_decode` requests full F32 products for F32 runs and both sides of cuTile append comparisons.
   Other BF16 runs keep the backend default. Use `--f32-dot-precision` to override the reported setting.
   The append timing comparison now rejects any differing logit bits.
+
+### Fixed
+
+- The Inkling 2 trainer splits its per-step ThreeFry key through `RandomState`, preserving the checkpointed stream.
+- `inkling_2_decode` now matches the observed B200 reduction order for Mini gate and up and reduced down.
+  `DirectExpertProjector::for_device` also preserves the reduced decoder's `F32` gate and up sums for the
+  activation on B200 and DGX Spark. Standalone results remain `BF16`.

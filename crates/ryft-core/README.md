@@ -229,6 +229,10 @@ Differentiating the mean of the batched losses gives one gradient for the shared
   the original calculation. Annotate the primal input with the tracer type to select the builder. For example,
   `composite(|x: ArrayTracer| square(&x))` lets the primal and its rules work with projected XLA arrays while keeping
   the native kernel in the enclosing operation family. See the [XLA kernel rules][kernel-rules].
+- The [block-scaled dot product][quantization] computes gradients with quantized inputs. For `NVFP4` training,
+  `BlockScaledDotConfiguration::nvfp4_training` uses a current scale for each input and rounds gradients stochastically.
+  A quantizer selected with `with_quantizer` can round weights before measuring them or change how random bits are used.
+  To replay a training step, restore the same recipe and random state.
 - The [layer example][layer] differentiates `y = wx + b` with respect to the weight and bias while holding the input
   fixed. The gradient has the same fields as the layer.
 
@@ -252,6 +256,7 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 [operations]: https://docs.rs/crate/ryft-core/latest/source/src/operations/mod.rs
 [parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
 [programs]: https://docs.rs/crate/ryft-core/latest/source/src/programs/mod.rs
+[quantization]: https://docs.rs/crate/ryft-core/latest/source/src/operations/quantization.rs
 [reductions]: https://docs.rs/crate/ryft-core/latest/source/src/operations/reductions.rs
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md

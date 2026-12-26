@@ -1,8 +1,8 @@
 // Each warp reads one 32 × 32 tile of a contiguous [1, M, N] matrix. Launch (ceil(N / 128), M / 32, 1)
 // blocks of 128 threads. Both dimensions must be positive multiples of 32.
 //
-// Each lane keeps four rows of eight values in registers. Four neighboring lanes span a row block,
-// while eight lanes at stride four span a column block. For the transpose each lane writes its four
+// Each thread keeps four rows of eight values in registers. Four neighboring threads span a row block,
+// while eight threads at stride four span a column block. For the transpose each thread writes its four
 // consecutive row values together, so both orientations can be packed directly from registers.
 
 #include <cuda_bf16.h>

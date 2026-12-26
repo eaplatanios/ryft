@@ -134,7 +134,7 @@ distributions at unit temperature.
 #### Choosing Precision
 
 The decoder defaults to `--compute-type bf16`. `F32` runs and `--append-kernel` comparisons request
-`DotInputPrecision::Highest` for ordinary `F32` dots in both the candidate and reference. This includes `F32` attention
+`DotInputPrecision::Highest` for `F32` dots in both the candidate and reference. This includes `F32` attention
 products in a `BF16` step. Other `BF16` runs keep the backend default. To override either choice, pass
 `--f32-dot-precision default`, `high` or `highest`. Check the reported `f32_dot_precision` before comparing results or
 timings. Changing `F32` products can change expert routing and predictions even when the cache stores `BF16`.
@@ -185,8 +185,9 @@ step and requires bitwise agreement on the final logits and every output cache l
 
 The `ordinary_comparison` field records the number of differing logits and the first and largest mismatches. On a state
 mismatch, the report records the differing leaves, byte counts and first differing bytes before the process returns an
-error. The full-sequence comparison reports differences even when both incremental paths agree. Small changes in `BF16`
-reduction order can affect expert selection and the greedy token.
+error. The full-sequence comparison reports differences even when both incremental paths agree. For `BF16`, XLA can
+round the products of a one-token step differently from those of a longer sequence. These small differences can affect
+expert selection and the greedy token. To check that the two computations agree, use `--compute-type f32`.
 
 The top-level samples time cuTile first. The `ordinary` field holds a second series from the ordinary step. Each series
 starts and ends with a logits download outside the timed interval. In a CUDA trace, use the copy size in
@@ -283,17 +284,29 @@ Each process imports the weights once. The `projection_order` field gives the or
 `variants`. The ordinary step gathers the matrices for the sorted expert indices and uses the model's usual
 contractions. For one eligible row, [`direct_shared`](src/inkling_2_decode/experts.rs) reads the resident `BF16` gate
 and up matrices in the contraction. `direct_grouped` extends this through the down projection, where each selected slot
-has a separate activation vector. Both projections accumulate in `F32` and return `BF16`. For the measured down profiles
-the kernel returns its `F32` sum to XLA. As in the ordinary grouped dot, conversion to `BF16` precedes the transpose
-from expert-first to token-first order. XLA can then retain the rounding for a standalone result and omit it when the
-decoder sums over experts in `F32`.
+has a separate activation vector. Both standalone projections accumulate in `F32` and return `BF16`. The profiled down
+kernels return their `F32` sums to XLA. As in the ordinary grouped dot, conversion to `BF16` precedes the transpose from
+expert-first to token-first order. XLA can then retain the rounding for a standalone result and omit it when the decoder
+sums over experts in `F32`.
 
-The direct kernels follow the product precision and addition order observed on the DGX Spark. The Mini gate and up
-projections use 32 interleaved partial sums per row. Mini down rounds each product to `BF16` and accumulates four
-adjacent products at a time in each of 96 partial sums. It reduces three groups of 32 separately, then adds the first
-and third totals before the second. The tiny and reduced profiles also round products to `BF16`, with a single group per
-row. Other shapes, devices or compiler and library choices can change the reduction order and affect later routing.
-Packed batches keep the original dense projector.
+`DirectExpertProjector::for_device` uses the product precision and addition order observed for the target and shape.
+With eight selected experts, two contractions differ between the B200 and the DGX Spark.
+
+| Projection | Rows × depth per expert | B200 (`sm_100`) | DGX Spark (`sm_121`) |
+| --- | --- | --- | --- |
+| Mini gate and up | 2304 × 2304 | `BF16` matrix products accumulated in `F32` | 32 interleaved sums per row |
+| Reduced down | 128 × 64 | Two adjacent `BF16` products per lane | Four adjacent `BF16` products per lane |
+
+On both devices the reduced decoder passes the `F32` sums of its 128 × 128 gate and up projection directly to the
+activation to match the ordinary decoder. A standalone call returns `BF16`. The default `DirectExpertProjector::new`
+also rounds to `BF16` before the activation.
+
+On both devices Mini down rounds each product to `BF16` and accumulates four adjacent products at a time in each of
+96 partial sums. It reduces three groups of 32 separately, then adds the first and third totals before the second.
+The tiny and reduced profiles also round products to `BF16`, with a single group per row. Other devices use the
+default projector settings. Shapes and compiler or library choices can change the reduction order and affect later
+routing. Check bitwise agreement on the target before relying on a direct kernel. Packed batches keep the dense
+projector.
 
 The independent `prepared_vocabulary` control uses ordinary routing. It retains the `F32` master and stores only the
 usable rows in a separate `BF16` matrix. Refresh that matrix when replacing the decoder. Charge
