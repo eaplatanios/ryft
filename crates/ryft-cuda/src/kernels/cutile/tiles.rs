@@ -477,6 +477,55 @@ impl Function {
         Ok(self.append(Opcode::Permute, vec![value], vec![result], attributes)[0])
     }
 
+    /// Appends block number `index` of `value` along `axis`, where each block has `extent` elements along `axis` and
+    /// spans the other axes, or returns `value` when one block covers it.
+    pub(super) fn extract(&mut self, value: Value, axis: usize, index: i64, extent: i64) -> Result<Value, Error> {
+        let (source, element) = self.scalar_tile(value)?;
+        let mut shape = source.to_vec();
+
+        let valid = shape
+            .get(axis)
+            .is_some_and(|&source| extent > 0 && source % extent == 0 && (0..source / extent).contains(&index));
+        if !valid {
+            return Err(invalid("extractions select one of the equal blocks along an axis"));
+        }
+
+        if shape[axis] == extent {
+            return Ok(value);
+        }
+
+        shape[axis] = extent;
+
+        validate_tile_shape(&shape)?;
+
+        let mut operands = vec![value];
+        for other in 0..shape.len() {
+            operands.push(self.scalar(ScalarType::I32, if other == axis { index as u64 } else { 0 })?);
+        }
+
+        Ok(self.append(Opcode::Extract, operands, vec![tile(&shape, element)], vec![])[0])
+    }
+
+    /// Appends the tile that holds the elements of `left` followed by those of `right` along `axis`.
+    pub(super) fn concatenate(&mut self, left: Value, right: Value, axis: usize) -> Result<Value, Error> {
+        let (left_shape, left_element) = self.scalar_tile(left)?;
+        let (right_shape, right_element) = self.scalar_tile(right)?;
+
+        let mut shape = left_shape.to_vec();
+        if axis < shape.len() && axis < right_shape.len() {
+            shape[axis] = right_shape[axis];
+        }
+
+        if left_element != right_element || axis >= shape.len() || shape != right_shape {
+            return Err(invalid("concatenations require tiles that differ only in their extent along the axis"));
+        }
+
+        shape[axis] += left_shape[axis];
+        validate_tile_shape(&shape)?;
+        let attributes = vec![("dim", Attribute::i32(axis as i64))];
+        Ok(self.append(Opcode::Cat, vec![left, right], vec![tile(&shape, left_element)], attributes)[0])
+    }
+
     /// Appends the reinterpretation of the bits of `value` as elements of type `element`, which must have the width of
     /// the element type of `value`.
     pub(super) fn bitcast(&mut self, value: Value, element: ScalarType) -> Result<Value, Error> {
@@ -781,6 +830,26 @@ impl Function {
             return Err(invalid("bitwise exclusive disjunction requires integer operands"));
         }
         self.binary(Opcode::XOrI, left, right, vec![])
+    }
+
+    /// Appends the integer tile `value` shifted left by `amount`, filling with zeros. Tile IR does not define the
+    /// result for amounts of at least the bit width.
+    pub(super) fn shift_left(&mut self, value: Value, amount: Value) -> Result<Value, Error> {
+        if !self.scalar_tile(value)?.1.is_integer() {
+            return Err(invalid("shifts require integer operands"));
+        }
+        let attributes = vec![("overflow", Attribute::i32(IntegerOverflow::None as i64))];
+        self.binary(Opcode::ShLI, value, amount, attributes)
+    }
+
+    /// Appends the integer tile `value` shifted right by `amount`, filling with its sign bit when `signedness` is
+    /// [`Signedness::Signed`] and with zeros otherwise. Tile IR does not define the result for amounts of at least the
+    /// bit width.
+    pub(super) fn shift_right(&mut self, value: Value, amount: Value, signedness: Signedness) -> Result<Value, Error> {
+        if !self.scalar_tile(value)?.1.is_integer() {
+            return Err(invalid("shifts require integer operands"));
+        }
+        self.binary(Opcode::ShRI, value, amount, vec![("signedness", signedness_attribute(signedness))])
     }
 
     /// Appends the elementwise comparison of two tiles and returns a Boolean tile of their common shape. Integers
@@ -2271,6 +2340,7 @@ fn is_pure_hoistable_opcode(opcode: Opcode) -> bool {
             | Opcode::Atan2
             | Opcode::Bitcast
             | Opcode::Broadcast
+            | Opcode::Cat
             | Opcode::Ceil
             | Opcode::CmpF
             | Opcode::CmpI
@@ -2280,6 +2350,7 @@ fn is_pure_hoistable_opcode(opcode: Opcode) -> bool {
             | Opcode::DivI
             | Opcode::Exp
             | Opcode::ExtI
+            | Opcode::Extract
             | Opcode::Floor
             | Opcode::Fma
             | Opcode::FToF
@@ -2308,6 +2379,8 @@ fn is_pure_hoistable_opcode(opcode: Opcode) -> bool {
             | Opcode::Reshape
             | Opcode::Rsqrt
             | Opcode::Select
+            | Opcode::ShLI
+            | Opcode::ShRI
             | Opcode::Sin
             | Opcode::Sqrt
             | Opcode::SubF
@@ -2980,6 +3053,54 @@ mod tests {
     }
 
     #[test]
+    fn test_function_extract() {
+        let (mut function, arguments) = Function::new(vec![tile(&[4, 8], ScalarType::F32)]);
+        assert_eq!(function.extract(arguments[0], 1, 0, 8).unwrap(), arguments[0]);
+        function.extract(arguments[0], 1, 3, 2).unwrap();
+        for (axis, index, extent) in [(2, 0, 1), (1, 0, 0), (1, 0, 3), (1, -1, 2), (1, 4, 2)] {
+            assert_eq!(
+                failure(function.extract(arguments[0], axis, index, extent)),
+                "malformed Tile IR: extractions select one of the equal blocks along an axis",
+            );
+        }
+        assert_eq!(
+            appended(function),
+            indoc! {"
+                %1 = constant <i32: 0> : tile<i32>
+                %2 = constant <i32: 3> : tile<i32>
+                %3 = extract %0[%1, %2] : tile<4x8xf32> -> tile<4x2xf32>
+            "},
+        );
+    }
+
+    #[test]
+    fn test_function_concatenate() {
+        let (mut function, arguments) = Function::new(vec![
+            tile(&[2, 4], ScalarType::F32),
+            tile(&[2, 4], ScalarType::F32),
+            tile(&[2, 2], ScalarType::F32),
+            tile(&[2, 4], ScalarType::I32),
+        ]);
+        function.concatenate(arguments[0], arguments[1], 1).unwrap();
+        for (right, axis) in [(arguments[1], 2), (arguments[2], 0), (arguments[3], 0)] {
+            assert_eq!(
+                failure(function.concatenate(arguments[0], right, axis)),
+                "malformed Tile IR: concatenations require tiles that differ only in their extent along the axis",
+            );
+        }
+        assert_eq!(
+            failure(function.concatenate(arguments[0], arguments[2], 1)),
+            "malformed Tile IR: tile dimensions must be positive powers of two",
+        );
+        assert_eq!(
+            appended(function),
+            indoc! {"
+                %4 = cat %0, %1 dim = 1 : tile<2x4xf32>, tile<2x4xf32> -> tile<2x8xf32>
+            "},
+        );
+    }
+
+    #[test]
     fn test_function_bitcast() {
         let (mut function, arguments) = Function::new(vec![tile(&[4], ScalarType::I32)]);
         assert_eq!(function.bitcast(arguments[0], ScalarType::I32).unwrap(), arguments[0]);
@@ -3436,6 +3557,43 @@ mod tests {
             appended(function),
             indoc! {"
                 %1 = xori %0, %0 : tile<4xi1>
+            "},
+        );
+    }
+
+    #[test]
+    fn test_function_shift_left() {
+        let (mut function, arguments) =
+            Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
+        function.shift_left(arguments[0], arguments[1]).unwrap();
+        assert_eq!(
+            failure(function.shift_left(arguments[2], arguments[2])),
+            "malformed Tile IR: shifts require integer operands",
+        );
+        assert_eq!(
+            appended(function),
+            indoc! {"
+                %3 = shli %0, %1 : tile<4xi32>
+            "},
+        );
+    }
+
+    #[test]
+    fn test_function_shift_right() {
+        let (mut function, arguments) =
+            Function::new(vec![tile(&[4], ScalarType::I32), tile(&[4], ScalarType::I32), tile(&[4], ScalarType::F32)]);
+        for signedness in [Signedness::Signed, Signedness::Unsigned] {
+            function.shift_right(arguments[0], arguments[1], signedness).unwrap();
+            assert_eq!(
+                failure(function.shift_right(arguments[2], arguments[2], signedness)),
+                "malformed Tile IR: shifts require integer operands",
+            );
+        }
+        assert_eq!(
+            appended(function),
+            indoc! {"
+                %3 = shri %0, %1 signed : tile<4xi32>
+                %4 = shri %0, %1 unsigned : tile<4xi32>
             "},
         );
     }

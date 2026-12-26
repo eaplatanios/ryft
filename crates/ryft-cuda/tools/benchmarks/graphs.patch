@@ -10,7 +10,7 @@
              executable: None,
 +            replay_target: None,
              pending: false,
-@@ -208,4 +212,22 @@
+@@ -208,6 +212,24 @@
      pub fn kernel_count(&self) -> usize {
          self.kernel_count
      }
@@ -33,6 +33,8 @@
 +        self.pending = true;
 +    }
 
+     /// Enqueues one replay on the captured stream. Repeated launches are ordered on that stream, including when they
+     /// update the same state. No module cache, completion event or workspace is allocated on replay.
 @@ -236,3 +258,3 @@
          let stream = self.preflight(true)?;
 -        let executable = self.executable.unwrap();

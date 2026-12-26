@@ -8,4 +8,4 @@ required-features = ["cutile"]
 benchmark-crossover = []
 
 [dev-dependencies]
-ryft = { path = "../ryft", default-features = false, features = ["cuda"] }
+ryft = { workspace = true, features = ["cuda"] }

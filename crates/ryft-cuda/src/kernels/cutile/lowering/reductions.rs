@@ -229,7 +229,11 @@ mod tests {
     use cutile_ir::ir::Attribute;
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
-    use ryft_core::{ARG_MAX_OPERATION_NAME, Array, ArrayOperation, LogicalMesh, Sharding, Typed};
+
+    use ryft_core::{
+        ARG_MAX_OPERATION_NAME, ArgMax, ArgMin, ArgMinOperation, Array, ArrayOperation, LogicalMesh, Neg, Sharding,
+        Typed,
+    };
     use ryft_macros::kernel;
 
     use crate::kernels::cutile::lowering::tests::{
@@ -326,7 +330,7 @@ mod tests {
         let input = Array::matrix(rows.len(), 3, rows.concat()).unwrap();
         let expected = Array::vector(vec![0i32, 1, 1, 0, 0, 2]).unwrap();
         let definition = indices::definition(&input.r#type()).unwrap();
-        assert_eq!(definition.interpret(vec![input], 1), Ok(vec![expected]));
+        assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![expected]));
         assert_eq!(lowered(&definition).grid(), [1, 1, 1]);
 
         for shape in [[3, 2], [1, 2]] {
@@ -340,6 +344,19 @@ mod tests {
             rejection(&empty),
             ("parameter", "zero-sized external arrays have no admitted CUDA pointer contract".to_owned()),
         );
+
+        // Argmin is the argmax of the negated input, which also holds for ties, signed zeros and NaNs on the host.
+        assert_eq!(input.argmin(-1), input.neg().unwrap().argmax(-1));
+        let argmin = |index_data_type| ArrayOperation::ArgMin(ArgMinOperation::new(1, index_data_type));
+        let body = array_body(argmin(DataType::I32), std::slice::from_ref(&matrix)).unwrap();
+        assert!(body.starts_with("%1 = negf %0 : tile<2x4xf32>\n"));
+        assert_eq!(body.matches("maxf").count(), 1);
+        assert!(matches!(
+            array_body(argmin(DataType::I64), std::slice::from_ref(&matrix)),
+            Err(Error::Unsupported { operation: "argmin", reason })
+                if reason == "array operation or shape is outside the cuTile subset",
+        ));
+
         let operation = ArrayOperation::ArgMax(ArgMaxOperation::new(1, DataType::I64));
         let output = ArrayType::new_static(DataType::I64, [2]);
         let definition = fragment_definition(&operation, &[matrix], &output);

@@ -787,21 +787,33 @@ one row. The kernel still takes full arrays. An explicit grid gives the caller c
 | Values     | Boolean, `I8`/`U8`, `I16`/`U16`, `I32`/`U32`, `I64`/`U64`.                                              |
 | Floats     | `F8E4M3FN`/`F8E5M2` on `sm_90`+, `F16`/`BF16`, `F32`/`F64`.                                             |
 | Arithmetic | Add, subtract, saturating subtract, multiply, total integer/float divide/remainder, negate, abs, sign.  |
-| Math       | Pow, sqrt, rsqrt, sin, cos, tan, tanh, atan2, exp, expm1, log, ln1p, logistic, floor, ceil, clamp.      |
+| Math       | Pow, sqrt, rsqrt, sin, cos, tan, tanh, atan2, exp, expm1, log, ln1p, log-add-exp, logistic, clamp.      |
+| Rounding   | Floor, ceil, and round to the nearest integer with ties to even or away from zero.                      |
 | Logic      | Bitwise/logical not, and, or, xor, min/max, comparisons, and select.                                    |
+| Bits       | Integer left, logical right and arithmetic right shifts, and leading zero counts.                       |
 | Shape      | Power-of-two and unit axis reshape, ordered/permuted broadcast, transpose, numeric/saturating casts.    |
-| Reduction  | Sum, product, minimum, maximum, any, all, `F32` `argmax` with `I32` indices and inclusive scans.        |
+| Blocks     | Slices, including strided ones, and concatenations with up to 16 aligned blocks per axis.               |
+| Reduction  | Sum, product, minimum, maximum, any, all, `F32` `argmax`/`argmin` with `I32` indices, inclusive scans.  |
 | Dot        | Batched and transposed 1D/2D/3D dots with default `F32` and `FP8`/`F16`/`BF16`/`TF32`/`F64` algorithms. |
 | References | Read, write, swap, add/atomic add update with `bf16` on `sm_90`+, tile load/store, and masked accesses. |
 | Control    | Static grids, bounded loops with scalar predicates, and conditionals over arrays/dimensions/references. |
 
 `argmax` supports any non-empty axis whose indices fit in `I32`. It returns the index of the first NaN when one is
 present, otherwise the lowest index of a maximum. Positive and negative zero tie and padding never participates.
+`argmin` follows the same rules for a minimum.
 Inclusive scans work in both directions. Floating-point sum scans use negative zero as the identity so a leading
 negative zero keeps its sign, including at the end of a reverse scan. Floating-point minimum and maximum scans and
 reductions over one or more axes propagate NaNs and return a canonical quiet NaN. An empty list of reduction axes
 preserves the input unchanged. The [paged attention example][decoder] uses `BF16` inputs and requests `F32` accumulation
 explicitly for both matrix products.
+
+Shift amounts are unsigned. An amount of at least the bit width returns zero, or copies of the sign bit for an
+arithmetic right shift.
+
+Tile IR extracts blocks with a power-of-two extent that start at a multiple of that extent. A slice of such a range
+takes one block. Other slices and concatenations join smaller blocks, and the compiler rejects an axis that needs more
+than 16 of them. For example, a slice of 16 elements that starts at index 1 joins 16 blocks of one element, and a slice
+of 17 elements from there is rejected.
 
 Dynamic reference indexing selects a position relative to the current view, including after a unit-stride slice. A
 negative index adds the axis extent once, then the index is clamped to the view's bounds. For example, choosing row `-1`
@@ -895,6 +907,14 @@ outstanding.
 ```sh
 timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
   graphs::tests::test_cuda_kernel_graph_launch_gpu -- --exact --ignored --nocapture --test-threads=1
+```
+
+With the same assembler, the following test compares rounding, log-add-exp, shifts, leading zero counts, `argmin`,
+slices and concatenations with the host interpreter.
+
+```sh
+timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
+  kernels::cutile::lowering::tests::test_lowering_array_gpu -- --exact --ignored --nocapture
 ```
 
 Two [graphs](#direct-cuda-graphs) that snapshot the same overlapping inputs can replay at different speeds because each

@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The CUDA guide now shows how to check compiled kernels against the interpreter and how to check the tuner's reference
   against independent results.
 - cuTile now supports `atomic_accumulate` and `reduce_sum` on tile views, including overlapping and clipped windows.
+- cuTile now lowers rounding to the nearest integer, log-add-exp, integer shifts, leading zero counts, `argmin`, slices,
+  concatenations, `stop_gradient` and `tag`. Slices and concatenations join up to 16 aligned blocks per axis.
 - Added `CudaPeerKernel::submit_with_protocol` to order whole launches with counted signals and waits. A pair of devices
   can also copy disjoint windows between accessible outputs before publishing them.
 - Added `xla::Mxfp8Quantizer` for `sm_100a`. One launch reads a `bf16` or `f32` matrix and quantizes its rows and

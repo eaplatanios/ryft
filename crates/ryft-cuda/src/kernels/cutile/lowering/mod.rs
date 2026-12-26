@@ -3,7 +3,12 @@
 //! Global windows use bounds-checked element loads, stores, and atomic updates, including completely empty edge
 //! windows. Tile values use power-of-two physical shapes. Reductions and prefix scans mask logical padding with the
 //! operator identity before combining elements. The `F32` argmax returns an `I32` index. It selects the lowest index
-//! among valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal.
+//! among valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal. The argmin is the
+//! argmax of the negated input.
+//!
+//! Tile IR extracts only blocks that start at a multiple of their own power-of-two extent. Slices and concatenations
+//! therefore join the largest such blocks of their inputs, up to 16 along one axis. A shift limits its amount to the
+//! bit width minus one because Tile IR does not define larger amounts.
 //!
 //! The validity mask of a window excludes its logical tile padding, its elements beyond the enclosing window, and, for
 //! a window with [`BoundaryPolicy::Masked`], its elements beyond the end of the array. Reads, writes, and additive
@@ -113,11 +118,11 @@ use std::ops::RangeInclusive;
 use cutile_ir::ir::{MemoryOrdering, PointerAttribute, ScalarType, Signedness};
 
 use ryft_core::{
-    Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atom,
-    AtomId, CONSTANT_OPERATION_NAME, ComparisonDirection, Concretizable, DataType, DimensionOperation, DimensionValue,
-    DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClass, Instruction, InstructionId, Memory,
-    Operation, ProgramError, ReferenceAccessOperation, RegionRef, TypeError, Typed, WhileType, bf16, f16,
-    validated_reference_access_descriptors,
+    Accuracy, ArgMaxOperation, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
+    ArrayType, Atom, AtomId, CONSTANT_OPERATION_NAME, ComparisonDirection, Concretizable, DataType, DimensionOperation,
+    DimensionValue, DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClass, Instruction,
+    InstructionId, Memory, Operation, ProgramError, ReferenceAccessOperation, RegionRef, RoundingMethod, ShiftKind,
+    TypeError, Typed, WhileType, bf16, f16, validated_reference_access_descriptors,
 };
 use ryft_kernels::{
     BlockMapping, BoundaryPolicy, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelExtensionMemorySemantics,
@@ -973,6 +978,9 @@ struct Lowering {
 }
 
 impl Lowering {
+    /// Maximum number of blocks that [`Self::join`] may use along one axis, which keeps its expansion short.
+    const MAXIMUM_JOINED_BLOCKS: usize = 16;
+
     /// Charges lowering work before expanding a canonical instruction or literal.
     fn charge(&mut self, count: usize) -> Result<(), Error> {
         charge(&mut self.remaining, count)
@@ -2148,6 +2156,7 @@ impl Lowering {
                 | ArrayOperation::Div(_)
                 | ArrayOperation::Rem(_)
                 | ArrayOperation::Atan2(_)
+                | ArrayOperation::LogAddExp(_)
                 | ArrayOperation::And(_)
                 | ArrayOperation::Or(_)
                 | ArrayOperation::Xor(_)
@@ -2305,6 +2314,10 @@ impl Lowering {
                 let value = operands.next().unwrap()?;
                 self.ln_1p_value(value, target)?
             }
+            ArrayOperation::LogAddExp(_) if is_arithmetic_float(data_type) => {
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
+                self.log_add_exp_value(left, right, target)?
+            }
             ArrayOperation::Logistic(logistic) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), logistic.accuracy())?;
                 let value = operands.next().unwrap()?;
@@ -2317,6 +2330,10 @@ impl Lowering {
             ArrayOperation::Ceil(_) if is_arithmetic_float(data_type) => {
                 let value = operands.next().unwrap()?;
                 self.function.ceil(value)?
+            }
+            ArrayOperation::Round(round) if is_arithmetic_float(data_type) => {
+                let value = operands.next().unwrap()?;
+                self.round_value(value, round.rounding_method(), target)?
             }
             ArrayOperation::Not(_) if data_type == DataType::Boolean || data_type.is_integer() => {
                 let value = operands.next().unwrap()?;
@@ -2335,8 +2352,25 @@ impl Lowering {
                 let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.xor(left, right)?
             }
+            ArrayOperation::Shift(shift) if data_type.is_integer() => {
+                let (value, amount) = (operands.next().unwrap()?, operands.next().unwrap()?);
+                self.shift_value(value, amount, shift.kind(), target)?
+            }
+            ArrayOperation::CountLeadingZeros(_) if data_type.is_integer() => {
+                let value = operands.next().unwrap()?;
+                self.leading_zeros_value(operation.name(), value, data_type, target)?
+            }
             ArrayOperation::Reduce(reduce) => self.reduce_array(reduce, inputs[0], &types[0])?,
             ArrayOperation::ArgMax(argmax) => self.argmax_array(argmax, inputs[0], &types[0])?,
+            ArrayOperation::ArgMin(argmin)
+                if types[0].data_type() == DataType::F32 && argmin.index_data_type() == DataType::I32 =>
+            {
+                // Negation reverses the order and preserves NaNs and ties, including between signed zeros.
+                let value = operands.next().unwrap()?;
+                let negated = Expression::Tile(self.function.negate(value)?);
+                let argmax = ArgMaxOperation::new(argmin.axis(), argmin.index_data_type());
+                self.argmax_array(&argmax, &negated, &types[0])?
+            }
             ArrayOperation::Cumulative(cumulative) => {
                 self.cumulative_array(cumulative, inputs[0], &types[0], &physical)?
             }
@@ -2387,6 +2421,31 @@ impl Lowering {
             ArrayOperation::BroadcastLike(broadcast) => {
                 self.broadcast(operation.name(), inputs[0], &types[0], broadcast.output_axes(), &physical)?
             }
+            ArrayOperation::Concatenate(_) | ArrayOperation::Slice(_) if shape.contains(&0) => {
+                self.function.full(&physical, target, 0)?
+            }
+            ArrayOperation::Concatenate(concatenate) => {
+                let axis = concatenate.axis();
+                let mut runs = Vec::with_capacity(types.len());
+                for (value, r#type) in operands.zip(types) {
+                    runs.push((value?, 0, validate_shape(operation.name(), r#type)?[axis]));
+                }
+                let mut blocks = Self::MAXIMUM_JOINED_BLOCKS;
+                self.join(operation.name(), &runs, axis, 0, physical[axis], &mut blocks)?
+            }
+            ArrayOperation::Slice(slice) => {
+                let mut value = operands.next().unwrap()?;
+                for (axis, (&start, &stride)) in slice.start_indices().iter().zip(slice.strides()).enumerate() {
+                    let runs = if stride == 1 {
+                        vec![(value, start, shape[axis])]
+                    } else {
+                        (0..shape[axis]).map(|index| (value, start + index * stride, 1)).collect()
+                    };
+                    let mut blocks = Self::MAXIMUM_JOINED_BLOCKS;
+                    value = self.join(operation.name(), &runs, axis, 0, physical[axis], &mut blocks)?;
+                }
+                value
+            }
             ArrayOperation::ConvertElementType(operation) => {
                 if sources[0] == data_type {
                     return Ok(inputs[0].clone());
@@ -2410,6 +2469,7 @@ impl Lowering {
                     self.convert(operation.name(), value, sources[0], data_type)?
                 }
             }
+            ArrayOperation::StopGradient(_) | ArrayOperation::Tag(_) => return Ok(inputs[0].clone()),
             _ => return Err(unsupported(operation.name(), "array operation or shape is outside the cuTile subset")),
         };
 
@@ -2599,6 +2659,27 @@ impl Lowering {
         self.function.float_to_float(result, target)
     }
 
+    /// Appends `ln(exp(left) + exp(right))` without overflow, as the maximum plus `ln(1 + exp(-|left - right|))`.
+    fn log_add_exp_value(&mut self, left: TileValue, right: TileValue, target: ScalarType) -> Result<TileValue, Error> {
+        let work = if matches!(target, ScalarType::F16 | ScalarType::BF16) { ScalarType::F32 } else { target };
+        let left = self.function.float_to_float(left, work)?;
+        let right = self.function.float_to_float(right, work)?;
+        let difference = self.function.subtract(left, right)?;
+        let distance = self.function.abs(difference)?;
+        let negated_distance = self.function.negate(distance)?;
+        let ratio = self.function.exp(negated_distance)?;
+        let correction = self.ln_1p_value(ratio, work)?;
+        let maximum = self.function.maximum(left, right, Signedness::Signed)?;
+        let result = self.function.add(maximum, correction)?;
+
+        // The difference is NaN for equal infinities, whose sum is the result, and for NaN inputs, which it propagates.
+        let undefined =
+            self.function.compare(ComparisonDirection::NotEqual, difference, difference, Signedness::Signed)?;
+        let sum = self.function.add(left, right)?;
+        let result = self.function.select(undefined, sum, result)?;
+        self.function.float_to_float(result, target)
+    }
+
     /// Appends the elementwise logistic sigmoid `1 / (1 + exp(-value))` without overflowing on large negative inputs,
     /// preserving NaNs.
     fn logistic_value(&mut self, value: TileValue, target: ScalarType) -> Result<TileValue, Error> {
@@ -2616,6 +2697,118 @@ impl Lowering {
         let denominator = self.function.add(one, exp_term)?;
         let result = self.function.divide(numerator, denominator)?;
         self.function.float_to_float(result, target)
+    }
+
+    /// Appends the integer nearest to each element of `value`, resolving ties with `method` and preserving NaNs,
+    /// infinities, and the sign of results that round to zero.
+    fn round_value(
+        &mut self,
+        value: TileValue,
+        method: RoundingMethod,
+        target: ScalarType,
+    ) -> Result<TileValue, Error> {
+        let (integer, fraction_bits) = match target {
+            ScalarType::F16 => (ScalarType::I16, 10),
+            ScalarType::BF16 => (ScalarType::I16, 7),
+            ScalarType::F32 => (ScalarType::I32, 23),
+            ScalarType::F64 => (ScalarType::I64, 52),
+            _ => unreachable!(),
+        };
+
+        // Adding `n` to the exponent field of `1` encodes `2^n`.
+        let one = one_bits(target);
+        let magnitude = self.function.abs(value)?;
+        let rounded = match method {
+            RoundingMethod::ToNearestEven => {
+                // Magnitudes of at least `2^fraction_bits` are integers. Adding this limit to a smaller magnitude
+                // leaves no fraction bits, so the addition itself rounds ties to even. The subtraction is exact.
+                let limit = self.function.scalar(target, one + (fraction_bits << fraction_bits))?;
+                let shifted = self.function.add(magnitude, limit)?;
+                let rounded = self.function.subtract(shifted, limit)?;
+                let below =
+                    self.function.compare(ComparisonDirection::LessThan, magnitude, limit, Signedness::Signed)?;
+                self.function.select(below, rounded, magnitude)?
+            }
+            RoundingMethod::AwayFromZero => {
+                // Both subtractions are exact, whereas `floor(magnitude + 0.5)` would round the largest value below
+                // `0.5` up to one.
+                let half = self.function.scalar(target, one - (1 << fraction_bits))?;
+                let one = self.function.scalar(target, one)?;
+                let floor = self.function.floor(magnitude)?;
+                let fraction = self.function.subtract(magnitude, floor)?;
+                let above = self.function.compare(
+                    ComparisonDirection::GreaterThanOrEqual,
+                    fraction,
+                    half,
+                    Signedness::Signed,
+                )?;
+                let next = self.function.add(floor, one)?;
+                self.function.select(above, next, floor)?
+            }
+        };
+
+        let sign_mask = self.function.scalar(integer, 1u64 << (scalar_bits(integer) - 1))?;
+        let bits = self.function.bitcast(value, integer)?;
+        let sign = self.function.and(bits, sign_mask)?;
+        let bits = self.function.bitcast(rounded, integer)?;
+        let bits = self.function.or(bits, sign)?;
+        self.function.bitcast(bits, target)
+    }
+
+    /// Appends `value` shifted by `amount`, which counts as unsigned. An amount of at least the bit width leaves only
+    /// the fill bits. Tile IR does not define such shifts, so the shift itself uses the amount limited to the bit
+    /// width minus one.
+    fn shift_value(
+        &mut self,
+        value: TileValue,
+        amount: TileValue,
+        kind: ShiftKind,
+        target: ScalarType,
+    ) -> Result<TileValue, Error> {
+        let maximum = self.function.scalar(target, scalar_bits(target) as u64 - 1)?;
+        let limited = self.function.minimum(amount, maximum, Signedness::Unsigned)?;
+        let shifted = match kind {
+            ShiftKind::Left => self.function.shift_left(value, limited)?,
+            ShiftKind::RightLogical => self.function.shift_right(value, limited, Signedness::Unsigned)?,
+            // The largest shift already fills every bit with the sign.
+            ShiftKind::RightArithmetic => return self.function.shift_right(value, limited, Signedness::Signed),
+        };
+        let in_range =
+            self.function.compare(ComparisonDirection::LessThanOrEqual, amount, maximum, Signedness::Unsigned)?;
+        let zero = self.function.scalar(target, 0)?;
+        self.function.select(in_range, shifted, zero)
+    }
+
+    /// Appends the number of zero bits above the most significant set bit of `value`, or its bit width for zero.
+    ///
+    /// The exponent of the value as an `f32` is the position `k` of that bit. Clearing every bit that follows a set bit
+    /// first keeps the value below `1.5 * 2^k`, so the conversion cannot round it up to `2^(k + 1)`. The exponent field
+    /// of zero is zero, which gives a count above the bit width that the minimum limits.
+    fn leading_zeros_value(
+        &mut self,
+        operation: &'static str,
+        value: TileValue,
+        data_type: DataType,
+        target: ScalarType,
+    ) -> Result<TileValue, Error> {
+        let bits = scalar_bits(target) as u64;
+        let one = self.function.scalar(target, 1)?;
+        let ones = self.function.scalar(target, u64::MAX)?;
+        let following = self.function.shift_right(value, one, Signedness::Unsigned)?;
+        let kept = self.function.xor(following, ones)?;
+        let sparse = self.function.and(value, kept)?;
+
+        let float = self.function.integer_to_float(sparse, ScalarType::F32, Signedness::Unsigned)?;
+        let float = self.function.bitcast(float, ScalarType::I32)?;
+        let fraction_bits = self.function.scalar(ScalarType::I32, 23)?;
+        let exponent = self.function.shift_right(float, fraction_bits, Signedness::Unsigned)?;
+
+        // The exponent field holds `k + 127` and the count is `bits - 1 - k`.
+        let offset = self.function.scalar(ScalarType::I32, bits + 126)?;
+        let count = self.function.subtract(offset, exponent)?;
+        let maximum = self.function.scalar(ScalarType::I32, bits)?;
+        let count = self.function.minimum(count, maximum, Signedness::Signed)?;
+        self.convert(operation, count, DataType::I32, data_type)
     }
 
     /// Appends a generalized floating-point [`DotOperation`] `dot` lowered to one rank-2 or batched rank-3 `mmaf`
@@ -2747,6 +2940,46 @@ impl Lowering {
         let value = self.function.permute(value, &permutation)?;
         let value = self.function.reshape(value, &expanded)?;
         self.function.broadcast(value, physical)
+    }
+
+    /// Appends the tile with the `extent` elements along `axis` that start at element `start` of the non-empty
+    /// concatenation of `runs`. Each run is a tile with its first element and its element count along `axis`.
+    /// Elements after the last run are physical padding with unspecified values.
+    ///
+    /// Tile IR extracts only blocks at multiples of their own extent. A range that is not one such block of one run is
+    /// the concatenation of its two halves. `blocks` is the number of blocks that `operation` may still use.
+    fn join(
+        &mut self,
+        operation: &'static str,
+        runs: &[(TileValue, usize, usize)],
+        axis: usize,
+        start: i64,
+        extent: i64,
+        blocks: &mut usize,
+    ) -> Result<TileValue, Error> {
+        let total = runs.iter().map(|&(_, _, count)| count as i64).sum::<i64>();
+        let mut end = 0;
+        let run = runs.iter().find(|&&(_, _, count)| {
+            end += count as i64;
+            start < end
+        });
+        let &(value, first, count) = run.unwrap();
+
+        let source = first as i64 + start - (end - count as i64);
+        let in_run = start + extent <= end || end == total;
+        if in_run && source % extent == 0 && source + extent <= self.function.shape(value)?[axis] {
+            *blocks = blocks.checked_sub(1).ok_or_else(|| {
+                let maximum = Self::MAXIMUM_JOINED_BLOCKS;
+                unsupported(operation, &format!("one axis of the result joins more than {maximum} aligned blocks"))
+            })?;
+            return self.function.extract(value, axis, source / extent, extent);
+        }
+
+        let half = extent / 2;
+        let left = self.join(operation, runs, axis, start, half, blocks)?;
+        let right =
+            if start + half < total { self.join(operation, runs, axis, start + half, half, blocks)? } else { left };
+        self.function.concatenate(left, right, axis)
     }
 }
 
@@ -2982,28 +3215,31 @@ fn unsupported(operation: &'static str, reason: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::ffi::c_void;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AbsOperation, AddOperation, AndOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex,
-        ArraySliceAxis, AssertOperation, Atan2Operation, BroadcastLikeOperation, BroadcastOperation, CeilOperation,
-        ClampOperation, CompareOperation, Condition, ConditionOperation, ConstantOperation, Context,
-        ConvertElementTypeOperation, CosOperation, Dimension, DimensionAddOperation, DimensionBounds,
-        DimensionDivOperation, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation,
-        DimensionMulOperation, DimensionPowOperation, DimensionRemOperation, DimensionSizeOperation,
-        DimensionSubOperation, DimensionToScalarOperation, DimensionType, DimensionVariable, DivOperation, Dot,
-        DotAlgorithm, DotDimensionNumbers, ExpM1Operation, ExpOperation, FillLikeOperation, FloorOperation,
-        IotaLikeOperation, IotaOperation, Ln1pOperation, LogOperation, LogicalMesh, LogisticOperation,
+        AbsOperation, AddOperation, AndOperation, ArgMinOperation, ArrayReferenceTransform,
+        ArrayReferenceTransformIndex, ArraySliceAxis, AssertOperation, Atan2Operation, BroadcastLikeOperation,
+        BroadcastOperation, CeilOperation, ClampOperation, CompareOperation, ConcatenateOperation, Condition,
+        ConditionOperation, ConstantOperation, Context, ConvertElementType, ConvertElementTypeOperation, CosOperation,
+        CountLeadingZerosOperation, Dimension, DimensionAddOperation, DimensionBounds, DimensionDivOperation,
+        DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation,
+        DimensionPowOperation, DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation,
+        DimensionToScalarOperation, DimensionType, DimensionVariable, DivOperation, Dot, DotAlgorithm,
+        DotDimensionNumbers, ExpM1Operation, ExpOperation, FillLikeOperation, FloorOperation, IotaLikeOperation,
+        IotaOperation, Ln1pOperation, LogAddExpOperation, LogOperation, LogicalMesh, LogisticOperation,
         MAX_DIMENSION_EXTENT, MaxOperation, MeshAxis, MeshAxisType, MinOperation, MulOperation, Neg, NegOperation,
         NestedTracingContext, NotOperation, OneLikeOperation, OneOperation, OrOperation, Placeholder, PowOperation,
         ProgramBuilder, Provenance, ProvenanceScope, REFERENCE_READ_OPERATION_NAME, ReduceOperation, ReductionKind,
         ReferenceAtomicAddUpdateOperation, ReferenceRead, ReferenceReadOperation, ReferenceSwap, ReferenceType,
-        ReferenceWrite, ReferenceWriteOperation, RegionId, RemOperation, ReshapeOperation, RsqrtOperation,
-        SaturatingSubOperation, ScaledDotOperation, SelectOperation, Shape, Sharding, ShardingDimension, SignOperation,
-        SinOperation, SqrtOperation, SubOperation, TanOperation, TanhOperation, Tolerance, Tracer, TracingContext,
-        TransposeOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, f8e4m3fn,
+        ReferenceWrite, ReferenceWriteOperation, RegionId, RemOperation, ReshapeOperation, RoundOperation,
+        RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, SelectOperation, Shape, Sharding,
+        ShardingDimension, ShiftOperation, SignOperation, SinOperation, SliceOperation, SqrtOperation,
+        StopGradientOperation, SubOperation, TagOperation, TanOperation, TanhOperation, Tolerance, Tracer,
+        TracingContext, TransposeOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, f8e4m3fn,
     };
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelCompilationError, KernelContextExtension, KernelDefinition,
@@ -3013,10 +3249,13 @@ mod tests {
     };
     use ryft_macros::kernel;
 
+    use crate::kernels::cutile::Compiler;
     use crate::kernels::cutile::tests::{
         cache_update, intrinsic_product, multicast_output, partial_matmul, peer_copy, private_copy, selected_rows,
         summed_input,
     };
+    use crate::launchers::tests::TestContext;
+    use crate::{CudaDevicePointer, CudaKernelLauncher, CudaVersion};
 
     use super::*;
 
@@ -9109,6 +9348,84 @@ mod tests {
             "},
         );
 
+        // The common type of the inputs is also the type of the computation.
+        let f16_scalar = ArrayType::scalar(DataType::F16);
+        let log_add_exp = ArrayOperation::LogAddExp(LogAddExpOperation::new());
+        assert_eq!(
+            array_body(log_add_exp.clone(), &[f16_scalar.clone(), f32_scalar.clone()]).unwrap(),
+            indoc! {"
+                %2 = ftof %0 : tile<f16> -> tile<f32>
+                %3 = subf %2, %1 : tile<f32>
+                %4 = absf %3 : tile<f32>
+                %5 = negf %4 : tile<f32>
+                %6 = exp %5 {rounding_mode = 5} : tile<f32>
+                %7 = constant <f32: 1.0> : tile<f32>
+                %8 = constant <f32: inf> : tile<f32>
+                %9 = addf %7, %6 : tile<f32>
+                %10 = subf %9, %7 : tile<f32>
+                %11 = log %9 : tile<f32>
+                %12 = divf %6, %10 : tile<f32>
+                %13 = mulf %11, %12 : tile<f32>
+                %14 = cmpf equal ordered %9, %8 : tile<f32> -> tile<i1>
+                %15 = cmpf equal ordered %9, %7 : tile<f32> -> tile<i1>
+                %16 = select %14, %11, %13 : tile<i1>, tile<f32>
+                %17 = select %15, %6, %16 : tile<i1>, tile<f32>
+                %18 = maxf %2, %1 : tile<f32>
+                %19 = addf %18, %17 : tile<f32>
+                %20 = cmpf not_equal unordered %3, %3 : tile<f32> -> tile<i1>
+                %21 = addf %2, %1 : tile<f32>
+                %22 = select %20, %21, %19 : tile<i1>, tile<f32>
+            "},
+        );
+        let narrow = array_body(log_add_exp, &[f16_scalar.clone(), f16_scalar]).unwrap();
+        assert!(narrow.ends_with("%24 = ftof %23 : tile<f32> -> tile<f16>\n"));
+
+        let round = ArrayOperation::Round(RoundOperation::new());
+        assert_eq!(
+            array_body(round.clone(), std::slice::from_ref(&f32_scalar)).unwrap(),
+            indoc! {"
+                %1 = absf %0 : tile<f32>
+                %2 = constant <f32: 8388608.0> : tile<f32>
+                %3 = addf %1, %2 : tile<f32>
+                %4 = subf %3, %2 : tile<f32>
+                %5 = cmpf less_than ordered %1, %2 : tile<f32> -> tile<i1>
+                %6 = select %5, %4, %1 : tile<i1>, tile<f32>
+                %7 = constant <i32: -2147483648> : tile<i32>
+                %8 = bitcast %0 : tile<f32> -> tile<i32>
+                %9 = andi %8, %7 : tile<i32>
+                %10 = bitcast %6 : tile<f32> -> tile<i32>
+                %11 = ori %10, %9 : tile<i32>
+                %12 = bitcast %11 : tile<i32> -> tile<f32>
+            "},
+        );
+        for (data_type, limit) in [
+            (DataType::F16, "<f16: 1024.0>"),
+            (DataType::BF16, "<bf16: 128.0>"),
+            (DataType::F64, "<f64: 4503599627370496.0>"),
+        ] {
+            assert!(array_body(round.clone(), &[ArrayType::scalar(data_type)]).unwrap().contains(limit));
+        }
+        let away = RoundOperation::new().with_rounding_method(RoundingMethod::AwayFromZero);
+        assert_eq!(
+            array_body(ArrayOperation::Round(away), &[ArrayType::scalar(DataType::BF16)]).unwrap(),
+            indoc! {"
+                %1 = absf %0 : tile<bf16>
+                %2 = constant <bf16: 0.5> : tile<bf16>
+                %3 = constant <bf16: 1.0> : tile<bf16>
+                %4 = floor %1 : tile<bf16>
+                %5 = subf %1, %4 : tile<bf16>
+                %6 = cmpf greater_than_or_equal ordered %5, %2 : tile<bf16> -> tile<i1>
+                %7 = addf %4, %3 : tile<bf16>
+                %8 = select %6, %7, %4 : tile<i1>, tile<bf16>
+                %9 = constant <i16: -32768> : tile<i16>
+                %10 = bitcast %0 : tile<bf16> -> tile<i16>
+                %11 = andi %10, %9 : tile<i16>
+                %12 = bitcast %8 : tile<bf16> -> tile<i16>
+                %13 = ori %12, %11 : tile<i16>
+                %14 = bitcast %13 : tile<i16> -> tile<bf16>
+            "},
+        );
+
         let tolerance = Accuracy::Tolerance(Tolerance::new(0.0, 1e-8, 0).unwrap());
         for (name, operation) in [
             ("sqrt", ArrayOperation::Sqrt(SqrtOperation::new().with_accuracy(tolerance))),
@@ -9193,6 +9510,67 @@ mod tests {
             );
             assert_eq!(array_body(operation, &[u16_scalar.clone(), u16_scalar.clone()]).unwrap(), integer_expected);
         }
+
+        let i32_scalar = ArrayType::scalar(DataType::I32);
+        for (kind, expected) in [
+            (
+                ShiftKind::Left,
+                indoc! {"
+                    %2 = constant <i32: 31> : tile<i32>
+                    %3 = mini %1, %2 unsigned : tile<i32>
+                    %4 = shli %0, %3 : tile<i32>
+                    %5 = cmpi less_than_or_equal %1, %2, unsigned : tile<i32> -> tile<i1>
+                    %6 = constant <i32: 0> : tile<i32>
+                    %7 = select %5, %4, %6 : tile<i1>, tile<i32>
+                "},
+            ),
+            (
+                ShiftKind::RightLogical,
+                indoc! {"
+                    %2 = constant <i32: 31> : tile<i32>
+                    %3 = mini %1, %2 unsigned : tile<i32>
+                    %4 = shri %0, %3 unsigned : tile<i32>
+                    %5 = cmpi less_than_or_equal %1, %2, unsigned : tile<i32> -> tile<i1>
+                    %6 = constant <i32: 0> : tile<i32>
+                    %7 = select %5, %4, %6 : tile<i1>, tile<i32>
+                "},
+            ),
+            (
+                ShiftKind::RightArithmetic,
+                indoc! {"
+                    %2 = constant <i32: 31> : tile<i32>
+                    %3 = mini %1, %2 unsigned : tile<i32>
+                    %4 = shri %0, %3 signed : tile<i32>
+                "},
+            ),
+        ] {
+            let shift = ArrayOperation::Shift(ShiftOperation::new(kind));
+            assert_eq!(array_body(shift, &[i32_scalar.clone(), i32_scalar.clone()]).unwrap(), expected);
+        }
+
+        let leading_zeros = ArrayOperation::CountLeadingZeros(CountLeadingZerosOperation::new());
+        assert_eq!(
+            array_body(leading_zeros.clone(), &[ArrayType::scalar(DataType::U8)]).unwrap(),
+            indoc! {"
+                %1 = constant <i8: 1> : tile<i8>
+                %2 = constant <i8: -1> : tile<i8>
+                %3 = shri %0, %1 unsigned : tile<i8>
+                %4 = xori %3, %2 : tile<i8>
+                %5 = andi %0, %4 : tile<i8>
+                %6 = itof %5 unsigned : tile<i8> -> tile<f32>
+                %7 = bitcast %6 : tile<f32> -> tile<i32>
+                %8 = constant <i32: 23> : tile<i32>
+                %9 = shri %7, %8 unsigned : tile<i32>
+                %10 = constant <i32: 134> : tile<i32>
+                %11 = subi %10, %9 : tile<i32>
+                %12 = constant <i32: 8> : tile<i32>
+                %13 = mini %11, %12 signed : tile<i32>
+                %14 = trunci %13 : tile<i32> -> tile<i8>
+            "},
+        );
+        let wide = array_body(leading_zeros, &[ArrayType::scalar(DataType::I64)]).unwrap();
+        assert!(wide.contains("%10 = constant <i32: 190> : tile<i32>\n"));
+        assert!(wide.ends_with("%14 = exti %13 signed : tile<i32> -> tile<i64>\n"));
     }
 
     #[test]
@@ -9667,11 +10045,259 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_array_slice() {
+        let slice = |starts: Vec<usize>, limits: Vec<usize>| ArrayOperation::Slice(SliceOperation::new(starts, limits));
+        let vector = |extent: usize| ArrayType::new_static(DataType::F32, [extent]);
+
+        // An aligned range is one block per axis, and a prefix with the same physical extent is the tile itself.
+        assert_eq!(array_body(slice(vec![0], vec![3]), &[vector(4)]).unwrap(), "");
+        assert_eq!(
+            array_body(slice(vec![2, 4], vec![4, 7]), &[ArrayType::new_static(DataType::F32, [4, 8])]).unwrap(),
+            indoc! {"
+                %1 = constant <i32: 1> : tile<i32>
+                %2 = constant <i32: 0> : tile<i32>
+                %3 = extract %0[%1, %2] : tile<4x8xf32> -> tile<2x8xf32>
+                %4 = constant <i32: 0> : tile<i32>
+                %5 = constant <i32: 1> : tile<i32>
+                %6 = extract %3[%4, %5] : tile<2x8xf32> -> tile<2x4xf32>
+            "},
+        );
+
+        // Other ranges join smaller blocks. The last block repeats as padding.
+        assert_eq!(
+            array_body(slice(vec![0, 1], vec![2, 4]), &[ArrayType::new_static(DataType::F32, [2, 4])]).unwrap(),
+            indoc! {"
+                %1 = constant <i32: 0> : tile<i32>
+                %2 = constant <i32: 1> : tile<i32>
+                %3 = extract %0[%1, %2] : tile<2x4xf32> -> tile<2x1xf32>
+                %4 = constant <i32: 0> : tile<i32>
+                %5 = constant <i32: 2> : tile<i32>
+                %6 = extract %0[%4, %5] : tile<2x4xf32> -> tile<2x1xf32>
+                %7 = cat %3, %6 dim = 1 : tile<2x1xf32>, tile<2x1xf32> -> tile<2x2xf32>
+                %8 = constant <i32: 0> : tile<i32>
+                %9 = constant <i32: 3> : tile<i32>
+                %10 = extract %0[%8, %9] : tile<2x4xf32> -> tile<2x1xf32>
+                %11 = cat %10, %10 dim = 1 : tile<2x1xf32>, tile<2x1xf32> -> tile<2x2xf32>
+                %12 = cat %7, %11 dim = 1 : tile<2x2xf32>, tile<2x2xf32> -> tile<2x4xf32>
+            "},
+        );
+        let strided = SliceOperation::new(vec![1], vec![7]).with_strides(vec![3]).unwrap();
+        assert_eq!(
+            array_body(ArrayOperation::Slice(strided), &[ArrayType::new_static(DataType::I8, [8])]).unwrap(),
+            indoc! {"
+                %1 = constant <i32: 1> : tile<i32>
+                %2 = extract %0[%1] : tile<8xi8> -> tile<1xi8>
+                %3 = constant <i32: 4> : tile<i32>
+                %4 = extract %0[%3] : tile<8xi8> -> tile<1xi8>
+                %5 = cat %2, %4 dim = 0 : tile<1xi8>, tile<1xi8> -> tile<2xi8>
+            "},
+        );
+
+        assert!(array_body(slice(vec![1], vec![17]), &[vector(32)]).is_ok());
+        assert!(matches!(
+            array_body(slice(vec![1], vec![18]), &[vector(32)]),
+            Err(Error::Unsupported { operation: "slice", reason })
+                if reason == "one axis of the result joins more than 16 aligned blocks",
+        ));
+
+        // An empty range may start past the last block.
+        assert!(lower_array(&slice(vec![4], vec![4]), &[vector(4)]).is_ok());
+    }
+
+    #[test]
+    fn test_lowering_array_concatenate() {
+        let concatenate = |axis: usize, rank: usize| {
+            ArrayOperation::Concatenate(ConcatenateOperation::<ArrayType>::new(axis, rank).unwrap())
+        };
+        let vector = |extent: usize| ArrayType::new_static(DataType::F32, [extent]);
+        assert_eq!(
+            array_body(
+                concatenate(1, 2),
+                &[ArrayType::new_static(DataType::F32, [2, 4]), ArrayType::new_static(DataType::F32, [2, 3])],
+            )
+            .unwrap(),
+            "%2 = cat %0, %1 dim = 1 : tile<2x4xf32>, tile<2x4xf32> -> tile<2x8xf32>\n",
+        );
+
+        // The padding of the first input must not reach the result.
+        assert_eq!(
+            array_body(concatenate(0, 1), &[vector(3), vector(1)]).unwrap(),
+            indoc! {"
+                %2 = constant <i32: 0> : tile<i32>
+                %3 = extract %0[%2] : tile<4xf32> -> tile<2xf32>
+                %4 = constant <i32: 2> : tile<i32>
+                %5 = extract %0[%4] : tile<4xf32> -> tile<1xf32>
+                %6 = cat %5, %1 dim = 0 : tile<1xf32>, tile<1xf32> -> tile<2xf32>
+                %7 = cat %3, %6 dim = 0 : tile<2xf32>, tile<2xf32> -> tile<4xf32>
+            "},
+        );
+
+        assert!(array_body(concatenate(0, 1), &vec![vector(1); 16]).is_ok());
+        assert!(matches!(
+            array_body(concatenate(0, 1), &vec![vector(1); 17]),
+            Err(Error::Unsupported { operation: "concatenate", reason })
+                if reason == "one axis of the result joins more than 16 aligned blocks",
+        ));
+
+        // Empty inputs contribute no blocks.
+        for extents in [[0, 3], [3, 0], [0, 0]] {
+            assert!(lower_array(&concatenate(0, 1), &extents.map(vector)).is_ok());
+        }
+    }
+
+    // Compares composed lowerings with the host interpreter on special values, ties and out-of-range shift amounts.
+    #[test]
+    #[ignore = "requires a CUDA device and tileiras"]
+    fn test_lowering_array_gpu() {
+        let context = TestContext::new().expect("CUDA device required for the array operation test");
+        let target = Target::new(context.capability() / 10, context.capability() % 10).unwrap();
+        let compiler = Compiler::from_env();
+        let mut launcher = CudaKernelLauncher::new(CudaVersion::CUDA_12_0).unwrap();
+
+        // SAFETY: Every type matches the CUDA Driver API declaration, and the context outlives every use.
+        let (allocate, upload, download, wait) = unsafe {
+            (
+                context.load::<unsafe extern "C" fn(*mut u64, usize) -> i32>(c"cuMemAlloc_v2"),
+                context.load::<unsafe extern "C" fn(u64, *const c_void, usize) -> i32>(c"cuMemcpyHtoD_v2"),
+                context.load::<unsafe extern "C" fn(*mut c_void, u64, usize) -> i32>(c"cuMemcpyDtoH_v2"),
+                context.load::<unsafe extern "C" fn(*mut c_void) -> i32>(c"cuStreamSynchronize"),
+            )
+        };
+
+        let convert = |array: &Array, data_type| array.convert_element_type(data_type).unwrap();
+        let below_half = 0.5f64.next_down();
+        let floats = Array::vector(vec![
+            0.0,
+            -0.0,
+            0.25,
+            -0.25,
+            0.5,
+            -0.5,
+            below_half,
+            -below_half,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            63.5,
+            8_388_607.5,
+            4_503_599_627_370_495.5,
+            1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ])
+        .unwrap();
+        let integers =
+            Array::vector(vec![0i64, 1, 2, 3, 0x5a, 0x7f, 0x80, 0xffff, i64::MAX, i64::MIN, -1, -2]).unwrap();
+
+        let mut cases = Vec::new();
+        for data_type in [DataType::BF16, DataType::F16, DataType::F32, DataType::F64] {
+            let values = convert(&floats, data_type);
+            for method in [RoundingMethod::ToNearestEven, RoundingMethod::AwayFromZero] {
+                let round = RoundOperation::new().with_rounding_method(method);
+                cases.push((ArrayOperation::Round(round), vec![values.clone()]));
+            }
+            for other in [f64::NEG_INFINITY, -1.0, 0.0, f64::INFINITY] {
+                let other = convert(&Array::scalar(other).unwrap(), data_type);
+                cases.push((ArrayOperation::LogAddExp(LogAddExpOperation::new()), vec![values.clone(), other]));
+            }
+        }
+        for data_type in [DataType::I8, DataType::U8, DataType::I16, DataType::I32, DataType::U32, DataType::I64] {
+            let values = convert(&integers, data_type);
+            let width = data_type.bit_width() as i64;
+            for amount in [0, 1, width - 1, width, -1] {
+                let amount = convert(&Array::scalar(amount).unwrap(), data_type);
+                for kind in [ShiftKind::Left, ShiftKind::RightLogical, ShiftKind::RightArithmetic] {
+                    cases
+                        .push((ArrayOperation::Shift(ShiftOperation::new(kind)), vec![values.clone(), amount.clone()]));
+                }
+            }
+            cases.push((ArrayOperation::CountLeadingZeros(CountLeadingZerosOperation::new()), vec![values]));
+        }
+
+        let values = convert(&floats, DataType::F32);
+        cases.push((ArrayOperation::ArgMin(ArgMinOperation::new(0, DataType::I32)), vec![values.clone()]));
+        cases.push((ArrayOperation::Slice(SliceOperation::new(vec![3], vec![14])), vec![values.clone()]));
+        let strided = SliceOperation::new(vec![1], vec![19]).with_strides(vec![4]).unwrap();
+        cases.push((ArrayOperation::Slice(strided), vec![values]));
+        let concatenate = ConcatenateOperation::<ArrayType>::new(1, 2).unwrap();
+        let left = Array::matrix(2, 3, (0i32..6).collect()).unwrap();
+        let right = Array::matrix(2, 6, (6i32..18).collect()).unwrap();
+        cases.push((ArrayOperation::Concatenate(concatenate), vec![left, right]));
+
+        for (operation, inputs) in cases {
+            let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+            let output = operation.infer_output_types(&types, &[]).unwrap().remove(0);
+            let definition = fragment_definition(&operation, &types, &output);
+            let expected = definition.interpret(inputs.clone(), 1).unwrap().remove(0);
+            let kernel = definition.verify().unwrap();
+            let kernel = kernel.compile(&compiler, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+
+            let mut actual = expected.clone();
+            actual.storage_bytes_mut().fill(0);
+
+            // Destroying the context frees the allocations.
+            let mut addresses = Vec::new();
+            for array in inputs.iter().chain([&actual]) {
+                let bytes = array.storage_bytes();
+                let mut address = 0;
+                assert_eq!(unsafe { allocate(&mut address, bytes.len()) }, 0);
+                assert_eq!(unsafe { upload(address, bytes.as_ptr().cast(), bytes.len()) }, 0);
+                addresses.push(address);
+            }
+            assert_eq!(unsafe { wait(std::ptr::null_mut()) }, 0);
+
+            // SAFETY: The allocations match the verified parameters and outlive the completed launch.
+            unsafe {
+                let pointers = addresses
+                    .iter()
+                    .map(|&address| CudaDevicePointer::from_c_api(address as usize as *mut c_void).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(launcher.launch(kernel.artifact(), &context.frame(&kernel, &pointers)), Ok(()));
+                assert_eq!(wait(context.stream().to_c_api()), 0);
+                let bytes = actual.storage_bytes_mut();
+                assert_eq!(download(bytes.as_mut_ptr().cast(), *addresses.last().unwrap(), bytes.len()), 0);
+            }
+
+            if !output.data_type().is_floating_point() {
+                assert_eq!(actual, expected, "{operation} over {types:?}");
+                continue;
+            }
+
+            // NaN payloads are unspecified. Only the logarithm may differ in its last bits.
+            let tolerance = match (&operation, output.data_type()) {
+                (ArrayOperation::LogAddExp(_), DataType::BF16) => 1e-2,
+                (ArrayOperation::LogAddExp(_), DataType::F16) => 2e-3,
+                (ArrayOperation::LogAddExp(_), DataType::F32) => 1e-6,
+                (ArrayOperation::LogAddExp(_), _) => 1e-14,
+                _ => 0.0,
+            };
+            let [actual, expected] =
+                [actual, expected].map(|array| convert(&array, DataType::F64).elements::<f64>().unwrap());
+            for (index, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
+                let close = (actual - expected).abs() <= tolerance * expected.abs().max(1.0) && tolerance > 0.0;
+                assert!(
+                    actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()) || close,
+                    "{operation} over {types:?} returned {actual} instead of {expected} at index {index}",
+                );
+            }
+        }
+        assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+    }
+
+    #[test]
     fn test_lowering_array_convert_element_type() {
         for bitcast in [true, false] {
             let identity =
                 ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::Boolean, bitcast));
             assert_eq!(array_body(identity, &[ArrayType::scalar(DataType::Boolean)]).unwrap(), "");
+        }
+        for identity in [
+            ArrayOperation::StopGradient(StopGradientOperation::new()),
+            ArrayOperation::Tag(TagOperation::new("residual")),
+        ] {
+            assert_eq!(array_body(identity, &[ArrayType::scalar(DataType::F32)]).unwrap(), "");
         }
 
         assert_eq!(

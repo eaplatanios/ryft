@@ -3,9 +3,9 @@
 //!
 //! [`scaled_matmul`] stages a custom call that contracts two block-quantized matrices and writes the result at its
 //! final data type. The product of the two global scales reaches cuBLASLt as a device-resident factor, so no `f32`
-//! result is stored, scaled and converted in a separate pass. The CUDA kernel runtime registers the handler and
-//! loads the library when a program first executes such a call. A session keeps one library handle per CUDA
-//! context, because releasing a handle waits for the device.
+//! result is stored, scaled and converted in a separate pass. The CUDA kernel runtime registers the handler and loads
+//! the library when a program first executes such a call. A session keeps one library handle per CUDA context because
+//! releasing a handle waits for the device.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -21,14 +21,15 @@ use ryft_core::{
     TypeError, Typed, Value,
 };
 use ryft_pjrt::extensions::ffi::{
-    FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiInput, FfiOutput, FfiTypeId,
-    XLA_FFI_CallFrame, XLA_FFI_Error,
+    FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionContext, FfiExecutionStage, FfiHandler, FfiInput,
+    FfiOutput, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error,
 };
 use ryft_xla::{CustomCallOperationExtension, FfiCallFrameExtension, RuntimeRequirement, Session};
 
-use crate::CudaVersion;
-use crate::ffi::{CUctx_st, CUstream_st, library_candidates};
+use crate::drivers::{CudaContext, CudaDriver, CudaDriverApi};
+use crate::ffi::CUstream_st;
 use crate::xla::CUDA_KERNEL_CUSTOM_CALL_TARGET;
+use crate::{CudaStream, CudaVersion, Error};
 
 /// Value of a staged XLA program in which a [`ryft_core::BlockQuantizer`] stages its calls.
 pub(super) type Tracer = DomainTracer<ProjectedContext<Session, ArrayType>>;
@@ -42,8 +43,8 @@ pub(super) const CUBLASLT_RUNTIME_TYPE_NAME: &str = "ryft.cuda.cublaslt.runtime"
 /// Type ID under which a session supplies its [`CublasLtRuntime`] to the product handler.
 pub(super) const CUBLASLT_RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::from_name(CUBLASLT_RUNTIME_TYPE_NAME);
 
-/// Number of contracted elements that one tile of block scales covers. cuBLASLt accepts NVFP4 inputs whose
-/// contracted extent is a multiple of it.
+/// Number of contracted elements that one tile of block scales covers. cuBLASLt accepts NVFP4 inputs whose contracted
+/// extent is a multiple of it.
 const TILE_COLUMNS: usize = 64;
 
 /// Number of rows that one tile of block scales covers.
@@ -93,6 +94,16 @@ const DESCRIPTOR_B_SCALE_MODE: i32 = 32;
 
 /// `CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES`.
 const PREFERENCE_MAX_WORKSPACE_BYTES: i32 = 1;
+
+/// `CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES` through `CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES`, in order.
+const PREFERENCE_MIN_ALIGNMENT_BYTES: [i32; 4] = [5, 6, 7, 8];
+
+/// Default minimum alignment that the cuBLASLt heuristic assumes for each matrix address.
+const DEFAULT_ALIGNMENT_BYTES: u32 = 256;
+
+/// Required alignment of matrix rows and scale tiles for
+/// [block-scaled `FP4` products](https://docs.nvidia.com/cuda/cublas/index.html#cublasltmatmul).
+const MATRIX_ALIGNMENT_BYTES: usize = 16;
 
 // We represent opaque C types as structs with a particular structure that is following the convention
 // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
@@ -145,26 +156,14 @@ struct CublasLtMatmulHeuristicResult {
     reserved: [i32; 4],
 }
 
-/// Loaded cuBLASLt entry points and the driver entry points that select the context of a handle. The libraries
-/// stay loaded for as long as their function pointers exist.
+/// cuBLASLt entry points and the driver that selects the context of a handle. Both libraries stay loaded for as long
+/// as their function pointers exist.
 struct CublasLt {
     /// Keeps cuBLASLt loaded for the lifetime of its function pointers.
     _library: Library,
 
-    /// Keeps the CUDA driver loaded for the lifetime of its function pointers.
-    _driver: Library,
-
-    /// `cuCtxGetCurrent`.
-    context_get_current: unsafe extern "C" fn(*mut *mut CUctx_st) -> i32,
-
-    /// `cuCtxPushCurrent`.
-    context_push_current: unsafe extern "C" fn(*mut CUctx_st) -> i32,
-
-    /// `cuCtxPopCurrent`.
-    context_pop_current: unsafe extern "C" fn(*mut *mut CUctx_st) -> i32,
-
-    /// `cuStreamGetCtx`.
-    stream_get_context: unsafe extern "C" fn(*mut CUstream_st, *mut *mut CUctx_st) -> i32,
+    /// Validates the stream of each invocation and selects the owning context during cleanup.
+    driver: CudaDriver,
 
     /// Creates a handle in the current CUDA context.
     create: unsafe extern "C" fn(*mut *mut CublasLtContext) -> i32,
@@ -245,29 +244,18 @@ impl CublasLt {
         // SAFETY: Load only the vendor library of the PJRT plugin's CUDA version from the trusted search path.
         let library = unsafe { Library::new(&name) }.map_err(|error| unavailable(&format!("load `{name}`"), error))?;
 
-        // The PJRT plugin has already loaded the driver, so this returns the same library.
-        let driver = library_candidates()
-            .iter()
-            // SAFETY: Load only the system CUDA driver from the trusted search path.
-            .find_map(|&name| unsafe { Library::new(name) }.ok())
-            .ok_or_else(|| FfiError::unavailable("failed to load the CUDA driver for NVFP4 matrix products"))?;
+        // Like the kernel launcher, require the baseline of the plugin's CUDA major version.
+        let driver = CudaDriver::load(CudaVersion::new(version.major(), 0)?)?;
 
         macro_rules! symbol {
-            ($library:ident, $symbol:literal) => {
-                // SAFETY: The field types match the declarations in `cublasLt.h` and `cuda.h`. The table retains
-                // both libraries.
-                *unsafe { $library.get(concat!($symbol, "\0").as_bytes()) }
-                    .map_err(|error| unavailable(concat!("resolve `", $symbol, "`"), error))?
-            };
+            // Resolve an entry point of the selected cuBLASLt library.
             ($symbol:literal) => {
-                symbol!(library, $symbol)
+                // SAFETY: The field types match the declarations in `cublasLt.h`. The table retains the library.
+                *unsafe { library.get(concat!($symbol, "\0").as_bytes()) }
+                    .map_err(|error| unavailable(concat!("resolve `", $symbol, "`"), error))?
             };
         }
 
-        let context_get_current = symbol!(driver, "cuCtxGetCurrent");
-        let context_push_current = symbol!(driver, "cuCtxPushCurrent_v2");
-        let context_pop_current = symbol!(driver, "cuCtxPopCurrent_v2");
-        let stream_get_context = symbol!(driver, "cuStreamGetCtx");
         let create = symbol!("cublasLtCreate");
         let destroy = symbol!("cublasLtDestroy");
         let status_name = symbol!("cublasLtGetStatusName");
@@ -284,11 +272,7 @@ impl CublasLt {
 
         Ok(Self {
             _library: library,
-            _driver: driver,
-            context_get_current,
-            context_push_current,
-            context_pop_current,
-            stream_get_context,
+            driver,
             create,
             destroy,
             status_name,
@@ -322,17 +306,30 @@ impl CublasLt {
         let message = format!("`{operation}` failed with {name} ({status})");
         Err(if status == 15 { FfiError::unimplemented(message) } else { FfiError::internal(message) })
     }
+
+    /// Records a failed destructor call for [`Error::take_cleanup_errors`] without masking a submission error.
+    fn record_cleanup(&self, status: i32, operation: &str) {
+        if let Err(error) = self.check(status, operation) {
+            Error::integration(error).record_cleanup_error();
+        }
+    }
 }
 
 /// Library handle of one CUDA context. The mutex that holds it serializes the products of that context, so no two
 /// threads use the handle at the same time.
-struct Handle(*mut CublasLtContext);
+struct Handle {
+    /// Context kept alive by the PJRT client until after the session has released the handle.
+    context: CudaContext,
+
+    /// Library handle created with `context` current.
+    raw: *mut CublasLtContext,
+}
 
 // SAFETY: A cuBLASLt handle may be used from any thread on which its CUDA context is current.
 unsafe impl Send for Handle {}
 
-/// Session state of the cuBLASLt products. It loads the library when a program first needs it, so sessions
-/// that never execute a product do not require cuBLASLt.
+/// Session state of the cuBLASLt products. It loads the library when a program first needs it, so sessions that never
+/// execute a product do not require cuBLASLt.
 pub(super) struct CublasLtRuntime {
     /// CUDA version of the PJRT plugin, which selects the library.
     version: CudaVersion,
@@ -340,9 +337,9 @@ pub(super) struct CublasLtRuntime {
     /// Entry points of the library, or the error of the attempt to load it.
     api: OnceLock<Result<CublasLt, FfiError>>,
 
-    /// Library handles by the address of their CUDA context. Creating a handle allocates device resources and
+    /// Library handles by the unique ID of their CUDA context. Creating a handle allocates device resources and
     /// releasing one waits for the device, so each context keeps its handle until the session ends.
-    handles: Mutex<HashMap<usize, Arc<Mutex<Handle>>>>,
+    handles: Mutex<HashMap<u64, Arc<Mutex<Handle>>>>,
 }
 
 impl CublasLtRuntime {
@@ -356,61 +353,44 @@ impl CublasLtRuntime {
         self.api.get_or_init(|| CublasLt::load(self.version)).as_ref().map_err(Clone::clone)
     }
 
-    /// Returns the library handle of the CUDA context that is current on the calling thread, creating it on the
-    /// first call for that context. `stream` is the live stream of the invocation, which must belong to that
-    /// context.
-    fn handle(&self, stream: *mut CUstream_st) -> Result<Arc<Mutex<Handle>>, FfiError> {
-        let api = self.api()?;
-        let mut context = ptr::null_mut();
-
-        // SAFETY: The output slot is live.
-        let status = unsafe { (api.context_get_current)(&mut context) };
-        if status != 0 || context.is_null() {
-            return Err(FfiError::failed_precondition("cuBLASLt product requires a current CUDA context"));
-        }
-
-        let mut stream_context = ptr::null_mut();
-
-        // SAFETY: The stream of the invocation is live and the output slot is valid.
-        let status = unsafe { (api.stream_get_context)(stream, &mut stream_context) };
-        if status != 0 || stream_context != context {
-            return Err(FfiError::failed_precondition(
-                "cuBLASLt product requires a stream of the current CUDA context",
-            ));
-        }
-
+    /// Returns the library handle of the invocation's current CUDA context, creating it on the first call.
+    fn handle(&self, context: CudaContext) -> Result<Arc<Mutex<Handle>>, FfiError> {
         let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = handles.get(&(context as usize)) {
+        if let Some(handle) = handles.get(&context.id()) {
             return Ok(Arc::clone(handle));
         }
 
+        let api = self.api()?;
         let mut handle = ptr::null_mut();
 
         // SAFETY: The output slot is live and the context of the handle is current.
         api.check(unsafe { (api.create)(&mut handle) }, "cublasLtCreate")?;
-        let handle = Arc::new(Mutex::new(Handle(handle)));
-        handles.insert(context as usize, Arc::clone(&handle));
+        let handle = Arc::new(Mutex::new(Handle { context, raw: handle }));
+        handles.insert(context.id(), Arc::clone(&handle));
         Ok(handle)
     }
 }
 
 impl Drop for CublasLtRuntime {
     fn drop(&mut self) {
-        let handles = std::mem::take(self.handles.get_mut().unwrap_or_else(PoisonError::into_inner));
         let Some(Ok(api)) = self.api.get() else { return };
-        for (context, handle) in handles {
-            let handle = handle.lock().unwrap_or_else(PoisonError::into_inner).0;
-            let mut previous = ptr::null_mut();
+        let driver = api.driver.api();
+        for handle in self.handles.get_mut().unwrap_or_else(PoisonError::into_inner).values() {
+            let handle = handle.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = api.driver.with_saved_context(|| {
+                // SAFETY: The PJRT client outlives the session and keeps this context alive. If selection fails, leave
+                // the handle allocated because destroying it in a different context is invalid.
+                let status = unsafe { (driver.context_set_current())(handle.context.handle()) };
+                driver.validate_status(status, "cuCtxSetCurrent")?;
 
-            // SAFETY: The PJRT client, which outlives every session, keeps the context alive. An invocation
-            // retains this state, so no product uses the handle anymore. Releasing the handle with its context
-            // current waits for the work that the products enqueued. A handle whose context cannot be selected
-            // stays allocated.
-            unsafe {
-                if (api.context_push_current)(context as *mut CUctx_st) == 0 {
-                    (api.destroy)(handle);
-                    (api.context_pop_current)(&mut previous);
-                }
+                // SAFETY: Every invocation retained this state through completion. No product can use the handle now,
+                // and its owning context is current.
+                let status = unsafe { (api.destroy)(handle.raw) };
+                api.check(status, "cublasLtDestroy").map_err(Error::integration)
+            });
+
+            if let Err(error) = result {
+                error.record_cleanup_error();
             }
         }
     }
@@ -437,18 +417,41 @@ impl Drop for Product<'_> {
         // everything that an enqueued product needs, so releasing the descriptors does not wait for the device.
         unsafe {
             if !self.preference.is_null() {
-                (self.api.preference_destroy)(self.preference);
+                self.api
+                    .record_cleanup((self.api.preference_destroy)(self.preference), "cublasLtMatmulPreferenceDestroy");
             }
-            for layout in self.layouts {
+            for layout in self.layouts.into_iter().rev() {
                 if !layout.is_null() {
-                    (self.api.layout_destroy)(layout);
+                    self.api.record_cleanup((self.api.layout_destroy)(layout), "cublasLtMatrixLayoutDestroy");
                 }
             }
             if !self.descriptor.is_null() {
-                (self.api.descriptor_destroy)(self.descriptor);
+                self.api.record_cleanup((self.api.descriptor_destroy)(self.descriptor), "cublasLtMatmulDescDestroy");
             }
         }
     }
+}
+
+/// Returns the invocation's live, non-capturing stream and verifies that its CUDA context is current.
+///
+/// # Safety
+///
+/// The invocation must use CUDA. XLA must keep the stream and its owning context alive through completion of all work
+/// submitted by the handler.
+pub(super) unsafe fn invocation_stream(
+    context: &FfiExecutionContext<'_>,
+    driver: &CudaDriver,
+) -> Result<(*mut CUstream_st, CudaContext), FfiError> {
+    // SAFETY: XLA owns the stream. The constructor rejects null and default handles before any driver call.
+    let stream = unsafe { CudaStream::from_c_api(context.stream()?) }?;
+
+    // SAFETY: The invocation owns this handle, which is borrowed only for validation and submission.
+    let stream = unsafe { stream.to_c_api() }.cast();
+
+    // SAFETY: The invocation keeps this non-default stream and its context alive during validation.
+    let current = unsafe { driver.context_for_stream(stream) }?;
+
+    Ok((stream, current))
 }
 
 /// Returns the number of bytes of the tiled block scales of a matrix with `rows` rows and `columns` contracted
@@ -474,7 +477,8 @@ where
     let scales = if rows.is_multiple_of(TILE_ROWS) {
         scales.clone()
     } else {
-        let zero = scales.domain().fill(&ArrayType::scalar(scales.r#type().data_type()), 0.0f64)?;
+        // This padding constant has no tangent and can inherit the scales' manual variation directly.
+        let zero = scales.domain().fill(&scales.r#type().scalar_like()?, 0.0f64)?;
         scales.pad(&zero, &[0; 3], &[0, (tiles * TILE_ROWS - rows) as i64, 0], &[0; 3])?
     };
     scales
@@ -483,9 +487,9 @@ where
         .reshape([tiles * (blocks / 4) * 512])
 }
 
-/// Returns the block scales `[1, rows, blocks]` of a matrix from the vector that [`tile_scales`] produces for it.
-/// The matrix must consist of complete tiles. The compiler removes this rearrangement when [`tile_scales`]
-/// follows it, so scales that a kernel writes in tiles reach a product without a copy.
+/// Returns the block scales `[1, rows, blocks]` of a matrix from the vector that [`tile_scales`] produces for it. The
+/// matrix must consist of complete tiles. The compiler removes this rearrangement when [`tile_scales`] follows it, so
+/// scales that a kernel writes in tiles reach a product without a copy.
 pub(super) fn untile_scales<V>(tiled: &V, rows: usize, blocks: usize) -> Result<V, ProgramError>
 where
     V: Value<Type = ArrayType> + Reshape + Transpose,
@@ -501,8 +505,8 @@ where
         .reshape([1, rows, blocks])
 }
 
-/// Returns `true` for an array that is whole on each device, in device memory and in row-major order, which is
-/// what a handler that receives local buffers requires.
+/// Returns `true` for an array that is whole on each device, in device memory and in row-major order, which is what a
+/// handler that receives local buffers requires.
 pub(super) fn is_whole_device_array(ty: &ArrayType) -> bool {
     let partitioned = ty.sharding().is_some_and(|sharding| {
         sharding.dimensions().iter().any(|axis| *axis != ShardingDimension::Replicated)
@@ -512,13 +516,14 @@ pub(super) fn is_whole_device_array(ty: &ArrayType) -> bool {
     ty.memory() == Memory::Device && ty.has_contiguous_row_major_layout() && !partitioned
 }
 
-/// Stages the product `[1, M, K] × [1, N, K] → [1, M, N]` of two NVFP4 matrices with cuBLASLt, which accumulates
-/// in `f32`, multiplies by both global scales and writes the result at `data_type`. The rounding equals that of
-/// an `f32` result that is scaled and then converted.
+/// Stages the product `[1, M, K] × [1, N, K] → [1, M, N]` of two NVFP4 matrices with cuBLASLt, which accumulates in
+/// `f32`, multiplies by both global scales and writes the result at `data_type`. The rounding equals that of an `f32`
+/// result that is scaled and then converted.
 ///
 /// Returns `Ok(None)` for a contraction that this call does not accept. It requires unsharded or replicated device
-/// arrays that are not empty, `f4e2m1fn` elements with one `f8e4m3fn` scale per 16 contracted elements, a contracted
-/// extent that is a multiple of 64, scalar `f32` global scales, accumulation in `f32` and a `bf16` or `f32` result.
+/// arrays that are non-empty, `f4e2m1fn` elements with one `f8e4m3fn` scale per 16 contracted elements, a contracted
+/// extent that is a multiple of 64, scalar `f32` global scales and accumulation in `f32`. The result must have a
+/// multiple of eight columns for `bf16` or four columns for `f32`.
 pub(super) fn scaled_matmul(
     lhs: &BlockQuantizedValue<Tracer>,
     rhs: &BlockQuantizedValue<Tracer>,
@@ -526,50 +531,105 @@ pub(super) fn scaled_matmul(
     accumulation_type: DataType,
     data_type: DataType,
 ) -> Result<Option<Tracer>, ProgramError> {
-    if *dimensions != DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![0])
-        || accumulation_type != DataType::F32
-        || !matches!(data_type, DataType::BF16 | DataType::F32)
+    if accumulation_type != DataType::F32
+        || dimensions.lhs_contracting_dimensions() != [2]
+        || dimensions.rhs_contracting_dimensions() != [2]
+        || dimensions.lhs_batching_dimensions() != [0]
+        || dimensions.rhs_batching_dimensions() != [0]
     {
         return Ok(None);
     }
+
     let (Some(lhs_scale), Some(rhs_scale)) = (&lhs.global_scale, &rhs.global_scale) else { return Ok(None) };
 
-    // The handler receives local buffers, so every operand must be whole on each device.
+    // The handler receives local buffers, so every input must be whole on each device.
     let values = [&lhs.elements, &rhs.elements, &lhs.scales, &rhs.scales, lhs_scale, rhs_scale];
     if !values.into_iter().all(|value| is_whole_device_array(&value.r#type())) {
         return Ok(None);
     }
 
     let shape = |value: &Tracer| value.r#type().static_dimensions().unwrap_or_default();
-    let (lhs_shape, rhs_shape) = (shape(&lhs.elements), shape(&rhs.elements));
-    let (&[1, m, k], &[1, n, rhs_k]) = (lhs_shape.as_slice(), rhs_shape.as_slice()) else { return Ok(None) };
-    let quantized = |side: &BlockQuantizedValue<Tracer>, rows: usize| {
+    let Some([m, n, k]) = product_shape(&shape(&lhs.elements), &shape(&rhs.elements), data_type) else {
+        return Ok(None);
+    };
+
+    let quantized = |side: &BlockQuantizedValue<Tracer>, scale: &Tracer, rows: usize| {
         side.elements.r#type().data_type() == DataType::F4E2M1FN
             && side.scales.r#type().data_type() == DataType::F8E4M3FN
             && shape(&side.scales) == [1, rows, k / 16]
-            && side
-                .global_scale
-                .as_ref()
-                .is_some_and(|scale| scale.r#type().rank() == 0 && scale.r#type().data_type() == DataType::F32)
+            && scale.r#type().rank() == 0
+            && scale.r#type().data_type() == DataType::F32
     };
-
-    let empty = m == 0 || n == 0 || k == 0;
-    if k != rhs_k || empty || !k.is_multiple_of(TILE_COLUMNS) || !quantized(lhs, m) || !quantized(rhs, n) {
+    if !quantized(lhs, lhs_scale, m) || !quantized(rhs, rhs_scale, n) {
         return Ok(None);
     }
 
-    // The first factor is the product of both global scales. The second is the zero that multiplies the previous
-    // contents of the result.
+    // A custom call cannot infer an invariant result's mesh from its inputs. Preserve the ordinary contraction's
+    // placement and change only the precision of the final write.
+    let output_type = lhs
+        .scaled_dot_output_type(rhs, Some(dimensions), Some(accumulation_type))?
+        .with_data_type(data_type);
+
+    // The first factor is the product of both global scales. The second multiplies the previous contents of the result.
+    // This constant zero has no tangent and can inherit the first factor's manual variation directly.
     let alpha = lhs_scale.mul(rhs_scale)?.reshape([1])?;
-    let zero = alpha.domain().fill(&ArrayType::new_static(DataType::F32, [1]), 0.0f64)?;
+    let zero = alpha.domain().fill(&alpha.r#type(), 0.0f64)?;
     let factors = Tracer::concatenate(&[alpha, zero], 0)?;
+
     let (lhs_scales, rhs_scales) = (tile_scales(&lhs.scales)?, tile_scales(&rhs.scales)?);
-    let operation =
-        CustomCallOperation::new(SCALED_MATMUL_CUSTOM_CALL_TARGET, vec![ArrayType::new_static(data_type, [1, m, n])])
-            .with_runtime_requirements([RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)])
-            .map_err(ProgramError::custom)?;
+    let operation = CustomCallOperation::new(SCALED_MATMUL_CUSTOM_CALL_TARGET, vec![output_type])
+        .with_runtime_requirements([RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)])
+        .map_err(ProgramError::custom)?;
     let inputs = [&lhs.elements, &rhs.elements, &lhs_scales, &rhs_scales, &factors];
     Ok(Tracer::custom_call(&operation, inputs)?.pop())
+}
+
+/// Returns `[M, N, K]` when the two input shapes and the result type admit a block-scaled product. cuBLASLt reads both
+/// matrices with leading dimension `K` and writes the transposed result with leading dimension `N`. Only those two
+/// strides must be multiples of 16 bytes. The last tile of `M` rows may be incomplete.
+fn product_shape<E: Copy + TryInto<usize>>(lhs: &[E], rhs: &[E], data_type: DataType) -> Option<[usize; 3]> {
+    // Staging uses `usize` extents. Read the signed FFI extents in place to avoid allocations on each invocation.
+    let matrix = |shape: &[E]| {
+        let &[batch, rows, columns] = shape else { return None };
+        let [Ok(1), Ok(rows), Ok(columns)] = [batch, rows, columns].map(TryInto::try_into) else { return None };
+        Some((rows, columns))
+    };
+
+    let (m, k) = matrix(lhs)?;
+    let (n, rhs_k) = matrix(rhs)?;
+    if m == 0 || n == 0 || k == 0 || k != rhs_k || !k.is_multiple_of(TILE_COLUMNS) {
+        return None;
+    }
+
+    // Bound the padded scale tiles as well as the matrix buffers before computing their extents in either caller.
+    m.max(n).checked_next_multiple_of(TILE_ROWS)?.checked_mul(k)?;
+    let row_bytes = n.checked_mul(data_type.bit_width() / 8)?;
+    m.checked_mul(row_bytes)?;
+    (matches!(data_type, DataType::BF16 | DataType::F32) && row_bytes.is_multiple_of(MATRIX_ALIGNMENT_BYTES))
+        .then_some([m, n, k])
+}
+
+/// Validates the device addresses and returns the alignment available to the heuristic for each of `A`, `B`, `C`, and
+/// `D` in cuBLASLt order. The right-hand side input is `A` and the result serves as both `C` and `D`.
+fn alignment_preferences(
+    lhs: *mut c_void,
+    rhs: *mut c_void,
+    scales: [*mut c_void; 2],
+    factors: *mut c_void,
+    output: *mut c_void,
+) -> Result<[u32; 4], FfiError> {
+    if [lhs, rhs, scales[0], scales[1], output]
+        .into_iter()
+        .any(|address| address.is_null() || !address.addr().is_multiple_of(MATRIX_ALIGNMENT_BYTES))
+    {
+        return Err(FfiError::invalid_argument("cuBLASLt requires 16-byte aligned matrix and block scale buffers"));
+    }
+    if factors.is_null() || !factors.cast::<f32>().is_aligned() {
+        return Err(FfiError::invalid_argument("cuBLASLt requires an aligned `f32` buffer for the global factors"));
+    }
+
+    Ok([rhs, lhs, output, output]
+        .map(|address| 1 << address.addr().trailing_zeros().min(DEFAULT_ALIGNMENT_BYTES.ilog2())))
 }
 
 /// Returns the buffer of input `index` after checking its element type and shape.
@@ -584,64 +644,54 @@ fn input<'o>(
     Ok(buffer)
 }
 
-/// Returns the extents of a buffer as `usize` values.
-fn extents(buffer: &FfiBuffer<'_>) -> Result<Vec<usize>, FfiError> {
-    buffer
-        .dimensions()
-        .iter()
-        .map(|&extent| usize::try_from(extent))
-        .collect::<Result<_, _>>()
-        .map_err(|_| FfiError::invalid_argument("cuBLASLt buffer has a negative extent"))
-}
-
 /// Enqueues the product of a [`SCALED_MATMUL_CUSTOM_CALL_TARGET`] call on the invocation's stream.
 fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
+    if frame.input_count() != 5 || frame.output_count() != 1 {
+        return Err(FfiError::invalid_argument("cuBLASLt product requires five inputs and one output"));
+    }
+
+    let FfiInput::Buffer { buffer: lhs } = frame.input(0)?;
+    let FfiInput::Buffer { buffer: rhs } = frame.input(1)?;
+    let FfiOutput::Buffer { buffer: output } = frame.output(0)?;
+    let (data_type, output_type) = match output.element_type() {
+        FfiBufferType::BF16 => (DataType::BF16, DATA_TYPE_16BF),
+        FfiBufferType::F32 => (DataType::F32, DATA_TYPE_32F),
+        _ => return Err(FfiError::invalid_argument("cuBLASLt product requires a `bf16` or `f32` result")),
+    };
+    let Some([m, n, k]) = product_shape(lhs.dimensions(), rhs.dimensions(), data_type) else {
+        return Err(FfiError::invalid_argument(
+            "cuBLASLt product requires non-empty `[1, M, K]` and `[1, N, K]` inputs, a multiple of 64 contracted \
+             elements and a multiple of 16 bytes per output row",
+        ));
+    };
+
+    lhs.validate_type_and_shape(FfiBufferType::F4E2M1FN, &[1, m, k], "cuBLASLt")?;
+    rhs.validate_type_and_shape(FfiBufferType::F4E2M1FN, &[1, n, k], "cuBLASLt")?;
+
+    let lhs_scales = input(frame, 2, FfiBufferType::F8E4M3FN, &[tiled_scale_count(m, k)])?;
+    let rhs_scales = input(frame, 3, FfiBufferType::F8E4M3FN, &[tiled_scale_count(n, k)])?;
+    let factors = input(frame, 4, FfiBufferType::F32, &[2])?;
+
+    output.validate_type_and_shape(output.element_type(), &[1, m, n], "cuBLASLt")?;
+
+    // SAFETY: Only the addresses are read. XLA keeps the allocations live through the work on its stream.
+    let (lhs, rhs, lhs_scales, rhs_scales, factors, output) =
+        unsafe { (lhs.data(), rhs.data(), lhs_scales.data(), rhs_scales.data(), factors.data(), output.data()) };
+    let alignments = alignment_preferences(lhs, rhs, [lhs_scales, rhs_scales], factors, output)?;
     let (context, data) = frame.session_runtime_data(CUBLASLT_RUNTIME_TYPE_ID, "cuBLASLt")?;
 
     // SAFETY: The invocation retains the state that the CUDA kernel runtime registered under this type ID.
     let runtime = unsafe { &*data.cast::<CublasLtRuntime>() };
     let api = runtime.api()?;
 
-    if frame.input_count() != 5 || frame.output_count() != 1 {
-        return Err(FfiError::invalid_argument("cuBLASLt product requires five inputs and one output"));
-    }
-    let FfiInput::Buffer { buffer: lhs } = frame.input(0)?;
-    let lhs_shape = extents(&lhs)?;
-    let FfiInput::Buffer { buffer: rhs } = frame.input(1)?;
-    let rhs_shape = extents(&rhs)?;
-    let (&[1, m, k], &[1, n, rhs_k]) = (lhs_shape.as_slice(), rhs_shape.as_slice()) else {
-        return Err(FfiError::invalid_argument("cuBLASLt product requires matrices with a batch extent of one"));
-    };
-    if k != rhs_k || k == 0 || !k.is_multiple_of(TILE_COLUMNS) || m == 0 || n == 0 {
-        return Err(FfiError::invalid_argument(
-            "cuBLASLt product requires equal contracted extents that are positive multiples of 64",
-        ));
-    }
-    let lhs = input(frame, 0, FfiBufferType::F4E2M1FN, &[1, m, k])?;
-    let rhs = input(frame, 1, FfiBufferType::F4E2M1FN, &[1, n, k])?;
-    let lhs_scales = input(frame, 2, FfiBufferType::F8E4M3FN, &[tiled_scale_count(m, k)])?;
-    let rhs_scales = input(frame, 3, FfiBufferType::F8E4M3FN, &[tiled_scale_count(n, k)])?;
-    let factors = input(frame, 4, FfiBufferType::F32, &[2])?;
-    let FfiOutput::Buffer { buffer: output } = frame.output(0)?;
-    let output_type = match output.element_type() {
-        FfiBufferType::BF16 => DATA_TYPE_16BF,
-        FfiBufferType::F32 => DATA_TYPE_32F,
-        _ => return Err(FfiError::invalid_argument("cuBLASLt product requires a `bf16` or `f32` result")),
-    };
-    output.validate_type_and_shape(output.element_type(), &[1, m, n], "cuBLASLt")?;
+    // SAFETY: The provider registers only on CUDA. XLA keeps the stream and its context alive through completion.
+    let (stream, current) = unsafe { invocation_stream(&context, &api.driver) }?;
+    let shared = runtime.handle(current)?;
 
-    // SAFETY: Only the addresses are read. XLA keeps the allocations live through the work on its stream.
-    let (lhs, rhs, lhs_scales, rhs_scales, factors, output) =
-        unsafe { (lhs.data(), rhs.data(), lhs_scales.data(), rhs_scales.data(), factors.data(), output.data()) };
-    let stream = context.stream()?.cast::<CUstream_st>();
-    if [lhs, rhs, lhs_scales, rhs_scales, factors, output].iter().any(|address| address.is_null()) || stream.is_null() {
-        return Err(FfiError::invalid_argument("cuBLASLt product requires device buffers and a stream"));
-    }
-
-    // The invocation's CUDA context is current. Holding its handle serializes the products of the context.
-    let shared = runtime.handle(stream)?;
+    // Serialize use of this context's library handle through algorithm selection and enqueue.
     let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-    let handle = guard.0;
+    let handle = guard.raw;
+
     let mut product =
         Product { api, descriptor: ptr::null_mut(), layouts: [ptr::null_mut(); 3], preference: ptr::null_mut() };
     let set = |descriptor, attribute, value: *const c_void, size| {
@@ -684,16 +734,31 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
 
         // The NVFP4 algorithms need no workspace, which keeps every allocation of the product in XLA's buffers.
         api.check((api.preference_create)(&mut product.preference), "cublasLtMatmulPreferenceCreate")?;
-        let workspace = 0usize;
+        let workspace = 0u64;
         api.check(
             (api.preference_set_attribute)(
                 product.preference,
                 PREFERENCE_MAX_WORKSPACE_BYTES,
                 (&raw const workspace).cast(),
-                size_of::<usize>(),
+                size_of::<u64>(),
             ),
             "cublasLtMatmulPreferenceSetAttribute",
         )?;
+
+        // The heuristic never sees the device addresses. Lower only the preferences that a buffer cannot meet.
+        for (attribute, alignment) in PREFERENCE_MIN_ALIGNMENT_BYTES.into_iter().zip(alignments) {
+            if alignment < DEFAULT_ALIGNMENT_BYTES {
+                api.check(
+                    (api.preference_set_attribute)(
+                        product.preference,
+                        attribute,
+                        (&raw const alignment).cast(),
+                        size_of::<u32>(),
+                    ),
+                    "cublasLtMatmulPreferenceSetAttribute",
+                )?;
+            }
+        }
 
         let [a, b, c] = product.layouts;
         let mut result = std::mem::zeroed::<CublasLtMatmulHeuristicResult>();
@@ -738,8 +803,8 @@ fn execute_scaled_matmul(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
 ///
 /// # Safety
 ///
-/// `frame` must be a valid pointer to an XLA-owned [`XLA_FFI_CallFrame`] for the duration of this callback, as
-/// required by [`FfiHandler::dispatch`] and [`FfiCallFrame::from_c_api`].
+/// `frame` must be a valid pointer to an XLA-owned [`XLA_FFI_CallFrame`] for the duration of this callback, as required
+/// by [`FfiHandler::dispatch`] and [`FfiCallFrame::from_c_api`].
 pub(super) unsafe extern "C" fn scaled_matmul_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA supplies a call frame that outlives this invocation.
     unsafe {
@@ -755,10 +820,26 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array, ConvertElementType, LogicalMesh, MeshAxis, MeshAxisType, ParameterProjection, Sharding, StagedFunction,
-        composite,
+        Array, Layout, LogicalMesh, MeshAxis, MeshAxisType, ParameterProjection, ScaledDot, Sharding, Slice,
+        StagedFunction, TiledLayout, composite,
     };
-    use ryft_xla::{Array as XlaArray, CompilationOptions, Error as XlaError, Platform, Type, Value as XlaValue};
+    use ryft_pjrt::extensions::ffi::{
+        XLA_FFI_Buffer, XLA_FFI_DataType_BF16, XLA_FFI_DataType_F4E2M1FN, XLA_FFI_DataType_F8E4M3FN,
+        XLA_FFI_DataType_F32,
+    };
+    use ryft_xla::{CompilationOptions, Error as XlaError, Platform, Type};
+
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use ryft_core::ConvertElementType;
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use ryft_xla::{Array as XlaArray, RuntimeExtensions, Value as XlaValue};
+
+    use crate::xla::tests::{scalar_buffer, with_cuda_test_frame};
+
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use crate::xla::runtime_provider;
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use crate::xla::tests::cuda_client;
 
     use super::*;
 
@@ -830,13 +911,17 @@ mod tests {
         let matrix = ArrayType::new_static(DataType::BF16, [1, 128, 64]);
         assert!(is_whole_device_array(&matrix));
         assert!(!is_whole_device_array(&matrix.clone().with_memory(Memory::Host { pinned: true })));
+        let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1, 2], vec![]));
+        assert!(!is_whole_device_array(&matrix.clone().with_layout(column_major)));
 
         // A device holds a replicated array as a whole, including when the array varies along a manual axis.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let replicated = Sharding::replicated(mesh.clone(), 3);
         assert!(is_whole_device_array(&matrix.clone().with_sharding(replicated.clone()).unwrap()));
-        let varying = replicated.with_varying_manual_axes(["a"]).unwrap();
+        let varying = replicated.clone().with_varying_manual_axes(["a"]).unwrap();
         assert!(is_whole_device_array(&matrix.clone().with_sharding(varying).unwrap()));
+        let pending = replicated.with_unreduced_axes(["a"]).unwrap();
+        assert!(!is_whole_device_array(&matrix.clone().with_sharding(pending).unwrap()));
         let rows = Sharding::new(
             mesh,
             vec![ShardingDimension::replicated(), ShardingDimension::sharded(["a"]), ShardingDimension::replicated()],
@@ -853,8 +938,8 @@ mod tests {
             ArrayType::new_static(DataType::F8E4M3FN, [1, 130, 4]),
             ArrayType::new_static(DataType::F4E2M1FN, [1, 256, 64]),
             ArrayType::new_static(DataType::F8E4M3FN, [1, 256, 4]),
-            ArrayType::new_static(DataType::F4E2M1FN, [1, 130, 32]),
-            ArrayType::new_static(DataType::F8E4M3FN, [1, 130, 2]),
+            ArrayType::new_static(DataType::F4E2M1FN, [1, 136, 32]),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 136, 2]),
             ArrayType::new_static(DataType::F4E2M1FN, [1, 0, 64]),
             ArrayType::new_static(DataType::F8E4M3FN, [1, 0, 4]),
             ArrayType::scalar(DataType::F32),
@@ -900,6 +985,19 @@ mod tests {
                     assert!(product(&quantized(&lhs.elements, &lhs.scales, &wide_scale), &rhs)?.is_none());
                     assert!(product(&quantized(&lhs.elements, &rhs.scales, &scale), &rhs)?.is_none());
 
+                    // The right-hand side row count determines the byte stride of the output. A row of 132 values is
+                    // aligned only in `f32`.
+                    for (columns, single, rounded) in [(130, false, false), (132, true, false), (136, true, true)] {
+                        let right = quantized(
+                            &rhs.elements.slice_axis(1, 0, columns, 1)?,
+                            &rhs.scales.slice_axis(1, 0, columns, 1)?,
+                            &scale,
+                        );
+                        let full = scaled_matmul(&lhs, &right, &dimensions, DataType::F32, DataType::F32)?;
+                        assert_eq!(full.is_some(), single);
+                        assert_eq!(product(&lhs, &right)?.is_some(), rounded);
+                    }
+
                     let single = scaled_matmul(&lhs, &rhs, &dimensions, DataType::F32, DataType::F32)?.unwrap();
                     assert_eq!(single.r#type().into_owned(), ArrayType::new_static(DataType::F32, [1, 130, 256]));
                     let output = product(&lhs, &rhs)?.unwrap();
@@ -923,20 +1021,143 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_scaled_matmul_placement() -> Result<(), XlaError> {
+        let session = Session::builder().client(Platform::Cpu.client(None)?).build()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Manual)?])?;
+        let replicated = Sharding::replicated(mesh.clone(), 3);
+        let varying = replicated.clone().with_varying_manual_axes(["a"])?;
+        let partitioned = Sharding::new(
+            mesh.clone(),
+            vec![ShardingDimension::Replicated, ShardingDimension::sharded(["a"]), ShardingDimension::Replicated],
+        )?;
+        let matrix = ArrayType::new_static(DataType::F4E2M1FN, [1, 136, 64]);
+        let scales = ArrayType::new_static(DataType::F8E4M3FN, [1, 136, 4]);
+        let scalar = ArrayType::scalar(DataType::F32);
+        let types = [
+            matrix.clone().with_sharding(replicated.clone())?,
+            scales.clone().with_sharding(replicated.clone())?,
+            matrix.with_sharding(partitioned)?,
+            scales.with_sharding(varying.clone())?,
+            scalar.clone().with_sharding(replicated.scalar_coefficient())?,
+            scalar.with_sharding(varying.scalar_coefficient())?,
+        ];
+
+        StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, arguments| {
+                let function = composite(move |arguments: Vec<Tracer>| {
+                    let [matrix, blocks, partitioned, varying_blocks, scale, varying_scale]: [Tracer; 6] =
+                        arguments.try_into().unwrap();
+                    let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![0]);
+                    let lhs = BlockQuantizedValue::new(matrix.clone(), blocks.clone()).with_global_scale(scale.clone());
+                    let sharded =
+                        BlockQuantizedValue::new(partitioned, blocks.clone()).with_global_scale(scale.clone());
+                    assert!(scaled_matmul(&lhs, &sharded, &dimensions, DataType::F32, DataType::BF16)?.is_none());
+
+                    // Either kind of scale can contribute variation to a product of replicated matrices.
+                    let mut outputs = Vec::new();
+                    for (blocks, factor, sharding) in [
+                        (&blocks, &scale, &replicated),
+                        (&varying_blocks, &scale, &varying),
+                        (&blocks, &varying_scale, &varying),
+                    ] {
+                        let rhs =
+                            BlockQuantizedValue::new(matrix.clone(), blocks.clone()).with_global_scale(factor.clone());
+                        let portable = lhs.scaled_dot(&rhs, Some(&dimensions), Some(DataType::F32))?;
+                        let product = scaled_matmul(&lhs, &rhs, &dimensions, DataType::F32, DataType::BF16)?.unwrap();
+                        assert_eq!(product.r#type().sharding(), Some(sharding));
+                        assert_eq!(
+                            product.r#type().into_owned(),
+                            portable.r#type().into_owned().with_data_type(DataType::BF16)
+                        );
+                        outputs.push(product);
+                    }
+                    Ok(outputs)
+                });
+                let outputs = function.call(arguments.project_parameters::<ArrayType>()?)?;
+                Ok(outputs.into_iter().map(|output| output.into_value()).collect())
+            },
+            vec![],
+            types.into_iter().map(Type::from).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_product_shape() {
+        let lhs = [1i64, 130, 64];
+        assert_eq!(product_shape(&lhs, &[1, 256, 64], DataType::F32), Some([130, 256, 64]));
+        assert_eq!(product_shape(&lhs, &[1, -256, 64], DataType::F32), None);
+        assert_eq!(product_shape(&lhs, &[1, 256, 128], DataType::F32), None);
+        assert_eq!(product_shape(&lhs, &[1, i64::MAX - 7, 64], DataType::F32), None);
+    }
+
+    #[test]
+    fn test_alignment_preferences() {
+        // These addresses are inspected only on the host. The right-hand side input is matrix A, and the two
+        // descriptors of the output share a buffer whose alignment exceeds the default.
+        let [lhs, rhs, scale, factors, output] = [0x40, 0x30, 0x10, 0x04, 0x200].map(ptr::without_provenance_mut);
+        assert_eq!(alignment_preferences(lhs, rhs, [scale; 2], factors, output), Ok([16, 64, 256, 256]));
+        assert!(matches!(
+            alignment_preferences(lhs, rhs, [scale, factors], factors, output),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt requires 16-byte aligned matrix and block scale buffers",
+        ));
+        assert!(matches!(
+            alignment_preferences(lhs, rhs, [scale; 2], ptr::null_mut(), output),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt requires an aligned `f32` buffer for the global factors",
+        ));
+    }
+
+    #[test]
+    fn test_execute_scaled_matmul() {
+        // A caller can supply a malformed frame independently of the staging checks. Reject both an invalid stride and
+        // an offset into a valid allocation before requesting a CUDA context.
+        let buffer = |element_type, dimensions: &'static [i64]| {
+            Some(XLA_FFI_Buffer {
+                rank: dimensions.len() as i64,
+                dimensions: dimensions.as_ptr(),
+                ..scalar_buffer(element_type, 0x100)
+            })
+        };
+        let mut inputs = [
+            buffer(XLA_FFI_DataType_F4E2M1FN, &[1, 130, 64]),
+            buffer(XLA_FFI_DataType_F4E2M1FN, &[1, 132, 64]),
+            buffer(XLA_FFI_DataType_F8E4M3FN, &[1024]),
+            buffer(XLA_FFI_DataType_F8E4M3FN, &[1024]),
+            buffer(XLA_FFI_DataType_F32, &[2]),
+        ];
+        let mut outputs = [buffer(XLA_FFI_DataType_BF16, &[1, 130, 132])];
+        assert!(matches!(
+            with_cuda_test_frame(&[], &mut inputs, &mut outputs, execute_scaled_matmul),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt product requires non-empty `[1, M, K]` and `[1, N, K]` inputs, a multiple of \
+                               64 contracted elements and a multiple of 16 bytes per output row",
+        ));
+
+        outputs[0] = buffer(XLA_FFI_DataType_F32, &[1, 130, 132]);
+        inputs[0].as_mut().unwrap().data = ptr::without_provenance_mut(0x104);
+        assert!(matches!(
+            with_cuda_test_frame(&[], &mut inputs, &mut outputs, execute_scaled_matmul),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "cuBLASLt requires 16-byte aligned matrix and block scale buffers",
+        ));
+    }
+
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     #[test]
     fn test_scaled_matmul_handler() -> Result<(), XlaError> {
-        let Some((_, client)) = crate::xla::tests::cuda_client()? else {
-            return Ok(());
-        };
+        let Some((_, client)) = cuda_client()? else { return Ok(()) };
 
         // SAFETY: This test submits only cuBLASLt products.
-        let provider = unsafe { crate::xla::runtime_provider() };
-        let extensions = ryft_xla::RuntimeExtensions::new().with_provider(provider)?;
+        let provider = unsafe { runtime_provider() };
+        let extensions = RuntimeExtensions::new().with_provider(provider)?;
         let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
 
-        // Every value and scale is a power of two or a small multiple of one, so the products and their sums are
-        // exact in `f32`. The left matrix has an incomplete tile of rows, and both have two tiles of blocks.
+        // Every value and scale is a power of two or a small multiple of one, so the products and their sums are exact
+        // in `f32`. The left matrix has an incomplete tile of rows, and both have two tiles of blocks.
         const VALUES: [f32; 16] =
             [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
         const SCALES: [(u8, f32); 4] = [(0x38, 1.0), (0x40, 2.0), (0x30, 0.5), (0x28, 0.25)];
