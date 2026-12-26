@@ -1,22 +1,27 @@
-//! Matrix products and quantization operations for Mosaic GPU kernels.
+//! Native operations for Mosaic GPU kernels.
 //!
-//! [`GpuOperation`] extends [`KernelOperation`](ryft_kernels::KernelOperation) with native matrix products and tile
-//! conversions. Its [`Operation`] implementation checks the input types and records effects during staging.
-//! [`KernelExtension`] describes when writes become visible and encodes the payload for the kernel's semantic key.
+//! [`GpuOperation`] extends [`KernelOperation`] with matrix products, tile conversions and atomic updates. Its
+//! [`Operation`] implementation checks the input types and records effects during staging. [`KernelExtension`]
+//! describes when writes become visible and encodes the payload for the kernel's semantic key.
 //! [`Compiler`](crate::kernels::gpu::Compiler) then checks the target and tile sizes before lowering the kernel.
 
+use std::any::TypeId;
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
+use std::sync::LazyLock;
 
 use ryft_core::{
     ArrayIrType, ArrayReferenceTransform, ArrayType, DataType, DimensionVariable, DotDimensionNumbers, DotOperation,
     EffectClass, EffectClasses, Effects, Nvfp4GlobalScaling, Nvfp4ScaleSelection, Operation, OperationFormatter,
-    ProgramError, ReferenceAccessDescriptor, ReferenceAccessOperation, RegionInterface, TypeError,
+    ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceEffect,
+    RegionInterface, StagingContext, Tracer, TypeError,
 };
-use ryft_kernels::{KernelExtension, KernelExtensionMemorySemantics, NoKernelExtension};
+use ryft_kernels::{KernelExtension, KernelExtensionMemorySemantics, KernelOperation, NoKernelExtension};
 
+use crate::kernels::gpu::native::NativeBlock;
 use crate::kernels::gpu::quantization::QuantizationOperation;
 use crate::kernels::gpu::tmem::{TmemOperation, block_scaled_shape};
+use crate::kernels::gpu::{Error, accumulation_type, supports_product};
 
 /// Operations whose instruction selection is part of the kernel contract.
 ///
@@ -31,11 +36,55 @@ pub enum GpuOperation {
     /// Encodes a tile of activations or weights, or reconstructs one for a matrix product.
     Quantization(QuantizationOperation),
 
-    /// Hopper warpgroup matrix multiplication of two rank-2 `F16` or `BF16` arrays, with `F32` accumulation and result.
-    /// The left-hand side input has shape `[64, K]` and the right-hand side input has shape `[K, N]`. Target admission
-    /// requires positive `K` divisible by 16, positive `N` divisible by 8 and no larger than 256, and one warpgroup of
-    /// 128 threads. The accumulator starts at zero and follows the native WGMMA instruction's rounding rules.
-    Wgmma,
+    /// Combines each element of a global or scratch reference with the corresponding element of an array.
+    Atomic(AtomicOperation),
+
+    /// An unchecked register computation with an explicit [`NativeBlock`] declaration. The compiler admits it only when
+    /// the caller opts in for this exact kernel.
+    Native(NativeBlock),
+
+    /// Packs a matrix into row-major tiles of eight rows and `bytes` bytes per row. Within each tile the 16-byte sector
+    /// index is combined by exclusive or with the index of its 128-byte group. The result has the same shape and
+    /// element type as the input. Only its linear order changes.
+    ///
+    /// Use [`MatrixRef::swizzled`](super::MatrixRef::swizzled) to read and write references in this layout.
+    Swizzle {
+        /// Bytes per tile row, one of 16, 32, 64 and 128. A 16-byte row has only one sector.
+        bytes: u8,
+
+        /// Whether to restore ordinary matrix order from the packed tiles.
+        inverse: bool,
+    },
+
+    /// Warp matrix multiplication with an initial `F32` accumulator. The inputs are the accumulator `[M, N]` followed
+    /// by two `BF16` matrices `[M, K]` and `[K, N]`. Each warp starts with a 16-by-8 tile of the accumulator and
+    /// updates it in registers with successive 16-element slices along `K` using `mma.sync`. Native rounding applies
+    /// at each step, so adding the accumulator to a completed product can give a different result.
+    ///
+    /// The matrices must have static, positive `M`, `N` and `K` divisible by 16, 8 and 16 respectively. Target
+    /// admission requires a whole number of warps.
+    WarpMma,
+
+    /// Hopper warpgroup product of two matrices of shapes `[64, K]` and `[K, N]`. The matrices must have the same `I8`,
+    /// `F16` or `BF16` type, or each can independently use `F8E4M3FN` or `F8E5M2`. The rounding rules are those of the
+    /// native WGMMA instruction.
+    ///
+    /// Products of `I8` matrices accumulate in `I32` and wrap on overflow. All others accumulate in `F32`, except that
+    /// `F16`, `F8E4M3FN` and `F8E5M2` matrices also accept an initial `F16` accumulator and then return `F16`. The
+    /// hardware guarantees at least half precision for an `F16` sum but leaves its evaluation order, rounding and
+    /// treatment of subnormals open. Host interpretation rounds to `F16` after every instruction, so the results can
+    /// differ.
+    ///
+    /// Target admission requires one warpgroup of 128 threads and a positive `N` divisible by 8 and no larger than 256.
+    /// Above 32, `I8` products require an `N` divisible by 16. Each instruction contracts 32 bytes of each row or
+    /// column. The positive contraction size `K` must therefore be divisible by 16 for 16-bit elements and by 32 for
+    /// 8-bit elements.
+    Wgmma {
+        /// Whether an additional first input of shape `[64, N]` supplies the initial accumulator instead of zero. The
+        /// first instruction updates the supplied values in registers, so rounding can differ from adding them to the
+        /// finished product.
+        accumulate: bool,
+    },
 
     /// Multiplies two immutable tiles with block scales on datacenter Blackwell. Both formats produce an `F32` array of
     /// shape `[M, N]` with native rounding. The accumulator starts at zero unless the product accumulates directly into
@@ -90,6 +139,43 @@ pub enum GpuOperation {
         /// Whether a seventh input supplies a scalar `F32` tensor scale.
         tensor_scale: bool,
     },
+
+    /// Pauses the block until the group has run this rank's [peer protocol](ryft_kernels::PeerProtocol) up to its next
+    /// [run](ryft_kernels::PeerStep::Run). The inputs are references to whole output parameters. Stage this operation
+    /// through [`ExplicitKernel::exchange`](super::ExplicitKernel::exchange).
+    Exchange {
+        /// Number of leading references whose current contents the group can read.
+        publish: usize,
+
+        /// Number of trailing references whose contents the group replaces completely.
+        receive: usize,
+    },
+}
+
+impl GpuOperation {
+    /// Reference updates, native calls, swizzles and accumulator loads must be checked under their own declarations.
+    /// A foreign extension can implement `Into` with a different signature or payload, or produce different values on
+    /// successive conversions. Enforce the same restriction during planning and emission.
+    pub(super) fn for_lowering<Extension: KernelExtension + Into<Self>>(extension: &Extension) -> Result<Self, Error> {
+        let operation = extension.clone().into();
+        if TypeId::of::<Extension>() == TypeId::of::<Self>() {
+            return Ok(operation);
+        }
+
+        let reason = match operation {
+            Self::Tmem(TmemOperation::Copy | TmemOperation::LoadReduce { .. }) => {
+                "tensor memory copies and load reductions require a checked `GpuOperation`"
+            }
+            Self::Atomic(_) => "atomic updates require a checked `GpuOperation` reference access",
+            Self::Native(_) => "unchecked native code must be declared directly in a `GpuOperation` kernel",
+            Self::Swizzle { .. } => "swizzled matrices require a checked `GpuOperation` layout",
+            Self::Wgmma { accumulate: true } => "accumulator loads require a checked `GpuOperation` matrix type",
+            Self::Exchange { .. } => "exchange points require a checked `GpuOperation` reference access",
+            _ => return Ok(operation),
+        };
+
+        Err(Error::Unsupported { operation: operation.name(), reason: reason.into() })
+    }
 }
 
 impl From<NoKernelExtension> for GpuOperation {
@@ -113,10 +199,22 @@ impl Operation for GpuOperation {
         match self {
             Self::Tmem(operation) => operation.name(),
             Self::Quantization(operation) => operation.name(),
-            Self::Wgmma => "mosaic_gpu.wgmma",
+            Self::Atomic(operation) => match operation {
+                AtomicOperation::Add => "mosaic_gpu.atomic_add",
+                AtomicOperation::Min => "mosaic_gpu.atomic_min",
+                AtomicOperation::Max => "mosaic_gpu.atomic_max",
+                AtomicOperation::And => "mosaic_gpu.atomic_and",
+                AtomicOperation::Or => "mosaic_gpu.atomic_or",
+                AtomicOperation::Xor => "mosaic_gpu.atomic_xor",
+            },
+            Self::Native(_) => "mosaic_gpu.native",
+            Self::Swizzle { .. } => "mosaic_gpu.swizzle",
+            Self::WarpMma => "mosaic_gpu.warp_mma",
+            Self::Wgmma { .. } => "mosaic_gpu.wgmma",
             Self::BlockScaledMatmul => "mosaic_gpu.block_scaled_matmul",
             Self::Nvfp4 { .. } => "mosaic_gpu.nvfp4",
             Self::Nvfp4Sparse { .. } => "mosaic_gpu.nvfp4_sparse",
+            Self::Exchange { .. } => "mosaic_gpu.exchange",
         }
     }
 
@@ -132,25 +230,109 @@ impl Operation for GpuOperation {
         match self {
             Self::Tmem(operation) => operation.infer_output_types(input_types, region_interfaces),
             Self::Quantization(operation) => operation.infer_output_types(input_types),
-            Self::Wgmma => {
-                let [ArrayIrType::Array(left), ArrayIrType::Array(right)] = input_types else {
-                    return Err(TypeError::invalid("`mosaic_gpu.wgmma` requires two array inputs"));
+            Self::Atomic(operation) => {
+                let [ArrayIrType::Reference(destination), ArrayIrType::Array(update)] = input_types else {
+                    return Err(TypeError::invalid(format!("`{}` requires a reference and an array", self.name())));
                 };
 
-                if left.rank() != 2
-                    || right.rank() != 2
-                    || !matches!(left.data_type(), DataType::F16 | DataType::BF16)
-                    || left.data_type() != right.data_type()
+                let integer =
+                    matches!(update.data_type(), DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64);
+                let half = matches!(update.data_type(), DataType::F16 | DataType::BF16);
+                let (supported, expected) = match operation {
+                    AtomicOperation::Add => (half, "`F16` or `BF16`"),
+                    AtomicOperation::Min | AtomicOperation::Max => {
+                        (integer || half, "32-bit or 64-bit integer, `F16` or `BF16`")
+                    }
+                    _ => (integer, "32-bit or 64-bit integer"),
+                };
+
+                if destination.referent() != update || !supported {
+                    return Err(TypeError::invalid(format!(
+                        "`{}` requires matching {} types but got `{}` and `{}`",
+                        self.name(),
+                        expected,
+                        destination.referent(),
+                        update,
+                    )));
+                }
+
+                Ok(vec![])
+            }
+            Self::Native(block) => block.infer_output_types(input_types),
+            Self::Swizzle { bytes, .. } => {
+                let [ArrayIrType::Array(input)] = input_types else {
+                    return Err(TypeError::invalid("`mosaic_gpu.swizzle` requires one array input"));
+                };
+
+                let width = input.data_type().bit_width();
+                if !matches!(bytes, 16 | 32 | 64 | 128)
+                    || !matches!(width, 8 | 16 | 32 | 64)
+                    || !input.static_shape().is_some_and(|shape| {
+                        matches!(shape.dimensions(), &[rows, columns]
+                            if rows > 0 && columns > 0 && rows.is_multiple_of(8)
+                                && columns.is_multiple_of(usize::from(*bytes) * 8 / width))
+                    })
                 {
+                    return Err(TypeError::invalid(format!(
+                        "`mosaic_gpu.swizzle` requires a non-empty matrix of complete 8-row tiles with 16, 32, 64 or \
+                         128 bytes per tile row but got `{input}` with {bytes} bytes",
+                    )));
+                }
+
+                Ok(input_types.to_vec())
+            }
+            Self::WarpMma => {
+                let [ArrayIrType::Array(accumulator), ArrayIrType::Array(left), ArrayIrType::Array(right)] =
+                    input_types
+                else {
+                    return Err(TypeError::invalid("`mosaic_gpu.warp_mma` requires three array inputs"));
+                };
+
+                if !supports_warp_mma(left, right) {
                     return Err(TypeError::invalid(
-                        "`mosaic_gpu.wgmma` requires two rank-2 inputs with the same `f16` or `bf16` element type",
+                        "`mosaic_gpu.warp_mma` requires `bf16` matrices [M, K] and [K, N] with positive M, N and K \
+                         divisible by 16, 8 and 16 respectively",
                     ));
                 }
 
-                DotOperation::matmul()
+                let outputs = DotOperation::matmul()
                     .with_accumulation_type(DataType::F32)
-                    .infer_output_types(&[left.clone(), right.clone()], &[])
-                    .map(|outputs| outputs.into_iter().map(ArrayIrType::Array).collect())
+                    .infer_output_types(&[left.clone(), right.clone()], &[])?;
+                if accumulator != &outputs[0] {
+                    return Err(TypeError::invalid(format!(
+                        "`mosaic_gpu.warp_mma` requires an accumulator of type `{}` but got `{accumulator}`",
+                        outputs[0],
+                    )));
+                }
+
+                Ok(outputs.into_iter().map(ArrayIrType::Array).collect())
+            }
+            Self::Wgmma { accumulate } => {
+                let (accumulator, left, right) = match input_types {
+                    [ArrayIrType::Array(left), ArrayIrType::Array(right)] if !accumulate => (None, left, right),
+                    [ArrayIrType::Array(accumulator), ArrayIrType::Array(left), ArrayIrType::Array(right)]
+                        if *accumulate =>
+                    {
+                        (Some(accumulator), left, right)
+                    }
+                    _ => {
+                        return Err(TypeError::invalid(format!(
+                            "`mosaic_gpu.wgmma` requires {} array inputs",
+                            if *accumulate { "three" } else { "two" },
+                        )));
+                    }
+                };
+
+                let output = wgmma_output_type(left, right, accumulator.map(ArrayType::data_type))?;
+                if let Some(accumulator) = accumulator
+                    && accumulator != &output
+                {
+                    return Err(TypeError::invalid(format!(
+                        "`mosaic_gpu.wgmma` requires an accumulator of type `{output}` but got `{accumulator}`",
+                    )));
+                }
+
+                Ok(vec![ArrayIrType::Array(output)])
             }
             Self::BlockScaledMatmul => {
                 let [
@@ -260,17 +442,47 @@ impl Operation for GpuOperation {
 
                 Ok(vec![ArrayIrType::Array(inputs[4].clone())])
             }
+            Self::Exchange { .. } => {
+                if input_types.is_empty()
+                    || input_types.len() != self.base_input_count()
+                    || !input_types.iter().all(|input| matches!(input, ArrayIrType::Reference(_)))
+                {
+                    return Err(TypeError::invalid("`mosaic_gpu.exchange` requires at least one array reference"));
+                }
+                Ok(vec![])
+            }
         }
     }
 
     fn effects(&self) -> Cow<'_, Effects> {
         match self {
             Self::Tmem(operation) => operation.effects(),
-            Self::Quantization(_) | Self::Wgmma | Self::BlockScaledMatmul | Self::Nvfp4 { .. } => {
-                Cow::Borrowed(Effects::empty())
+            Self::Atomic(_) => {
+                static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
+                    Effects::new(
+                        EffectClasses::NONE,
+                        vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::AtomicAccumulate }],
+                    )
+                    .unwrap()
+                });
+                Cow::Borrowed(&EFFECTS)
             }
+            Self::Quantization(_)
+            | Self::Native(_)
+            | Self::Swizzle { .. }
+            | Self::WarpMma
+            | Self::Wgmma { .. }
+            | Self::BlockScaledMatmul
+            | Self::Nvfp4 { .. } => Cow::Borrowed(Effects::empty()),
             Self::Nvfp4Sparse { .. } => {
                 Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)))
+            }
+            Self::Exchange { publish, receive } => {
+                let reads = (0..*publish).map(|index| (index, ReferenceAccessMode::Read));
+                let writes = (*publish..publish + receive).map(|index| (index, ReferenceAccessMode::Write));
+                let accesses = reads.chain(writes);
+                let accesses = accesses.map(|(input_index, mode)| ReferenceEffect::Access { input_index, mode });
+                Cow::Owned(Effects::new(EffectClasses::NONE, accesses.collect()).unwrap())
             }
         }
     }
@@ -288,11 +500,27 @@ impl Operation for GpuOperation {
                 OperationFormatter::new(formatter, indentation, self.name())?
                     .bracketed(|operation| operation.field("scale_selection", format_args!("{scale_selection:?}")))
             }
-            Self::Quantization(_) | Self::Wgmma | Self::BlockScaledMatmul => formatter.write_str(self.name()),
+            Self::Quantization(_) | Self::Atomic(_) | Self::WarpMma | Self::BlockScaledMatmul => {
+                formatter.write_str(self.name())
+            }
+            Self::Native(block) => OperationFormatter::new(formatter, indentation, self.name())?
+                .bracketed(|operation| operation.field("calls", format_args!("{:?}", block.calls()))),
+            Self::Swizzle { bytes, inverse } => OperationFormatter::new(formatter, indentation, self.name())?
+                .bracketed(|operation| {
+                    operation.field("bytes", bytes)?;
+                    operation.field("inverse", inverse)
+                }),
+            Self::Wgmma { accumulate } => OperationFormatter::new(formatter, indentation, self.name())?
+                .bracketed(|operation| operation.field("accumulate", accumulate)),
             Self::Nvfp4 { tensor_scale } | Self::Nvfp4Sparse { tensor_scale } => {
                 OperationFormatter::new(formatter, indentation, self.name())?
                     .bracketed(|operation| operation.field("tensor_scale", tensor_scale))
             }
+            Self::Exchange { publish, receive } => OperationFormatter::new(formatter, indentation, self.name())?
+                .bracketed(|operation| {
+                    operation.field("publish", publish)?;
+                    operation.field("receive", receive)
+                }),
         }
     }
 }
@@ -304,10 +532,15 @@ impl ReferenceAccessOperation for GpuOperation {
         match self {
             Self::Tmem(operation) => operation.base_input_count(),
             Self::Quantization(operation) => operation.base_input_count(),
-            Self::Wgmma => 2,
+            Self::Atomic(_) => 2,
+            Self::Native(block) => block.input_count(),
+            Self::Swizzle { .. } => 1,
+            Self::WarpMma => 3,
+            Self::Wgmma { accumulate } => 2 + usize::from(*accumulate),
             Self::BlockScaledMatmul => 4,
             Self::Nvfp4 { tensor_scale } => 5 + usize::from(*tensor_scale),
             Self::Nvfp4Sparse { tensor_scale } => 6 + usize::from(*tensor_scale),
+            Self::Exchange { publish, receive } => publish + receive,
         }
     }
 
@@ -317,6 +550,11 @@ impl ReferenceAccessOperation for GpuOperation {
     ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
         match self {
             Self::Tmem(operation) => operation.reference_access_descriptor(input_index),
+            Self::Atomic(_) if input_index == 0 => Some(ReferenceAccessDescriptor::new(&[], 2..2)),
+            Self::Exchange { .. } if input_index < self.base_input_count() => {
+                let count = self.base_input_count();
+                Some(ReferenceAccessDescriptor::new(&[], count..count))
+            }
             _ => None,
         }
     }
@@ -330,6 +568,14 @@ impl ReferenceAccessOperation for GpuOperation {
             Self::Tmem(operation) => {
                 operation.with_reference_access_transforms(input_index, transforms).map(Self::Tmem)
             }
+            Self::Atomic(_) if input_index == 0 && transforms.is_empty() => Ok(*self),
+            Self::Atomic(_) => Err(ProgramError::UnsupportedOperation {
+                message: format!("`{}` requires a whole reference as its first input", self.name()),
+            }),
+            Self::Exchange { .. } if input_index < self.base_input_count() && transforms.is_empty() => Ok(*self),
+            Self::Exchange { .. } => Err(ProgramError::UnsupportedOperation {
+                message: "`mosaic_gpu.exchange` requires references to whole arrays".into(),
+            }),
             _ => Err(ProgramError::UnsupportedOperation {
                 message: format!("`{}` has no reference inputs", self.name()),
             }),
@@ -361,7 +607,19 @@ impl KernelExtension for GpuOperation {
                 }
                 Ok(key)
             }
-            Self::Wgmma => Ok(b"ryft-mosaic.gpu.operations.v1\0wgmma\0".to_vec()),
+            Self::Atomic(_) => Ok(format!("ryft-mosaic.gpu.operations.v1\0{}\0", self.name()).into_bytes()),
+            Self::Native(block) => Ok(block.semantic_key()),
+            Self::Swizzle { bytes, inverse } => {
+                let mut key = b"ryft-mosaic.gpu.operations.v1\0swizzle\0".to_vec();
+                key.extend([*bytes, u8::from(*inverse)]);
+                Ok(key)
+            }
+            Self::WarpMma => Ok(b"ryft-mosaic.gpu.operations.v1\0warp_mma\0".to_vec()),
+            Self::Wgmma { accumulate } => {
+                let mut key = b"ryft-mosaic.gpu.operations.v1\0wgmma\0".to_vec();
+                key.push(u8::from(*accumulate));
+                Ok(key)
+            }
             Self::BlockScaledMatmul => Ok(b"ryft-mosaic.gpu.operations.v1\0block_scaled_matmul\0".to_vec()),
             Self::Nvfp4 { tensor_scale } => {
                 let mut key = b"ryft-mosaic.gpu.operations.v1\0nvfp4\0".to_vec();
@@ -373,22 +631,118 @@ impl KernelExtension for GpuOperation {
                 key.push(u8::from(*tensor_scale));
                 Ok(key)
             }
+            Self::Exchange { publish, receive } => {
+                let mut key = b"ryft-mosaic.gpu.operations.v1\0exchange\0".to_vec();
+                key.extend([publish, receive].into_iter().flat_map(|&count| (count as u64).to_le_bytes()));
+                Ok(key)
+            }
         }
     }
 
     fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         match self {
             Self::Tmem(operation) => operation.memory_semantics(),
+            Self::Exchange { .. } => Ok(KernelExtensionMemorySemantics::Exchange),
             _ => Ok(KernelExtensionMemorySemantics::Synchronous),
         }
     }
 
     fn replay_cost(&self) -> Option<usize> {
+        // Interpretation evaluates each operation in one step. Native code has no host interpretation.
         match self {
-            Self::Tmem(operation) => operation.replay_cost(),
-            _ => None,
+            Self::Native(_) => None,
+            _ => Some(1),
         }
     }
+}
+
+/// Elementwise update of an initialized global or scratch reference. Each element is a separate
+/// [device-scoped atomic access](ReferenceAccessMode::AtomicAccumulate).
+///
+///   | Element type               | Operations                       |
+///   |----------------------------|----------------------------------|
+///   | `I32`, `U32`, `I64`, `U64` | `Min`, `Max`, `And`, `Or`, `Xor` |
+///   | `F16`, `BF16`              | `Add`, `Min`, `Max`              |
+///
+/// Floating-point updates use aligned pairs on complete global tiles with even row and block widths. Those updates
+/// require a four-byte aligned buffer and PTX 8.1 or newer. Updates to the two elements can interleave. Other
+/// in-bounds windows and scratch allocations use individual 16-bit accesses and require PTX 7.8 or newer. Each
+/// operation preserves subnormals. The extrema return the numeric input when only one input is NaN and a NaN
+/// when both are NaNs. They order negative zero before positive zero.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AtomicOperation {
+    /// Add two `F16` or `BF16` values, rounding once to nearest with ties to even. Use
+    /// [`ReferenceAtomicAddUpdate`](ryft_core::ReferenceAtomicAddUpdate) for `F32` or `U32` addition.
+    Add,
+
+    /// Keep the smaller value.
+    Min,
+
+    /// Keep the larger value.
+    Max,
+
+    /// Keep bits set in both values.
+    And,
+
+    /// Keep bits set in either value.
+    Or,
+
+    /// Keep bits set in exactly one value.
+    Xor,
+}
+
+impl AtomicOperation {
+    /// Updates the entire block mapped to `destination` or an initialized scratch allocation.
+    ///
+    /// Parallel programs can update overlapping blocks of a read-write parameter. Use an in-bounds mapping and the same
+    /// atomic operation for every access to that parameter. For example, `AtomicOperation::Or.update(&flags, &bits)`
+    /// combines flags from all programs that contribute to the same elements. A scratch allocation collects
+    /// contributions within a program and can be read after the update.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if the two inputs have incompatible types or staging fails. The compiler checks the
+    /// mapping and the other accesses to the parameter.
+    pub fn update<C>(self, destination: &Tracer<C>, value: &Tracer<C>) -> Result<(), ProgramError>
+    where
+        C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+    {
+        let operation = KernelOperation::Extension(GpuOperation::Atomic(self));
+        destination.context().bind(operation, vec![], &[destination.clone(), value.clone()])?;
+        Ok(())
+    }
+}
+
+/// Checks that the two matrices form complete `mma.sync` fragments for either an explicit warp product or a dot.
+pub(super) fn supports_warp_mma(left: &ArrayType, right: &ArrayType) -> bool {
+    let ([m, k], [width, n]) = (left.shape().dimensions(), right.shape().dimensions()) else { return false };
+    left.data_type() == DataType::BF16
+        && right.data_type() == DataType::BF16
+        && k == width
+        && m.value().is_some_and(|m| m > 0 && m.is_multiple_of(16))
+        && n.value().is_some_and(|n| n > 0 && n.is_multiple_of(8))
+        && k.value().is_some_and(|k| k > 0 && k.is_multiple_of(16))
+}
+
+/// Infers the common result and accumulator type before target admission checks the warpgroup tile dimensions. The
+/// result has the element type `accumulator` only if the instruction supports it for these inputs, so the caller must
+/// compare the type of an initial accumulator with the result.
+pub(super) fn wgmma_output_type(
+    left: &ArrayType,
+    right: &ArrayType,
+    accumulator: Option<DataType>,
+) -> Result<ArrayType, TypeError> {
+    if left.rank() != 2 || right.rank() != 2 || !supports_product(left.data_type(), right.data_type()) {
+        return Err(TypeError::invalid(
+            "`mosaic_gpu.wgmma` requires two matrices with matching `i8`, `f16` or `bf16` types or any pair of \
+             `f8e4m3fn` and `f8e5m2` types",
+        ));
+    }
+
+    Ok(DotOperation::matmul()
+        .with_accumulation_type(accumulation_type(left.data_type(), accumulator))
+        .infer_output_types(&[left.clone(), right.clone()], &[])?
+        .remove(0))
 }
 
 #[cfg(test)]
@@ -397,10 +751,13 @@ mod tests {
 
     use ryft_core::ReferenceType;
 
+    use crate::kernels::gpu::native::NativeIntrinsic;
+
     use super::*;
 
     #[test]
     fn test_gpu_operation() {
+        assert_eq!(GpuOperation::Atomic(AtomicOperation::And).to_string(), "mosaic_gpu.atomic_and");
         assert_eq!(GpuOperation::Tmem(TmemOperation::Wait).to_string(), "mosaic_gpu.tmem.wait");
 
         let quantize = QuantizationOperation::Nvfp4Quantize {
@@ -417,8 +774,14 @@ mod tests {
             "mosaic_gpu.nvfp4_quantize_with_maximum [scale_selection=Six]",
         );
 
-        assert_eq!(GpuOperation::Wgmma.name(), "mosaic_gpu.wgmma");
-        assert_eq!(GpuOperation::Wgmma.to_string(), "mosaic_gpu.wgmma");
+        assert_eq!(
+            GpuOperation::Swizzle { bytes: 64, inverse: true }.to_string(),
+            "mosaic_gpu.swizzle [bytes=64, inverse=true]",
+        );
+        assert_eq!(GpuOperation::WarpMma.to_string(), "mosaic_gpu.warp_mma");
+        assert_eq!(GpuOperation::Wgmma { accumulate: false }.name(), "mosaic_gpu.wgmma");
+        assert_eq!(GpuOperation::Wgmma { accumulate: false }.to_string(), "mosaic_gpu.wgmma [accumulate=false]");
+        assert_eq!(GpuOperation::Wgmma { accumulate: true }.to_string(), "mosaic_gpu.wgmma [accumulate=true]");
         assert_eq!(GpuOperation::BlockScaledMatmul.to_string(), "mosaic_gpu.block_scaled_matmul");
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.to_string(), "mosaic_gpu.nvfp4 [tensor_scale=false]");
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: true }.to_string(), "mosaic_gpu.nvfp4 [tensor_scale=true]");
@@ -426,36 +789,246 @@ mod tests {
             GpuOperation::Nvfp4Sparse { tensor_scale: false }.to_string(),
             "mosaic_gpu.nvfp4_sparse [tensor_scale=false]",
         );
+        assert_eq!(
+            GpuOperation::Exchange { publish: 1, receive: 2 }.to_string(),
+            "mosaic_gpu.exchange [publish=1, receive=2]",
+        );
+    }
+
+    #[test]
+    fn test_gpu_operation_exchange() {
+        let operation = GpuOperation::Exchange { publish: 1, receive: 1 };
+        let vector = ArrayType::new_static(DataType::U32, [2]);
+        let reference = ArrayIrType::Reference(ReferenceType::new(vector.clone()));
+        assert_eq!(operation.infer_output_types(&[reference.clone(), reference.clone()], &[]), Ok(vec![]));
+
+        // Each reference access must name one whole array of the protocol, so an array value cannot stand in for it.
+        let empty = GpuOperation::Exchange { publish: 0, receive: 0 };
+        for (operation, inputs) in [
+            (operation, vec![reference.clone()]),
+            (operation, vec![reference.clone(), ArrayIrType::Array(vector)]),
+            (empty, vec![]),
+        ] {
+            assert_eq!(
+                operation.infer_output_types(&inputs, &[]),
+                Err(TypeError::invalid("`mosaic_gpu.exchange` requires at least one array reference")),
+            );
+        }
+
+        assert_eq!(
+            operation.effects().reference_accesses().collect::<Vec<_>>(),
+            [(0, ReferenceAccessMode::Read), (1, ReferenceAccessMode::Write)],
+        );
+        assert_eq!(operation.memory_semantics(), Ok(KernelExtensionMemorySemantics::Exchange));
+        assert_eq!(operation.with_reference_access_transforms(1, vec![]), Ok(operation));
+        assert_eq!(
+            operation.with_reference_access_transforms(0, vec![ArrayReferenceTransform::Slice { axes: vec![] }]),
+            Err(ProgramError::UnsupportedOperation {
+                message: "`mosaic_gpu.exchange` requires references to whole arrays".into(),
+            }),
+        );
+
+        let key = |publish, receive| GpuOperation::Exchange { publish, receive }.semantic_key(&mut |_| 0).unwrap();
+        assert_ne!(key(1, 2), key(2, 1));
+    }
+
+    #[test]
+    fn test_gpu_operation_atomic_type_inference() {
+        let operation = GpuOperation::Atomic(AtomicOperation::Min);
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let float = ArrayType::scalar(DataType::F32);
+        assert_eq!(
+            operation.infer_output_types(&[vector.clone().into(), vector.clone().into()], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.atomic_min` requires a reference and an array")),
+        );
+        for (destination, update) in [
+            (vector.clone(), ArrayType::scalar(DataType::I32)),
+            (vector.clone(), vector.with_data_type(DataType::U32)),
+            (float.clone(), float),
+        ] {
+            let reference = ReferenceType::new(destination.clone());
+            assert_eq!(
+                operation.infer_output_types(&[reference.into(), update.clone().into()], &[]),
+                Err(TypeError::invalid(format!(
+                    "`mosaic_gpu.atomic_min` requires matching 32-bit or 64-bit integer, `F16` or `BF16` types but \
+                     got `{destination}` and `{update}`",
+                ))),
+            );
+        }
+
+        for (operation, data_type, expected) in [
+            (
+                AtomicOperation::Add,
+                DataType::I32,
+                "`mosaic_gpu.atomic_add` requires matching `F16` or `BF16` types but got `i32[2]` and `i32[2]`",
+            ),
+            (
+                AtomicOperation::Or,
+                DataType::F16,
+                "`mosaic_gpu.atomic_or` requires matching 32-bit or 64-bit integer types but got `f16[2]` and `f16[2]`",
+            ),
+        ] {
+            let input = ArrayType::new_static(data_type, [2]);
+            let inputs = [ReferenceType::new(input.clone()).into(), input.into()];
+            assert_eq!(
+                GpuOperation::Atomic(operation).infer_output_types(&inputs, &[]),
+                Err(TypeError::invalid(expected)),
+            );
+        }
+    }
+
+    #[test]
+    fn test_gpu_operation_swizzle_type_inference() {
+        for (shape, bytes) in [([8, 64], 48), ([7, 64], 128), ([8, 63], 32), ([8, 0], 16)] {
+            let operation = GpuOperation::Swizzle { bytes, inverse: false };
+            let input = ArrayType::new_static(DataType::BF16, shape);
+            assert_eq!(
+                operation.infer_output_types(&[ArrayIrType::Array(input.clone())], &[]),
+                Err(TypeError::invalid(format!(
+                    "`mosaic_gpu.swizzle` requires a non-empty matrix of complete 8-row tiles with 16, 32, 64 or \
+                     128 bytes per tile row but got `{input}` with {bytes} bytes",
+                ))),
+            );
+        }
+    }
+
+    #[test]
+    fn test_gpu_operation_warp_mma_type_inference() {
+        let operation = GpuOperation::WarpMma;
+        let mut inputs = [
+            ArrayIrType::Array(ArrayType::new_static(DataType::F32, [16, 8])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [16, 32])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [32, 8])),
+        ];
+        assert_eq!(operation.infer_output_types(&inputs, &[]), Ok(vec![inputs[0].clone()]));
+        assert_eq!(
+            operation.infer_output_types(&inputs[1..], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.warp_mma` requires three array inputs")),
+        );
+
+        for (data_type, width) in [(DataType::F16, 32), (DataType::BF16, 24)] {
+            let left = ArrayIrType::Array(ArrayType::new_static(data_type, [16, width]));
+            let right = ArrayIrType::Array(ArrayType::new_static(data_type, [width, 8]));
+            assert_eq!(
+                operation.infer_output_types(&[inputs[0].clone(), left, right], &[]),
+                Err(TypeError::invalid(
+                    "`mosaic_gpu.warp_mma` requires `bf16` matrices [M, K] and [K, N] with positive M, N and K \
+                     divisible by 16, 8 and 16 respectively",
+                )),
+            );
+        }
+
+        for accumulator in
+            [ArrayType::new_static(DataType::F32, [16, 16]), ArrayType::new_static(DataType::BF16, [16, 8])]
+        {
+            inputs[0] = ArrayIrType::Array(accumulator.clone());
+            assert_eq!(
+                operation.infer_output_types(&inputs, &[]),
+                Err(TypeError::invalid(format!(
+                    "`mosaic_gpu.warp_mma` requires an accumulator of type `{}` but got `{accumulator}`",
+                    ArrayType::new_static(DataType::F32, [16, 8]),
+                ))),
+            );
+        }
     }
 
     #[test]
     fn test_gpu_operation_wgmma_type_inference() {
+        let operation = GpuOperation::Wgmma { accumulate: false };
         let mut inputs = [
             ArrayIrType::Array(ArrayType::new_static(DataType::F16, [64, 16])),
             ArrayIrType::Array(ArrayType::new_static(DataType::F16, [16, 8])),
         ];
         assert_eq!(
-            GpuOperation::Wgmma.infer_output_types(&inputs, &[]),
+            operation.infer_output_types(&inputs, &[]),
             Ok(vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [64, 8]))]),
         );
+        let integers = [[64, 32], [32, 8]].map(|shape| ArrayIrType::Array(ArrayType::new_static(DataType::I8, shape)));
         assert_eq!(
-            GpuOperation::Wgmma.infer_output_types(&inputs[..1], &[]),
+            operation.infer_output_types(&integers, &[]),
+            Ok(vec![ArrayIrType::Array(ArrayType::new_static(DataType::I32, [64, 8]))]),
+        );
+        assert_eq!(
+            operation.infer_output_types(&inputs[..1], &[]),
             Err(TypeError::invalid("`mosaic_gpu.wgmma` requires two array inputs")),
         );
 
         let region = RegionInterface::new(vec![], vec![], EffectClasses::NONE);
         assert_eq!(
-            GpuOperation::Wgmma.infer_output_types(&inputs, &[region]),
+            operation.infer_output_types(&inputs, &[region]),
             Err(TypeError::invalid("`mosaic_gpu.wgmma` does not accept regions")),
         );
 
-        inputs[1] = ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [16, 8]));
+        for (left, right) in [
+            (DataType::I8, DataType::U8),
+            (DataType::U8, DataType::U8),
+            (DataType::F16, DataType::BF16),
+            (DataType::F8E4M3FN, DataType::F16),
+            (DataType::F8E5M2, DataType::F8E4M3FNUZ),
+        ] {
+            inputs[0] = ArrayIrType::Array(ArrayType::new_static(left, [64, 16]));
+            inputs[1] = ArrayIrType::Array(ArrayType::new_static(right, [16, 8]));
+            assert_eq!(
+                operation.infer_output_types(&inputs, &[]),
+                Err(TypeError::invalid(
+                    "`mosaic_gpu.wgmma` requires two matrices with matching `i8`, `f16` or `bf16` types or any pair of \
+                     `f8e4m3fn` and `f8e5m2` types",
+                )),
+            );
+        }
+    }
+
+    #[test]
+    fn test_gpu_operation_wgmma_accumulate_type_inference() {
+        let operation = GpuOperation::Wgmma { accumulate: true };
+        let mut inputs = [
+            ArrayIrType::Array(ArrayType::new_static(DataType::F32, [64, 8])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [64, 16])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [16, 8])),
+        ];
+        assert_eq!(operation.infer_output_types(&inputs, &[]), Ok(vec![inputs[0].clone()]));
         assert_eq!(
-            GpuOperation::Wgmma.infer_output_types(&inputs, &[]),
-            Err(TypeError::invalid(
-                "`mosaic_gpu.wgmma` requires two rank-2 inputs with the same `f16` or `bf16` element type",
-            )),
+            operation.infer_output_types(&inputs[1..], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.wgmma` requires three array inputs")),
         );
+
+        for accumulator in
+            [ArrayType::new_static(DataType::BF16, [64, 8]), ArrayType::new_static(DataType::F32, [64, 16])]
+        {
+            inputs[0] = ArrayIrType::Array(accumulator.clone());
+            assert_eq!(
+                operation.infer_output_types(&inputs, &[]),
+                Err(TypeError::invalid(format!(
+                    "`mosaic_gpu.wgmma` requires an accumulator of type `f32[64, 8]` but got `{accumulator}`",
+                ))),
+            );
+        }
+
+        // Only `F16` and FP8 inputs can choose between two accumulator types.
+        for (input, accumulator, expected) in [
+            (DataType::F16, DataType::F16, DataType::F16),
+            (DataType::F16, DataType::F32, DataType::F32),
+            (DataType::F16, DataType::BF16, DataType::F32),
+            (DataType::BF16, DataType::F16, DataType::F32),
+            (DataType::I8, DataType::I32, DataType::I32),
+            (DataType::I8, DataType::F32, DataType::I32),
+            (DataType::F8E4M3FN, DataType::F16, DataType::F16),
+            (DataType::F8E5M2, DataType::F16, DataType::F16),
+            (DataType::F8E5M2, DataType::F32, DataType::F32),
+            (DataType::F8E5M2, DataType::I32, DataType::F32),
+        ] {
+            let inputs = [(accumulator, [64, 8]), (input, [64, 32]), (input, [32, 8])]
+                .map(|(data_type, shape)| ArrayIrType::Array(ArrayType::new_static(data_type, shape)));
+            let result = if accumulator == expected {
+                Ok(vec![inputs[0].clone()])
+            } else {
+                Err(TypeError::invalid(format!(
+                    "`mosaic_gpu.wgmma` requires an accumulator of type `{expected}[64, 8]` but got `{}`",
+                    inputs[0],
+                )))
+            };
+            assert_eq!(operation.infer_output_types(&inputs, &[]), result);
+        }
     }
 
     #[test]
@@ -597,8 +1170,13 @@ mod tests {
 
     #[test]
     fn test_gpu_operation_effects() {
+        assert_eq!(
+            GpuOperation::Atomic(AtomicOperation::And).effects().reference_accesses().collect::<Vec<_>>(),
+            vec![(0, ReferenceAccessMode::AtomicAccumulate)],
+        );
         assert_eq!(GpuOperation::Tmem(TmemOperation::Release).effects(), TmemOperation::Release.effects());
-        assert_eq!(GpuOperation::Wgmma.effects().as_ref(), Effects::empty());
+        assert_eq!(GpuOperation::WarpMma.effects().as_ref(), Effects::empty());
+        assert_eq!(GpuOperation::Wgmma { accumulate: true }.effects().as_ref(), Effects::empty());
         assert_eq!(GpuOperation::BlockScaledMatmul.effects().as_ref(), Effects::empty());
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.effects().as_ref(), Effects::empty());
         assert_eq!(
@@ -609,8 +1187,11 @@ mod tests {
 
     #[test]
     fn test_gpu_operation_base_input_count() {
+        assert_eq!(GpuOperation::Atomic(AtomicOperation::Or).base_input_count(), 2);
         assert_eq!(GpuOperation::Tmem(TmemOperation::CopyScales).base_input_count(), 2);
-        assert_eq!(GpuOperation::Wgmma.base_input_count(), 2);
+        assert_eq!(GpuOperation::WarpMma.base_input_count(), 3);
+        assert_eq!(GpuOperation::Wgmma { accumulate: false }.base_input_count(), 2);
+        assert_eq!(GpuOperation::Wgmma { accumulate: true }.base_input_count(), 3);
         assert_eq!(GpuOperation::BlockScaledMatmul.base_input_count(), 4);
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.base_input_count(), 5);
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: true }.base_input_count(), 6);
@@ -620,20 +1201,32 @@ mod tests {
 
     #[test]
     fn test_gpu_operation_reference_access_descriptor() {
+        let atomic = GpuOperation::Atomic(AtomicOperation::Max);
+        assert_eq!(atomic.reference_access_descriptor(0), Some(ReferenceAccessDescriptor::new(&[], 2..2)));
+        assert_eq!(atomic.reference_access_descriptor(1), None);
         assert_eq!(
             GpuOperation::Tmem(TmemOperation::CopyScales).reference_access_descriptor(1),
             Some(ReferenceAccessDescriptor::new(&[], 2..2)),
         );
-        assert_eq!(GpuOperation::Wgmma.reference_access_descriptor(0), None);
+        assert_eq!(GpuOperation::Wgmma { accumulate: true }.reference_access_descriptor(0), None);
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.reference_access_descriptor(4), None);
     }
 
     #[test]
     fn test_gpu_operation_with_reference_access_transforms() {
+        let atomic = GpuOperation::Atomic(AtomicOperation::Xor);
+        assert_eq!(atomic.with_reference_access_transforms(0, vec![]), Ok(atomic));
+        assert_eq!(
+            atomic.with_reference_access_transforms(0, vec![ArrayReferenceTransform::Slice { axes: vec![] }]),
+            Err(ProgramError::UnsupportedOperation {
+                message: "`mosaic_gpu.atomic_xor` requires a whole reference as its first input".into(),
+            }),
+        );
+
         let copy = GpuOperation::Tmem(TmemOperation::CopyScales);
         assert_eq!(copy.with_reference_access_transforms(1, vec![]), Ok(copy));
         assert_eq!(
-            GpuOperation::Wgmma.with_reference_access_transforms(0, vec![]),
+            GpuOperation::Wgmma { accumulate: true }.with_reference_access_transforms(0, vec![]),
             Err(ProgramError::UnsupportedOperation {
                 message: "`mosaic_gpu.wgmma` has no reference inputs".to_owned(),
             }),
@@ -643,6 +1236,12 @@ mod tests {
     #[test]
     fn test_gpu_operation_semantic_key() {
         let cases: &[(GpuOperation, &[u8])] = &[
+            (GpuOperation::Atomic(AtomicOperation::Add), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_add\0"),
+            (GpuOperation::Atomic(AtomicOperation::Min), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_min\0"),
+            (GpuOperation::Atomic(AtomicOperation::Max), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_max\0"),
+            (GpuOperation::Atomic(AtomicOperation::And), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_and\0"),
+            (GpuOperation::Atomic(AtomicOperation::Or), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_or\0"),
+            (GpuOperation::Atomic(AtomicOperation::Xor), b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.atomic_xor\0"),
             (GpuOperation::Tmem(TmemOperation::Commit), b"ryft-mosaic.gpu.tmem.v1\0\x02"),
             (
                 GpuOperation::Quantization(QuantizationOperation::Nvfp4Quantize {
@@ -682,7 +1281,11 @@ mod tests {
                 GpuOperation::Quantization(QuantizationOperation::Nvfp4QuantizeWithMaximum(Nvfp4ScaleSelection::Six)),
                 b"ryft-mosaic.gpu.operations.v1\0mosaic_gpu.nvfp4_quantize_with_maximum\0\x04",
             ),
-            (GpuOperation::Wgmma, b"ryft-mosaic.gpu.operations.v1\0wgmma\0"),
+            (GpuOperation::Swizzle { bytes: 32, inverse: false }, b"ryft-mosaic.gpu.operations.v1\0swizzle\0\x20\0"),
+            (GpuOperation::Swizzle { bytes: 64, inverse: true }, b"ryft-mosaic.gpu.operations.v1\0swizzle\0\x40\x01"),
+            (GpuOperation::WarpMma, b"ryft-mosaic.gpu.operations.v1\0warp_mma\0"),
+            (GpuOperation::Wgmma { accumulate: false }, b"ryft-mosaic.gpu.operations.v1\0wgmma\0\0"),
+            (GpuOperation::Wgmma { accumulate: true }, b"ryft-mosaic.gpu.operations.v1\0wgmma\0\x01"),
             (GpuOperation::BlockScaledMatmul, b"ryft-mosaic.gpu.operations.v1\0block_scaled_matmul\0"),
             (GpuOperation::Nvfp4 { tensor_scale: false }, b"ryft-mosaic.gpu.operations.v1\0nvfp4\0\0"),
             (GpuOperation::Nvfp4 { tensor_scale: true }, b"ryft-mosaic.gpu.operations.v1\0nvfp4\0\x01"),
@@ -701,7 +1304,9 @@ mod tests {
             TmemOperation::Commit.memory_semantics(),
         );
         for operation in [
-            GpuOperation::Wgmma,
+            GpuOperation::Atomic(AtomicOperation::Max),
+            GpuOperation::WarpMma,
+            GpuOperation::Wgmma { accumulate: false },
             GpuOperation::BlockScaledMatmul,
             GpuOperation::Nvfp4 { tensor_scale: false },
             GpuOperation::Nvfp4Sparse { tensor_scale: false },
@@ -712,7 +1317,17 @@ mod tests {
 
     #[test]
     fn test_gpu_operation_replay_cost() {
-        assert_eq!(GpuOperation::Tmem(TmemOperation::Commit).replay_cost(), None);
-        assert_eq!(GpuOperation::Wgmma.replay_cost(), None);
+        const CALLS: &[NativeIntrinsic] = &[NativeIntrinsic::new("llvm.nvvm.ex2.approx.ftz", &[0])];
+        // SAFETY: This is a pure unary `F32` intrinsic, and the test never compiles it.
+        let native = unsafe { NativeBlock::new(1, CALLS) }.unwrap();
+        assert_eq!(GpuOperation::Native(native).replay_cost(), None);
+        for operation in [
+            GpuOperation::Tmem(TmemOperation::Commit),
+            GpuOperation::Quantization(QuantizationOperation::Mxfp8Quantize),
+            GpuOperation::Atomic(AtomicOperation::Or),
+            GpuOperation::Wgmma { accumulate: true },
+        ] {
+            assert_eq!(operation.replay_cost(), Some(1));
+        }
     }
 }
