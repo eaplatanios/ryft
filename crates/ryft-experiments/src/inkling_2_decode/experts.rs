@@ -39,7 +39,7 @@ const MAX_ELEMENTS: usize = i32::MAX as usize;
 
 /// Directly contracts the selected gate and up projections during one-token decoding. Optionally also contracts the
 /// selected down projections, which receive a different activation vector for each slot. The caller supplies the
-/// model's sorted `I32` routes and dense `BF16` operands. Both standalone projections accumulate in `F32` and return
+/// model's sorted `I32` routes and dense `BF16` inputs. Both standalone projections accumulate in `F32` and return
 /// `BF16`. The profiled down kernels round each product to `BF16` before summing and expose the `F32` sum to XLA so it
 /// can simplify the final conversion as in the ordinary step.
 ///
@@ -73,7 +73,7 @@ impl DirectExpertProjector {
     }
 
     /// Whether the configured one-token step has the batch size, precision and dimensions of both direct
-    /// projections. Actual operand layouts and adapter availability are checked separately during compilation.
+    /// projections. Actual input layouts and adapter availability are checked separately during compilation.
     pub fn supports(configuration: &Inkling2Configuration, batch_size: usize) -> bool {
         let experts = configuration.expert_count();
         let selected = configuration.experts_per_token();
@@ -182,7 +182,7 @@ impl ExpertProjector<ArrayCompilationTracer> for Routed {
     }
 }
 
-/// All other operands and the launch count are bounded by the size of the complete expert stack.
+/// All other inputs and the launch count are bounded by the size of the complete expert stack.
 fn fits(experts: usize, selected: usize, outputs: usize, depth: usize) -> bool {
     selected > 0
         && selected <= experts

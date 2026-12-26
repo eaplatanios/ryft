@@ -10,6 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
+- Peer kernels now accept `extension = Family` to run the same typed operations on each device.
+- Added `#[kernel(schedule = path -> Result<S, E>)]` to build a definition and its schedule together with
+  `name::scheduled`. Ordinary calls still use the same portable kernel.
 - Rust helpers in `#[kernel]` can take qualified constants by value alongside staged inputs.
 - Added `left.scaled_dot(right, left_scales, right_scales)` in `#[kernel]` with the same optional accumulation type,
   `contracting`, and `batch` arguments as `dot`.
@@ -23,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   appear before or after `#[bound(...)]`.
 - Added `tiles.atomic_accumulate([indices], value)` for element-wise atomic additions through a writable tile view and
   `tiles.reduce_sum([indices], value)` (alias `tiles.sum`) for `F32` sums observed only at kernel completion.
+- Added `<<`, `>>`, `<<=`, `>>=`, `shift_left`, `shift_right`, `shift_right_logical`, `shift_right_arithmetic` and
+  `count_leading_zeros` for integer arrays in `#[kernel]`. `>>` is arithmetic for signed and logical for unsigned
+  elements.
 
 ### Changed
 

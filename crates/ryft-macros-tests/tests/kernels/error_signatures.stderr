@@ -1,8 +1,8 @@
-error: unsupported `kernel` argument `schedule` (expected `crate = "..."`, `inline`, `inline_helpers(...)`, `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)
- --> tests/kernels/error_signatures.rs:3:34
+error: expected `schedule = path -> Result<Schedule, Error>`
+ --> tests/kernels/error_signatures.rs:3:45
   |
 3 | #[kernel(crate = "ryft_kernels", schedule = [1])]
-  |                                  ^^^^^^^^
+  |                                             ^
 
 error: kernel functions must be safe, synchronous, and return through output parameters
  --> tests/kernels/error_signatures.rs:7:1

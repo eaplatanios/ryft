@@ -198,7 +198,7 @@ fn check_output(
 }
 
 /// Runs the ordinary projection on the host in routine tests. The explicit CUDA run uses the same fixtures
-/// and checks for both paths, and times complete asynchronous calls on the same resident operands.
+/// and checks for both paths, and times complete asynchronous calls on the same resident inputs.
 fn compare(
     session: &Session,
     configuration: &Inkling2Configuration,

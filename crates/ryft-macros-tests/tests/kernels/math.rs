@@ -5,9 +5,9 @@ use pretty_assertions::assert_eq;
 use core_alias::operations::Complex as _;
 use core_alias::{
     ARG_MAX_OPERATION_NAME, ArgMax, Array, ArrayType, BlockQuantizedValue, COMPLEX_OPERATION_NAME, Complex, Conjugate,
-    ConvertElementType, DOT_OPERATION_NAME, DataType, Dot, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision,
-    DotPrecision, ProgramError, REDUCE_OPERATION_NAME, ReferenceRead, ReferenceWrite, SCALED_DOT_OPERATION_NAME,
-    ScaledDot, TypeError, Typed, bf16,
+    ConvertElementType, CountLeadingZeros, DOT_OPERATION_NAME, DataType, Dot, DotAlgorithmPreset, DotDimensionNumbers,
+    DotInputPrecision, DotPrecision, ProgramError, REDUCE_OPERATION_NAME, ReferenceRead, ReferenceWrite,
+    SCALED_DOT_OPERATION_NAME, ScaledDot, Shift, TypeError, Typed, Xor, bf16,
 };
 use kernels_alias::KernelParameterAccess::{ReadOnly, WriteOnly};
 use kernels_alias::{Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
@@ -579,6 +579,46 @@ fn test_kernel_complex() {
             .map(|_| ()),
         Err(KernelError::Program(ProgramError::Type(error))),
     );
+}
+
+#[test]
+fn test_kernel_bit_manipulation() {
+    /// Combines every shift of the input with its leading zero count.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    fn mix(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[input(data_type = I32, rank = 1)] amount: &Array,
+        #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        let value = input.load();
+        let shift = amount.load();
+        let mut result = value << shift;
+        result ^= value >> shift;
+        result ^= value.shift_right_logical(shift);
+        result >>= shift;
+        result <<= shift;
+        output.store(result ^ value.count_leading_zeros());
+    }
+
+    // The amounts cover an ordinary shift, the bit width and a negative amount.
+    let input = Array::vector(vec![-5i32, -5, 5]).unwrap();
+    let amount = Array::vector(vec![4i32, 32, -1]).unwrap();
+    let mixed = (-5 << 4) ^ (-5 >> 4) ^ (((-5i32) as u32 >> 4) as i32);
+    let expected = Array::vector(vec![mixed >> 4 << 4, 0, 29]).unwrap();
+    assert_eq!(mix(&input, &amount), Ok(expected.clone()));
+    let explicit = KernelDefinition::trace(operation(&[&input, &amount], &expected), |(references, _)| {
+        let value = references[0].read()?;
+        let amount = references[1].read()?;
+        let result = value.shift_left(&amount)?.xor(&value.shift_right_arithmetic(&amount)?)?;
+        let result = result.xor(&value.shift_right_logical(&amount)?)?;
+        let result = result.shift_right_arithmetic(&amount)?.shift_left(&amount)?;
+        references[2].write(&result.xor(&value.count_leading_zeros()?)?)
+    })
+    .unwrap();
+    let generated = mix::definition(&input.r#type(), &amount.r#type()).unwrap();
+    let restored = KernelDefinition::from_source(generated.to_source().unwrap()).unwrap();
+    assert_eq!(restored.semantic_key(), generated.semantic_key());
+    check_definition(generated, vec![input, amount], explicit, expected);
 }
 
 #[test]

@@ -28,9 +28,9 @@ use ryft_core::{
     Compare, CompositeCallContext, CompositeVjp, ConvertElementType, CustomRuleDefinition, DataType, Div, Domain,
     DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Gather, GatherDimensionNumbers,
     GatherMode, GatherOptions, Iota, ManualVariationAlignment, Mul, Nvfp4GlobalScaling, ProgramError,
-    RaggedDotDimensionNumbers, Random, RandomState, Reduce, ReductionKind, Rem, Reshape, ScaledDot, ScaledDotOperation,
-    ScatterDimensionNumbers, ScatterMode, ScatterOptions, ScatterReductionKind, Select, SortDirection, StagingContext,
-    Sub, TopK, Transpose, Typed, Value, block_scaled_dot,
+    RaggedDotDimensionNumbers, Random, RandomState, Reduce, ReducePrecision, ReductionKind, Rem, Reshape, ScaledDot,
+    ScaledDotOperation, ScatterDimensionNumbers, ScatterMode, ScatterOptions, ScatterReductionKind, Select,
+    SortDirection, StagingContext, Sub, TopK, Transpose, Typed, Value, block_scaled_dot,
 };
 
 use crate::layers::{ProjectionInputs, ProjectionVjp, scale, static_shape};
@@ -495,6 +495,7 @@ where
         + ManualVariationAlignment<ArrayType>
         + Random
         + Reduce
+        + ReducePrecision
         + Rem
         + Reshape
         + Select
@@ -792,6 +793,7 @@ where
         + ManualVariationAlignment<ArrayType>
         + Random
         + Reduce
+        + ReducePrecision
         + Rem
         + Reshape
         + Select

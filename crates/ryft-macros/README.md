@@ -297,6 +297,33 @@ For example, `finish(definition.interpret(vec![input], 1)?)?` runs the program w
 checks the result. For ordinary calls with XLA tracers, use [projected composites][rules] to specify differentiation or
 batching rules.
 
+### Scheduling a Verified Kernel
+
+To choose a schedule from the input shapes, write a Rust function that takes `&VerifiedKernel<'_>`. For example, the
+following function budgets enough scratch for one copy of the `F32` input to `square_samples`:
+
+```rust
+use std::error::Error;
+
+use ryft::kernels::{KernelSchedule, VerifiedKernel};
+
+fn one_buffer(kernel: &VerifiedKernel<'_>) -> Result<KernelSchedule, Box<dyn Error>> {
+    let samples = kernel.definition().operation().parameters()[0].referent_type();
+    let count = samples.element_count()?.ok_or("expected a static sample count")?;
+    let bytes = count.checked_mul(size_of::<f32>()).ok_or("scratch size overflow")?;
+    Ok(KernelSchedule::new().with_maximum_scratch_bytes(bytes))
+}
+```
+
+On `square_samples`, use `#[kernel(schedule = one_buffer -> Result<KernelSchedule, Box<dyn Error>>)]`. Call
+`let (definition, schedule) = square_samples::scheduled(&samples.r#type())?;` to build the definition, verify it and
+obtain the schedule. For the three samples above, `schedule.maximum_scratch_bytes()` is `Some(12)`. The compiler can
+use less. Calling `square_samples(&samples)` still runs the portable kernel without choosing a schedule.
+
+You can also use `let schedule = one_buffer(&definition.verify()?)?;` with an existing definition. The
+[attribute reference][kernel] explains how to use a backend's own schedule type and when to specialize the launch before
+verification.
+
 ### Reusing a Kernel Definition
 
 If the vectors in a stream all have the same type, you can trace the kernel once and reuse it for every vector.
@@ -356,7 +383,8 @@ requests][overlap] for callback lifetimes and cancellation.
 
 Suppose four devices each hold a quarter of the samples. Declare the local input `samples` first, then add an input with
 `#[input(gather = samples, ranks = 4)]` to read the [combined vector][gather] in rank order. The macro generates only
-the definition module. Pass the type of one part to `definition` to build a `PeerKernel`.
+the definition module. Pass the type of one part to `definition` to build a `PeerKernel`. With `extension = Family`,
+each device uses the selected operation family and the definition has type `PeerKernel<Family>`.
 
 Every device receives the full vector followed by its squares, so the body only needs to store the squares. The backend
 must finish copying each remote shard before a program reads it. Programs that read only local rows can run while the

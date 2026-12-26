@@ -12,11 +12,12 @@ use super::{
 
 /// Elementwise unary capability functions of kernel body values (e.g., `value.exp()`), each paired with the
 /// corresponding value capability in `ryft-core`.
-const UNARY_FUNCTIONS: [(&str, &str); 18] = [
+const UNARY_FUNCTIONS: [(&str, &str); 19] = [
     ("abs", "Abs"),
     ("ceil", "Ceil"),
     ("conjugate", "Conjugate"),
     ("cos", "Cos"),
+    ("count_leading_zeros", "CountLeadingZeros"),
     ("erf", "Erf"),
     ("exp", "Exp"),
     ("exp_m1", "ExpM1"),
@@ -34,7 +35,7 @@ const UNARY_FUNCTIONS: [(&str, &str); 18] = [
 ];
 
 /// Binary capability functions on kernel body values (e.g., `left.maximum(right)`) and the input kinds they accept.
-const BINARY_FUNCTIONS: [(&str, BinaryFunction); 7] = [
+const BINARY_FUNCTIONS: [(&str, BinaryFunction); 11] = [
     ("atan2", BinaryFunction::Array("Atan2")),
     ("complex", BinaryFunction::Array("Complex")),
     ("log_add_exp", BinaryFunction::Array("LogAddExp")),
@@ -42,6 +43,10 @@ const BINARY_FUNCTIONS: [(&str, BinaryFunction); 7] = [
     ("minimum", BinaryFunction::ArrayOrDimension("Minimum")),
     ("pow", BinaryFunction::Pow),
     ("saturating_sub", BinaryFunction::ArrayOrDimension("SaturatingSub")),
+    ("shift_left", BinaryFunction::Array("Shift")),
+    ("shift_right", BinaryFunction::Array("Shift")),
+    ("shift_right_arithmetic", BinaryFunction::Array("Shift")),
+    ("shift_right_logical", BinaryFunction::Array("Shift")),
 ];
 
 /// Reduction capability functions of kernel body values (e.g., `value.max([0])`), each paired with the
@@ -1207,6 +1212,14 @@ mod tests {
             mapped_call(parse_quote!(left.saturating_sub(state))),
             Ok(quote!(<_ as kernels::__private::core::SaturatingSub>::saturating_sub(&(#left), &(#state))?)
                 .to_string()),
+        );
+        assert_eq!(
+            mapped_call(parse_quote!(left.shift_right_logical(state))),
+            Ok(quote!(<_ as kernels::__private::core::Shift>::shift_right_logical(&(#left), &(#state))?).to_string()),
+        );
+        assert_eq!(
+            mapped_call(parse_quote!(left.count_leading_zeros())),
+            Ok(quote!(<_ as kernels::__private::core::CountLeadingZeros>::count_leading_zeros(&(#left))?).to_string()),
         );
 
         // Unsuffixed literal arguments of elementwise capabilities take the type of the receiver.
