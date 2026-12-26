@@ -1,0 +1,560 @@
+//! Block-scaled products of the collective schedule.
+//!
+//! A block-scaled matrix consists of elements and one scale per block of consecutive elements in a row. The native
+//! instruction reads the elements from shared memory and the scales from tensor memory. This module plans where both
+//! parts go and emits the packing and the products. It serves collectives in which all five products are block-scaled
+//! and collectives in which only one projection is.
+//!
+//! During planning, [`ScaledOperands::new`] matches the sources and assigns shared memory offsets. During emission, the
+//! [`collective`](crate::kernels::gpu::lowering::dual::collective) module calls three functions.
+//!
+//!   - [`Lowering::pack_invariant_operands`] packs the invariant inputs once before the loop.
+//!   - [`Lowering::pack_changing_operands`] packs the changing inputs in every iteration.
+//!   - [`Lowering::issue_encoded_products`] copies the scales to tensor memory and issues the products.
+//!
+//! The row warps encode the transformed rows and their scales directly into the tiles that
+//! [`ScaledOperands::transformed`] returns.
+//!
+//! # Division Between Blocks
+//!
+//! Each block packs the elements of only its own half of every matrix, which is 64 rows of a left-hand side input or
+//! half of the output columns of a right-hand side input. The scales differ. A block needs only the scales of its own
+//! 64 rows on the left-hand side, but it needs the scales of both column halves on the right-hand side, because it
+//! computes its rows of the result for all output columns.
+//!
+//! # Shared Memory
+//!
+//! Every [`Tile`] holds the elements that one block supplies, followed by the scales. If all products are block-scaled,
+//! the tiles have the following order. The names are those of the [`dual`](crate::kernels::gpu::lowering::dual) module.
+//!
+//! ```text
+//!   ┌─────┬────────────┬─────┬────────────┬─────┬─────┬─────┬──────┬─────────┐
+//!   │ `A` │ `X` or `R` │ `B` │ `Y` or `S` │ `F` │ `W` │ `Z` │ `Wᵀ` │ padding │
+//!   └─────┴────────────┴─────┴────────────┴─────┴─────┴─────┴──────┴─────────┘
+//! ```
+//!
+//! `R` reuses the buffer of `X` and `S` reuses the buffer of `Y`, because both projections complete before the updates
+//! need their inputs. If only one projection is block-scaled, the layout has only the tiles of that projection and the
+//! padding.
+
+use ryft_core::{ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, Typed, ValueId};
+use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
+use ryft_mlir::DetachedBlock;
+use ryft_mlir::dialects::{arith, nvvm};
+
+use crate::kernels::gpu::Error;
+use crate::kernels::gpu::lowering::dual::{PROJECTION_COLUMNS, REDUCTION_COLUMN, SUM_COLUMNS, TENSOR_COLUMNS};
+use crate::kernels::gpu::lowering::memory::Reduction;
+use crate::kernels::gpu::lowering::pipeline::{MATRIX_ALIGNMENT, Pipeline};
+use crate::kernels::gpu::lowering::scaled::{Input, Tile};
+use crate::kernels::gpu::lowering::tiles::transpose_input;
+use crate::kernels::gpu::lowering::tmem::scale_width;
+use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Reference, append};
+
+/// Sources and shared memory layout of the block-scaled products of one collective.
+///
+/// An instance describes the invariant parameter reads, the changing tile loads and where each block packs them. Both
+/// blocks use the same offsets. All offsets are in bytes and relative to a base that the caller passes to the packing
+/// and issuing functions. The base is the start of the pipeline's shared allocation if all products are block-scaled.
+/// Otherwise, it is the slot that the layout of the dense matrices reserves for the block-scaled projection.
+pub(super) struct ScaledOperands {
+    /// Elements and scales of the invariant inputs, in this order within each pair. The left-hand side inputs of the
+    /// projections come first, followed by the right-hand side input of a block-scaled reduction.
+    inputs: Vec<[Input; 2]>,
+
+    /// Indices in [`Pipeline::loads`] of the elements and scales of the changing right-hand side inputs, in this order
+    /// within each pair. The projections come first, followed by the two sums if they are block-scaled.
+    loads: Vec<[usize; 2]>,
+
+    /// One or two projections, whose results feed the row computation.
+    projections: Vec<Product>,
+
+    /// The two sums followed by the reduction if they are block-scaled. Otherwise, this list is empty.
+    updates: Vec<Product>,
+
+    /// Number of bytes of shared memory that the packed tiles occupy, including trailing alignment.
+    bytes: usize,
+}
+
+impl ScaledOperands {
+    /// Matches the sources of the block-scaled products and assigns their shared memory offsets.
+    ///
+    /// Every input must be contiguous and already encoded along the contracted dimension. A leading singleton dimension
+    /// may select an outer batch without changing the matrix layout. Returns [`None`] if any source does not match,
+    /// which makes the caller decline the whole collective.
+    ///
+    /// # Parameters
+    ///
+    ///   - `kernel`: Kernel that contains the loop.
+    ///   - `id`: Entry loop whose body supplies the products.
+    ///   - `copies`: Planned tile loads of the loop, which must include all changing inputs.
+    ///   - `projections`: Outputs of the block-scaled projections in the loop body.
+    ///   - `updates`: Products of the two sums and the inputs of the reduction, or [`None`] if these are ordinary
+    ///     products.
+    ///   - `channels`: Contracted extent of the projections in elements.
+    ///   - `setup`: One flag per entry instruction. The function clears the flags of the reads that packing replaces.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        id: InstructionId,
+        copies: &Pipeline,
+        projections: &[AtomId],
+        updates: Option<([InstructionId; 2], &[AtomId])>,
+        channels: usize,
+        setup: &mut [bool],
+    ) -> Option<Self> {
+        let entry = kernel.definition().body().entry_region_ref();
+        let instruction = &entry.instructions()[id.index()];
+        let body = entry.with_id(instruction.regions()[1]).ok()?;
+        let array = |value: AtomId| body.atoms()[value.index()].r#type().as_array_type().ok().cloned();
+        let producer = |value| {
+            let op = kernel.definition().body().producer(ValueId::new(body.id(), value)).ok()??;
+            Some(&body.instructions()[op.index()])
+        };
+        let parameter = |value| Input::new(kernel, id, value);
+        let right = |inputs: &[AtomId]| {
+            if array(inputs[0])?.data_type() == DataType::U8 {
+                return Some(inputs[1]);
+            }
+            transpose_input(body, inputs[1])
+        };
+        let load = |value| {
+            let op = producer(value)?;
+            let value = if matches!(
+                op.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reshape(_)))
+            ) {
+                op.inputs()[0]
+            } else {
+                value
+            };
+            let index = copies.loads().iter().position(|load| load.output().atom() == value)?;
+            let load = &copies.loads()[index];
+            let root = instruction.inputs()[load.source()];
+            let parameter = kernel.definition().body().input_ids().iter().position(|&input| input == root)?;
+            let source = kernel.definition().operation().parameters()[parameter].r#type().static_shape()?;
+            let tile = load.tile().static_dimensions()?;
+            if !matches!(tile.as_slice(), [_, _] | [1, _, _]) || source.dimensions().last() != tile.last() {
+                return None;
+            }
+            Some(index)
+        };
+
+        // The changing input of a projection and that of an update share a buffer because their lifetimes are disjoint.
+        // The projection input can be larger for wide contractions and smaller for packed elements, so the buffer has
+        // the size of the larger one.
+        let mut cursor = 0;
+        let mut inputs = Vec::with_capacity(3);
+        let mut loads = Vec::with_capacity(4);
+        let mut products = Vec::with_capacity(projections.len());
+        let mut sources = Vec::with_capacity(3);
+        for &output in projections {
+            let operands = producer(output)?.inputs();
+            let left = array(operands[0])?;
+            let packed = left.data_type() == DataType::U8;
+            let bytes = if packed { channels / 2 } else { channels };
+            let blocks = if packed { channels / 16 } else { channels / 32 };
+            if left.static_dimensions()? != [128, bytes] {
+                return None;
+            }
+
+            inputs.push([parameter(operands[0])?, parameter(operands[2])?]);
+            loads.push([load(right(operands)?)?, load(operands[3])?]);
+            let left = Tile::partition(&mut cursor, 128, bytes, blocks, true);
+            let mut end = cursor;
+            let right = Tile::partition(&mut cursor, 128, bytes, blocks, false);
+            if updates.is_some() {
+                sources.push(Tile::partition(&mut end, 256, 128, 4, false));
+                cursor = cursor.max(end);
+            }
+            products.push(Product { left, right });
+        }
+
+        if let Some((sums, reduction)) = updates {
+            inputs.push([parameter(right(reduction)?)?, parameter(reduction[3])?]);
+            for sum in sums {
+                let operands = body.instructions()[sum.index()].inputs();
+                loads.push([load(right(operands)?)?, load(operands[3])?]);
+            }
+            sources.push(Tile::partition(&mut cursor, 256, 128, 4, false));
+        }
+        for input in inputs.iter().flatten() {
+            setup[input.read()] = false;
+        }
+        let updates = sources
+            .into_iter()
+            .map(|right| Product { left: Tile::partition(&mut cursor, 128, 128, 4, true), right })
+            .collect();
+
+        // The reduction swizzle starts at a full pattern boundary, even when an odd number
+        // of half-kilobyte scale groups precedes its first transfer.
+        let bytes = cursor.next_multiple_of(MATRIX_ALIGNMENT);
+        Some(Self { inputs, loads, projections: products, updates, bytes })
+    }
+
+    /// Returns whether packing reads the loop input at `position` directly from its kernel parameter.
+    pub(super) fn captures(&self, position: usize) -> bool {
+        self.inputs.iter().flatten().any(|input| input.position() == position)
+    }
+
+    /// Returns whether the tile load at index `load` supplies matrix elements or scales.
+    pub(super) fn contains(&self, load: usize) -> bool {
+        self.loads.iter().flatten().any(|&index| index == load)
+    }
+
+    /// Returns the number of bytes reserved for all of the packed tiles. If all products are block-scaled, the
+    /// reduction buffers start at this offset.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Returns the byte offset of the tiles with one value per row, which follow the reduction buffers. This applies
+    /// only if all products are block-scaled.
+    pub(super) fn rows(&self) -> usize {
+        self.bytes + Reduction::COLLECTIVE_SHARED_BYTES
+    }
+
+    /// Returns the destinations of the first transformed matrix, the second one and the transpose of the first. The
+    /// updates must be block-scaled.
+    pub(super) fn transformed(&self) -> [Tile; 3] {
+        [0, 1, 2].map(|i| self.updates[i].left)
+    }
+}
+
+/// Packed tiles of one block-scaled product. Both matrices have the same contracted extent and representation, which is
+/// either `MXFP8` or packed `NVFP4`.
+#[derive(Copy, Clone)]
+struct Product {
+    /// Left-hand side input, of which each block holds the elements and scales of its own 64 rows.
+    left: Tile,
+
+    /// Right-hand side input, whose rows are the output columns of the product. Each block holds the elements of half
+    /// of these rows and the scales of all of them.
+    right: Tile,
+}
+
+impl<'c, 't> Lowering<'c, 't> {
+    /// Packs this block's part of the invariant inputs from global to shared memory. These are the left-hand side
+    /// inputs of the projections and the right-hand side input of a block-scaled reduction.
+    ///
+    /// The first 128 threads of each block must run the emitted operations, and the caller publishes the tiles.
+    /// `shared` is the address in bytes that the offsets in `operands` are relative to. `values` holds the lowered
+    /// values of the entry region, indexed by atom.
+    pub(super) fn pack_invariant_operands(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        operands: &ScaledOperands,
+        shared: KernelValue<'c, 't>,
+        values: &[Option<Lowered<'c, 't>>],
+    ) -> Result<(), Error> {
+        let tiles = operands
+            .projections
+            .iter()
+            .map(|product| product.left)
+            .chain(operands.updates.get(2).map(|product| product.right));
+        for (input, tile) in operands.inputs.iter().zip(tiles) {
+            let sources = input.each_ref().map(|input| values[input.parameter().index()].as_ref().unwrap().reference());
+            self.pack_partition(block, shared, tile, sources)?;
+        }
+        Ok(())
+    }
+
+    /// Packs this block's part of the changing right-hand side inputs of the projections or of the two sums.
+    ///
+    /// The first 128 threads of each block must run the emitted operations, and the caller publishes the tiles. The
+    /// inputs of the sums overwrite those of the projections, so the caller must first wait for both projections.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: MLIR block that receives the operations.
+    ///   - `operands`: Sources and layout of the products.
+    ///   - `shared`: Address in bytes that the offsets in `operands` are relative to.
+    ///   - `copies`: Planned tile loads of the loop.
+    ///   - `captures`: Lowered loop inputs, indexed by their position in the loop state.
+    ///   - `index`: Current iteration, which selects the tiles.
+    ///   - `project`: Whether to pack the inputs of the projections instead of those of the sums.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pack_changing_operands(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        operands: &ScaledOperands,
+        shared: KernelValue<'c, 't>,
+        copies: &Pipeline,
+        captures: &[Option<Lowered<'c, 't>>],
+        index: KernelValue<'c, 't>,
+        project: bool,
+    ) -> Result<(), Error> {
+        let (projections, updates) = operands.loads.split_at(operands.projections.len());
+        let (products, loads) =
+            if project { (&operands.projections[..], projections) } else { (&operands.updates[..2], updates) };
+        let load = |block: &mut DetachedBlock<'c, 't>, i: usize| {
+            self.pipeline_window(block, &copies.loads()[i], |p| captures[p].as_ref().unwrap(), index)
+        };
+        for (product, &[data, scales]) in products.iter().zip(loads) {
+            let data = load(block, data)?;
+            let scales = load(block, scales)?;
+            self.pack_partition(block, shared, product.right, [&data, &scales])?;
+        }
+        Ok(())
+    }
+
+    /// Copies the scales of a group of products to tensor memory, waits for them and issues the products.
+    ///
+    /// The scales of the projections occupy the columns of the previous reduction, which both blocks must have
+    /// released. Once the transformed rows have been published, the three products that consume them can reuse the
+    /// columns of the two projections for their scales. The two updates accumulate into the sums, while the projections
+    /// and the reduction overwrite their destination.
+    ///
+    /// Only the elected thread of the first block may run the emitted operations, after the packed tiles of both blocks
+    /// are complete. The function commits the scale copies but leaves the commit of the products to the caller.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: MLIR block that receives the operations.
+    ///   - `operands`: Sources and layout of the products.
+    ///   - `shared`: Address in bytes that the offsets in `operands` are relative to.
+    ///   - `tensor`: Address of the first column of the tensor memory allocation.
+    ///   - `signal`: Completion barrier for the scale copies.
+    ///   - `phase`: Parity of the phase of `signal` to wait for.
+    ///   - `project`: Whether to issue the projections instead of the two updates and the reduction.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn issue_encoded_products(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        operands: &ScaledOperands,
+        shared: KernelValue<'c, 't>,
+        tensor: KernelValue<'c, 't>,
+        signal: KernelValue<'c, 't>,
+        phase: KernelValue<'c, 't>,
+        project: bool,
+    ) -> Result<(), Error> {
+        let (products, mut column, end) = if project {
+            (&operands.projections[..], REDUCTION_COLUMN, TENSOR_COLUMNS)
+        } else {
+            (&operands.updates[..], PROJECTION_COLUMNS[0], REDUCTION_COLUMN)
+        };
+
+        let mut prepared = Vec::with_capacity(products.len());
+        for product in products {
+            let mut copy = |tile: Tile| {
+                let source = self.add_offset(block, shared, tile.scales())?;
+                let destination = self.add_offset(block, tensor, column)?;
+                column += scale_width(128, tile.blocks());
+                self.copy_collective_scales(block, source, destination, tile)?;
+                Ok::<_, Error>(destination)
+            };
+            let scales = [copy(product.left)?, copy(product.right)?];
+            let data = [
+                self.add_offset(block, shared, product.left.data())?,
+                self.add_offset(block, shared, product.right.data())?,
+            ];
+            prepared.push((data, scales));
+        }
+
+        debug_assert!(column <= end);
+
+        // Only the issuing thread waits for the scales, so the commit signals only the first block. The barrier of the
+        // peer must not advance to a phase that no thread will acquire.
+        self.commit_collective_product(block, signal, 0b01)?;
+        self.await_transfer(block, signal, phase)?;
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
+
+        for (i, (product, (inputs, scales))) in products.iter().zip(prepared).enumerate() {
+            let accumulate = !project && i < SUM_COLUMNS.len();
+            let column = if project {
+                PROJECTION_COLUMNS[i]
+            } else if accumulate {
+                SUM_COLUMNS[i]
+            } else {
+                REDUCTION_COLUMN
+            };
+            let destination = self.add_offset(block, tensor, column)?;
+            self.issue_scaled_collective_product(
+                block,
+                inputs,
+                scales,
+                destination,
+                product.left.bytes(),
+                product.right.rows(),
+                product.left.packed(),
+                accumulate,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Packs this block's half of one matrix into `tile`, along with the scales that the block needs.
+    ///
+    /// The rows of a right-hand side input are the output columns of its product. If the tile has 256 rows and the
+    /// cluster owns only an interval of the output channels, the function first moves both sources to the rows of that
+    /// interval. The two blocks share the scales of the interval, but each supplies only its half of the elements.
+    ///
+    /// `shared` is the address in bytes that the offsets of `tile` are relative to. The last argument holds the global
+    /// windows of the elements and of the scales.
+    fn pack_partition(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        shared: KernelValue<'c, 't>,
+        tile: Tile,
+        [data, scales]: [&Reference<'c, 't>; 2],
+    ) -> Result<(), Error> {
+        let width = self.index(block, tile.rows() / 2)?;
+        let first = append(block, arith::muli(self.cluster_rank.unwrap(), width, self.location)?)?;
+        let destinations =
+            [self.add_offset(block, shared, tile.data())?, self.add_offset(block, shared, tile.scales())?];
+        let offset = |block: &mut DetachedBlock<'c, 't>, source: &Reference<'c, 't>, stride| {
+            let mut source = source.clone();
+            if tile.rows() == 256
+                && let Some(column) = self.first_channel
+            {
+                let stride = self.index(block, stride)?;
+                source.offset = self.row_major_index(block, column, stride, source.offset)?;
+            }
+            Ok::<_, Error>(source)
+        };
+
+        let data = offset(block, data, tile.bytes())?;
+        let scales = offset(block, scales, tile.blocks())?;
+        self.pack_collective_input(
+            block,
+            [&data, &scales],
+            destinations,
+            first,
+            tile.rows(),
+            tile.bytes(),
+            tile.packed(),
+            !tile.column_halves(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{ArrayType, DataType};
+    use ryft_kernels::{KernelCompiler, KernelSchedule};
+    use ryft_macros::kernel;
+    use ryft_mlir::{Context, Operation};
+
+    use crate::kernels::gpu::authoring::tmem_scaled_matmul;
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
+    use crate::kernels::gpu::quantization::mxfp8_quantize;
+    use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Options, Target};
+
+    #[test]
+    fn test_lowering_issue_encoded_products() {
+        /// Selects either the column or the row scales for the transposed projection used in the reduction.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn project<const SWAP: usize>(
+            #[input(data_type = F8E4M3FN, rank = 2)] first: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] second: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] factors: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] rows: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] fixed: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] blocks: &Array,
+            #[inout(data_type = F32, rank = 2)] totals: &mut Array,
+            #[output(data_type = BF16, shape = [128, 512])] x: &mut Array,
+            #[output(data_type = BF16, shape = [128, 512])] y: &mut Array,
+        ) {
+            let a = first.load();
+            let b = second.load();
+            let scale = factors.load();
+            let source = fixed.load();
+            let fixed_scales = blocks.load();
+            let inputs = rows.tiles([128, 512]).pad(0);
+            let input_scales = scales.tiles([128, 16]).pad(1);
+            let tiles = fixed.tiles([512, 128]).pad(0);
+            let groups = blocks.tiles([512, 4]).pad(1);
+            let updates = totals.tiles([128, 512]);
+
+            let mut u = zeros::<f32>([128, 512]);
+            let mut v = zeros::<f32>([128, 512]);
+            let mut i = 0u32;
+
+            #[bound(2)]
+            while i < 2u32 {
+                let rhs = inputs.load([i, 0u32]).transpose([1, 0]);
+                let s = input_scales.load([i, 0u32]);
+                let p = tmem_scaled_matmul(a, rhs, scale, s);
+                let q = tmem_scaled_matmul(b, rhs, scale, s);
+                let (left, lhs) = mxfp8_quantize(p);
+                let (other, other_scales) = mxfp8_quantize(q);
+                let (transposed, columns) = mxfp8_quantize(p.transpose([1, 0]));
+                let right = tiles.load([0u32, 0u32]).transpose([1, 0]);
+                let rhs_scales = groups.load([0u32, 0u32]);
+
+                #[specialize]
+                let reduction_scales = if SWAP == 0 { columns } else { lhs };
+
+                v += tmem_scaled_matmul(other, right, other_scales, rhs_scales);
+                u += tmem_scaled_matmul(left, right, lhs, rhs_scales);
+                let partial = tmem_scaled_matmul(transposed, source.transpose([1, 0]), reduction_scales, fixed_scales);
+                updates.reduce_sum([i, 0u32], partial);
+                i += 1u32;
+            }
+
+            x.store(u as bf16);
+            y.store(v as bf16);
+        }
+
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(448)
+            .unwrap()
+            .with_blocks_per_cluster(2)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let matrix = |rows, columns| ArrayType::new_static(DataType::F8E4M3FN, [rows, columns]);
+        let scales = |rows, columns: usize| ArrayType::new_static(DataType::F8E8M0FNU, [rows, columns / 32]);
+        let context = Context::new();
+        for swap in [false, true] {
+            let definition = if swap { project::definition::<1> } else { project::definition::<0> };
+            let definition = definition(
+                &matrix(128, 512),
+                &matrix(128, 512),
+                &scales(128, 512),
+                &matrix(256, 512),
+                &scales(256, 512),
+                &matrix(512, 128),
+                &scales(512, 128),
+                &ArrayType::new_static(DataType::F32, [256, 512]),
+            )
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule);
+
+            // Using the original scales with transposed codes is valid source arithmetic, but the fused
+            // schedule always encodes each orientation independently and must decline that program.
+            if swap {
+                assert!(module.is_err());
+                continue;
+            }
+
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(report.effective_schedule().producer_warps(), None);
+            let module = module.unwrap();
+            let [launch] = named_operations(&module, "gpu.launch");
+            assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 4);
+
+            // Two 512-byte projections and three 128-byte updates each issue 32 bytes at a time.
+            let issues = operations(&module)
+                .into_iter()
+                .filter(|operation| {
+                    operation.name().as_str() == Ok("llvm.call_intrinsic")
+                        && operation.string_attribute("intrin").unwrap().string().as_str()
+                            == Ok("llvm.nvvm.tcgen05.mma.shared.mxf8f6f4.block_scale.block32")
+                })
+                .count();
+            assert_eq!(issues, 44);
+            assert_serializes(&module);
+        }
+    }
+}
