@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(definition.semantic_key().unwrap(), ordinary.semantic_key().unwrap());
 
         let choice = LoopSchedule::from(choice);
-        let roles = &choice.ordinary_choices().unwrap().rows;
+        let roles = choice.ordinary_choices().unwrap().rows();
         let warps = roles.values().map(|role| role.warps().clone()).collect::<Vec<_>>();
         assert_eq!(warps, [0..2, 0..2, 0..2]);
 

@@ -1049,14 +1049,14 @@ impl ProductRing {
         }
 
         let choices = options.loop_schedule().ordinary_choices().cloned().unwrap_or_default();
-        if choices.rows.keys().any(|row| row.region() == body.id()) {
+        if choices.rows().keys().any(|row| row.region() == body.id()) {
             return Err("the schedule assigns warps inside the loop");
         }
 
         // One thread evaluates everything else for its copies. A block barrier in that code would deadlock, so each
         // value must stay in a register.
         let threads = target.threads_per_block();
-        let scalars = uniform_scalars(body, Some(counter), true, None, &HashMap::new(), threads, &choices.rows);
+        let scalars = uniform_scalars(body, Some(counter), true, None, &HashMap::new(), threads, choices.rows());
         let arrays = body
             .atoms()
             .iter()
@@ -2443,7 +2443,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.current_instruction = Some(commit);
         self.tmem_commit(block, &token)?;
         self.current_instruction = Some(wait);
-        self.tmem_wait(block, &token, plan.choices.barrier_tests)?;
+        self.tmem_wait(block, &token, plan.choices.barrier_tests())?;
         self.current_instruction = parent;
 
         Ok(())

@@ -2539,12 +2539,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 &destination,
                 slot(5 + self.products.issued),
                 self.storage[&slot(4)].memref(),
-                Transport {
-                    instruction: transport,
-                    packed_left,
-                    tile: tile.map(|layout| layout.with_column_offset(start)),
-                    transfers: None,
-                },
+                Transport::new(transport)
+                    .with_packed_left(packed_left)
+                    .with_tile(tile.map(|layout| layout.with_column_offset(start))),
                 direct || product.accumulator.is_some(),
                 scale_inputs.as_ref(),
                 None,

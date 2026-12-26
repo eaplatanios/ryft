@@ -403,6 +403,32 @@ pub(super) struct Transport {
     transfers: Option<[MatrixCopy; 2]>,
 }
 
+impl Transport {
+    /// Packs both inputs into the shared buffers that `instruction` owns.
+    pub(super) fn new(instruction: InstructionId) -> Self {
+        Self { instruction, packed_left: None, tile: None, transfers: None }
+    }
+
+    /// Reuses the packing buffer at `position`, which already holds the left-hand side input. [`None`] packs that
+    /// input into the first buffer.
+    pub(super) fn with_packed_left(mut self, position: Option<usize>) -> Self {
+        self.packed_left = position;
+        self
+    }
+
+    /// Reads the shared copy of the right-hand side input directly through its native layout. [`None`] packs it.
+    pub(super) fn with_tile(mut self, tile: Option<TileLayout>) -> Self {
+        self.tile = tile;
+        self
+    }
+
+    /// Transfers two read-only tiles directly into the packing buffers through their tensor maps.
+    pub(super) fn with_transfers(mut self, transfers: Option<[MatrixCopy; 2]>) -> Self {
+        self.transfers = transfers;
+        self
+    }
+}
+
 /// Returns whether the target supports the pinned NVVM tensor memory instructions, which depends only on its compute
 /// capability. All of these targets also support the `i8` kind of `tcgen05.mma` (PTX ISA 9.4 §9.7.18.10.10.1).
 /// Compute capabilities 10.3 and 10.7 do not, so admitting them would require a separate check for `I8` products.

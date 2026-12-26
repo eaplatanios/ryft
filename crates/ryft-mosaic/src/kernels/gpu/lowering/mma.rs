@@ -459,7 +459,7 @@ impl<'c, 't> Lowering<'c, 't> {
         scales: [Option<&Buffer<'c, 't>>; 2],
     ) -> Result<(), Error> {
         let id = self.current_instruction.unwrap();
-        let order = plan.choices.wgmma.get(&id);
+        let order = plan.choices.wgmma().get(&id);
 
         let scratch = &self.instruction_scratch[&id];
         let scratch = [scratch[0], scratch[1]];

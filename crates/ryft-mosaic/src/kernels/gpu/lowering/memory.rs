@@ -232,7 +232,7 @@ pub(super) enum CopyRole {
 impl Plan {
     /// Returns the threads assigned to an explicit copy or wait, in block order.
     pub(super) fn transfer_threads(&self, id: InstructionId) -> Option<Range<u32>> {
-        let warps = self.choices.rows.get(&id)?.warps();
+        let warps = self.choices.rows().get(&id)?.warps();
         Some(32 * warps.start..32 * warps.end)
     }
 }

@@ -145,11 +145,11 @@ fn report_choices<Extension: KernelExtension>(
     choices: &OrdinaryChoices,
     mut report: KernelCompilerReport,
 ) -> KernelCompilerReport {
-    if choices.copy_warp {
+    if choices.copy_warp() {
         report = report.with_setting("copy_warp", KernelSetting::Applied("last warp".into()));
     }
 
-    for order in choices.wgmma.values() {
+    for order in choices.wgmma().values() {
         let id = order.instruction();
         report = report.with_setting(
             format!("wgmma_order[{},{}]", id.region().index(), id.index()),
@@ -157,7 +157,7 @@ fn report_choices<Extension: KernelExtension>(
         );
     }
 
-    for (&position, role) in &choices.rows {
+    for (&position, role) in choices.rows() {
         let id = role.instruction();
         let instruction = kernel.definition().body().instruction(position).unwrap();
         let transfer = match instruction.operation() {
@@ -188,15 +188,15 @@ fn report_choices<Extension: KernelExtension>(
         );
     }
 
-    if let Some(store) = choices.launch_store {
+    if let Some(store) = choices.launch_store() {
         report = report.with_setting("launch_dependents", KernelSetting::Applied(format!("before {store}")));
     }
 
-    if choices.barrier_tests {
+    if choices.barrier_tests() {
         report = report.with_setting("test_barriers", KernelSetting::Applied("tensor memory".into()));
     }
 
-    if let Some([first, second]) = choices.register_limits {
+    if let Some([first, second]) = choices.register_limits() {
         let initial = first.midpoint(second);
         report = report.with_setting(
             "unverified_register_limits",
@@ -205,4 +205,159 @@ fn report_choices<Extension: KernelExtension>(
     }
 
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
+
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{ArrayType, DataType};
+    use ryft_kernels::{KernelParameterAccess, KernelSchedule};
+
+    use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
+    use crate::kernels::gpu::tests::{copy_definition, projection_definition};
+    use crate::kernels::gpu::{GpuOperation, Mma, Options, Target};
+
+    use super::*;
+
+    /// Plans `kernel` and returns the settings that the plan records in a report without other settings.
+    fn settings<Extension: KernelExtension + Into<GpuOperation>>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: KernelSchedule,
+    ) -> BTreeMap<String, KernelSetting> {
+        let plan = Plan::new(kernel, target, options, &schedule).unwrap();
+        plan.report_schedule(kernel, KernelCompilerReport::new(schedule, schedule)).settings().clone()
+    }
+
+    /// Returns a target with one block of 192 threads, as the single-block product pipeline requires.
+    fn pipeline_target() -> Target {
+        Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_plan_report_schedule() {
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        assert_eq!(
+            settings(&kernel, &target, &Options::default(), KernelSchedule::new()),
+            BTreeMap::from([("loop_schedule".to_string(), KernelSetting::Applied("ordinary".into()))]),
+        );
+    }
+
+    #[test]
+    fn test_plan_report_schedule_product_pipeline() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let automatic = settings(&kernel, &pipeline_target(), &options, schedule);
+        assert_eq!(
+            automatic,
+            BTreeMap::from(
+                [
+                    ("loop_schedule", "product_pipeline"),
+                    ("pipeline_stages", "2"),
+                    (
+                        "product_order",
+                        "4 computation warps, 1 matrix warp, 1 copy warp, 1 × 32 channels, project then update",
+                    ),
+                    ("product_pipeline", "tcgen05"),
+                    (
+                        "product_placement",
+                        "128 tensor columns, sum at 0..32, intermediate slots at [32, 64], invariant input at 96..112, \
+                         copy ring at byte 32, completion bytes [8224..8296]",
+                    ),
+                    ("product_resources", "8296 shared bytes per block, 0 tensor maps"),
+                ]
+                .map(|(name, value)| (name.to_string(), KernelSetting::Applied(value.into()))),
+            ),
+        );
+
+        // Requiring the schedule that the automatic choice selects changes nothing in the report.
+        let required = options.clone().with_loop_schedule(LoopSchedule::ProductPipeline);
+        assert_eq!(settings(&kernel, &pipeline_target(), &required, schedule), automatic);
+
+        let ordinary = options.with_loop_schedule(LoopSchedule::Ordinary);
+        assert_eq!(
+            settings(&kernel, &pipeline_target(), &ordinary, schedule),
+            BTreeMap::from(
+                [
+                    ("copy_ring[1,2]", "2 stages at byte 16464"),
+                    ("copy_ring[1,8]", "2 stages at byte 20560"),
+                    ("loop_schedule", "ordinary"),
+                    ("pipeline_stages", "2"),
+                    (
+                        "shared_placement",
+                        "50256 bytes per block, 16-byte alignment, byte offsets [16464, 20560, 24656, 41040, 41552, \
+                         42064, 0, 16, 16400, 16416, 16432, 16448]",
+                    ),
+                ]
+                .map(|(name, value)| (name.to_string(), KernelSetting::Applied(value.into()))),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_plan_report_schedule_product_fallback() {
+        let definition = projection_definition::<1, 32, 1>(32, 32)
+            .with_parameter_access(0, KernelParameterAccess::ReadWrite)
+            .unwrap();
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let mut settings = settings(&kernel, &pipeline_target(), &options, schedule);
+
+        // The automatic miss names the instruction that caused it and leaves the ordinary schedule applied.
+        let Some(KernelSetting::Ignored(reason)) = settings.remove("product_pipeline") else {
+            panic!("expected an ignored product pipeline")
+        };
+        assert!(reason.starts_with("a read-write parameter can change a staged input at ^1[12] "));
+        assert_eq!(
+            settings,
+            BTreeMap::from(
+                [
+                    ("copy_ring[1,2]", "2 stages at byte 24656"),
+                    ("copy_ring[1,8]", "2 stages at byte 28752"),
+                    ("loop_schedule", "ordinary"),
+                    ("pipeline_stages", "2"),
+                    (
+                        "shared_placement",
+                        "58448 bytes per block, 16-byte alignment, byte offsets [24656, 28752, 32848, 49232, 49744, \
+                         50256, 0, 8192, 8208, 24592, 24608, 24624, 24640]",
+                    ),
+                ]
+                .map(|(name, value)| (name.to_string(), KernelSetting::Applied(value.into()))),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_plan_report_schedule_choices() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let target = pipeline_target().with_threads_per_block(256).unwrap();
+
+        // SAFETY: The test never launches the kernel.
+        let schedule = unsafe { Schedule::ordinary(&work).with_register_limits([32, 64]) }.unwrap();
+        let options = Options::default().with_loop_schedule(schedule);
+        assert_eq!(
+            settings(&kernel, &target, &options, KernelSchedule::new()),
+            BTreeMap::from(
+                [("loop_schedule", "ordinary"), ("unverified_register_limits", "48 per thread, then [32, 64]")]
+                    .map(|(name, value)| (name.to_string(), KernelSetting::Applied(value.into()))),
+            ),
+        );
+    }
 }
