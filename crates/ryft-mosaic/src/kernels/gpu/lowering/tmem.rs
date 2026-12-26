@@ -1,19 +1,150 @@
-//! Tensor memory transport on Blackwell GPUs using native NVVM instructions.
+//! Tensor memory transport on Blackwell GPUs using native NVVM instructions (i.e., `tcgen05` family).
 //!
-//! Warp zero of each CTA allocates and releases tensor memory collectively. One thread of the first CTA issues matrix
-//! products and commits their completion barriers. The four computation warps load their own 128 accumulator rows with
-//! `tcgen05.ld.32x32b` and `wait::ld`. Complete output windows take those rows directly. A shared result requires each
-//! CTA to gather its peer's rows before any thread can consume the full matrix.
+//! Tensor memory is a separate on-chip memory with 128 rows and 512 columns of 32 bits per block. Only matrix
+//! instructions and dedicated loads, stores and copies can access it. This module emits its allocation and release,
+//! matrix products, transfers between tensor memory and registers, copies of block scales, and the completion barriers
+//! and fences that order all of these operations.
 //!
-//! Each CTA needs the left scales for its own 128 rows and the right scales for every output column. The native
-//! `32x128b.warpx4` copy replicates the scales across all four warps within the CTA. They become readable after the
-//! explicit completion wait.
+//! Planning uses this module to check the target and to size the shared buffers and scale storage. Emission uses it for
+//! the explicit [`TmemOperation`](crate::kernels::gpu::tmem::TmemOperation) instructions, for ordinary products that
+//! the compiler places in tensor memory and as the instruction layer below the product pipelines. Explicit operations
+//! and placed products also record their communication in
+//! [`CtaSynchronization`](crate::kernels::gpu::synchronization::CtaSynchronization), which the compiler simulates
+//! before it serializes the kernel.
 //!
-//! Packed shared inputs use atoms of eight 32-byte rows with a 32-byte swizzle and 256-byte base alignment.
+//! # Division of Work
+//!
+//! Warp zero of each block allocates and releases tensor memory collectively. One thread per block group issues matrix
+//! products and commits their completion barriers. The four computation warps move rows between tensor memory and
+//! registers. Explicit operations support three launches:
+//!
+//!   | Step                     | One Block, 128 Threads | One Block, 192 Threads | Two Blocks, 128 Threads Each |
+//!   | ------------------------ | ---------------------- | ---------------------- | ---------------------------- |
+//!   | Allocate and release     | Threads 0 to 31        | Threads 0 to 31        | Threads 0 to 31 of both      |
+//!   | Pack inputs, load, store | Threads 0 to 127       | Threads 0 to 127       | Threads 0 to 127 of both     |
+//!   | Issue and commit         | Thread 0               | Thread 128             | Thread 0 of the first        |
+//!   | Wait for completion      | Thread 0               | Thread 128             | Thread 0 of both             |
+//!
+//! In a cluster, one issue and one commit act on both blocks. The commit signals a completion barrier at the same
+//! shared memory offset in each block, so each block waits on its own copy.
+//!
+//! # Row Ownership
+//!
+//! `tcgen05.ld.32x32b` and the matching store give each warp access to 32 fixed rows of the tensor memory in its block,
+//! one row per thread. A tensor memory address holds the row in its high 16 bits and the column in its low 16 bits, so
+//! each warp adds `32 << 16` times its warp index to reach its rows. Each block owns 128 rows of a product or, for a
+//! 128-row collective product, 64 rows with half the columns in each pair of warps. Only the collective product
+//! pipelines use the second layout. For an accumulator with `N` output columns in the block of cluster rank `r`
+//! (zero in a single block), the warps hold these output rows:
+//!
+//! ```text
+//!  tensor      128 rows per block                    64 rows per block
+//!  memory      (one block, or 256 rows in two)       (128 rows in two blocks)
+//!  rows        columns 0 to N-1                      columns 0 to N/2-1
+//!             ┌──────────────────────────────┐      ┌────────────────────────────┐
+//!   0 to 31   │ warp 0  rows 128r+0  to +31  │      │ warp 0  rows 64r+0  to +31 │ outputs
+//!  32 to 63   │ warp 1  rows 128r+32 to +63  │      │ warp 1  rows 64r+32 to +63 │ 0 to N/2-1
+//!             │                              │      ├────────────────────────────┤
+//!  64 to 95   │ warp 2  rows 128r+64 to +95  │      │ warp 2  rows 64r+0  to +31 │ outputs
+//!  96 to 127  │ warp 3  rows 128r+96 to +127 │      │ warp 3  rows 64r+32 to +63 │ N/2 to N-1
+//!             └──────────────────────────────┘      └────────────────────────────┘
+//! ```
+//!
+//! Complete output windows take the rows of a block directly. A shared result requires each block to gather the rows of
+//! its peer before any thread can consume the full matrix.
+//!
+//! # Matrix Inputs
+//!
+//! One matrix instruction contracts 32 bytes of every row, i.e., 16 elements of `F16` or `BF16`, 32 elements of an
+//! 8-bit type or 64 packed `E2M1` elements. A longer contraction needs several instructions that accumulate into the
+//! same destination. Each block supplies its own rows of the left-hand side input. In a cluster, each block also
+//! supplies half of the columns of the right-hand side input.
+//!
+//! Packed shared inputs use atoms of eight 32-byte rows with a 32-byte swizzle and 256-byte base alignment. Each row
+//! of an atom belongs to one output row (for the left-hand side input) or one output column (for the right-hand side
+//! input), and the contraction varies fastest. The swizzle exchanges the two 16-byte sectors of a row wherever bit 7
+//! of the byte offset is set, i.e., in the last four rows of each atom:
+//!
+//! ```text
+//!   one atom (256 bytes)                   a matrix with K contraction bytes per row
+//!   byte   0 ┌───────────┬───────────┐               K bytes
+//!         32 │ sector 0  │ sector 1  │              ┌────────┬────────┬────────┬───
+//!         64 │ 0 to 15   │ 16 to 31  │   rows 0-7   │ atom 0 │ atom 1 │ atom 2 │ ...
+//!         96 │           │           │              ├────────┼────────┼────────┼───
+//!        128 ├───────────┼───────────┤   rows 8-15  │ atom   │ atom   │ atom   │ ...
+//!        160 │ sector 1  │ sector 0  │              │ K/32   │ K/32+1 │ K/32+2 │
+//!        192 │ 16 to 31  │ 0 to 15   │              └────────┴────────┴────────┴───
+//!        224 │           │           │   instruction g contracts atom column g
+//!            └───────────┴───────────┘
+//! ```
+//!
 //! A right-hand side input already laid out as contiguous 8 by 8 cells can use the original shared tile without
-//! swizzling. A left-hand side input in tensor memory packs two consecutive `F16` or `BF16` elements into each 32-bit
-//! column. Shared memory descriptors follow [PTX ISA 8.8] §9.7.16.4.1–2 and the tensor memory layout follows
-//! §9.7.16.10.2–5. Cross-thread ordering and shared memory proxy fences follow §9.7.16.6.4-5.
+//! swizzling. The product pipelines can also read matrices in place that a TMA copy transferred in swizzled groups of
+//! 64 or 128 bytes per row. A left-hand side input in tensor memory packs two consecutive `F16` or `BF16` elements into
+//! each 32-bit column, so one instruction reads eight columns:
+//!
+//! ```text
+//!   bits        31      16 15       0   31      16 15       0         31      16 15       0
+//!              ┌──────────┬──────────┐ ┌──────────┬──────────┐       ┌──────────┬──────────┐
+//!   any row    │ element 1│ element 0│ │ element 3│ element 2│  ...  │element 15│element 14│
+//!              └──────────┴──────────┘ └──────────┴──────────┘       └──────────┴──────────┘
+//!                     column 0                column 1                      column 7
+//! ```
+//!
+//! # Block Scales
+//!
+//! A block-scaled product reads the scales of both inputs from tensor memory. Each scale covers a block of consecutive
+//! contraction elements in one row of the left-hand side input or one column of the right-hand side input. Each block
+//! of the cluster packs the left-hand side scales of the rows it owns. The right-hand side scales cover all output
+//! columns. When a block owns 64 rows, each warp pair consumes a different half of those columns. Both pairs use the
+//! same tensor memory addresses. The scales become readable after the explicit completion wait. Signed scales keep only
+//! their magnitudes in tensor memory because packing moves their signs into the matrix elements.
+//!
+//! The scales move from shared to tensor memory in tiles of 512 bytes. A tile holds four consecutive scales for each of
+//! 128 rows, where a "row" of the right-hand side scales is an output column. Line `i` of the tile lands in row `i` of
+//! the 32 rows of every warp, so every warp can use all 128 rows. Each cell below holds the four scales of one row:
+//!
+//! ```text
+//!                 bytes 0-3      bytes 4-7      bytes 8-11     bytes 12-15
+//!                ┌──────────────┬──────────────┬──────────────┬──────────────┐
+//!   line  0      │ row  0       │ row 32       │ row 64       │ row  96      │
+//!   line  1      │ row  1       │ row 33       │ row 65       │ row  97      │
+//!    ...         │  ...         │  ...         │  ...         │  ...         │
+//!   line 31      │ row 31       │ row 63       │ row 95       │ row 127      │
+//!                └──────────────┴──────────────┴──────────────┴──────────────┘
+//!   tensor memory   column c       column c+1     column c+2     column c+3
+//! ```
+//!
+//! # Ordering and Fences
+//!
+//! Products and scale copies run asynchronously and complete through a completion barrier (a native `mbarrier`) in
+//! shared memory. Loads and stores between tensor memory and registers complete through `tcgen05.wait`, which covers
+//! only the operations of the calling thread. An explicit product and the load of its result run in this order, where
+//! `fence::before` and `fence::after` stand for `tcgen05.fence::before_thread_sync` and `::after_thread_sync`:
+//!
+//! ```text
+//!   step     threads        emitted operations
+//!   issue    computation    write the packed inputs to shared memory
+//!            thread 0       initialize the completion barrier for one arrival
+//!            all            shared memory proxy fence, block barrier, fence::after
+//!            issuer         one matrix instruction per 32 contraction bytes ──────────┐
+//!   commit   issuer         tcgen05.commit                                            ┆ runs
+//!            ┄┄┄ the kernel can do unrelated work here ┄┄┄                            ┆ async
+//!   wait     waiter         wait for phase 0 of the completion barrier ◀──────────────┘
+//!            waiter         invalidate the completion barrier, fence::before
+//!            all            block barrier, fence::after
+//!   load     computation    tcgen05.ld and wait::ld per 32 columns, then fence::before
+//!            all            block barrier
+//! ```
+//!
+//! In a cluster, a cluster barrier follows each of these block barriers. Matrix instructions and scale copies read
+//! shared memory through the asynchronous proxy, so the threads that wrote an input must fence their writes before the
+//! issue. The tensor memory fences order the asynchronous operations of different threads across a barrier.
+//!
+//! # Native References
+//!
+//! Shared memory descriptors follow [PTX ISA 8.8] §9.7.16.4.1–2 and the tensor memory layout follows §9.7.16.10.2–5.
+//! Cross-thread ordering and shared memory proxy fences follow §9.7.16.6.4-5.
 //!
 //! [PTX ISA 8.8]: https://docs.nvidia.com/cuda/archive/12.9.1/parallel-thread-execution/index.html
 
@@ -21,86 +152,190 @@ use ryft_core::{
     ArrayAddressing, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, InstructionId, ValueId,
 };
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
-use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
+use ryft_mlir::dialects::{arith, gpu, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef, Value};
 
 use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::module::element_type;
-use crate::kernels::gpu::lowering::tiles::TileLayout;
+use crate::kernels::gpu::lowering::pipeline::panel_columns;
+use crate::kernels::gpu::lowering::tiles::{TileLayout, swizzled_descriptor, swizzled_offset};
 use crate::kernels::gpu::lowering::{
     Buffer, KernelValue, Lowered, Lowering, Participants, Reference, Storage, append, shape,
 };
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, SPECIALIZED_THREADS, Target, tensor_issuer};
 
-/// Number of bytes in one native scale tile of 128 rows by four scale blocks.
+/// Number of bytes in one native scale tile, which holds four scale blocks of one byte for each of 128 rows. The module
+/// documentation shows its layout.
 const SCALE_TILE_BYTES: usize = 128 * 4;
 
-/// A scale tile uses an unswizzled 128-byte stride and descriptor version one.
+/// Descriptor fields of a scale tile in shared memory, without its address.
+///
+/// The bits follow [PTX ISA 8.8] §9.7.16.4.1. Bit 46 sets the fixed version field to one. Bits 32 through 45 hold the
+/// stride between groups of eight 16-byte lines, i.e., 128 bytes in units of 16 bytes. Bits 61 through 63 stay zero
+/// because the tile is not swizzled.
+///
+/// [PTX ISA 8.8]: https://docs.nvidia.com/cuda/archive/12.9.1/parallel-thread-execution/index.html
 pub(super) const SCALE_DESCRIPTOR: u64 = (1 << 46) | (8 << 32);
 
-/// A load reads a complete 32-column group before waiting. Only packed inputs can have fewer columns.
+/// Number of 32-bit columns that one load reads into registers before waiting. An accumulator has at least 32 columns
+/// and a power-of-two width, so its loads always read complete groups. Only packed inputs can have fewer columns.
 const LOAD_WIDTH: usize = 32;
 
-/// A store can also write a packed input with just 16 columns.
+/// Number of 32-bit columns that one store writes. This is half of [`LOAD_WIDTH`] because a store can also write a
+/// packed input with just 16 columns, i.e., 32 elements of `F16` or `BF16` per row.
 const STORE_WIDTH: usize = 16;
 
-/// A native tensor memory allocation, kept separate from ordinary memrefs and their address calculations.
+/// Distribution of the scale tiles of one input across the warps and blocks that consume them.
+///
+/// [`Lowering::tmem_copy_scales`] uses the distribution to select the native copy shape, its multicast across warps and
+/// the number of tiles to read from the shared memory of each block. The column stride in tensor memory depends only on
+/// the number of rows in the full scale matrix.
+#[derive(Copy, Clone)]
+pub(super) enum ScaleCopy {
+    /// All four warps read the same scale matrix. Each block supplies every row in tiles of 128 rows, and each native
+    /// copy sends one tile of 512 bytes to all warps.
+    Replicated,
+
+    /// Each block supplies only its own 128 rows, in one tile per group of four scale blocks. The tiles keep the column
+    /// stride of the full matrix in tensor memory, which leaves four of every eight columns unused for 256 rows.
+    Partitioned,
+
+    /// The two warp pairs consume consecutive halves of the right-hand side input. Each native copy reads 1024 bytes.
+    /// The first tile of 128 output columns goes to warps zero and one and the second tile goes to warps two and three,
+    /// at the same tensor memory columns.
+    ColumnHalves,
+}
+
+/// A native tensor memory allocation or a range of its columns, kept separate from ordinary memrefs and their address
+/// calculations.
+///
+/// [`Lowering::tmem_allocate`] creates the value for an explicit allocation or a compiler reservation. Its contents are
+/// undefined until a store, a product without accumulation or a scale copy writes them. [`Lowering::tmem_slice`]
+/// selects a range of columns of the same allocation. [`Lowering::tmem_release`] must receive the complete allocation
+/// after its last reader. The product pipelines work with raw addresses from [`Lowering::tmem_allocate_columns`]
+/// instead of this type.
 #[derive(Clone)]
 pub(super) struct Tmem<'c, 't> {
-    /// Canonical allocation result used by lifetime and synchronization analysis.
+    /// Canonical allocation result used by lifetime and synchronization analysis. Every slice keeps the owner of its
+    /// allocation unless [`Self::with_scale_signs`] replaces it.
     owner: ValueId,
 
-    /// Pointer to the allocation in NVVM address space `6`.
+    /// Pointer to the first column of this view in NVVM address space `6`. The pointer counts columns, not bytes.
     address: KernelValue<'c, 't>,
 
-    /// Offset in 32-bit columns from the allocation used by synchronization checks.
+    /// Offset of this view in 32-bit columns from the start of the allocation. Only synchronization checks use it
+    /// because [`Self::address`] already includes the offset.
     first_column: usize,
 
-    /// Number of columns in this view, each with space for 128 `F32` elements.
+    /// Number of 32-bit columns in this view, each with space for 128 `F32` elements in every participating block.
     columns: usize,
 
-    /// Sign bits of the scales whose magnitudes reside in tensor memory.
+    /// Shared buffer with the signs of the scales whose magnitudes reside in tensor memory. It holds one byte per scale
+    /// in row-major order, and only bit 7 of each byte can be set. The value is `None` for accumulators, matrix inputs
+    /// and unsigned scales.
     scale_signs: Option<Buffer<'c, 't>>,
 }
 
 impl<'c, 't> Tmem<'c, 't> {
-    /// Selects the logical owner and sign storage of a disjoint scale interval.
+    /// Replaces the logical owner and the sign storage of this view. Several scale matrices can occupy disjoint column
+    /// ranges of one compiler reservation, and each range needs its own owner so that the synchronization checks track
+    /// its copies and readers separately.
     pub(super) fn with_scale_signs(mut self, owner: ValueId, signs: Option<Buffer<'c, 't>>) -> Self {
         self.owner = owner;
         self.scale_signs = signs;
         self
     }
 
-    /// Returns the sign bits to fold into the packed elements when the scales carry signs.
+    /// Returns the sign bytes that [`Lowering::tmem_pack`] folds into the packed elements, or `None` if the scales have
+    /// no signs.
     pub(super) fn scale_signs(&self) -> Option<&Buffer<'c, 't>> {
         self.scale_signs.as_ref()
     }
 }
 
-/// One pending multiplication or scale copy and its shared completion barrier.
+/// One pending matrix product or scale copy and its shared completion barrier.
+///
+/// [`Lowering::tmem_mma`] and [`Lowering::tmem_scale_copy`] return a token after issuing the native instructions. The
+/// caller passes it once to [`Lowering::tmem_commit`] and then once to [`Lowering::tmem_wait`]. Until that wait, the
+/// destination and the inputs of the operation stay reserved. The wait invalidates the native barrier, so the next
+/// issue can reuse its shared slot.
 #[derive(Clone)]
 pub(super) struct TmemToken<'c, 't> {
-    /// Canonical completion token result.
+    /// Canonical completion token result that identifies the operation in synchronization events.
     owner: ValueId,
 
-    /// Shared mbarrier initialized for one completion arrival.
+    /// Pointer to the shared `mbarrier` of this block, initialized for one completion arrival at phase zero.
     barrier: KernelValue<'c, 't>,
 }
 
-/// Left-hand side input of a pipelined product.
+/// Location and layout of the left-hand side input of a tensor memory product.
+///
+/// [`Lowering::tmem_issue`] matches on this value to address each group of 32 contraction bytes. The right-hand side
+/// input always resides in shared memory and has its own descriptor.
+#[derive(Copy, Clone)]
 pub(super) enum ProductInput<'c, 't> {
-    /// Column address in tensor memory.
+    /// Pointer to the first column of an input in tensor memory. Each column packs two 16-bit elements per row and each
+    /// block holds 128 rows.
     Tensor(KernelValue<'c, 't>),
 
-    /// Descriptor of an invariant matrix packed in shared memory.
-    Shared(KernelValue<'c, 't>),
+    /// A matrix packed in shared memory with the 32-byte swizzle and the contraction varying fastest.
+    Shared {
+        /// 64-bit descriptor of the tile in the shared memory of each block.
+        descriptor: KernelValue<'c, 't>,
+
+        /// Number of logical output rows contributed by each block, either 128 or 64.
+        rows: usize,
+    },
+
+    /// A matrix read directly from a shared tile with a wider swizzle, without repacking it.
+    Swizzled {
+        /// 64-bit descriptor of the tile in the shared memory of each block.
+        descriptor: KernelValue<'c, 't>,
+
+        /// Number of logical output rows contributed by each block, either 128 or 64.
+        rows: usize,
+
+        /// Whether consecutive elements of the tile belong to consecutive output rows instead of consecutive positions
+        /// along the contraction. The instruction then transposes the input.
+        transpose: bool,
+
+        /// Number of contiguous bytes in one row of a swizzle group, either 64 or 128.
+        swizzle: usize,
+    },
+
+    /// Tensor memory holds a prefix of each row. The shared descriptor starts at the next 32-byte group.
+    Split {
+        /// Pointer to the first tensor memory column.
+        tensor: KernelValue<'c, 't>,
+
+        /// 64-bit descriptor of the trailing contraction elements, packed in shared memory with the 32-byte swizzle.
+        shared: KernelValue<'c, 't>,
+
+        /// Number of packed tensor memory columns per row, a multiple of the eight columns read by one instruction.
+        columns: usize,
+    },
 }
 
-/// Checks the architecture and full participating CTA required by the initial pinned NVVM instruction set.
+/// Returns whether the target supports the pinned NVVM tensor memory instructions, which depends only on its compute
+/// capability.
+pub(super) fn supports_tmem(target: &Target) -> bool {
+    matches!(target.compute_capability(), (10, 0) | (10, 1) | (11, 0))
+}
+
+/// Checks the architecture and the full participating block required by the initial pinned NVVM instruction set.
+///
+/// The four computation warps need 128 threads. A single block can add a matrix warp and a copy warp for a total of 192
+/// threads. For a collective schedule with 448 threads per block, the planner checks its logical products against an
+/// equivalent target with one 128-thread block instead of the launch itself.
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] if the compute capability has no tensor memory instructions or if the launch has a
+/// different number of threads per block.
 pub(super) fn admit(target: &Target) -> Result<(), Error> {
-    if !matches!(target.compute_capability(), (10, 0) | (10, 1) | (11, 0)) {
+    if !supports_tmem(target) {
         return Err(Error::Unsupported {
             operation: "mosaic_gpu.tmem",
             reason: "`tcgen05` requires compute capability 10.0, 10.1, or 11.0 in the pinned compiler".to_owned(),
@@ -119,13 +354,22 @@ pub(super) fn admit(target: &Target) -> Result<(), Error> {
     Ok(())
 }
 
-/// Returns the two flat shared buffers for the verified matrix inputs. Each CTA packs its own rows and columns.
+/// Returns the types of the two flat shared buffers that hold the packed matrix inputs of an explicit product.
+///
+/// Each block packs its own rows and columns. The left-hand side buffer holds the 128 rows of one block. The right-hand
+/// side buffer holds all output columns in a single block and half of them in each block of a cluster. The verifier has
+/// already checked the shapes `[M, K]` and `[K, N]`, where `M` is 128 per block.
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] if the contraction is too long for the stride field of the shared memory descriptor.
 pub(super) fn requirements(inputs: [ArrayType; 2]) -> Result<[ArrayType; 2], Error> {
     let left = shape(&inputs[0])?;
     let right = shape(&inputs[1])?;
 
-    // The descriptor encodes an eight-row stride in 16-byte units. Each ordinary input element occupies two
-    // bytes. Scale allocations already limit the narrower formats to a smaller contraction dimension.
+    // The descriptor encodes an eight-row stride in 16-byte units. Each ordinary input element occupies two bytes, so
+    // the encoded stride equals the contraction extent. Scale allocations already limit the narrower formats to a
+    // smaller contraction dimension.
     if left[1] > MAX_DESCRIPTOR_STRIDE {
         return Err(Error::Unsupported {
             operation: "mosaic_gpu.tmem",
@@ -139,7 +383,15 @@ pub(super) fn requirements(inputs: [ArrayType; 2]) -> Result<[ArrayType; 2], Err
     ])
 }
 
-/// Returns the native column quota for the replicated scale layout, rounded to a legal tensor memory allocation.
+/// Returns the number of tensor memory columns to allocate for a scale matrix with the given logical rows and scales
+/// per row.
+///
+/// The result rounds [`scale_width`] up to a legal native allocation, i.e., a power of two of at least 32 columns. The
+/// partitioned layout uses the same quota as the replicated layout because it keeps the same column stride.
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] if `rows` is not a multiple of 32 in `[32, 256]` or `blocks` is not in `[1, 128]`.
 pub(super) fn scale_columns(rows: usize, blocks: usize) -> Result<usize, Error> {
     if !(32..=256).contains(&rows) || !rows.is_multiple_of(32) || blocks == 0 || blocks > 128 {
         return Err(Error::Unsupported {
@@ -151,18 +403,40 @@ pub(super) fn scale_columns(rows: usize, blocks: usize) -> Result<usize, Error> 
     Ok(scale_width(rows, blocks).max(32).next_power_of_two())
 }
 
-/// Descriptor fields for a matrix with a 32-byte swizzle. The stride spans eight rows in 16-byte units.
+/// Returns the shared memory descriptor fields for a matrix packed with a 32-byte swizzle, without its address.
+///
+/// The bits follow [PTX ISA 8.8] §9.7.16.4.1:
+///
+///   | Bits     | Field                    | Value                                                        |
+///   | -------- | ------------------------ | ------------------------------------------------------------ |
+///   | 0 to 13  | Start address            | Added by [`Lowering::tmem_descriptor_at`], in 16-byte units  |
+///   | 16 to 29 | Leading dimension offset | Zero, because each instruction selects one atom column       |
+///   | 32 to 45 | Stride                   | Eight rows of `row_bytes` bytes, in 16-byte units            |
+///   | 46 to 48 | Version                  | One                                                          |
+///   | 61 to 63 | Swizzle mode             | Six, which selects 32 bytes                                  |
+///
+/// [PTX ISA 8.8]: https://docs.nvidia.com/cuda/archive/12.9.1/parallel-thread-execution/index.html
 pub(super) fn matrix_descriptor(row_bytes: usize) -> u64 {
     ((row_bytes as u64 / 2) << 32) | (1 << 46) | (6 << 61)
 }
 
-/// Number of columns occupied by a scale tile before rounding its enclosing allocation.
+/// Returns the number of tensor memory columns occupied by a scale matrix, before rounding its enclosing allocation.
+///
+/// Every group of four scales per row takes four columns for up to 128 rows and eight columns for up to 256 rows. For
+/// example, 256 rows with 6 scales each occupy 16 columns.
 pub(super) fn scale_width(rows: usize, blocks: usize) -> usize {
     scale_stride(rows) * blocks.div_ceil(4)
 }
 
-/// Returns the flat byte transport for groups of four scales in native `32x128b.warpx4` copy order. Each CTA needs just
-/// one 128-row tile per group of a partitioned scale allocation.
+/// Returns the type of the flat shared buffer that stages a scale matrix in native `32x128b.warpx4` copy order.
+///
+/// The buffer holds one tile of 512 bytes for each started interval of 128 rows and each started group of four scales.
+/// With `partition_rows`, each block needs just one 128-row tile per group because it stages only the rows it owns.
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] if the source is not a rank-2 array of `F8E8M0FNU` or `F8E4M3FN` elements or if its
+/// shape does not satisfy [`scale_columns`].
 pub(super) fn scale_requirements(source: &ArrayType, partition_rows: bool) -> Result<ArrayType, Error> {
     let dimensions = shape(source)?;
     if !matches!(source.data_type(), DataType::F8E8M0FNU | DataType::F8E4M3FN) || dimensions.len() != 2 {
@@ -179,7 +453,19 @@ pub(super) fn scale_requirements(source: &ArrayType, partition_rows: bool) -> Re
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Allocates columns collectively in warp zero and broadcasts the returned address through its shared slot.
+    /// Allocates `columns` tensor memory columns and returns the view that covers all of them.
+    ///
+    /// All threads of the block must call this function because it ends with a block barrier. It records one
+    /// [`SynchronizationEvent::AllocateTensorMemory`] for each of the 32 threads of warp zero, in every block, and then
+    /// delegates to [`Self::tmem_allocate_columns`]. The contents start undefined.
+    ///
+    /// # Parameters
+    ///
+    ///   - `owner`: Value that identifies the allocation in synchronization events.
+    ///   - `columns`: Number of 32-bit columns, a power of two from 32 through 512. Planning has already checked that
+    ///     successive allocations in a block never grow, which the native allocator requires.
+    ///   - `address_slot`: Shared 32-bit scalar through which warp zero broadcasts the address.
+    ///   - `scale_signs`: Shared storage for the scale signs, if the allocation holds signed scales.
     pub(super) fn tmem_allocate(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -197,7 +483,13 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(Tmem { owner, address, first_column: 0, columns, scale_signs })
     }
 
-    /// Publishes one allocation to all warps. Its native 32-bit address counts columns in the low 16 bits.
+    /// Emits `tcgen05.alloc` in warp zero and returns the address of the first column to every thread.
+    ///
+    /// The instruction writes the native address to `address_slot`. A block barrier publishes the slot and every thread
+    /// then loads it. The 32-bit address counts columns in its low 16 bits and rows in its high 16 bits. In a cluster,
+    /// warp zero of both blocks allocates collectively. This function records no allocation event, so pipelines that
+    /// call it directly remain responsible for the lifetime of the columns. Release them with
+    /// [`Self::tmem_release_columns`].
     pub(super) fn tmem_allocate_columns(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -232,7 +524,34 @@ impl<'c, 't> Lowering<'c, 't> {
         )
     }
 
-    /// Packs shared inputs, initializes the completion barrier, and issues native asynchronous matrix products.
+    /// Packs the shared inputs, initializes the completion barrier and issues one asynchronous matrix product.
+    ///
+    /// The computation threads pack each input that is not already in place. The tensor issuer of the first block then
+    /// emits the native instructions through [`Self::tmem_issue`]. This function records
+    /// [`SynchronizationEvent::IssueTensorMemory`] at the issuing thread or, in a cluster,
+    /// [`SynchronizationEvent::IssueTensorMemoryCluster`] at thread zero of the first block. The caller must pass the
+    /// returned token to [`Self::tmem_commit`] and [`Self::tmem_wait`] before it reads the destination or changes the
+    /// inputs.
+    ///
+    /// # Parameters
+    ///
+    ///   - `left`: Left-hand side input, either a reference to pack or an initialized tensor memory input.
+    ///   - `right`: Right-hand side input. Packed `NVFP4` inputs are transposed, so their rows are output columns.
+    ///   - `destination`: Accumulator that receives the product. Its width is the number of output columns.
+    ///   - `owner`: Completion token that identifies the product in synchronization events.
+    ///   - `barrier_slot`: Shared 64-bit scalar that stores the completion barrier.
+    ///   - `transport`: Instruction that owns the shared packing buffers. The first buffer holds the left-hand side
+    ///     input and the last one holds the right-hand side input.
+    ///   - `packed_left`: Position of a packing buffer that already holds the left-hand side input, or `None` to pack
+    ///     that input into the first buffer.
+    ///   - `tile`: Native layout of the right-hand side input if the instruction can read its shared copy directly, or
+    ///     `None` to pack it.
+    ///   - `accumulate`: Whether to add the product to the destination instead of replacing its contents.
+    ///   - `scales`: Left-hand side and right-hand side scales of a block-scaled product.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if an `NVFP4` product has scales without sign storage.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tmem_mma(
         &mut self,
@@ -250,7 +569,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<TmemToken<'c, 't>, Error> {
         let data_type = right.buffer.r#type.data_type();
         let packed = data_type == DataType::U8;
-        let element_bytes = if scales.is_some() { 1 } else { 2 };
+        let element_bytes = data_type.bit_width() / 8;
         let collective = self.cluster_rank.is_some();
         let contraction = tile.map_or(right.shape[usize::from(packed)], TileLayout::contraction);
 
@@ -262,16 +581,18 @@ impl<'c, 't> Lowering<'c, 't> {
             });
         }
 
-        // Partition the left input by row and the right input by column. The packed right input is transposed.
+        // Partition the left-hand side input by row and the right-hand side input by column. The right-hand side input
+        // of a packed `NVFP4` product is transposed, so its output columns are on axis zero.
         let right_axis = usize::from(!packed);
         let left_base = if let Lowered::Tmem(input) = left {
-            input.address
-        } else if let Some(slot) = packed_left {
-            self.tmem_descriptor(block, self.instruction_scratch[&transport][slot], contraction * element_bytes)?
+            ProductInput::Tensor(input.address)
         } else {
-            let buffer = self.instruction_scratch[&transport][0];
-            self.tmem_pack(block, left.reference(), buffer, 0, element_bytes, signs[0])?;
-            self.tmem_descriptor(block, buffer, contraction * element_bytes)?
+            let buffer = self.instruction_scratch[&transport][packed_left.unwrap_or(0)];
+            if packed_left.is_none() {
+                self.tmem_pack(block, left.reference(), buffer, 0, element_bytes, signs[0])?;
+            }
+            let descriptor = self.tmem_descriptor(block, buffer, contraction * element_bytes)?;
+            ProductInput::Shared { descriptor, rows: 128 }
         };
 
         let right_base = if let Some(layout) = tile {
@@ -290,9 +611,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 left_base,
                 right_base,
                 destination.address,
-                matches!(left, Lowered::Tmem(_)),
                 tile,
-                data_type,
+                [data_type; 2],
                 contraction,
                 destination.columns,
                 accumulate,
@@ -300,6 +620,7 @@ impl<'c, 't> Lowering<'c, 't> {
             )
         })?;
 
+        // A tensor memory input packs two elements per column, so its logical columns start at twice the physical ones.
         let left_slice = |rank: Option<usize>| {
             if let Lowered::Tmem(input) = left {
                 let rows = ArraySliceAxis::new(rank.unwrap_or(0) * 128, 128, 1);
@@ -340,7 +661,10 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(TmemToken { owner, barrier })
     }
 
-    /// Packs a second invariant matrix before the pipeline publishes the shared stores and initializes its barriers.
+    /// Packs an invariant left-hand side window of 16-bit elements into `transport` and returns its descriptor.
+    ///
+    /// The computation threads write the packed matrix. A pipeline calls this function before it publishes its shared
+    /// stores and initializes its barriers, so this function emits no barrier of its own.
     pub(super) fn tmem_product_input(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -351,8 +675,216 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_descriptor(block, transport, window.shape[1] * 2)
     }
 
-    /// Issues an unscaled product on the elected lane. The pipeline owns the completion signal and the lifetime of each
-    /// slice. Tensor memory addresses are in columns and the shared tile address is in bytes.
+    /// Describes a 128-row left-hand side input of 16-bit elements that is already packed with the 32-byte swizzle.
+    ///
+    /// `address` is the 32-bit byte address of the matrix in shared memory and `contraction` is its number of elements
+    /// per row. This function only computes a descriptor and does not access the matrix.
+    pub(super) fn tmem_packed_input(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        address: KernelValue<'c, 't>,
+        contraction: usize,
+    ) -> Result<ProductInput<'c, 't>, Error> {
+        let descriptor = self.tmem_descriptor_at(block, address, matrix_descriptor(contraction * 2))?;
+        Ok(ProductInput::Shared { descriptor, rows: 128 })
+    }
+
+    /// Describes a 128-row left-hand side input that a TMA copy left in 128-byte swizzled groups, without repacking it.
+    ///
+    /// The contraction varies fastest and each group holds 64 columns of a 16-bit type. `address` is the 32-bit byte
+    /// address of the tile in shared memory. This function only computes a descriptor and does not access the tile.
+    pub(super) fn tmem_swizzled_input(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        address: KernelValue<'c, 't>,
+        layout: TileLayout,
+    ) -> Result<ProductInput<'c, 't>, Error> {
+        debug_assert!(layout.swizzled() && !layout.contiguous_columns());
+        let descriptor = self.tmem_descriptor_at(block, address, layout.descriptor())?;
+        Ok(ProductInput::Swizzled { descriptor, rows: 128, transpose: false, swizzle: 128 })
+    }
+
+    /// Issues one product in a single block and waits for it to complete.
+    ///
+    /// All threads of the block join the surrounding block barriers. Thread zero issues the product, commits it to
+    /// `barrier` and waits for the parity in `phase`. After the emitted code, every thread of the block can load the
+    /// destination and the block can reuse either input. Each completed product advances the barrier to the opposite
+    /// parity, so the caller must alternate `phase` between calls. This function records no synchronization events.
+    ///
+    /// The independent schedule of the dual products runs different products in the two blocks of a cluster. It clears
+    /// the cluster rank first, so the barriers here join only the calling block.
+    ///
+    /// # Parameters
+    ///
+    ///   - `left`: Left-hand side input of 128 rows.
+    ///   - `right`: Byte address of the right-hand side tile in shared memory.
+    ///   - `destination`: Address of the first accumulator column in tensor memory.
+    ///   - `layout`: Native layout of the right-hand side tile, which also determines the contraction.
+    ///   - `columns`: Number of output columns.
+    ///   - `data_type`: Element type of both inputs.
+    ///   - `accumulate`: Whether to add the product to the destination instead of replacing its contents.
+    ///   - `barrier`: Pointer to the completion barrier, initialized for one arrival.
+    ///   - `phase`: Parity of the barrier phase that this product completes, either zero or one.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tmem_local_product(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        left: ProductInput<'c, 't>,
+        right: KernelValue<'c, 't>,
+        destination: KernelValue<'c, 't>,
+        layout: TileLayout,
+        columns: usize,
+        data_type: DataType,
+        accumulate: bool,
+        barrier: KernelValue<'c, 't>,
+        phase: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        debug_assert!(self.cluster_rank.is_none());
+
+        // Order all writers of shared inputs and readers of recycled tensor memory columns with the issuer. Only this
+        // block participates, even when another block in the cluster runs a different product.
+        self.fence_async_shared(block)?;
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
+        block.append_operation(gpu::barrier(None, self.location)?)?;
+
+        self.with_participants(block, Participants::FirstThread, |lowering, body| {
+            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
+            lowering.tmem_product(body, left, right, destination, layout, columns, [data_type; 2], accumulate)?;
+            lowering.commit_product(body, barrier)?;
+            lowering.await_transfer(body, barrier, phase)?;
+            lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
+        })?;
+
+        block.append_operation(gpu::barrier(None, self.location)?)?;
+        self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
+    }
+
+    /// Retires the completion barrier of [`Self::tmem_local_product`] after the final product, including after a loop
+    /// with zero iterations.
+    ///
+    /// Thread zero emits `mbarrier.inval` and a block barrier then lets the block reuse the shared slot.
+    pub(super) fn tmem_finish_products(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        self.with_participants(block, Participants::FirstThread, |lowering, body| {
+            body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
+            Ok(())
+        })?;
+        block.append_operation(gpu::barrier(None, self.location)?)?;
+        Ok(())
+    }
+
+    /// Returns a copy of a 32-bit shared address that LLVM cannot see through.
+    ///
+    /// LLVM otherwise hoists a pair of 64-bit descriptors per instruction out of the loop, spilling them across
+    /// products. The copy is an inline `mov.b32` marked as having side effects. It keeps just the shared address live
+    /// until the product can issue. The caller builds its descriptors from the returned value.
+    pub(super) fn product_address(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        append(
+            block,
+            llvm::inline_asm(
+                &[value],
+                value.r#type()?,
+                self.mlir_context.string_attribute("mov.b32 $0, $1;").as_ref(),
+                self.mlir_context.string_attribute("=r,r").as_ref(),
+                true,
+                false,
+                None,
+                None,
+                None,
+                self.location,
+            )?,
+        )
+    }
+
+    /// Issues a 128-row collective product on behalf of both blocks of a cluster.
+    ///
+    /// Only the elected thread of the first block may execute the emitted code. Each block supplies 64 rows of the
+    /// left-hand side input and half the columns of the right-hand side input, at the same shared memory offsets. The
+    /// module documentation shows how the result is distributed among the warps. The caller must first wait for both
+    /// inputs in both blocks and commit with [`Self::commit_collective_product`] after all issues. This function
+    /// records no synchronization events.
+    ///
+    /// # Parameters
+    ///
+    ///   - `left`: Byte address of the left-hand side tile in shared memory.
+    ///   - `right`: Byte address of the right-hand side tile in shared memory.
+    ///   - `destination`: Address of the first accumulator column in tensor memory.
+    ///   - `layout`: Swizzled layout of the right-hand side tile, which also determines the contraction.
+    ///   - `columns`: Number of output columns across both warp pairs. Each block uses half as many tensor memory
+    ///     columns.
+    ///   - `data_types`: Element types of the left-hand side and right-hand side inputs, which must have equal widths.
+    ///   - `accumulate`: Whether to add the product to the destination instead of replacing its contents.
+    ///   - `transpose_left`: Whether consecutive elements of the left-hand side tile belong to consecutive output rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn issue_collective_product(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        left: KernelValue<'c, 't>,
+        right: KernelValue<'c, 't>,
+        destination: KernelValue<'c, 't>,
+        layout: TileLayout,
+        columns: usize,
+        data_types: [DataType; 2],
+        accumulate: bool,
+        transpose_left: bool,
+    ) -> Result<(), Error> {
+        debug_assert!(self.cluster_rank.is_some() && layout.swizzled());
+
+        let left = self.product_address(block, left)?;
+        let right = self.product_address(block, right)?;
+
+        // The projections read full transfer groups. Both orientations of the update read 64-column quadrants that the
+        // computation warps published, including the transposed input from the peer block.
+        let rows = if transpose_left { layout.contraction() } else { 64 };
+        let width = if layout.contiguous_columns() { 64 } else { layout.contraction() };
+        let swizzle = panel_columns(data_types[0], width) * (data_types[0].bit_width() / 8);
+        let descriptor = self.tmem_descriptor_at(block, left, swizzled_descriptor(rows, transpose_left, swizzle))?;
+        let input = ProductInput::Swizzled { descriptor, rows: 64, transpose: transpose_left, swizzle };
+        self.tmem_product(block, input, right, destination, layout, columns, data_types, accumulate)
+    }
+
+    /// Commits all earlier cluster operations of the calling thread to a completion barrier.
+    ///
+    /// Emits `tcgen05.commit` with `cta_group::2` and a multicast mask. When the operations finish, the hardware
+    /// arrives once on the barrier at the same shared memory offset in each selected block. Only the thread that issued
+    /// the operations may execute the emitted code.
+    ///
+    /// # Parameters
+    ///
+    ///   - `barrier`: Pointer to the completion barrier in the shared memory of the calling block.
+    ///   - `mask`: Blocks to signal, one bit per cluster rank. `0b11` signals both blocks and `0b01` only the first.
+    pub(super) fn commit_collective_product(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+        mask: u16,
+    ) -> Result<(), Error> {
+        debug_assert!(self.cluster_rank.is_some());
+        let group = self.mlir_context.nvvm_cta_group_kind_attribute(nvvm::CtaGroupKind::Cta2)?;
+        let mask = self.integer(block, 16, mask.into())?;
+        block.append_operation(nvvm::tcgen05_commit(
+            &[barrier, mask],
+            &[],
+            &[("group", group.as_ref())],
+            false,
+            self.location,
+        )?)?;
+        Ok(())
+    }
+
+    /// Issues an unscaled product whose right-hand side input stays in its shared tile.
+    ///
+    /// The caller must already have selected the issuing thread. The pipeline owns the completion signal and the
+    /// lifetime of each slice, so this function emits neither fences nor a commit and records no synchronization
+    /// events. Tensor memory addresses are in columns and the shared tile address is in bytes. `columns` is the number
+    /// of output columns and `data_types` holds the element types of the left-hand side and right-hand side inputs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tmem_product(
         &self,
@@ -362,25 +894,19 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: KernelValue<'c, 't>,
         layout: TileLayout,
         columns: usize,
-        data_type: DataType,
+        data_types: [DataType; 2],
         accumulate: bool,
     ) -> Result<(), Error> {
         let pointer = self.mlir_context.llvm_pointer_type(6)?;
-        let (left, tensor_left) = match left {
-            ProductInput::Tensor(address) => (append(block, llvm::inttoptr(address, pointer, self.location)?)?, true),
-            ProductInput::Shared(descriptor) => (descriptor, false),
-        };
         let destination = append(block, llvm::inttoptr(destination, pointer, self.location)?)?;
-        let address = append(block, arith::extui(right, self.mlir_context.signless_integer_type(64), self.location)?)?;
-        let right = self.mma_descriptor_at(block, address, layout.descriptor())?;
+        let right = self.tmem_descriptor_at(block, right, layout.descriptor())?;
         self.tmem_issue(
             block,
             left,
             right,
             destination,
-            tensor_left,
             Some(layout),
-            data_type,
+            data_types,
             layout.contraction(),
             columns,
             accumulate,
@@ -389,63 +915,117 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Emits one native matrix instruction for each 32-byte group along the contracting axis.
+    ///
+    /// The caller must already have selected the issuing thread, ordered the writers of both inputs before the issue
+    /// and arranged to commit afterward. Every instruction after the first accumulates into the destination, so the
+    /// whole sequence computes one product. The instructions depend on the inputs:
+    ///
+    ///   | Inputs                                    | Intrinsic                                                   |
+    ///   | ----------------------------------------- | ----------------------------------------------------------- |
+    ///   | Unscaled, left-hand side in tensor memory | `llvm.nvvm.tcgen05.mma.tensor`                              |
+    ///   | Unscaled, left-hand side in shared memory | `llvm.nvvm.tcgen05.mma.shared`                              |
+    ///   | Block-scaled with 32 elements per scale   | `llvm.nvvm.tcgen05.mma.shared.mxf8f6f4.block_scale.block32` |
+    ///   | Block-scaled `NVFP4`                      | `llvm.nvvm.tcgen05.mma.shared.mxf4nvf4.block_scale.block16` |
+    ///
+    /// # Parameters
+    ///
+    ///   - `left`: Location of the left-hand side input, which also determines the rows contributed by each block.
+    ///   - `right_base`: 64-bit descriptor of the right-hand side input in shared memory.
+    ///   - `destination`: Pointer to the first accumulator column in tensor memory.
+    ///   - `tile`: Native layout of the right-hand side input, or `None` if it is packed with the 32-byte swizzle.
+    ///   - `data_types`: Element types of the two inputs. `U8` represents two packed `E2M1` elements.
+    ///   - `contraction`: Number of input entries along the contraction, counting a packed pair as one entry.
+    ///   - `columns`: Number of output columns across both warp pairs.
+    ///   - `accumulate`: Whether the first instruction also adds to the destination instead of replacing its contents.
+    ///   - `scales`: Pointers to the first tensor memory columns of the left-hand side and right-hand side scales, for
+    ///     a block-scaled product.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tmem_issue(
         &self,
         block: &mut DetachedBlock<'c, 't>,
-        left_base: KernelValue<'c, 't>,
+        left: ProductInput<'c, 't>,
         right_base: KernelValue<'c, 't>,
         destination: KernelValue<'c, 't>,
-        tensor_left: bool,
         tile: Option<TileLayout>,
-        data_type: DataType,
+        data_types: [DataType; 2],
         contraction: usize,
         columns: usize,
         accumulate: bool,
         scales: Option<[KernelValue<'c, 't>; 2]>,
     ) -> Result<(), Error> {
-        let packed = data_type == DataType::U8;
-        let element_bytes = if scales.is_some() { 1 } else { 2 };
+        debug_assert_eq!(data_types[0].bit_width(), data_types[1].bit_width());
+        let packed = data_types[0] == DataType::U8;
+        let element_bytes = data_types[0].bit_width() / 8;
         let collective = self.cluster_rank.is_some();
-        let rows = if collective { 256 } else { 128 };
+        let (local_rows, transpose_left) = match left {
+            ProductInput::Shared { rows, .. } => (rows, false),
+            ProductInput::Swizzled { rows, transpose, .. } => (rows, transpose),
+            ProductInput::Tensor(_) | ProductInput::Split { .. } => (128, false),
+        };
+        let rows = if collective { local_rows * 2 } else { local_rows };
 
-        // Both instruction descriptors encode N in units of 8 and M in units of 16. Bits 7 and 10 select the two input
-        // formats. In the ordinary form, bit 4 selects `F32` accumulation and bit 16 transposes the right-hand side
-        // input. The scaled form uses bit 23 for `UE8M0` and bits 4 and 29 for the right and left scale indices within
-        // a group of four.
+        // The instruction descriptor follows PTX ISA 8.8 §9.7.16.4.2. All forms encode N in units of 8 from bit 17 and
+        // the input formats from bits 7 and 10. The ordinary form encodes M in units of 16 from bit 24. Scaled forms
+        // encode it in units of 128 from bit 27, which gives the same bits because M is 128 or 256.
+        //
+        // In the ordinary form, bit 4 selects `F32` accumulation and bits 15 and 16 transpose the left-hand side and
+        // right-hand side inputs. A format of one selects `BF16` over `F16` or `F8E5M2` over `F8E4M3FN`. In the scaled
+        // forms, a format of one selects `E2M1` and zero selects `F8E4M3FN`. Bit 23 selects `UE8M0` over `UE4M3`
+        // scales. Bits 4 and 29 hold the right-hand side and left-hand side scale indices within a group of four.
         let formats = if scales.is_some() {
             if packed { (1 << 7) | (1 << 10) } else { 1 << 23 }
         } else {
-            let format = u64::from(data_type == DataType::BF16);
-            let transpose = u64::from(tile.is_some_and(TileLayout::contiguous_columns));
-            (1 << 4) | (format << 7) | (format << 10) | (transpose << 16)
+            let [left, right] = data_types.map(|format| u64::from(matches!(format, DataType::BF16 | DataType::F8E5M2)));
+            let transpose_right = u64::from(tile.is_some_and(TileLayout::contiguous_columns));
+            (1 << 4) | (left << 7) | (right << 10) | (u64::from(transpose_left) << 15) | (transpose_right << 16)
         };
         let descriptor = formats | ((columns as u64 / 8) << 17) | ((rows as u64 / 16) << 24);
 
         for group in 0..contraction / (32 / element_bytes) {
+            // An `MXFP8` instruction consumes one scale per row, so four instructions share a group of four scales. An
+            // `NVFP4` instruction consumes a whole group and always starts at index zero.
             let scale_index = if scales.is_some() && !packed { group as u64 % 4 } else { 0 };
             let descriptor = self.integer(block, 32, descriptor | (scale_index << 4) | (scale_index << 29))?;
 
             // Each issue advances by 32 bytes per row, or eight packed tensor memory columns. A tile of unswizzled
             // cells supplies its own stride along the contracting axis.
-            let offset = tile.map_or(group * 16, |layout| layout.offset(group));
+            let offset = tile.map_or(group * 16, |layout| layout.offset(group, element_bytes));
             let offset = self.integer(block, 64, offset as u64)?;
             let right_input = append(block, arith::addi(right_base, offset, self.location)?)?;
-            let left_input = if tensor_left {
-                self.tmem_offset(block, left_base, group * 8)?
-            } else {
-                let offset = if tile.is_some() { self.integer(block, 64, (group * 16) as u64)? } else { offset };
-                append(block, arith::addi(left_base, offset, self.location)?)?
+
+            // A shared suffix restarts at its own base. The right-hand side input and the accumulator continue across
+            // the split.
+            let (left_input, tensor_left) = match left {
+                ProductInput::Split { shared, columns, .. } if group * 8 >= columns => {
+                    let offset = self.integer(block, 64, ((group - columns / 8) * 16) as u64)?;
+                    (append(block, arith::addi(shared, offset, self.location)?)?, false)
+                }
+                ProductInput::Tensor(tensor) | ProductInput::Split { tensor, .. } => {
+                    (self.tmem_offset(block, tensor, group * 8)?, true)
+                }
+                ProductInput::Shared { descriptor, .. } => {
+                    let offset = if tile.is_some() { self.integer(block, 64, (group * 16) as u64)? } else { offset };
+                    (append(block, arith::addi(descriptor, offset, self.location)?)?, false)
+                }
+                ProductInput::Swizzled { descriptor, rows, transpose, swizzle } => {
+                    let offset = swizzled_offset(rows, transpose, swizzle, element_bytes, group);
+                    let offset = self.integer(block, 64, offset as u64)?;
+                    (append(block, arith::addi(descriptor, offset, self.location)?)?, false)
+                }
             };
             let enabled = self.integer(block, 1, u64::from(accumulate || group != 0))?;
 
             // The pinned Mosaic deserializer cannot reconstruct the NVVM MMA enum attributes. Use the corresponding
-            // LLVM intrinsics with explicit CTA count and discard both operand collectors.
+            // LLVM intrinsics with an explicit number of blocks and discard both operand collectors.
             let mut arguments = vec![destination, left_input, right_input, descriptor, enabled];
             let intrinsic = if let Some(scales) = scales {
                 let scale_group = if packed { group } else { group / 4 };
                 let left_scale = self.tmem_offset(block, scales[0], scale_group * scale_stride(rows))?;
-                let right_scale = self.tmem_offset(block, scales[1], scale_group * scale_stride(columns))?;
+
+                // When a block owns 64 rows, each warp pair holds only the right-hand side scales of its half of the
+                // columns.
+                let local_columns = if collective && local_rows == 64 { columns / 2 } else { columns };
+                let right_scale = self.tmem_offset(block, scales[1], scale_group * scale_stride(local_columns))?;
                 arguments.extend([left_scale, right_scale]);
                 if packed {
                     "llvm.nvvm.tcgen05.mma.shared.mxf4nvf4.block_scale.block16"
@@ -453,8 +1033,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     "llvm.nvvm.tcgen05.mma.shared.mxf8f6f4.block_scale.block32"
                 }
             } else {
-                // The `F16` instruction kind also handles `BF16`, selected by the instruction descriptor.
-                arguments.push(self.integer(block, 32, 0)?);
+                // LLVM kind 2 selects `f8f6f4`. Kind 0 handles both `F16` and `BF16`.
+                let kind = if element_bytes == 1 { 2 } else { 0 };
+                arguments.push(self.integer(block, 32, kind)?);
                 if tensor_left { "llvm.nvvm.tcgen05.mma.tensor" } else { "llvm.nvvm.tcgen05.mma.shared" }
             };
 
@@ -480,8 +1061,25 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Packs groups of four scales, zeroes missing elements and issues `tcgen05.cp.32x128b.warpx4`. Completion remains
-    /// pending until explicit commit and wait.
+    /// Stages a scale matrix in shared memory and issues its asynchronous copy to tensor memory.
+    ///
+    /// The computation threads pack groups of four scales into the tile layout of the module documentation and zero
+    /// the elements that the source does not have. For signed scales, they store the sign bytes in the shared buffer
+    /// of `destination` and only the magnitudes in the tile. The tensor issuer of the first block then issues
+    /// `tcgen05.cp.32x128b.warpx4` for each tile. This function records [`SynchronizationEvent::CopyTensorMemory`] at
+    /// the issuing thread or, in a cluster, [`SynchronizationEvent::CopyTensorMemoryCluster`] at thread zero of the
+    /// first block. The copy remains pending until the caller passes the token to [`Self::tmem_commit`] and
+    /// [`Self::tmem_wait`]. Until then, no product can read the scales and `transport` cannot be reused.
+    ///
+    /// # Parameters
+    ///
+    ///   - `source`: Rank-2 scale matrix with one row per output row or column and one column per scale block.
+    ///   - `destination`: Scale allocation with sign storage if the scales are signed.
+    ///   - `owner`: Completion token that identifies the copy in synchronization events.
+    ///   - `barrier_slot`: Shared 64-bit scalar that stores the completion barrier.
+    ///   - `transport`: Shared buffer for the packed tiles, with the type returned by [`scale_requirements`].
+    ///   - `partition_rows`: Whether each block of a cluster stages only the 128 rows it owns, as for left-hand side
+    ///     scales.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tmem_scale_copy(
         &mut self,
@@ -499,15 +1097,19 @@ impl<'c, 't> Lowering<'c, 't> {
         let block_tiles = blocks.div_ceil(4);
         let local_row_tiles = if partition_rows { 1 } else { rows.div_ceil(128) };
 
-        // Each native word contains four consecutive scales from the same row. A single scale
-        // fills its word by zero extension. Partial groups and strided reads use individual bytes.
+        // Each native word contains four consecutive scales from the same row. A single scale fills its word by zero
+        // extension. Partial groups and strided reads use individual bytes.
         let wide =
             blocks.is_multiple_of(4) && source.strides[1] == 1 && !matches!(source.buffer.storage, Storage::View(_));
         let width = if wide || blocks == 1 { 4 } else { 1 };
         let alignment = self.mlir_context.integer_attribute(self.mlir_context.signless_integer_type(64), 4);
 
-        // Both CTAs read the same tensor memory address in their own allocation. Select the left operand's 128
-        // rows while packing each CTA's shared source. Right scales stay replicated even for 256 output columns.
+        // Both blocks read the same tensor memory address in their own allocation. For left-hand side scales, select
+        // the 128 rows of each block while packing its shared source. Right-hand side scales stay replicated even for
+        // 256 output columns.
+        //
+        // Decode each byte position into its tile, its line of 16 bytes and its position in that line. The position
+        // selects one of four intervals of 32 rows (a "quarter") and one of the four scale blocks in the group.
         self.distributed(block, local_row_tiles * block_tiles * SCALE_TILE_BYTES / width, |lowering, body, index| {
             let tile_bytes = lowering.index(body, SCALE_TILE_BYTES)?;
             let sixteen = lowering.index(body, 16)?;
@@ -643,10 +1245,11 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let barrier = self.tmem_issue_barrier(block, barrier_slot)?;
 
-        // Scale tiles are unswizzled, with descriptor version one and a 128-byte stride in 16-byte units.
+        // Scale tiles are unswizzled, with descriptor version one and a stride of 128 bytes in 16-byte units.
         let descriptor = self.mma_descriptor(block, transport, SCALE_DESCRIPTOR)?;
         self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
-            lowering.tmem_copy_scales(body, descriptor, destination.address, rows, blocks, partition_rows)
+            let layout = if partition_rows { ScaleCopy::Partitioned } else { ScaleCopy::Replicated };
+            lowering.tmem_copy_scales(body, descriptor, destination.address, rows, blocks, layout)
         })?;
 
         // The simulator checks the exact byte count of the logical copy. For an immutable parameter with a runtime
@@ -668,8 +1271,21 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(TmemToken { owner, barrier })
     }
 
-    /// Issues the packed scale tiles from the elected thread. The caller orders their source writes
-    /// and commits the copies before allowing any consumer to use the destination.
+    /// Emits one `tcgen05.cp` for each packed scale tile, or for each pair of tiles with [`ScaleCopy::ColumnHalves`].
+    ///
+    /// The caller must already have selected the issuing thread. The caller also orders the writes of the source tiles
+    /// and commits the copies before allowing any consumer to use the destination. In a cluster, each copy reads the
+    /// shared memory of both blocks and writes the tensor memory of both blocks. This function records no
+    /// synchronization events.
+    ///
+    /// # Parameters
+    ///
+    ///   - `descriptor`: 64-bit descriptor of the first tile, with the fields of [`SCALE_DESCRIPTOR`].
+    ///   - `destination`: Pointer to the first tensor memory column of the scales.
+    ///   - `rows`: Number of rows in the full scale matrix, which determines the column stride between groups.
+    ///     With [`ScaleCopy::ColumnHalves`], this is the number of rows consumed by one warp pair.
+    ///   - `blocks`: Number of scales per row.
+    ///   - `layout`: Distribution of the tiles across warps and blocks.
     pub(super) fn tmem_copy_scales(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -677,20 +1293,30 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: KernelValue<'c, 't>,
         rows: usize,
         blocks: usize,
-        partition_rows: bool,
+        layout: ScaleCopy,
     ) -> Result<(), Error> {
         let block_tiles = blocks.div_ceil(4);
-        let local_row_tiles = if partition_rows { 1 } else { rows.div_ceil(128) };
+        let (local_row_tiles, bytes, shape, multicast) = match layout {
+            ScaleCopy::ColumnHalves => {
+                (1, 2 * SCALE_TILE_BYTES, nvvm::Tcgen05CpShape::Shape64x128b, nvvm::Tcgen05CpMulticast::Warpx20123)
+            }
+            ScaleCopy::Replicated | ScaleCopy::Partitioned => (
+                if matches!(layout, ScaleCopy::Partitioned) { 1 } else { rows.div_ceil(128) },
+                SCALE_TILE_BYTES,
+                nvvm::Tcgen05CpShape::Shape32x128b,
+                nvvm::Tcgen05CpMulticast::Warpx4,
+            ),
+        };
         let group = self.mlir_context.nvvm_cta_group_kind_attribute(self.tmem_group())?;
-        let shape = self.mlir_context.nvvm_tcgen05_cp_shape_attribute(nvvm::Tcgen05CpShape::Shape32x128b)?;
-        let multicast = self.mlir_context.nvvm_tcgen05_cp_multicast_attribute(nvvm::Tcgen05CpMulticast::Warpx4)?;
+        let shape = self.mlir_context.nvvm_tcgen05_cp_shape_attribute(shape)?;
+        let multicast = self.mlir_context.nvvm_tcgen05_cp_multicast_attribute(multicast)?;
 
-        // Keep the allocation's full group stride used by the MMA descriptors. A partitioned copy populates
-        // the first four columns of each group in both CTAs from their respective shared tiles.
+        // Keep the full group stride of the allocation, which the matrix instructions also use. A partitioned copy
+        // populates the first four columns of each group in both blocks from their respective shared tiles. Descriptor
+        // offsets count units of 16 bytes and tensor memory offsets count columns.
         for row_tile in 0..local_row_tiles {
             for block_tile in 0..block_tiles {
-                let offset =
-                    self.integer(block, 64, ((row_tile * block_tiles + block_tile) * (SCALE_TILE_BYTES / 16)) as u64)?;
+                let offset = self.integer(block, 64, ((row_tile * block_tiles + block_tile) * (bytes / 16)) as u64)?;
                 let source = append(block, arith::addi(descriptor, offset, self.location)?)?;
                 let destination =
                     self.tmem_offset(block, destination, scale_stride(rows) * block_tile + 4 * row_tile)?;
@@ -707,28 +1333,24 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Attaches the pending operation to its barrier. Kernel verification requires exactly one commit before wait.
+    /// Attaches the pending operation to its completion barrier. Kernel verification requires exactly one commit before
+    /// the wait.
+    ///
+    /// The tensor issuer of the first block emits `tcgen05.commit`. In a cluster, the commit signals the barriers of
+    /// both blocks. This function records [`SynchronizationEvent::CommitTensorMemory`] at the issuing thread or, in a
+    /// cluster, [`SynchronizationEvent::CommitTensorMemoryCluster`] at thread zero of the first block. The emitted code
+    /// does not wait, so the kernel can do unrelated work before [`Self::tmem_wait`].
     pub(super) fn tmem_commit(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         token: &TmemToken<'c, 't>,
     ) -> Result<(), Error> {
         self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
-            let mut operands = vec![token.barrier];
             if lowering.cluster_rank.is_some() {
-                // Multicast one arrival to each CTA's matching barrier using mask bits 0 and 1.
-                operands.push(lowering.integer(body, 16, 0b11)?);
+                lowering.commit_collective_product(body, token.barrier, 0b11)
+            } else {
+                lowering.commit_product(body, token.barrier)
             }
-
-            body.append_operation(nvvm::tcgen05_commit(
-                &operands,
-                &[],
-                &[("group", lowering.mlir_context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?.as_ref())],
-                false,
-                lowering.location,
-            )?)?;
-
-            Ok(())
         })?;
 
         if self.cluster_rank.is_some() {
@@ -744,7 +1366,12 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Waits for the committed operation before retiring its native barrier and publishing writes to the CTA.
+    /// Waits for the committed operation, retires its completion barrier and publishes the writes to the block.
+    ///
+    /// The tensor issuer of a specialized block, or otherwise thread zero of each block, waits on its local completion
+    /// barrier and invalidates it. All threads then join a block barrier. After the emitted code, every thread can load
+    /// the destination, the inputs can change and the next issue can reuse the barrier storage. This function records
+    /// [`SynchronizationEvent::WaitTensorMemory`] at the waiting thread of every block.
     pub(super) fn tmem_wait(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -753,7 +1380,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let issuer = if self.specialized { Participants::TensorIssuer } else { Participants::FirstThread };
         self.tmem_issue_event(SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
         self.with_participants(block, issuer, |lowering, body| {
-            // Each issue starts at phase zero.
+            // Each issue initializes its completion barrier again, so it always starts at phase zero.
             let phase = lowering.integer(body, 32, 0)?;
             lowering.await_transfer(body, token.barrier, phase)?;
 
@@ -767,7 +1394,18 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)
     }
 
-    /// Loads one tensor memory row per computation thread and publishes this slice before reusing its columns.
+    /// Loads an accumulator into an ordinary `F32` array, one row per computation thread.
+    ///
+    /// The caller must have waited for the last product or store that wrote `source`. A final block barrier publishes
+    /// the output and lets later operations reuse the columns. In a cluster, each block writes only its own 128 rows,
+    /// so a shared output also needs [`Self::cluster_gather_rows`]. This function records one
+    /// [`SynchronizationEvent::LoadTensorMemory`] per computation thread with the row and columns that it reads.
+    ///
+    /// # Parameters
+    ///
+    ///   - `source`: Tensor memory columns to load. Their number must be a multiple of 32.
+    ///   - `output`: Array window with contiguous columns that receives the rows.
+    ///   - `factors`: Scalars or columns of row factors that multiply each row in order before it is stored.
     pub(super) fn tmem_load(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -783,7 +1421,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Records the exact row and column interval read by each computation thread.
+    /// Records the exact row and column interval read by each of the 128 computation threads in every block. Rows count
+    /// from the first block and columns count from the start of the allocation.
     fn record_tmem_load(&mut self, source: &Tmem<'c, 't>) -> Result<(), Error> {
         for rank in 0..self.synchronization.len() {
             for thread in 0..128 {
@@ -806,7 +1445,8 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Transfers one complete row per lane of the four computation warps.
+    /// Emits the body of [`Self::tmem_load`] for one computation thread, which transfers one complete row in groups of
+    /// [`LOAD_WIDTH`] columns.
     fn tmem_load_rows(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -852,7 +1492,16 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
     }
 
-    /// Loads consecutive `F32` values from this warp's rows and waits before using their registers.
+    /// Loads consecutive `F32` values of the calling thread's row and waits until its registers hold them.
+    ///
+    /// All 32 threads of a warp must execute the emitted `tcgen05.ld.32x32b` and `wait::ld` together. The caller orders
+    /// the load after earlier writes by other threads. This function records no synchronization events.
+    ///
+    /// # Parameters
+    ///
+    ///   - `base`: 32-bit address of the first row of this warp, as returned by [`Self::tmem_lane`].
+    ///   - `start`: Number of columns to skip from `base`.
+    ///   - `columns`: Number of values to load, a power of two up to 128.
     pub(super) fn tmem_load_vector(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -872,8 +1521,12 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::bitcast(values, floats, self.location)?)
     }
 
-    /// Stores one row per computation thread, packing two `F16` or `BF16` inputs or one `F32` accumulator per column.
-    /// The caller must publish the stores with a block barrier before another warp can use the allocation.
+    /// Stores an array in tensor memory, one row per computation thread.
+    ///
+    /// Each 32-bit column receives two `F16` or `BF16` elements of a matrix input or one `F32` element of an
+    /// accumulator. Every computation thread waits for its own stores. The caller must still publish them with a block
+    /// barrier before another warp can use the allocation. The barrier inside the next product issue is sufficient.
+    /// This function records [`SynchronizationEvent::StoreTensorMemory`] for every thread.
     pub(super) fn tmem_store(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -888,7 +1541,8 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Writes one complete row per lane before the block publishes the new contents.
+    /// Emits the body of [`Self::tmem_store`] for one computation thread, which writes one complete row in groups of
+    /// [`STORE_WIDTH`] columns before the block publishes the new contents.
     fn tmem_store_rows(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -933,7 +1587,16 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)
     }
 
-    /// Issues a store of packed 32-bit columns. The caller completes all stores before publishing this warp's rows.
+    /// Issues an asynchronous store of packed 32-bit columns to the calling thread's row.
+    ///
+    /// All 32 threads of a warp must execute the emitted `tcgen05.st.32x32b` together. The caller completes all stores
+    /// with [`Self::tmem_complete`] before publishing the rows of this warp.
+    ///
+    /// # Parameters
+    ///
+    ///   - `base`: 32-bit address of the first row of this warp, as returned by [`Self::tmem_lane`].
+    ///   - `start`: Number of columns to skip from `base`.
+    ///   - `values`: Vector of 32-bit words with one word per column.
     pub(super) fn tmem_store_vector(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -953,7 +1616,10 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Seeds the entire sum before the loop, including when its trip count is zero.
+    /// Seeds the entire sum with its initial values before the loop, including when its trip count is zero.
+    ///
+    /// Each computation thread writes its own row. A final block barrier publishes the sum. This function records
+    /// [`SynchronizationEvent::StoreTensorMemory`] for every thread.
     pub(super) fn tmem_initialize_sum(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -966,7 +1632,21 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Applies the row and column factors in order before adding this product to its slice of the resident sum.
+    /// Scales a completed product and adds it to its slice of the resident sum.
+    ///
+    /// Each computation thread loads its row of the product, multiplies it by its row factor and then by the column
+    /// factors, adds the previous sum and stores the result. The two multiplications round separately. The caller must
+    /// have waited for the product. A final block barrier publishes the sum and frees the columns of `source` for the
+    /// next product. This function records the loads of `source` and one [`SynchronizationEvent::StoreTensorMemory`] of
+    /// `sum` for every thread.
+    ///
+    /// # Parameters
+    ///
+    ///   - `source`: Columns that hold the completed product.
+    ///   - `sum`: Complete resident sum.
+    ///   - `start`: First column of the sum that corresponds to column zero of the product.
+    ///   - `row`: One `F32` factor per row.
+    ///   - `column`: One `F32` factor per column of the sum.
     pub(super) fn tmem_update_sum(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1012,7 +1692,11 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Streams the complete sum to the output before releasing its columns.
+    /// Streams the complete sum from tensor memory to the outputs of the epilogue.
+    ///
+    /// Each computation thread loads and stores its own row. The final block barrier orders all of these loads before
+    /// the caller can release the columns. This function records one [`SynchronizationEvent::LoadTensorMemory`] per
+    /// computation thread.
     pub(super) fn tmem_store_sum(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1024,14 +1708,18 @@ impl<'c, 't> Lowering<'c, 't> {
         self.with_participants(block, Participants::Compute, |lowering, body| {
             let lane = lowering.tmem_row_base(body, sum)?;
             lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
-            lowering.store_outputs(body, lane, 0, outputs, &[], values)?;
+            lowering.store_outputs(body, lane, None, outputs, &[], values)?;
             lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
         })?;
         self.barrier(block)
     }
 
-    /// Each warp owns its rows and completes each load with `wait::ld` before overwriting the same columns.
-    /// Record the update as one store and publish all rows together before another warp can reuse the allocation.
+    /// Runs `write` on the computation threads to replace the contents of the sum, then publishes all rows together.
+    ///
+    /// The last argument of `write` is the 32-bit address of the first row of the calling warp. `write` may read the
+    /// sum before it overwrites it because each warp owns its rows and completes each load with `wait::ld` before
+    /// overwriting the same columns. The update therefore counts as one [`SynchronizationEvent::StoreTensorMemory`].
+    /// The stores complete before the final block barrier, so another warp can then reuse the allocation.
     fn tmem_write_sum(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1049,7 +1737,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Completes this thread's outstanding tensor memory loads or stores before accessing their results.
+    /// Emits `tcgen05.wait`, which completes the outstanding tensor memory loads or stores of the calling thread. Other
+    /// threads still need a tensor memory fence and a barrier before they can rely on the result.
     pub(super) fn tmem_complete(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1060,7 +1749,10 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Packs one `F32` value or two rounded `F16` or `BF16` values into each 32-bit column.
+    /// Converts a vector of `F32` values to the 32-bit words of `columns` tensor memory columns.
+    ///
+    /// With `F32`, each word holds one value. With `F16` or `BF16`, this function rounds `2 * columns` values to
+    /// `data_type` and packs two of them into each word, with the earlier element in the low half.
     pub(super) fn tmem_pack_vector(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1080,7 +1772,8 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, vector::bit_cast(vector::BitCastArguments { source, result_type }, self.location)?)
     }
 
-    /// Reads a whole group of 32-bit columns at a proven 16-byte aligned element index in the input allocation.
+    /// Reads `columns` consecutive 32-bit words from global memory, starting at element `index` of the input
+    /// allocation. The caller must have proven that this element is 16-byte aligned.
     pub(super) fn load_global_vector(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1093,7 +1786,8 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, llvm::load(pointer, self.tmem_words(columns)?, Some(16), false, self.location)?)
     }
 
-    /// Writes packed columns at a proven 16-byte aligned element index in the output allocation.
+    /// Writes packed 32-bit words to global memory, starting at element `index` of the output allocation. The caller
+    /// must have proven that this element is 16-byte aligned.
     pub(super) fn store_global_vector(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1107,7 +1801,8 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// One native transfer contains a power of two 32-bit words per lane.
+    /// Returns the vector type of the 32-bit words that one thread moves in a native transfer. The number of columns
+    /// must be a power of two up to 128.
     pub(super) fn tmem_words(&self, columns: usize) -> Result<TypeRef<'c, 't>, Error> {
         debug_assert!(columns.is_power_of_two() && columns <= 128);
         let integer = self.mlir_context.signless_integer_type(32);
@@ -1117,7 +1812,11 @@ impl<'c, 't> Lowering<'c, 't> {
             .as_ref())
     }
 
-    /// Releases the allocation collectively after every thread has completed its tensor memory loads.
+    /// Releases a complete allocation after every thread has completed its tensor memory loads.
+    ///
+    /// The caller must have waited for every product and scale copy that uses the allocation. A block barrier joins the
+    /// last readers before warp zero emits `tcgen05.dealloc`. This function records one
+    /// [`SynchronizationEvent::ReleaseTensorMemory`] for each of the 32 threads of warp zero in every block.
     pub(super) fn tmem_release(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1134,7 +1833,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_deallocate(block, value.address, value.columns)
     }
 
-    /// Waits for the pipeline's final readers before releasing its single allocation.
+    /// Releases the single allocation of a pipeline, which [`Self::tmem_allocate_columns`] created. A block barrier
+    /// waits for the final readers first. This function records no release event.
     pub(super) fn tmem_release_columns(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1146,7 +1846,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_deallocate(block, address, columns)
     }
 
-    /// Publishes warp zero's release before the next allocation.
+    /// Emits `tcgen05.dealloc` in warp zero of each block. The following block barrier orders the release before the
+    /// next allocation.
     fn tmem_deallocate(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1167,7 +1868,9 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Relinquishes the CTA's allocation permit after its final logical grid iteration and all releases.
+    /// Relinquishes the allocation permit of the block after its final logical grid iteration and all releases.
+    ///
+    /// Warp zero emits `tcgen05.relinquish_alloc_permit`. The block cannot allocate tensor memory afterward.
     pub(super) fn tmem_relinquish(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
         self.with_participants(block, Participants::FirstWarp, |lowering, body| {
             body.append_operation(nvvm::tcgen05_relinquish_alloc_permit(
@@ -1182,7 +1885,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Resolves a logical element of a complete matrix or scale tile against its original allocation.
+    /// Returns the element index of a logical row and column of a window in the buffer that the window refers to. The
+    /// result includes the offset and both strides of the window.
     fn tmem_source_index(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1199,7 +1903,21 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::addi(window.offset, index, self.location)?)
     }
 
-    /// Packs one CTA's portion of an input into shared memory, with the contraction dimension varying fastest.
+    /// Packs this block's portion of an input into shared memory, with the contraction dimension varying fastest.
+    ///
+    /// The computation threads divide the elements among themselves and write them in the 32-byte swizzled layout of
+    /// the module documentation. In a cluster, each block packs its half of the major axis. The caller must publish the
+    /// stores with a proxy fence and a block barrier before a product can read them. This function records only the
+    /// reads of a source that an asynchronous copy filled.
+    ///
+    /// # Parameters
+    ///
+    ///   - `window`: Rank-2 source matrix.
+    ///   - `transport`: Shared buffer that receives the packed elements.
+    ///   - `major_axis`: Axis of `window` that corresponds to output rows (for the left-hand side input) or output
+    ///     columns (for the right-hand side input). The other axis is the contraction.
+    ///   - `element_bytes`: Number of bytes per element, either one or two.
+    ///   - `signs`: Scale signs to fold into packed `NVFP4` elements, as one byte per scale.
     pub(super) fn tmem_pack(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1214,14 +1932,15 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let source = &window.buffer;
 
-        // A transposed tile already stores the contracting dimension contiguously. Pack it like the left matrix.
+        // A transposed tile already stores the contracting dimension contiguously. Pack it like the left-hand side
+        // input.
         let contraction_minor = major_axis == 0 || window.strides[1] != 1;
         let contraction = window.shape[1 - major_axis];
         let local_major = window.shape[major_axis] / if self.cluster_rank.is_some() { 2 } else { 1 };
         let local_columns = if contraction_minor { contraction } else { local_major };
 
-        // The swizzle preserves each 16-byte sector. Contiguous `MXFP8` rows can move a whole sector at a time.
-        // An `NVFP4` block shares one sign across half a sector. Whole input windows preserve both alignments.
+        // The swizzle preserves each 16-byte sector. Contiguous `MXFP8` rows can move a whole sector at a time. An
+        // `NVFP4` block shares one sign across half a sector. Whole input windows preserve both alignments.
         let vector_width = if element_bytes == 1 {
             let width = if signs.is_some() { 8 } else { 16 };
             if window.strides[1 - major_axis] == 1 && window.strides[major_axis].is_multiple_of(width) {
@@ -1350,7 +2069,16 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Replicates shared results once both CTAs have published every slice of their 128 contiguous rows.
+    /// Copies the peer block's 128 rows of a shared result so that each block holds the full matrix of 256 rows.
+    ///
+    /// The caller must first publish every slice of the 128 contiguous rows of both blocks with a block barrier and a
+    /// cluster barrier. Each thread reads one row from the shared memory of the peer, and a final barrier publishes the
+    /// copies. This function records one [`SynchronizationEvent::DistributedCopy`] per thread. It does nothing in a
+    /// single block or if the buffer is not in shared memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the buffer does not have 256 rows or the blocks do not have 128 threads each.
     pub(super) fn cluster_gather_rows(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1454,22 +2182,30 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Publishes the packed inputs and returns the barrier that tracks this issue.
+    /// Publishes the packed inputs and returns a pointer to the completion barrier that tracks this issue.
+    ///
+    /// Thread zero of each block initializes the barrier in `slot` for one arrival. Every thread must participate
+    /// because the function ends with a block barrier and a tensor memory fence. The issuer can read all packed inputs
+    /// afterward.
     fn tmem_issue_barrier(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         slot: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        // Initialization fences shared stores into the async proxy before the CTA and cluster rendezvous. A separate
-        // tensor memory fence orders the next asynchronous write after loads by other warps, even when a scale copy
-        // targets columns recycled from a previous accumulator.
+        // Initialization fences shared stores into the asynchronous proxy before the block barrier and the cluster
+        // barrier. A separate tensor memory fence orders the next asynchronous write after loads by other warps, even
+        // when a scale copy targets columns recycled from a previous accumulator.
         let barrier = self.shared_pointer(block, slot)?;
         self.initialize_barrier(block, barrier)?;
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
         Ok(barrier)
     }
 
-    /// Orders asynchronous tensor memory operations across a thread synchronization point.
+    /// Emits `tcgen05.fence`, which orders asynchronous tensor memory operations across a thread synchronization point.
+    ///
+    /// [`nvvm::Tcgen05FenceKind::Before`] goes between earlier tensor memory operations and the barrier that publishes
+    /// them. [`nvvm::Tcgen05FenceKind::After`] goes between a barrier and the tensor memory operations that depend on
+    /// it. The fence does not wait for completion and does not cover ordinary shared memory accesses.
     pub(super) fn tmem_fence(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1485,18 +2221,21 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Selects the single native CTA group used by every tensor memory instruction in this launch.
+    /// Returns the native block group of the tensor memory instructions. The group is `cta_group::2` while the lowering
+    /// cooperates with a peer block and `cta_group::1` otherwise.
     fn tmem_group(&self) -> nvvm::CtaGroupKind {
         if self.cluster_rank.is_some() { nvvm::CtaGroupKind::Cta2 } else { nvvm::CtaGroupKind::Cta1 }
     }
 
-    /// Records an operation performed by the issuing lane of each participating CTA.
+    /// Records an operation of the tensor issuer in each participating block, i.e., thread 128 of a block with 192
+    /// threads and thread zero otherwise.
     fn tmem_issue_event(&mut self, event: SynchronizationEvent) -> Result<(), Error> {
         let thread = tensor_issuer(self.synchronization[0].participants().get());
         self.record_synchronization(None, thread, event)
     }
 
-    /// Encodes the shared memory descriptor for a matrix input with the contraction dimension varying fastest.
+    /// Returns the 64-bit descriptor of a shared buffer that [`Self::tmem_pack`] filled, where each row holds
+    /// `row_bytes` contraction bytes. See [`matrix_descriptor`] for the individual fields.
     fn tmem_descriptor(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1506,7 +2245,21 @@ impl<'c, 't> Lowering<'c, 't> {
         self.mma_descriptor(block, value, matrix_descriptor(row_bytes))
     }
 
-    /// Returns this thread's logical row, its first array element and the tensor memory base shared by its warp.
+    /// Combines the 32-bit shared byte address of a product input with its descriptor fields into a 64-bit descriptor.
+    /// The address must be a multiple of 16 bytes because the descriptor stores it in 16-byte units.
+    pub(super) fn tmem_descriptor_at(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        address: KernelValue<'c, 't>,
+        fields: u64,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let address =
+            append(block, arith::extui(address, self.mlir_context.signless_integer_type(64), self.location)?)?;
+        self.mma_descriptor_at(block, address, fields)
+    }
+
+    /// Returns the logical row of the calling thread, the index of the first element of that row in `array` and the
+    /// 32-bit tensor memory address shared by its warp. In a cluster, the rows of the second block start at 128.
     fn tmem_row(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1527,7 +2280,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((row, row_start, self.tmem_row_base(block, tensor)?))
     }
 
-    /// Returns the first column in the rows owned by this warp.
+    /// Returns the 32-bit address of the first column of `tensor` in the rows owned by the calling warp.
     fn tmem_row_base(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1538,7 +2291,12 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_lane(block, base)
     }
 
-    /// The high 16 bits select a tensor memory lane. Each warp advances by 32 lanes at the same column.
+    /// Returns the 32-bit tensor memory address of the first row owned by the calling warp, at the column of `base`.
+    ///
+    /// Native documentation calls a tensor memory row a lane. The high 16 bits of an address select the row, so each
+    /// warp advances by 32 rows at the same column. Every thread of a warp computes the same address, which the
+    /// collective loads and stores require. Callers that name the result `lane` therefore hold an address and not the
+    /// index of a thread or row.
     pub(super) fn tmem_lane(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1547,13 +2305,26 @@ impl<'c, 't> Lowering<'c, 't> {
         let integer = self.mlir_context.signless_integer_type(32);
         let warp_size = self.index(block, 32)?;
         let warp = append(block, arith::divui(self.thread, warp_size, self.location)?)?;
+
+        // A dedicated computation group can start after the first four warps. Its threads still address the same four
+        // intervals of 32 rows in tensor memory.
+        let warp = if self.synchronization[0].participants().get() > SPECIALIZED_THREADS {
+            let warps = self.index(block, 4)?;
+            append(block, arith::remui(warp, warps, self.location)?)?
+        } else {
+            warp
+        };
+
         let warp = append(block, arith::index_castui(warp, integer, self.location)?)?;
         let row_stride = self.integer(block, 32, 32 << 16)?;
         let warp_offset = append(block, arith::muli(warp, row_stride, self.location)?)?;
         append(block, arith::addi(base, warp_offset, self.location)?)
     }
 
-    /// Selects consecutive columns while retaining the allocation identity for synchronization and release.
+    /// Selects `columns` consecutive columns that begin `start` columns into the given view.
+    ///
+    /// The result keeps the owner and the sign storage of the allocation, so synchronization checks attribute its
+    /// accesses to the same allocation.
     pub(super) fn tmem_slice(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1566,7 +2337,8 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(Tmem { address, first_column: allocation.first_column + start, columns, ..allocation.clone() })
     }
 
-    /// Adds a native tensor memory column offset without applying ordinary pointer element arithmetic.
+    /// Advances a tensor memory pointer by a number of columns, without applying ordinary pointer element arithmetic.
+    /// Native addresses count columns, whereas pointer arithmetic would scale the offset by the element size.
     fn tmem_offset(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1578,8 +2350,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.tmem_address(block, address, columns)
     }
 
-    /// Converts a 32-bit tensor memory base plus a column offset to an NVVM tensor memory pointer.
-    fn tmem_address(
+    /// Converts a 32-bit tensor memory address plus a column offset to an NVVM pointer in address space `6`.
+    pub(super) fn tmem_address(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         address: KernelValue<'c, 't>,
@@ -1591,13 +2363,18 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// Returns the number of tensor memory columns between groups of four scale blocks.
+/// Returns the number of tensor memory columns between consecutive groups of four scale blocks. A group occupies four
+/// columns for each started interval of 128 rows.
 fn scale_stride(rows: usize) -> usize {
     4 * rows.div_ceil(128)
 }
 
-/// Reserves the physical source of an MMA for one CTA. Only complete windows into immutable global parameters can
-/// have a runtime origin. Reserving the contiguous root covers every such origin without enumerating grid points.
+/// Returns the buffer owner and the static selection that a product reads from a matrix input, for synchronization
+/// events.
+///
+/// With `rank`, the selection covers only the half of `major_axis` that the block with that cluster rank supplies.
+/// Without it, the selection covers the whole window. Only complete windows into immutable global parameters can have a
+/// runtime origin. Reserving the contiguous root covers every such origin without enumerating grid points.
 fn operand_slice(
     window: &Reference<'_, '_>,
     major_axis: usize,
@@ -1634,6 +2411,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use ryft_core::DataType::{BF16, F8E4M3FN, F8E5M2};
     use ryft_core::{
         Add, AddOperation, Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayOperation, AtomId, Compare,
         Context as CoreContext, MulOperation, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, RegionId,
@@ -2297,6 +3075,89 @@ mod tests {
             Plan::new(&mixed, &target, &options, &schedule),
             Err(Error::SharedMemory { required: 51_264, maximum: 49_152 }),
         ));
+    }
+
+    #[test]
+    fn test_lowering_issue_collective_product() {
+        let context = Context::new();
+        let source = ValueId::new(RegionId::new(0), AtomId::new(0));
+        for (data_types, columns, [transpose, contiguous], descriptor, kind, offsets) in [
+            ([BF16; 2], 128, [false, false], 0x0820_0490, 0, [1542, 1542]),
+            ([BF16; 2], 256, [false, true], 0x0841_0490, 0, [518, 896]),
+            ([BF16; 2], 256, [true, true], 0x0841_8490, 0, [896, 896]),
+            ([F8E4M3FN; 2], 128, [false, false], 0x0820_0010, 2, [1542, 1542]),
+            ([F8E4M3FN; 2], 256, [false, true], 0x0841_0010, 2, [258, 768]),
+            ([F8E4M3FN; 2], 256, [true, true], 0x0841_8010, 2, [384, 768]),
+            ([F8E5M2, F8E4M3FN], 128, [false, false], 0x0820_0090, 2, [1542, 1542]),
+            ([F8E4M3FN, F8E5M2], 128, [false, true], 0x0821_0410, 2, [258, 384]),
+            ([F8E4M3FN, F8E5M2], 128, [true, true], 0x0821_8410, 2, [384, 384]),
+        ] {
+            let mut block = context.block(&[(context.index_type().as_ref(), context.unknown_location())]);
+            let thread = block.argument(0).unwrap().as_ref();
+            let mut lowering = lowering(&context, thread, thread);
+            lowering.cluster_rank = Some(thread);
+            let base = lowering.integer(&mut block, 32, 0).unwrap();
+            let bytes = data_types[0].bit_width() / 8;
+            let (rows, width) = if contiguous { (128, columns / 2) } else { (64, 512 / bytes) };
+            let layout = TileLayout::swizzled_matrix(source, rows, width, contiguous, data_types[1]);
+            lowering
+                .issue_collective_product(&mut block, base, base, base, layout, columns, data_types, false, transpose)
+                .unwrap();
+
+            // The final issue crosses a swizzle group on each non-transposed tile. Each transposed
+            // tile advances by whole rows at its own physical stride.
+            let issues = block
+                .operations()
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|operation| operation.name().as_str() == Ok("llvm.call_intrinsic"))
+                .collect::<Vec<_>>();
+            assert_eq!(issues.len(), layout.contraction() * bytes / 32);
+            let issue = issues.last().unwrap();
+            assert_eq!(integer_constant(issue.operand_value(3).unwrap()), descriptor);
+            assert_eq!(integer_constant(issue.operand_value(5).unwrap()), kind);
+            assert_eq!(integer_constant(issue.operand_value(6).unwrap()), 2);
+            let addresses = [1, 2].map(|index| producer(issue.operand_value(index).unwrap()));
+            assert_eq!(addresses.map(|address| integer_constant(address.operand_value(1).unwrap())), offsets);
+
+            // The exchanged tile has a 64-byte swizzle. Only the narrower right tile uses the same layout.
+            if bytes == 1 && transpose {
+                let fields = addresses.map(|address| producer(address.operand_value(0).unwrap()));
+                let fields = fields.map(|field| integer_constant(field.operand_value(1).unwrap()) as u64);
+                let exchanged = 0x8000_4020_0200_0000;
+                let transposed = if columns == 128 { exchanged } else { 0x4000_4040_0400_0000 };
+                assert_eq!(fields, [exchanged, transposed]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_lowering_tmem_product_swizzled_input() {
+        let context = Context::new();
+        let mut block = context.block(&[(context.index_type().as_ref(), context.unknown_location())]);
+        let thread = block.argument(0).unwrap().as_ref();
+        let lowering = lowering(&context, thread, thread);
+        let source = ValueId::new(RegionId::new(0), AtomId::new(0));
+        let address = lowering.integer(&mut block, 32, 0).unwrap();
+        let left = TileLayout::swizzled_matrix(source, 128, 128, false, DataType::BF16);
+        let right = TileLayout::swizzled_matrix(source, 128, 128, true, DataType::BF16);
+        let input = lowering.tmem_swizzled_input(&mut block, address, left).unwrap();
+        lowering
+            .tmem_product(&mut block, input, address, address, right, 128, [DataType::BF16; 2], false)
+            .unwrap();
+
+        // The same tile advances by columns on the left and by rows on the right. After four issues the left
+        // input crosses into the next group of 64 columns, 16 KiB from the start of the tile.
+        let mut offsets = Vec::new();
+        for operation in block.operations().unwrap().map(Result::unwrap) {
+            if operation.name().as_str() == Ok("llvm.call_intrinsic") {
+                offsets.push([1, 2].map(|index| {
+                    let address = producer(operation.operand_value(index).unwrap());
+                    integer_constant(address.operand_value(1).unwrap())
+                }));
+            }
+        }
+        assert_eq!(offsets, [[0, 0], [2, 128], [4, 256], [6, 384], [1024, 512], [1026, 640], [1028, 768], [1030, 896]]);
     }
 
     #[test]
