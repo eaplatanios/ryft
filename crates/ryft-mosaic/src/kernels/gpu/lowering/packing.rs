@@ -112,7 +112,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let words = append(block, vector::bit_cast(arguments, self.location)?)?;
         for offset in (0..width).step_by(32) {
             let column = self.index(block, offset)?;
-            let index = self.mma_swizzled_index(block, self.thread, column, width, 1)?;
+            let index = self.swizzled_index(block, self.thread, column, width, 1, 32)?;
             self.store_scaled_sectors(block, destination, index, words, offset / 4, None)?;
         }
 
@@ -203,7 +203,7 @@ impl<'c, 't> Lowering<'c, 't> {
         packed: bool,
     ) -> Result<(), Error> {
         let location = self.location;
-        let (threads, lane) = match data {
+        let (threads, thread) = match data {
             Source::Global(_) => (128, self.thread),
             Source::Shared(_) => {
                 let warp = self.index(block, 32)?;
@@ -233,11 +233,11 @@ impl<'c, 't> Lowering<'c, 't> {
 
             for start in (0..count).step_by(threads) {
                 let start = self.index(block, start)?;
-                let chunk = append(block, arith::addi(start, lane, location)?)?;
+                let chunk = append(block, arith::addi(start, thread, location)?)?;
                 let row = append(block, arith::divui(chunk, chunks, location)?)?;
                 let group = append(block, arith::remui(chunk, chunks, location)?)?;
                 let column = append(block, arith::muli(group, bytes, location)?)?;
-                let index = self.mma_swizzled_index(block, row, column, contraction_bytes, 1)?;
+                let index = self.swizzled_index(block, row, column, contraction_bytes, 1, 32)?;
                 let chunk = match first {
                     Some(base) => append(block, arith::addi(base, chunk, location)?)?,
                     None => chunk,
@@ -283,7 +283,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let first = if packed { rows } else { 0 };
         for start in (first..rows.next_multiple_of(128)).step_by(threads) {
             let base = self.index(block, start)?;
-            let row = append(block, arith::addi(base, lane, location)?)?;
+            let row = append(block, arith::addi(base, thread, location)?)?;
             let copy = |block: &mut DetachedBlock<'c, 't>, row| -> Result<(), Error> {
                 for column in (0..blocks).step_by(4) {
                     let group = self.index(block, column / 4)?;
@@ -373,7 +373,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `destination`: Shared byte address of the packed matrix, which must be the same in both blocks for a remote
     ///     store.
-    ///   - `index`: Swizzled byte offset of the first sector, from [`Self::mma_swizzled_index`].
+    ///   - `index`: Swizzled byte offset of the first sector, from [`Self::swizzled_index`].
     ///   - `words`: Vector of 32-bit words that contains the chunk.
     ///   - `first`: Position in `words` of the first of the chunk's eight words.
     ///   - `rank`: Cluster rank of the destination block, or `None` for the local block.
@@ -435,10 +435,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 (self.row_major_index(block, group, two, half)?, height)
             }
         };
-        let lane = append(block, arith::remui(row, warp, location)?)?;
+        let line = append(block, arith::remui(row, warp, location)?)?;
         let within = append(block, arith::remui(row, height, location)?)?;
         let quarter = append(block, arith::divui(within, warp, location)?)?;
-        let local = self.row_major_index(block, lane, four, quarter)?;
+        let local = self.row_major_index(block, line, four, quarter)?;
         let index = self.row_major_index(block, tile, rows, local)?;
         let offset = append(block, arith::muli(index, four, location)?)?;
         let pointer = self.packing_pointer(block, Source::Shared(destination), offset)?;
@@ -462,7 +462,7 @@ mod tests {
 
     use super::*;
 
-    /// Fold the addresses for thread 36. It owns row 36 during computation and lane 4 during warp packing.
+    /// Folds the addresses for thread 36, which owns row 36 during computation and packs as thread 4 of its warp.
     fn packing_module<'c, 't>(
         context: &'c Context<'t>,
         pack: impl FnOnce(&Lowering<'c, 't>, &mut DetachedBlock<'c, 't>),
@@ -589,8 +589,8 @@ mod tests {
             })
         };
 
-        // Thread 36 reads rows 73 and 105. Both operands pack the data at local rows 9 and 41.
-        // Only the right operand needs the peer's scales, with one tile per column half.
+        // Thread 36 reads rows 73 and 105. Both inputs pack the data at local rows 9 and 41. Only the right input needs
+        // the peer's scales, with one tile per column half.
         let left = pack(true);
         let stores = named_operations(&left, "llvm.store");
         assert_eq!(stores.map(store_address), [8192 + 144, 1056, 1072, 8192 + 148, 5152, 5168]);

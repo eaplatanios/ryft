@@ -13,8 +13,8 @@
 //! # Shared Allocations
 //!
 //! [`Placement::reserve`] sizes the allocations and [`Lowering::allocate_products`] creates them before the first
-//! source instruction. They stay allocated across all grid iterations. Every width is a power of two of at least 32
-//! columns.
+//! source instruction. They stay allocated across all grid iterations, including those of any other programs that run
+//! in the same block. Every width is a power of two of at least 32 columns.
 //!
 //!   | Index in [`Placement::columns`] | Contents                                                                   |
 //!   | ------------------------------- | -------------------------------------------------------------------------- |
@@ -118,7 +118,7 @@
 //! The native allocator requires widths that never increase within a block, even after a release. The shared
 //! allocations come before any explicit allocation, so each one must be at least as wide as the widest explicit
 //! allocation ([`Placement::minimum`]). [`Lowering::allocate_products`] creates the widest one first for the same
-//! reason.
+//! reason. A block that runs several programs allocates once around all of them.
 //!
 //! [`Lowering::product`] waits for each issue and copies any result that is not resident out of tensor memory before
 //! the next issue can overwrite the leading columns. Products and scale copies are therefore never outstanding
@@ -142,7 +142,7 @@ use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::pipeline::swizzle_columns;
 use crate::kernels::gpu::lowering::scaled::ScaleLayout;
-use crate::kernels::gpu::lowering::tmem::Tmem;
+use crate::kernels::gpu::lowering::tmem::{Tmem, Transport};
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only};
 use crate::kernels::gpu::lowering::{
     Buffer, IndependentArray, KernelValue, Lowered, Lowering, MatrixPlan, Plan, Reference, ScalarView, Storage, append,
@@ -150,6 +150,7 @@ use crate::kernels::gpu::lowering::{
 };
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::quantization::QuantizationOperation;
+use crate::kernels::gpu::scheduling::pipeline::{PipelineLayout, PipelineOrder};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Mma, Options, Target};
 
@@ -311,8 +312,8 @@ impl ScaledSum {
             // Both factors must be materialized here. A borrowed or deferred expression could read a different view of
             // the storage when the product is split across several issues.
             for (factor, shape) in factors.into_iter().flatten().zip([[128, 1], [1, width]]) {
-                let ty = body.atoms()[factor.index()].r#type();
-                if ty.as_array_type().ok()? != &ArrayType::new_static(DataType::F32, shape)
+                let factor_type = body.atoms()[factor.index()].r#type();
+                if factor_type.as_array_type().ok()? != &ArrayType::new_static(DataType::F32, shape)
                     || !body.instructions()[..index].iter().any(|op| op.outputs().contains(&factor))
                 {
                     return None;
@@ -457,22 +458,11 @@ struct Accumulator {
     scale: Option<AtomId>,
 }
 
-// TODO(eaplatanios): Shouldn't all the fields of this type be private as per our conventions and provide accessor functions?
 /// Up to two projections and a dependent update that share one tensor memory allocation in a product pipeline.
 ///
-/// The sum starts at column zero, followed by two alternating slots and either a packed invariant input or block
-/// scales. Without a projection, the rows come from staged inputs. Without an update, the loop stores tiles or carries
-/// row values. The module documentation illustrates two layouts.
-///
-/// [`MatrixPlan::pair`] builds one instance per loop. The product pipeline can then halve the sum with
-/// [`Pair::partition`] until its shared memory also fits, and reads the column functions below during emission.
-///
-///   | Columns                                              | Contents                                              |
-///   | ---------------------------------------------------- | ----------------------------------------------------- |
-///   | `0..channels()`                                      | Running sum, if the loop has an update                |
-///   | `intermediate(0)..intermediate(1)`                   | Projections and update input of the even iterations   |
-///   | `intermediate(1)..invariant()`                       | Projections and update input of the odd iterations    |
-///   | `invariant()..invariant() + invariant_columns()`     | Packed input of the first projection, or block scales |
+/// [`MatrixPlan::pair`] identifies the products, their invariant inputs and the carry of one verified loop.
+/// [`PipelineLayout`] assigns the columns and partitions a wide sum over several blocks. The product pipeline checks
+/// that the same inputs, sum and columns can stay live across the entire chain.
 #[derive(Copy, Clone)]
 pub(super) struct Pair {
     /// First projection, which writes the leading `width` columns of a slot.
@@ -492,23 +482,20 @@ pub(super) struct Pair {
     sum: Option<Accumulator>,
 
     /// Columns reserved for the invariant and alternating block scales, or `None` if the projections are unscaled.
-    pub(super) scales: Option<ScaleLayout>,
+    scales: Option<ScaleLayout>,
 
     /// Element type of the first product's inputs. Block-scaled products can use different formats.
     data_type: DataType,
-
-    /// Contraction extent of the first projection in stored elements, or zero without one.
-    contraction: usize,
 
     /// Number of columns in each intermediate tile before packing. This is the number of output channels of each
     /// projection and also the update's contraction extent.
     width: usize,
 
-    /// Number of blocks that own disjoint columns of the logical sum.
-    groups: usize,
+    /// Width of a complete swizzle group if the update can consume a slice of its right-hand side input.
+    swizzle: Option<usize>,
 
-    /// Number of output columns of the sum held by this block, or zero without a running sum.
-    channels: usize,
+    /// Columns used by this block for the entire loop.
+    layout: PipelineLayout,
 }
 
 impl Pair {
@@ -552,9 +539,10 @@ impl Pair {
         self.sum?.scale
     }
 
-    /// Returns whether the projections use native block scales. The update can still be an ordinary `F8E4M3FN` product.
-    pub(super) fn scaled(&self) -> bool {
-        self.scales.is_some()
+    /// Returns the tensor memory layout of the block scales, or `None` for ordinary projections. A block-scaled
+    /// projection can feed an ordinary `F8E4M3FN` update, in which case the layout reserves only the projection scales.
+    pub(super) fn scale_layout(&self) -> Option<ScaleLayout> {
+        self.scales
     }
 
     /// Returns the element type of the first product's inputs.
@@ -562,111 +550,25 @@ impl Pair {
         self.data_type
     }
 
-    /// Returns the number of stored elements in each row of the first invariant input.
-    pub(super) fn contraction(&self) -> usize {
-        self.contraction
-    }
-
     /// Returns the width of each projection and the contraction dimension of the update.
     pub(super) fn width(&self) -> usize {
         self.width
     }
 
-    /// Returns the number of independent blocks that compute the sum.
-    pub(super) fn groups(&self) -> usize {
-        self.groups
+    /// Returns the allocation that the projections and the update share.
+    pub(super) fn layout(&self) -> PipelineLayout {
+        self.layout
     }
 
-    /// Returns the number of columns of the running sum that this block holds.
-    pub(super) fn channels(&self) -> usize {
-        self.channels
+    /// Returns whether computing the sum with twice as many blocks could reduce shared memory use.
+    pub(super) fn can_partition(&self) -> bool {
+        self.layout.can_partition(self.swizzle)
     }
 
-    /// Returns the number of columns in each intermediate slot.
-    ///
-    /// Every projection needs `width` columns for its `F32` output. Without a projection the slot only holds the packed
-    /// input to the update, with two elements per column.
-    pub(super) fn stride(&self) -> usize {
-        if self.first.is_none() {
-            self.width / 2
-        } else if self.additional.is_some() {
-            2 * self.width
-        } else {
-            self.width
-        }
-    }
-
-    /// Returns the first column of the selected intermediate slot.
-    pub(super) fn intermediate(&self, slot: usize) -> usize {
-        debug_assert!(slot < 2);
-        self.channels + slot * self.stride()
-    }
-
-    /// Returns the first column after the alternating slots, reserved for the invariant input or block scales.
-    pub(super) fn invariant(&self) -> usize {
-        self.channels + 2 * self.stride()
-    }
-
-    /// Returns the number of columns that start at [`Self::invariant`], before rounding the allocation.
-    ///
-    /// Block-scaled projections keep their scales here. Ordinary projections pack two elements of the first invariant
-    /// input per column. Two `BF16` projections with an update can keep only a prefix of that input here, which
-    /// consists of the columns that remain in the budget. The result is zero if none remain or if there is no
-    /// projection.
-    pub(super) fn invariant_columns(&self) -> usize {
-        if let Some(scales) = self.scales {
-            return scales.columns();
-        }
-
-        // Keep a prefix of the first input in tensor memory when packing the trailing columns alongside the second
-        // input in shared memory saves a partition. Both ends lie on 16-column boundaries.
-        let columns = self.contraction / 2;
-        if self.data_type == DataType::BF16 && self.additional.is_some() && self.update.is_some() {
-            columns.min(512usize.saturating_sub(self.invariant()))
-        } else {
-            columns
-        }
-    }
-
-    /// Returns the number of elements in each row of the first invariant input that follow the tensor memory prefix and
-    /// stay in shared memory. For example, a `BF16` contraction of 512 with 128 columns left for the prefix has a
-    /// suffix of 256 elements.
-    pub(super) fn shared_suffix(&self) -> usize {
-        if self.scaled() { 0 } else { self.contraction - 2 * self.invariant_columns() }
-    }
-
-    /// Returns the width of the enclosing tensor memory allocation in columns, rounded up to a power of two.
-    pub(super) fn columns(&self) -> usize {
-        (self.invariant() + self.invariant_columns()).next_power_of_two()
-    }
-
-    /// Returns whether two blocks can each compute half of the columns that this block holds.
-    ///
-    /// The loop needs a projection and an unscaled `BF16` or `F8E4M3FN` update that reads a swizzled tile with
-    /// contiguous columns. Each half needs complete swizzle groups, whether the transfer or only the descriptor is
-    /// narrowed. A group has 64 `BF16` or 128 `F8E4M3FN` columns.
-    pub(super) fn can_partition(&self, matrix: &MatrixPlan) -> bool {
-        let Some(update) = self.update else { return false };
-        let product = &matrix.placement.products[&update];
-        self.first.is_some()
-            && product.scales.is_none()
-            && matches!(product.data_type, DataType::BF16 | DataType::F8E4M3FN)
-            && self.channels >= 2 * swizzle_columns(product.data_type)
-            && matrix.product_tile(update).is_some_and(|tile| tile.swizzled() && tile.contiguous_columns())
-    }
-
-    /// Halves the columns of the sum that this block holds and doubles the number of blocks.
-    ///
-    /// Every block repeats the complete projections. Returns `None` without changing the layout if
-    /// [`Self::can_partition`] is `false`, which makes the caller give up on the product pipeline.
-    pub(super) fn partition(&mut self, matrix: &MatrixPlan) -> Option<()> {
-        if !self.can_partition(matrix) {
-            return None;
-        }
-
-        self.channels /= 2;
-        self.groups *= 2;
-        Some(())
+    /// Applies the shared memory constraint of the current attempt and any partition requested by the caller.
+    pub(super) fn with_groups(mut self, minimum: usize, order: Option<PipelineOrder>) -> Option<Self> {
+        self.layout = self.layout.with_groups(minimum, self.swizzle, order)?;
+        Some(self)
     }
 }
 
@@ -859,8 +761,8 @@ impl Placement {
             return Err(Error::Unsupported {
                 operation: operation.name(),
                 reason: format!(
-                    "`tcgen05` requires `M = 128`, positive `K` divisible by {step} below 16384, and `N` a power of two \
-                     in [32, 512] or 16 in a pair of `BF16` projections"
+                    "`tcgen05` requires `M = 128`, positive `K` divisible by {step} below 16384, and `N` a power of \
+                     two in [32, 512] or 16 in a pair of `BF16` projections",
                 ),
             });
         }
@@ -1416,9 +1318,11 @@ impl Placement {
 }
 
 impl MatrixPlan {
-    /// Returns the element type of the left-hand side input of a managed product.
-    pub(super) fn product_data_type(&self, id: InstructionId) -> DataType {
-        self.placement.products[&id].data_type
+    /// Returns the input element type of an ordinary pipeline product. A block-scaled product has its own packing step,
+    /// even when its right-hand side matrix has a native cell layout.
+    pub(super) fn ordinary_input_type(&self, id: InstructionId) -> Option<DataType> {
+        let product = &self.placement.products[&id];
+        product.scales.is_none().then_some(product.data_type)
     }
 
     /// Fits the projections and the optional update of the loop `id` in a single allocation per block.
@@ -1426,7 +1330,7 @@ impl MatrixPlan {
     /// The loop body must have one or two projections, each with its own invariant left-hand side input, or an update
     /// that consumes rows computed from staged tiles. With both, the update must come last, contract the output
     /// channels of the projections and depend on every projection. If the sum does not fit or has more than 256
-    /// columns, the function [partitions](Pair::partition) it across blocks.
+    /// columns, [`PipelineLayout`] partitions it across blocks.
     ///
     /// Returns `None` if the kernel has explicit allocations, the loop does not match or its columns exceed the budget.
     /// The caller then lowers the kernel without a product pipeline. This function does not check everything a pipeline
@@ -1587,24 +1491,39 @@ impl MatrixPlan {
             return None;
         }
 
-        let mut pair = Pair {
+        // Each block repeats the projections. Only a swizzled update with contiguous output columns can consume its own
+        // slice of the right-hand side, in groups of 64 BF16 or 128 F8E4M3FN elements.
+        let swizzle = update.and_then(|id| {
+            let product = &self.placement.products[&id];
+            let tile = self.product_tile(id)?;
+            (product.scales.is_none()
+                && matches!(product.data_type, DataType::BF16 | DataType::F8E4M3FN)
+                && tile.swizzled()
+                && tile.contiguous_columns())
+            .then(|| swizzle_columns(product.data_type))
+        });
+        let scales = scaled.then(|| ScaleLayout::new(scale_columns, if ordinary_update { 0 } else { channels }));
+        let layout = PipelineLayout::new(
+            products.len(),
+            projection.channels,
+            projection.contraction,
+            projection.data_type,
+            scales.map(ScaleLayout::columns),
+            channels,
+            swizzle,
+        )?;
+        let pair = Pair {
             first: Some(first),
             additional,
             update,
             input: Some(input),
             sum,
-            scales: scaled.then(|| ScaleLayout::new(scale_columns, if ordinary_update { 0 } else { channels })),
+            scales,
             data_type: projection.data_type,
-            contraction: projection.contraction,
             width: projection.channels,
-            groups: 1,
-            channels,
+            swizzle,
+            layout,
         };
-
-        while pair.channels > 256 || pair.columns() > 512 || pair.invariant_columns() == 0 {
-            pair.partition(self)?;
-        }
-
         let Some(update) = update else { return Some(pair) };
 
         // Track one bit per projection. Every projection must contribute to the update through the row operations,
@@ -1658,25 +1577,12 @@ impl MatrixPlan {
             return None;
         }
 
-        let pair = if product.accumulator.is_some() {
-            let (_, sum) = self.placement.loop_sum(condition, body)?;
+        let (input, sum) = if product.accumulator.is_some() {
             if !matches!(product.contraction, 32 | 64 | 128) || !(32..=256).contains(&product.channels) {
                 return None;
             }
-
-            Pair {
-                first: None,
-                additional: None,
-                update: Some(id),
-                input: None,
-                sum: Some(sum),
-                scales: None,
-                data_type: product.data_type,
-                contraction: 0,
-                width: product.contraction,
-                groups: 1,
-                channels: product.channels,
-            }
+            let (_, sum) = self.placement.loop_sum(condition, body)?;
+            (None, Some(sum))
         } else {
             if !product.contraction.is_multiple_of(32)
                 || !matches!(product.channels, 32 | 64 | 128)
@@ -1684,23 +1590,32 @@ impl MatrixPlan {
             {
                 return None;
             }
-
-            Pair {
-                first: Some(id),
-                additional: None,
-                update: None,
-                input: Some(invariant_input(condition, body, body.instructions()[id.index()].inputs()[0])?),
-                sum: None,
-                scales: None,
-                data_type: product.data_type,
-                contraction: product.contraction,
-                width: product.channels,
-                groups: 1,
-                channels: 0,
-            }
+            let left = body.instructions()[id.index()].inputs()[0];
+            (Some(invariant_input(condition, body, left)?), None)
         };
 
-        (pair.columns() <= 512).then_some(pair)
+        // An update consumes the intermediate tile along its contraction. A projection produces it along its output
+        // columns. Only the latter needs an invariant input.
+        let (width, contraction, channels) = if input.is_some() {
+            (product.channels, product.contraction, 0)
+        } else {
+            (product.contraction, 0, product.channels)
+        };
+        let projections = usize::from(input.is_some());
+        let data_type = product.data_type;
+        let layout = PipelineLayout::new(projections, width, contraction, data_type, None, channels, None)?;
+        Some(Pair {
+            first: input.map(|_| id),
+            additional: None,
+            update: sum.map(|_| id),
+            input,
+            sum,
+            scales: None,
+            data_type,
+            width,
+            swizzle: None,
+            layout,
+        })
     }
 
     /// Lets pointwise operations write their results over the shared array of the product that they consume.
@@ -1769,7 +1684,7 @@ impl Plan {
     /// block-scaled projections. A product with 16 output channels must belong to a product pipeline. Planning turns
     /// the result into an error.
     pub(super) fn unsupported_product(&self) -> Option<(InstructionId, &'static str)> {
-        let pair = |id| self.paired.as_ref().and_then(|pipeline| pipeline.pair(id));
+        let pair = |id| self.entry.pipeline().and_then(|pipeline| pipeline.pair(id));
         self.matrix
             .placement
             .products
@@ -1778,7 +1693,7 @@ impl Plan {
                 if product.scales.is_none()
                     && product.data_type == DataType::F8E4M3FN
                     && !self.is_collective_body(id.region())
-                    && !pair(id).is_some_and(|pair| pair.scaled() && pair.update() == Some(id))
+                    && !pair(id).is_some_and(|pair| pair.scale_layout().is_some() && pair.update() == Some(id))
                 {
                     Some((
                         id,
@@ -1807,11 +1722,11 @@ impl Plan {
             (Some(_), _) => "tcgen05.mma.kind::mxf8f6f4",
         };
 
-        if let Some(products) = &self.dual {
+        if let Some(products) = self.entry.dual() {
             if products.is_collective() {
                 let channels = product.channels.min(256);
                 return format!(
-                    "{instruction}, collective products, shared operands, 64 rows per block, \
+                    "{instruction}, collective products, shared inputs, 64 rows per block, \
                      {channels} output channels",
                 );
             }
@@ -1823,42 +1738,43 @@ impl Plan {
             );
         }
 
-        if let Some(pair) = self.paired.as_ref().and_then(|pipeline| pipeline.pair(id)) {
+        if let Some(pair) = self.entry.pipeline().and_then(|pipeline| pipeline.pair(id)) {
+            let layout = pair.layout();
             return if pair.first().is_none() {
                 format!(
                     "tcgen05, staged rows, {} contracted elements alternating between tensor memory columns {}..{} and \
                      {}..{}, resident sum in columns 0..{}",
                     pair.width(),
-                    pair.intermediate(0),
-                    pair.intermediate(1),
-                    pair.intermediate(1),
-                    pair.invariant(),
-                    pair.channels(),
+                    layout.intermediate(0),
+                    layout.intermediate(1),
+                    layout.intermediate(1),
+                    layout.invariant(),
+                    layout.channels(),
                 )
             } else if pair.update() == Some(id) {
                 let mut description = format!(
                     "{}, paired products, resident sum in tensor memory columns 0..{}",
                     instruction,
-                    pair.channels()
+                    layout.channels()
                 );
 
-                if pair.groups() > 1 {
-                    description.push_str(&format!(", {} channel groups", pair.groups()));
+                if layout.groups() > 1 {
+                    description.push_str(&format!(", {} channel groups", layout.groups()));
                 }
 
                 description
             } else {
                 let rows = if pair.update().is_some() {
                     "paired products"
-                } else if pair.scaled() {
+                } else if pair.scale_layout().is_some() {
                     "row carries"
                 } else {
                     "stored rows"
                 };
 
                 let offset = if pair.first() == Some(id) { 0 } else { pair.width() };
-                let first = pair.intermediate(0) + offset;
-                let second = pair.intermediate(1) + offset;
+                let first = layout.intermediate(0) + offset;
+                let second = layout.intermediate(1) + offset;
                 let mut description = format!(
                     "{}, {}, {} channels alternating between tensor memory columns {}..{} and {}..{}",
                     instruction,
@@ -1870,8 +1786,8 @@ impl Plan {
                     second + pair.width(),
                 );
 
-                if pair.first() == Some(id) && pair.shared_suffix() > 0 {
-                    description.push_str(&format!(", last {} input channels in shared memory", pair.shared_suffix()));
+                if pair.first() == Some(id) && layout.shared_suffix() > 0 {
+                    description.push_str(&format!(", last {} input channels in shared memory", layout.shared_suffix()));
                 }
 
                 description
@@ -2241,7 +2157,7 @@ pub(super) enum ProductOutput<'a, 'c, 't> {
     Sum(Option<[&'a Buffer<'c, 't>; 2]>),
 }
 
-/// Native allocations that emission holds across grid iterations for the products in a [`Placement`].
+/// Native allocations that emission holds across the grid iterations of a block for the products in a [`Placement`].
 ///
 /// [`Lowering::allocate_products`] fills it and [`Lowering::release_products`] empties it.
 #[derive(Default)]
@@ -2255,6 +2171,13 @@ pub(super) struct Products<'c, 't> {
 
     /// Number of products and scale copies emitted so far, which gives each one a distinct completion token.
     issued: usize,
+}
+
+impl Products<'_, '_> {
+    /// Returns whether the block currently holds any allocation.
+    pub(super) fn is_allocated(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
 }
 
 impl<'c, 't> Lowering<'c, 't> {
@@ -2277,12 +2200,12 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Allocates the shared columns of a [`Placement`] before the first grid iteration.
+    /// Allocates the shared columns of a [`Placement`] before the first grid iteration of the block.
     ///
-    /// The widest allocation comes first because native widths cannot increase within a block. Each allocation ends
-    /// with a block barrier that publishes its address. The function also records the allocation events, which it
-    /// attributes to the first managed product. A launch with a product pipeline or two cooperating blocks must not
-    /// call it.
+    /// The widest allocation comes first because native widths cannot increase within a block. For the same reason the
+    /// caller must hold the columns until the block has finished its last program. Each allocation ends with a block
+    /// barrier that publishes its address. The function also records the allocation events, which it attributes to the
+    /// first managed product. A launch with a product pipeline or two cooperating blocks must not call it.
     pub(super) fn allocate_products(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2304,7 +2227,8 @@ impl<'c, 't> Lowering<'c, 't> {
             if width > 0 {
                 let owner = slot(index);
                 let address = self.storage[&owner].memref();
-                self.products.slots[index] = Some(self.tmem_allocate(block, owner, width, address, None)?);
+                self.products.slots[index] =
+                    Some(self.tmem_allocate(block, owner, width, DataType::F32, None, address, None)?);
             }
         }
 
@@ -2398,7 +2322,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     };
                     let left = self.matrix_reference(block, &carries[input.values])?;
                     let buffer = self.instruction_scratch[&transport][input.slot];
-                    self.tmem_pack(block, &left, buffer, 0, 1, signs.as_ref())?;
+                    self.tmem_pack(block, &left, buffer, 0, 32, signs.as_ref())?;
                     self.barrier(block)?;
                 }
             }
@@ -2465,48 +2389,53 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(true)
     }
 
-    // TODO(eaplatanios): The arrows and boxes in the following diagram seem a bit off.
     /// Emits the current managed product and returns its result.
     ///
     /// The function issues one channel interval of [`Product::width`] columns at a time and writes each interval using
-    /// the original full row strides. The left-hand side input and its scales are copied once per product unless the
-    /// loop already holds them. The following steps repeat for every interval.
+    /// the original full row strides. It copies the left-hand side input and its scales once per product unless the
+    /// loop already holds them.
+    ///
+    /// The diagram shows one interval in a block of 192 threads. The first block barrier publishes the inputs. The
+    /// second publishes the completed product and any independent work of the computation warps. The dotted path runs
+    /// only in the first interval and only when [`Placement::can_overlap`] allows it.
     ///
     /// ```text
-    ///  computation warps            tensor issuer                 tensor cores
-    /// ┌──────────────────────────┐
-    /// │ store previous sum       │  only if the product accumulates into an ordinary array
-    /// │ copy right-hand scales   │  only if they are not resident, with a separate wait
-    /// │ pack right-hand side     │  only if the tile cannot be read directly
-    /// └────────────┬─────────────┘
-    ///              ▼ block barrier
-    ///                             ┌──────────────────────────┐
-    ///                             │ issue and commit         ├──▶ multiply and accumulate
-    ///                             └──────────────────────────┘             ┆
-    /// ┌──────────────────────────┐                                         ┆
-    /// │ `independent` operation  │  first interval only                    ┆
-    /// └──────────────────────────┘                                         ┆
-    ///                             ┌──────────────────────────┐             ┆
-    ///                             │ wait on `slot(4)`        │◀┄┄┄┄┄┄┄┄┄┄┄┄┘
-    ///                             └────────────┬─────────────┘
-    ///              ┌───────────────────────────┘ block barrier
-    ///              ▼
-    /// ┌──────────────────────────┐
-    /// │ load the interval into   │  unless the product accumulated in place
-    /// │ the output or the sum    │
-    /// └──────────────────────────┘
+    ///     Computation Warps                 Tensor Issuer                    Tensor Cores
+    /// ┌───────────────────────┐
+    /// │    prepare interval   │
+    /// └───────────┬───────────┘
+    ///             │
+    /// ────────────┼──────── block barrier ────────┬────────────
+    ///             ┆                               ▼
+    ///             ┆                   ┌───────────────────────┐       ┌───────────────────────┐
+    ///             ┆                   │    issue and commit   ├──────▶│    compute interval   │
+    ///             ▼                   └───────────┬───────────┘       └───────────┬───────────┘
+    /// ┌───────────────────────┐                   ▼                               │
+    /// │     `independent`     │       ┌───────────────────────┐                   │
+    /// └───────────┬───────────┘       │   wait on `slot(4)`   │◀──────────────────┘
+    ///             ┆                   └───────────┬───────────┘
+    /// ────────────┼──────── block barrier ────────┴────────────
+    ///             ▼
+    /// ┌───────────────────────┐
+    /// │     read interval     │
+    /// └───────────────────────┘
     /// ```
+    ///
+    /// To prepare an interval, the computation warps store the previous sum if it lives in an ordinary array, copy any
+    /// missing right-hand side scales with a separate wait and pack the right-hand side input unless the product can
+    /// read the tile directly. After the second barrier they read the interval into the output array or update the sum
+    /// with row and column factors.
     ///
     /// A product with `resident_sum` or a [`ScaledSum`] without factors accumulates in place and skips the first store
     /// and the final load. In a cluster, the function also gathers the rows of the other block into a shared result.
     ///
     /// # Parameters
     ///
-    ///   - `matrix`: placement, tiles and shared buffers of the managed products.
-    ///   - `[left, right]`: left-hand and right-hand side inputs.
-    ///   - `scales`: scales of both inputs in the same order, if the product is block-scaled.
-    ///   - `output`: destination of the complete result.
-    ///   - `independent`: array operation accepted by [`Placement::can_overlap`], which runs between the first commit
+    ///   - `matrix`: Placement, tiles and shared buffers of the managed products.
+    ///   - `[left, right]`: Left-hand side input and right-hand side input.
+    ///   - `scales`: Scales of both inputs in the same order, if the product is block-scaled.
+    ///   - `output`: Destination of the complete result.
+    ///   - `independent`: Array operation accepted by [`Placement::can_overlap`], which runs between the first commit
     ///     and its wait. That wait also publishes its output.
     pub(super) fn product(
         &mut self,
@@ -2610,11 +2539,15 @@ impl<'c, 't> Lowering<'c, 't> {
                 &destination,
                 slot(5 + self.products.issued),
                 self.storage[&slot(4)].memref(),
-                transport,
-                packed_left,
-                tile.map(|layout| layout.with_column_offset(start)),
+                Transport {
+                    instruction: transport,
+                    packed_left,
+                    tile: tile.map(|layout| layout.with_column_offset(start)),
+                    transfers: None,
+                },
                 direct || product.accumulator.is_some(),
                 scale_inputs.as_ref(),
+                None,
             )?;
 
             // Every channel interval reads the same left-hand side input. The first issue packed it into slot zero
@@ -2631,14 +2564,14 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.array(block, array.operation, &array.inputs, &array.output)?;
             }
 
-            self.tmem_wait(block, &token)?;
+            self.tmem_wait(block, &token, false)?;
             if let ProductOutput::Sum(Some([row, column])) = output {
                 let sum = self.products.slots[1].clone().unwrap();
                 self.tmem_update_sum(block, &destination, &sum, start, row, column)?;
             } else if product.resident_sum.is_none()
                 && let Some((array, factors)) = interval
             {
-                self.tmem_load(block, &destination, &array, factors)?;
+                self.tmem_load(block, &destination, &array, factors, None, None)?;
             }
         }
 
@@ -2714,7 +2647,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.products.issued += 1;
 
         self.tmem_commit(block, &token)?;
-        self.tmem_wait(block, &token)?;
+        self.tmem_wait(block, &token, false)?;
 
         if column == 0 {
             self.products.slots[2 + side] = Some(destination);
@@ -2725,7 +2658,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Releases the shared columns of a [`Placement`] after the last grid iteration.
+    /// Releases the shared columns of a [`Placement`] after the last grid iteration of the block.
     ///
     /// Every output must already have been copied out of tensor memory. Each release starts with a block barrier, so
     /// all threads have finished their loads. The function records the release events, which it attributes to the last
@@ -2873,7 +2806,7 @@ mod tests {
             let context = references[0].context();
             let mut allocations = Vec::new();
             for &columns in fixed {
-                let allocate = TmemOperation::Allocate { rows: 128, columns };
+                let allocate = TmemOperation::Allocate { rows: 128, columns, data_type: DataType::F32 };
                 allocations.push(context.bind(Extension(GpuOperation::Tmem(allocate)), vec![], &[])?.remove(0));
             }
 
@@ -3329,7 +3262,7 @@ mod tests {
         };
 
         // The sum and both intermediates leave exactly 192 columns for the packed invariant input.
-        let placement = pair(384).unwrap();
+        let placement = pair(384).unwrap().layout();
         assert_eq!(placement.intermediate(0), 256);
         assert_eq!(placement.intermediate(1), 288);
         assert_eq!(placement.invariant(), 320);
@@ -3355,7 +3288,7 @@ mod tests {
         };
 
         // The sum, four intermediate tiles and the first invariant matrix use all 512 tensor memory columns.
-        let placement = pair(256, 256).unwrap();
+        let placement = pair(256, 256).unwrap().layout();
         assert_eq!(placement.intermediate(0), 256);
         assert_eq!(placement.intermediate(1), 320);
         assert_eq!(placement.invariant(), 384);
@@ -3372,8 +3305,8 @@ mod tests {
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         let pair = plan.matrix.pair(&kernel, loop_id(&definition)).unwrap();
-        assert_eq!(pair.invariant(), 320);
-        assert_eq!(pair.invariant_columns(), 4 + 2 * (4 + 4 + 8));
+        assert_eq!(pair.layout().invariant(), 320);
+        assert_eq!(pair.layout().invariant_columns(), 4 + 2 * (4 + 4 + 8));
 
         // Only the update can address the native cells in its copy slot.
         assert!(plan.matrix.product_tile(pair.first().unwrap()).is_none());
@@ -3443,9 +3376,9 @@ mod tests {
         // The same 512 elements need 32 NVFP4 scales or 16 MXFP8 scales. Each invariant and both
         // changing sets must fit alongside four 32-column results, even without an update.
         let pair = plan.matrix.pair(&kernel, loop_id(&definition)).unwrap();
-        assert_eq!(pair.invariant(), 128);
-        assert_eq!(pair.invariant_columns(), 3 * (32 + 16));
-        assert_eq!(pair.columns(), 512);
+        assert_eq!(pair.layout().invariant(), 128);
+        assert_eq!(pair.layout().invariant_columns(), 3 * (32 + 16));
+        assert_eq!(pair.layout().columns(), 512);
     }
 
     #[test]
@@ -3837,7 +3770,7 @@ mod tests {
 
     #[test]
     fn test_lowering_product_transports() {
-        /// Alternates tensor and shared left-hand side operands before reusing the first transport.
+        /// Alternates tensor and shared left-hand side inputs before reusing the first transport.
         #[kernel(crate = "ryft_kernels")]
         fn sums(
             #[input(data_type = BF16, rank = 2)] a: &Array,

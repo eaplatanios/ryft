@@ -82,6 +82,7 @@ use crate::kernels::gpu::lowering::placement::Pair;
 use crate::kernels::gpu::lowering::tiles::{TileLayout, transpose_input};
 use crate::kernels::gpu::lowering::tmem::{ProductInput, SCALE_DESCRIPTOR, ScaleCopy, matrix_descriptor, scale_width};
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, MatrixPlan, append};
+use crate::kernels::gpu::scheduling::pipeline::barrier_bytes;
 use crate::kernels::gpu::synchronization::ProductBarrier;
 
 /// A complete, contiguous parameter window that the kernel reads before the loop and passes to it as a loop input. One
@@ -251,22 +252,21 @@ struct Product {
     /// or in the original copy slot if they have native cells.
     right: Tile,
 
+    /// Native cells of the right-hand side input in the original copy slot, which spare the elements from packing.
+    layout: Option<TileLayout>,
+
     /// Byte offsets of the elements and the scales of the right-hand side input in the copy slot before packing.
     source: [usize; 2],
-
-    /// Native layout of the right-hand side matrix when the product can read it directly from the copy slot. `None`
-    /// means that the matrix warp must pack the elements.
-    layout: Option<TileLayout>,
 
     /// Storage type of the elements of both matrices, which is `U8` for `NVFP4` and `F8E4M3FN` for `MXFP8`.
     data_type: DataType,
 }
 
 /// Tensor memory columns of all block scales of a product pipeline. The invariant left-hand side scales of the
-/// projections come first. Two alternating slots follow, each with the right-hand side scales of the projections and
-/// the scales of both update inputs. Placement builds the layout to reserve the columns, and
-/// [`Lowering::issue_scaled_products`] reads it to address them. Columns are relative to the
-/// first column that [`Pair::invariant`] returns.
+/// projections come first. Two alternating slots follow, each with the right-hand side scales of the projections
+/// and the scales of both update inputs. Placement builds the layout to reserve the columns, and
+/// [`Lowering::issue_scaled_products`] reads it to address them. Columns are relative to the first
+/// column after the two intermediate slots of the pipeline.
 ///
 /// The following layout has 96 columns. Projection A contracts 256 `NVFP4` elements and has 16 scales per row.
 /// Projection B contracts 256 `MXFP8` elements and has 8 scales per row. The update has 256 output columns.
@@ -369,33 +369,28 @@ impl ScaledProducts {
         let mut projections = Vec::new();
         let mut update = None;
 
-        // An ordinary update has two inputs instead of four. It reuses the projection's tensor memory slot for its
-        // left-hand side input and reads its right-hand side tile directly, so it only needs a staged load.
-        let scaled_update = match pair.update() {
-            Some(id) if body.instructions()[id.index()].inputs().len() == 2 => {
-                copies.load_offset(matrix.product_tile(id)?.source())?;
-                None
-            }
-            update => update,
-        };
+        // An ordinary update reuses the projection's tensor memory slot for its left-hand side input and reads its
+        // right-hand side tile directly, so neither input needs packing here.
+        let scaled_update = pair.update().filter(|&id| matrix.ordinary_input_type(id).is_none());
 
-        let barriers = scale_barriers(scaled_update.is_some()).end;
-        let mut start = (2 * copies.slot_bytes() + 8 * barriers).next_multiple_of(256);
+        let scales = scale_barriers(scaled_update.is_some()).len();
+        let barriers = barrier_bytes(copies.stages(), copies.slot_bytes(), copies.payload_bytes(), scales);
+        let mut start = barriers.end.next_multiple_of(256);
         let mut stride = 0;
         for id in pair.first().into_iter().chain(pair.additional()).chain(scaled_update) {
-            let operands = body.instructions()[id.index()].inputs();
+            let atoms = body.instructions()[id.index()].inputs();
             let array = |atom: AtomId| body.atoms()[atom.index()].r#type().as_array_type().ok().cloned();
-            let data_type = array(operands[0])?.data_type();
-            let bytes = array(operands[0])?.static_dimensions()?[1];
-            let blocks = array(operands[2])?.static_dimensions()?[1];
-            let rows = array(operands[3])?.static_dimensions()?[0];
+            let data_type = array(atoms[0])?.data_type();
+            let bytes = array(atoms[0])?.static_dimensions()?[1];
+            let blocks = array(atoms[2])?.static_dimensions()?[1];
+            let rows = array(atoms[3])?.static_dimensions()?[0];
             let layout = matrix.product_tile(id);
             let right = if let Some(layout) = layout {
                 layout.source()
             } else if data_type == DataType::U8 {
-                ValueId::new(body.id(), operands[1])
+                ValueId::new(body.id(), atoms[1])
             } else {
-                ValueId::new(body.id(), transpose_input(body, operands[1])?)
+                ValueId::new(body.id(), transpose_input(body, atoms[1])?)
             };
 
             // A swizzled update can stage only its own output columns. The scale packer requires the full input in
@@ -404,19 +399,19 @@ impl ScaledProducts {
                 return None;
             }
 
-            let source = [copies.load_offset(right)?, copies.load_offset(ValueId::new(body.id(), operands[3]))?];
+            let source = [copies.load_offset(right)?, copies.load_offset(ValueId::new(body.id(), atoms[3]))?];
             let right = Tile::reserve(&mut stride, rows, bytes, blocks, layout.map(|_| source[0]));
             if Some(id) == pair.update() {
                 let left = Tile::reserve(&mut stride, 128, bytes, blocks, None);
-                update = Some(Product { left, right, source, layout, data_type });
+                update = Some(Product { left, right, layout, source, data_type });
             } else {
-                inputs.push([input(operands[0])?, input(operands[2])?]);
+                inputs.push([input(atoms[0])?, input(atoms[2])?]);
                 let left = Tile::reserve(&mut start, 128, bytes, blocks, None);
-                projections.push(Product { left, right, source, layout, data_type });
+                projections.push(Product { left, right, layout, source, data_type });
             }
         }
 
-        Some(Self { scales: pair.scales?, inputs, projections, update, start, stride })
+        Some(Self { scales: pair.scale_layout()?, inputs, projections, update, start, stride })
     }
 
     /// Returns the indices of the entry region instructions that load the invariant inputs. Packing replaces these
@@ -582,7 +577,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let scales = scaled.scales;
             let changing = self.add_offset(body, tensor, scales.invariant)?;
             let changing = self.product_slot(body, changing, iteration, 2, scales.stride)?;
-            let mut operands = Vec::new();
+            let mut descriptors = Vec::new();
             let mut offset = 0;
             for product in products {
                 let width = scale_width(product.left.rows, product.left.blocks);
@@ -607,11 +602,11 @@ impl<'c, 't> Lowering<'c, 't> {
                     copy(body, product.left, base, left)?;
                 }
                 copy(body, product.right, slot, right)?;
-                let fields = matrix_descriptor(product.left.bytes);
+                let fields = matrix_descriptor(product.left.bytes, 32);
                 let left_descriptor = self.scaled_descriptor(body, base, product.left.data, fields)?;
                 let (base, fields) = product.layout.map_or((slot, fields), |layout| (raw, layout.descriptor()));
-                let right_descriptor = self.scaled_descriptor(body, base, product.right.data, fields)?;
-                operands.push((left_descriptor, right_descriptor, [left, right]));
+                let right_descriptor = self.scaled_descriptor(body, base, product.right.data(), fields)?;
+                descriptors.push((left_descriptor, right_descriptor, [left, right]));
             }
 
             // The products must not start before their scales arrive. Each of the two scale barriers completes once per
@@ -624,7 +619,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let phase = append(body, arith::andi(iteration, one, self.location)?)?;
             self.await_transfer(body, barrier, phase)?;
             self.tmem_fence(body, nvvm::Tcgen05FenceKind::After)?;
-            for (index, (product, (left, right, scales))) in products.iter().zip(operands).enumerate() {
+            for (index, (product, (left, right, scales))) in products.iter().zip(descriptors).enumerate() {
                 let output = self.add_offset(body, destination, index * product.right.rows)?;
                 let output = append(body, llvm::inttoptr(output, pointer, self.location)?)?;
                 self.tmem_issue(
@@ -634,9 +629,10 @@ impl<'c, 't> Lowering<'c, 't> {
                     output,
                     product.layout,
                     [product.data_type; 2],
+                    DataType::F32,
                     product.left.bytes,
                     product.right.rows,
-                    !project,
+                    (!project).into(),
                     Some(scales),
                 )?;
             }
@@ -697,7 +693,7 @@ impl<'c, 't> Lowering<'c, 't> {
         accumulate: bool,
     ) -> Result<(), Error> {
         debug_assert!(self.cluster_rank.is_some() && matches!(columns, 128 | 256));
-        let fields = matrix_descriptor(bytes);
+        let fields = matrix_descriptor(bytes, 32);
         let left = self.product_address(block, inputs[0])?;
         let right = self.product_address(block, inputs[1])?;
         let descriptor = self.tmem_descriptor_at(block, left, fields)?;
@@ -706,7 +702,19 @@ impl<'c, 't> Lowering<'c, 't> {
         let destination = self.tmem_address(block, destination, 0)?;
         let scales = [self.tmem_address(block, scales[0], 0)?, self.tmem_address(block, scales[1], 0)?];
         let data_type = if packed { DataType::U8 } else { DataType::F8E4M3FN };
-        self.tmem_issue(block, left, right, destination, None, [data_type; 2], bytes, columns, accumulate, Some(scales))
+        self.tmem_issue(
+            block,
+            left,
+            right,
+            destination,
+            None,
+            [data_type; 2],
+            DataType::F32,
+            bytes,
+            columns,
+            accumulate.into(),
+            Some(scales),
+        )
     }
 
     /// Returns the native descriptor of a matrix or a scale group in shared memory. `base` is the byte address of a
@@ -786,7 +794,7 @@ mod tests {
 
         // The update reads its 8 KiB matrix from the copy slot. Only its scales need separate storage.
         let update = scaled.update.as_ref().unwrap();
-        assert_eq!(update.right.data, update.source[0]);
+        assert_eq!(update.right.data(), update.source[0]);
         assert_eq!(scaled.stride, 32 * 32 + 128 * 32 + (128 + 256 + 128) * 4);
         assert_eq!(scaled.barriers(), 9..11);
         assert!(plan.shared_memory.bytes <= 40 * 1024);
@@ -797,7 +805,7 @@ mod tests {
 
         // If the second slot cannot fit, the ordinary plan must remain available.
         let mut fallback = Plan::new(&kernel, &target, &options, &KernelSchedule::new()).unwrap();
-        assert!(!fallback.plan_product_pipeline(&kernel, 2, plan.shared_memory.bytes - 1).unwrap());
+        fallback.plan_product_pipeline(&kernel, 2, plan.shared_memory.bytes - 1, &options).unwrap();
         assert!(!fallback.pairs_products());
         assert_eq!(
             fallback.product_fallback.map(|(_, reason)| reason),
@@ -851,7 +859,7 @@ mod tests {
             result,
             Err(Error::Unsupported { operation: "dot", reason })
                 if reason == "ordinary `F8E4M3FN` products require a collective schedule or a block-scaled projection \
-                              (requires a bounded loop with aligned bulk copies or complete matrix windows)",
+                              (requires compatible block-scaled inputs, scales and matrix layouts)",
         ));
     }
 

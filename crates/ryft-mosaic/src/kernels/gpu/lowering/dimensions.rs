@@ -283,6 +283,7 @@ mod tests {
     #[test]
     fn test_lowering_dimension_from_scalar() {
         for (data_type, source_operation, lower_predicate, upper_predicate) in [
+            (DataType::I8, "arith.extsi", SignedLessThan, SignedGreaterThan),
             (DataType::I32, "arith.extsi", SignedLessThan, SignedGreaterThan),
             (DataType::I64, "memref.load", SignedLessThan, SignedGreaterThan),
             (DataType::U8, "arith.extui", UnsignedLessThan, UnsignedGreaterThan),

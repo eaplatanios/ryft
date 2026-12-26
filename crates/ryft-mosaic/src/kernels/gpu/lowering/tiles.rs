@@ -56,6 +56,36 @@ use crate::kernels::gpu::lowering::validation::tmem_operation;
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
 
+/// A matrix input bound to a copy slot or to the address of a panel in shared memory. A single-block pipeline records
+/// an offset until it knows which slot is current. A collective binds the address after the copy warp and the matrix
+/// warp have selected the same half of the tile.
+#[derive(Copy, Clone)]
+pub(super) struct MatrixInput<Storage = usize> {
+    /// Native layout of the matrix, which supplies the descriptor fields and the distance to each contracted step.
+    layout: TileLayout,
+
+    /// Start of the matrix elements in bytes. A `usize` is an offset from the start of a copy slot, and a lowered value
+    /// is a 32-bit shared memory address.
+    storage: Storage,
+}
+
+impl<Storage> MatrixInput<Storage> {
+    /// Binds a native layout to a byte offset or a shared memory address.
+    pub(super) fn new(layout: TileLayout, storage: Storage) -> Self {
+        Self { layout, storage }
+    }
+
+    /// Returns the layout of the shared copy.
+    pub(super) fn layout(&self) -> TileLayout {
+        self.layout
+    }
+
+    /// Returns the offset or address of the matrix elements.
+    pub(super) fn data(self) -> Storage {
+        self.storage
+    }
+}
+
 /// A matrix input whose shared tile already has a native layout.
 ///
 /// [`plan_tiles`] creates one for each eligible product, and the two-block schedules create more for the matrices that
@@ -160,9 +190,14 @@ enum TileStorage {
     /// axes, in units of 16 bytes.
     Cells([usize; 2]),
 
-    /// Swizzled column groups, as a TMA copy writes them. Each group holds `rows` matrix rows of `swizzle` bytes, where
-    /// `swizzle` is 64 or 128.
-    Swizzled { rows: usize, swizzle: usize },
+    /// Swizzled column groups, as a TMA copy writes them.
+    Swizzled {
+        /// Number of matrix rows in each column group.
+        rows: usize,
+
+        /// Number of bytes of one row in a group, which is 64 or 128.
+        swizzle: usize,
+    },
 }
 
 impl MatrixPlan {

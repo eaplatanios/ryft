@@ -238,7 +238,7 @@ enum Source {
 /// stores the matrix in cells that keep a few consecutive columns together.
 ///
 /// Each computation thread reads its row in groups of eight consecutive elements, which keeps every access aligned to
-/// 16 bytes. Column `c` of row `t` is the element `t * lane + groups[c / 8] + c % 8` of the tile.
+/// 16 bytes. Column `c` of row `t` is the element `t * row_stride + groups[c / 8] + c % 8` of the tile.
 struct TileSource {
     /// Entry reference to the parameter.
     reference: AtomId,
@@ -253,7 +253,7 @@ struct TileSource {
     padding: u64,
 
     /// Distance in elements between the rows of consecutive computation threads. This is a multiple of eight.
-    lane: usize,
+    row_stride: usize,
 
     /// Position in the tile of each group of eight columns of the first row, in elements. Each is a multiple of eight.
     groups: Vec<usize>,
@@ -325,12 +325,12 @@ impl TileSource {
 
         let elements = tile_elements(entry, &[current], width);
         let (_, elements) = elements[atom.index()].as_ref()?;
-        let lane = elements[width].checked_sub(elements[0])?;
+        let row_stride = elements[width].checked_sub(elements[0])?;
         let groups = elements[..width].iter().copied().step_by(8).collect::<Vec<_>>();
-        let aligned = lane.is_multiple_of(8) && groups.iter().all(|group| group.is_multiple_of(8));
+        let aligned = row_stride.is_multiple_of(8) && groups.iter().all(|group| group.is_multiple_of(8));
         let matches = elements.iter().enumerate().all(|(index, &element)| {
             let (thread, column) = (index / width, index % width);
-            element == thread * lane + groups[column / 8] + column % 8
+            element == thread * row_stride + groups[column / 8] + column % 8
         });
 
         (aligned && matches).then(|| {
@@ -339,7 +339,7 @@ impl TileSource {
                 starts: starts.to_vec(),
                 block: block.to_vec(),
                 padding: element_bits(padding.storage_bytes()),
-                lane,
+                row_stride,
                 groups,
             };
             (source, chain)
@@ -659,8 +659,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Redirect a tile outside of the parameter to its first element, which is always readable.
         let zero = self.index(block, 0)?;
-        let rows = self.index(block, tile.lane)?;
-        let first = self.row_major_index(block, self.thread, rows, offset)?;
+        let row_stride = self.index(block, tile.row_stride)?;
+        let first = self.row_major_index(block, self.thread, row_stride, offset)?;
         let padding = self.integer(block, 32, tile.padding | tile.padding << 16)?;
         let word = self.mlir_context.signless_integer_type(32);
         let columns = 1 << tile.groups.len().trailing_zeros().min(4);

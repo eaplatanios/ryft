@@ -21,8 +21,8 @@
 //!             └─────────┘
 //! ```
 //!
-//! An `MXFP8` block has 32 `F8E4M3FN` elements and one `F8E8M0FNU` scale. The scale byte `c` is a biased exponent that
-//! represents `2^(c - 127)`. There is no outer scale.
+//! An `MXFP8` block has 32 `F8E4M3FN` elements and one `F8E8M0FNU` scale. A scale byte `c < 255` represents
+//! `2^(c - 127)`, so even byte zero denotes a positive scale. Byte `255` denotes NaN. There is no outer scale.
 //!
 //! ```text
 //!               byte 0    byte 1    byte 2        byte 31
@@ -30,7 +30,7 @@
 //!   elements  │   q0    │   q1    │   q2    │ ... │   q31   │   32 bytes
 //!             └─────────┴─────────┴─────────┴─────┴─────────┘
 //!             ┌─────────┐
-//!   scale     │    c    │   1 byte, `F8E8M0FNU`                 x[i] ≈ q[i] * 2^(c - 127)
+//!   scale     │    c    │   1 byte, `F8E8M0FNU`                 c < 255 ⇒ x[i] ≈ q[i] * 2^(c-127)
 //!             └─────────┘
 //! ```
 //!
@@ -69,6 +69,10 @@
 //!
 //! Only the computation threads take part. Statistics of a block or a group combine through warp shuffles, so encoding
 //! a tile requires whole warps, and a thread without a value to store still takes part in the shuffles.
+//!
+//! When a warp packs a row of 64 `NVFP4` elements with `PerSlice` scaling, thread `i` of the warp reads elements `2i`
+//! and `2i + 1` and writes byte `i`. When each thread encodes just one `NVFP4` element, threads `2i` and `2i + 1` of
+//! the warp cooperate to write byte `i` of its output.
 //!
 //!   | Encoded Input                                             | Values per Thread | Threads per Block of Elements |
 //!   | --------------------------------------------------------- | ----------------- | ----------------------------- |
