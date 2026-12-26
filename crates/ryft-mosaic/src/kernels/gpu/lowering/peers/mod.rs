@@ -268,9 +268,9 @@ impl PeerPlan {
         };
         if !ordinary
             || !matches!(plan.entry, EntrySchedule::Ordinary)
-            || plan.choices.launch_store.is_some()
+            || plan.choices.launch_store().is_some()
             || plan.grid_claim.is_some()
-            || plan.choices.register_limits.is_some()
+            || plan.choices.register_limits().is_some()
             || !plan.tma_copies.is_empty()
             || !plan.bulk_stores.is_empty()
             || kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion)
@@ -633,12 +633,15 @@ impl<'c, 't> PeerMemory<'c, 't> {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::path::PathBuf;
 
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, Array, Broadcast, Compare, Context as CoreContext, ConvertElementType, Device, DeviceMesh, LogicalMesh,
-        MeshAxis, MeshAxisType, Mul, Not, ReferenceRead, ReferenceWrite, Reshape, bf16,
+        Add, Array, ArrayIrType, Broadcast, Compare, CompilationTracer, Context as CoreContext, ConvertElementType,
+        Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, Mul, Not, ParameterProjection, ProjectedValue,
+        ReferenceRead, ReferenceWrite, Reshape, ShardMapOptions, Sharding, ShardingDimension, StagedFunction, Sub,
+        bf16, shard_map,
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition, KernelOperation,
@@ -647,11 +650,18 @@ mod tests {
     };
     use ryft_macros::kernel;
     use ryft_mlir::Context;
+    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_plugin};
+    use ryft_xla::{
+        Array as XlaArray, ArrayTracer, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelStagingContext,
+        Session, Value as XlaValue,
+    };
 
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::tmem::TmemOperation;
     use crate::kernels::gpu::{Compiler, ExplicitKernel};
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
 
@@ -720,6 +730,148 @@ mod tests {
     pub(super) fn mesh(ranks: usize) -> DeviceMesh {
         let logical = LogicalMesh::new(vec![MeshAxis::new("device", ranks, MeshAxisType::Manual).unwrap()]).unwrap();
         DeviceMesh::new(logical, (0..ranks).map(|rank| Device::new(rank, 0)).collect()).unwrap()
+    }
+
+    /// Each rank multiplies its local matrix by its peer's and sends the accumulated result to the peer.
+    fn exchange() -> PeerKernel<GpuOperation> {
+        let matrix = ArrayType::new_static(DataType::BF16, [16, 16]);
+        let accumulator = ArrayType::new_static(DataType::F32, [16, 16]);
+        let parameters = vec![
+            KernelParameter::whole_array(matrix.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(matrix, KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(accumulator.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(accumulator, KernelParameterAccess::WriteOnly).unwrap(),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let inputs = [references[2].read()?, references[0].read()?, references[1].read()?];
+            let operation = KernelOperation::Extension(GpuOperation::WarpMma);
+            let product = references[0].context().bind(operation, vec![], &inputs)?;
+            references[3].write(&product[0])
+        })
+        .unwrap();
+        let peers = vec![PeerBinding::Input { parameter: 1, source: 0 }, PeerBinding::Output { parameter: 3 }];
+        PeerKernel::new(definition, peers).unwrap()
+    }
+
+    /// Creates a session on the CUDA devices of this machine.
+    fn gpu_session() -> Session {
+        let path = PathBuf::from(std::env::var_os("PJRT_PLUGIN_CUDA_13_LIB").unwrap());
+        let options = ClientOptions::GPU(GpuClientOptions {
+            allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+            ..Default::default()
+        });
+        Session::builder().plugin(load_plugin(&path).unwrap()).client_options(options).build().unwrap()
+    }
+
+    /// Returns the mesh axis over both devices, the sharding by rows and the global types of the matrix and
+    /// accumulator.
+    fn peer_types() -> (LogicalMesh, Sharding, [ArrayType; 2]) {
+        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let rows =
+            Sharding::new(logical.clone(), vec![ShardingDimension::sharded(["device"]), ShardingDimension::Replicated])
+                .unwrap();
+        let types = [DataType::BF16, DataType::F32]
+            .map(|data_type| ArrayType::new_static(data_type, [32, 16]).with_sharding(rows.clone()).unwrap());
+        (logical, rows, types)
+    }
+
+    /// Returns the local matrix and accumulator of each rank, where `offset` shifts the values of the accumulators.
+    fn peer_inputs(offset: usize) -> [[Array; 2]; 2] {
+        [0, 1].map(|rank| {
+            let values = (0..256).map(|i| bf16::from_f32(((7 * i + rank) % 13) as f32 - 6.0)).collect();
+            let matrix = Array::matrix(16, 16, values).unwrap();
+            let accumulator = Array::matrix(16, 16, vec![(rank + offset) as f32; 256]).unwrap();
+            [matrix, accumulator]
+        })
+    }
+
+    /// Returns the mesh over both devices of the session, together with the sharding of a vector split between them.
+    fn vector_mesh(session: &Session) -> (DeviceMesh, Sharding) {
+        let devices = session.client().addressable_devices().unwrap();
+        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let sharding = Sharding::new(logical.clone(), vec![ShardingDimension::sharded(["device"])]).unwrap();
+        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect();
+        (DeviceMesh::new(logical, devices).unwrap(), sharding)
+    }
+
+    /// Compares the native outputs on each rank with the interpreter. Every argument and result share the same
+    /// sharding. Running multiple inputs on the same executable also checks the lifetime of the counters.
+    fn check_native_peer<const INPUTS: usize>(
+        session: &Session,
+        protocol: &PeerProtocol<'_, 2, GpuOperation>,
+        options: Options,
+        types: [ArrayType; INPUTS],
+        cases: impl IntoIterator<Item = [[Array; INPUTS]; 2]>,
+    ) {
+        let mesh = protocol.mesh();
+        let sharding = types[0].sharding().unwrap();
+        let operation = protocol.kernel().definition().operation();
+        let output_count = operation.parameter_output_types().count();
+        let programs = operation.grid().parallel_count().unwrap();
+
+        // The collective product needs more than the default limit of 48 KiB. A B200 reports 227 KiB as the most shared
+        // memory that a block can request (i.e., its `shared_memory_per_block_optin` attribute).
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = target.with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let native =
+            MosaicGpuCustomCallAdapter::bind_peers(protocol, target, options, KernelSchedule::default()).unwrap();
+        let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(native.binding().clone());
+        let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+            |_, _, inputs: Vec<CompilationTracer<Session>>| {
+                let inputs = inputs.project_parameters::<ArrayType>()?;
+                let outputs = shard_map(
+                    |inputs: Vec<ArrayTracer>| {
+                        let inputs = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
+                        native.stage(inputs[0].context(), &inputs)?.project_parameters::<ArrayType>()
+                    },
+                    inputs,
+                    mesh.logical_mesh().clone(),
+                    vec![sharding.clone(); INPUTS],
+                    vec![sharding.clone(); output_count],
+                    ShardMapOptions::new(),
+                )?;
+                Ok(outputs.into_iter().map(ProjectedValue::into_value).collect())
+            },
+            vec![],
+            types.clone().map(Into::into).into(),
+            options,
+        )
+        .unwrap();
+        let compiled = staged.lower(session).unwrap().compile(session).unwrap();
+        for inputs in cases {
+            let expected = protocol.interpret([&inputs[0], &inputs[1]], programs).unwrap();
+            let arguments = types
+                .iter()
+                .enumerate()
+                .map(|(index, input_type)| {
+                    let bytes = [inputs[0][index].storage_bytes(), inputs[1][index].storage_bytes()].concat();
+                    XlaValue::Array(
+                        XlaArray::from_host_buffer(session, input_type.clone(), mesh.clone(), None, bytes).unwrap(),
+                    )
+                })
+                .collect();
+            let outputs = compiled.executable().execute(session, arguments).unwrap();
+            assert_eq!(outputs.len(), output_count);
+            for (index, output) in outputs.iter().enumerate() {
+                let XlaValue::Array(output) = output else { panic!("expected an array") };
+                for (device, results) in mesh.devices().iter().zip(&expected) {
+                    let shard = output.device_shard(device.id()).unwrap();
+                    assert_eq!(shard.copy_to_host_bytes().unwrap(), results[index].storage_bytes());
+                }
+            }
+        }
+    }
+
+    /// Adds the squared local rows to the rows of the other device and stores the result on that device.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(row = 4096))]
+    fn add_rows_on_peer(
+        #[input(data_type = U32, rank = 2, block = [1, 8], index = [row, 0])] local: &Array,
+        #[input(peer = local, block = [1, 8], index = [row, 0])] remote: &Array,
+        #[output(peer, data_type = U32, shape = [4096, 8], block = [1, 8], index = [row, 0])] sum: &mut Array,
+    ) {
+        let value = local.load();
+        sum.store(value * value + remote.load());
     }
 
     #[test]
@@ -946,7 +1098,7 @@ mod tests {
                 Compiler.module(&context, &verified, &target, &options, &schedule).unwrap_err().into_cause(),
                 Error::Unsupported { operation: "peer protocol", reason }
                     if reason == "native peer bodies require an ordinary launch without register limits, tensor maps, \
-                                  bulk stores or assertions",
+                                  bulk stores, or assertions",
             ));
         }
     }
@@ -1219,5 +1371,498 @@ mod tests {
 
         check::<2>();
         check::<8>();
+    }
+
+    #[test]
+    #[ignore = "requires two B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_stage_peer_kernel_warp_mma_gpu() {
+        let session = gpu_session();
+        let devices = session.client().addressable_devices().unwrap();
+        let [first, second] = devices.as_slice() else { panic!("expected exactly two devices") };
+        let (logical, rows, types) = peer_types();
+        let kernel = exchange();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap(),
+            Options::default(),
+            KernelSchedule::default(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+
+        // The second invocation uses the first one's incoming output as its accumulator. Noncommuting matrices and
+        // distinct accumulators distinguish missing, duplicated and reversed exchanges.
+        let inputs = peer_inputs(0);
+
+        // After both bodies publish their results, rank 0 reads two rows from rank 1 and sends them back in different
+        // positions. The multicast overlaps its own source. Rank 1 must see both writes before summing.
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let ready = PeerStep::Wait { semaphore: 0, count: 2 };
+        let row_0 = PeerWindow::new(3, 0);
+        let row_1 = PeerWindow::new(3, 16);
+        let row_2 = PeerWindow::new(3, 32);
+        let sender = [
+            PeerStep::Run,
+            publish,
+            ready,
+            PeerStep::Load { rank: 1, source: row_0, destination: row_1, elements: 32 },
+            PeerStep::Store { rank: 1, source: row_1, destination: PeerWindow::new(3, 64), elements: 32 },
+            PeerStep::MulticastStore { source: row_1, destination: row_2, elements: 32 },
+            PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
+        ];
+        let receiver = [
+            PeerStep::Run,
+            publish,
+            ready,
+            PeerStep::Wait { semaphore: 1, count: 1 },
+            PeerStep::LoadReduce { source: row_0, destination: row_1, elements: 64, reduction: PeerReduction::Sum },
+        ];
+
+        for order in [[first, second], [second, first]] {
+            let devices = order.map(|device| Device::from_pjrt(device).unwrap());
+            let mesh = DeviceMesh::new(logical.clone(), devices.into()).unwrap();
+            let protocol = kernel.verify_protocol(&mesh, [&sender, &receiver]).unwrap();
+            let intermediate = protocol.interpret([&inputs[0], &inputs[1]], 1).unwrap();
+            let next = [0, 1].map(|rank| [inputs[rank][0].clone(), intermediate[rank][0].clone()]);
+            let expected = kernel.interpret([&next[0], &next[1]], 1).unwrap();
+            let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding.clone());
+            let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+                |_, _, inputs: Vec<CompilationTracer<Session>>| {
+                    let inputs = inputs.project_parameters::<ArrayType>()?;
+                    let results = shard_map(
+                        |(matrix, accumulator): (ArrayTracer, ArrayTracer)| {
+                            let matrix = matrix.into_value();
+                            let context = matrix.context();
+                            let inputs = [matrix.clone(), accumulator.into_value()];
+                            let first = context.stage_peer_protocol(&protocol, &inputs)?.remove(0);
+                            let inputs = [matrix.clone(), first.clone()];
+                            let second = context.stage_peer_kernel(&kernel, "device", &inputs)?.remove(0);
+                            vec![first, second].project_parameters::<ArrayType>()
+                        },
+                        (inputs[0].clone(), inputs[1].clone()),
+                        logical.clone(),
+                        (rows.clone(), rows.clone()),
+                        vec![rows.clone(), rows.clone()],
+                        ShardMapOptions::new(),
+                    )?;
+                    Ok(results.into_iter().map(|result| result.into_value()).collect())
+                },
+                vec![],
+                types.clone().map(Into::into).into(),
+                options,
+            )
+            .unwrap();
+            let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+            let arguments = [0, 1].map(|index| {
+                let bytes = [inputs[0][index].storage_bytes(), inputs[1][index].storage_bytes()].concat();
+                XlaValue::Array(
+                    XlaArray::from_host_buffer(&session, types[index].clone(), mesh.clone(), None, bytes).unwrap(),
+                )
+            });
+            let outputs = compiled.executable().execute(&session, arguments.into()).unwrap();
+            assert_eq!(outputs.len(), 2);
+            for (output, results) in outputs.iter().zip([&intermediate, &expected]) {
+                let XlaValue::Array(output) = output else { panic!("expected an array") };
+                for (device, result) in mesh.devices().iter().zip(results) {
+                    let shard = output.device_shard(device.id()).unwrap();
+                    assert_eq!(shard.copy_to_host_bytes().unwrap(), result[0].storage_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_warp_mma_gpu() {
+        let session = gpu_session();
+        let devices = session.client().addressable_devices().unwrap();
+        let (logical, _, types) = peer_types();
+        let mesh = DeviceMesh::new(logical, devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
+            .unwrap();
+        let kernel = exchange();
+
+        // Both ranks publish remote outputs before rank zero reads a row and sends it back to a different position.
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let ready = PeerStep::Wait { semaphore: 0, count: 2 };
+        let sender = [
+            PeerStep::Run,
+            publish,
+            ready,
+            PeerStep::Load {
+                rank: 1,
+                source: PeerWindow::new(3, 0),
+                destination: PeerWindow::new(3, 16),
+                elements: 16,
+            },
+            PeerStep::Store {
+                rank: 1,
+                source: PeerWindow::new(3, 16),
+                destination: PeerWindow::new(3, 32),
+                elements: 16,
+            },
+            PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
+        ];
+        let receiver = [PeerStep::Run, publish, ready, PeerStep::Wait { semaphore: 1, count: 1 }];
+        let protocol = kernel.verify_protocol(&mesh, [&sender, &receiver]).unwrap();
+        check_native_peer(&session, &protocol, Options::default(), types, [0, 31, 7].map(peer_inputs));
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_narrow_sum_gpu() {
+        let session = gpu_session();
+        let devices = session.client().addressable_devices().unwrap();
+        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let sharding = Sharding::new(logical.clone(), vec![ShardingDimension::sharded(["device"])]).unwrap();
+        let mesh = DeviceMesh::new(logical, devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
+            .unwrap();
+
+        // Both transfers overlap by all but one element, in opposite directions. The final strip contains a single
+        // element. Rank one must observe the complete multicast before it can return.
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let ready = PeerStep::Wait { semaphore: 0, count: 2 };
+        let first = PeerWindow::new(1, 0);
+        let second = PeerWindow::new(1, 1);
+        let sender = [
+            PeerStep::Run,
+            publish,
+            ready,
+            PeerStep::LoadReduce { source: first, destination: second, elements: 257, reduction: PeerReduction::Sum },
+            PeerStep::MulticastStore { source: second, destination: first, elements: 257 },
+            PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
+        ];
+        let receiver = [PeerStep::Run, publish, ready, PeerStep::Wait { semaphore: 1, count: 1 }];
+
+        // Exercise signed overflow, ties at the last finite FP8 value and cancellation. Exact host bytes distinguish a
+        // saturated result from the required infinity or NaN.
+        for (data_type, maximum, increment) in [
+            (DataType::BF16, 256.0f32, 1.0),
+            (DataType::F16, 2048.0, 1.0),
+            (DataType::F8E4M3FN, 448.0, 16.0),
+            (DataType::F8E5M2, 57344.0, 4096.0),
+        ] {
+            let input_type = ArrayType::new_static(data_type, [258]);
+            let input = KernelParameter::whole_array(input_type, KernelParameterAccess::ReadOnly).unwrap();
+            let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
+            let operation = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+            let definition =
+                KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?))
+                    .unwrap();
+            let kernel = PeerKernel::new(definition, vec![PeerBinding::Output { parameter: 1 }]).unwrap();
+            let protocol = kernel.verify_protocol(&mesh, [&sender, &receiver]).unwrap();
+            let inputs = [
+                [maximum, maximum, -maximum, 1.0, -1.0, 0.25, -3.0],
+                [increment, 2.0 * increment, -2.0 * increment, -1.0, 1.0, 0.125, 4.0],
+            ]
+            .map(|values| {
+                let values = Array::vector(values.into_iter().cycle().take(258).collect()).unwrap();
+                [values.convert_element_type(data_type).unwrap()]
+            });
+            let input_type = ArrayType::new_static(data_type, [516]).with_sharding(sharding.clone()).unwrap();
+            check_native_peer(&session, &protocol, Options::default(), [input_type], [inputs]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_exchange_sum_gpu() {
+        let session = gpu_session();
+        let (mesh, sharding) = vector_mesh(&session);
+
+        // Both ranks square their inputs, add the squares and scale the total by the input. The body keeps the input in
+        // shared memory while it waits for the total.
+        let array = ArrayType::new_static(DataType::U32, [1000]);
+        let input = KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap();
+        let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
+        let operation =
+            KernelCallOperation::new(Grid::empty(), vec![input, output.clone(), output.clone(), output]).unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let (definition, choice) = ExplicitKernel::trace(operation, &target, |kernel, references, _| {
+            let [local, partial, total, result] = references.as_slice() else { unreachable!() };
+            let value = local.read()?;
+            partial.write(&value.mul(&value)?)?;
+            kernel.exchange(&[partial], &[total])?;
+            result.write(&total.read()?.mul(&value)?)
+        })
+        .unwrap();
+        let kernel = PeerKernel::new(definition, vec![]).unwrap();
+        let steps = [
+            PeerStep::Run,
+            PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
+            PeerStep::Wait { semaphore: 0, count: 2 },
+            PeerStep::LoadReduce {
+                source: PeerWindow::new(1, 0),
+                destination: PeerWindow::new(2, 0),
+                elements: 1000,
+                reduction: PeerReduction::Sum,
+            },
+            PeerStep::Run,
+        ];
+        let protocol = kernel.verify_protocol(&mesh, [&steps, &steps]).unwrap();
+
+        // Counters or partial results that survive a launch would show up in the next one.
+        let cases = [1u32, 500, 7].map(|offset| {
+            [3u32, 11].map(|stride| [Array::vector((0..1000).map(|i| offset + stride * i).collect()).unwrap()])
+        });
+        let input_type = ArrayType::new_static(DataType::U32, [2000]).with_sharding(sharding).unwrap();
+        check_native_peer(&session, &protocol, Options::default().with_loop_schedule(choice), [input_type], cases);
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_exchange_gather_gpu() {
+        let session = gpu_session();
+        let (mesh, sharding) = vector_mesh(&session);
+
+        // The second input is the number of times that a rank updates its shard before it publishes the shard.
+        let whole = |data_type, extent, access| {
+            KernelParameter::whole_array(ArrayType::new_static(data_type, [extent]), access).unwrap()
+        };
+        let parameters = vec![
+            whole(DataType::U32, 64, KernelParameterAccess::ReadOnly),
+            whole(DataType::I32, 1, KernelParameterAccess::ReadOnly),
+            whole(DataType::U32, 64, KernelParameterAccess::WriteOnly),
+            whole(DataType::U32, 128, KernelParameterAccess::WriteOnly),
+            whole(DataType::U32, 128, KernelParameterAccess::WriteOnly),
+        ];
+        let operation = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let (definition, choice) = ExplicitKernel::trace(operation, &target, |kernel, references, _| {
+            let [local, steps, shard, gathered, result] = references.as_slice() else { unreachable!() };
+            let context = local.context();
+            let outputs = context.while_loop(
+                10_000,
+                None,
+                vec![local.read()?, steps.read()?.reshape([])?],
+                |context, values| values[1].greater_than(&context.scalar::<i32>(0)?),
+                |context, values| {
+                    let square = values[0].mul(&values[0])?;
+                    Ok(vec![square.add(&values[0])?, values[1].sub(&context.scalar::<i32>(1)?)?])
+                },
+            )?;
+            shard.write(&outputs[0])?;
+            kernel.exchange(&[shard], &[gathered])?;
+            let gathered = gathered.read()?;
+            result.write(&gathered.add(&gathered)?)
+        })
+        .unwrap();
+        let kernel = PeerKernel::new(definition, vec![]).unwrap();
+
+        // Rank zero stores its shard on both ranks and reads the other one. Rank one only copies its own shard.
+        let publish = PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]);
+        let ready = PeerStep::Wait { semaphore: 0, count: 2 };
+        let shard = PeerWindow::new(2, 0);
+        let (lower, upper) = (PeerWindow::new(3, 0), PeerWindow::new(3, 64));
+        let first = [
+            PeerStep::Run,
+            publish,
+            ready,
+            PeerStep::MulticastStore { source: shard, destination: lower, elements: 64 },
+            PeerStep::Signal(&[PeerSignal::Single { rank: 1, semaphore: 1, count: 1 }]),
+            PeerStep::Load { rank: 1, source: shard, destination: upper, elements: 64 },
+            PeerStep::Run,
+        ];
+        let second = [
+            PeerStep::Run,
+            publish,
+            ready,
+            PeerStep::Load { rank: 1, source: shard, destination: upper, elements: 64 },
+            PeerStep::Wait { semaphore: 1, count: 1 },
+            PeerStep::Run,
+        ];
+        let protocol = kernel.verify_protocol(&mesh, [&first, &second]).unwrap();
+
+        // Either rank can be the slow one. The other rank has to poll until the slow rank publishes its shard.
+        let cases = [[1, 10_000], [10_000, 1], [0, 0]].map(|steps| {
+            [0u32, 1].map(|rank| {
+                let values = (0..64).map(|i| 64 * rank + i).collect();
+                [Array::vector(values).unwrap(), Array::vector(vec![steps[rank as usize]]).unwrap()]
+            })
+        });
+        let types = [(DataType::U32, 128), (DataType::I32, 2)].map(|(data_type, extent)| {
+            ArrayType::new_static(data_type, [extent]).with_sharding(sharding.clone()).unwrap()
+        });
+        check_native_peer(&session, &protocol, Options::default().with_loop_schedule(choice), types, cases);
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_collective_matmul_gpu() {
+        const ROWS: usize = 128;
+        const COLUMNS: usize = 32;
+        const DEPTH: usize = 32;
+        const STEPS: usize = 3;
+        const CONTRACTED: usize = STEPS * DEPTH;
+
+        let session = gpu_session();
+
+        // This ports `collective_matmul_mgpu.py` of Pallas at JAX revision `532b404d` to two devices. The left matrix
+        // is split by rows, and each rank has its own right matrix. The last two inputs are the index of the rank and
+        // the number of times that the rank squares this index before it starts.
+        let whole = |data_type, shape: [usize; 2], access| {
+            KernelParameter::whole_array(ArrayType::new_static(data_type, shape), access).unwrap()
+        };
+        let parameters = vec![
+            whole(DataType::BF16, [ROWS, CONTRACTED], KernelParameterAccess::ReadOnly),
+            whole(DataType::BF16, [CONTRACTED, COLUMNS], KernelParameterAccess::ReadOnly),
+            whole(DataType::I32, [1, 1], KernelParameterAccess::ReadOnly),
+            whole(DataType::I32, [1, 1], KernelParameterAccess::ReadOnly),
+            whole(DataType::BF16, [ROWS, CONTRACTED], KernelParameterAccess::WriteOnly),
+            whole(DataType::BF16, [ROWS, CONTRACTED], KernelParameterAccess::WriteOnly),
+            whole(DataType::BF16, [2 * ROWS, COLUMNS], KernelParameterAccess::WriteOnly),
+        ];
+        let operation = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let (definition, choice) = ExplicitKernel::trace(operation, &target, |kernel, references, _| {
+            let [left, right, rank, delay, sent, received, output] = references.as_slice() else { unreachable!() };
+            let context = left.context();
+            let tmem = |operation, inputs: &[_]| {
+                context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation)), vec![], inputs)
+            };
+
+            // Zero and one are their own squares, so the delay does not change the index.
+            let state = context.while_loop(
+                10_000,
+                None,
+                vec![rank.read()?.reshape([])?, delay.read()?.reshape([])?],
+                |context, values| values[1].greater_than(&context.scalar::<i32>(0)?),
+                |context, values| Ok(vec![values[0].mul(&values[0])?, values[1].sub(&context.scalar::<i32>(1)?)?]),
+            )?;
+            let first = state[0].equal(&context.scalar::<i32>(0)?)?.broadcast_to([ROWS, COLUMNS])?;
+            let second = first.not()?;
+
+            let allocation =
+                TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type: DataType::F32 };
+            let accumulator = tmem(allocation, &[])?.remove(0);
+
+            // Every step stages one tile of each matrix. The first product also stores its left tiles on the other
+            // device while the tensor cores read them. The second product reads the shard that arrived in the meantime.
+            for (left, next, masks) in [(left, Some(sent), [&first, &second]), (received, None, [&second, &first])] {
+                for step in 0..STEPS {
+                    let range = step * DEPTH..(step + 1) * DEPTH;
+                    let tile = left.slice_ranges(&[None, Some(range.clone())])?.read()?;
+                    let right_tile = right.slice_ranges(&[Some(range.clone()), None])?.read()?;
+                    let product = TmemOperation::Mma { accumulate: step > 0 };
+                    let token = tmem(product, &[tile.clone(), right_tile, accumulator.clone()])?;
+                    tmem(TmemOperation::Commit, &token)?;
+                    if let Some(next) = next {
+                        next.slice_ranges(&[None, Some(range)])?.write(&tile)?;
+                    }
+                    tmem(TmemOperation::Wait, &token)?;
+                }
+
+                // Each product fills the row block of the rank that owns its shard.
+                let result = tmem(TmemOperation::Load, std::slice::from_ref(&accumulator))?.remove(0);
+                let result = result.convert_element_type(DataType::BF16)?;
+                for (rows, mask) in [0..ROWS, ROWS..2 * ROWS].into_iter().zip(masks) {
+                    context.masked_store(&output.slice_ranges(&[Some(rows), None])?, &result, mask)?;
+                }
+
+                if let Some(next) = next {
+                    kernel.exchange(&[next], &[received])?;
+                }
+            }
+
+            tmem(TmemOperation::Release, &[accumulator])?;
+            Ok(())
+        })
+        .unwrap();
+        let kernel = PeerKernel::new(definition, vec![PeerBinding::Output { parameter: 4 }]).unwrap();
+
+        // Each rank signals the other one after its last store. It then moves the shard that it received to an array
+        // that its body can read, since the body can only write the array that it shares with the other device.
+        let signals = [1, 0].map(|rank| [PeerSignal::Single { rank, semaphore: 0, count: 1 }]);
+        let steps = [0, 1].map(|rank| {
+            [
+                PeerStep::Run,
+                PeerStep::Signal(&signals[rank]),
+                PeerStep::Wait { semaphore: 0, count: 1 },
+                PeerStep::Load {
+                    rank,
+                    source: PeerWindow::new(4, 0),
+                    destination: PeerWindow::new(5, 0),
+                    elements: ROWS * CONTRACTED,
+                },
+                PeerStep::Run,
+            ]
+        });
+        let (mesh, _) = vector_mesh(&session);
+        let protocol = kernel.verify_protocol(&mesh, [&steps[0], &steps[1]]).unwrap();
+
+        // All elements are between -1 and 1, so the sums are exact in `BF16`.
+        let elements = |count: usize, seed: usize| -> Vec<f32> {
+            (0..count)
+                .map(|index| ((((index ^ seed) as u32).wrapping_mul(0x9e37_79b1) >> 16) % 3) as f32 - 1.0)
+                .collect()
+        };
+        let matrix = |columns: usize, elements: &[f32]| {
+            let elements = elements.iter().map(|&element| bf16::from_f32(element)).collect::<Vec<_>>();
+            Array::matrix(elements.len() / columns, columns, elements).unwrap()
+        };
+
+        // Either rank can be the slow one.
+        let cases = [[1, 10_000], [10_000, 1]].map(|delays: [i32; 2]| {
+            let left = delays.map(|delay| elements(ROWS * CONTRACTED, delay as usize));
+            let right = delays.map(|delay| elements(CONTRACTED * COLUMNS, delay as usize + 1));
+            let inputs = [0, 1].map(|rank| {
+                [
+                    matrix(CONTRACTED, &left[rank]),
+                    matrix(COLUMNS, &right[rank]),
+                    Array::matrix(1, 1, vec![rank as i32]).unwrap(),
+                    Array::matrix(1, 1, vec![delays[rank]]).unwrap(),
+                ]
+            });
+
+            // Every rank holds the product of all rows with its own right matrix.
+            let outputs = protocol.interpret([&inputs[0], &inputs[1]], 1).unwrap();
+            for (outputs, right) in outputs.iter().zip(&right) {
+                let product = left.iter().flat_map(|left| left.chunks(CONTRACTED)).flat_map(|row| {
+                    (0..COLUMNS).map(move |column| {
+                        row.iter().zip(right[column..].iter().step_by(COLUMNS)).map(|(left, right)| left * right).sum()
+                    })
+                });
+                assert_eq!(outputs[2], matrix(COLUMNS, &product.collect::<Vec<f32>>()));
+            }
+            inputs
+        });
+
+        let rows = vec![ShardingDimension::sharded(["device"]), ShardingDimension::Replicated];
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), rows).unwrap();
+        let types = [
+            (DataType::BF16, [2 * ROWS, CONTRACTED]),
+            (DataType::BF16, [2 * CONTRACTED, COLUMNS]),
+            (DataType::I32, [2, 1]),
+            (DataType::I32, [2, 1]),
+        ]
+        .map(|(data_type, shape)| ArrayType::new_static(data_type, shape).with_sharding(sharding.clone()).unwrap());
+        check_native_peer(&session, &protocol, Options::default().with_loop_schedule(choice), types, cases);
+    }
+
+    #[test]
+    #[ignore = "requires two peer-connected B200 GPUs and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_bind_peers_blocks_gpu() {
+        let session = gpu_session();
+        let (mesh, _) = vector_mesh(&session);
+        let rows = vec![ShardingDimension::sharded(["device"]), ShardingDimension::Replicated];
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), rows).unwrap();
+
+        // Every block has 128 threads, so a B200 can hold at most 2,368 of them at once. All blocks must finish before
+        // block zero signals. The other rank then returns the output that they wrote.
+        let kernel = add_rows_on_peer::definition(&ArrayType::new_static(DataType::U32, [4096, 8])).unwrap();
+        let steps = [
+            PeerStep::Run,
+            PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
+            PeerStep::Wait { semaphore: 0, count: 2 },
+        ];
+        let protocol = kernel.verify_protocol(&mesh, [&steps, &steps]).unwrap();
+        let cases = [1u32, 9].map(|offset| {
+            [3u32, 5].map(|stride| {
+                let values = (0..4096 * 8).map(|i| offset + stride * i).collect();
+                [Array::matrix(4096, 8, values).unwrap()]
+            })
+        });
+        let input_type = ArrayType::new_static(DataType::U32, [8192, 8]).with_sharding(sharding).unwrap();
+        check_native_peer(&session, &protocol, Options::default(), [input_type], cases);
     }
 }
