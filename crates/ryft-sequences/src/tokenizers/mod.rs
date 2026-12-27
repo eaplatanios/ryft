@@ -335,10 +335,8 @@ pub trait Tokenizer {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Incremental text encoder that [`Tokenizer::encoder`] returns. Concatenate the tokens returned by [`Self::encode`] and
-/// [`Self::finish`] to get the same tokens as encoding the complete text with [`Tokenizer::encode`]. Later text can
+/// Incremental text encoder that [`Tokenizer::encoder`] returns. Concatenate the tokens returned by [`Self::encode`]
+/// and [`Self::finish`] to get the same tokens as encoding the complete text with [`Tokenizer::encode`]. Later text can
 /// change the tokens at the end of a chunk, so a chunk can yield no tokens or the tokens of earlier chunks.
 pub trait TokenEncoder {
     /// Consumes the next chunk of `text` and returns the tokens determined so far.
@@ -389,8 +387,10 @@ impl<F: Fn(&str, bool) -> Result<(Vec<TokenId>, usize), TokenizerError>> TokenEn
     }
 }
 
-/// [`Processor`] that encodes text with a [`Tokenizer`]. Create one with [`Tokenizer::encoder_with_alignment`]. It
-/// accepts a [`str`] and any type that refers to one, such as [`String`].
+// TODO(eaplatanios): Review from here onwards.
+
+/// [`Processor`] that encodes text with a [`Tokenizer`]. Create one with [`Tokenizer::encoder_with_alignment`].
+/// It accepts a [`str`] and any type that refers to one, such as [`String`].
 #[derive(Clone, Debug)]
 pub struct TokenizationEncodingProcessor<'o, T: ?Sized> {
     /// Tokenizer that encodes the text.
