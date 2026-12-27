@@ -23,9 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and provide a compiler binding for each extension family.
 - Added `KernelStagingContext::stage_peer_protocol` to transfer or reduce windows of completed outputs between kernel
   calls on a manual mesh axis. Both this method and `stage_peer_kernel` support kernel extensions.
-- Added `PeerKernelBinding` for compilers that let the kernels on a pair of devices read and write each other's buffers
-  directly. The signals, waits and transfers of the protocol run before and after each device's kernel body, as well as
-  at its exchange points. Kernels that access only their own buffers can run on up to eight devices.
+- Forward differentiation of a pure portable kernel can now stage a single call for both primal and tangent outputs.
+  Aliased and peer calls still need explicit rules.
+- Kernel batching supports scalar prefetch values shared by all items or mapped per item. Native compilation requires
+  host specialization of those values.
+- Added `PeerKernelBinding` for compilers that let kernels access buffers on neighboring devices directly. The binding
+  and `stage_peer_kernel` support rings of two to eight devices. Each rank reads peer inputs from its predecessor and
+  writes peer outputs to its successor. Native protocols can signal, wait and transfer data before and after the kernel
+  body and at its exchange points.
+- Added collective memory placement for the unaliased outputs that native Mosaic GPU peer kernels access through
+  symmetric addresses. The private counters keep their ordinary storage on each device.
 - Added the lowering of `SingularValueDecompositionOperation` to a loop of one-sided Jacobi rotations, with outputs of
   `NaN` for matrices whose decomposition does not converge.
 - Added the lowering of `ShiftOperation` to `stablehlo.shift_left`, `stablehlo.shift_right_logical` and

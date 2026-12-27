@@ -12,21 +12,26 @@
 //! a custom call. The resulting program shares the in-memory cache and PJRT completion fences of other XLA
 //! programs. A live [`Session`](crate::Session) can also execute the call directly.
 //!
-//! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
-//! validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
+//! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined
+//! here to validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
 //! [`KernelCustomCall::from_output`] retain the verified source alongside the selected [`CustomCallOperation`].
 //! Use [`KernelCustomCall::bind`] to stage that call or [`KernelCustomCall::operation`] to inspect it.
 //! Adapters can use [`KernelCallOperationExtension`] to check buffer layouts and
 //! [`CustomCallOperationKernelExtension`] to inspect and validate a custom call's kernel identity annotations.
 //!
-//! Wrap an ordinary kernel in [`composite`](ryft_core::composite) to give its call a derivative or batching rule on
-//! [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel. Plain calls have no implicit
-//! derivative. For rules traced immediately, attach the programs with [`KernelStagingContext::stage_kernel_with_jvp`],
+//! Forward mode can compute the primal outputs and their tangents in one kernel call when the body satisfies
+//! [`VerifiedKernel::jvp`]. Use an explicit rule for aliases, peer communication, linearization and reverse mode.
+//! Wrap an ordinary kernel in a [`composite`](ryft_core::composite) to give its call a derivative or batching rule
+//! on [`ArrayTracer`](crate::ArrayTracer) values. The primal retains the native kernel. For rules traced immediately,
+//! attach the programs with [`KernelStagingContext::stage_kernel_with_jvp`],
 //! [`KernelStagingContext::stage_kernel_with_vjp`], or [`KernelStagingContext::stage_kernel_with_fallback`].
-//! Use [`KernelStagingContext::stage_kernel_with_rules`] for a registered rule source. Specialize scalar prefetch
-//! values with [`KernelDefinition::specialize_prefetch`] before staging. Partial evaluation keeps the call in the
-//! residual program and rejects a complete set of known prefetch inputs because it cannot implicitly transfer
-//! captured XLA values to the host.
+//! Use [`KernelStagingContext::stage_kernel_with_rules`] for a registered rule source.
+//!
+//! Batching preserves shared scalar prefetch inputs. When a scalar varies across the batch, a scan stages
+//! the original call for each item. Native compilation needs concrete grid bounds and prefetch values. Use
+//! [`KernelDefinition::specialize_grid`] and [`KernelDefinition::specialize_prefetch`] on the host before staging
+//! those calls. Partial evaluation keeps the call in the residual program and rejects a complete set of known
+//! prefetch inputs because it cannot implicitly transfer captured XLA values to the host.
 //!
 //! Per-shard compilation retains the full sharding metadata and requires inputs to be local to the device. Each axis
 //! that an input is sharded over or varies along must be manual and bound by an enclosing shard map with the same

@@ -227,9 +227,12 @@ files, or cover tuning and profiling records. A peer cannot provide an executabl
 
 ## Kernel Rules
 
-Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis to
-the call. Differentiation requires an explicit rule. Wrap the call in a [projected composite][composites] to supply one.
-The ordinary forward pass still needs a [kernel compiler binding](#native-kernels) for the target XLA device.
+Calling a [portable kernel][kernel-example] with XLA tracers stages its native computation. Ryft can add a batch axis
+to the call. For a pure kernel with separate inputs and outputs, forward mode can compute the primal and tangent arrays
+in one call. See [`VerifiedKernel::jvp`](../ryft-kernels/src/transforms.rs) for the supported operations. Aliased
+inputs, peer communication, linearization and reverse mode require an explicit rule. Wrap the call in a
+[projected composite][composites] to supply one. The native computation still needs a
+[kernel compiler binding](#native-kernels) for the target XLA device.
 
 Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default `xla` feature and
 [native libraries][xla-sys-example]. It runs on the host without a GPU and prints the transformed programs.
