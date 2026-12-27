@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Changed
 
+- Moved `Nvfp4ScaleSelection` to `ryft-core`. Import it from `ryft_core` or `ryft` when calling `encode_nvfp4`.
 - Moved the file systems and `MemoryLimits` to `ryft-core`. Import them from `ryft_core` or `ryft`. The `object-store`
   feature now enables the `ryft-core` feature with the same name.
 - Renamed `CheckpointPath` to `FileSystemPath` and `CheckpointOperationContext` to `TransferContext`. The

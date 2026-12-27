@@ -6,6 +6,9 @@ limits. Choose the sections for the behavior under test.
 
 ## Test Ownership and Order
 
+- Prefer unit tests whenever they can cover the behavior. Add an integration test under a crate's `tests/` directory
+  only for what a unit test cannot reach, such as a derive macro used from another crate. Device tests are unit tests
+  too, with an `#[ignore = "requires ..."]` reason and the feature gate that their dependencies need.
 - Keep unit tests colocated in the owning module under `#[cfg(test)] mod tests`. Make colocated module tests primarily
   cover behavior implemented in that module; move incidental downstream behavior coverage to the operation, transform,
   or helper module that owns it. When moving an implementation, move its owning tests and any exclusive fixtures with

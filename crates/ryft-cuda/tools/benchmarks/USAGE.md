@@ -70,17 +70,18 @@ stay unchanged.
 
 Each process compiles a whole-array `i64` complement of shape `[1024, 1024]` once and restores the same manifest and
 cubin in both builds. Before timing steady state, it checks the whole allocation against a host snapshot, including
-guards and untouched inputs. The five layouts are disjoint, exactly in place, shifted by one word in either direction
-and shifted forward by a quarter of the array. The runner checks pool policy and cleanup too.
+guards and untouched inputs. The five layouts are disjoint, exactly in place, shifted by two words in either direction
+and shifted forward by a quarter of the array. A two-word shift preserves the required 16-byte alignment.
+The runner checks pool policy and cleanup too.
 
-- `sync` measures direct calls without live explicit graphs. The one-word shifts use batches of 1, 4, 16 and 64 launches
+- `sync` measures direct calls without live explicit graphs. The short shifts use batches of 1, 4, 16 and 64 launches
   per stream wait. The other layouts use 1 and 64.
-- `fixed` keeps captures alive on one set of bindings. It measures replay for both one-word shifts, mixes direct calls
+- `fixed` keeps captures alive on one set of bindings. It measures replay for both short shifts, mixes direct calls
   and replays across all five layouts in 64-call batches, then measures the shifts directly (`held`). After timing, it
-  changes the input and replays each forward one-word shift twice without an intervening wait. The full allocation must
+  changes the input and replays each short forward shift twice without an intervening wait. The full allocation must
   match both shifts in sequence, including the guards.
 - `rotating` runs the mixed workload across eight regions of the same allocation.
-- `crossover` repeats the rotating workload and measures replay alone for both one-word shifts. Both builds submit each
+- `crossover` repeats the rotating workload and measures replay alone for both short shifts. Both builds submit each
   live graph with its original scratch storage. Only the temporary copies of `graphs.rs` receive [the
   patch](graphs.patch). The fixture changes the borrowed replay target between synchronized rounds and keeps both owners
   alive through the final wait. Use this experiment only when both captures have the same semantics and the change under

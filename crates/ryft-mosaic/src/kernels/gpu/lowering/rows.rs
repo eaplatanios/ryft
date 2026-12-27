@@ -1,10 +1,75 @@
-//! Register values between two matrix products. Each computation thread owns one row of the first product.
+//! Arithmetic that each computation thread performs on its own row between the matrix products of a product pipeline.
 //!
-//! Walk back from the second product's input and the loop updates to find the elements the thread needs. A single
-//! register holds a uniform scalar or the thread's own row statistic. A full row holds consecutive columns of the
-//! product or a read-only tile. Keep the original instructions and their evaluation order.
-
-use std::iter::once;
+//! The projections of a pipeline leave their results in tensor memory. The loop body then combines those results
+//! element by element, possibly with staged tiles and row statistics, into the left-hand side input of the next product
+//! or into a tile store. This module keeps that work in registers. Every computation thread evaluates the original
+//! instructions, in their original order, for the one row that it owns, so the threads exchange no intermediate values.
+//!
+//! # Row Ownership
+//!
+//! With 128 computation threads, thread `t` owns row `t` of every projection and is thread `t % 32` of its warp. For
+//! example, thread 36 is thread 4 of warp 1 and reads row 36. The strip number selects the columns that the thread
+//! reads from its row.
+//!
+//! ```text
+//!                `products[0]`, 128 columns         `products[1]`, 128 columns
+//!                0    16   32        112  128       0    16   32        112  128
+//!              ┌────┬────┬────┬┄┄┄┄┬────┐         ┌────┬────┬────┬┄┄┄┄┬────┐
+//!   thread 0   │ s0 │ s1 │ s2 │    │ s7 │         │ s0 │ s1 │ s2 │    │ s7 │   row 0
+//!              ├────┼────┼────┼┄┄┄┄┼────┤         ├────┼────┼────┼┄┄┄┄┼────┤
+//!       ┆      ┆    ┆    ┆    ┆    ┆    ┆         ┆    ┆    ┆    ┆    ┆    ┆     ┆
+//!              ├────┼────┼────┼┄┄┄┄┼────┤         ├────┼────┼────┼┄┄┄┄┼────┤
+//!   thread 127 │ s0 │ s1 │ s2 │    │ s7 │         │ s0 │ s1 │ s2 │    │ s7 │   row 127
+//!              └────┴────┴────┴┄┄┄┄┴────┘         └────┴────┴────┴┄┄┄┄┴────┘
+//! ```
+//!
+//! [`Lowering::compute_rows`] holds complete rows in registers. [`Lowering::publish_product_rows`] instead works on
+//! one strip at a time. It reads the [`STRIP`] columns of strip `s0` from both projections, computes and stores the
+//! matching columns of its results, and only then reads `s1`. A thread therefore never holds both complete rows.
+//! The collective schedule divides the rows differently, as [`Lowering::publish_collective_rows`] illustrates.
+//!
+//! # Planning
+//!
+//! [`Rows::new`] walks the loop body backwards from the values that the pipeline consumes, which are the left-hand side
+//! input of the update, the factor that rescales the sum, the next values of the row scalars that the loop carries, and
+//! the stored tiles. It records how many elements of each value one thread needs. This number is the _width_ of the
+//! value and it is zero, one, or the number of `columns` of a projection. The walk ends at the following sources.
+//!
+//!   | Source                                 | Shape                       | Width          | Contents              |
+//!   | -------------------------------------- | --------------------------- | -------------- | --------------------- |
+//!   | Scalar, dimension or table entry       | One element                 | 1              | Same for every thread |
+//!   | Row scalar, carried or invariant       | `[128]` or `[128, 1]`       | 1              | Element `t`           |
+//!   | Projection                             | `[128, columns]`            | `columns`      | Row `t`               |
+//!   | Read-only tile with a single row       | `columns` elements          | `columns`      | Same for every thread |
+//!   | Staged tile with a row for each thread | `[128]` or `[128, columns]` | 1 or `columns` | Row `t`               |
+//!
+//! A reduction over the columns of a row also has width one, because each thread computes the statistic of its own row.
+//! A staged tile in the last case can have a different shape when the loop loads it, because [`tile_elements`] follows
+//! its elements through reshapes, transpositions and broadcasts, and [`StagedRow`] describes where each row starts.
+//!
+//! The plan declines a body in which a thread would need an element of another row, an input that is not staged, or the
+//! same value once as a row and once as a scalar. The caller then falls back to another lowering of the loop.
+//! [`ProductPipeline`](crate::kernels::gpu::lowering::products::ProductPipeline) builds one [`Rows`] for each loop in
+//! its chain and [`DualProducts`](crate::kernels::gpu::lowering::dual::DualProducts) builds one for its single loop.
+//!
+//! # Emission
+//!
+//!   | Function                              | Schedule                      | Results                             |
+//!   | ------------------------------------- | ----------------------------- | ----------------------------------- |
+//!   | [`Lowering::compute_rows`]            | Product pipeline in one block | Registers that the caller stores    |
+//!   | [`Lowering::publish_product_rows`]    | Independent dual products     | Three `BF16` tiles in shared memory |
+//!   | [`Lowering::publish_collective_rows`] | Collective dual products      | Three half tiles in shared memory   |
+//!
+//! All three load the staged inputs, load the projections and evaluate the instructions. None of them makes its results
+//! visible to other threads at the end. The caller fences the stores and then signals or joins the consumers.
+//!
+//! # Selections
+//!
+//! Masking a row repeats one comparison in every column. When the plan finds an ordered `U32` comparison that guards
+//! enough selections, [`Lowering::all_columns`] first tries to prove from the bounds of its inputs that the comparison
+//! is true in every column of every row that the warp owns. If the proof succeeds at run time, each selection takes its
+//! true input without evaluating the comparison. Otherwise a fallback block evaluates the comparison for every column.
+//! Both paths produce the same values, because a selection with a true predicate returns its true input.
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, ComparisonDirection,
@@ -13,65 +78,153 @@ use ryft_core::{
 use ryft_kernels::{KernelExtension, KernelOperation};
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
-use ryft_mlir::dialects::{arith, llvm, scf};
+use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
 use ryft_mlir::{Block, DetachedBlock, Operation, Type, TypeRef, UnknownLocationRef, Value};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::arrays::{
     element_bits, integer_predicate, is_pointwise, one_bits, reduction_identity, splat,
 };
+use crate::kernels::gpu::lowering::dual::collective::CollectiveBarriers;
 use crate::kernels::gpu::lowering::module::element_type;
+use crate::kernels::gpu::lowering::pipeline::MATRIX_COLUMNS;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append, shape};
+use crate::kernels::gpu::scheduling::placement::Completion;
 
-/// Per-thread storage for the live part of the source region.
+/// Number of columns that [`Lowering::publish_product_rows`] reads from each projection and staged row at a time.
+/// The 128 columns of a row take eight strips.
+const STRIP: usize = 16;
+
+/// Plan for the values that one thread computes for its own row in one iteration of a product loop.
+///
+/// Planning builds an instance with [`Rows::new`] for each loop that a product pipeline or a pair of dual products
+/// replaces. Emission passes it back to [`Lowering::compute_rows`], [`Lowering::publish_product_rows`] or
+/// [`Lowering::publish_collective_rows`] together with the same loop body. Every [`AtomId`] refers to that body.
 pub(super) struct Rows {
-    /// Number of elements each thread needs per body atom. Zero skips the atom and one selects a scalar.
+    /// Number of elements that each thread needs of each body atom, indexed by atom. Zero skips the atom, one selects a
+    /// scalar, and any other value is the number of columns of a complete row.
     widths: Vec<usize>,
 
-    /// Output atom of the first product, supplied by a tensor memory load.
-    product: AtomId,
+    /// Projections in the order of their columns in tensor memory. All of them have the same number of columns. Empty
+    /// if the rows come from staged inputs.
+    products: Vec<AtomId>,
 
-    /// Atom holding the converted left-hand side input to the second product.
-    left: AtomId,
+    /// Left-hand side input to the accumulating product, before block quantization if needed. Absent if the loop has no
+    /// update or if the rows feed their products through `stores`.
+    left: Option<AtomId>,
 
-    /// Scalar applied to this row of the running sum before the second product, if the loop rescales the sum.
+    /// Arrays whose rows the loop stores, in store order. Each thread writes the consecutive elements of its own row.
+    /// For dual products these are the left-hand side inputs of the two sums. Shape changes between the array and the
+    /// store are already removed.
+    stores: Vec<AtomId>,
+
+    /// Arrays read directly from a staged tile in which every thread has its own row, with the position of that row.
+    /// The instructions that produce these arrays are never evaluated.
+    staged: Vec<(AtomId, StagedRow)>,
+
+    /// Scalar applied to this row of the running sum before the update, if the loop rescales the sum.
     factor: Option<AtomId>,
 
     /// Body outputs that replace the row scalars together at the end of each iteration, in carry order.
     updates: Vec<AtomId>,
 
-    /// Shared comparison whose bounds can let a warp skip the same predicate at several selections.
+    /// Comparison that [`Lowering::all_columns`] tries to prove, so that an entire warp can skip evaluating it at one
+    /// or more selections.
     predicate: Option<AtomId>,
 
-    /// Ordered comparisons of consecutive unsigned columns that can use offsets from the first column.
+    /// Whether each body atom is an ordered comparison of consecutive unsigned columns with one bound per row, indexed
+    /// by atom. [`Lowering::compare_columns`] emits these comparisons using offsets from the first column.
     relative: Vec<bool>,
 
-    /// Estimated scalar work after unrolling reductions and repeating the predicate at each selection.
+    /// Estimated number of scalar operations per thread and iteration, after unrolling the reductions and repeating the
+    /// predicate at each selection.
     work: usize,
 }
 
 impl Rows {
-    /// Declines layouts that need a different row, an unstaged input or incompatible indexing of the same value.
+    /// Plans the row arithmetic of a loop body by walking its instructions backwards from the requested values.
+    ///
+    /// Returns `None` if a thread would need an element of a different row, an input that is not staged, or the same
+    /// value with two different widths. It also declines unsupported operations, literals whose elements differ, and
+    /// stores of partial 16-byte groups. The caller then abandons the product pipeline or the dual products.
+    ///
+    /// # Parameters
+    ///
+    ///   - `body`: Body region of the loop.
+    ///   - `columns`: Number of columns of every projection and of `left`.
+    ///   - `products`: Projections of shape `[128, columns]` in the order of their tensor memory columns. The rows must
+    ///     read each of them.
+    ///   - `left`: Left-hand side input of the update before any block quantization, if the loop has an update.
+    ///   - `factor`: Value that rescales the running sum, if any. Each thread needs one element of it.
+    ///   - `carries`: Positions of the loop state that hold one scalar per row and change across iterations.
+    ///   - `available`: Staged tiles, table entries and invariant rows supplied to the computation warps.
+    ///   - `stored`: Values that the caller stores, in store order. A product pipeline passes the values of its tile
+    ///     stores and dual products pass the left-hand side inputs of their two sums.
     pub(super) fn new<Extension: KernelExtension>(
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         columns: usize,
-        product: AtomId,
-        left: AtomId,
+        products: Vec<AtomId>,
+        left: Option<AtomId>,
         factor: Option<AtomId>,
         carries: &[usize],
-        staged: &[AtomId],
+        available: &[AtomId],
+        stored: &[AtomId],
     ) -> Option<Self> {
         let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().ok().cloned();
         let dimensions = |id| array(id)?.static_dimensions();
-        if dimensions(product)? != [128, columns]
-            || dimensions(left)? != [128, columns]
-            || !matches!(array(left)?.data_type(), DataType::F16 | DataType::BF16)
-        {
+        if products.iter().any(|&product| dimensions(product).as_deref() != Some(&[128, columns])) {
             return None;
         }
 
         let mut widths = vec![0; body.atoms().len()];
-        widths[left.index()] = columns;
+        if let Some(left) = left {
+            if dimensions(left)? != [128, columns]
+                || !matches!(
+                    array(left)?.data_type(),
+                    DataType::F16 | DataType::BF16 | DataType::F32 | DataType::F8E4M3FN
+                )
+            {
+                return None;
+            }
+            widths[left.index()] = columns;
+        }
+
+        // A stored tile usually flattens the rows. Look through shape changes, which keep the order of the elements.
+        let mut stores = Vec::with_capacity(stored.len());
+        for &value in stored {
+            let mut value = value;
+            let width = loop {
+                match dimensions(value)?.as_slice() {
+                    [128] | [128, 1] => break 1,
+                    &[128, width] if width == columns => break width,
+                    _ => {}
+                }
+
+                let producer = body.instructions().iter().find(|producer| producer.outputs() == [value])?;
+                let KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reshape(_))) =
+                    producer.operation()
+                else {
+                    return None;
+                };
+
+                value = producer.inputs()[0];
+            };
+
+            let data_type = array(value)?.data_type();
+            let bits = data_type.bit_width();
+            if !matches!(bits, 16 | 32) && data_type != DataType::F8E4M3FN
+                || width > 1 && !(bits * width).is_multiple_of(128)
+            {
+                return None;
+            }
+
+            require_width(&mut widths, value, width)?;
+
+            stores.push(value);
+        }
+
+        let candidates = staged_rows(body, available, columns);
+        let mut selected = Vec::new();
 
         let mut updates = Vec::with_capacity(carries.len());
         for &position in carries {
@@ -88,22 +241,40 @@ impl Rows {
 
         let mut work = 0usize;
         let mut selections = vec![0usize; widths.len()];
+
+        // Choose the comparison that guards the most selections. It must guard at least two, or at least one if the
+        // loop stores tiles, because a single selection can guard a stored tile. The walk visits users before
+        // producers, so ties go to the outer guard.
+        let mut uses = usize::from(stores.is_empty());
         let mut predicate = None;
         for instruction in body.instructions().iter().rev() {
-            let [output] = instruction.outputs() else { continue };
+            let [output] = instruction.outputs() else {
+                // The caller encodes the completed rows. No row operation may read one of the encoded outputs.
+                if instruction.outputs().iter().any(|output| widths[output.index()] != 0) {
+                    return None;
+                }
+                continue;
+            };
+
             let width = widths[output.index()];
-            if width == 0 || *output == product {
+            if width == 0 || products.contains(output) {
                 continue;
             }
 
             work = work.checked_add(width)?;
 
+            // Every thread has its own elements of this array in the slot, so none of its producers need evaluation.
+            if let Some(&(_, row)) = candidates.iter().find(|(atom, row)| atom == output && row.width == width) {
+                selected.push((*output, row));
+                continue;
+            }
+
             let inputs = instruction.inputs();
             match instruction.operation() {
-                KernelOperation::TileLoad(_) if staged.contains(output) => {
-                    // The table entry is a scalar. Other staged inputs supply one contiguous row to every lane.
+                KernelOperation::TileLoad(_) if available.contains(output) => {
+                    // A table entry is a scalar. Other staged inputs supply the same contiguous row to every thread.
                     if array(*output)?.element_count().ok()?? != width
-                        || width == 1 && array(*output)?.data_type() != DataType::U8
+                        || width == 1 && !matches!(array(*output)?.data_type(), DataType::U8 | DataType::U32)
                     {
                         return None;
                     }
@@ -178,7 +349,7 @@ impl Rows {
                             }
 
                             if width == columns
-                                && selections[output.index()] > 1
+                                && selections[output.index()] > uses
                                 && let ArrayOperation::Compare(compare) = operation
                                 && !matches!(
                                     compare.direction(),
@@ -186,6 +357,7 @@ impl Rows {
                                 )
                                 && array(inputs[0])?.data_type() == DataType::U32
                             {
+                                uses = selections[output.index()];
                                 predicate = Some(*output);
                             }
 
@@ -201,13 +373,25 @@ impl Rows {
             }
         }
 
+        for &product in &products {
+            if widths[product.index()] != columns {
+                return None;
+            }
+        }
+
         for (position, input) in body.input_ids().iter().enumerate() {
             if widths[input.index()] == 0 {
                 continue;
             }
 
             let valid = match body.atoms()[input.index()].r#type().as_ref() {
-                ArrayIrType::Array(array) => array.rank() == 0 || carries.contains(&position),
+                ArrayIrType::Array(array) => {
+                    array.rank() == 0
+                        || carries.contains(&position)
+                        || available.contains(input)
+                            && body.output_ids().get(position) == Some(input)
+                            && matches!(array.static_shape()?.dimensions(), [128] | [128, 1])
+                }
                 ArrayIrType::Dimension(_) => true,
                 ArrayIrType::Reference(_) => false,
             };
@@ -225,44 +409,98 @@ impl Rows {
             }
         }
 
-        // Translate each bound once and correct each comparison for wrapping subtraction.
+        // A relative comparison translates its bound once with two operations. Each column then needs four operations
+        // in addition to the one already counted, because the result must be corrected for wrapping subtraction.
         let relative = Self::relative_comparisons(body, &widths)?;
         let comparisons = relative.iter().filter(|&&relative| relative).count();
         work = work.checked_add(comparisons.checked_mul(2 + 4 * columns)?)?;
 
-        // Bound the cost of materializing the predicate separately at each selection.
+        // Each selection can evaluate the predicate again in its own fallback block. Charging all of the work once per
+        // selection bounds that cost.
         if let Some(predicate) = predicate {
             work = work.checked_mul(selections[predicate.index()])?;
         }
 
-        (widths[product.index()] == columns).then_some(Self {
-            widths,
-            product,
-            left,
-            factor,
-            updates,
-            predicate,
-            relative,
-            work,
-        })
+        Some(Self { widths, products, left, stores, staged: selected, factor, updates, predicate, relative, work })
     }
 
-    /// Charges each scalar evaluation, including the unrolled steps of a row reduction.
+    /// Returns the estimated number of scalar operations that one thread evaluates per iteration, including the
+    /// unrolled steps of each row reduction.
+    ///
+    /// The source limit on instructions counts a row operation once, although emission repeats it for every column. The
+    /// caller therefore abandons its schedule if this estimate exceeds the
+    /// [limit](crate::kernels::gpu::Options::maximum_instructions).
     pub(super) fn work(&self) -> usize {
         self.work
     }
 
-    /// Recognizes shifted column indices compared with one bound per row. Translating arbitrary inputs to a
-    /// common origin would add work without eliminating any per-column arithmetic.
+    /// Returns whether a thread can compute both stored rows from one range of columns at a time.
+    ///
+    /// This requires two `F32` projections and two stored tiles of type `data_type`, each with 128 columns, and no
+    /// reduction among the needed instructions. A reduction would combine elements across strips. Dual products always
+    /// divide the columns of a row, so planning declines them if this function returns `false`.
+    pub(super) fn supports_strips<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        data_type: DataType,
+    ) -> bool {
+        self.products.len() == 2
+            && self.stores.len() == 2
+            && self.products.iter().all(|id| {
+                self.widths[id.index()] == 128
+                    && body.atoms()[id.index()].r#type().as_array_type().unwrap().data_type() == DataType::F32
+            })
+            && self.stores.iter().all(|id| {
+                self.widths[id.index()] == 128
+                    && body.atoms()[id.index()].r#type().as_array_type().unwrap().data_type() == data_type
+            })
+            && !body.instructions().iter().any(|instruction| {
+                matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Reduce(_)))
+                ) && self.widths[instruction.outputs()[0].index()] != 0
+            })
+    }
+
+    /// Returns whether the second stored tile needs the first projection but not the second one.
+    ///
+    /// The collective schedule then publishes the second tile as soon as the first projection completes, and the
+    /// product that reads the tile can start while the second projection is still in flight. Otherwise the threads wait
+    /// for both projections before they compute either tile. The answer includes the inputs of every selection
+    /// predicate, so the first projection suffices even on partial tiles, where the fallback evaluates the predicate.
+    pub(super) fn supports_early_store<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    ) -> bool {
+        let [first, second] = self.products.as_slice() else { return false };
+        let [_, output] = self.stores.as_slice() else { return false };
+        let widths = self.required_widths(body, [*output], None);
+        widths[first.index()] != 0 && widths[second.index()] == 0
+    }
+
+    /// Marks the ordered `U32` comparisons that have a shifted column index (e.g., `start + column`) as their left-hand
+    /// side input and one bound per row as their right-hand side input. The result has one flag per body atom.
+    ///
+    /// [`Lowering::compare_columns`] rewrites these comparisons relative to the first column, where the offset of each
+    /// column is a constant. Translating arbitrary inputs to a common origin would add work without eliminating any
+    /// arithmetic per column.
     fn relative_comparisons<Extension: KernelExtension>(
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         widths: &[usize],
     ) -> Option<Vec<bool>> {
+        /// How the elements of a value vary across the columns of one row.
         #[derive(Copy, Clone)]
         enum Columns {
+            /// One element for the entire row.
             Uniform,
+
+            /// The column index itself.
             Index,
+
+            /// The column index plus one or more uniform values.
             Shifted,
+
+            /// Any other row.
             Other,
         }
 
@@ -314,31 +552,60 @@ impl Rows {
         Some(relative)
     }
 
-    /// Both selection inputs come from the enclosing block. Omit the predicate and its producers unless another output
-    /// still reads them. All remaining readers keep their original column indices.
+    /// Returns the widths that the enclosing block evaluates when each selection on `predicate` has a fallback block.
+    ///
+    /// The enclosing block still computes both data inputs of each selection. The result omits the predicate and its
+    /// producers unless another output still reads them. Every other width is unchanged, so all remaining readers keep
+    /// their original column indices.
     fn direct_widths<Extension: KernelExtension>(
         &self,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         predicate: AtomId,
     ) -> Vec<usize> {
+        let outputs = self.left.iter().chain(&self.factor).chain(&self.updates).chain(&self.stores);
+        self.required_widths(body, outputs.copied(), Some(predicate))
+    }
+
+    /// Traces `outputs` back to their sources and returns the planned width of every atom that they need. All other
+    /// atoms have width zero.
+    ///
+    /// The walk stops at projections, tile loads and staged rows. If `predicate` is present, selections on that value
+    /// do not count as readers of it.
+    fn required_widths<Extension: KernelExtension>(
+        &self,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        outputs: impl IntoIterator<Item = AtomId>,
+        predicate: Option<AtomId>,
+    ) -> Vec<usize> {
         let mut widths = vec![0; self.widths.len()];
-        for &root in once(&self.left).chain(&self.factor).chain(&self.updates) {
+        for root in outputs {
             widths[root.index()] = self.widths[root.index()];
         }
 
         for instruction in body.instructions().iter().rev() {
             let [output] = instruction.outputs() else { continue };
-            if widths[output.index()] == 0 || *output == self.product {
+            if widths[output.index()] == 0
+                || self.products.contains(output)
+                || self.staged.iter().any(|(atom, _)| atom == output)
+                || matches!(instruction.operation(), KernelOperation::TileLoad(_))
+            {
                 continue;
             }
 
             let inputs = instruction.inputs();
-            let selected = matches!(
-                instruction.operation(),
-                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Select(_))),
-            ) && inputs[0] == predicate;
-
-            for id in if selected { &inputs[1..] } else { inputs } {
+            let inputs = match instruction.operation() {
+                KernelOperation::Portable(ArrayIrOperation::Array(operation)) => match operation {
+                    ArrayOperation::ZeroLike(_)
+                    | ArrayOperation::OneLike(_)
+                    | ArrayOperation::FillLike(_)
+                    | ArrayOperation::IotaLike(_) => continue,
+                    ArrayOperation::BroadcastLike(_) => &inputs[..1],
+                    ArrayOperation::Select(_) if Some(inputs[0]) == predicate => &inputs[1..],
+                    _ => inputs,
+                },
+                _ => inputs,
+            };
+            for id in inputs {
                 widths[id.index()] = self.widths[id.index()];
             }
         }
@@ -348,49 +615,565 @@ impl Rows {
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Shares the row arithmetic between both paths of a selection. Only the predicate needs a separate block.
-    /// The caller publishes the converted input and replaces the loop state only after all readers have finished.
+    /// Computes the current thread's complete row for one iteration and returns the results in registers.
+    ///
+    /// Thread `t` evaluates row `t`, so only the 128 computation threads may call this function. Both paths of a
+    /// selection share the row arithmetic in `block`. Only the predicate needs a separate fallback block. The caller
+    /// packs the completed rows for the next product and replaces the loop state only after all readers have finished.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the instructions.
+    ///   - `body`: Loop body from which `rows` was planned.
+    ///   - `rows`: Plan for the row arithmetic.
+    ///   - `inputs`: Value of each source atom. A source of width one supplies its element. A projection supplies a
+    ///     vector that holds the rows of all projections one after another. Any other tile supplies its byte address in
+    ///     shared memory.
+    ///   - `project`: Emits a late wait for the projections and returns the same vector, or returns `None` if `inputs`
+    ///     already contains it. The staged tiles load before it runs, so their loads can overlap the projections.
     pub(super) fn compute_rows<Extension: KernelExtension>(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         rows: &Rows,
-        inputs: &[(AtomId, KernelValue<'c, 't>)],
-    ) -> Result<(KernelValue<'c, 't>, Option<KernelValue<'c, 't>>, Vec<KernelValue<'c, 't>>), Error> {
-        let all = self.all_columns(block, body, rows, inputs)?;
+        mut inputs: Vec<(AtomId, KernelValue<'c, 't>)>,
+        project: impl FnOnce(&mut DetachedBlock<'c, 't>) -> Result<Option<KernelValue<'c, 't>>, Error>,
+    ) -> Result<RowValues<'c, 't>, Error> {
+        let start = RowStart { row: self.thread, column: None };
+        let all = self.all_columns(block, body, rows, &inputs, start.row)?;
         let mut values = vec![Vec::new(); rows.widths.len()];
         let direct = rows.predicate.zip(all).map(|(predicate, _)| rows.direct_widths(body, predicate));
         let widths = direct.as_deref().unwrap_or(&rows.widths);
 
-        self.evaluate_rows(block, body, rows, inputs, widths, &mut values, all)?;
-
-        let location = self.location;
-        let array = body.atoms()[rows.left.index()].r#type().as_array_type().unwrap().clone();
-        let left = &values[rows.left.index()];
-        let element = element_type(self.mlir_context, array.data_type())?;
-        let dimensions = [VectorTypeDimension::Fixed(left.len())];
-        let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
-
-        let mut result = append(block, llvm::undef(vector, location)?)?;
-        for (column, &value) in left.iter().enumerate() {
-            let index = self.integer(block, 32, column as u64)?;
-            result = append(block, llvm::insert_element(result, value, index, vector.as_ref(), location)?)?;
+        self.load_row_inputs(block, body, rows, &inputs, widths, &mut values, start)?;
+        if let Some(projections) = project(block)? {
+            // Keep the packed vectors among the inputs. A fallback block may need a projection that the direct path
+            // omits, and it extracts the elements from the same vector.
+            let offset = inputs.len();
+            inputs.extend(rows.products.iter().map(|&id| (id, projections)));
+            self.load_row_inputs(block, body, rows, &inputs[offset..], widths, &mut values, start)?;
         }
 
+        self.evaluate_rows(block, body, rows, &inputs, widths, &mut values, start, all)?;
+
+        let data_type = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().data_type();
+        let mut pack = |id: AtomId| {
+            let row = &values[id.index()];
+            if row.len() == 1 { Ok(row[0]) } else { self.row_vector(block, row, data_type(id)) }
+        };
+        let left = rows.left.map(&mut pack).transpose()?;
+        let stores = rows.stores.iter().map(|&id| pack(id)).collect::<Result<_, _>>()?;
         let factor = rows.factor.map(|id| values[id.index()][0]);
         let updates = rows.updates.iter().map(|id| values[id.index()][0]).collect();
 
-        Ok((result, factor, updates))
+        Ok(RowValues { left, factor, updates, stores })
     }
 
-    /// Proves a repeated comparison true for a whole warp. For example, `max(x) < min(y)` implies `x < y` in every
-    /// column. If the intervals overlap, evaluate the original predicate at every column.
+    /// Computes the two transformed tiles of the independent dual products and writes three tiles to shared memory.
+    ///
+    /// The first block of the cluster calls this function on its 128 threads after both projections complete. Thread
+    /// `t` computes row `t` of `X = stores[0]` and `Y = stores[1]`, reading the two projections in strips of [`STRIP`]
+    /// columns so that it never needs both complete rows in registers. Each `BF16` tile has 128 rows and 128 columns,
+    /// occupies 32,768 bytes and uses the 32-byte swizzle of [`Lowering::swizzled_index`].
+    ///
+    /// ```text
+    ///   first block                              second block, cluster rank 1
+    ///   ┌────────────────────────────┐           ┌────────────────────────────┐ `peer`
+    ///   │ thread `t`                 │──────────▶│ `X[t, c]` at row t, col c  │
+    ///   │ computes `X[t, c]`         │           ├────────────────────────────┤ `peer` + 32,768
+    ///   │ and `Y[t, c]`              │──────────▶│ `Y[t, c]` at row t, col c  │
+    ///   └─────────────┬──────────────┘           └────────────────────────────┘
+    ///                 ▼                            left-hand side inputs of the
+    ///   ┌────────────────────────────┐             updates of the two sums
+    ///   │ `X[t, c]` at row c, col t  │
+    ///   └────────────────────────────┘ `transpose`
+    ///     left-hand side input of the reduced product
+    /// ```
+    ///
+    /// The caller fences the stores and publishes all three tiles together with one cluster barrier.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the instructions.
+    ///   - `body`: Loop body from which `rows` was planned.
+    ///   - `rows`: Plan that satisfies [`Rows::supports_strips`] for `BF16`.
+    ///   - `inputs`: Value of each source atom except the projections, as in [`Lowering::compute_rows`].
+    ///   - `lane`: Tensor memory address of the first projection's first column in the rows of the current warp.
+    ///     The second projection starts 128 columns later.
+    ///   - `transpose`: Byte address of the transposed tile in the shared memory of this block.
+    ///   - `peer`: Byte address of the first row-ordered tile. The function maps this address into the shared memory
+    ///     of the second block.
+    pub(super) fn publish_product_rows<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        inputs: &[(AtomId, KernelValue<'c, 't>)],
+        lane: KernelValue<'c, 't>,
+        transpose: KernelValue<'c, 't>,
+        peer: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        debug_assert!(rows.supports_strips(body, DataType::BF16));
+        let widths = rows.widths.iter().map(|&width| width.min(STRIP)).collect::<Vec<_>>();
+        let rank = self.integer(block, 32, 1)?;
+        let remote = self.mlir_context.llvm_pointer_type(7)?;
+        let location = self.location;
+
+        for first in (0..128).step_by(STRIP) {
+            let start = RowStart { row: self.thread, column: Some(self.index(block, first)?) };
+            let mut values = vec![Vec::new(); widths.len()];
+            self.load_row_inputs(block, body, rows, inputs, &widths, &mut values, start)?;
+            self.load_projections(block, rows, lane, 128, first, &widths, &mut values)?;
+            self.evaluate_rows(block, body, rows, inputs, &widths, &mut values, start, None)?;
+
+            // The swizzle preserves each aligned 16-byte sector, so eight consecutive `BF16` columns need one store. In
+            // the transposed tile adjacent threads instead write neighboring elements of the same row, so each element
+            // needs its own store.
+            for (position, id) in rows.stores.iter().enumerate() {
+                let base = self.add_offset(block, peer, position * 128 * 128 * 2)?;
+                for (sector, elements) in values[id.index()].as_chunks::<8>().0.iter().enumerate() {
+                    let column = self.index(block, first + sector * 8)?;
+                    let pointer = self.product_input_pointer(block, base, self.thread, column)?;
+                    let pointer =
+                        append(block, nvvm::mapa(&[pointer, rank], &[remote.as_ref()], &[], false, location)?)?;
+                    let vector = self.row_vector(block, elements, DataType::BF16)?;
+                    block.append_operation(llvm::store(vector, pointer, Some(16), false, location)?)?;
+                }
+            }
+
+            for (column, &value) in values[rows.stores[0].index()].iter().enumerate() {
+                let row = self.index(block, first + column)?;
+                let pointer = self.product_input_pointer(block, transpose, row, self.thread)?;
+                block.append_operation(llvm::store(value, pointer, Some(2), false, location)?)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Computes this block's half of the two transformed tiles of the collective schedule and writes it to shared
+    /// memory.
+    ///
+    /// Each block of the cluster holds 64 rows of both projections and calls this function on the 256 threads of warps
+    /// 0 to 7. A thread owns 32 columns of one row. Row `r` of the block is row `64 * rank + r` of the tiles.
+    ///
+    /// ```text
+    ///                columns 0..32   columns 32..64   columns 64..96   columns 96..128
+    ///              ┌───────────────┬────────────────┬────────────────┬────────────────┐
+    ///   rows 0..32 │ warp 0        │ warp 4         │ warp 2         │ warp 6         │
+    ///              ├───────────────┼────────────────┼────────────────┼────────────────┤
+    ///  rows 32..64 │ warp 1        │ warp 5         │ warp 3         │ warp 7         │
+    ///              └───────────────┴────────────────┴────────────────┴────────────────┘
+    ///                tensor memory rows 0..64         tensor memory rows 64..128
+    /// ```
+    ///
+    /// Tensor memory holds the two halves of the columns in different rows. Warps `w` and `w + 4` read the same tensor
+    /// memory rows at different columns.
+    ///
+    /// Without block scales, `first` and `second` each receive a tile of 64 rows and 128 columns as two swizzled panels
+    /// of 64 columns. These tiles are the left-hand side inputs of the two sums. The reduced product contracts over the
+    /// rows of the first tile, so each block needs all 128 rows of half of its columns in `exchange`. Block 0 needs
+    /// columns 0 to 63 and block 1 needs columns 64 to 127. This function writes only the quadrant that the block
+    /// already owns. The caller copies the other quadrant from the peer. With block scales the exchange tile needs a
+    /// separate encoding along the other axis, so [`Lowering::publish_scaled_rows`] encodes the transposed rows and
+    /// stores each of them directly in the block that needs it.
+    ///
+    /// The caller fences the stores, joins the 256 threads and signals the thread that issues the products.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the instructions.
+    ///   - `body`: Loop body from which `rows` was planned.
+    ///   - `rows`: Plan that satisfies [`Rows::supports_strips`] for the element type of the stored tiles.
+    ///   - `inputs`: Value of each source atom except the projections, as in [`Lowering::compute_rows`].
+    ///   - `lane`: Tensor memory address of the first projection's first column in the rows of the current warp.
+    ///     The second projection starts 64 columns later.
+    ///   - `rank`: Cluster rank of the current block as a 32-bit integer.
+    ///   - `first`: Byte address of the half tile for the first store.
+    ///   - `second`: Byte address of the half tile for the second store.
+    ///   - `exchange`: Byte address of the tile that the reduced product reads.
+    ///   - `early`: Phase of the second projection's completion when the second store can precede that projection.
+    ///     The caller waits only for the first projection in this case and for both otherwise.
+    ///   - `scales`: Byte addresses of the block scales of `first`, `second` and `exchange`, if the products use them.
+    ///     The stored tiles are then `F32` and this function quantizes them.
+    ///   - `barriers`: Joins and completion barriers for early publication and the second projection.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_collective_rows<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        inputs: &[(AtomId, KernelValue<'c, 't>)],
+        lane: KernelValue<'c, 't>,
+        rank: KernelValue<'c, 't>,
+        first: KernelValue<'c, 't>,
+        second: KernelValue<'c, 't>,
+        exchange: KernelValue<'c, 't>,
+        early: Option<KernelValue<'c, 't>>,
+        scales: Option<[KernelValue<'c, 't>; 3]>,
+        barriers: &CollectiveBarriers<'_, 'c, 't>,
+    ) -> Result<(), Error> {
+        let data_type = body.atoms()[rows.stores[0].index()].r#type().as_array_type().unwrap().data_type();
+        debug_assert!(rows.supports_strips(body, data_type));
+        debug_assert_eq!(scales.is_some(), data_type == DataType::F32);
+        debug_assert!(early.is_none() || (scales.is_none() && rows.supports_early_store(body)));
+
+        // The two warp groups split the columns of each projection in each tensor memory row.
+        const COLUMNS: usize = MATRIX_COLUMNS / 2;
+
+        let location = self.location;
+        let word = self.mlir_context.signless_integer_type(32);
+        let threads = self.integer(block, 32, 128)?;
+        let columns = self.integer(block, 32, COLUMNS as u64)?;
+        let half = self.integer(block, 32, MATRIX_COLUMNS as u64)?;
+        let thread = append(block, arith::index_castui(self.thread, word, location)?)?;
+        let warp_group = append(block, arith::divui(thread, threads, location)?)?;
+        let start = append(block, arith::muli(warp_group, columns, location)?)?;
+        let lane = append(block, arith::addi(lane, start, location)?)?;
+        let thread = append(block, arith::remui(thread, threads, location)?)?;
+        let group = append(block, arith::divui(thread, half, location)?)?;
+        let within = append(block, arith::remui(thread, half, location)?)?;
+        let row = self.row_major_index(block, rank, half, within)?;
+        let logical = append(block, arith::index_castui(row, self.mlir_context.index_type(), location)?)?;
+
+        // Prove the predicate for the complete rows once per warp. On partial tiles, where the proof fails, each
+        // fallback evaluates only the 32 columns that the thread owns.
+        let all = self.all_columns(block, body, rows, inputs, logical)?;
+        let direct = rows.predicate.zip(all).map(|(predicate, _)| rows.direct_widths(body, predicate));
+        let widths = direct.as_deref().unwrap_or(&rows.widths);
+        let mut widths = widths.iter().map(|&width| width.min(COLUMNS)).collect::<Vec<_>>();
+        let column = self.row_major_index(block, group, half, start)?;
+
+        // A projection used only by the predicate still needs to be in registers for the fallback.
+        for id in &rows.products {
+            widths[id.index()] = COLUMNS;
+        }
+
+        // Preserve full-precision intermediates shared by the two stores across the wait.
+        let column = append(block, arith::index_castui(column, self.mlir_context.index_type(), location)?)?;
+        let origin = RowStart { row: logical, column: Some(column) };
+        let mut values = vec![Vec::new(); widths.len()];
+        let evaluate =
+            |block: &mut DetachedBlock<'c, 't>, widths: &[usize], values: &mut [Vec<KernelValue<'c, 't>>]| {
+                self.load_row_inputs(block, body, rows, inputs, widths, values, origin)?;
+                self.load_projections(block, rows, lane, MATRIX_COLUMNS, 0, widths, values)?;
+                self.evaluate_rows(block, body, rows, inputs, widths, values, origin, all)
+            };
+
+        if let Some(scales) = scales {
+            evaluate(block, &widths, &mut values)?;
+            let rows = [&values[rows.stores[0].index()][..], &values[rows.stores[1].index()][..]];
+            return self.publish_scaled_rows(block, group, logical, column, rows, [first, second, exchange], scales);
+        }
+
+        // The swizzle XORs the index of each 16-byte sector with the address bits starting at bit seven. The pattern
+        // repeats every eight rows for both row widths. A quadrant starts at a multiple of 64 rows in the source and
+        // exchange tiles, so its sectors have the same order in both and the offset within a row can be shared.
+        let element_bytes = data_type.bit_width() / 8;
+        let row_bytes = MATRIX_COLUMNS * element_bytes;
+        let elements = 16 / element_bytes;
+        let local = append(block, arith::cmpi(group, rank, IntegerComparisonPredicate::Equal, location)?)?;
+        let mask = self.integer(block, 32, (row_bytes - 16) as u64)?;
+        let shift = self.integer(block, 32, 3)?;
+        let bytes = self.integer(block, 32, row_bytes as u64)?;
+        let base = append(block, arith::muli(thread, bytes, location)?)?;
+        let swizzle = append(block, arith::shrui(base, shift, location)?)?;
+        let swizzle = append(block, arith::andi(swizzle, mask, location)?)?;
+        let size = self.integer(block, 32, element_bytes as u64)?;
+        let displacement = append(block, arith::muli(start, size, location)?)?;
+        let swizzle = append(block, arith::xori(swizzle, displacement, location)?)?;
+        let offset = append(block, arith::addi(base, swizzle, location)?)?;
+        let target = self.row_major_index(block, row, bytes, swizzle)?;
+
+        let mut publish = |block: &mut DetachedBlock<'c, 't>, widths: &[usize]| -> Result<(), Error> {
+            evaluate(block, widths, &mut values)?;
+
+            let mut direct = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+            for column in (0..COLUMNS).step_by(elements) {
+                let sector = self.integer(block, 32, (column * element_bytes) as u64)?;
+                let index = append(block, arith::xori(offset, sector, location)?)?;
+                for (position, base) in [first, second].into_iter().enumerate() {
+                    let id = rows.stores[position];
+                    if widths[id.index()] == 0 {
+                        continue;
+                    }
+
+                    let sector_values = &values[id.index()][column..column + elements];
+                    let vector = self.row_vector(block, sector_values, data_type)?;
+                    let address = append(block, arith::addi(base, index, location)?)?;
+                    let pointer = self.shared_pointer_at(block, address)?;
+                    block.append_operation(llvm::store(vector, pointer, Some(16), false, location)?)?;
+                    if position == 0 {
+                        let index = append(block, arith::xori(target, sector, location)?)?;
+                        let address = append(block, arith::addi(exchange, index, location)?)?;
+                        let pointer = self.shared_pointer_at(block, address)?;
+                        direct.append_operation(llvm::store(vector, pointer, Some(16), false, location)?)?;
+                    }
+                }
+            }
+
+            if widths[rows.stores[0].index()] != 0 {
+                direct.append_operation(scf::r#yield(&[], location)?)?;
+                block.append_operation(scf::r#if(local, &[], direct.try_into()?, None, location)?)?;
+            }
+            Ok(())
+        };
+
+        if let Some(phase) = early {
+            // Move everything that the second store needs into the first pass. The zero widths left behind keep the
+            // second pass from evaluating those values again, and it reads them from `values` instead.
+            let mut initial = rows.required_widths(body, [rows.stores[1]], None);
+            for (required, remaining) in initial.iter_mut().zip(&mut widths) {
+                if *required != 0 {
+                    *required = std::mem::take(remaining);
+                }
+            }
+
+            publish(block, &initial)?;
+            self.join_collective_rows(block, barriers, Some(nvvm::SharedSpace::Cta))?;
+            let zero = self.index(block, 0)?;
+            let leader = append(block, arith::cmpi(self.thread, zero, IntegerComparisonPredicate::Equal, location)?)?;
+            self.when(block, leader, |block| self.signal_leader(block, barriers, Completion::Transformed))?;
+            self.acquire_collective_product(block, barriers, Completion::Projected(1), phase)?;
+        }
+
+        publish(block, &widths)
+    }
+
+    /// Quantizes this thread's 32 columns of both transformed tiles to `MXFP8` and writes three encoded tiles.
+    ///
+    /// Each warp owns a square of 32 rows and 32 columns of both tiles. The first two encoded tiles hold those rows
+    /// in the shared memory of the current block. The third holds the transpose of the first tile. Its scales cover
+    /// different groups of 32 elements, so the warp transposes the original `F32` values before it computes them.
+    /// The transposed rows belong to the block whose rank is `group`, so these stores can cross the cluster.
+    ///
+    /// Each encoded tile has 64 rows of 128 `E4M3` codes per block with the 32-byte swizzle of
+    /// [`Lowering::swizzled_index`]. For 32 codes in row `r` of the block that start at column `c`, the `E8M0` scale
+    /// occupies the single byte at offset `16 * (r % 32) + 4 * (r / 32) + c / 32`.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Block that receives the instructions.
+    ///   - `group`: Index of the 64-column half that contains `column`, as a 32-bit integer.
+    ///   - `row`: Row of the tiles that the thread owns, from 0 to 127.
+    ///   - `column`: First of the 32 columns that the thread owns.
+    ///   - `[first, second]`: The thread's 32 `F32` elements of each transformed tile.
+    ///   - `tiles`: Byte addresses of the codes of the first tile, the second tile and the transpose of the first.
+    ///   - `scales`: Byte addresses of the scales in the same order.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_scaled_rows(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        group: KernelValue<'c, 't>,
+        row: KernelValue<'c, 't>,
+        column: KernelValue<'c, 't>,
+        [first, second]: [&[KernelValue<'c, 't>]; 2],
+        tiles: [KernelValue<'c, 't>; 3],
+        scales: [KernelValue<'c, 't>; 3],
+    ) -> Result<(), Error> {
+        let location = self.location;
+        let byte = self.mlir_context.signless_integer_type(8);
+        let word = self.mlir_context.signless_integer_type(32);
+        let cluster = self.mlir_context.llvm_pointer_type(7)?;
+        let four = self.index(block, 4)?;
+        let warp = self.index(block, 32)?;
+        let half = self.index(block, 64)?;
+        let lane = append(block, arith::remui(row, warp, location)?)?;
+
+        let store =
+            |block: &mut DetachedBlock<'c, 't>, i: usize, values: &[_], row, column, target| -> Result<(), Error> {
+                let values = self.row_vector(block, values, DataType::F32)?;
+                let (codes, scale) = self.quantize_mxfp8_row(block, values, 32)?;
+                let arguments = vector::BitCastArguments { source: codes, result_type: self.tmem_words(8)? };
+                let words = append(block, vector::bit_cast(arguments, location)?)?;
+                let local = append(block, arith::remui(row, half, location)?)?;
+                let index = self.swizzled_index(block, local, column, 128, 1, 32)?;
+                self.store_scaled_sectors(block, tiles[i], index, words, 0, target)?;
+
+                // The scale goes to the same block and local row as its 32 codes. Different warps own adjacent bytes of
+                // the same word.
+                let rows = append(block, arith::divui(local, warp, location)?)?;
+                let columns = append(block, arith::divui(column, warp, location)?)?;
+                let index = self.row_major_index(block, lane, four, rows)?;
+                let index = self.row_major_index(block, index, four, columns)?;
+                let offset = append(block, arith::index_castui(index, word, location)?)?;
+                let address = append(block, arith::addi(scales[i], offset, location)?)?;
+                let pointer = self.shared_pointer_at(block, address)?;
+                let scale = append(block, arith::trunci(scale, byte, location)?)?;
+                let pointer = if let Some(target) = target {
+                    append(block, nvvm::mapa(&[pointer, target], &[cluster.as_ref()], &[], false, location)?)?
+                } else {
+                    pointer
+                };
+                block.append_operation(llvm::store(scale, pointer, Some(1), false, location)?)?;
+                Ok(())
+            };
+
+        store(block, 0, first, row, column, None)?;
+        store(block, 1, second, row, column, None)?;
+
+        // Transpose the warp's square by exchanging one bit of the row and column indices at a time. In each pair of
+        // threads, only the elements whose column bit differs from the thread's row bit cross to the other thread.
+        let mut transposed: [_; 32] = first.try_into().unwrap();
+        let zero = self.index(block, 0)?;
+        for bit in [1, 2, 4, 8, 16] {
+            let mask = self.index(block, bit)?;
+            let high = append(block, arith::andi(lane, mask, location)?)?;
+            let high = append(block, arith::cmpi(high, zero, IntegerComparisonPredicate::NotEqual, location)?)?;
+            for i in (0..32).filter(|i| i & bit == 0) {
+                let left = transposed[i];
+                let right = transposed[i + bit];
+                let value = append(block, arith::select(high, left, right, location)?)?;
+                let value = self.shuffle(block, value, bit as u64)?;
+                transposed[i] = append(block, arith::select(high, value, left, location)?)?;
+                transposed[i + bit] = append(block, arith::select(high, right, value, location)?)?;
+            }
+        }
+
+        let target_row = append(block, arith::addi(column, lane, location)?)?;
+        let target_column = append(block, arith::subi(row, lane, location)?)?;
+        store(block, 2, &transposed, target_row, target_column, Some(group))
+    }
+
+    /// Loads a range of columns of each needed projection from tensor memory and appends the elements to `values`.
+    ///
+    /// The projections occupy consecutive ranges of `columns` tensor memory columns, with one `F32` element per column.
+    /// The function reads as many columns of each projection as `widths` requests, starting at its column `first`. The
+    /// address `lane` is the start of the first projection in the rows of the current warp, and every thread of the
+    /// warp must take part in the load.
+    #[allow(clippy::too_many_arguments)]
+    fn load_projections(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        rows: &Rows,
+        lane: KernelValue<'c, 't>,
+        columns: usize,
+        first: usize,
+        widths: &[usize],
+        values: &mut [Vec<KernelValue<'c, 't>>],
+    ) -> Result<(), Error> {
+        let element = self.mlir_context.float32_type().as_ref();
+        for (position, id) in rows.products.iter().enumerate() {
+            if widths[id.index()] == 0 {
+                continue;
+            }
+
+            let width = widths[id.index()];
+            let strip = self.tmem_load_vector(block, lane, position * columns + first, width)?;
+            for column in 0..width {
+                let index = self.integer(block, 32, column as u64)?;
+                values[id.index()].push(append(block, llvm::extract_element(strip, index, element, self.location)?)?);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns a shared memory pointer to one element of the square `BF16` product input at the byte address `base`.
+    /// The element order uses the same swizzle as the matrix descriptor of the input.
+    fn product_input_pointer(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        base: KernelValue<'c, 't>,
+        row: KernelValue<'c, 't>,
+        column: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let index = self.swizzled_index(block, row, column, 128, 2, 32)?;
+        let index =
+            append(block, arith::index_castui(index, self.mlir_context.signless_integer_type(32), self.location)?)?;
+        let bytes = self.integer(block, 32, 2)?;
+        let offset = append(block, arith::muli(index, bytes, self.location)?)?;
+        let address = append(block, arith::addi(base, offset, self.location)?)?;
+        self.shared_pointer_at(block, address)
+    }
+
+    /// Collects the elements of a row in one register vector.
+    fn row_vector(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        row: &[KernelValue<'c, 't>],
+        data_type: DataType,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let element = element_type(self.mlir_context, data_type)?;
+        let dimensions = [VectorTypeDimension::Fixed(row.len())];
+        let vector = self.mlir_context.vector_type(element, &dimensions, self.location)?;
+        let mut result = append(block, llvm::undef(vector, self.location)?)?;
+        for (column, &value) in row.iter().enumerate() {
+            let index = self.integer(block, 32, column as u64)?;
+            result = append(block, llvm::insert_element(result, value, index, vector.as_ref(), self.location)?)?;
+        }
+        Ok(result)
+    }
+
+    /// Loads the elements that row `thread` owns of a staged tile at the shared byte address `address`.
+    ///
+    /// Consecutive elements share wide loads. The columns of a transposed tile need one load each, and the threads of a
+    /// warp then read neighboring elements.
+    fn staged_row(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        address: KernelValue<'c, 't>,
+        row: StagedRow,
+        data_type: DataType,
+        thread: KernelValue<'c, 't>,
+    ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+        let location = self.location;
+        let bytes = data_type.bit_width() / 8;
+        let element = element_type(self.mlir_context, data_type)?;
+        let period = self.index(block, row.period)?;
+        let position = append(block, arith::remui(thread, period, location)?)?;
+        let group = append(block, arith::divui(thread, period, location)?)?;
+        let row_bytes = self.index(block, row.row_stride * bytes)?;
+        let group_bytes = self.index(block, row.group * bytes)?;
+        let start = append(block, arith::muli(group, group_bytes, location)?)?;
+        let start = self.row_major_index(block, position, row_bytes, start)?;
+        let start = append(block, arith::index_castui(start, self.mlir_context.signless_integer_type(32), location)?)?;
+        let base = append(block, arith::addi(address, start, location)?)?;
+
+        let mut values = Vec::with_capacity(row.width);
+        if row.width > 1 && row.column_stride == 1 {
+            let alignment = [row.row_stride * bytes, row.group * bytes, 16]
+                .into_iter()
+                .filter(|&size| size != 0)
+                .map(|size| 1usize << size.trailing_zeros())
+                .min()
+                .unwrap();
+            let pointer = self.shared_pointer_at(block, base)?;
+            let dimensions = [VectorTypeDimension::Fixed(row.width)];
+            let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
+            let elements = append(block, llvm::load(pointer, vector, Some(alignment as i64), false, location)?)?;
+            for column in 0..row.width {
+                let index = self.integer(block, 32, column as u64)?;
+                values.push(append(block, llvm::extract_element(elements, index, element, location)?)?);
+            }
+        } else {
+            for column in 0..row.width {
+                let address = self.add_offset(block, base, column * row.column_stride * bytes)?;
+                let pointer = self.shared_pointer_at(block, address)?;
+                values.push(append(block, llvm::load(pointer, element, Some(bytes as i64), false, location)?)?);
+            }
+        }
+
+        Ok(values)
+    }
+
+    /// Emits a proof that the planned predicate is true in every column of every row that the current warp owns.
+    ///
+    /// The function computes a lower and an upper bound of each `U32` value over the columns of row `thread`. For
+    /// example, `max(x) < min(y)` implies `x < y` in every column. The threads of the warp then vote, so the returned
+    /// Boolean has the same value on all of them and is true only if every thread proved its own row. A false result
+    /// does not mean that the predicate is false. The intervals can overlap, and the caller must then evaluate the
+    /// original predicate at every column.
+    ///
+    /// Returns `None` if the plan has no predicate or if an input of the predicate has no known bounds. The caller then
+    /// evaluates the predicate like any other instruction.
     fn all_columns<Extension: KernelExtension>(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         rows: &Rows,
         inputs: &[(AtomId, KernelValue<'c, 't>)],
+        thread: KernelValue<'c, 't>,
     ) -> Result<Option<KernelValue<'c, 't>>, Error> {
         let Some(predicate) = rows.predicate else { return Ok(None) };
         let location = self.location;
@@ -402,14 +1185,29 @@ impl<'c, 't> Lowering<'c, 't> {
         let zero = self.integer(block, 32, 0)?;
         let maximum = self.integer(block, 32, u64::from(u32::MAX))?;
 
+        // `bounds` holds the inclusive lower and upper bounds of each value over this row. `sufficient` holds, for each
+        // other comparison, a condition that implies the comparison in every column.
         let mut bounds = vec![None; rows.widths.len()];
         let mut sufficient = vec![None; rows.widths.len()];
+
+        // Skip staged tiles in which each thread has its own row. A bound on the first row says nothing about the rows
+        // that other threads read from the same tile.
         for &(id, input) in inputs {
             let width = rows.widths[id.index()];
-            if width == 1 {
+            if width == 0 || rows.staged.iter().any(|(atom, _)| *atom == id) {
+                continue;
+            } else if width == 1 {
                 bounds[id.index()] = Some((input, input));
-            } else if width > 1 && width.is_multiple_of(32) && data_type(id) == Some(DataType::U32) {
+            } else if (width == 16 || width.is_multiple_of(32)) && data_type(id) == Some(DataType::U32) {
                 bounds[id.index()] = Some(self.shared_row_bounds(block, input, width, zero, maximum)?);
+            }
+        }
+
+        for &(id, row) in &rows.staged {
+            if row.width == 1 && data_type(id) == Some(DataType::U32) {
+                let &(_, address) = inputs.iter().find(|(atom, _)| *atom == row.load).unwrap();
+                let value = self.staged_row(block, address, row, DataType::U32, thread)?[0];
+                bounds[id.index()] = Some((value, value));
             }
         }
 
@@ -425,7 +1223,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for instruction in body.instructions() {
             let [output] = instruction.outputs() else { continue };
             let width = rows.widths[output.index()];
-            if width == 0 {
+            if width == 0 || rows.staged.iter().any(|(atom, _)| atom == output) {
                 continue;
             }
 
@@ -440,6 +1238,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 && data_type(inputs[0]) == Some(DataType::U32)
                 && let (Some((low, high)), Some((other_low, other_high))) = (input(0), input(1))
             {
+                // The least favorable pair of endpoints decides whether the comparison holds in every column.
                 let pair = match compare.direction() {
                     ComparisonDirection::LessThan | ComparisonDirection::LessThanOrEqual => [high, other_low],
                     ComparisonDirection::GreaterThan | ComparisonDirection::GreaterThanOrEqual => [low, other_high],
@@ -484,7 +1283,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     } else if width > 1 && axis == dimensions.len() - 1 {
                         Some((zero, self.integer(block, 32, (width - 1) as u64)?))
                     } else {
-                        let row = append(block, arith::index_castui(self.thread, word, location)?)?;
+                        let row = append(block, arith::index_castui(thread, word, location)?)?;
                         Some((row, row))
                     }
                 }
@@ -492,6 +1291,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     if width > 1
                         && let (Some(condition), Some((low, high))) = (sufficient[inputs[0].index()], input(1)) =>
                 {
+                    // The bounds of the true input apply only if every column selects it. Otherwise use the full range.
                     let lower = append(block, arith::select(condition, low, zero, location)?)?;
                     let upper = append(block, arith::select(condition, high, maximum, location)?)?;
                     Some((lower, upper))
@@ -500,7 +1300,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     if width > 1
                         && let (Some((low, high)), Some((other_low, other_high))) = (input(0), input(1)) =>
                 {
-                    // Unsigned addition is monotone only when the upper endpoints add without wrapping.
+                    // Unsigned addition is monotone only when the upper endpoints add without wrapping. If they wrap,
+                    // use the full range.
                     let lower = append(block, arith::addi(low, other_low, location)?)?;
                     let upper = append(block, arith::addi(high, other_high, location)?)?;
                     let overflow = append(
@@ -535,7 +1336,13 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(None)
     }
 
-    /// Splits a staged row across the warp. Every lane would otherwise read this same row in its entirety.
+    /// Returns the minimum and maximum of a staged `U32` row that every thread shares.
+    ///
+    /// Every thread would otherwise read the same row in its entirety. Instead, each of the 32 threads of the warp
+    /// reads every 32nd element, and two warp reductions combine the partial results. The row starts at the shared byte
+    /// address `input` and `width` must be 16 or a multiple of 32. The caller supplies `zero` and the largest `U32`
+    /// value `maximum`, which initialize the two results. `maximum` also serves as the mask that selects all threads
+    /// of the warp.
     fn shared_row_bounds(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -547,10 +1354,13 @@ impl<'c, 't> Lowering<'c, 't> {
         let location = self.location;
         let word = self.mlir_context.signless_integer_type(32);
         let thread = append(block, arith::index_castui(self.thread, word, location)?)?;
-        let mask = self.integer(block, 32, 31)?;
-        let lane = append(block, arith::andi(thread, mask, location)?)?;
+
+        // For a row of 16 elements both halves of the warp read the same elements. Duplicate values leave the minimum
+        // and the maximum unchanged.
+        let mask = self.integer(block, 32, (width.min(32) - 1) as u64)?;
+        let column = append(block, arith::andi(thread, mask, location)?)?;
         let stride = self.integer(block, 32, 4)?;
-        let offset = append(block, arith::muli(lane, stride, location)?)?;
+        let offset = append(block, arith::muli(column, stride, location)?)?;
         let base = append(block, arith::addi(input, offset, location)?)?;
 
         let mut lower = maximum;
@@ -569,9 +1379,12 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((lower, upper))
     }
 
-    /// Emits the instructions with non-zero widths in source order. A selection can reuse the enclosing values and
-    /// evaluate just its predicate and selected elements in a fallback block. That block receives no further guard.
-    fn evaluate_rows<Extension: KernelExtension>(
+    /// Loads the requested elements of each source in `captures` into `values`.
+    ///
+    /// `widths` gives the number of elements to load for each atom and zero skips the atom. `start` selects the row and
+    /// the first column. A staged tile with a row for each thread is skipped if `values` already holds its elements, so
+    /// it needs only one read even when the projections become available separately.
+    fn load_row_inputs<Extension: KernelExtension>(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -579,14 +1392,23 @@ impl<'c, 't> Lowering<'c, 't> {
         captures: &[(AtomId, KernelValue<'c, 't>)],
         widths: &[usize],
         values: &mut [Vec<KernelValue<'c, 't>>],
-        all: Option<KernelValue<'c, 't>>,
+        start: RowStart<'c, 't>,
     ) -> Result<(), Error> {
         let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().clone();
 
         let location = self.location;
+        let address = |block: &mut DetachedBlock<'c, 't>, base, stride| -> Result<_, Error> {
+            let Some(first) = start.column else { return Ok(base) };
+            let bytes = self.index(block, stride)?;
+            let offset = append(block, arith::muli(first, bytes, location)?)?;
+            let offset =
+                append(block, arith::index_castui(offset, self.mlir_context.signless_integer_type(32), location)?)?;
+            append(block, arith::addi(base, offset, location)?)
+        };
+
         for &(id, input) in captures {
             let width = widths[id.index()];
-            if width == 0 {
+            if width == 0 || rows.staged.iter().any(|(atom, _)| *atom == id) {
                 continue;
             }
 
@@ -597,24 +1419,64 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let data_type = array(id).data_type();
             let element = element_type(self.mlir_context, data_type)?;
-            let row = if id == rows.product {
-                input
+            let (row, offset) = if let Some(index) = rows.products.iter().position(|&product| product == id) {
+                (input, index * width)
             } else {
-                // Every lane reads the same row. A single aligned vector lets the backend use wide shared loads.
-                let pointer = self.shared_pointer_at(block, input)?;
+                // Every thread reads the same row. A single aligned vector lets the backend use wide shared loads.
+                let address = address(block, input, data_type.bit_width() / 8)?;
+                let pointer = self.shared_pointer_at(block, address)?;
                 let dimensions = [VectorTypeDimension::Fixed(width)];
                 let vector = self.mlir_context.vector_type(element, &dimensions, location)?;
-                append(block, llvm::load(pointer, vector, Some(16), false, location)?)?
+                (append(block, llvm::load(pointer, vector, Some(16), false, location)?)?, 0)
             };
 
             values[id.index()].reserve(width);
 
-            for position in 0..width {
+            for position in offset..offset + width {
                 let index = self.integer(block, 32, position as u64)?;
                 values[id.index()].push(append(block, llvm::extract_element(row, index, element, location)?)?);
             }
         }
 
+        for &(id, row) in &rows.staged {
+            let width = widths[id.index()];
+            if width != 0 && values[id.index()].is_empty() {
+                let &(_, base) = captures.iter().find(|(atom, _)| *atom == row.load).unwrap();
+                let data_type = array(id).data_type();
+                let stride = row.column_stride * (data_type.bit_width() / 8);
+                let base = if width == 1 { base } else { address(block, base, stride)? };
+                values[id.index()] = self.staged_row(block, base, StagedRow { width, ..row }, data_type, start.row)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Emits the constants and instructions with non-zero widths in source order and stores their elements in `values`.
+    ///
+    /// The caller must have loaded the sources with [`Lowering::load_row_inputs`] or [`Lowering::load_projections`].
+    /// On return, each entry of `values` with a non-zero width holds that number of elements.
+    ///
+    /// If `all` is present, it is the result of [`Lowering::all_columns`] and each selection on the planned predicate
+    /// becomes an `scf.if`. The direct path yields the true input. The fallback block reuses the values that the
+    /// enclosing block already computed and evaluates just the predicate, its missing producers and the selection.
+    /// It receives no further guard. All other instructions run once in the enclosing block on both paths, so their
+    /// evaluation order and rounding do not depend on which path runs.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_rows<Extension: KernelExtension>(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        rows: &Rows,
+        captures: &[(AtomId, KernelValue<'c, 't>)],
+        widths: &[usize],
+        values: &mut [Vec<KernelValue<'c, 't>>],
+        start: RowStart<'c, 't>,
+        all: Option<KernelValue<'c, 't>>,
+    ) -> Result<(), Error> {
+        let array = |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().unwrap().clone();
+
+        let location = self.location;
         for (index, atom) in body.atoms().iter().enumerate() {
             let width = widths[index];
             if width == 0 {
@@ -637,7 +1499,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for instruction in body.instructions() {
             let [output] = instruction.outputs() else { continue };
             let width = widths[output.index()];
-            if width == 0 || *output == rows.product {
+            if width == 0 || rows.products.contains(output) || rows.staged.iter().any(|(atom, _)| atom == output) {
                 continue;
             }
 
@@ -681,13 +1543,15 @@ impl<'c, 't> Lowering<'c, 't> {
                             if width > 1 && axis == dimensions.len() - 1 {
                                 let mut row = Vec::with_capacity(width);
                                 for column in 0..width {
-                                    let coordinate = self.index(block, column)?;
+                                    let mut coordinate = self.index(block, column)?;
+                                    if let Some(first) = start.column {
+                                        coordinate = append(block, arith::addi(first, coordinate, location)?)?;
+                                    }
                                     row.push(self.iota(block, coordinate, data_type)?);
                                 }
                                 row
                             } else {
-                                let coordinate =
-                                    if dimensions[axis] == 1 { self.index(block, 0)? } else { self.thread };
+                                let coordinate = if dimensions[axis] == 1 { self.index(block, 0)? } else { start.row };
                                 vec![self.iota(block, coordinate, data_type)?; width]
                             }
                         }
@@ -695,8 +1559,9 @@ impl<'c, 't> Lowering<'c, 't> {
                             if Some(inputs[0]) == rows.predicate
                                 && let Some(all) = all =>
                         {
-                            // Keep the predicate local to the fallback. Retaining a wide row of booleans across other
-                            // operations would keep those registers live even on the direct path.
+                            // Keep the predicate local to the fallback, even though another selection may evaluate it
+                            // again. Retaining a wide row of Booleans across other operations would keep those
+                            // registers live even on the direct path.
                             let mut direct =
                                 self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
                             let selected = broadcast(input(1), width);
@@ -705,12 +1570,15 @@ impl<'c, 't> Lowering<'c, 't> {
 
                             let mut fallback =
                                 self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-                            let mut needed =
-                                rows.widths.iter().zip(widths).map(|(&all, &direct)| all - direct).collect::<Vec<_>>();
+                            let mut needed = rows.required_widths(body, [inputs[0]], None);
+                            for (required, value) in needed.iter_mut().zip(values.iter()) {
+                                *required = if value.is_empty() { (*required).min(width) } else { 0 };
+                            }
                             needed[output.index()] = width;
                             let mut local = values.to_vec();
 
-                            self.evaluate_rows(&mut fallback, body, rows, captures, &needed, &mut local, None)?;
+                            self.load_row_inputs(&mut fallback, body, rows, captures, &needed, &mut local, start)?;
+                            self.evaluate_rows(&mut fallback, body, rows, captures, &needed, &mut local, start, None)?;
 
                             fallback.append_operation(scf::r#yield(&local[output.index()], location)?)?;
 
@@ -737,6 +1605,24 @@ impl<'c, 't> Lowering<'c, 't> {
                         ArrayOperation::Compare(compare) if rows.relative[output.index()] => {
                             self.compare_columns(block, input(0), input(1)[0], compare.direction())?
                         }
+                        ArrayOperation::ConvertElementType(conversion)
+                            if !conversion.bitcast()
+                                && data_type == DataType::F8E4M3FN
+                                && array(inputs[0]).data_type() == DataType::F32
+                                && width.is_multiple_of(2) =>
+                        {
+                            // Convert adjacent columns together. Keep each byte available to later row operations.
+                            let byte = self.mlir_context.signless_integer_type(8);
+                            let shift = self.integer(block, 16, 8)?;
+                            let mut row = Vec::with_capacity(width);
+                            for &[low, high] in input(0).as_chunks::<2>().0 {
+                                let pair = self.e4m3_pair(block, low, high)?;
+                                row.push(append(block, arith::trunci(pair, byte, location)?)?);
+                                let upper = append(block, arith::shrui(pair, shift, location)?)?;
+                                row.push(append(block, arith::trunci(upper, byte, location)?)?);
+                            }
+                            row
+                        }
                         _ => {
                             let source = array(inputs[0]).data_type();
                             let mut row = Vec::with_capacity(width);
@@ -762,8 +1648,11 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Compares consecutive unsigned columns with a common bound. Subtracting the first column lets the compiler
-    /// fold each offset to a constant. The order reverses exactly when one of the two subtractions wraps.
+    /// Compares consecutive unsigned columns with a common bound and returns one Boolean per column.
+    ///
+    /// Subtracting the first column from both sides lets the compiler fold the offset of each column to a constant. The
+    /// order reverses exactly when one of the two subtractions wraps, so the function inverts the result in that case.
+    /// The comparison is therefore exact even if the column indices wrap around within the row.
     fn compare_columns(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -790,7 +1679,11 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(row)
     }
 
-    /// Use exactly the scalar carry order of the ordinary lowering, including its initial identity.
+    /// Reduces the elements of one row to a scalar.
+    ///
+    /// The function uses exactly the scalar carry order of the ordinary lowering, including its initial identity. It
+    /// folds the columns from first to last, because a tree reduction would round different partial sums. A logarithmic
+    /// sum of exponentials first reduces the row to its maximum, which it subtracts from every element.
     fn reduce_row(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -814,12 +1707,224 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// A view or selection can expand a row scalar without changing the column indices of an existing row.
+/// Register values of one thread at the end of the row operations of an iteration.
+///
+/// [`Lowering::compute_rows`] returns an instance and the product pipeline writes its contents to tensor memory, shared
+/// memory or the destinations of the tile stores.
+pub(super) struct RowValues<'c, 't> {
+    /// Vector with the thread's row of the left-hand side input to the accumulating product, before block quantization
+    /// if needed. Absent if the loop has no update.
+    left: Option<KernelValue<'c, 't>>,
+
+    /// Scalar that multiplies the thread's row of the running sum before the update, if the loop rescales the sum.
+    factor: Option<KernelValue<'c, 't>>,
+
+    /// Row scalars for the next iteration in carry order.
+    updates: Vec<KernelValue<'c, 't>>,
+
+    /// Elements that the thread writes for each store, in store order. A single element is a scalar and a longer row is
+    /// a vector.
+    stores: Vec<KernelValue<'c, 't>>,
+}
+
+impl<'c, 't> RowValues<'c, 't> {
+    /// Returns this thread's row of the update input, or `None` if the loop only carries or stores row values.
+    pub(super) fn left(&self) -> Option<KernelValue<'c, 't>> {
+        self.left
+    }
+
+    /// Returns the factor that rescales this thread's row of the sum, if any.
+    pub(super) fn factor(&self) -> Option<KernelValue<'c, 't>> {
+        self.factor
+    }
+
+    /// Returns the scalar or vector for each tile store in instruction order.
+    pub(super) fn stores(&self) -> &[KernelValue<'c, 't>] {
+        &self.stores
+    }
+
+    /// Consumes the row results and returns the next iteration's scalars in carry order.
+    pub(super) fn into_updates(self) -> Vec<KernelValue<'c, 't>> {
+        self.updates
+    }
+}
+
+/// Coordinates in the original arrays of the first element that a thread evaluates.
+#[derive(Copy, Clone)]
+struct RowStart<'c, 't> {
+    /// Row that the thread owns.
+    row: KernelValue<'c, 't>,
+
+    /// First column. Absent if the thread evaluates a whole row, which starts at column zero.
+    column: Option<KernelValue<'c, 't>>,
+}
+
+/// Position of one thread's row in a staged tile. All distances are in elements.
+///
+/// The row of thread `t` starts at `(t / period) * group + (t % period) * row_stride`. Its columns are `column_stride`
+/// elements apart. The second level covers tiles that concatenate several smaller matrices.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct StagedRow {
+    /// Tile load that supplies the elements.
+    load: AtomId,
+
+    /// Number of consecutive threads with evenly spaced rows. This is 128 if a single matrix covers all threads.
+    period: usize,
+
+    /// Distance between the rows of threads that are `period` apart. Zero if `period` is 128.
+    group: usize,
+
+    /// Distance between the rows of neighboring threads within a period. Zero if they share a row.
+    row_stride: usize,
+
+    /// Distance between the columns of a row.
+    column_stride: usize,
+
+    /// Number of columns.
+    width: usize,
+}
+
+impl StagedRow {
+    /// Recognizes the source positions of a matrix with one row for each of the 128 threads.
+    ///
+    /// `sources` holds the position in the tile of each matrix element in row-major order. Returns `None` if the
+    /// positions do not follow the regular pattern of this type. Also returns `None` if every thread reads the same
+    /// row, which a single access pattern for the whole warp already serves.
+    fn new(load: AtomId, width: usize, sources: &[usize]) -> Option<Self> {
+        let first = |row: usize| sources[row * width];
+        let row_stride = first(1).checked_sub(first(0))?;
+        let column_stride = if width > 1 { sources[1].checked_sub(sources[0])? } else { 1 };
+        let period = (1..128).find(|&row| first(row) != first(0) + row * row_stride).unwrap_or(128);
+        let group = if period < 128 { first(period).checked_sub(first(0))? } else { 0 };
+        let row = Self { load, period, group, row_stride, column_stride, width };
+
+        let matches = sources.iter().enumerate().all(|(index, &source)| {
+            let (thread, column) = (index / width, index % width);
+            source == thread / period * group + thread % period * row_stride + column * column_stride
+        });
+        (matches && column_stride != 0 && (row_stride, group) != (0, 0)).then_some(row)
+    }
+}
+
+/// Finds the arrays with one row per thread among the tile loads in `staged` and their shape changes. Each result pairs
+/// the array with the position of its rows in the tile.
+fn staged_rows<Extension: KernelExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    staged: &[AtomId],
+    columns: usize,
+) -> Vec<(AtomId, StagedRow)> {
+    let mut rows = Vec::new();
+    for (index, elements) in tile_elements(body, staged, columns).iter().enumerate() {
+        let Some((load, elements)) = elements else { continue };
+        let array = body.atoms()[index].r#type();
+        let width = match array.as_array_type().unwrap().static_dimensions().as_deref() {
+            Some([128]) => 1,
+            Some(&[128, width]) if width != 0 => width,
+            _ => continue,
+        };
+        rows.extend(StagedRow::new(*load, width, elements).map(|row| (AtomId::new(index), row)));
+    }
+    rows
+}
+
+/// Follows the elements of each tile load in `staged` through reshapes, transpositions and broadcasts.
+///
+/// The result has one entry per body atom. For each array that only rearranges or repeats the elements of a tile, the
+/// entry holds the output of the tile load and the position in the tile of each array element, in row-major order. All
+/// other atoms have no entry, including arrays with more than `128 * columns` elements. The
+/// [epilogue](crate::kernels::gpu::lowering::epilogue) also uses this function to initialize a sum from a tile.
+pub(super) fn tile_elements<Extension: KernelExtension>(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    staged: &[AtomId],
+    columns: usize,
+) -> Vec<Option<(AtomId, Vec<usize>)>> {
+    let dimensions =
+        |id: AtomId| body.atoms()[id.index()].r#type().as_array_type().ok().and_then(|array| array.static_dimensions());
+
+    let mut sources: Vec<Option<(AtomId, Vec<usize>)>> = vec![None; body.atoms().len()];
+    for instruction in body.instructions() {
+        let [output] = instruction.outputs() else { continue };
+        let Some(shape) = dimensions(*output) else { continue };
+
+        // Shape changes here cannot reduce the element count. Avoid expanding an unrelated broadcast whose result could
+        // never fit the matrix.
+        let count = shape.iter().try_fold(1usize, |size, &extent| size.checked_mul(extent));
+        let Some(count) = count.filter(|&size| size <= 128 * columns) else { continue };
+        let elements = match instruction.operation() {
+            KernelOperation::TileLoad(_) if staged.contains(output) => Some((*output, (0..count).collect::<Vec<_>>())),
+            KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
+                let Some((load, input)) = instruction.inputs().first().and_then(|id| sources[id.index()].as_ref())
+                else {
+                    continue;
+                };
+
+                match operation {
+                    ArrayOperation::Reshape(_) => Some((*load, input.clone())),
+                    ArrayOperation::Transpose(transpose) => {
+                        transpose.permutation().normalize(shape.len()).ok().map(|permutation| {
+                            let source = dimensions(instruction.inputs()[0]).unwrap();
+
+                            let mut strides = vec![1; source.len()];
+                            for axis in (1..source.len()).rev() {
+                                strides[axis - 1] = strides[axis] * source[axis];
+                            }
+
+                            let elements = (0..input.len())
+                                .map(|index| {
+                                    let mut remaining = index;
+                                    let mut position = 0;
+                                    for (axis, &extent) in shape.iter().enumerate().rev() {
+                                        position += remaining % extent * strides[permutation[axis]];
+                                        remaining /= extent;
+                                    }
+                                    input[position]
+                                })
+                                .collect();
+
+                            (*load, elements)
+                        })
+                    }
+                    ArrayOperation::Broadcast(broadcast) => {
+                        let source = dimensions(instruction.inputs()[0]).unwrap();
+                        let axes = broadcast.output_axes();
+                        let mut coordinates = vec![0; shape.len()];
+                        let elements = (0..count)
+                            .map(|index: usize| {
+                                let mut remaining = index;
+                                for (axis, &extent) in shape.iter().enumerate().rev() {
+                                    coordinates[axis] = remaining % extent;
+                                    remaining /= extent;
+                                }
+                                let position = source.iter().zip(axes).fold(0, |position, (&extent, &axis)| {
+                                    position * extent + if extent == 1 { 0 } else { coordinates[axis] }
+                                });
+                                input[position]
+                            })
+                            .collect();
+
+                        Some((*load, elements))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
+        sources[output.index()] = elements;
+    }
+
+    sources
+}
+
+/// Expands a row scalar to `width` columns or returns an existing row unchanged. A shape change or selection can
+/// therefore repeat a scalar without changing the column indices of a row.
 fn broadcast<'c, 't>(input: &[KernelValue<'c, 't>], width: usize) -> Vec<KernelValue<'c, 't>> {
     if input.len() == 1 { vec![input[0]; width] } else { input.to_vec() }
 }
 
-/// Every reader must agree on whether an index selects a row or a column, even for square matrices.
+/// Records that a reader needs `width` elements of `input` per thread. Returns `None` if an earlier reader needs a
+/// different number, because every reader must agree on whether an index selects a row or a column, even for square
+/// matrices.
 fn require_width(widths: &mut [usize], input: AtomId, width: usize) -> Option<()> {
     let current = &mut widths[input.index()];
     if *current != 0 && *current != width {
@@ -833,13 +1938,13 @@ fn require_width(widths: &mut [usize], input: AtomId, width: usize) -> Option<()
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::ArrayType;
+    use ryft_core::{ArrayType, bf16};
     use ryft_kernels::KernelDefinition;
     use ryft_macros::kernel;
     use ryft_mlir::dialects::{builtin, func};
     use ryft_mlir::{Block, Context, Operation, Value};
 
-    use crate::kernels::gpu::lowering::tests::{integer_constant, lowering, producer};
+    use crate::kernels::gpu::lowering::tests::{integer_constant, loop_id, lowering, producer};
     use crate::kernels::gpu::tests::named_operations;
 
     use super::*;
@@ -863,7 +1968,7 @@ mod tests {
         let body = definition.body().entry_region_ref();
         let [_, _, product, .., difference, conversion, _] = body.instructions() else { unreachable!() };
         let factor = difference.inputs()[1];
-        Rows::new(body, 128, product.outputs()[0], conversion.outputs()[0], Some(factor), &[], &[])
+        Rows::new(body, 128, product.outputs().to_vec(), Some(conversion.outputs()[0]), Some(factor), &[], &[], &[])
     }
 
     #[test]
@@ -871,9 +1976,115 @@ mod tests {
         let left = ArrayType::new_static(DataType::BF16, [128, 32]);
         let right = ArrayType::new_static(DataType::BF16, [32, 128]);
         let rows = plan(&subtract_sum::definition::<0>(&left, &right).unwrap()).unwrap();
-        assert_eq!(rows.widths[rows.product.index()], 128);
+        assert_eq!(rows.widths[rows.products[0].index()], 128);
         assert_eq!(rows.widths[rows.factor.unwrap().index()], 1);
         assert!(plan(&subtract_sum::definition::<1>(&left, &right).unwrap()).is_none());
+    }
+
+    #[test]
+    fn test_rows_new_invariant() {
+        /// One invariant element per lane suffices only when the broadcast varies along the row axis.
+        #[kernel(crate = "ryft_kernels")]
+        fn scale<const AXIS: usize>(
+            #[input(data_type = BF16, rank = 2)] input: &Array,
+            #[input(data_type = F32, rank = 1)] scales: &Array,
+            #[output(data_type = BF16, shape = [128, 128])] output: &mut Array,
+        ) {
+            let matrix = input.load();
+            let factors = scales.load();
+            let mut total = zeros::<bf16>([128, 128]);
+            for _index in 0..2 {
+                let product = matrix.dot::<f32>(matrix);
+                total += (product * factors.broadcast([128, 128], [AXIS])) as bf16;
+            }
+            output.store(total);
+        }
+
+        let rows = |definition: &KernelDefinition, supplied: bool| {
+            let program = definition.body();
+            let instruction = program.instruction(loop_id(definition)).unwrap();
+            let body = program.region_ref(instruction.regions()[1]).unwrap();
+            let [product, broadcast, _, conversion, ..] = body.instructions() else { unreachable!() };
+            let available = if supplied { broadcast.inputs() } else { &[] };
+            let left = Some(conversion.outputs()[0]);
+            Rows::new(body, 128, product.outputs().to_vec(), left, None, &[], available, &[])
+        };
+        let matrix = ArrayType::new_static(DataType::BF16, [128, 128]);
+        let scales = ArrayType::new_static(DataType::F32, [128]);
+        let per_row = scale::definition::<0>(&matrix, &scales).unwrap();
+        assert!(rows(&per_row, true).is_some());
+        assert!(rows(&per_row, false).is_none());
+        assert!(rows(&scale::definition::<1>(&matrix, &scales).unwrap(), true).is_none());
+    }
+
+    #[test]
+    fn test_rows_supports_strips() {
+        /// A reduction in the region prevents independent strips only when one of the requested rows needs its result.
+        #[kernel(crate = "ryft_kernels")]
+        fn pair(
+            #[input(data_type = BF16, rank = 2)] input: &Array,
+            #[output(data_type = BF16, shape = [128, 128])] left: &mut Array,
+            #[output(data_type = BF16, shape = [128, 128])] right: &mut Array,
+            #[output(data_type = BF16, shape = [128, 128])] centered: &mut Array,
+        ) {
+            let matrix = input.load();
+            let first = matrix.dot::<f32>(matrix);
+            let second = matrix.dot::<f32>(matrix.transpose([1, 0]));
+            left.store(first as bf16);
+            right.store(second as bf16);
+            centered.store((second - second.sum_keep_dims([1])) as bf16);
+        }
+
+        let matrix = ArrayType::new_static(DataType::BF16, [128, 128]);
+        let definition = pair::definition(&matrix).unwrap();
+        let body = definition.body().entry_region_ref();
+        let [_, first, _, second, _, left, _, right, .., centered] = body.instructions() else { unreachable!() };
+        let products = vec![first.outputs()[0], second.outputs()[0]];
+        let stores = [left.inputs()[1], right.inputs()[1]];
+        let rows = Rows::new(body, 128, products.clone(), None, None, &[], &[], &stores).unwrap();
+        assert!(rows.supports_strips(body, DataType::BF16));
+        assert!(!rows.supports_strips(body, DataType::F32));
+
+        let rows = Rows::new(body, 128, products.clone(), None, None, &[], &[], &products).unwrap();
+        assert!(rows.supports_strips(body, DataType::F32));
+
+        let stores = [left.inputs()[1], centered.inputs()[1]];
+        let rows = Rows::new(body, 128, products, None, None, &[], &[], &stores).unwrap();
+        assert!(!rows.supports_strips(body, DataType::BF16));
+    }
+
+    #[test]
+    fn test_rows_supports_early_store() {
+        /// The shared factor can be converted for one store while the other still needs it in full precision.
+        #[kernel(crate = "ryft_kernels")]
+        fn pair(
+            #[input(data_type = BF16, rank = 2)] input: &Array,
+            #[output(data_type = F8E4M3FN, shape = [128, 128])] left: &mut Array,
+            #[output(data_type = F8E4M3FN, shape = [128, 128])] right: &mut Array,
+        ) {
+            let matrix = input.load();
+            let first = matrix.dot::<f32>(matrix);
+            let second = matrix.dot::<f32>(matrix.transpose([1, 0]));
+            let factor = first * first;
+            let product = (factor * second).maximum(-448.0).minimum(448.0);
+            let clipped = factor.maximum(-448.0).minimum(448.0);
+            left.store(product as f8e4m3fn);
+            right.store(clipped as f8e4m3fn);
+        }
+
+        let matrix = ArrayType::new_static(DataType::BF16, [128, 128]);
+        let definition = pair::definition(&matrix).unwrap();
+        let body = definition.body().entry_region_ref();
+        let [_, first, _, second, .., left, _, right] = body.instructions() else { unreachable!() };
+        let products = vec![first.outputs()[0], second.outputs()[0]];
+        let stores = [left.inputs()[1], right.inputs()[1]];
+        let rows = Rows::new(body, 128, products.clone(), None, None, &[], &[], &stores).unwrap();
+        assert!(rows.supports_strips(body, DataType::F8E4M3FN));
+        assert!(rows.supports_early_store(body));
+
+        let stores = [right.inputs()[1], left.inputs()[1]];
+        let rows = Rows::new(body, 128, products, None, None, &[], &[], &stores).unwrap();
+        assert!(!rows.supports_early_store(body));
     }
 
     #[test]
@@ -892,16 +2103,18 @@ mod tests {
         let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
         let input = block.argument(2).unwrap().as_ref();
         let body = definition.body().entry_region_ref();
-        let (result, factor, _) = lowering.compute_rows(&mut block, body, &rows, &[(rows.product, input)]).unwrap();
+        let values = lowering
+            .compute_rows(&mut block, body, &rows, vec![(rows.products[0], input)], |_| Ok(None))
+            .unwrap();
 
-        let converted = producer(producer(result).operand_value(1).unwrap());
+        let converted = producer(producer(values.left().unwrap()).operand_value(1).unwrap());
         assert_eq!(converted.name().as_str(), Ok("arith.truncf"));
         let difference = producer(converted.operand_value(0).unwrap());
         assert_eq!(difference.name().as_str(), Ok("arith.subf"));
-        assert_eq!(difference.operand_value(1).unwrap(), factor.unwrap());
+        assert_eq!(difference.operand_value(1).unwrap(), values.factor().unwrap());
 
         // Follow the carried value back to the identity. A tree reduction would round different partial sums.
-        let mut total = factor.unwrap();
+        let mut total = values.factor().unwrap();
         for column in (0..128).rev() {
             let addition = producer(total);
             assert_eq!(addition.name().as_str(), Ok("arith.addf"));
@@ -911,6 +2124,66 @@ mod tests {
             total = addition.operand_value(0).unwrap();
         }
         assert_eq!(integer_constant(producer(total).operand_value(0).unwrap()), 0);
+    }
+
+    #[test]
+    fn test_lowering_compute_rows_before_quantization() {
+        /// Combines two projections with a staged factor per column and a staged offset per row.
+        #[kernel(crate = "ryft_kernels")]
+        fn coefficients(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = F32, rank = 2)] factors: &Array,
+            #[input(data_type = F32, rank = 2)] offsets: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let weights = right.load();
+            let first = matrix.dot::<f32>(weights);
+            let second = matrix.dot::<f32>(weights.transpose([1, 0]));
+            let columns = factors.tiles([32, 1]).pad(1.0);
+            let rows = offsets.tiles([1, 128]).pad(0.0);
+            let scaled = first * columns.load([0, 0]).transpose([1, 0]);
+            output.store(scaled * (second - rows.load([0, 0]).reshape([128, 1])));
+        }
+
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 32]);
+        let factors = ArrayType::new_static(DataType::F32, [32, 1]);
+        let offsets = ArrayType::new_static(DataType::F32, [1, 128]);
+        let definition = coefficients::definition(&left, &right, &factors, &offsets).unwrap();
+        let body = definition.body().entry_region_ref();
+        let [_, _, first, _, second, .., write] = body.instructions() else { unreachable!() };
+        let products = vec![first.outputs()[0], second.outputs()[0]];
+        let loads = body
+            .instructions()
+            .iter()
+            .filter(|instruction| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+            .map(|load| load.outputs()[0])
+            .collect::<Vec<_>>();
+        let rows = Rows::new(body, 32, products, Some(write.inputs()[1]), None, &[], &loads, &[]).unwrap();
+
+        let context = Context::new();
+        let location = context.unknown_location();
+        let index = context.index_type().as_ref();
+        let dimensions = [VectorTypeDimension::Fixed(64)];
+        let vector = context.vector_type(context.float32_type(), &dimensions, location).unwrap();
+        let mut block = context.block(&[(index, location), (index, location), (vector.as_ref(), location)]);
+        let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+        let input = block.argument(2).unwrap().as_ref();
+        let columns = lowering.integer(&mut block, 32, 0).unwrap();
+        let offsets = lowering.integer(&mut block, 32, 128).unwrap();
+        let inputs = vec![(loads[0], columns), (loads[1], offsets)];
+        let values = lowering.compute_rows(&mut block, body, &rows, inputs, |_| Ok(Some(input))).unwrap();
+
+        // The last coefficient uses the last element of each half without rounding either projection.
+        let multiply = producer(producer(values.left().unwrap()).operand_value(1).unwrap());
+        let scaled = producer(multiply.operand_value(0).unwrap());
+        let shifted = producer(multiply.operand_value(1).unwrap());
+        let first = producer(scaled.operand_value(0).unwrap());
+        let second = producer(shifted.operand_value(0).unwrap());
+        assert_eq!(integer_constant(first.operand_value(1).unwrap()), 31);
+        assert_eq!(integer_constant(second.operand_value(1).unwrap()), 63);
     }
 
     #[test]
@@ -935,7 +2208,8 @@ mod tests {
         let definition = select_columns::definition(&left, &right).unwrap();
         let body = definition.body().entry_region_ref();
         let [_, _, product, .., conversion, _] = body.instructions() else { unreachable!() };
-        let rows = Rows::new(body, 32, product.outputs()[0], conversion.outputs()[0], None, &[], &[]).unwrap();
+        let rows = Rows::new(body, 32, product.outputs().to_vec(), Some(conversion.outputs()[0]), None, &[], &[], &[])
+            .unwrap();
         let predicate = rows.predicate.unwrap();
 
         // Only the ordering comparison needs a correction when one input wraps.
@@ -948,7 +2222,7 @@ mod tests {
         let index = context.index_type().as_ref();
         let mut block = context.block(&[(index, location), (index, location)]);
         let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
-        let vote = lowering.all_columns(&mut block, body, &rows, &[]).unwrap().unwrap();
+        let vote = lowering.all_columns(&mut block, body, &rows, &[], lowering.thread).unwrap().unwrap();
         let compare = producer(producer(vote).operand_value(1).unwrap());
         let upper = producer(compare.operand_value(0).unwrap());
 
@@ -962,6 +2236,43 @@ mod tests {
         );
         assert_eq!(overflow.operand_value(0).unwrap(), upper.operand_value(2).unwrap());
         assert_eq!(integer_constant(overflow.operand_value(1).unwrap()), 31);
+    }
+
+    #[test]
+    fn test_lowering_all_columns_staged_rows() {
+        /// The two selections share a predicate, but each lane compares a different row.
+        #[kernel(crate = "ryft_kernels")]
+        fn select_rows(
+            #[input(data_type = U32, rank = 2)] indices: &Array,
+            #[output(data_type = BF16, shape = [128, 32])] output: &mut Array,
+        ) {
+            let tiles = indices.tiles([128, 32]).pad(0);
+            let columns = tiles.load([0, 0]);
+            let keep = columns < 20u32;
+            let values = columns as f32;
+            let sum = select(keep, values, 0.0).sum_keep_dims([1]);
+            output.store(select(keep, values - sum, 0.0) as bf16);
+        }
+
+        let definition = select_rows::definition(&ArrayType::new_static(DataType::U32, [128, 32])).unwrap();
+        let body = definition.body().entry_region_ref();
+        let load = body
+            .instructions()
+            .iter()
+            .find(|instruction| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+            .unwrap();
+        let [.., conversion, _] = body.instructions() else { unreachable!() };
+        let rows = Rows::new(body, 32, vec![], Some(conversion.outputs()[0]), None, &[], load.outputs(), &[]).unwrap();
+        assert!(rows.predicate.is_some());
+
+        let context = Context::new();
+        let location = context.unknown_location();
+        let index = context.index_type().as_ref();
+        let mut block = context.block(&[(index, location), (index, location)]);
+        let lowering = lowering(&context, block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref());
+        let address = lowering.integer(&mut block, 32, 0).unwrap();
+        let inputs = [(load.outputs()[0], address)];
+        assert!(lowering.all_columns(&mut block, body, &rows, &inputs, lowering.thread).unwrap().is_none());
     }
 
     #[test]

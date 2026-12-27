@@ -75,6 +75,11 @@ pub enum KernelExtensionMemorySemantics {
     /// All declared accesses complete synchronously, and reference views retain their canonical alias semantics.
     Synchronous,
 
+    /// Suspends the only program of a launch until the other devices of its group have run their steps. The declared
+    /// reads publish parameters, and the declared writes stand for the complete arrays that the group stores in the
+    /// meantime. Refer to [`PeerKernel::exchange_points`](crate::PeerKernel::exchange_points) for the restrictions.
+    Exchange,
+
     /// Creates one uninitialized local reference allocation with no accesses.
     Allocation {
         /// Index of the output that holds the new allocation.
@@ -469,6 +474,13 @@ impl<Extension: KernelExtension> KernelOperation<Extension> {
     #[inline]
     pub(crate) const fn is_swap(&self) -> bool {
         matches!(self, Self::Portable(ArrayIrOperation::ReferenceSwap(_)) | Self::MaskedSwap(_))
+    }
+
+    /// Returns whether a peer protocol suspends the body at this operation.
+    #[inline]
+    pub(crate) fn is_exchange(&self) -> bool {
+        matches!(self, Self::Extension(extension)
+            if matches!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Exchange)))
     }
 
     /// Keeps a target operation inside its owning kernel even when all inputs are known.
@@ -938,6 +950,15 @@ pub(crate) mod tests {
             transforms: [Vec<ArrayReferenceTransform>; 2],
         },
 
+        /// Suspends the body after publishing the first `publish` references. The group writes the remaining ones.
+        Exchange {
+            /// Number of leading inputs that other devices can read.
+            publish: usize,
+
+            /// Number of trailing inputs that hold new arrays when the body resumes.
+            receive: usize,
+        },
+
         /// Reserves two sources and a destination and allocates a completion token. The interpreter copies the first
         /// source into the destination immediately, but the reservation hides this write until the matching wait.
         Update {
@@ -974,6 +995,7 @@ pub(crate) mod tests {
                 Self::MisclassifiedAllocation => "test_misclassified_allocation",
                 Self::Synchronous => "test_synchronous",
                 Self::CopyInto { .. } => "test_copy_into",
+                Self::Exchange { .. } => "test_exchange",
                 Self::Update { .. } => "test_async_update",
                 Self::Commit { .. } => "test_commit",
                 Self::Wait { .. } => "test_wait",
@@ -997,7 +1019,7 @@ pub(crate) mod tests {
                 Self::MisclassifiedAllocation => {
                     vec![ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::I32)))]
                 }
-                Self::Synchronous | Self::CopyInto { .. } => vec![],
+                Self::Synchronous | Self::CopyInto { .. } | Self::Exchange { .. } => vec![],
                 Self::Update { .. } => {
                     vec![ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)))]
                 }
@@ -1021,6 +1043,13 @@ pub(crate) mod tests {
                         ReferenceEffect::Access { input_index: 1 - source, mode: ReferenceAccessMode::Write },
                     ]
                 }
+                Self::Exchange { publish, receive } => (0..publish + receive)
+                    .map(|input_index| {
+                        let read = input_index < *publish;
+                        let mode = if read { ReferenceAccessMode::Read } else { ReferenceAccessMode::Write };
+                        ReferenceEffect::Access { input_index, mode }
+                    })
+                    .collect(),
                 Self::Update { .. } => vec![
                     ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read },
                     ReferenceEffect::Access { input_index: 1, mode: ReferenceAccessMode::Read },
@@ -1060,6 +1089,7 @@ pub(crate) mod tests {
                 | Self::MisclassifiedAllocation
                 | Self::Synchronous => 0,
                 Self::CopyInto { .. } => 2,
+                Self::Exchange { publish, receive } => publish + receive,
                 Self::Update { .. } => 3,
                 Self::Commit { .. } | Self::Wait { .. } | Self::Release => 1,
             }
@@ -1133,7 +1163,7 @@ pub(crate) mod tests {
                     let token = ArrayReference::new(Array::new(ArrayType::scalar(DataType::Token), vec![])?);
                     Ok(vec![ArrayIrValue::Reference(token)])
                 }
-                Self::Commit { .. } => Ok(vec![]),
+                Self::Exchange { .. } | Self::Commit { .. } => Ok(vec![]),
                 Self::Wait { .. } => {
                     let [ArrayIrValue::Reference(token)] = inputs else {
                         return Err(ProgramError::MalformedProgram("test wait requires one reference".to_owned()));
@@ -1189,6 +1219,7 @@ pub(crate) mod tests {
                 Self::MisclassifiedAllocation | Self::Synchronous | Self::CopyInto { .. } => {
                     KernelExtensionMemorySemantics::Synchronous
                 }
+                Self::Exchange { .. } => KernelExtensionMemorySemantics::Exchange,
                 Self::Update { strict } => KernelExtensionMemorySemantics::Asynchronous {
                     completion_output_index: 0,
                     protocol: protocol(*strict),
@@ -1490,6 +1521,7 @@ pub(crate) mod tests {
         let commit = KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol };
         let wait = KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol };
         let release = KernelExtensionMemorySemantics::Release { input_index: 0 };
+        let exchange = KernelExtensionMemorySemantics::Exchange;
 
         assert_eq!(
             format!("{asynchronous:?}"),
@@ -1510,8 +1542,15 @@ pub(crate) mod tests {
             },
         );
 
-        let semantics =
-            HashMap::from([(synchronous, 0), (allocation, 1), (asynchronous, 2), (commit, 3), (wait, 4), (release, 5)]);
+        let semantics = HashMap::from([
+            (synchronous, 0),
+            (allocation, 1),
+            (asynchronous, 2),
+            (commit, 3),
+            (wait, 4),
+            (release, 5),
+            (exchange, 6),
+        ]);
         assert_eq!(semantics.get(&synchronous), Some(&0));
         assert_eq!(semantics.get(&allocation), Some(&1));
         assert_eq!(semantics.get(&other_allocation), None);
@@ -1519,6 +1558,7 @@ pub(crate) mod tests {
         assert_eq!(semantics.get(&commit), Some(&3));
         assert_eq!(semantics.get(&wait), Some(&4));
         assert_eq!(semantics.get(&release), Some(&5));
+        assert_eq!(semantics.get(&exchange), Some(&6));
     }
 
     #[test]

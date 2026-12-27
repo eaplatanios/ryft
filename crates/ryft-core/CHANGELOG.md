@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   batches of `f32` and `f64` matrices.
 - Added the `LinearAlgebraOperations` bundle which bundles together `Triangle`, `TriangularSolve`, `Cholesky`, `Qr`,
   `HermitianEigendecomposition`, `SingularValueDecomposition`, and `MatrixNorm`, and which `ArrayOperations` includes.
+- Added `Shift` and `ShiftOperation` for left, logical right and arithmetic right shifts of integers, and
+  `CountLeadingZeros` and `CountLeadingZerosOperation`. A shift amount that is negative or at least the bit width shifts
+  every bit out. Arrays and tracers also support `<<` and `>>`, where `>>` is arithmetic for signed and logical for
+  unsigned elements. `ArrayOperations` includes both capabilities through the new `BitManipulationOperations` bundle.
 - Added the `filesystems` module, which `ryft-checkpoints` contained previously. `FileSystemPath` reads and
   writes files through a `FileSystem`, which can be a `LocalFileSystem` or, with the new `object-store` feature, an
   `ObjectStoreFileSystem`. `TransferContext` applies `MemoryLimits` and cancellation to the transfers of one operation
@@ -36,18 +40,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   create a repository with a given `RepositoryVisibility`.
 - Added `RandomState<P>`, a single-parameter generator state with `from_seed` for host arrays and `split` for a fixed
   number of independent streams.
+- Added `CompilationDomain::prepare_dispatch_inputs`, with which a backend adapts the inputs of each dispatched call to
+  the types that it staged for them.
 - Added `WhileOperation::with_pipeline_stages` to request a pipeline stage count for one loop, which is only relevant
   for loops that appear within kernel implementations. Portable programs preserve the hint and semantic keys omit it.
   Binary formats reserve a field for the optional stage count.
+- Added `BlockScaleRule::Nvfp4` to choose global scaling and block scale selection independently. Use
+  `Nvfp4ScaleSelection::Six` to skip the comparison with four. With `Nvfp4GlobalScaling::PerGroup`, pass each group's
+  largest magnitude to `BlockQuantize` or `BlockScaledDot::call` to round its encoder and scale independently.
+  The portable recipe requires `f64` division to match the checkpoint codec's rounding of `f32` scale factors.
+- Added `parallel_block_scaled_dot` for row-sharded `NVFP4` weights. Each device packs complete tiles with a shared
+  maximum before gathering their elements and scales. The backward pass sums and scatters weight gradients at the
+  precision of the original weight cotangents.
+- Added `BlockScaledDotConfiguration::with_rhs_precision` to round the right-hand side input of a block-scaled dot
+  product (e.g., `f32` weights to `bf16`) before measuring its maximum, including across shards, and quantizing it.
+  The input and its gradient keep their data types, and the gradient is not rounded.
+- Added `BlockScaledDotConfiguration::with_quantizer` for specializing block scaling, stochastic rounding and packing.
+  A `BlockQuantizer` can declare the precision at which it reads weights, read the measured maximum through
+  `BlockGlobalScale` and prepare both orientations together. A quantizer that supports `bf16` inputs can widen their
+  values during packing. It can also specialize each contraction, whose result must preserve the placement inferred by
+  `BlockQuantizedValue::scaled_dot_output_type`. A declined contraction uses the portable implementation directly.
 
 ### Changed
 
 - Random draws, key splitting and folding now consume a `RandomState`. Pass the returned state to the next draw or
   explicitly clone the input to replay it. Dropout, attention and stochastic gradient rounding also take owned states.
   Existing generator arrays can be wrapped with `RandomState::new`. The key and counter layout is unchanged.
+- Residual planning and reverse mode can replay known calls with private reference state. Calls with atomic
+  accumulations, nested derivative rules or additional effects retain their previous replay restrictions.
 - Eager `ArrayReference` accesses now combine nested views into one slice when placement permits. Reads then copy only
   the selected elements, and partial writes copy the root once. Dense slices copy contiguous ranges in bulk. Whole
   slices and complete replacements share storage when their types match.
+- Use `BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice)` for the original four-over-six rule.
+- With `BlockScaledDotResidualPolicy::Inputs`, tiled block-scaled products reuse the quantized right input for
+  the input gradient and retain one scale per tile.
+- `BlockQuantize` now packs pairs of `NVFP4` elements directly for batched `f32` matrices with an even number
+  of unsharded columns. Both nearest-even and stochastic rounding keep the same element grid.
+- With linear `f8e4m3fn` block scales, the portable `f32` recipe now uses `f64` division to preserve rounding
+  at the global and block scales. Combining both divisors could change the packed elements at a midpoint.
+- `ScaledDotOperation` now accounts for the placement of block scales even when only a scale carries a mesh.
 
 ## [0.0.4] - 2026-12-21
 

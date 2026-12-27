@@ -42,8 +42,8 @@ use ryft_core::{
     DeviceId, DeviceMesh, DimensionError, DimensionFromScalar, DimensionFromScalarOperation, DimensionSize,
     DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, ElementType, Layout, Memory, Neg, Not,
     Operation, Or, Parameter, ParameterPath, Parameterized, Placed, Placement, ProgramError, ProjectedContext,
-    ScalarOperand, Select, Shape, ShapeChangingCollectiveValue, Sharding, StaticShape, TypeError, Typed, UnreducedKind,
-    Value, ValueDomainDispatch, WhilePredicate, Xor, impl_tracer_operator,
+    ScalarOperand, Select, Shape, ShapeChangingCollectiveValue, Sharding, Shift, StaticShape, TypeError, Typed,
+    UnreducedKind, Value, ValueDomainDispatch, WhilePredicate, Xor, impl_tracer_operator,
 };
 use ryft_macros::Parameter;
 use ryft_pjrt::{Buffer, Client, Error as PjrtError, ExecutionFence};
@@ -1390,6 +1390,24 @@ impl std::ops::BitXor for Array {
     #[inline]
     fn bitxor(self, right: Self) -> Self {
         Xor::xor(&self, &right).expect("`xor` operation failed")
+    }
+}
+
+impl std::ops::Shl for Array {
+    type Output = Self;
+
+    #[inline]
+    fn shl(self, right: Self) -> Self {
+        Shift::shift_left(&self, &right).expect("`shift` operation failed")
+    }
+}
+
+impl std::ops::Shr for Array {
+    type Output = Self;
+
+    #[inline]
+    fn shr(self, right: Self) -> Self {
+        Shift::shift_right(&self, &right).expect("`shift` operation failed")
     }
 }
 
@@ -3247,6 +3265,15 @@ mod tests {
         assert_eq!((truths.clone() | mixed.clone()).copy_to_host_bytes().unwrap(), vec![1u8, 1, 1, 0]);
         assert_eq!((truths ^ mixed.clone()).copy_to_host_bytes().unwrap(), vec![0u8, 1, 1, 0]);
         assert_eq!((!mixed).copy_to_host_bytes().unwrap(), vec![0u8, 1, 0, 1]);
+
+        // A right shift is arithmetic for signed data types and logical for unsigned data types.
+        let amount = replicated_array(&session, &mesh, DataType::U8, &[2], &[1, 8]);
+        let unsigned = replicated_array(&session, &mesh, DataType::U8, &[2], &[0b1000_0001, 0b1000_0001]);
+        assert_eq!((unsigned.clone() << amount.clone()).copy_to_host_bytes().unwrap(), vec![0b10, 0]);
+        assert_eq!((unsigned >> amount).copy_to_host_bytes().unwrap(), vec![0b0100_0000, 0]);
+        let amount = replicated_array(&session, &mesh, DataType::I8, &[2], &[1, 8]);
+        let signed = replicated_array(&session, &mesh, DataType::I8, &[2], &[0b1000_0001, 0b1000_0001]);
+        assert_eq!((signed >> amount).copy_to_host_bytes().unwrap(), vec![0b1100_0000, 0b1111_1111]);
     }
 
     #[test]

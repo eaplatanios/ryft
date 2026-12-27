@@ -290,11 +290,11 @@ crate owns the contract between the code object, the launch arguments and the ru
    error with work in flight. Test failures before and after an unload takes effect, including whether HIP can reuse the
    handle without a reset. Record the GPU, HIP version and PJRT plugin for each passing configuration. Generate matching
    images for `gfx90a`. Qualify prebuilt `gfx908` images separately until Triton can compile for that processor.
-2. **Cover the Remaining Triton Buffer Contracts:** Extend the XLA adapter beyond `F32` to the `F16`, `BF16`, `I32` and
-   `U32` buffers supported by the compiler. Preserve input and output layouts through serialization. Support sequential
-   axes lowered to loops inside a kernel and read-write parameters with an explicit input and output alias. Check the
-   actual buffer addresses at execution. Add scalar arguments and ordered assertions only once the compiler and runtime
-   agree on their representation and ordering.
+2. **Cover the Remaining Triton Buffer Contracts:** Extend the XLA adapter beyond `F32` to the `F16`, `BF16`, `I32`,
+   `I64` and `U32` buffers supported by the compiler. Preserve input and output layouts through serialization. Support
+   sequential axes lowered to loops inside a kernel and read-write parameters with an explicit input and output alias.
+   Check the actual buffer addresses at execution. Add scalar arguments and ordered assertions only once the compiler
+   and runtime agree on their representation and ordering.
 3. **Measure Repeated Launches and Qualify Graph Replay:** Measure first use, CPU submission and device time separately
    for direct and XLA calls. Vary the number of streams and isolate XLA payload decoding and artifact validation on
    cache hits. Use those measurements to decide which validation and module preparation to reuse. Before enabling HIP

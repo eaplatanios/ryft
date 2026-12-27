@@ -2028,7 +2028,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context().clone();
             let initial = context.lift(TestValue::Array(Array::scalar(0i32)?))?;
-            let carried = context.for_loop(0..2, vec![references[0].clone(), initial], |index, values| {
+            let carried = context.for_loop(0..2, None, vec![references[0].clone(), initial], |index, values| {
                 let loop_context = index.context().clone();
                 let element = values[0].read_through(
                     &[ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }],

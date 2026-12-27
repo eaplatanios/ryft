@@ -518,6 +518,41 @@ fn test_masked_tile_boundaries() {
 }
 
 #[test]
+fn test_tile_atomic_accumulate() {
+    // Two programs select the same partial tile, and a fourth selects a tile beyond the parameter window.
+    #[kernel(crate = "kernels_alias", grid(i = 4))]
+    fn accumulate(
+        #[input(data_type = I32, rank = 1, block = [1], index = [i])] indices: &Array,
+        #[inout(data_type = I32, rank = 1, block = [4], index = [0], boundary = masked)] state: &mut Array,
+    ) {
+        let tiles = state.tiles([2]);
+        tiles.atomic_accumulate([indices.load().reshape([])], ones::<i32>([2]));
+    }
+
+    let indices = Array::vector(vec![0i32, 1, 1, 99]).unwrap();
+    let state = Array::vector(vec![2i32, 4, 6]).unwrap();
+    assert_eq!(accumulate(&indices, &state), Ok(Array::vector(vec![3i32, 5, 8]).unwrap()));
+}
+
+#[test]
+fn test_tile_reduce_sum() {
+    #[kernel(crate = "kernels_alias", grid(i = 3))]
+    fn reduce(
+        #[input(data_type = U32, rank = 1, block = [1], index = [i])] indices: &Array,
+        #[inout(data_type = F32, rank = 1)] state: &mut Array,
+    ) {
+        let tiles = state.tiles([2]);
+        let values = ones::<f32>([2]);
+        tiles.reduce_sum([indices.load().reshape([])], values);
+        tiles.sum([0], values);
+    }
+
+    let indices = Array::vector(vec![1u32, 1, 2]).unwrap();
+    let state = Array::vector(vec![2.0f32, 4.0, 6.0]).unwrap();
+    assert_eq!(reduce(&indices, &state), Ok(Array::vector(vec![5.0f32, 7.0, 8.0]).unwrap()));
+}
+
+#[test]
 fn test_view_verification() {
     let output = tile_output::definition().unwrap();
     assert_eq!(output.validate_for_staging(), Err(KernelInitializationError::IncompleteBody { parameter: 0 }));

@@ -13,7 +13,7 @@ pub struct RYFT_XLA_Triton_Compile_Args {
     /// Borrowed platform name: `cuda` or `rocm`.
     pub platform: MlirStringRef,
 
-    /// Borrowed CUDA capability or AMD architecture.
+    /// Borrowed CUDA capability with an optional accelerated feature suffix (e.g., `9.0a`) or AMD architecture.
     pub architecture: MlirStringRef,
 
     /// Requested number of warps.
@@ -272,6 +272,52 @@ mod tests {
             RYFT_XLA_Triton_Versions_Destroy(&mut versions);
             mlirModuleDestroy(module);
             mlirContextDestroy(context);
+        }
+    }
+
+    #[test]
+    fn test_ryft_xla_triton_compile_cuda_architecture() {
+        let mut versions = unsafe { RYFT_XLA_Triton_Get_Versions() };
+        let cuda = versions.cuda_available;
+        let toolkit = versions.cuda_toolkit_version;
+        unsafe { RYFT_XLA_Triton_Versions_Destroy(&mut versions) };
+        if !cuda {
+            return;
+        }
+
+        // A null module stops compilation immediately after target validation.
+        for (architecture, valid) in [
+            ("8.0", true),
+            ("8.0a", false),
+            ("9.0a", true),
+            ("9.1a", false),
+            ("10.0a", true),
+            ("10.0f", false),
+            ("10.1a", false),
+            ("10.3a", true),
+            ("10.3A", false),
+            ("10.3aa", false),
+            ("10.7a", false),
+            ("11.0a", toolkit >= 13000),
+            ("12.0a", true),
+            ("12.1a", true),
+        ] {
+            let module = MlirModule { ptr: std::ptr::null_mut() };
+            let mut arguments = RYFT_XLA_Triton_Compile_Args::new(
+                module,
+                from_string("cuda"),
+                from_string(architecture),
+                4,
+                2,
+                1024,
+                1024,
+            );
+            assert_eq!(unsafe { RYFT_XLA_Triton_Compile(&mut arguments) }.value, 0);
+            let expected: &[u8] =
+                if valid { b"expected a non-null Triton module" } else { b"invalid target or compiler options\n" };
+            let diagnostics = unsafe { std::slice::from_raw_parts(arguments.diagnostics, arguments.diagnostics_size) };
+            assert_eq!(diagnostics, expected, "{architecture}");
+            unsafe { RYFT_XLA_Triton_Compile_Args_Destroy(&mut arguments) };
         }
     }
 

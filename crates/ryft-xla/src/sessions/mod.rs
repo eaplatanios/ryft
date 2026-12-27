@@ -3114,9 +3114,9 @@ impl SessionBuilder {
     }
 
     /// Sets the largest storage in bytes, at its bound, of an input that the session pads on the host, in place
-    /// of its default of 1 MiB. A function that is compiled for bounded dynamic input shapes (e.g., one with
-    /// [`CompilationOptions::with_input_extent_bucketing`]) takes each such input padded to its bound,
-    /// so the session pads an input below its bound at every call:
+    /// of its default of 1 MiB. A function that is compiled for bounded dynamic input shapes or for buckets of input
+    /// extents (refer to [`CompilationOptions::with_input_extent_bucketing`]) takes each such input padded to its
+    /// bound, so the session pads an input below its bound at every call:
     ///
     ///   - An input whose storage at the bound is at most `limit` bytes is read back, padded on the host, and
     ///     uploaded again in the background. Nothing is compiled, so the many shapes that a small input can take

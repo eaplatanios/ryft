@@ -152,6 +152,9 @@ The default run includes pages, transfers and matrix. Use `--adapters Triton CuT
 page and transfer tests. Matrix and tensor memory use Mosaic. The [workload definitions](workloads.py) specify the
 expected cases, order, reference policy, environment and sample counts.
 
+The [shared runner](kernels/execution.rs) times host dispatch and waits for the execution fence on all participating
+devices. Timings on resident inputs exclude uploads and result readback.
+
 - [Pages](kernels/pages.rs) compares separate uploads, a packed input and replacement of only active pages. The last
   policy also fuses append and attention.
 - [Transfers](kernels/readback.rs) compares blocking transfers, asynchronous uploads and queued readback using the same
@@ -226,6 +229,17 @@ CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --no
     kernels::tensor_memory::test_dynamic_shared_memory_on_cuda
 ```
 
+The [accumulator test](kernels/tensor_memory.rs) adds a product to an initial matrix stored in tensor memory. The `I8`
+products start at the limits of `I32` and must wrap on overflow. An `F16` product accumulates in `F16`, and all four
+pairs of `F8E4M3FN` and `F8E5M2` matrices accumulate in both `F16` and `F32`. The 8-bit products read the left matrix
+from shared memory or from tensor memory after a store or copy. Every result, including host interpretation, must match
+the integer reference exactly.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_tensor_memory_accumulation_type_on_cuda
+```
+
 The [loop test](kernels/tensor_memory.rs) keeps the left matrix and accumulator in tensor memory. Each iteration reads
 two different tiles and doubles the accumulator between products. The test compares one and three pipeline stages with
 the same host reference for runtime limits −1, 0, 1, 3, 7 and 8. The negative limit skips the loop. Seven iterations
@@ -251,7 +265,8 @@ CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --no
 
 Each `tensor_memory_attention` record gives the shape, thread count, stage count and 32 synchronized `host_ns` timings
 for seven iterations after four warmups. Timings include dispatch and exclude compilation, reload and input transfer.
-These measurements cover individual products and do not measure an attention layer.
+For the complete forward and backward passes on local and global layers, see the
+[prompt tree attention benchmark](prompt_tree/USAGE.md).
 
 On one GPU, the [two-block products](kernels/tensor_memory.rs) use `MXFP8` at K=64 and `NVFP4` at K=128. The first input
 set doubles the left scale at row 128. The second varies both operands and scales, including signed `NVFP4` scales. Each
@@ -261,6 +276,23 @@ reloaded executable must preserve all inputs and match every `F32` result comput
 CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
     kernels::tensor_memory::test_tensor_memory_block_scaled_on_cuda
 ```
+
+Use the same build on one B200 for the compiler-managed [block-scaled products](kernels/tensor_memory.rs).
+Leave command buffers disabled when checking which instructions ran.
+
+```sh
+for case in tensor_memory::test_tensor_memory_scaled_product_on_cuda \
+            tensor_memory::test_tensor_memory_scaled_loop_on_cuda; do
+    CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture "kernels::$case" || exit 1
+done
+```
+
+The product test compares prepacked `MXFP8` and `NVFP4` inputs across compiler-managed tensor memory, explicit tensor
+memory and XLA. Check the `cudnn` field before attributing a time to cuDNN. The two backends receive the same logical
+values in their respective physical layouts. The `samples_sha256` digests cover the physical bytes and can differ
+between backends. The timed products use positive scales because cuDNN can ignore scale signs. Both Mosaic paths also
+check signed `NVFP4` scales and a 512-channel split. The loop test changes both scale tiles every iteration and compares
+one stage with three at runtime limits of zero, one, seven and eight. The semantic bound is seven.
 
 On two GPUs, the [gather test](kernels/gather.rs) stages a portable peer kernel through XLA and Mosaic. Compare its
 rank-ordered gather and local product with the explicit all-gather followed by a tensor memory product or an XLA dot. A

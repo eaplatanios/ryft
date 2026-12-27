@@ -31,6 +31,8 @@ or newer driver on 64-bit Linux or Windows.
 - [Launch a kernel](#introduction) from cubin, fatbin or PTX bytes with typed arguments on an existing stream.
 - [Record a CUDA graph](#direct-cuda-graphs) to replay a fixed sequence of launches with the same bindings.
 - [Gather and multiply](#two-gpu-collectives) `BF16` shards on two local devices with `collectives`.
+- Pack [MXFP8](#fused-mxfp8-quantization) and [NVFP4](#fused-nvfp4-quantization) inputs for forward and backward
+  matrix products with `xla`.
 - [Compile a portable kernel](#cutile-compilation) into a cubin and its argument bindings with `cutile`.
 - [Embed an artifact in XLA](#xla-integration) with `xla` to run it as part of a Ryft program.
 
@@ -349,6 +351,167 @@ staged GPU custom calls. Otherwise it validates them on each invocation. Each ex
 completion. The session waits on its execution fences before teardown. Inspect `Error::take_cleanup_errors()` for
 destructor failures.
 
+### Fused MXFP8 Quantization
+
+The forward projection `X Wᵀ` needs groups of 32 consecutive values along each row of `X` and `W`. Its gradients need
+groups along the columns. Simply transposing the row codes would keep the scales of the original row blocks. On
+`sm_100a`, [`Mxfp8Quantizer`][mxfp8] reads each matrix once and computes both encodings independently from the original
+values. Each block stores 32 E4M3 elements and one E8M0 scale. The quantizer also packs both orientations of the output
+cotangent for the two gradient products.
+
+Compile the [CUDA source][mxfp8-source] (also available as `Mxfp8Quantizer::SOURCE`) without flushing subnormal values.
+Enable the `cuda` and `xla` features of `ryft` and use the trusted runtime provider above.
+
+```sh
+nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false mxfp8.cu -o mxfp8.ptx
+```
+
+```rust
+use ryft::cuda::xla::Mxfp8Quantizer;
+use ryft::xla::Session;
+use ryft::{
+    ArrayType, BlockScaleFormat, BlockScaleRule, BlockScaledDotConfiguration, DataType, DotDimensionNumbers,
+    ProjectedContext, block_scaled_dot,
+};
+
+let ptx = std::fs::read("mxfp8.ptx")?;
+let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
+let format = BlockScaleFormat::mxfp8().with_scale_rule(BlockScaleRule::RoundUp);
+let options = BlockScaledDotConfiguration::new(dimensions, format)
+    .with_accumulation_type(DataType::BF16)
+    .with_quantizer(Mxfp8Quantizer::new(ptx));
+let projection = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(options)?;
+assert!(projection.configuration().quantized_backward());
+```
+
+The default `BlockScaleFormat::mxfp8()` uses the Open Compute Project rule. For example, a block maximum of `1.875`
+gives scale `2^-8` and a scaled maximum of `480`, which clips to `448`. The example uses `RoundUp` to double the scale
+of just those blocks that would clip. The same maximum then gives scale `2^-7` and code value `240`. Both rules round
+elements to nearest, breaking ties toward the even code.
+
+The kernel takes an unpartitioned contiguous `bf16` or `f32` matrix of shape `[1, rows, columns]` with both dimensions
+positive multiples of 32. For quantized backward products without a Hadamard transform, the projection can pass `bf16`
+matrices directly. The kernel widens each value to `f32` as it reads it, avoiding a full-size copy. Both encodings are
+live together, so peak memory still depends on the projection shape and the compiler's buffer reuse. Unsupported shapes,
+placements and stochastic rounding use the portable operations. Recompile the PTX when updating the source to include
+both entry points.
+
+A product that accumulates in `f32`, like each quantized backward product, contracts the packed inputs with cuBLASLt
+directly. The product writes its result at the final data type, so a `bf16` cotangent needs no full-size `f32`
+intermediate. For `[1, M, K] × [1, N, K] → [1, M, N]`, use positive extents with `K` a multiple of 128 and `N` a
+multiple of 8 for `bf16` or 4 for `f32`. Other products use `ScaledDot` with the same packed inputs. The session loads
+`libcublasLt` when it first executes such a product. The handler makes the same checks as for the
+[NVFP4 products](#fused-nvfp4-quantization).
+
+### Fused NVFP4 Quantization
+
+On `sm_100a`, [`Nvfp4Quantizer`][nvfp4] computes block scales, draws ThreeFry samples for stochastic rounding and packs
+pairs of elements in one launch after reducing the global maximum. Compile the [CUDA source][nvfp4-source] (also
+available as `Nvfp4Quantizer::SOURCE`) without fast math and preserve subnormal values. Enable the `cuda` and `xla`
+features of `ryft` and use the resulting PTX with the trusted runtime provider above. Recompile the image when updating
+the source so it includes every entry point.
+
+```sh
+nvcc -std=c++17 --ptx -arch=sm_100a --ftz=false nvfp4.cu -o nvfp4.ptx
+```
+
+```rust
+use ryft::cuda::xla::Nvfp4Quantizer;
+use ryft::xla::Session;
+use ryft::{ArrayType, BlockScaledDotConfiguration, DataType, DotDimensionNumbers, ProjectedContext, block_scaled_dot};
+
+let ptx = std::fs::read("nvfp4.ptx")?;
+let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
+let options = BlockScaledDotConfiguration::nvfp4_training(dimensions)
+    .with_accumulation_type(DataType::BF16)
+    .with_quantizer(Nvfp4Quantizer::new(ptx));
+let projection = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(options)?;
+assert!(projection.configuration().stochastic_gradient_rounding());
+```
+
+The `bf16` result gives the pullback a `bf16` output cotangent. The quantizer reads each `bf16` activation matrix
+twice when differentiating this projection. The first pass reduces the maxima of the original rows and the
+Hadamard-transformed columns together. The second recomputes the transform in registers and packs both matrices,
+with the contracting dimension last for each product. The pullback retains only the packed transformed activations
+and their scales. The same two passes prepare the output cotangent, with a separate rounding draw for each orientation.
+
+The default recipe reproduces the codes, scales and sequential draws of the portable implementation. To round the output
+cotangent faster, select [`Nvfp4Recipe::Native`][nvfp4] with `Nvfp4Quantizer::with_recipe`. The stochastic conversion
+instruction of `sm_100a` rounds four elements with one ThreeFry word. The packer multiplies by the reciprocal of the
+product of the block and global scales. If the reciprocal overflows, dividing by that product keeps small quotients
+and signed zeros. Stochastic codes can differ across recipes. Within a recipe, equal states replay the same codes.
+Record the recipe with the run and keep it when restarting from a checkpoint.
+
+The native recipe also contracts the packed inputs with cuBLASLt directly. Each product scales and converts its result
+in the same call, so it needs no full-size `f32` intermediate. For `[1, M, K] × [1, N, K] → [1, M, N]`, use positive
+extents with `K` a multiple of 64 and `N` a multiple of 8 for `bf16` or 4 for `f32`. Other shapes use `ScaledDot` with
+the same packed inputs. The paired packer stores block scales in the order the product reads for activations and
+cotangents whose dimensions are multiples of 128. The session loads `libcublasLt` when it first executes such a
+product. The handler checks that the stream belongs to the current CUDA context, that matrices and scale tiles start
+at multiples of 16 bytes and that the global scale factors are aligned for `f32`. Exclude graph capture as for the
+packing kernels.
+
+The local weight encoder writes both orientations of each square tile and keeps a single scale per tile. With
+`parallel_block_scaled_dot`, devices agree on the global maximum before packing their local tiles. They gather
+just one orientation and transpose it locally for the input gradient.
+
+Use finite inputs and positive finite global scales. The kernels accept whole device matrices whose dimensions are
+multiples of 16. Replicated matrices retain their mesh. Packed outputs vary along the manual axes of the matrix and
+the global scale. `BlockScaledDot::call` first aligns its inputs over all varying manual axes, including those of the
+key. When calling a quantizer directly, a key varying on an additional axis would introduce variation in deterministic
+scales. The portable recipe then falls back to separate operations. The native recipe returns an error when the fused
+packer cannot honor its stochastic rounding.
+
+For repeatable gradients across recompilations, keep the device order, sharding, inputs and rounding keys fixed. Set the
+following XLA flags before initializing PJRT. The first two request deterministic GPU operations. The third preserves
+intermediate rounding through `bf16`. The last disables command buffers for the CUDA runtime provider. These settings do
+not guarantee bitwise agreement across GPU or compiler versions.
+
+```sh
+export XLA_FLAGS="--xla_gpu_deterministic_ops=true --xla_gpu_exclude_nondeterministic_ops=true \
+--xla_allow_excess_precision=false --xla_gpu_enable_command_buffer="
+```
+
+### NVFP4 Quantization with Transformer Engine
+
+With the `transformer-engine` feature, [`TransformerEngineQuantizer`][transformer-engine] quantizes with the NVFP4
+kernels of NVIDIA [Transformer Engine][transformer-engine-library] 2.22 and contracts with cuBLASLt. The feature
+compiles a C++ exception guard, links no library and requires `panic = "unwind"`. A session loads
+`libtransformer_engine.so`, which the Python package of Transformer Engine installs, from the path of its runtime
+provider when a program first requires it. NVRTC must be on the library search path.
+
+```rust
+use ryft::cuda::xla::{TransformerEngineQuantizer, runtime_provider, transformer_engine_runtime_provider};
+use ryft::xla::{RuntimeExtensions, Session};
+use ryft::{BlockScaledDotConfiguration, DataType, DotDimensionNumbers};
+
+// SAFETY: The caller trusts this library and controls every submitted program.
+let engine = unsafe { transformer_engine_runtime_provider("/opt/te/libtransformer_engine.so") };
+
+// SAFETY: The caller submits no kernel images and excludes graph capture.
+let cuda = unsafe { runtime_provider() };
+let extensions = RuntimeExtensions::new().with_provider(engine)?.with_provider(cuda)?;
+let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+
+let dimensions = DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]);
+let options = BlockScaledDotConfiguration::nvfp4_training(dimensions)
+    .with_accumulation_type(DataType::BF16)
+    .with_quantizer(TransformerEngineQuantizer::new());
+```
+
+Transformer Engine rounds `f32` weights to `bf16` before determining the current maximum, including before a maximum
+across devices. Both orientations use this maximum. A caller-supplied scale remains unchanged. The quantizer declares
+this precision, so the product returns an error if `with_rhs_precision` selects another one. The library accepts whole
+device matrices whose dimensions are multiples of 128. With `parallel_block_scaled_dot`, each local weight shard must
+satisfy that requirement. Otherwise gather the weights before the product.
+
+The codes and block scales are those of the library and can differ from both recipes of `Nvfp4Quantizer`. For
+stochastic rounding, the two words of the state supply the seed and offset of the library's Philox generator. When
+calling the quantizer directly, the state may vary only on manual axes on which the matrix varies. Equal states
+replay equal codes within this recipe.
+The quantizer returns an error when the library cannot serve a request. Removing `with_quantizer` returns the
+projection to the portable implementation, and building without the feature removes the bridge.
+
 ## cuTile Compilation
 
 Use `ryft::cuda::kernels::cutile` to turn a verified `ryft::kernels` definition into a cubin and its argument bindings.
@@ -613,8 +776,9 @@ The compiler accepts tiles with up to four axes and 1,048,576 elements after pad
 compiler splits eligible maps larger than 4,096 padded elements into blocks of at most 1,024 elements. It fills the
 contiguous dimensions first and masks the last partial block along each axis. All parameters must be whole arrays of the
 same shape. The body must end with its only write. It may contain direct reads, negation, absolute value, addition,
-subtraction, multiplication and bitwise operations. Transformed references, constants in the program and operations that
-mix elements keep the original partition. Large unsplit tiles can exceed the compiler timeout.
+subtraction, multiplication, bitwise operations, shifts and leading zero counts. Transformed references, constants in
+the program and operations that mix elements keep the original partition. Large unsplit tiles can exceed the compiler
+timeout.
 
 For example, the bitwise complement of a `[1024, 1024]` array of `i64` values compiles as 1,024 blocks, each processing
 one row. The kernel still takes full arrays. An explicit grid gives the caller control of the partition.
@@ -624,27 +788,48 @@ one row. The kernel still takes full arrays. An explicit grid gives the caller c
 | Values     | Boolean, `I8`/`U8`, `I16`/`U16`, `I32`/`U32`, `I64`/`U64`.                                              |
 | Floats     | `F8E4M3FN`/`F8E5M2` on `sm_90`+, `F16`/`BF16`, `F32`/`F64`.                                             |
 | Arithmetic | Add, subtract, saturating subtract, multiply, total integer/float divide/remainder, negate, abs, sign.  |
-| Math       | Pow, sqrt, rsqrt, sin, cos, tan, tanh, atan2, exp, expm1, log, ln1p, logistic, floor, ceil, clamp.      |
+| Math       | Pow, sqrt, rsqrt, sin, cos, tan, tanh, atan2, exp, expm1, log, ln1p, log-add-exp, logistic, clamp.      |
+| Rounding   | Floor, ceil, and round to the nearest integer with ties to even or away from zero.                      |
 | Logic      | Bitwise/logical not, and, or, xor, min/max, comparisons, and select.                                    |
+| Bits       | Integer left, logical right and arithmetic right shifts, and leading zero counts.                       |
 | Shape      | Power-of-two and unit axis reshape, ordered/permuted broadcast, transpose, numeric/saturating casts.    |
-| Reduction  | Sum, product, minimum, maximum, any, all, `F32` `argmax` with `I32` indices and inclusive scans.        |
+| Blocks     | Slices, including strided ones, and concatenations with up to 16 aligned blocks per axis.               |
+| Reduction  | Sum, product, minimum, maximum, any, all, `F32` `argmax`/`argmin` with `I32` indices, inclusive scans.  |
 | Dot        | Batched and transposed 1D/2D/3D dots with default `F32` and `FP8`/`F16`/`BF16`/`TF32`/`F64` algorithms. |
 | References | Read, write, swap, add/atomic add update with `bf16` on `sm_90`+, tile load/store, and masked accesses. |
 | Control    | Static grids, bounded loops with scalar predicates, and conditionals over arrays/dimensions/references. |
 
 `argmax` supports any non-empty axis whose indices fit in `I32`. It returns the index of the first NaN when one is
 present, otherwise the lowest index of a maximum. Positive and negative zero tie and padding never participates.
+`argmin` follows the same rules for a minimum.
 Inclusive scans work in both directions. Floating-point sum scans use negative zero as the identity so a leading
 negative zero keeps its sign, including at the end of a reverse scan. Floating-point minimum and maximum scans and
 reductions over one or more axes propagate NaNs and return a canonical quiet NaN. An empty list of reduction axes
 preserves the input unchanged. The [paged attention example][decoder] uses `BF16` inputs and requests `F32` accumulation
 explicitly for both matrix products.
 
+Shift amounts are unsigned. An amount of at least the bit width returns zero, or copies of the sign bit for an
+arithmetic right shift.
+
+Tile IR extracts blocks with a power-of-two extent that start at a multiple of that extent. A slice of such a range
+takes one block. Other slices and concatenations join smaller blocks, and the compiler rejects an axis that needs more
+than 16 of them. For example, a slice of 16 elements that starts at index 1 joins 16 blocks of one element, and a slice
+of 17 elements from there is rejected.
+
 Dynamic reference indexing selects a position relative to the current view, including after a unit-stride slice. A
 negative index adds the axis extent once, then the index is clamped to the view's bounds. For example, choosing row `-1`
 of an `inout` cache of shape `[3, 6]` selects the last row. Two width-four tile stores write six elements of that row.
 The second store skips its last two lanes. A transformed view's `window_mask()` reflects the valid part of the original
 window.
+
+Overlapping tile writes can use `atomic_accumulate`. Each valid element receives a device-scoped atomic addition,
+ordered with the program's other atomic additions. This supports `I32`, `U32`, `I64`, `U64`, `F16`, `F32` and `F64`, and
+`BF16` on `sm_90` or newer. For `F32`, cuTile uses compare-and-swap to preserve subnormal operands and results. Large
+tiles use groups of at most 512 elements. Within a group, only elements whose comparisons failed retry.
+
+Use `reduce_sum` when an `F32` read-write parameter receives only reductions, the order of additions is immaterial and
+subnormals may flush to zero. cuTile uses a native view reduction for complete, aligned partition tiles and masked
+pointer additions for other windows. Both operations skip elements outside the window.
 
 The compiler promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts whole
 reads and writes of dense row-major `F16`, `BF16` and `F32` device arrays without sharding, with alignment up to 16
@@ -666,8 +851,7 @@ propagate failure. With `Options::with_clamped_indices(true)`, it limits an unpr
 instead of rejecting it. An invalid coordinate then selects a different tile without an error. XLA preserves ordered
 assertion tokens even for proved conversions. These tokens do not consume CUDA kernel arguments.
 
-Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
-and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.
+Barriers, target extensions, and block-scaled dots remain outside this subset.
 
 #### Device Verification
 
@@ -726,6 +910,14 @@ timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
   graphs::tests::test_cuda_kernel_graph_launch_gpu -- --exact --ignored --nocapture --test-threads=1
 ```
 
+With the same assembler, the following test compares rounding, log-add-exp, shifts, leading zero counts, `argmin`,
+slices and concatenations with the host interpreter.
+
+```sh
+timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
+  kernels::cutile::lowering::tests::test_lowering_array_gpu -- --exact --ignored --nocapture
+```
+
 Two [graphs](#direct-cuda-graphs) that snapshot the same overlapping inputs can replay at different speeds because each
 capture reserves its own scratch storage. To compare builds, capture fresh pairs in both orders across several
 processes. Vary replay order independently, warm up each graph and give each capture's median equal weight. Use pairs
@@ -745,6 +937,12 @@ cargo run -p ryft --features cutile,cuda-13 --example kernels_cutile
 [guide]: https://platanios.ai/ryft/
 [guide-cuda]: https://platanios.ai/ryft/kernels/cuda.html
 [lib]: https://docs.rs/crate/ryft-cuda/latest/source/src/lib.rs
+[mxfp8]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.rs
+[mxfp8-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mxfp8.cu
+[nvfp4]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.rs
+[nvfp4-source]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/nvfp4.cu
+[transformer-engine]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/transformer_engine.rs
+[transformer-engine-library]: https://github.com/NVIDIA/TransformerEngine
 [capture]: https://docs.rs/ryft-cuda/latest/ryft_cuda/struct.CudaKernelGraph.html#method.capture
 [compatibility]: https://docs.nvidia.com/cuda/archive/13.0.0/blackwell-compatibility-guide/index.html
 [cutile-ir]: https://crates.io/crates/cutile-ir

@@ -196,7 +196,7 @@ impl<V: Typed<Type: Eq + Hash> + Parameter, O> CustomRuleSource<V, O> for Custom
 /// the rule traits, which keeps the operations free of bounds on `O` that would form a cycle with the payload bounds
 /// of the families that contain them. This interface is internal because its specialization keys and results describe
 /// composite implementation details.
-pub(in crate::operations::composites) trait CustomRuleSpecializer<V: Typed<Type: Eq + Hash> + Parameter, O>:
+pub(crate) trait CustomRuleSpecializer<V: Typed<Type: Eq + Hash> + Parameter, O>:
     CustomRuleSource<V, O>
 {
     /// Returns the forward mode differentiation rule specialization for `key`, whose program takes the call's inputs

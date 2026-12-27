@@ -460,7 +460,7 @@ impl Lowering {
     /// Returns an unpadded partition and its tile coordinates for complete accesses. The start is a non-negative
     /// multiple of the tile extent and cannot exceed the signed `i32` parameter extent. Returns [`None`] for a rank-0
     /// parameter, which has no tile coordinates.
-    fn partition(
+    pub(super) fn partition(
         &mut self,
         operation: &'static str,
         reference: &Value,

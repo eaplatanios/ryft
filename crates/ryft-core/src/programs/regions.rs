@@ -2679,9 +2679,8 @@ pub trait RegionLiveness {
 /// which values produce each boundary value and which region outputs executing the operation demands. The two layers
 /// can differ: the provenance of a `while` loop correctly maps each body input to the corresponding instruction input,
 /// but the body also receives the outputs of its previous iteration, and so its data flow is [`Custom`](Self::Custom).
-/// Kernel calls, in turn, declare operation-local region inputs while their data flow is [`Opaque`](Self::Opaque), and
-/// composite calls declare exact provenance while their data flow is [`Atomic`](Self::Atomic), because residual
-/// planning treats each call as one producer rather than looking through it.
+/// Kernel calls declare operation-local region inputs and composite calls declare exact provenance. Both declare
+/// [`Atomic`](Self::Atomic) data flow because residual planning treats the whole call as one producer.
 ///
 /// No declaration implies equal runtime values or reference identity; reference contracts remain separate. Pass
 /// the declaration returned by [`Operation::region_data_flow`] to queries with that same operation and its actual
@@ -2700,11 +2699,15 @@ pub enum RegionDataFlow<'o> {
     /// region outputs that [`Operation::output_region_provenance`] names, without feedback or bypasses.
     Provenance,
 
-    /// Declares that the operation is one producer of its outputs, like an operation without regions, even though its
-    /// computation regions execute once per application as [`Provenance`](Self::Provenance) declares. Every output
-    /// has [`Unknown`](RegionDataFlowSources::Unknown) sources (i.e., the operation itself produces it), so analyses
-    /// never look through the operation to the producers inside its regions. Unlike [`Opaque`](Self::Opaque)
-    /// declarations, this grants permission to replay the whole operation, which recomputes its outputs, whenever
+    /// Declares that the operation is one producer of its outputs, like an operation without regions. Computation
+    /// regions that return values execute once per application as [`Provenance`](Self::Provenance) declares. A region
+    /// that returns no values may run repeatedly when each invocation receives only operation-local values and
+    /// immutable instruction inputs. For example, each grid point of a kernel launch writes through local block
+    /// references. No region output feeds the next invocation or directly produces a result of the launch.
+    ///
+    /// Every output has [`Unknown`](RegionDataFlowSources::Unknown) sources, so analyses never look through the
+    /// operation to the producers inside its regions. Unlike [`Opaque`](Self::Opaque) declarations, this grants
+    /// permission to replay the whole operation, which recomputes its outputs, whenever
     /// its effects allow replay. Region inputs and execution demands are those of [`Provenance`](Self::Provenance)
     /// declarations. Composite calls declare this data flow, which matches how JAX's residual policies treat
     /// `custom_jvp_call` and `custom_vjp_call`, whose outputs a policy classifies by the call itself and which

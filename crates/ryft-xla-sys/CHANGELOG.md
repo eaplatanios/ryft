@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The Triton compiler accepts accelerated CUDA targets such as `9.0a` and `10.3a` and rejects architectures that XLA
+  would downgrade for the selected PTX version.
 - Fixed duplicate Zstandard symbols on Linux by linking XLA and other Rust dependencies to the same `zstd-sys` library.
 - Added an XLA patch that makes the threshold of the Jacobi rotations of the `Eigh` custom call depend on the data type
   of its input. The previous threshold limited the accuracy of `f64` eigendecompositions.

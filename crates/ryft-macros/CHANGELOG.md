@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
+- Peer kernels now accept `extension = Family` to run the same typed operations on each device.
+- Rust helpers in `#[kernel]` can take qualified constants by value alongside staged inputs.
+- Added `left.scaled_dot(right, left_scales, right_scales)` in `#[kernel]` with the same optional accumulation type,
+  `contracting`, and `batch` arguments as `dot`.
 - Added support for `tiles.load([indices])` without `pad` in `#[kernel]` when every index selects a complete tile.
 - Kernel dimensions now support arithmetic with constants, const parameters, array extents and unrolled indices, as in
   `group * N + window`. Tracing reports negative or overflowing static expressions.
@@ -18,6 +22,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   result of a helper or a static expression as a dimension.
 - Added `#[pipeline(stages = N)]` to override the kernel's pipeline stage count on a bounded `while` loop. The hint can
   appear before or after `#[bound(...)]`.
+- Added `tiles.atomic_accumulate([indices], value)` for element-wise atomic additions through a writable tile view and
+  `tiles.reduce_sum([indices], value)` (alias `tiles.sum`) for `F32` sums observed only at kernel completion.
+- Added `<<`, `>>`, `<<=`, `>>=`, `shift_left`, `shift_right`, `shift_right_logical`, `shift_right_arithmetic` and
+  `count_leading_zeros` for integer arrays in `#[kernel]`. `>>` is arithmetic for signed and logical for unsigned
+  elements.
 
 ### Changed
 

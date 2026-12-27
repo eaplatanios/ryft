@@ -1,0 +1,742 @@
+//! Schedules the copy warp, matrix warp and four computation warps of a single-block product pipeline.
+//!
+//! In each iteration the copy warp stages the inputs of one or two projections and an update. The computation warps
+//! transform the projections into the input of the update. The matrix warp can overlap each update with the next
+//! projections because those projections read independent inputs and write a different slot.
+//!
+//! ```text
+//!                    step 0       step 1                   step 2                   step 3
+//! project first      project 0    project 1 → update 0     project 2 → update 1     update 2
+//! update first       project 0    update 0 → project 1     update 1 → project 2     update 2
+//! ```
+//!
+//! Both orders start with a projection and end with an update. Neither changes the order of accumulation. A loop that
+//! only projects releases the slots after the row computations. A loop that only updates reads the staged inputs
+//! directly. Each loop drains before the next one can reuse its slots.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+
+use ryft_core::{DataType, InstructionId};
+
+use crate::kernels::gpu::Error;
+use crate::kernels::gpu::scheduling::placement::{SharedOffset, TENSOR_COLUMNS};
+use crate::kernels::gpu::scheduling::work::{LoopWork, WorkProduct};
+use crate::kernels::gpu::synchronization::{ProductAction as Action, ProductBarrier};
+
+/// Records the matrix instructions for [`Schedule::pipeline`](super::Schedule::pipeline). Visit the entry loops in
+/// their original order. Within each loop, issue the projections together and the update either before or after them.
+/// An update issued first consumes the rows of the preceding iteration and requires two copy slots.
+///
+/// The compiler checks each role against the inputs, carries and stores of the original loop. Two ordinary projections
+/// can trade places. Block-scaled products retain their scale transfer order.
+///
+/// A chain can change its issue order at each loop boundary. The running sum stays in the same tensor memory columns,
+/// and the next loop reuses the same copy ring once the previous loop drains. For that reason [`Self::partition`] and
+/// [`Self::copy_ring_at`] apply to the whole chain.
+pub struct Pipeline<'o> {
+    /// Index of the kernel being scheduled. Products of any other kernel are rejected.
+    work: &'o LoopWork,
+
+    /// Roles recorded so far, keyed by the instruction of their entry loop. Only the last loop can receive another
+    /// product, because the running sum visits the loops in source order.
+    orders: BTreeMap<InstructionId, PipelineOrder>,
+
+    /// Exact number of blocks that divide the columns of the running sum, or [`None`] to let the compiler use the
+    /// fewest that fit. The count is a power of two and is copied to the order of every loop.
+    partitions: Option<NonZeroUsize>,
+
+    /// Pinned start of the copy ring in bytes from the start of each block's shared memory, or [`None`] to let the
+    /// compiler place it. The offset is copied to the order of every loop.
+    copy_ring: Option<usize>,
+}
+
+impl Pipeline<'_> {
+    /// Records all products once. Keep the enclosing loop with each order because two loops can share a body.
+    pub(super) fn build(
+        work: &LoopWork,
+        build: impl FnOnce(&mut Pipeline<'_>) -> Result<(), Error>,
+    ) -> Result<BTreeMap<InstructionId, PipelineOrder>, Error> {
+        let mut pipeline = Pipeline { work, orders: BTreeMap::new(), partitions: None, copy_ring: None };
+
+        build(&mut pipeline)?;
+
+        for step in work.entry().loops() {
+            let Some(order) = pipeline.orders.get_mut(&step.instruction()) else {
+                return Err(step.invalid("missing loop in the product pipeline"));
+            };
+
+            if pipeline.partitions.is_some() && order.update.is_none() {
+                return Err(step.invalid("partitioning a sum requires an update in every loop"));
+            }
+
+            order.partitions = pipeline.partitions;
+            order.copy_ring = pipeline.copy_ring;
+
+            for product in step.body().products() {
+                let id = product.instruction();
+                if !order.contains(id) {
+                    return Err(work.invalid(Some(id), "missing product in the pipeline".into()));
+                }
+            }
+        }
+
+        if pipeline.orders.is_empty() {
+            return Err(Error::Invalid { message: "a product pipeline requires an entry loop".into() });
+        }
+
+        Ok(pipeline.orders)
+    }
+
+    /// Issues a projection into its own columns of the intermediate slot. Both projections complete together.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated product, a third projection or a projection separated from the first by an update.
+    /// The product must belong to an entry loop of this kernel that has not already drained.
+    pub fn project(&mut self, product: &WorkProduct<'_>) -> Result<(), Error> {
+        let order = self.order(product)?;
+        let id = product.instruction();
+
+        if order.projections[0].is_none() {
+            order.update_first = order.update.is_some();
+            order.projections[0] = Some(id);
+        } else if order.projections[1].is_some() {
+            return Err(self.work.invalid(Some(id), "a pipeline can issue at most two projections".into()));
+        } else if order.update.is_some() && !order.update_first {
+            return Err(self.work.invalid(Some(id), "both projections must issue together".into()));
+        } else {
+            order.projections[1] = Some(id);
+        }
+
+        Ok(())
+    }
+
+    /// Adds a product to the loop's running sum once its rows are ready.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated product or a second update. The product must belong to an entry loop of this kernel
+    /// that has not already drained.
+    pub fn update(&mut self, product: &WorkProduct<'_>) -> Result<(), Error> {
+        let order = self.order(product)?;
+        let id = product.instruction();
+        if order.update.is_some() {
+            return Err(self.work.invalid(Some(id), "a pipeline can issue at most one update".into()));
+        }
+        order.update = Some(id);
+        Ok(())
+    }
+
+    /// Distributes the columns of the running sum over exactly `blocks` blocks throughout the chain. Each block repeats
+    /// the projections, updates its own columns in iteration order and stores only those columns. Without this request
+    /// the compiler uses the fewest blocks that fit in tensor and shared memory.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated request or a count that is not a power of two. Each loop must have an update. Admission
+    /// checks that each block gets complete groups of columns and enough storage for its inputs and sum.
+    pub fn partition(&mut self, blocks: NonZeroUsize) -> Result<(), Error> {
+        if self.partitions.is_some() {
+            return Err(Error::Invalid { message: "the running sum already has a partition".into() });
+        }
+
+        if !blocks.is_power_of_two() {
+            return Err(Error::Invalid { message: "the number of blocks per sum must be a power of two".into() });
+        }
+
+        self.partitions = Some(blocks);
+
+        Ok(())
+    }
+
+    /// Places the copy ring at exactly `offset` in each block's shared memory. The loops reuse the ring in turn.
+    /// Each loop places its completion barriers after its own slots. Block-scaled products pack their matrices
+    /// starting at the next 256-byte boundary.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a repeated request. Admission checks alignment and the shared memory budget for the complete chain.
+    pub fn copy_ring_at(&mut self, offset: SharedOffset) -> Result<(), Error> {
+        if self.copy_ring.is_some() {
+            return Err(Error::Invalid { message: "the copy ring already has a pinned offset".into() });
+        }
+        self.copy_ring = Some(offset.bytes());
+        Ok(())
+    }
+
+    /// Checks the path before comparing instruction positions. A shared body can repeat a product in
+    /// another loop, but the running sum must still visit the loops in the source order.
+    fn order(&mut self, product: &WorkProduct<'_>) -> Result<&mut PipelineOrder, Error> {
+        let id = product.instruction();
+
+        let invalid = |message: &str| product.work().invalid(Some(id), message.into());
+
+        product.work().validate_source(self.work.source_hash(), id)?;
+
+        let &[step] = product.path() else {
+            return Err(invalid("a pipeline product must belong to an entry loop"));
+        };
+
+        if self.orders.last_key_value().is_some_and(|(&last, _)| step < last) {
+            return Err(invalid("pipeline loops must run in source order"));
+        }
+
+        let order = self.orders.entry(step).or_default();
+        if order.contains(id) {
+            return Err(invalid("product was already issued"));
+        }
+
+        Ok(order)
+    }
+}
+
+/// The requested roles of the original products and any placement shared by the chain.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineOrder {
+    /// Projections in issue order, which can differ from their order in the kernel. A loop with a single projection
+    /// fills only the first entry, and a loop that only updates the sum fills neither.
+    projections: [Option<InstructionId>; 2],
+
+    /// Product added to the running sum, or [`None`] for a loop that only projects.
+    update: Option<InstructionId>,
+
+    /// Whether the update of the preceding iteration is issued before the projections. This requires two copy stages.
+    /// It stays `false` for a loop without projections, where there is nothing to reorder.
+    update_first: bool,
+
+    /// Exact number of blocks that divide the running sum, which is the same for every loop of the chain. [`None`]
+    /// leaves the count to the compiler.
+    partitions: Option<NonZeroUsize>,
+
+    /// Pinned byte offset of the copy ring in each block's shared memory, which is the same for every loop of the
+    /// chain. [`None`] leaves the location to the compiler.
+    copy_ring: Option<usize>,
+}
+
+impl PipelineOrder {
+    /// Returns the required byte offset of the copy ring, if the schedule provided one.
+    pub(crate) fn copy_ring(self) -> Option<usize> {
+        self.copy_ring
+    }
+
+    /// Returns whether a retry with a different number of blocks would violate the requested partition.
+    pub(crate) fn has_fixed_partition(self) -> bool {
+        self.partitions.is_some()
+    }
+
+    /// Returns whether either group already issues this product.
+    fn contains(&self, id: InstructionId) -> bool {
+        self.update == Some(id) || self.projections.contains(&Some(id))
+    }
+}
+
+/// Tensor memory shared by all loops in a single-block product pipeline. The computation warps consume
+/// intermediate slots in alternation while the matrix warp accumulates into the same sum across loops.
+///
+///   | Columns                                          | Contents                                              |
+///   | ------------------------------------------------ | ----------------------------------------------------- |
+///   | `0..channels()`                                  | Running sum, if the loop has an update                |
+///   | `intermediate(0)..intermediate(1)`               | Projections and update input of the even iterations   |
+///   | `intermediate(1)..invariant()`                   | Projections and update input of the odd iterations    |
+///   | `invariant()..invariant() + invariant_columns()` | Packed input of the first projection, or block scales |
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PipelineLayout {
+    /// Number of blocks that own disjoint columns of the logical sum.
+    groups: usize,
+
+    /// Number of columns of the sum held by this block, or zero without an update.
+    channels: usize,
+
+    /// Columns of each intermediate slot.
+    stride: usize,
+
+    /// Columns of the complete invariant input or all block scales.
+    input: usize,
+
+    /// Elements per row of the second invariant matrix, which stays in shared memory.
+    shared: usize,
+
+    /// Whether a suffix of the first matrix can stay in shared memory alongside the second.
+    split: bool,
+}
+
+impl PipelineLayout {
+    /// Places the sum and both slots, leaving the remaining columns for the first invariant input or the scales. A
+    /// projection needs `width` columns for its `F32` output. Without projections, a slot only holds the packed input
+    /// of the update, with two elements per column. Each issue can update at most 256 columns.
+    ///
+    /// Returns `None` if the layout cannot fit, even after dividing the sum into complete swizzle groups.
+    pub(crate) fn new(
+        projections: usize,
+        width: usize,
+        contraction: usize,
+        data_type: DataType,
+        scales: Option<usize>,
+        channels: usize,
+        swizzle: Option<usize>,
+    ) -> Option<Self> {
+        let stride = if projections == 0 { width / 2 } else { projections * width };
+        let shared = if projections == 2 && scales.is_none() { contraction } else { 0 };
+        let mut layout = Self {
+            groups: 1,
+            channels,
+            stride,
+            input: scales.unwrap_or(contraction / 2),
+            shared,
+            split: shared != 0 && channels != 0 && data_type == DataType::BF16,
+        };
+
+        while layout.channels > 256
+            || layout.columns() > TENSOR_COLUMNS
+            || projections != 0 && layout.invariant_columns() == 0
+        {
+            layout.partition(swizzle)?;
+        }
+
+        Some(layout)
+    }
+
+    /// Returns the number of independent blocks that compute the sum.
+    pub(crate) fn groups(self) -> usize {
+        self.groups
+    }
+
+    /// Returns the number of columns of the running sum that this block holds.
+    pub(crate) fn channels(self) -> usize {
+        self.channels
+    }
+
+    /// Returns the number of columns in each intermediate slot.
+    pub(crate) fn stride(self) -> usize {
+        self.stride
+    }
+
+    /// Returns the first column of the selected intermediate slot.
+    pub(crate) fn intermediate(self, slot: usize) -> usize {
+        debug_assert!(slot < 2);
+        self.channels + slot * self.stride
+    }
+
+    /// Returns the first column reserved for the invariant input or block scales.
+    pub(crate) fn invariant(self) -> usize {
+        self.channels + 2 * self.stride
+    }
+
+    /// Returns the number of columns that start at [`Self::invariant`], before rounding the allocation.
+    /// Two `BF16` projections with an update can keep a prefix of the first input in the remaining columns.
+    /// Both ends of that prefix lie on 16-column boundaries.
+    pub(crate) fn invariant_columns(self) -> usize {
+        if self.split { self.input.min(TENSOR_COLUMNS.saturating_sub(self.invariant())) } else { self.input }
+    }
+
+    /// Returns the elements per row of the first invariant matrix that follow its tensor memory prefix. For
+    /// example, a `BF16` contraction of 512 with 128 columns left for the prefix has a suffix of 256 elements.
+    pub(crate) fn shared_suffix(self) -> usize {
+        2 * (self.input - self.invariant_columns())
+    }
+
+    /// Returns the shared elements of the second invariant input followed by the suffix of the first. The
+    /// block-scaled packer places its own inputs, so both sizes are zero for block-scaled projections.
+    pub(crate) fn shared_elements(self) -> [usize; 2] {
+        [128 * self.shared, 128 * self.shared_suffix()]
+    }
+
+    /// Returns the enclosing tensor memory allocation in columns, rounded up to a power of two.
+    pub(crate) fn columns(self) -> usize {
+        (self.invariant() + self.invariant_columns()).next_power_of_two()
+    }
+
+    /// Returns whether each half of this block's sum would still contain complete swizzle groups. This holds
+    /// whether the transfer or only the descriptor is narrowed.
+    pub(crate) fn can_partition(self, swizzle: Option<usize>) -> bool {
+        swizzle.is_some_and(|columns| self.channels != 0 && self.channels.is_multiple_of(2 * columns))
+    }
+
+    /// Halves the columns held by this block and doubles the number of blocks computing the sum.
+    fn partition(&mut self, swizzle: Option<usize>) -> Option<()> {
+        if !self.can_partition(swizzle) {
+            return None;
+        }
+        self.channels /= 2;
+        self.groups *= 2;
+        Some(())
+    }
+
+    /// Applies the shared memory budget and any exact partition requested for the whole chain. Returning `None`
+    /// prevents a retry from silently assigning a different number of blocks to a pinned sum.
+    pub(crate) fn with_groups(
+        mut self,
+        minimum: usize,
+        swizzle: Option<usize>,
+        order: Option<PipelineOrder>,
+    ) -> Option<Self> {
+        let exact = order.and_then(|order| order.partitions);
+        let required = minimum.max(exact.map_or(1, NonZeroUsize::get));
+        while self.groups < required {
+            self.partition(swizzle)?;
+        }
+        exact.is_none_or(|count| self.groups == count.get()).then_some(self)
+    }
+}
+
+/// One step of the matrix warp. Each group has a single completion signal even with two projections.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Groups {
+    /// Issue only projections. Two extra steps at the end of the loop release the intermediate slots.
+    Project,
+
+    /// Issue only an update, which reads the staged inputs of the current iteration directly.
+    Update,
+
+    /// Project the current iteration, then update the sum with the rows of the preceding one.
+    ProjectFirst,
+
+    /// Update the sum with the rows of the preceding iteration, then project the current one.
+    UpdateFirst,
+}
+
+/// The order of the matrix instructions and the corresponding handoffs to the row warps. Reversing the two
+/// projections changes their issue order without changing the columns that the row warps read.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PipelineStep {
+    /// Groups that the matrix warp issues in each step and their relative order.
+    groups: Groups,
+
+    /// Whether the second projection of the kernel is issued before the first. This requires a dense loop with two
+    /// projections, because block-scaled products retain their scale transfer order.
+    reverse: bool,
+}
+
+impl PipelineStep {
+    /// Assigns the verified projections and update to one step after staging and partitioning. A two-slot ring
+    /// can stall the next projection until an earlier update releases its inputs. Issue the update first by
+    /// default when two projections share that ring with a partitioned sum.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a changed product role, a reversed update without the two-slot handoff, or a change to the
+    /// lifetime of packed scales. The error identifies the product whose assignment failed.
+    pub(crate) fn new(
+        [first, second, update]: [Option<InstructionId>; 3],
+        stages: usize,
+        partitions: usize,
+        scaled: bool,
+        requested: Option<PipelineOrder>,
+    ) -> Result<Self, (InstructionId, &'static str)> {
+        let projections = [first, second];
+        let update_first = stages == 2 && second.is_some() && partitions > 1 && update.is_some();
+
+        let order =
+            requested.unwrap_or(PipelineOrder { projections, update, update_first, ..PipelineOrder::default() });
+        if order.update != update {
+            return Err((order.update.or(update).unwrap(), "the update must be the product added to the running sum"));
+        }
+
+        let reverse = projections != order.projections;
+        if reverse && (second.is_none() || order.projections != [second, first]) {
+            return Err((order.projections[0].or(first).unwrap(), "expected the original projections"));
+        }
+
+        let leader = first.or(update).unwrap();
+
+        if order.update_first && stages != 2 {
+            return Err((leader, "issuing the update first requires two copy stages"));
+        }
+
+        if scaled && (reverse || order.update_first != update_first) {
+            return Err((leader, "block-scaled products require the original scale transfer order"));
+        }
+
+        let groups = if first.is_none() {
+            Groups::Update
+        } else if update.is_none() {
+            Groups::Project
+        } else if order.update_first {
+            Groups::UpdateFirst
+        } else {
+            Groups::ProjectFirst
+        };
+
+        Ok(Self { groups, reverse })
+    }
+
+    /// Returns the issue order recorded in the compiler report.
+    pub(crate) fn description(self) -> &'static str {
+        match (self.groups, self.reverse) {
+            (Groups::Project, false) => "project",
+            (Groups::Project, true) => "project in reverse order",
+            (Groups::Update, _) => "update",
+            (Groups::ProjectFirst, false) => "project then update",
+            (Groups::ProjectFirst, true) => "project in reverse order then update",
+            (Groups::UpdateFirst, false) => "update then project",
+            (Groups::UpdateFirst, true) => "update then project in reverse order",
+        }
+    }
+
+    /// Orders the projections without changing their destinations or extending their shared lifetime.
+    pub(crate) fn projections(self) -> [usize; 2] {
+        if self.reverse { [1, 0] } else { [0, 1] }
+    }
+
+    /// Returns the extra steps needed to complete the final update or release the two intermediate slots.
+    pub(crate) fn drain_steps(self) -> usize {
+        match self.groups {
+            Groups::Project => 2,
+            Groups::Update => 0,
+            Groups::ProjectFirst | Groups::UpdateFirst => 1,
+        }
+    }
+
+    /// Returns all issues of one symbolic step. An update without projections acquires the current copy itself.
+    /// The update and release sites count steps from one, so they share the same row barrier in all four cases.
+    pub(crate) fn issues(self) -> &'static [Issue] {
+        const PROJECT: Issue =
+            Issue { guard: Guard::BeforeEnd, offset: 0, input: None, actions: [Action::WaitForInput, Action::Project] };
+        const UPDATE: Issue = Issue {
+            guard: Guard::AfterFirst,
+            offset: 0,
+            input: None,
+            actions: [Action::WaitForRows, Action::Accumulate],
+        };
+        const RELEASE: Issue = Issue {
+            guard: Guard::AfterSecond,
+            offset: -1,
+            input: None,
+            actions: [Action::WaitForRows, Action::Release],
+        };
+        const DIRECT: Issue = Issue { guard: Guard::Always, offset: 1, input: Some(Action::WaitForInput), ..UPDATE };
+
+        match self.groups {
+            Groups::Project => &[RELEASE, PROJECT],
+            Groups::Update => &[DIRECT],
+            Groups::ProjectFirst => &[PROJECT, UPDATE],
+            Groups::UpdateFirst => &[UPDATE, PROJECT],
+        }
+    }
+
+    /// Determines which inputs the row warps must acquire before starting their arithmetic. An update issued
+    /// first allows them to process independent inputs while waiting for the projections.
+    pub(crate) fn rows(self) -> RowInputs {
+        match self.groups {
+            Groups::Project | Groups::ProjectFirst => RowInputs::Projected,
+            Groups::Update => RowInputs::Staged,
+            Groups::UpdateFirst => RowInputs::Deferred,
+        }
+    }
+
+    /// A projection orders the last use of the intermediate slot. Without one, wait for that use two steps
+    /// back. Rescaling the sum always requires the immediately preceding update.
+    pub(crate) fn previous(self, rescale: bool) -> Action {
+        let distance = if self.groups == Groups::Update && !rescale { 2 } else { 1 };
+        Action::WaitForPrevious { distance }
+    }
+
+    /// Only a loop that accumulates a sum leaves a pending update for the computation warps.
+    pub(crate) fn drain(self) -> Option<Action> {
+        (self.groups != Groups::Project).then_some(Action::Drain)
+    }
+}
+
+/// Condition on the matrix warp's step counter. The release of a projection-only slot trails its issue by two.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Guard {
+    /// Issue the group in every step.
+    Always,
+
+    /// Skip the steps that only drain the loop.
+    BeforeEnd,
+
+    /// Skip step zero, which has no preceding iteration.
+    AfterFirst,
+
+    /// Skip the first two steps.
+    AfterSecond,
+}
+
+/// One group of matrix instructions. A direct input wait uses the current step. The remaining two actions use
+/// the step shifted by `offset`, then apply their own [distance](Action::distance) to select a physical slot.
+#[derive(Copy, Clone)]
+pub(crate) struct Issue {
+    /// Steps of the matrix warp in which the group is issued. The condition tests the step before adding `offset`.
+    guard: Guard,
+
+    /// Displacement in steps from the matrix warp's counter to the step at which `actions` select their slots. It is
+    /// negative for a release that trails the projections and positive for an update of the current iteration.
+    offset: i32,
+
+    /// Wait for the copies of the current step, or [`None`] if the projections already acquire them.
+    input: Option<Action>,
+
+    /// A wait followed by the matrix instruction or slot release that depends on it.
+    actions: [Action; 2],
+}
+
+impl Issue {
+    /// Returns the condition for issuing this group.
+    pub(crate) fn guard(self) -> Guard {
+        self.guard
+    }
+
+    /// Returns the displacement from the matrix warp's step to the group's logical iteration.
+    pub(crate) fn offset(self) -> i32 {
+        self.offset
+    }
+
+    /// Returns the wait on the current step, before applying the offset.
+    pub(crate) fn input(self) -> Option<Action> {
+        self.input
+    }
+
+    /// Returns the actions to perform at the shifted step, in issue order.
+    pub(crate) fn actions(self) -> [Action; 2] {
+        self.actions
+    }
+}
+
+/// Time at which the row warps acquire their intermediate slot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RowInputs {
+    /// Read the projections and then the staged tiles.
+    Projected,
+
+    /// Read only the staged tiles.
+    Staged,
+
+    /// Read the staged tiles first and acquire the projections at the first dependent row operation.
+    Deferred,
+}
+
+impl RowInputs {
+    /// Returns the waits that precede the first row operation.
+    pub(crate) fn waits(self) -> &'static [Action] {
+        match self {
+            Self::Projected => &[Action::WaitForProjection, Action::WaitForData],
+            Self::Staged | Self::Deferred => &[Action::WaitForData],
+        }
+    }
+}
+
+/// Each computation warp publishes the initial contents of its tensor memory rows.
+pub(crate) const INITIALIZE: Action = Action::Initialize { warps: 4 };
+
+/// The same warps release their rows together at the end of every iteration.
+pub(crate) const PUBLISH: Action = Action::Publish { warps: 4 };
+
+/// The copy issuer acquires the slot from its previous reader before publishing its new contents.
+pub(crate) fn copies(expected: usize, transferred: usize) -> [Action; 2] {
+    [Action::WaitForReuse, Action::Copy { expected, transferred }]
+}
+
+/// Returns the byte range of completion barriers relative to the start of the copy ring. Packed scales
+/// use the full slot stride. No ordinary slot follows the final one, so its payload need only align the first
+/// barrier to eight bytes. Each scale transfer group needs one additional barrier.
+pub(crate) fn barrier_bytes(stages: usize, stride: usize, payload: usize, scales: usize) -> Range<usize> {
+    let start = if scales == 0 { (stages - 1) * stride + payload.next_multiple_of(8) } else { stages * stride };
+    start..start + 8 * (ProductBarrier::count(stages) + scales)
+}
+
+/// Returns the arrival count of each barrier in physical order. Each scale copy has a separate completion.
+pub(crate) fn arrivals(stages: usize, scales: usize) -> impl Iterator<Item = usize> {
+    use ProductBarrier::{Initial, Input, Projection, Release, Rows};
+
+    [Initial, Input, Projection, Rows, Release]
+        .into_iter()
+        .flat_map(move |barrier| std::iter::repeat_n(barrier.arrivals(), barrier.slots(stages)))
+        .chain(std::iter::repeat_n(1, scales))
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use crate::kernels::gpu::scheduling::Schedule;
+    use crate::kernels::gpu::tests::projection_definition;
+
+    use super::*;
+
+    /// Checks the first misplaced instruction in the original body or entry region.
+    #[track_caller]
+    fn assert_invalid(schedule: Result<Schedule, Error>, id: InstructionId, expected: &str) {
+        let Err(Error::Instruction { location, source }) = schedule else { panic!("expected a located error") };
+        assert_eq!(location.instruction(), id);
+        assert!(matches!(*source, Error::Invalid { message } if message == expected));
+    }
+
+    #[test]
+    fn test_pipeline_project() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let body = work.entry().only_loop().unwrap().body();
+        let projection = body.product(0).unwrap();
+        let update = body.product(1).unwrap();
+
+        let missing = Schedule::pipeline(&work, |pipeline| pipeline.project(&projection));
+        assert_invalid(missing, update.instruction(), "missing product in the pipeline");
+
+        let duplicate = Schedule::pipeline(&work, |pipeline| {
+            pipeline.update(&update)?;
+            pipeline.project(&update)
+        });
+        assert_invalid(duplicate, update.instruction(), "product was already issued");
+
+        let definition = projection_definition::<1, 32, 2>(32, 32);
+        let other = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let foreign = Schedule::pipeline(&other, |pipeline| pipeline.project(&projection));
+        assert_invalid(foreign, projection.instruction(), "the instruction belongs to a different kernel");
+    }
+
+    #[test]
+    fn test_pipeline_update() {
+        let definition = projection_definition::<1, 32, 2>(32, 32);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let first = work.entry().loop_at(0).unwrap().body();
+        let second = work.entry().loop_at(1).unwrap();
+        let update = first.product(1).unwrap();
+
+        let missing = Schedule::pipeline(&work, |pipeline| {
+            pipeline.project(&first.product(0)?)?;
+            pipeline.update(&update)
+        });
+        assert_invalid(missing, second.instruction(), "missing loop in the product pipeline");
+
+        let reversed = Schedule::pipeline(&work, |pipeline| {
+            pipeline.project(&second.body().product(0)?)?;
+            pipeline.update(&update)
+        });
+        assert_invalid(reversed, update.instruction(), "pipeline loops must run in source order");
+    }
+
+    #[test]
+    fn test_pipeline_partition() {
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+
+        let uneven = Schedule::pipeline(&work, |pipeline| pipeline.partition(NonZeroUsize::new(3).unwrap()));
+        let reason = "the number of blocks per sum must be a power of two";
+        assert!(matches!(uneven, Err(Error::Invalid { message }) if message == reason));
+
+        let missing = Schedule::pipeline(&work, |pipeline| {
+            pipeline.partition(NonZeroUsize::new(2).unwrap())?;
+            for product in step.body().products() {
+                pipeline.project(&product)?;
+            }
+            Ok(())
+        });
+        assert_invalid(missing, step.instruction(), "partitioning a sum requires an update in every loop");
+    }
+
+    #[test]
+    fn test_pipeline_layout_with_groups() {
+        // The update can shrink to one complete BF16 swizzle group. A further split would make two
+        // blocks read different parts of the same group.
+        let swizzle = Some(64);
+        let layout = PipelineLayout::new(1, 32, 256, DataType::BF16, None, 512, swizzle).unwrap();
+        let smallest = layout.with_groups(8, swizzle, None).unwrap();
+        assert_eq!((smallest.groups(), smallest.channels()), (8, 64));
+        assert!(layout.with_groups(16, swizzle, None).is_none());
+    }
+}

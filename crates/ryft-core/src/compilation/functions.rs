@@ -830,17 +830,14 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
         Output::To<C::Value>:
             Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
-        let inputs = inputs.into_parameters().collect::<Vec<_>>();
-        self.validate_input_count(inputs.len())?;
-        let outputs = domain.execute(self.compiled_program(), self.inputs_with_captures(inputs))?;
-        Ok(Output::To::<C::Value>::from_parameters(self.state.output_structure.clone(), outputs)
-            .map_err(ProgramError::from)?)
+        self.execute_impl(domain, inputs.into_parameters().collect())
     }
 
     /// Submits this function on structured runtime `inputs` through `domain` and returns an [`Execution`] tracking
     /// completion of the whole invocation. Submission happens before this function returns. Await the result to
     /// observe execution failures. Dropping it does not cancel submitted work. Reference state publication follows
     /// [`CompilationDomain::execute_async`].
+    #[inline]
     pub fn execute_async(&self, domain: &C, inputs: Input::To<C::Value>) -> Execution<Output::To<C::Value>, C::Error>
     where
         Input::Family: ParameterizedFamily<C::Value>,
@@ -849,16 +846,7 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
         Output::To<C::Value>:
             Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
-        let inputs = inputs.into_parameters().collect::<Vec<_>>();
-        if let Err(error) = self.validate_input_count(inputs.len()) {
-            return Execution::ready(Err(error.into()));
-        }
-        domain
-            .execute_async(self.compiled_program(), self.inputs_with_captures(inputs))
-            .and_then(|outputs| {
-                Ok(Output::To::<C::Value>::from_parameters(self.state.output_structure.clone(), outputs)
-                    .map_err(ProgramError::from)?)
-            })
+        self.execute_async_impl(domain, inputs.into_parameters().collect())
     }
 
     /// Validates that `input_count` matches the number of flat public inputs, excluding hidden captures.
@@ -882,6 +870,37 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
         let mut inputs_with_captures = self.state.captures.to_vec();
         inputs_with_captures.extend(inputs);
         inputs_with_captures
+    }
+
+    /// Executes this function like [`Self::execute`] does, but on flat public `inputs`.
+    fn execute_impl(&self, domain: &C, inputs: Vec<C::Value>) -> Result<Output::To<C::Value>, C::Error>
+    where
+        Output::Family: ParameterizedFamily<C::Value>,
+        Output::To<C::Value>:
+            Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
+    {
+        self.validate_input_count(inputs.len())?;
+        let outputs = domain.execute(self.compiled_program(), self.inputs_with_captures(inputs))?;
+        Ok(Output::To::<C::Value>::from_parameters(self.state.output_structure.clone(), outputs)
+            .map_err(ProgramError::from)?)
+    }
+
+    /// Submits this function like [`Self::execute_async`] does, but on flat public `inputs`.
+    fn execute_async_impl(&self, domain: &C, inputs: Vec<C::Value>) -> Execution<Output::To<C::Value>, C::Error>
+    where
+        Output::Family: ParameterizedFamily<C::Value>,
+        Output::To<C::Value>:
+            Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
+    {
+        if let Err(error) = self.validate_input_count(inputs.len()) {
+            return Execution::ready(Err(error.into()));
+        }
+        domain
+            .execute_async(self.compiled_program(), self.inputs_with_captures(inputs))
+            .and_then(|outputs| {
+                Ok(Output::To::<C::Value>::from_parameters(self.state.output_structure.clone(), outputs)
+                    .map_err(ProgramError::from)?)
+            })
     }
 }
 
@@ -1440,7 +1459,9 @@ where
             StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
     {
         let (domain, executable) = self.executable_specialization(static_parameters, &inputs)?;
-        executable.execute(domain, inputs)
+        let inputs = inputs.into_parameters().collect();
+        let inputs = domain.prepare_dispatch_inputs(inputs, executable.input_types(), &self.state.options)?;
+        executable.execute_impl(domain, inputs)
     }
 
     /// Submits a specialization, compiling it on a specialization miss, and returns an [`Execution`] tracking
@@ -1475,7 +1496,11 @@ where
             Ok(specialization) => specialization,
             Err(error) => return Execution::ready(Err(error)),
         };
-        executable.execute_async(domain, inputs)
+        let inputs = inputs.into_parameters().collect();
+        match domain.prepare_dispatch_inputs(inputs, executable.input_types(), &self.state.options) {
+            Ok(inputs) => executable.execute_async_impl(domain, inputs),
+            Err(error) => Execution::ready(Err(error)),
+        }
     }
 
     /// Calls the specialization of this dispatcher for `static_parameters` and the abstract types of `inputs` in the
@@ -3967,6 +3992,27 @@ mod tests {
                 if message == "runtime input type f64[] does not refine declared type i64[]",
         ));
         assert_eq!(function.statistics().traces, 1);
+    }
+
+    #[test]
+    fn test_compiled_function_dispatcher_execute_prepares_dispatch_inputs() {
+        // The staged type is not refined by the scalar inputs of the calls, so execution would reject them unless the
+        // domain replaced them with inputs of the staged type, which it must do on misses, on hits, and for
+        // asynchronous submissions.
+        let prepared_input = Array::vector(vec![1.0, 2.0]).unwrap();
+        let options = TestOptions {
+            staged_input_type: Some(prepared_input.r#type().into_owned()),
+            prepared_input: Some(prepared_input),
+            ..TestOptions::default()
+        };
+        let function: CompiledFunctionDispatcher<TestDomain, (), ArrayType, ArrayType, _> = TestDomain::new()
+            .jit_with_options(|(), input: CompilationTracer<TestDomain>| Ok(input.unary(NegOperation::new())), options);
+        let expected = Array::vector(vec![-1.0, -2.0]).unwrap();
+        assert_eq!(function.execute((), Array::scalar(3.0).unwrap()), Ok(expected.clone()));
+        assert_eq!(function.execute((), Array::scalar(4.0).unwrap()), Ok(expected.clone()));
+        assert_eq!(function.execute_async((), Array::scalar(5.0).unwrap()).r#await(), Ok(expected));
+        let statistics = function.statistics();
+        assert_eq!((statistics.dispatch_hits, statistics.dispatch_misses), (2, 1));
     }
 
     #[test]

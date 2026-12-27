@@ -41,7 +41,7 @@ entry selects neither CUDA plugin, so the program runs on any host that builds t
 ```
 
 Look for the three diagnostics after the settings. On the CPU archive the `12.1` request reaches the compiler
-availability check. The `9.0` request fails on the target. The last line lists the supported parameter types. Notice
+availability check. The `7.5` request fails on the target. The last line lists the supported parameter types. Notice
 that `F64`, used in `square_doubles`, is missing.
 
 ```text
@@ -78,30 +78,34 @@ A [bounded loop](kernel-language.md#prefetching-tiles-in-a-bounded-loop) can ove
 example, `#[pipeline(stages = 3)]` on `while i < count` requests three stages if `i` starts at zero, advances by one
 and `count` stays fixed. The runtime count can be zero or exceed the bound. The bound still limits execution.
 
-For a loop with [proven bounds](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.loop_bounds),
-the report marks the hint as `Applied` and gives its source location. This means Ryft passed `tt.num_stages` to
-Triton. An explicit count can make additional loads eligible for pipelining, even if it matches the kernel default.
-Triton decides which loads to move. A loop with a changing limit keeps its original predicate and reports the hint as
-`Ignored`.
+Ryft lowers loops with [proven bounds](../api/ryft_kernels/compilation/struct.VerifiedKernel.html#method.loop_bounds)
+to `scf.for` even without a hint. Only an explicit hint sets `tt.num_stages` on the loop. This can make additional
+loads eligible for pipelining, even when the count matches the kernel default. The report marks the hint as
+`Applied` and gives its source location. Triton decides which loads to move. A loop with a changing limit keeps
+its predicate in `scf.while` and reports any hint as `Ignored`.
 
 ### Targets
 
 [`Target`](../api/ryft_triton/kernels/enum.Target.html) names a CUDA compute capability or an AMD processor. Triton
-admits CUDA `8.0`, `10.0` and `12.1` and AMD `gfx90a` and `gfx942`, the combinations that Ryft's tests have qualified.
-The `9.0` line shows that a real GPU can still be rejected because Ryft has not qualified its target. The [`ryft-triton`
-README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#supported-contract) records the
-evidence for each target. Only `12.1` has executed kernels, on a DGX Spark. The AMD code objects have been compiled and
-inspected but not run.
+admits CUDA `8.0`, `9.0`, `10.0`, `10.3`, `11.0`, `12.0` and `12.1`, and AMD `gfx90a` and `gfx942`. Compute capability
+`11.0` requires CUDA 13. The `7.5` line shows that a real GPU can still be rejected because Ryft has not qualified
+its target. The [`ryft-triton`
+README](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#supported-contract) records which
+targets have been tested on hardware.
+
+For matrix products that can use architecture-specific instructions, the compiler adds the accelerated feature
+suffix automatically. For example, requesting `10.3` for a 128 × 128 `BF16` product yields PTX targeting `sm_103a`.
+The device must match that exact compute capability.
 
 ### Supported Operations
 
 The last line comes from `square_doubles`, which squares `F64` samples. The kernel is valid, and the host interpreter
-could run it, but Triton admits only static, unsharded, dense row-major device arrays of `F16`, `BF16`, `F32`, `I32` or
-`U32` as parameters. Admission names the contract it cannot implement, so you can tell that the data type is the problem
-and not the target. The README lists the [array
-operations](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#array-operations) and [windows
-and copies](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#windows-and-copies) that Triton
-admits. When an instruction in the body is the problem, the error also gives its location in your source.
+could run it, but Triton admits only static, unsharded, dense row-major device arrays of `F16`, `BF16`, `F32`, `I32`,
+`I64` or `U32` as parameters. Admission names the contract it cannot implement, so you can tell that the data type is
+the problem and not the target. The README lists the
+[array operations](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#array-operations) and
+[windows and copies](https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md#windows-and-copies)
+that Triton admits. When an instruction in the body is the problem, the error also gives its location in your source.
 
 ### Lowering, Compilation and Execution
 
@@ -120,8 +124,8 @@ device shows.
 
 ## Running on a GPU
 
-The second program compiles the kernel for the first CUDA device and runs it there. It needs Linux, a GPU of compute
-capability `8.0`, `10.0` or `12.1`, the CUDA 13 archive and the CUDA 13 PJRT plugin, which `triton,cuda-13` selects.
+The second program compiles the kernel for the first CUDA device and runs it there. It needs Linux, a
+[supported CUDA device](#targets), the CUDA 13 archive and the CUDA 13 PJRT plugin, which `triton,cuda-13` selects.
 For this guide it ran on a DGX Spark with one NVIDIA GB10 (compute capability 12.1), the CUDA 13 PJRT plugin and the
 CUDA 13.4 runtime libraries. It printed `parameter: f32[5]` twice, once for the samples and once for the squares, and
 then `squares: [4.0, 1.0, 9.0, 16.0, 25.0]`.

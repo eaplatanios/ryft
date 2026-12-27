@@ -39,9 +39,6 @@ use crate::{
     write_json,
 };
 
-#[cfg(test)]
-use crate::html::Page;
-
 /// The rustdoc lints that the profile must deny in both artifacts.
 const REQUIRED_DENIED_LINTS: [&str; 3] =
     ["rustdoc::broken_intra_doc_links", "rustdoc::private_intra_doc_links", "rustdoc::redundant_explicit_links"];
@@ -2358,6 +2355,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
+    use crate::html::Page;
     use crate::inventory::tests::message;
     use crate::tests::{COMMIT, dependency, metadata, options, package, release};
 

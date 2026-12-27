@@ -1,0 +1,3520 @@
+//! Attaches a schedule to one verified kernel. The builder borrows the work index while the author selects loads and
+//! products. The finished schedule owns only the source digest, instruction identities and physical choices. Cloning
+//! a compiler binding therefore keeps neither the original program nor the author's closure alive.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::Arc;
+
+use ryft_core::{ArrayIrOperation, ArrayIrType, ArrayOperation, InstructionId, Operation, Typed, ValueId};
+use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, VerifiedKernel};
+
+use crate::kernels::gpu::scheduling::LoopSchedule;
+use crate::kernels::gpu::scheduling::collectives::{CollectiveOrder, ProjectionCopyOrder};
+use crate::kernels::gpu::scheduling::groups::{GroupOrder, ProductGroups};
+use crate::kernels::gpu::scheduling::independent::IndependentOrder;
+use crate::kernels::gpu::scheduling::issues::MatrixOrder;
+use crate::kernels::gpu::scheduling::pipelines::{Pipeline, PipelineOrder};
+use crate::kernels::gpu::scheduling::placement::{CollectivePlacement, PipelineOffset, SharedOffset};
+use crate::kernels::gpu::scheduling::wgmma::{WgmmaGroups, WgmmaOrder};
+use crate::kernels::gpu::scheduling::work::{
+    LoopWork, WorkLoad, WorkLoop, WorkProduct, WorkRegion, WorkRow, WorkStore,
+};
+use crate::kernels::gpu::{Error, GpuOperation, MAXIMUM_COPY_GROUPS, Options, Target, TmemOperation, source_hash};
+
+/// When the row warps publish the inputs of two collective updates.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowPublication {
+    /// Publish the second input as soon as the first projection completes. Admission requires that the input can be
+    /// computed independently of the second projection. In a dense 256-channel loop the default issue order also
+    /// advances the next iteration's first projection.
+    Early,
+
+    /// Wait for both projections before publishing either input. Block-scaled updates require this order because they
+    /// share a single transfer of both inputs' scales.
+    Together,
+}
+
+/// An owned schedule for [`LoopSchedule::Explicit`]. Its source identity includes the loop hints. Applying it to a
+/// different kernel or changing those hints fails admission, even when the parameter types agree.
+///
+/// [`Self::ordinary`] keeps the usual lowering of every instruction. Each of its `with_*` methods adds one independent
+/// choice, in any order. They also extend the schedule returned by
+/// [`ExplicitKernel::trace`](crate::kernels::gpu::ExplicitKernel::trace), which already holds the launch and the warp
+/// roles of that kernel. This example requires a ring of two tiles for one load and distributes the grid dynamically.
+///
+/// ```rust
+/// # use ryft_mosaic::kernels::gpu::{Error, Options, scheduling::{LoopWork, Schedule}};
+/// # fn options(work: &LoopWork) -> Result<Options, Error> {
+/// let load = work.entry().only_loop()?.body().load(0)?;
+/// let schedule = Schedule::ordinary(work)
+///     .with_copies(|copies| copies.stage(&load, 2, None))?
+///     .with_dynamic_grid()?;
+/// # Ok(Options::default().with_loop_schedule(schedule))
+/// # }
+/// ```
+///
+/// Use [`Self::pipeline`] to order the products of one block, or [`Self::independent`] and [`Self::collective`] to
+/// divide them between two blocks. A product schedule owns the launch, the copies and the row warps of its loops, so it
+/// rejects the choices of an ordinary schedule.
+///
+/// The target still owns the launch dimensions, and the kernel retains its arithmetic, effects and host interpreter.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Schedule {
+    /// Digest of the kernel and its loop hints, from [`LoopWork::source_hash`]. Every instruction identity in the
+    /// assignment is meaningful only for a kernel with this digest.
+    source: [u8; 32],
+
+    /// Choices of the schedule. Clones share them until a `with_*` method changes one of the copies.
+    assignment: Arc<Assignment>,
+}
+
+impl Schedule {
+    /// Starts a schedule that lowers every instruction as usual. It makes no choice of its own, so it generates the
+    /// same code as [`LoopSchedule::Ordinary`] until a `with_*` method adds one.
+    #[inline]
+    pub fn ordinary(work: &LoopWork) -> Self {
+        Self::new(work, Assignment::Ordinary(OrdinaryChoices::default()))
+    }
+
+    /// Orders the projections and update of each single-block loop in the entry region. The closure runs once. For
+    /// example, in a loop with a single running sum, issue the update of the preceding iteration before projecting the
+    /// next one.
+    ///
+    /// ```rust
+    /// # use ryft_mosaic::kernels::gpu::{Error, scheduling::{LoopWork, Schedule}};
+    /// # fn schedule(work: &LoopWork) -> Result<Schedule, Error> {
+    /// let body = work.entry().only_loop()?.body();
+    /// Schedule::pipeline(work, |pipeline| {
+    ///     pipeline.update(&body.update(0)?.product())?;
+    ///     for projection in body.projections() {
+    ///         pipeline.project(&projection)?;
+    ///     }
+    ///     Ok(())
+    /// })
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from `build` and rejects missing loops or products. Admission checks the requested roles,
+    /// dependencies and number of copy stages.
+    #[inline]
+    pub fn pipeline(
+        work: &LoopWork,
+        build: impl FnOnce(&mut Pipeline<'_>) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        Ok(Self::new(work, Assignment::Pipeline(Pipeline::build(work, build)?)))
+    }
+
+    /// Assigns the two projections and the reduction to the first block and the two sums to its peer, in the given
+    /// order. Use [`LoopSchedule::Independent`] to require the same schedule in the library's order. Admission checks
+    /// the products, their input sharing, the initial sums and the final stores.
+    #[inline]
+    pub fn independent(order: IndependentOrder) -> Self {
+        Self { source: *order.source_hash(), assignment: Arc::new(Assignment::Independent(order)) }
+    }
+
+    /// Divides all five products between the two blocks and chooses when the second update can start. Use
+    /// [`CollectivePlacement::default`] to keep the built-in locations or [`CollectivePlacement::new`] to pin them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] unless `step` is the only loop in the entry region. Admission checks the product
+    /// dependencies, including whether the requested publication order is legal.
+    pub fn collective(
+        step: &WorkLoop<'_>,
+        publication: RowPublication,
+        placement: CollectivePlacement,
+    ) -> Result<Self, Error> {
+        step.validate_only_entry_loop()?;
+        Ok(Self::new(
+            step.work(),
+            Assignment::Collective(CollectiveChoices {
+                instruction: step.instruction(),
+                publication,
+                placement,
+                verify: true,
+                order: None,
+                matrix_order: None,
+                slots: Vec::new(),
+                copy_orders: Vec::new(),
+            }),
+        ))
+    }
+
+    /// Binds the launch of an explicit kernel even when it uses the entire block for every instruction.
+    pub(crate) fn launch(
+        work: &LoopWork,
+        target: &Target,
+        assignments: Vec<(Range<usize>, Range<u32>)>,
+        copy_warp: bool,
+    ) -> Result<Self, Error> {
+        let threads_per_block = target.threads_per_block();
+        let launch = Some((target.blocks_per_cluster(), threads_per_block));
+        let choices = OrdinaryChoices { launch, copy_warp, ..OrdinaryChoices::default() };
+        let schedule = Self::new(work, Assignment::Ordinary(choices));
+
+        if assignments.is_empty() {
+            return Ok(schedule);
+        }
+
+        if target.blocks_per_cluster() != 1 {
+            return Err(Error::Invalid { message: "warp assignments require one block per cluster".into() });
+        }
+
+        let entry = work.entry();
+        schedule.with_rows(threads_per_block, |roles| {
+            for (instructions, warps) in assignments {
+                let first = InstructionId::new(entry.id(), instructions.start);
+                let before = roles.rows.len();
+                roles.assign_region(&entry, instructions, &warps, false)?;
+                if roles.rows.len() == before {
+                    return Err(work.invalid(
+                        Some(first),
+                        "a warp role requires a computation, reference access, copy or wait".into(),
+                    ));
+                }
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Binds the assignment to the kernel indexed by `work`.
+    fn new(work: &LoopWork, assignment: Assignment) -> Self {
+        Self { source: *work.source_hash(), assignment: Arc::new(assignment) }
+    }
+
+    /// Chooses the loads that must run ahead in one or more ordinary loops. The closure runs once. Other loops retain
+    /// the kernel's pipeline settings. The compiler can prefetch additional eligible loads at the same depth.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule, a second set of copies and an empty request, and propagates errors from `build`.
+    /// Admission requires one block per cluster. It also checks that every selected load has a stable source and a
+    /// known future address.
+    pub fn with_copies(mut self, build: impl FnOnce(&mut Copies<'_>) -> Result<(), Error>) -> Result<Self, Error> {
+        let choices = Self::ordinary_choices(&mut self.assignment, "copy rings")?;
+        if !choices.loops.is_empty() {
+            return Err(Error::Invalid { message: "the schedule already selects copy rings".into() });
+        }
+
+        build(&mut Copies { source: &self.source, loops: &mut choices.loops })?;
+        if choices.loops.is_empty() {
+            return Err(Error::Invalid { message: "a copy schedule requires at least one tile load".into() });
+        }
+
+        Ok(self)
+    }
+
+    /// Requests an asynchronous L2 prefetch of an entry-region tile at the start of each grid point. The first thread
+    /// of the first block issues the hint. It visits all selected tiles in instruction order, independently of the
+    /// order of the requests. The GPU can ignore the hint, so the kernel still performs the load. A prefetch allocates
+    /// no shared storage, needs no wait and has no effect on host interpretation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule, a load from another kernel or inside a loop and a second prefetch of the same load.
+    /// Admission requires a complete, contiguous read-only parameter window without reference transforms. The tile must
+    /// itself be contiguous and fully in bounds at a constant offset. Its address and 32-bit byte count must be
+    /// multiples of 16. The target must support `cp.async.bulk.prefetch` (PTX 8.0 or later).
+    pub fn with_prefetch(mut self, load: &WorkLoad<'_>) -> Result<Self, Error> {
+        let choices = Self::ordinary_choices(&mut self.assignment, "an L2 prefetch")?;
+        load.work().validate_source(&self.source, load.instruction())?;
+        if !load.path().is_empty() {
+            return Err(load.invalid("an L2 prefetch requires a load in the entry region"));
+        }
+
+        let Err(position) = choices.prefetches.binary_search(&load.instruction()) else {
+            return Err(load.invalid("the tile load already has an L2 prefetch"));
+        };
+
+        choices.prefetches.insert(position, load.instruction());
+
+        Ok(self)
+    }
+
+    /// Orders any number of products and tile stores in a bounded loop. Each product keeps its inputs and each sum
+    /// keeps its arithmetic. The compiler moves pure producers with their consumers and plans storage for the resulting
+    /// order. [Copy rings](Self::with_copies) retain their loads and depths, and [warp roles](Self::with_rows) keep
+    /// referring to the original rows. A register strip must remain contiguous after reordering.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule, a second order, a loop from another kernel, a missing, duplicate or foreign product
+    /// or store, a violated dependency and any change to the order of effects. Admission requires that the body has a
+    /// single caller.
+    pub fn with_groups(
+        mut self,
+        step: &WorkLoop<'_>,
+        build: impl FnOnce(&mut ProductGroups<'_>) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let choices = Self::ordinary_choices(&mut self.assignment, "product groups")?;
+        step.work().validate_source(&self.source, step.instruction())?;
+        if choices.groups.is_some() {
+            return Err(step.invalid("the schedule already specifies a product order"));
+        }
+        choices.groups = Some(GroupOrder::new(step, build)?);
+        Ok(self)
+    }
+
+    /// Divides selected array computations among whole warps of one block. The kernel can contain native instructions
+    /// such as [`GpuOperation::WarpMma`]. Each assignment writes a shared tile. All warps meet before another
+    /// assignment can consume the output. Copies retain their original participants.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule, a second assignment, an empty assignment and a block that is not one to 32 whole
+    /// warps or differs from the launch of the explicit kernel. Propagates errors from `build`. Admission checks the
+    /// launch, arithmetic and shared memory requirements of the selected instructions.
+    pub fn with_rows(
+        mut self,
+        threads_per_block: u32,
+        build: impl FnOnce(&mut WarpRoles<'_>) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let choices = Self::ordinary_choices(&mut self.assignment, "warp roles")?;
+        if !choices.rows.is_empty() {
+            return Err(Error::Invalid { message: "the schedule already assigns row warps".into() });
+        }
+
+        if !(32..=1024).contains(&threads_per_block) || !threads_per_block.is_multiple_of(32) {
+            return Err(Error::Invalid { message: "a row schedule requires one to 32 whole warps".into() });
+        }
+
+        let launch = *choices.launch.get_or_insert((1, threads_per_block));
+        if launch != (1, threads_per_block) {
+            return Err(Error::Invalid {
+                message: format!(
+                    "warp roles for one block of {threads_per_block} threads cannot run on {}",
+                    describe_launch(launch)
+                ),
+            });
+        }
+
+        build(&mut WarpRoles { source: &self.source, threads_per_block, rows: &mut choices.rows })?;
+        if choices.rows.is_empty() {
+            return Err(Error::Invalid { message: "a row schedule requires at least one instruction".into() });
+        }
+
+        Ok(self)
+    }
+
+    /// Sets the issue, commit and wait order for an explicit Hopper warpgroup product. The closure runs once while
+    /// building the schedule. The product retains its input order and accumulator. This overrides the pipeline depth
+    /// for this product alone. Call it again to choose the groups of another product. An order that matches the
+    /// pipeline depth generates the same code and is absent from the compiler report.
+    ///
+    /// This example commits two instructions together. The product contracts 32 `BF16` or 64 `FP8` elements.
+    ///
+    /// ```rust
+    /// # use ryft_mosaic::kernels::gpu::{Error, scheduling::{LoopWork, Schedule}};
+    /// # fn schedule(work: &LoopWork) -> Result<Schedule, Error> {
+    /// let product = work.entry().product(0)?;
+    /// Schedule::ordinary(work).with_wgmma(&product, |groups| {
+    ///     groups.issue()?;
+    ///     groups.issue()?;
+    ///     groups.commit()?;
+    ///     groups.wait(0)
+    /// })
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule, a foreign or repeated product and an incomplete contraction. Propagates
+    /// [group errors](WgmmaGroups) and requires a final commit and wait for all outstanding groups.
+    pub fn with_wgmma(
+        mut self,
+        product: &WorkProduct<'_>,
+        build: impl FnOnce(&mut WgmmaGroups<'_>) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let choices = Self::ordinary_choices(&mut self.assignment, "WGMMA groups")?;
+        let id = product.instruction();
+        product.work().validate_source(&self.source, id)?;
+        if choices.wgmma.contains_key(&id) {
+            return Err(product.work().invalid(Some(id), "the warpgroup product already has a commit order".into()));
+        }
+        choices.wgmma.insert(id, WgmmaOrder::new(product, build)?);
+        Ok(self)
+    }
+
+    /// Lets each cluster claim the work of another cluster that has yet to start. The launch covers the whole grid.
+    /// As a cluster runs its current program, it asks the GPU to cancel a pending cluster. Success gives it the
+    /// canceled cluster's coordinates. Failure ends the loop once the current program finishes. Sequential axes stay
+    /// together.
+    ///
+    /// This uses cluster launch control on SM 100 or later with a non-empty grid. A cluster can consist of one block
+    /// or, on targets supporting multicast, two blocks sharing the same logical coordinates. Unlike
+    /// [persistent workers](ryft_kernels::KernelSchedule::with_persistent_workers), this sets no limit on the number
+    /// of clusters that can run. The host interpreter visits the same grid in its usual order.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule. Admission checks the target and the grid.
+    #[inline]
+    pub fn with_dynamic_grid(mut self) -> Result<Self, Error> {
+        Self::ordinary_choices(&mut self.assignment, "a dynamic grid")?.dynamic_grid = true;
+        Ok(self)
+    }
+
+    /// Lets the next grid start while this one writes its results. Every thread waits for prior grids before reading
+    /// inputs and signals before the selected tile store. A dependent grid can begin its own setup at that point, but
+    /// it must still wait for this grid to finish before accessing its outputs.
+    ///
+    /// The runtime decides whether the grids overlap. Make this choice for each kernel in the chain so that the
+    /// launcher can opt into programmatic stream serialization. Host interpretation keeps the calls sequential.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule, a store from another kernel or inside a loop and a second store. Admission requires
+    /// a non-empty parallel grid.
+    pub fn with_dependent_launch(mut self, store: &WorkStore<'_>) -> Result<Self, Error> {
+        let choices = Self::ordinary_choices(&mut self.assignment, "a dependent launch")?;
+        let id = store.instruction();
+
+        store.work().validate_source(&self.source, id)?;
+
+        if !store.path().is_empty() {
+            return Err(store.work().invalid(Some(id), "a dependent launch requires an entry tile store".into()));
+        }
+
+        if choices.launch_store.is_some() {
+            return Err(store.work().invalid(Some(id), "the schedule already launches dependents".into()));
+        }
+
+        choices.launch_store = Some(id);
+
+        Ok(self)
+    }
+
+    /// Tests the barrier of each explicit [tensor memory wait](super::super::TmemOperation::Wait) before suspending
+    /// the waiting thread. If the product or scale copy finished while the block ran independent work, the test
+    /// acquires the result without blocking. Otherwise the thread waits as usual.
+    ///
+    /// The thread retires the barrier and publishes the result to the block on either path. Readiness never enters the
+    /// array program, so the host interpreter can execute the original waits.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule. Admission requires at least one explicit wait in a non-empty grid.
+    pub fn with_barrier_tests(mut self) -> Result<Self, Error> {
+        Self::ordinary_choices(&mut self.assignment, "barrier tests")?.barrier_tests = true;
+        Ok(self)
+    }
+
+    /// Redistributes registers between two warpgroups at block entry. Each limit is the final number of registers per
+    /// thread in one group. For example, `[192, 64]` gives threads `0..128` the 64 registers per thread that threads
+    /// `128..256` release from an initial allocation of 128. Use [warp roles](Self::with_rows) to assign the more
+    /// demanding work to the larger group.
+    ///
+    /// Admission requires one block of 256 threads per cluster and support for
+    /// [`setmaxnreg`](https://docs.nvidia.com/cuda/parallel-thread-execution/#miscellaneous-instructions-setmaxnreg).
+    /// The compiler reports the required initial allocation and both limits under `unverified_register_limits`.
+    /// [Host interpretation](super::super::Compiler::interpret) rejects this unchecked schedule.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule and a second pair of limits. The limits must differ and lie in `24..=256`.
+    /// Both limits and their average must be multiples of eight.
+    ///
+    /// # Safety
+    ///
+    /// Every launch must start with the average of the two limits allocated per thread. Check the native compiler's
+    /// register allocation for the final kernel. An incorrect initial allocation can make a change run in the wrong
+    /// direction, which is undefined behavior, or leave a warpgroup waiting indefinitely for registers.
+    pub unsafe fn with_register_limits(mut self, limits: [u16; 2]) -> Result<Self, Error> {
+        let choices = Self::ordinary_choices(&mut self.assignment, "register limits")?;
+        if choices.register_limits.is_some() {
+            return Err(Error::Invalid { message: "the schedule already limits registers".into() });
+        }
+
+        let [first, second] = limits;
+        if first == second
+            || limits.iter().any(|limit| !(24..=256).contains(limit) || !limit.is_multiple_of(8))
+            || !first.midpoint(second).is_multiple_of(8)
+        {
+            return Err(Error::Invalid {
+                message: format!(
+                    "register limits must differ, be multiples of 8 in 24..=256 and average a multiple of 8, \
+                     got {limits:?}",
+                ),
+            });
+        }
+
+        choices.register_limits = Some(limits);
+
+        Ok(self)
+    }
+
+    /// Allows unchecked [register arithmetic](super::super::NativeBlock) in this kernel only. The checks on storage,
+    /// reference accesses, completion and barriers still apply. The caller trusts the declaration of every intrinsic.
+    /// The compiler reports the number of unchecked calls under `unverified_native_code`. The host interpreter refuses
+    /// to evaluate them.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product schedule.
+    #[inline]
+    pub fn with_unverified_native_code(mut self) -> Result<Self, Error> {
+        Self::ordinary_choices(&mut self.assignment, "unverified native code")?.native_code = true;
+        Ok(self)
+    }
+
+    /// Assigns the setup, transfers, row exchange, reduction and drain of both blocks of a collective. This order
+    /// includes all copy transactions. Use [`Self::with_matrix_order`] to choose the matrix instructions separately.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a different loop or schedule family and a second order.
+    pub fn with_collective_order(mut self, order: CollectiveOrder) -> Result<Self, Error> {
+        let choices = Self::collective_choices(&mut self.assignment, "a collective order")?;
+        if order.source_hash() != &self.source || order.instruction() != choices.instruction {
+            return Err(Error::Invalid { message: "the collective order belongs to a different loop".into() });
+        }
+
+        if choices.order.is_some() {
+            return Err(Error::Invalid { message: "the schedule already has a collective order".into() });
+        }
+
+        choices.order = Some(order);
+
+        Ok(self)
+    }
+
+    /// Replaces the collective matrix warp's default issue order. The copy, row and reduction warps retain their
+    /// schedules. Admission checks panel coverage, slot lifetimes and the waits between all four roles together.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a different loop or schedule family and a second order.
+    pub fn with_matrix_order(mut self, order: MatrixOrder) -> Result<Self, Error> {
+        let choices = Self::collective_choices(&mut self.assignment, "a matrix order")?;
+        if order.source_hash() != &self.source || order.instruction() != choices.instruction {
+            return Err(Error::Invalid { message: "the matrix order belongs to a different loop".into() });
+        }
+
+        if choices.matrix_order.is_some() {
+            return Err(Error::Invalid { message: "the schedule already has a matrix order".into() });
+        }
+
+        choices.matrix_order = Some(order);
+
+        Ok(self)
+    }
+
+    /// Binds the changing input of a collective projection to a shared slot. The compiler can exchange two equal-sized
+    /// slots. Any update reusing that storage moves with it. Split projections alternate slots, so `offset` selects the
+    /// first iteration.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a load from another loop, a duplicate pin and a different schedule family. Admission requires a distinct
+    /// dense input at one of the compatible offsets listed in `product_placement`.
+    pub fn with_projection_slot(mut self, load: &WorkLoad<'_>, offset: PipelineOffset) -> Result<Self, Error> {
+        let choices = Self::collective_choices(&mut self.assignment, "a projection slot")?;
+        let id = load.instruction();
+
+        load.work().validate_source(&self.source, id)?;
+
+        if load.path() != [choices.instruction] {
+            return Err(load.invalid("the load belongs to a different loop"));
+        }
+
+        let Err(position) = choices.slots.binary_search_by_key(&id, |&(load, _)| load) else {
+            return Err(load.invalid("the projection load already has a slot"));
+        };
+
+        if choices.slots.len() == 2 {
+            return Err(load.invalid("a collective has only two projection slots"));
+        }
+
+        if choices.slots.iter().any(|&(_, other)| other == offset) {
+            return Err(load.invalid(format!("two projection slots cannot start at byte {}", offset.bytes())));
+        }
+
+        choices.slots.insert(position, (id, offset));
+
+        Ok(self)
+    }
+
+    /// Chooses which input the collective copy warp stages first for every panel of `projection`. A streamed projection
+    /// stages both inputs together. The two copies fill distinct slots and signal the same barrier. With no explicit
+    /// order, the changing input goes first. A [collective order](Self::with_collective_order) instead orders whole
+    /// transactions.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a product from another loop, a duplicate choice, more than two selections and a different schedule
+    /// family. Admission requires a projection with two streamed inputs. A resident or block-scaled input has no
+    /// matching copy.
+    pub fn with_projection_copy_order(
+        mut self,
+        projection: &WorkProduct<'_>,
+        order: ProjectionCopyOrder,
+    ) -> Result<Self, Error> {
+        let choices = Self::collective_choices(&mut self.assignment, "a projection copy order")?;
+        let id = projection.instruction();
+
+        let invalid = |message: &str| projection.work().invalid(Some(id), message.into());
+
+        projection.work().validate_source(&self.source, id)?;
+
+        if projection.path() != [choices.instruction] {
+            return Err(invalid("the projection belongs to a different loop"));
+        }
+
+        let Err(position) = choices.copy_orders.binary_search_by_key(&id, |&(product, _)| product) else {
+            return Err(invalid("the projection already has a copy order"));
+        };
+
+        if choices.copy_orders.len() == 2 {
+            return Err(invalid("a collective has only two projections"));
+        }
+
+        choices.copy_orders.insert(position, (id, order));
+        Ok(self)
+    }
+
+    /// Skips the dependency proof for a collective with explicit role and matrix orders. Admission still checks the
+    /// selected instructions, transactions, target and storage. The report records `unverified` under
+    /// `collective_protocol`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] unless both orders have been supplied for this collective.
+    ///
+    /// # Safety
+    ///
+    /// Before launching the kernel, ensure that all waits observe the intended generation and that every transfer and
+    /// matrix operation completes before its result is consumed or its storage is reused, including across loop
+    /// iterations and during the drain. A violation can deadlock the device or cause a data race.
+    pub unsafe fn without_protocol_verification(mut self) -> Result<Self, Error> {
+        let choices = Self::collective_choices(&mut self.assignment, "an unverified protocol")?;
+        if choices.order.is_none() || choices.matrix_order.is_none() {
+            return Err(Error::Invalid {
+                message: "skipping verification requires explicit collective and matrix orders".into(),
+            });
+        }
+        choices.verify = false;
+        Ok(self)
+    }
+
+    /// Returns the publication order that the library orders of `step` must follow. Reading it from the schedule keeps
+    /// the row, copy and matrix warps on the same timeline.
+    pub(super) fn publication(&self, step: &WorkLoop<'_>) -> Result<RowPublication, Error> {
+        let Assignment::Collective(choices) = self.assignment.as_ref() else {
+            return Err(step.invalid("the library orders require a collective schedule"));
+        };
+
+        if step.work().source_hash() != &self.source || step.instruction() != choices.instruction {
+            return Err(step.invalid("the collective schedule belongs to a different loop"));
+        }
+
+        Ok(choices.publication)
+    }
+
+    /// Returns the resolved request, which the compiler reads through the queries of [`LoopSchedule`].
+    pub(super) fn assignment(&self) -> &Assignment {
+        &self.assignment
+    }
+
+    /// Returns the family whose admission rules and launch constraints apply to this request.
+    pub(crate) fn family(&self) -> &LoopSchedule {
+        match self.assignment.as_ref() {
+            Assignment::Ordinary(_) => &LoopSchedule::Ordinary,
+            Assignment::Pipeline(_) => &LoopSchedule::ProductPipeline,
+            Assignment::Independent(_) => &LoopSchedule::Independent,
+            Assignment::Collective(_) => &LoopSchedule::Collective,
+        }
+    }
+
+    /// Opens the choices of an ordinary schedule. This borrows only the assignment, so that a builder can compare its
+    /// handles with the source digest at the same time.
+    fn ordinary_choices<'a>(
+        assignment: &'a mut Arc<Assignment>,
+        choice: &str,
+    ) -> Result<&'a mut OrdinaryChoices, Error> {
+        let Assignment::Ordinary(choices) = Arc::make_mut(assignment) else {
+            return Err(Error::Invalid { message: format!("a product schedule does not support {choice}") });
+        };
+        Ok(choices)
+    }
+
+    /// Opens the choices of a collective schedule in the same way as [`Self::ordinary_choices`].
+    fn collective_choices<'a>(
+        assignment: &'a mut Arc<Assignment>,
+        choice: &str,
+    ) -> Result<&'a mut CollectiveChoices, Error> {
+        let Assignment::Collective(choices) = Arc::make_mut(assignment) else {
+            return Err(Error::Invalid { message: format!("{choice} requires a collective schedule") });
+        };
+        Ok(choices)
+    }
+
+    /// Rejects stale plans before using an instruction or atom index. The digest covers types, the regions of each
+    /// instruction and their bindings. Each selected copy must also have a unique path from the entry region, because
+    /// the emitter assigns storage to the region itself. Every launch choice must fit the target and the grid.
+    pub(crate) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+    ) -> Result<(), Error> {
+        if self.source != source_hash(kernel)? {
+            return Err(Error::Invalid {
+                message: "the loop schedule belongs to a different kernel or loop configuration".into(),
+            });
+        }
+
+        let body = kernel.definition().body();
+        let grid = kernel.definition().operation().grid();
+        let empty = grid.parallel_count() == Some(0);
+        match self.assignment.as_ref() {
+            Assignment::Ordinary(choices) => {
+                if choices.dynamic_grid {
+                    if empty {
+                        return Err(Error::Invalid {
+                            message: "a dynamic grid requires at least one parallel program".into(),
+                        });
+                    }
+
+                    if target.compute_capability() < (10, 0)
+                        || target.ptx_version().is_some_and(|version| version < (8, 6))
+                    {
+                        return Err(Error::Invalid {
+                            message: "a dynamic grid requires SM 100 or later and PTX 8.6 or later".into(),
+                        });
+                    }
+
+                    // Multicast was architecture-specific in PTX 8.6. PTX 8.8 added family targets and PTX 9.0
+                    // renamed SM 101 to SM 110.
+                    if target.blocks_per_cluster() == 2 {
+                        let multicast = match target.compute_capability() {
+                            (10, 0) | (10, 1) | (12, 0) => true,
+                            (10, 3) | (12, 1) => target.ptx_version().is_none_or(|version| version >= (8, 8)),
+                            (10, 7) => target.ptx_version().is_none_or(|version| version >= (9, 4)),
+                            (11, 0) => target.ptx_version().is_none_or(|version| version >= (9, 0)),
+                            _ => false,
+                        };
+                        if !multicast {
+                            return Err(Error::Invalid {
+                                message: "a two-block dynamic grid requires cluster launch control multicast".into(),
+                            });
+                        }
+                    }
+                }
+
+                if let Some(launch) = choices.launch
+                    && launch != (target.blocks_per_cluster(), target.threads_per_block())
+                {
+                    return Err(Error::Invalid {
+                        message: format!("the schedule requires {}", describe_launch(launch)),
+                    });
+                }
+
+                if !choices.loops.is_empty() && target.blocks_per_cluster() != 1 {
+                    return Err(Error::Invalid { message: "a copy ring requires one block per cluster".into() });
+                }
+
+                let mut waits = false;
+                let mut uses = vec![0usize; body.regions().len()];
+                for (_, instruction) in body.entry_region_ref().instructions_in_closure() {
+                    waits |= matches!(instruction.operation(), KernelOperation::Extension(extension)
+                        if extension.clone().into() == GpuOperation::Tmem(TmemOperation::Wait));
+                    for region in instruction.regions() {
+                        uses[region.index()] += 1;
+                    }
+                }
+
+                if choices.barrier_tests && (empty || !waits) {
+                    return Err(Error::Invalid {
+                        message: "a barrier test requires an explicit tensor memory wait in a non-empty grid".into(),
+                    });
+                }
+
+                if choices.register_limits.is_some() {
+                    if empty || (target.blocks_per_cluster(), target.threads_per_block()) != (1, 256) {
+                        return Err(Error::Invalid {
+                            message:
+                                "register limits require a non-empty grid with one block of 256 threads per cluster"
+                                    .into(),
+                        });
+                    }
+
+                    if !matches!(target.compute_capability(), (9..=12, 0) | (10, 1))
+                        || target.ptx_version().is_some_and(|version| version < (8, 0))
+                    {
+                        return Err(Error::Invalid {
+                            message:
+                                "register limits require an architecture supporting `setmaxnreg` and PTX 8.0 or later"
+                                    .into(),
+                        });
+                    }
+                }
+
+                if let Some(id) = choices.launch_store
+                    && (empty
+                        || grid.axes().iter().any(|axis| axis.execution() != GridExecution::Parallel)
+                        || target.ptx_version().is_some_and(|version| version < (7, 8)))
+                {
+                    let instruction = body.instruction(id)?;
+                    return Err(Error::Unsupported {
+                        operation: instruction.operation().name(),
+                        reason: "dependent launch requires a non-empty parallel grid and PTX 7.8 or later".into(),
+                    }
+                    .at_instruction(id, instruction.provenance()));
+                }
+
+                // Products and dense literals have their own issuers.
+                for &id in choices.rows.keys() {
+                    let instruction = body.instruction(id)?;
+                    let assignable = match instruction.operation() {
+                        KernelOperation::AsyncCopy(_) | KernelOperation::Wait(_) => true,
+                        KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
+                            instruction.outputs().len() == 1
+                                && !matches!(
+                                    operation,
+                                    ArrayOperation::Constant(_) | ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_)
+                                )
+                        }
+                        KernelOperation::Portable(operation) => matches!(
+                            operation,
+                            ArrayIrOperation::ReferenceRead(_) | ArrayIrOperation::ReferenceWrite(_)
+                        ),
+                        _ => false,
+                    };
+                    if !assignable {
+                        return Err(Error::Unsupported {
+                            operation: instruction.operation().name(),
+                            reason: "a warp role requires an array output, a reference access, a copy or a wait".into(),
+                        }
+                        .at_instruction(id, instruction.provenance()));
+                    }
+                }
+
+                let copies = choices.loops.values().map(|step| ("copy", step.path.as_slice()));
+                let rows = choices.rows.values().map(|role| ("row", role.path.as_slice()));
+                let products = choices.groups.iter().map(|order| ("product group", order.path()));
+                let matrices = choices.wgmma.values().map(|order| ("WGMMA product", order.path()));
+                for (kind, path) in copies.chain(rows).chain(products).chain(matrices) {
+                    for &id in path {
+                        let instruction = body.instruction(id)?;
+                        let shared = match instruction.operation() {
+                            KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
+                                instruction.regions().iter().any(|region| uses[region.index()] != 1)
+                            }
+                            _ => uses[instruction.regions()[1].index()] != 1,
+                        };
+                        if shared {
+                            return Err(Error::Invalid {
+                                message: format!("a scheduled {kind} requires a region with a unique use"),
+                            }
+                            .at_instruction(id, instruction.provenance()));
+                        }
+                    }
+                }
+            }
+            Assignment::Pipeline(_) | Assignment::Independent(_) | Assignment::Collective(_) => {
+                // The builders checked the entry loop against this exact source. Those of pipeline and independent
+                // schedules also checked its products, while admission checks the products of a collective schedule.
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Copy requirements for one kernel. [`Schedule::with_copies`] gives the closure exclusive access to the builder.
+/// Each loop shares a single depth among all of its loads.
+pub struct Copies<'o> {
+    /// Digest of the scheduled kernel. Loads of any other kernel are rejected.
+    source: &'o [u8; 32],
+
+    /// Rings requested so far, keyed by the instruction of the loop whose body contains the loads.
+    loops: &'o mut BTreeMap<InstructionId, CopyLoop>,
+}
+
+impl Copies<'_> {
+    /// Requires a ring of `stages` tiles for `load`. With `None` the compiler chooses its location. A pinned ring
+    /// starts at exactly `offset` and uses one contiguous slot per stage. Sequential loops can share their rings
+    /// after the previous loop drains. An inner loop cannot overwrite its parent's ring.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a foreign or duplicate handle, a load outside a loop with a known counter, a depth outside `2..=8`
+    /// or above the iteration bound, or a conflict with another request or the loop's stage annotation.
+    pub fn stage(&mut self, load: &WorkLoad<'_>, stages: usize, offset: Option<SharedOffset>) -> Result<(), Error> {
+        load.work().validate_source(self.source, load.instruction())?;
+
+        let step = load
+            .region()
+            .enclosing_loop()
+            .ok_or_else(|| load.invalid("only a loop body can stage a tile load"))?;
+
+        if !(2..=MAXIMUM_COPY_GROUPS).contains(&stages) {
+            let message = format!("a copy ring requires between 2 and {MAXIMUM_COPY_GROUPS} stages, got {stages}");
+            return Err(step.invalid(message));
+        }
+
+        let Some((_, range, _)) = step.bounds() else {
+            return Err(step.invalid("a copy ring requires a loop with a known counter"));
+        };
+
+        if stages > range.len() {
+            return Err(step
+                .invalid(format!("a ring of {stages} stages exceeds the loop's bound of {} iterations", range.len())));
+        }
+
+        if let Some(hint) = step.pipeline_stages()
+            && hint.get() != stages
+        {
+            return Err(step.invalid(format!("the kernel requires {hint} stages for this loop, got {stages}")));
+        }
+
+        let stages = NonZeroUsize::new(stages).unwrap();
+        let request = self.loops.entry(step.instruction()).or_insert_with(|| CopyLoop {
+            path: load.path().to_vec(),
+            stages,
+            loads: BTreeMap::new(),
+        });
+
+        if request.path != load.path() {
+            return Err(step.invalid("the schedule already selects this loop through another path"));
+        }
+
+        if request.stages != stages {
+            return Err(step.invalid(format!("the loop already has a ring of {} stages, got {stages}", request.stages)));
+        }
+
+        if request.loads.contains_key(&load.instruction()) {
+            return Err(load.invalid("a tile load can only be scheduled once"));
+        }
+
+        request.loads.insert(load.instruction(), (load.output().id(), offset));
+
+        Ok(())
+    }
+}
+
+/// Selects participants for array computations in an ordinary launch. Warp indices start at zero. For instance,
+/// in a 128-thread block, `1..3` assigns threads 32 through 95. The other 64 threads join the publication barrier
+/// without evaluating the expression.
+pub struct WarpRoles<'o> {
+    /// Digest of the scheduled kernel. Rows of any other kernel are rejected.
+    source: &'o [u8; 32],
+
+    /// Threads in the only block of each cluster. This is a multiple of 32 and bounds the warp indices of every role.
+    threads_per_block: u32,
+
+    /// Roles assigned so far, keyed by the instruction that they evaluate. Each instruction has at most one role.
+    rows: &'o mut BTreeMap<InstructionId, RowRole>,
+}
+
+impl WarpRoles<'_> {
+    /// Assigns `row` to the given warps. They divide its flattened output in row-major order and each thread advances
+    /// by the number of participating threads. The compiler checks that the operation can run without a barrier inside
+    /// the role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] at the instruction for an empty or out-of-bounds range, an instruction from a
+    /// different kernel or a second assignment of the same instruction.
+    #[inline]
+    pub fn assign(&mut self, warps: Range<u32>, row: &WorkRow<'_>) -> Result<(), Error> {
+        self.assign_strip(warps, 1, std::slice::from_ref(row))
+    }
+
+    /// Assigns one array computation or a chain of consecutive pointwise operations to the same warps. A thread
+    /// evaluates `columns` adjacent elements of one row at a time. It keeps the intermediate outputs in registers
+    /// and publishes the last one to shared memory. For example, four columns of a 128-column matrix give each
+    /// warp a full row.
+    ///
+    /// Each intermediate output must feed only the next operation, without broadcasting. This lets the compiler
+    /// evaluate the chain at its last instruction without moving any reference access or repeating arithmetic.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::assign`] and rejects an empty chain, non-consecutive operations, chains longer
+    /// than eight or widths other than one, two, four or eight. Admission checks the shapes and uses of each output.
+    pub fn assign_strip(&mut self, warps: Range<u32>, columns: usize, rows: &[WorkRow<'_>]) -> Result<(), Error> {
+        let Some(first) = rows.first() else {
+            return Err(Error::Invalid { message: "a row strip requires at least one operation".into() });
+        };
+
+        let start = first.instruction();
+        for (offset, row) in rows.iter().enumerate() {
+            let id = row.instruction();
+            row.work().validate_source(self.source, id)?;
+            self.validate_warps(row.region(), id, &warps)?;
+
+            let invalid = |message: &str| row.work().invalid(Some(id), message.into());
+
+            if !matches!(columns, 1 | 2 | 4 | 8) {
+                return Err(invalid("a row strip must span one, two, four or eight columns"));
+            }
+
+            if offset >= 8 {
+                return Err(invalid("a row strip has at most eight operations"));
+            }
+
+            if id != InstructionId::new(start.region(), start.index() + offset) || row.path() != first.path() {
+                return Err(invalid("a row strip requires consecutive operations in one region"));
+            }
+
+            if self.rows.contains_key(&id) {
+                return Err(invalid("a row can only be assigned once"));
+            }
+        }
+
+        for (offset, row) in rows.iter().enumerate() {
+            let role = RowRole {
+                path: row.path().to_vec(),
+                instruction: row.instruction(),
+                warps: warps.clone(),
+                columns,
+                publish: offset + 1 == rows.len(),
+            };
+            self.rows.insert(row.instruction(), role);
+        }
+
+        Ok(())
+    }
+
+    /// Keep control flow outside the warp predicate. The whole block evaluates the same scalar condition, then
+    /// selected warps fill each output on that path. All threads reach each publication barrier, even in a loop
+    /// with a data-dependent exit. Visit the predicate too so a role cannot hide an effect in the condition.
+    fn assign_region(
+        &mut self,
+        region: &WorkRegion<'_>,
+        instructions: Range<usize>,
+        warps: &Range<u32>,
+        predicate: bool,
+    ) -> Result<(), Error> {
+        for index in instructions {
+            let id = InstructionId::new(region.id(), index);
+            let instruction = &region.body().instructions()[index];
+            let invalid = |message: &str| region.work().invalid(Some(id), message.into());
+            let unsupported = || invalid("expected arithmetic, a reference access, copy, wait or control flow");
+            match instruction.operation() {
+                KernelOperation::Portable(
+                    ArrayIrOperation::Array(ArrayOperation::Constant(_))
+                    | ArrayIrOperation::Dimension(_)
+                    | ArrayIrOperation::DimensionSize(_)
+                    | ArrayIrOperation::DimensionFromScalar(_)
+                    | ArrayIrOperation::DimensionToScalar(_)
+                    | ArrayIrOperation::Compare(_),
+                ) => {}
+                KernelOperation::Portable(ArrayIrOperation::Array(_)) => {
+                    let row = region.row_at(index).ok_or_else(unsupported)?;
+
+                    // Loop counters and scalar bounds can be held in registers by every thread.
+                    let control = !region.path().is_empty()
+                        && instruction.outputs().iter().chain(instruction.inputs()).all(|atom| {
+                            let value = region.body().atoms()[atom.index()].r#type();
+                            matches!(value.as_ref(), ArrayIrType::Array(array) if array.rank() == 0)
+                        });
+                    if !predicate && !control {
+                        self.assign(warps.clone(), &row)?;
+                    }
+                }
+                KernelOperation::AsyncCopy(_)
+                | KernelOperation::Wait(_)
+                | KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_) | ArrayIrOperation::ReferenceWrite(_)) =>
+                {
+                    if predicate {
+                        return Err(invalid("a loop predicate cannot perform a memory operation in a warp role"));
+                    }
+
+                    self.validate_warps(region, id, warps)?;
+
+                    let role = RowRole {
+                        path: region.path().to_vec(),
+                        instruction: id,
+                        warps: warps.clone(),
+                        columns: 1,
+                        publish: true,
+                    };
+
+                    if self.rows.insert(id, role).is_some() {
+                        return Err(invalid("a memory operation can only be assigned once"));
+                    }
+                }
+                KernelOperation::Portable(
+                    operation @ (ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)),
+                ) => {
+                    for (index, &child) in instruction.regions().iter().enumerate() {
+                        let nested = region.nested(id, child);
+                        let condition = index == 0 && matches!(operation, ArrayIrOperation::While(_));
+                        self.assign_region(
+                            &nested,
+                            0..nested.body().instructions().len(),
+                            warps,
+                            predicate || condition,
+                        )?;
+                    }
+                }
+                _ => return Err(unsupported()),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Checks that the selected warps exist in the block.
+    fn validate_warps(&self, region: &WorkRegion<'_>, id: InstructionId, warps: &Range<u32>) -> Result<(), Error> {
+        let count = self.threads_per_block / 32;
+        if warps.is_empty() || warps.end > count {
+            let message = format!("expected a non-empty range of warps in `0..{count}`, got `{warps:?}`");
+            return Err(region.work().invalid(Some(id), message));
+        }
+        Ok(())
+    }
+}
+
+/// Physical work per participating thread. Only the last instruction of a strip publishes a shared tile.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RowRole {
+    /// Enclosing regions, which disambiguate a row before admission checks for shared bodies.
+    path: Vec<InstructionId>,
+
+    /// Position of the row in the submitted kernel. It stays the same when product groups move the row, while the key
+    /// of [`OrdinaryChoices::rows`] follows the new position.
+    instruction: InstructionId,
+
+    /// Warps of the block that evaluate the row, counted from zero. The range is never empty.
+    warps: Range<u32>,
+
+    /// Adjacent elements of one matrix row that a thread evaluates at a time, which is one, two, four or eight. All
+    /// instructions of a strip share this width.
+    columns: usize,
+
+    /// Whether all warps join after this instruction to publish its output or memory operation. This is `false` for all
+    /// instructions of a strip except the last, because the others keep their outputs in registers.
+    publish: bool,
+}
+
+impl RowRole {
+    /// Returns the position in the submitted kernel, before any product groups moved the row.
+    pub(crate) fn instruction(&self) -> InstructionId {
+        self.instruction
+    }
+
+    /// Returns the participating warps in block order.
+    pub(crate) fn warps(&self) -> &Range<u32> {
+        &self.warps
+    }
+
+    /// Returns the number of adjacent columns each thread evaluates at a time.
+    pub(crate) fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// Whether all warps join after this instruction to publish its result or reference write.
+    pub(crate) fn publishes(&self) -> bool {
+        self.publish
+    }
+}
+
+/// Independent choices for the ordinary walk. A choice left at its default preserves the original lowering.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct OrdinaryChoices {
+    /// Blocks per cluster and threads per block of an explicit kernel or its warp roles.
+    launch: Option<(u32, u32)>,
+
+    /// Order of the products and stores in one loop. [`ordered`] applies it before any other choice.
+    groups: Option<GroupOrder>,
+
+    /// Copy rings, keyed by the instruction of their loop.
+    loops: BTreeMap<InstructionId, CopyLoop>,
+
+    /// Commit order of each selected warpgroup product.
+    wgmma: BTreeMap<InstructionId, WgmmaOrder>,
+
+    /// Warps that evaluate each assigned instruction.
+    rows: BTreeMap<InstructionId, RowRole>,
+
+    /// Entry loads to prefetch into L2, in instruction order.
+    prefetches: Vec<InstructionId>,
+
+    /// Whether the final warp issues the explicit copies of a warp-specialized pipeline.
+    copy_warp: bool,
+
+    /// Whether the launch needs a cancellation response and its completion barrier.
+    dynamic_grid: bool,
+
+    /// Entry store before which every thread signals the next grid.
+    launch_store: Option<InstructionId>,
+
+    /// Whether to test the current phase of each explicit tensor memory completion barrier.
+    barrier_tests: bool,
+
+    /// Registers per thread in warpgroup order.
+    register_limits: Option<[u16; 2]>,
+
+    /// Whether the kernel can contain user-declared intrinsics.
+    native_code: bool,
+}
+
+impl OrdinaryChoices {
+    /// Returns the required depth of the ring in the loop at `id`, if selected.
+    pub(super) fn copy_stages(&self, id: InstructionId) -> Option<NonZeroUsize> {
+        self.loops.get(&id).map(|step| step.stages)
+    }
+
+    /// Returns the selected loads with their tiles and the requested start of each ring, in program order.
+    pub(crate) fn loads(&self) -> impl Iterator<Item = (InstructionId, ValueId, Option<SharedOffset>)> + '_ {
+        self.loops
+            .values()
+            .flat_map(|step| step.loads.iter().map(|(&instruction, &(value, offset))| (instruction, value, offset)))
+    }
+
+    /// Returns the commit order of each selected warpgroup product.
+    pub(crate) fn wgmma(&self) -> &BTreeMap<InstructionId, WgmmaOrder> {
+        &self.wgmma
+    }
+
+    /// Drops the commit order of the product `id`, which then follows the groups of its pipeline.
+    pub(crate) fn remove_wgmma(&mut self, id: &InstructionId) {
+        self.wgmma.remove(id);
+    }
+
+    /// Returns the warps that evaluate each assigned instruction.
+    pub(crate) fn rows(&self) -> &BTreeMap<InstructionId, RowRole> {
+        &self.rows
+    }
+
+    /// Returns the entry loads to prefetch into L2, in instruction order.
+    pub(crate) fn prefetches(&self) -> &[InstructionId] {
+        &self.prefetches
+    }
+
+    /// Returns whether the final warp issues the explicit copies of a warp-specialized pipeline.
+    pub(crate) fn copy_warp(&self) -> bool {
+        self.copy_warp
+    }
+
+    /// Returns whether the launch needs a cancellation response and its completion barrier.
+    pub(crate) fn dynamic_grid(&self) -> bool {
+        self.dynamic_grid
+    }
+
+    /// Returns the entry store before which every thread signals the next grid.
+    pub(crate) fn launch_store(&self) -> Option<InstructionId> {
+        self.launch_store
+    }
+
+    /// Returns whether to test the current phase of each explicit tensor memory completion barrier.
+    pub(crate) fn barrier_tests(&self) -> bool {
+        self.barrier_tests
+    }
+
+    /// Returns the registers per thread in warpgroup order.
+    pub(crate) fn register_limits(&self) -> Option<[u16; 2]> {
+        self.register_limits
+    }
+
+    /// Returns whether the kernel can contain user-declared intrinsics.
+    pub(crate) fn native_code(&self) -> bool {
+        self.native_code
+    }
+}
+
+/// Choices for a loop whose five products span both blocks.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CollectiveChoices {
+    /// The only loop in the entry region.
+    instruction: InstructionId,
+
+    /// When the row warps publish the inputs of the updates.
+    publication: RowPublication,
+
+    /// Warp joins, completion barriers and tensor columns.
+    placement: CollectivePlacement,
+
+    /// Whether admission must prove the dependencies between the four roles.
+    verify: bool,
+
+    /// Actions of all four roles, or [`None`] for the library order.
+    order: Option<CollectiveOrder>,
+
+    /// Actions of the matrix issuer, or [`None`] for the library order.
+    matrix_order: Option<MatrixOrder>,
+
+    /// Shared slots of the changing projection inputs in the first iteration, in instruction order.
+    slots: Vec<(InstructionId, PipelineOffset)>,
+
+    /// Order of the two copies in each panel of a projection, in instruction order.
+    copy_orders: Vec<(InstructionId, ProjectionCopyOrder)>,
+}
+
+impl CollectiveChoices {
+    /// Returns when the row warps publish the inputs of the updates.
+    pub(crate) fn publication(&self) -> RowPublication {
+        self.publication
+    }
+
+    /// Returns the warp joins, completion barriers and tensor columns.
+    pub(crate) fn placement(&self) -> CollectivePlacement {
+        self.placement
+    }
+
+    /// Returns whether admission must prove the dependencies between the four roles.
+    pub(crate) fn verify(&self) -> bool {
+        self.verify
+    }
+
+    /// Returns the actions of all four roles, or [`None`] for the library order.
+    pub(crate) fn order(&self) -> Option<&CollectiveOrder> {
+        self.order.as_ref()
+    }
+
+    /// Returns the actions of the matrix issuer, or [`None`] for the library order.
+    pub(crate) fn matrix_order(&self) -> Option<&MatrixOrder> {
+        self.matrix_order.as_ref()
+    }
+
+    /// Returns the shared slots of the changing projection inputs in the first iteration, in instruction order.
+    pub(crate) fn slots(&self) -> &[(InstructionId, PipelineOffset)] {
+        &self.slots
+    }
+
+    /// Returns the order of the two copies in each panel of a projection, in instruction order.
+    pub(crate) fn copy_orders(&self) -> &[(InstructionId, ProjectionCopyOrder)] {
+        &self.copy_orders
+    }
+}
+
+/// A two-block product owns the entry region. Copy rings belong to individual loops in the ordinary walk.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Assignment {
+    /// Lower every instruction as usual, apart from the selected choices.
+    Ordinary(OrdinaryChoices),
+
+    /// Order the products of a chain of single-block loops. The map has one entry for each loop in the entry region,
+    /// keyed by the instruction of that loop.
+    Pipeline(BTreeMap<InstructionId, PipelineOrder>),
+
+    /// Give each block of the cluster whole products of the only entry loop. The first block projects and reduces while
+    /// its peer updates both sums.
+    Independent(IndependentOrder),
+
+    /// Divide every product of the only entry loop between the two blocks of the cluster.
+    Collective(CollectiveChoices),
+}
+
+/// All rings in one uniquely attached body advance together.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CopyLoop {
+    /// Loops from the entry region to the body that contains the loads, ending with the loop that owns the rings.
+    /// Admission requires each of them to be the only use of its body.
+    path: Vec<InstructionId>,
+
+    /// Number of tiles in each ring, and therefore of iterations whose copies can be in flight. It lies in
+    /// `2..=MAXIMUM_COPY_GROUPS` and does not exceed the iteration bound of the loop.
+    stages: NonZeroUsize,
+
+    /// Loaded tile and pinned start of the ring for each selected load, keyed by the instruction of the load. An offset
+    /// of [`None`] leaves the location of that ring to the compiler.
+    loads: BTreeMap<InstructionId, (ValueId, Option<SharedOffset>)>,
+}
+
+/// Describes the blocks per cluster and threads per block of a launch. A [`Target`] has at most two blocks per cluster.
+fn describe_launch((blocks, threads): (u32, u32)) -> String {
+    let blocks = if blocks == 1 { "one block" } else { "two blocks" };
+    format!("{blocks} of {threads} threads")
+}
+
+/// Runs planning or emission on the requested order, preserving the identity of the submitted definition.
+/// Liveness, packing, copy overlap and register reuse all depend on instruction order. They must run after
+/// the permutation. The ordinary and specialized paths borrow the original program without rebuilding it.
+pub(crate) fn ordered<Extension: KernelExtension + Into<GpuOperation>, T>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    target: &Target,
+    options: &Options,
+    run: impl FnOnce(&VerifiedKernel<'_, Extension>, &Options, &GroupOrder) -> Result<T, Error>,
+) -> Option<Result<T, Error>> {
+    let LoopSchedule::Explicit(schedule) = options.loop_schedule() else { return None };
+    let Assignment::Ordinary(choices) = schedule.assignment() else { return None };
+    let groups = choices.groups.as_ref().filter(|groups| !groups.indices().is_sorted())?;
+
+    Some((|| {
+        schedule.validate(kernel, target)?;
+        let definition = groups.apply(kernel)?;
+        let ordered = definition.verify()?;
+        let mut choices = OrdinaryChoices { groups: None, ..choices.clone() };
+
+        // Commit boundaries follow the selected product when the caller reorders a loop body.
+        let positions = groups.positions();
+        for (id, order) in std::mem::take(&mut choices.wgmma) {
+            let position = if id.region() == groups.body() {
+                InstructionId::new(groups.body(), positions[id.index()])
+            } else {
+                id
+            };
+            choices.wgmma.insert(position, order);
+        }
+
+        // Bind roles to their original instructions even when a producer moves to an earlier group.
+        for (id, role) in std::mem::take(&mut choices.rows) {
+            let mut position = id;
+            if id.region() == groups.body() {
+                let index = positions[id.index()];
+                if !role.publishes() && positions.get(id.index() + 1) != Some(&(index + 1)) {
+                    let instruction = kernel.definition().body().instruction(id)?;
+                    return Err(Error::Invalid { message: "product groups cannot split a register strip".into() }
+                        .at_instruction(id, instruction.provenance()));
+                }
+                position = InstructionId::new(groups.body(), index);
+            }
+            choices.rows.insert(position, role);
+        }
+
+        let schedule = Schedule { source: source_hash(&ordered)?, assignment: Arc::new(Assignment::Ordinary(choices)) };
+        let options = options.clone().with_loop_schedule(schedule);
+
+        run(&ordered, &options, groups).map_err(|error| groups.original(error))
+    })())
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{
+        Add, Array, ArrayIrValue, ArrayType, ConstantOperation, Context, DataType, Mul, Reduce, ReferenceRead,
+        ReferenceWrite, Transpose, bf16,
+    };
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration,
+        KernelContextExtension, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
+        KernelSetting, TILE_LOAD_OPERATION_NAME,
+    };
+    use ryft_macros::kernel;
+
+    use crate::kernels::gpu::scheduling::collectives::CollectiveStep;
+    use crate::kernels::gpu::scheduling::collectives::CollectiveStep::{
+        Acquire, Arrive, ClearSums, Copy, Drain, DrainReductions, Exchange, InitializeBarriers, Issue, Join,
+        PackInvariants, PackProjections, PackUpdates, PublishRows, Read, Release, Retire, StageMatrices, StageRows,
+        StoreSum,
+    };
+    use crate::kernels::gpu::scheduling::collectives::CopyWait::{Current, Previous};
+    use crate::kernels::gpu::scheduling::placement::Completion::{
+        Load, Partial, Projected, Ready, Reduced, Staged, Transformed, Updated,
+    };
+    use crate::kernels::gpu::scheduling::placement::{
+        BarrierOffset, Completion, JoinIndex, TensorColumn, TensorView, WarpJoin,
+    };
+    use crate::kernels::gpu::tests::{
+        copy_definition, projection_definition, shared_product_loops, warp_mma_definition, wgmma_accumulate_definition,
+    };
+    use crate::kernels::gpu::{
+        Compiler, ExplicitKernel, GpuOperation, MatrixRef, Mma, mxfp8_quantize, tmem_scaled_matmul,
+    };
+
+    use super::*;
+
+    /// Indexes a loop with two loads, a projection and the update of a running sum.
+    fn projection_work() -> LoopWork {
+        LoopWork::new(&projection_definition::<1, 32, 1>(32, 32).verify().unwrap()).unwrap()
+    }
+
+    /// Indexes a kernel with the instruction positions of [`projection_work`] and wider tiles.
+    fn other_work() -> LoopWork {
+        LoopWork::new(&projection_definition::<1, 32, 1>(32, 64).verify().unwrap()).unwrap()
+    }
+
+    /// Negates three tiles of 64 elements, adds them to a running sum and stores the sum in the entry region.
+    fn sum_definition(length: usize) -> KernelDefinition {
+        /// The negation can run on one warp before all of them update the sum.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[inout(data_type = F32, rank = 1)] output: &mut Array,
+        ) {
+            let tiles = input.tiles([64]).pad(0.0);
+            let outputs = output.tiles([64]);
+            let mut total = zeros::<f32>([64]);
+            for index in 0..3 {
+                total += -tiles.load([index]);
+            }
+            outputs.store([0u32], total);
+        }
+
+        let input = ArrayType::new_static(DataType::F32, [length]);
+        sum::definition(&input, &ArrayType::new_static(DataType::F32, [64])).unwrap()
+    }
+
+    /// Selects the negation in the loop of [`sum_definition`].
+    fn negation(work: &LoopWork) -> WorkRow<'_> {
+        let is_negation = |row: &WorkRow<'_>| {
+            matches!(row.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Neg(_))))
+        };
+        work.entry().only_loop().unwrap().body().rows().find(is_negation).unwrap()
+    }
+
+    /// Places the update that shares its weights with the reduction first for an `ORDER` of zero and second otherwise.
+    fn project<const ORDER: usize, const WIDTH: usize>() -> KernelDefinition {
+        /// Projects two tiles, updates two sums and adds a third contribution to a shared destination.
+        #[kernel(crate = "ryft_kernels")]
+        fn products<const ORDER: usize, const WIDTH: usize>(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = BF16, rank = 2)] first: &Array,
+            #[input(data_type = BF16, rank = 2)] second: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[inout(data_type = F32, rank = 2)] totals: &mut Array,
+            #[output(data_type = BF16, shape = [128, WIDTH])] x: &mut Array,
+            #[output(data_type = BF16, shape = [128, WIDTH])] y: &mut Array,
+        ) {
+            let left_matrix = left.load();
+            let right_matrix = right.load();
+            let first_tiles = first.tiles([128, WIDTH]).pad(0.0);
+            let second_tiles = second.tiles([128, WIDTH]).pad(0.0);
+            let updates = totals.tiles([128, WIDTH]);
+            let end = limit.load();
+            #[specialize]
+            let mut first_sum = if WIDTH == 128 { full::<f32>([128, WIDTH], 3.0) } else { zeros::<f32>([128, WIDTH]) };
+            let mut second_sum = zeros::<f32>([128, WIDTH]);
+            let mut index = 0u32;
+
+            #[bound(8)]
+            while index < end {
+                let row = index;
+                let a = first_tiles.load([row, 0u32]);
+                let b = second_tiles.load([row, 0u32]);
+                #[specialize]
+                if ORDER == 1 {
+                    index += 1u32;
+                }
+
+                let u = left_matrix.dot::<f32>(a.transpose([1, 0]));
+                let v = right_matrix.dot::<f32>(b.transpose([1, 0]));
+                let shared = u * v;
+                let weight = (shared + shared) as bf16;
+                let other = u as bf16;
+
+                #[specialize]
+                if ORDER == 1 {
+                    second_sum += other.dot::<f32>(b);
+                    first_sum += weight.dot::<f32>(a);
+                } else {
+                    first_sum += weight.dot::<f32>(a);
+                    second_sum += other.dot::<f32>(b);
+                }
+
+                let contribution = weight.transpose([1, 0]).dot::<f32>(left_matrix);
+                updates.reduce_sum([row, 0u32], contribution);
+                #[specialize]
+                if ORDER == 0 {
+                    index += 1u32;
+                }
+            }
+
+            x.store(first_sum as bf16);
+            y.store(second_sum as bf16);
+        }
+
+        let matrix = ArrayType::new_static(DataType::BF16, [128, WIDTH]);
+        let tiles = ArrayType::new_static(DataType::BF16, [8 * 128, WIDTH]);
+        let limit = ArrayType::scalar(DataType::U32);
+        let totals = ArrayType::new_static(DataType::F32, [8 * 128, WIDTH]);
+        products::definition::<ORDER, WIDTH>(&matrix, &matrix, &tiles, &tiles, &limit, &totals).unwrap()
+    }
+
+    /// Independent blocks use four warps each. The four collective roles occupy 14 warps in each block.
+    fn dual_target(threads: u32) -> Target {
+        Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(threads)
+            .unwrap()
+            .with_blocks_per_cluster(2)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap()
+    }
+
+    /// Constructs the four roles independently of the matrix warp's instruction sequence. The dense and fully scaled
+    /// fixtures own 128 output columns per block. The mixed fixture owns 64.
+    fn collective_order(step: &WorkLoop<'_>, publication: RowPublication) -> CollectiveOrder {
+        let body = step.body();
+        let encoded = body.projections().any(|product| product.lhs().scale().is_some());
+        let scaled = body.only_reduction().unwrap().product().unwrap().lhs().scale().is_some();
+        let mut steps = if scaled {
+            vec![
+                PackInvariants,
+                InitializeBarriers,
+                ClearSums,
+                Join,
+                Issue,
+                PackProjections,
+                StageRows,
+                Arrive(Transformed),
+            ]
+        } else if encoded {
+            // The row warps pack one projection. The copy warp supplies the other and both updates.
+            vec![
+                StageMatrices,
+                PackInvariants,
+                InitializeBarriers,
+                ClearSums,
+                Join,
+                Copy { complete: Load(0, 1), wait: Previous(Projected(1)) },
+                Copy { complete: Staged(0), wait: Previous(Updated(0)) },
+                Copy { complete: Staged(1), wait: Previous(Updated(1)) },
+                Drain(Updated(0)),
+                Drain(Updated(1)),
+                Issue,
+                PackProjections,
+                StageRows,
+                Arrive(Load(0, 0)),
+            ]
+        } else {
+            // The updates release the two halves of each projection tile independently.
+            vec![
+                StageMatrices,
+                InitializeBarriers,
+                ClearSums,
+                Join,
+                Copy { complete: Load(0, 0), wait: Previous(Partial(0)) },
+                Copy { complete: Load(1, 0), wait: Previous(Updated(0)) },
+                Copy { complete: Load(0, 1), wait: Previous(Partial(1)) },
+                Copy { complete: Load(1, 1), wait: Previous(Updated(1)) },
+                Copy { complete: Staged(1), wait: Current(Projected(0)) },
+                Copy { complete: Staged(0), wait: Current(Projected(1)) },
+                Drain(Partial(0)),
+                Drain(Partial(1)),
+                Drain(Updated(0)),
+                Drain(Updated(1)),
+                Issue,
+                StageRows,
+            ]
+        };
+
+        if publication == RowPublication::Early {
+            steps.extend([Acquire(Projected(0)), PublishRows, Arrive(Transformed)]);
+        }
+        steps.push(Acquire(Projected(1)));
+        if scaled {
+            // The row warps must wait for the matrix warp to finish reading the single set of packed updates.
+            steps.extend([PackUpdates, PublishRows, Arrive(Ready), Acquire(Reduced)]);
+        } else {
+            steps.extend([PublishRows, Exchange, Arrive(Ready)]);
+        }
+
+        // The reduction warps release the tensor columns as soon as the final read completes.
+        steps.extend([Acquire(Reduced), Read(0)]);
+        if encoded && !scaled {
+            steps.extend([Release, CollectiveStep::Reduce(0), CollectiveStep::Reduce(32)]);
+        } else {
+            steps.extend([
+                CollectiveStep::Reduce(0),
+                CollectiveStep::Reduce(32),
+                Read(64),
+                Release,
+                CollectiveStep::Reduce(64),
+                CollectiveStep::Reduce(96),
+            ]);
+        }
+        steps.extend([DrainReductions, Join, StoreSum(0), StoreSum(1), Retire]);
+        CollectiveOrder::new(step, &steps).unwrap()
+    }
+
+    /// Checks both the selected instruction and the exact cause of a rejected choice.
+    #[track_caller]
+    fn assert_invalid_at(result: Result<Schedule, Error>, instruction: InstructionId, expected: &str) {
+        let Err(Error::Instruction { location, source }) = result else { panic!("expected a located error") };
+        assert_eq!(location.instruction(), instruction);
+        let Error::Invalid { message } = *source else { panic!("expected an invalid choice") };
+        assert_eq!(message, expected);
+    }
+
+    /// Checks the exact cause of a rejected choice that names no instruction.
+    #[track_caller]
+    fn assert_invalid(result: Result<Schedule, Error>, expected: &str) {
+        let Err(Error::Invalid { message }) = result else { panic!("expected an invalid choice") };
+        assert_eq!(message, expected);
+    }
+
+    /// Follows the reduction back to the sum that shares its rows. The scaled projection must issue first even when
+    /// the ordinary projection precedes it in the kernel.
+    #[track_caller]
+    fn assert_scaled_matrix_order(definition: &KernelDefinition<GpuOperation>) {
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let first = body.projections().find(|product| product.lhs().scale().is_some()).unwrap();
+        let second = body.projections().find(|product| *product != first).unwrap();
+        let reduction = body.only_reduction().unwrap().product().unwrap();
+        let scaled = reduction.lhs().scale().is_some();
+        let rows = if scaled { reduction.lhs().quantization_source().unwrap() } else { reduction.lhs() };
+        let shared = body.update_using_lhs(rows.transpose_source([1, 0]).unwrap()).unwrap();
+        let other = body.updates().find(|update| *update != shared).unwrap();
+        let (shared, other) = (shared.product(), other.product());
+
+        let order = |early_commit| {
+            MatrixOrder::new(&step, |issuer| {
+                issuer.wait_previous(Completion::Released)?;
+                issuer.wait(if scaled { Completion::Transformed } else { Completion::Load(0, 0) })?;
+                issuer.product(&first, 0)?;
+                issuer.product(&second, 0)?;
+                if scaled {
+                    // The projections share one scale transfer. Both updates and the reduction share another.
+                    issuer.commit(Completion::Projected(1))?;
+                    issuer.wait(Completion::Ready)?;
+                    issuer.product(&shared, 0)?;
+                    issuer.product(&other, 0)?;
+                } else {
+                    // The ordinary projection commits both projections. Each update waits for its own input.
+                    issuer.wait(Completion::Ready)?;
+                    issuer.wait(Completion::Staged(0))?;
+                    issuer.product(&other, 0)?;
+                    issuer.wait(Completion::Staged(1))?;
+                    issuer.product(&shared, 0)?;
+                }
+
+                if early_commit {
+                    issuer.commit(Completion::Reduced)?;
+                    issuer.product(&reduction, 0)
+                } else {
+                    issuer.product(&reduction, 0)?;
+                    issuer.commit(Completion::Reduced)
+                }
+            })
+            .unwrap()
+        };
+
+        let complete = order(false);
+        let plan = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        assert_eq!(complete, MatrixOrder::from_products(&plan, &step, [&first, &second], [&shared, &other]).unwrap());
+
+        let target = dual_target(448);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+        let roles = collective_order(&step, RowPublication::Together);
+        assert_eq!(roles, CollectiveOrder::from_products(&plan, &step, [&first, &second], [&shared, &other]).unwrap());
+        let custom = |order| {
+            let plan = plan.clone().with_collective_order(roles.clone()).unwrap();
+            options.clone().with_loop_schedule(plan.with_matrix_order(order).unwrap())
+        };
+        let automatic = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+        let explicit = Compiler.compile(&kernel, &target, &custom(complete), &schedule).unwrap();
+        assert_eq!(explicit.hash(), automatic.hash());
+
+        // Move the projections and reduction into the groups formerly occupied by the sums. Their scales must
+        // follow the same permutation, including the single encoded projection in a mixed schedule.
+        let placement = CollectivePlacement::new(|pins| {
+            pins.tensor(TensorView::Projection(1), TensorColumn::new(64)?)?;
+            pins.tensor(TensorView::Reduction, TensorColumn::new(128)?)
+        })
+        .unwrap();
+        let moved = Schedule::collective(&step, RowPublication::Together, placement).unwrap();
+        let moved = options.clone().with_loop_schedule(moved);
+        let report = Compiler.report(&kernel, &target, &moved, &schedule);
+        report.require_applied("collective_protocol").unwrap();
+        let KernelSetting::Applied(layout) = &report.settings()["product_placement"] else { panic!() };
+        assert_eq!(
+            layout.split_once(", completion bytes ").unwrap().0,
+            "512 tensor columns, sums at [256, 384], projections at [0, 64], reduction at 128, \
+             row and reduction joins [1, 2]",
+        );
+        let compiled = Compiler.compile(&kernel, &target, &moved, &schedule).unwrap();
+        assert_eq!(compiled.shared_memory_bytes(), automatic.shared_memory_bytes());
+        assert_ne!(compiled.hash(), automatic.hash());
+
+        // All five products are present, but publishing the reduction before issuing it splits the last group.
+        let (instruction, reason) = if scaled {
+            (reduction.instruction(), "requires contiguous products sharing an encoded scale transfer")
+        } else {
+            (step.instruction(), "requires a commit immediately after its product group")
+        };
+        let error = Compiler.admit(&kernel, &target, &custom(order(true)), &schedule).unwrap_err();
+        let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else { panic!() };
+        assert_eq!(location.instruction(), instruction);
+        assert_eq!(requested, format!("cannot apply `Collective` ({reason})"));
+
+        if scaled {
+            let early = Schedule::collective(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+            let early = options.with_loop_schedule(early);
+            let error = Compiler.admit(&kernel, &target, &early, &schedule).unwrap_err();
+            let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
+                panic!()
+            };
+            assert_eq!(location.instruction(), step.instruction());
+            assert_eq!(
+                requested,
+                "cannot apply `Collective` (block-scaled updates require both inputs to be published together)",
+            );
+        }
+    }
+
+    #[test]
+    fn test_schedule_ordinary() {
+        let definition = sum_definition(192);
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let compile = |options: &Options| {
+            let report = Compiler.report(&kernel, &target, options, &schedule);
+            let key = Compiler.code_generation_key(&target, options, &report).unwrap();
+            (key, *Compiler.compile(&kernel, &target, options, &schedule).unwrap().hash())
+        };
+
+        // A schedule without further choices shares its compiled kernel with the named one.
+        let explicit = Options::default().with_loop_schedule(Schedule::ordinary(&work));
+        assert_eq!(compile(&explicit), compile(&Options::default().with_loop_schedule(LoopSchedule::Ordinary)));
+    }
+
+    #[test]
+    fn test_schedule_ordinary_combined_choices() {
+        let definition = sum_definition(192);
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let load = work.entry().only_loop().unwrap().body().load(0).unwrap();
+        let store = work.entry().store(0).unwrap();
+        let row = negation(&work);
+        let stage = |copies: &mut Copies<'_>| copies.stage(&load, 2, None);
+        let assign = |roles: &mut WarpRoles<'_>| roles.assign(0..1, &row);
+        let limits = [32, 64];
+
+        // The order of the choices affects neither the schedule nor the compiled kernel.
+        // SAFETY: The test never launches either schedule.
+        let first = unsafe {
+            Schedule::ordinary(&work)
+                .with_copies(stage)
+                .and_then(|schedule| schedule.with_rows(256, assign))
+                .and_then(Schedule::with_dynamic_grid)
+                .and_then(|schedule| schedule.with_dependent_launch(&store))
+                .and_then(Schedule::with_unverified_native_code)
+                .and_then(|schedule| schedule.with_register_limits(limits))
+        }
+        .unwrap();
+        // SAFETY: As above.
+        let second = unsafe { Schedule::ordinary(&work).with_register_limits(limits) }
+            .and_then(Schedule::with_unverified_native_code)
+            .and_then(|schedule| schedule.with_dependent_launch(&store))
+            .and_then(Schedule::with_dynamic_grid)
+            .and_then(|schedule| schedule.with_rows(256, assign))
+            .and_then(|schedule| schedule.with_copies(stage))
+            .unwrap();
+        assert_eq!(first, second);
+
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(256).unwrap();
+        let options = Options::default().with_loop_schedule(first);
+        let schedule = KernelSchedule::new();
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let setting = |name: &str, id: InstructionId| format!("{name}[{},{}]", id.region().index(), id.index());
+        for name in [
+            "loop_schedule",
+            "dynamic_grid",
+            "launch_dependents",
+            "unverified_register_limits",
+            &setting("row_warps", row.instruction()),
+            &setting("copy_ring", load.instruction()),
+        ] {
+            report.require_applied(name).unwrap();
+        }
+        Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+    }
+
+    #[test]
+    fn test_schedule_ordinary_choices_of_product_schedule() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let load = step.body().load(0).unwrap();
+        let product = step.body().product(0).unwrap();
+        let sum = LoopWork::new(&sum_definition(192).verify().unwrap()).unwrap();
+        let store = sum.entry().store(0).unwrap();
+        let product_schedule =
+            || Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        for (result, choice) in [
+            (product_schedule().with_copies(|_| unreachable!()), "copy rings"),
+            (product_schedule().with_prefetch(&load), "an L2 prefetch"),
+            (product_schedule().with_groups(&step, |_| unreachable!()), "product groups"),
+            (product_schedule().with_rows(128, |_| unreachable!()), "warp roles"),
+            (product_schedule().with_wgmma(&product, |_| unreachable!()), "WGMMA groups"),
+            (product_schedule().with_dynamic_grid(), "a dynamic grid"),
+            (product_schedule().with_dependent_launch(&store), "a dependent launch"),
+            (product_schedule().with_barrier_tests(), "barrier tests"),
+            // SAFETY: The schedule is rejected before it can be launched.
+            (unsafe { product_schedule().with_register_limits([32, 64]) }, "register limits"),
+            (product_schedule().with_unverified_native_code(), "unverified native code"),
+        ] {
+            assert_invalid(result, &format!("a product schedule does not support {choice}"));
+        }
+    }
+
+    #[test]
+    fn test_schedule_pipeline() {
+        let definition = copy_definition(ArrayType::scalar(DataType::F32));
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        assert_invalid(Schedule::pipeline(&work, |_| Ok(())), "a product pipeline requires an entry loop");
+    }
+
+    #[test]
+    fn test_schedule_pipeline_compilation() {
+        /// Shares a tile between a projection and the update. The second projection optionally gates the first.
+        #[kernel(crate = "ryft_kernels")]
+        fn gated<const PROJECTIONS: usize>(
+            #[input(data_type = BF16, rank = 2)] input: &Array,
+            #[input(data_type = BF16, rank = 2)] weights: &Array,
+            #[input(data_type = BF16, rank = 2)] gates: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F32, shape = [128, 64])] output: &mut Array,
+        ) {
+            let matrix = input.load();
+            let tiles = weights.tiles([32, 64]).pad(0.0);
+            let factors = gates.tiles([32, 64]).pad(0.0);
+            let end = limit.load();
+            let mut total = zeros::<f32>([128, 64]);
+            let mut index = 0u32;
+
+            #[bound(5)]
+            while index < end {
+                let tile = tiles.load([index, 0u32]);
+                let values = matrix.dot::<f32>(tile.transpose([1, 0]));
+                #[specialize]
+                let rows = if PROJECTIONS == 2 {
+                    let gate = factors.load([index, 0u32]);
+                    values * matrix.dot::<f32>(gate.transpose([1, 0]))
+                } else {
+                    values
+                };
+                total += (rows as bf16).dot::<f32>(tile);
+                index += 1u32;
+            }
+            output.store(total);
+        }
+
+        let matrix = ArrayType::new_static(DataType::BF16, [128, 64]);
+        let tiles = ArrayType::new_static(DataType::BF16, [160, 64]);
+        let limit = ArrayType::scalar(DataType::U32);
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+
+        // Issue the pending update first. The same schedule handles both counts without selecting products by index.
+        for definition in [
+            gated::definition::<1>(&matrix, &tiles, &tiles, &limit).unwrap(),
+            gated::definition::<2>(&matrix, &tiles, &tiles, &limit).unwrap(),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let work = LoopWork::new(&kernel).unwrap();
+            let body = work.entry().only_loop().unwrap().body();
+            let order = Schedule::pipeline(&work, |pipeline| {
+                for update in body.updates() {
+                    pipeline.update(&update.product())?;
+                }
+                for projection in body.projections() {
+                    pipeline.project(&projection)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let custom = options.clone().with_loop_schedule(order);
+            let automatic = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+            let compiled = Compiler.compile(&kernel, &target, &custom, &schedule).unwrap();
+            assert_eq!(compiled.shared_memory_bytes(), automatic.shared_memory_bytes());
+            assert_ne!(compiled.hash(), automatic.hash());
+        }
+    }
+
+    #[test]
+    fn test_schedule_independent() {
+        for (definition, reordered) in
+            [(project::<0, 128>(), project::<1, 128>()), (project::<0, 256>(), project::<1, 256>())]
+        {
+            let kernel = definition.verify().unwrap();
+            let work = LoopWork::new(&kernel).unwrap();
+            let step = work.entry().only_loop().unwrap();
+            let body = step.body();
+            let reduction = body.only_reduction().unwrap().product().unwrap();
+            let shared = body.update_using_lhs(reduction.lhs().transpose_source([1, 0]).unwrap()).unwrap();
+            let other = body.updates().find(|update| *update != shared).unwrap();
+            let updates = [shared.product(), other.product()];
+            let projections = updates.each_ref().map(|update| {
+                body.projections()
+                    .find(|product| product.rhs().transpose_source([1, 0]).unwrap() == update.rhs())
+                    .unwrap()
+            });
+            let order = IndependentOrder::from_products(&step, projections.each_ref(), updates.each_ref()).unwrap();
+
+            let assemble = |reverse: bool, wait: bool| {
+                IndependentOrder::new(&step, |blocks| {
+                    blocks.stage_invariants()?;
+                    blocks.initialize_sums()?;
+                    blocks.join()?;
+
+                    for (projection, update) in projections.iter().zip(&updates) {
+                        let load = body.loads().find(|load| load.output() == update.rhs()).unwrap();
+                        blocks.stage_projection(&load)?;
+                        blocks.project(projection)?;
+                    }
+                    blocks.write_rows()?;
+                    let copies = if reverse { [&updates[1], &updates[0]] } else { updates.each_ref() };
+                    blocks.stage_updates(copies)?;
+                    blocks.publish()?;
+                    blocks.reduce(&reduction)?;
+                    blocks.update(&updates[0])?;
+                    blocks.update(&updates[1])?;
+                    blocks.release()?;
+
+                    if wait {
+                        blocks.wait_reductions()?;
+                    }
+                    blocks.store_sums()?;
+                    blocks.retire()
+                })
+                .unwrap()
+            };
+            assert_eq!(assemble(false, true), order);
+
+            let target = dual_target(128);
+            let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+            let options = Options::default().with_mma(Mma::Tmem);
+            let automatic = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+            let options = options.with_loop_schedule(Schedule::independent(order));
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied("independent".into()));
+            let required = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(required.hash(), automatic.hash());
+
+            // The peer can stage both inputs in the opposite order and still update the sums in the original order.
+            let reverse = options.clone().with_loop_schedule(Schedule::independent(assemble(true, true)));
+            let reversed = Compiler.report(&kernel, &target, &reverse, &schedule);
+            assert_ne!(
+                Compiler.code_generation_key(&target, &options, &report).unwrap(),
+                Compiler.code_generation_key(&target, &reverse, &reversed).unwrap(),
+            );
+            let changed = Compiler.compile(&kernel, &target, &reverse, &schedule).unwrap();
+            assert_ne!(changed.hash(), automatic.hash());
+            assert_eq!(changed.shared_memory_bytes(), automatic.shared_memory_bytes());
+
+            // The final asynchronous store still owns its source after the last iteration.
+            let missing = options.clone().with_loop_schedule(Schedule::independent(assemble(false, false)));
+            let error = Compiler.admit(&kernel, &target, &missing, &schedule).unwrap_err();
+            let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
+                panic!()
+            };
+            assert_eq!(location.instruction(), reduction.instruction());
+            assert_eq!(
+                requested,
+                "cannot apply `Independent` (wait for reductions and store both sums before retiring the allocations)",
+            );
+
+            // An identical parameter list does not authorize using the original schedule after changing the body.
+            let changed = reordered.verify().unwrap();
+            assert!(matches!(
+                Compiler.admit(&changed, &target, &options, &schedule),
+                Err(KernelCompilationError::Compiler(Error::Invalid { message }))
+                    if message == "the loop schedule belongs to a different kernel or loop configuration",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_schedule_independent_placement() {
+        let definition = project::<0, 128>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let projections = [body.product(0).unwrap(), body.product(1).unwrap()];
+        let updates = [body.update(0).unwrap().product(), body.update(1).unwrap().product()];
+        let reduction = body.only_reduction().unwrap().product().unwrap();
+        let target = dual_target(128);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+
+        // Issue the second update first. Its default destination must move when the later update reserves it.
+        let pinned = |first, second, offsets: &[usize]| {
+            IndependentOrder::new(&step, |blocks| {
+                blocks.initialize_sums()?;
+                blocks.stage_invariants()?;
+                blocks.join()?;
+
+                for (i, &bytes) in offsets.iter().enumerate() {
+                    blocks.stage_at(&body.load(i)?, SharedOffset::new(bytes))?;
+                }
+                blocks.stage_updates([&updates[1], &updates[0]])?;
+                for (i, projection) in projections.iter().enumerate() {
+                    blocks.stage_projection(&body.load(i)?)?;
+                    blocks.project(projection)?;
+                }
+                blocks.write_rows()?;
+                blocks.publish()?;
+                if let Some(column) = second {
+                    blocks.update_at(&updates[1], TensorColumn::new(column)?)?;
+                } else {
+                    blocks.update(&updates[1])?;
+                }
+                blocks.update_at(&updates[0], TensorColumn::new(first)?)?;
+                blocks.reduce(&reduction)?;
+                blocks.release()?;
+
+                blocks.store_sums()?;
+                blocks.wait_reductions()?;
+                blocks.retire()
+            })
+        };
+        let placement = |first, second, offsets: &[usize], expected: &str| {
+            let order = pinned(first, second, offsets).unwrap();
+            let options = options.clone().with_loop_schedule(Schedule::independent(order));
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            let expected_order = "128 threads per block, 128 channels, initialize sums, stage invariants, join, \
+                                  stage S, R, project U, V, publish rows, update Q, P, reduce D, release rows, \
+                                  store sums, wait for reductions, retire";
+            assert_eq!(report.settings()["product_order"], KernelSetting::Applied(expected_order.into()));
+            let KernelSetting::Applied(layout) = &report.settings()["product_placement"] else { panic!() };
+            assert!(layout.contains(expected), "{layout}");
+            let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+            let compiled = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+            (key, *compiled.hash())
+        };
+        let original = placement(0, None, &[], "peer sums at [0, 128]");
+        let swapped = placement(128, None, &[], "peer sums at [128, 0]");
+        let both = placement(128, Some(0), &[], "peer sums at [128, 0]");
+        let upper = placement(384, Some(256), &[], "peer sums at [384, 256]");
+        assert_ne!(original.0, swapped.0);
+        assert_ne!(original.1, swapped.1);
+        assert_eq!(swapped, both);
+        assert_ne!(both.0, upper.0);
+        assert_ne!(both.1, upper.1);
+
+        // Moving one input moves the other. The same products must now consume different shared addresses.
+        let same = placement(0, None, &[65536], "peer inputs at bytes [65536, 131072]");
+        let moved = placement(0, None, &[131072], "peer inputs at bytes [131072, 65536]");
+        let paired = placement(0, None, &[131072, 65536], "peer inputs at bytes [131072, 65536]");
+        assert_eq!(paired, moved);
+        assert_eq!(same, original);
+        assert_ne!(moved.0, original.0);
+        assert_ne!(moved.1, original.1);
+
+        for (first, second, expected) in [
+            (64, None, "the 128-column sum cannot start at tensor column 64"),
+            (128, Some(128), "both sums occupy tensor columns 128..256"),
+        ] {
+            let Err(Error::Instruction { location, source }) = pinned(first, second, &[]) else { panic!() };
+            assert_eq!(location.instruction(), updates[0].instruction());
+            assert!(matches!(*source, Error::Invalid { message } if message == expected));
+        }
+    }
+
+    #[test]
+    fn test_schedule_collective() {
+        let work = LoopWork::new(&shared_product_loops().verify().unwrap()).unwrap();
+        let step = work.entry().loop_at(1).unwrap();
+        assert_invalid_at(
+            Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()),
+            step.instruction(),
+            "a two-block product schedule requires a single entry loop",
+        );
+    }
+
+    #[test]
+    fn test_schedule_collective_compilation() {
+        let definition = project::<0, 256>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let target = dual_target(448);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+        let automatic = Compiler.report(&kernel, &target, &options, &schedule);
+
+        let key = Compiler.code_generation_key(&target, &options, &automatic).unwrap();
+
+        // Both blocks reuse their buffers every other step, even without a kernel-wide stage count.
+        for request in [KernelSchedule::new(), KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN)] {
+            let report = Compiler.report(&kernel, &target, &options, &request);
+            assert_eq!(report.effective_schedule().pipeline_stages(), schedule.pipeline_stages());
+            let effective = Compiler.code_generation_key(&target, &options, &report).unwrap();
+            assert_eq!(automatic.tuning_key(key.clone()).unwrap(), report.tuning_key(effective).unwrap());
+        }
+
+        let early = Schedule::collective(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+        let early = options.clone().with_loop_schedule(early);
+        let report = Compiler.report(&kernel, &target, &early, &schedule);
+        report.require_applied("collective_protocol").unwrap();
+        assert_eq!(automatic, report);
+        assert_eq!(Compiler.code_generation_key(&target, &early, &report).unwrap(), key);
+
+        // Pinning default locations constrains admission but leaves the same trial for the tuner.
+        let placement = CollectivePlacement::new(|pins| {
+            pins.join(WarpJoin::Rows, JoinIndex::new(1)?)?;
+            pins.barrier(Completion::Load(0, 0), BarrierOffset::new(0)?)?;
+            pins.tensor(TensorView::Projection(0), TensorColumn::new(256)?)
+        })
+        .unwrap();
+        let pinned = Schedule::collective(&step, RowPublication::Early, placement).unwrap();
+        let pinned = options.clone().with_loop_schedule(pinned);
+        assert_ne!(
+            Compiler.configuration_key(&target, &early, &schedule).unwrap(),
+            Compiler.configuration_key(&target, &pinned, &schedule).unwrap(),
+        );
+        let report = Compiler.report(&kernel, &target, &pinned, &schedule);
+        let pinned_key = Compiler.code_generation_key(&target, &pinned, &report).unwrap();
+        assert_eq!(automatic.tuning_key(key.clone()).unwrap(), report.tuning_key(pinned_key).unwrap());
+
+        // Waiting for both projections is legal. It leaves the same products and buffers but changes the issue order.
+        let together = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let together = options.clone().with_loop_schedule(together);
+        let report = Compiler.report(&kernel, &target, &together, &schedule);
+        report.require_applied("collective_protocol").unwrap();
+        assert_ne!(Compiler.code_generation_key(&target, &together, &report).unwrap(), key);
+        let first = Compiler.compile(&kernel, &target, &early, &schedule).unwrap();
+        let second = Compiler.compile(&kernel, &target, &together, &schedule).unwrap();
+        assert_eq!(first.shared_memory_bytes(), second.shared_memory_bytes());
+        assert_ne!(first.hash(), second.hash());
+
+        // Exchange the two issuing warps without moving any of the storage.
+        let placement = CollectivePlacement::new(|pins| pins.matrix_warp(12)).unwrap();
+        let plan = Schedule::collective(&step, RowPublication::Early, placement).unwrap();
+        let swapped = options.clone().with_loop_schedule(plan);
+        let report = Compiler.report(&kernel, &target, &swapped, &schedule);
+        let KernelSetting::Applied(layout) = &report.settings()["product_placement"] else { panic!() };
+        assert_eq!(layout.rsplit_once("], ").unwrap().1, "matrix warp 12, copy warp 13");
+        assert_ne!(Compiler.code_generation_key(&target, &swapped, &report).unwrap(), key);
+        let compiled = Compiler.compile(&kernel, &target, &swapped, &schedule).unwrap();
+        assert_eq!(first.shared_memory_bytes(), compiled.shared_memory_bytes());
+        assert_ne!(first.hash(), compiled.hash());
+
+        // Pinning one completion displaces another. Every block must now use the same permutation of addresses.
+        let placement = CollectivePlacement::new(|pins| {
+            pins.join(WarpJoin::Rows, JoinIndex::new(5)?)?;
+            pins.barrier(Completion::Reduced, BarrierOffset::new(0)?)
+        })
+        .unwrap();
+        let plan = Schedule::collective(&step, RowPublication::Early, placement).unwrap();
+        let moved = options.with_loop_schedule(plan);
+        let report = Compiler.report(&kernel, &target, &moved, &schedule);
+        let KernelSetting::Applied(layout) = &report.settings()["product_placement"] else { panic!() };
+        assert_eq!(
+            layout.split_once(", completion bytes ").unwrap().0,
+            "512 tensor columns, sums at [0, 128], projections at [256, 320], reduction at 384, \
+             row and reduction joins [5, 2]",
+        );
+        assert_ne!(Compiler.code_generation_key(&target, &moved, &report).unwrap(), key);
+        let third = Compiler.compile(&kernel, &target, &moved, &schedule).unwrap();
+        assert_eq!(first.shared_memory_bytes(), third.shared_memory_bytes());
+        assert_ne!(first.hash(), third.hash());
+    }
+
+    #[test]
+    fn test_schedule_launch() {
+        let definition = copy_definition(ArrayType::new_static(DataType::F32, [64]));
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(64).unwrap();
+        let cluster = target.clone().with_blocks_per_cluster(2).unwrap();
+        let role = || vec![(0..1, 0..1)];
+        assert_invalid(
+            Schedule::launch(&work, &cluster, role(), false),
+            "warp assignments require one block per cluster",
+        );
+
+        // A launch without warp roles does not count as an assignment, so an extension can still add them.
+        let launch = Schedule::launch(&work, &target, vec![], false).unwrap();
+        assert_invalid(launch.clone().with_rows(64, |_| Ok(())), "a row schedule requires at least one instruction");
+        assert_invalid(
+            launch.with_rows(128, |_| unreachable!()),
+            "warp roles for one block of 128 threads cannot run on one block of 64 threads",
+        );
+        let launch = Schedule::launch(&work, &cluster, vec![], false).unwrap();
+        assert_invalid(
+            launch.with_rows(64, |_| unreachable!()),
+            "warp roles for one block of 64 threads cannot run on two blocks of 64 threads",
+        );
+
+        let assigned = Schedule::launch(&work, &target, role(), false).unwrap();
+        assert_invalid(assigned.with_rows(64, |_| unreachable!()), "the schedule already assigns row warps");
+    }
+
+    #[test]
+    fn test_schedule_launch_empty_role() {
+        // A constant has no participants of its own because every thread can materialize the value.
+        let array = ArrayType::new_static(DataType::I32, [2]);
+        let parameter = KernelParameter::whole_array(array, KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let constant = ArrayOperation::Constant(ConstantOperation::new(Array::vector(vec![1i32, 2])?));
+            let operation = KernelOperation::Portable(ArrayIrOperation::Array(constant));
+            let bias = references[0].context().bind(operation, vec![], &[])?;
+            references[0].write(&references[0].read()?.add(&bias[0])?)
+        })
+        .unwrap();
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        assert_invalid_at(
+            Schedule::launch(&work, &Target::new(10, 0).unwrap(), vec![(0..1, 0..1)], false),
+            InstructionId::new(work.entry().id(), 0),
+            "a warp role requires a computation, reference access, copy or wait",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_copies() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let first = step.body().load(0).unwrap();
+        let second = step.body().load(1).unwrap();
+        let offset = SharedOffset::new(4096);
+
+        // The order of the builder calls does not affect the identity or placement of the loads.
+        let schedule = Schedule::ordinary(&work)
+            .with_copies(|copies| {
+                copies.stage(&second, 2, Some(offset))?;
+                copies.stage(&first, 2, None)
+            })
+            .unwrap();
+        let requested = LoopSchedule::from(schedule.clone());
+        assert_eq!(requested.copy_stages(step.instruction()), NonZeroUsize::new(2));
+        assert_eq!(
+            requested.ordinary_choices().unwrap().loads().collect::<Vec<_>>(),
+            [
+                (first.instruction(), first.output().id(), None),
+                (second.instruction(), second.output().id(), Some(offset)),
+            ],
+        );
+
+        assert_invalid(schedule.with_copies(|_| unreachable!()), "the schedule already selects copy rings");
+        assert_invalid(
+            Schedule::ordinary(&work).with_copies(|_| Ok(())),
+            "a copy schedule requires at least one tile load",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_prefetch() {
+        /// Sums two tiles from the same input window.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[output(data_type = F32, shape = [4])] output: &mut Array,
+        ) {
+            let tiles = input.tiles([4]).pad(0.0);
+            output.store(tiles.load([0u32]) + tiles.load([1u32]));
+        }
+
+        let definition = sum::definition(&ArrayType::new_static(DataType::F32, [8])).unwrap();
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let first = work.entry().load(0).unwrap();
+        let second = work.entry().load(1).unwrap();
+        let plan = Schedule::ordinary(&work).with_prefetch(&second).unwrap().with_prefetch(&first).unwrap();
+        let requested = LoopSchedule::from(plan.clone());
+        assert_eq!(requested.ordinary_choices().unwrap().prefetches, [first.instruction(), second.instruction()]);
+        assert_eq!(plan, Schedule::ordinary(&work).with_prefetch(&first).unwrap().with_prefetch(&second).unwrap());
+        assert_invalid_at(
+            plan.clone().with_prefetch(&second),
+            second.instruction(),
+            "the tile load already has an L2 prefetch",
+        );
+
+        // The same instruction position in a kernel with a different parameter window cannot select this tile.
+        let other = sum::definition(&ArrayType::new_static(DataType::F32, [12])).unwrap();
+        let other = LoopWork::new(&other.verify().unwrap()).unwrap();
+        let foreign = other.entry().load(0).unwrap();
+        assert_invalid_at(
+            plan.with_prefetch(&foreign),
+            first.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+
+        let nested = projection_work();
+        let load = nested.entry().only_loop().unwrap().body().load(0).unwrap();
+        assert_invalid_at(
+            Schedule::ordinary(&nested).with_prefetch(&load),
+            load.instruction(),
+            "an L2 prefetch requires a load in the entry region",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_groups() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let plan = Schedule::ordinary(&work)
+            .with_groups(&step, |groups| {
+                for product in step.body().products() {
+                    groups.issue(&[&product])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_invalid_at(
+            plan.with_groups(&step, |_| unreachable!()),
+            step.instruction(),
+            "the schedule already specifies a product order",
+        );
+
+        let other = other_work();
+        let foreign = other.entry().only_loop().unwrap();
+        assert_invalid_at(
+            Schedule::ordinary(&work).with_groups(&foreign, |_| unreachable!()),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_groups_compilation() {
+        /// Feeds a third product from two projections and publishes both projections in program order.
+        #[kernel(crate = "ryft_kernels")]
+        fn projections(
+            #[input(data_type = BF16, rank = 2)] input: &Array,
+            #[input(data_type = BF16, rank = 2)] weights: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[inout(data_type = F32, rank = 2)] first: &mut Array,
+            #[inout(data_type = F32, rank = 2)] second: &mut Array,
+            #[output(data_type = F32, shape = [16, 16])] output: &mut Array,
+        ) {
+            let matrix = input.load();
+            let tiles = weights.tiles([16, 16]).pad(0.0);
+            let x = first.tiles([16, 16]);
+            let y = second.tiles([16, 16]);
+            let end = limit.load();
+            let mut total = zeros::<f32>([16, 16]);
+            let mut index = 0u32;
+
+            #[bound(5)]
+            while index < end {
+                let tile = tiles.load([index, 0u32]);
+                let u = matrix.dot::<f32>(tile.transpose([1, 0]));
+                let v = tile.dot::<f32>(matrix);
+                let rows = (u * v) as bf16;
+                total += rows.dot::<f32>(tile);
+                x.reduce_sum([index, 0u32], u);
+                y.reduce_sum([index, 0u32], v);
+                index += 1u32;
+            }
+            output.store(total);
+        }
+
+        let input = ArrayType::new_static(DataType::BF16, [16, 16]);
+        let tiles = ArrayType::new_static(DataType::BF16, [80, 16]);
+        let limit = ArrayType::scalar(DataType::U32);
+        let output = ArrayType::new_static(DataType::F32, [80, 16]);
+        let definition = projections::definition(&input, &tiles, &limit, &output, &output).unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let update = body.update(0).unwrap().product();
+        let group = |stores: &[usize]| {
+            let copies = Schedule::ordinary(&work).with_copies(|copies| copies.stage(&body.load(0)?, 2, None))?;
+            copies.with_groups(&step, |groups| {
+                groups.issue(&[&body.product(1)?, &body.product(0)?])?;
+                groups.issue(&[&update])?;
+                for &index in stores {
+                    groups.store(&body.store(index)?)?;
+                }
+                Ok(())
+            })
+        };
+        for (stores, expected) in [
+            (&[0][..], "missing tile store in the requested groups"),
+            (&[0, 0], "the product or store was already scheduled"),
+            (&[1, 0], "the requested order crosses a reference access or nested region"),
+        ] {
+            let Error::Instruction { source, .. } = group(stores).unwrap_err() else { panic!() };
+            assert!(matches!(*source, Error::Invalid { message } if message == expected));
+        }
+
+        let rows = body.rows_feeding(update.lhs()).unwrap();
+        let transpose = body.rows_feeding(body.product(0).unwrap().rhs()).unwrap();
+        let plan = group(&[0, 1])
+            .unwrap()
+            .with_rows(128, |roles| {
+                roles.assign(2..3, &transpose[0])?;
+                roles.assign_strip(0..2, 4, &rows)
+            })
+            .unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let schedule = KernelSchedule::new();
+        let options = Options::default().with_loop_schedule(plan);
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        report.require_applied(&format!("loop_order[{}]", body.id().index())).unwrap();
+
+        // The transpose moved with its consumer. The report still refers to the submitted instruction.
+        let row = transpose[0].instruction();
+        report.require_applied(&format!("row_warps[{},{}]", row.region().index(), row.index())).unwrap();
+        let products = body.products().map(|product| product.instruction()).collect::<Vec<_>>();
+        for (index, (id, _)) in definition.body().entry_region_ref().instructions_in_closure().enumerate() {
+            if id == row {
+                assert!(!report.settings().contains_key(&format!("precision[{index}]")));
+            } else if products.contains(&id) {
+                report.require_applied(&format!("precision[{index}]")).unwrap();
+                assert_eq!(
+                    report.settings()[&format!("instruction[{index}]")],
+                    KernelSetting::Applied("scalar dot".into())
+                );
+            }
+        }
+
+        let explicit = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+        let original = Compiler.compile(&kernel, &target, &Options::default(), &schedule).unwrap();
+        assert_ne!(explicit.hash(), original.hash());
+    }
+
+    #[test]
+    fn test_schedule_with_rows() {
+        let definition = sum_definition(192);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let schedule = Schedule::ordinary(&work);
+        for threads in [0, 48, 1056] {
+            assert_invalid(
+                schedule.clone().with_rows(threads, |_| unreachable!()),
+                "a row schedule requires one to 32 whole warps",
+            );
+        }
+        assert_invalid(schedule.clone().with_rows(64, |_| Ok(())), "a row schedule requires at least one instruction");
+
+        let assigned = schedule.with_rows(64, |roles| roles.assign(0..1, &negation(&work))).unwrap();
+        assert_invalid(assigned.with_rows(64, |_| unreachable!()), "the schedule already assigns row warps");
+    }
+
+    #[test]
+    fn test_schedule_with_wgmma() {
+        let definition = wgmma_accumulate_definition(64, [DataType::BF16; 2]);
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let product = work.entry().product(0).unwrap();
+        let separate = Schedule::ordinary(&work)
+            .with_wgmma(&product, |groups| {
+                for _ in 0..2 {
+                    groups.issue()?;
+                    groups.commit()?;
+                }
+                groups.wait(1)?;
+                groups.wait(0)
+            })
+            .unwrap();
+        let id = product.instruction();
+        assert_invalid_at(
+            separate.clone().with_wgmma(&product, |_| unreachable!()),
+            id,
+            "the warpgroup product already has a commit order",
+        );
+
+        let other = LoopWork::new(&warp_mma_definition().verify().unwrap()).unwrap();
+        let warp = other.entry().product(0).unwrap();
+        assert_invalid_at(
+            separate.clone().with_wgmma(&warp, |_| unreachable!()),
+            warp.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+        assert_invalid_at(
+            Schedule::ordinary(&other).with_wgmma(&warp, |_| unreachable!()),
+            warp.instruction(),
+            "WGMMA groups require an explicit warpgroup product",
+        );
+
+        // A pipeline of two groups issues and awaits the same groups, so both requests share one compiled kernel. The
+        // order still matters for the default depth, which drains every group before the next issue.
+        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let setting = format!("wgmma_order[{},{}]", id.region().index(), id.index());
+        let compile = |choice: LoopSchedule, stages| {
+            let options = Options::default().with_loop_schedule(choice);
+            let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+            let key = report.tuning_key(key).unwrap();
+            let hash = *Compiler.compile(&kernel, &target, &options, &schedule).unwrap().hash();
+            ((key, hash), report.settings().contains_key(&setting))
+        };
+        let (automatic, _) = compile(LoopSchedule::Ordinary, 2);
+        assert_eq!(compile(separate.clone().into(), 2), (automatic, false));
+        let (automatic, _) = compile(LoopSchedule::Ordinary, 1);
+        let (explicit, reported) = compile(separate.into(), 1);
+        assert_ne!(explicit.1, automatic.1);
+        assert!(reported);
+    }
+
+    #[test]
+    fn test_schedule_with_wgmma_of_traced_kernel() {
+        let left = Array::matrix(64, 144, vec![bf16::from_f32(1.0); 64 * 144]).unwrap();
+        let right = Array::matrix(144, 8, vec![bf16::from_f32(0.5); 144 * 8]).unwrap();
+        let output = ArrayType::new_static(DataType::F32, [64, 8]);
+        let parameters = vec![
+            KernelParameter::whole_array(left.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(right.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap(),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let (definition, choice) = ExplicitKernel::trace(call, &target, |_, references, _| {
+            let left = MatrixRef::new(&references[0])?;
+            let right = MatrixRef::new(&references[1])?;
+            references[2].write(&left.wgmma(&right, None)?)
+        })
+        .unwrap();
+
+        // Nine instructions would need an intermediate wait to commit each separately. Commit three at
+        // a time and keep the second group in flight while issuing the third.
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let product = work.entry().product(0).unwrap();
+        let order = |sizes: [usize; 3]| {
+            choice
+                .clone()
+                .with_wgmma(&product, |groups| {
+                    for (index, size) in sizes.into_iter().enumerate() {
+                        for _ in 0..size {
+                            groups.issue()?;
+                        }
+                        groups.commit()?;
+                        if index == 1 {
+                            groups.wait(1)?;
+                        }
+                    }
+                    groups.wait(0)
+                })
+                .unwrap()
+        };
+        let options = Options::default().with_loop_schedule(order([3, 3, 3]));
+        let schedule = KernelSchedule::new();
+        let outputs = Compiler.interpret(&kernel, &target, &options, &schedule, vec![left, right], 1).unwrap();
+        assert_eq!(outputs, vec![Array::matrix(64, 8, vec![72.0f32; 64 * 8]).unwrap()]);
+
+        // The number of commits alone cannot identify the code. Changing just the first boundary moves
+        // the commit before the third issue.
+        let compile = |options: &Options| {
+            let report = Compiler.report(&kernel, &target, options, &schedule);
+            let key = Compiler.code_generation_key(&target, options, &report).unwrap();
+            let compiled = Compiler.compile(&kernel, &target, options, &schedule).unwrap();
+            (key, compiled)
+        };
+        let (key, compiled) = compile(&options);
+        let (other_key, other) = compile(&Options::default().with_loop_schedule(order([2, 4, 3])));
+        assert_ne!(key, other_key);
+        assert_ne!(compiled.module(), other.module());
+
+        let result = choice.with_wgmma(&product, |groups| {
+            for _ in 0..9 {
+                groups.issue()?;
+                groups.commit()?;
+            }
+            groups.wait(0)
+        });
+        assert_invalid_at(result, product.instruction(), "WGMMA cannot have more than eight outstanding groups");
+    }
+
+    #[test]
+    fn test_schedule_with_dynamic_grid() {
+        let work = projection_work();
+        let once = Schedule::ordinary(&work).with_dynamic_grid().unwrap();
+        assert_ne!(once, Schedule::ordinary(&work));
+        assert_eq!(once.clone().with_dynamic_grid().unwrap(), once);
+    }
+
+    #[test]
+    fn test_schedule_with_dependent_launch() {
+        let work = LoopWork::new(&sum_definition(192).verify().unwrap()).unwrap();
+        let store = work.entry().store(0).unwrap();
+        let plan = Schedule::ordinary(&work).with_dependent_launch(&store).unwrap();
+        assert_invalid_at(
+            plan.with_dependent_launch(&store),
+            store.instruction(),
+            "the schedule already launches dependents",
+        );
+
+        let other = LoopWork::new(&sum_definition(256).verify().unwrap()).unwrap();
+        let foreign = other.entry().store(0).unwrap();
+        assert_invalid_at(
+            Schedule::ordinary(&work).with_dependent_launch(&foreign),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_dependent_launch_in_loop() {
+        /// Stores one tile in each iteration.
+        #[kernel(crate = "ryft_kernels")]
+        fn copy(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[inout(data_type = F32, rank = 1)] output: &mut Array,
+        ) {
+            let tiles = input.tiles([4]).pad(0.0);
+            let outputs = output.tiles([4]);
+            for index in 0..2 {
+                outputs.reduce_sum([index], tiles.load([index]));
+            }
+        }
+
+        let array = ArrayType::new_static(DataType::F32, [8]);
+        let definition = copy::definition(&array, &array).unwrap();
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let store = work.entry().only_loop().unwrap().body().store(0).unwrap();
+        assert_invalid_at(
+            Schedule::ordinary(&work).with_dependent_launch(&store),
+            store.instruction(),
+            "a dependent launch requires an entry tile store",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_barrier_tests() {
+        let definition = copy_definition(ArrayType::scalar(DataType::F32));
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let options = Options::default().with_loop_schedule(Schedule::ordinary(&work).with_barrier_tests().unwrap());
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &KernelSchedule::new()),
+            Err(KernelCompilationError::Compiler(Error::Invalid { message }))
+                if message == "a barrier test requires an explicit tensor memory wait in a non-empty grid",
+        ));
+    }
+
+    #[test]
+    fn test_schedule_with_register_limits() {
+        let definition = copy_definition(ArrayType::scalar(DataType::F32));
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        for limits in [[16, 64], [32, u16::MAX], [40, 41], [128, 128], [40, 64]] {
+            // SAFETY: No schedule with these invalid limits is launched.
+            let result = unsafe { Schedule::ordinary(&work).with_register_limits(limits) };
+            assert_invalid(
+                result,
+                &format!(
+                    "register limits must differ, be multiples of 8 in 24..=256 and average a multiple of 8, \
+                     got {limits:?}",
+                ),
+            );
+        }
+
+        // SAFETY: The test never launches the kernel. A launch would require 128 registers per thread at entry.
+        let choice = unsafe { Schedule::ordinary(&work).with_register_limits([24, 232]) }.unwrap();
+        // SAFETY: As above.
+        let repeated = unsafe { choice.clone().with_register_limits([24, 232]) };
+        assert_invalid(repeated, "the schedule already limits registers");
+
+        let options = Options::default().with_loop_schedule(choice);
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(256).unwrap();
+        let inputs = vec![Array::scalar(1.0f32).unwrap()];
+        assert!(matches!(
+            Compiler.interpret(&kernel, &target, &options, &KernelSchedule::new(), inputs, 1),
+            Err(KernelCompilationError::Compiler(Error::Invalid { message }))
+                if message == "cannot interpret an unverified GPU schedule",
+        ));
+
+        for (unsupported, expected) in [
+            (
+                target.clone().with_threads_per_block(192).unwrap(),
+                "register limits require a non-empty grid with one block of 256 threads per cluster",
+            ),
+            (
+                target.with_ptx_version(7, 8),
+                "register limits require an architecture supporting `setmaxnreg` and PTX 8.0 or later",
+            ),
+        ] {
+            assert!(matches!(
+                Compiler.admit(&kernel, &unsupported, &options, &KernelSchedule::new()),
+                Err(KernelCompilationError::Compiler(Error::Invalid { message })) if message == expected,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_schedule_with_collective_order() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let order = CollectiveOrder::new(&step, &[CollectiveStep::Join]).unwrap();
+        let collective =
+            || Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        assert_invalid(
+            collective().with_collective_order(order.clone()).unwrap().with_collective_order(order.clone()),
+            "the schedule already has a collective order",
+        );
+        assert_invalid(
+            Schedule::ordinary(&work).with_collective_order(order),
+            "a collective order requires a collective schedule",
+        );
+
+        let other = other_work();
+        let foreign = CollectiveOrder::new(&other.entry().only_loop().unwrap(), &[CollectiveStep::Join]).unwrap();
+        assert_invalid(collective().with_collective_order(foreign), "the collective order belongs to a different loop");
+    }
+
+    #[test]
+    fn test_schedule_with_matrix_order() {
+        let work = projection_work();
+        let other = other_work();
+        let step = work.entry().only_loop().unwrap();
+        let order = |step: &WorkLoop<'_>| {
+            MatrixOrder::new(step, |issuer| step.body().products().try_for_each(|product| issuer.product(&product, 0)))
+                .unwrap()
+        };
+        let collective =
+            || Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        assert_invalid(
+            collective().with_matrix_order(order(&step)).unwrap().with_matrix_order(order(&step)),
+            "the schedule already has a matrix order",
+        );
+        assert_invalid(
+            collective().with_matrix_order(order(&other.entry().only_loop().unwrap())),
+            "the matrix order belongs to a different loop",
+        );
+        assert_invalid(
+            Schedule::ordinary(&work).with_matrix_order(order(&step)),
+            "a matrix order requires a collective schedule",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_matrix_order_compilation() {
+        let definition = project::<0, 256>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+
+        // The left input of the first update also supplies the reduction. The other update can start once the rows
+        // derived from the first projection are ready. Delay the next projection independently of row publication.
+        let order = |advance: bool, release: bool| {
+            MatrixOrder::new(&step, |issuer| {
+                let first = body.product(0)?;
+                let second = body.product(1)?;
+                let reduction = body.only_reduction()?.product()?;
+                let shared = body.update_using_lhs(reduction.lhs().transpose_source([1, 0])?)?;
+                let other = body.updates().find(|update| *update != shared).unwrap();
+                if !advance {
+                    issuer.product(&first, 0)?;
+                }
+                issuer.product(&second, 0)?;
+                issuer.wait(Completion::Staged(0))?;
+                issuer.wait(Completion::Transformed)?;
+                issuer.product(&other.product(), 0)?;
+                if advance {
+                    issuer.advance(&first)?;
+                }
+                issuer.wait(Completion::Staged(1))?;
+                issuer.wait(Completion::Ready)?;
+                issuer.product(&shared.product(), 0)?;
+                if release {
+                    issuer.wait_previous(Completion::Released)?;
+                }
+                issuer.product(&reduction, 0)?;
+                issuer.commit(Completion::Reduced)
+            })
+            .unwrap()
+        };
+        let target = dual_target(448);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+        let plan = Schedule::collective(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+        let roles = collective_order(&step, RowPublication::Early);
+        assert_eq!(
+            roles,
+            CollectiveOrder::from_products(
+                &plan,
+                &step,
+                [&body.product(0).unwrap(), &body.product(1).unwrap()],
+                [&body.update(0).unwrap().product(), &body.update(1).unwrap().product()],
+            )
+            .unwrap(),
+        );
+        let custom = |order| {
+            let plan = plan.clone().with_collective_order(roles.clone()).unwrap();
+            options.clone().with_loop_schedule(plan.with_matrix_order(order).unwrap())
+        };
+        let automatic = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+        let grouped = MatrixOrder::from_products(
+            &plan,
+            &step,
+            [&body.product(0).unwrap(), &body.product(1).unwrap()],
+            [&body.update(0).unwrap().product(), &body.update(1).unwrap().product()],
+        )
+        .unwrap();
+        assert_eq!(grouped, order(true, true));
+        let advanced = Compiler.compile(&kernel, &target, &custom(grouped), &schedule).unwrap();
+        let delayed = Compiler.compile(&kernel, &target, &custom(order(false, true)), &schedule).unwrap();
+        assert_eq!(advanced.hash(), automatic.hash());
+        assert_ne!(delayed.hash(), automatic.hash());
+        assert_eq!(delayed.shared_memory_bytes(), automatic.shared_memory_bytes());
+
+        let incomplete = custom(order(true, false));
+        let error = Compiler.admit(&kernel, &target, &incomplete, &schedule).unwrap_err();
+        let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else { panic!() };
+        assert_eq!(location.instruction(), step.instruction());
+        assert_eq!(requested, "cannot apply `Collective` (the matrix order omits a required panel, wait or commit)");
+    }
+
+    #[test]
+    fn test_schedule_with_matrix_order_mxfp8() {
+        /// Both sums read the same tile. The second sum uses the same rows as the reduction before transposition.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn products(
+            #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] right: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] factors: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] rows: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] scales: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] fixed: &Array,
+            #[input(data_type = F8E8M0FNU, rank = 2)] blocks: &Array,
+            #[inout(data_type = F32, rank = 2)] totals: &mut Array,
+            #[output(data_type = BF16, shape = [128, 256])] x: &mut Array,
+            #[output(data_type = BF16, shape = [128, 256])] y: &mut Array,
+        ) {
+            let a = left.load();
+            let b = right.load();
+            let scale = factors.load();
+            let values = rows.tiles([128, 256]).pad(0);
+            let groups = scales.tiles([128, 8]).pad(1);
+            let weights = fixed.tiles([256, 128]).pad(0);
+            let weight_scales = blocks.tiles([256, 4]).pad(1);
+            let source = fixed.load();
+            let source_scales = blocks.load();
+            let updates = totals.tiles([128, 256]);
+            let mut first = zeros::<f32>([128, 256]);
+            let mut second = zeros::<f32>([128, 256]);
+            let mut index = 0u32;
+
+            #[bound(2)]
+            while index < 2u32 {
+                let tile = values.load([index, 0u32]).transpose([1, 0]);
+                let row_scales = groups.load([index, 0u32]);
+                let p = tmem_scaled_matmul(a, tile, scale, row_scales);
+                let q = tmem_scaled_matmul(b, tile, scale, row_scales);
+                let (shared, shared_scales) = mxfp8_quantize(p);
+                let (other, other_scales) = mxfp8_quantize(q);
+                let (transposed, columns) = mxfp8_quantize(p.transpose([1, 0]));
+                let matrix = weights.load([0u32, 0u32]).transpose([1, 0]);
+                let matrix_scales = weight_scales.load([0u32, 0u32]);
+
+                first += tmem_scaled_matmul(other, matrix, other_scales, matrix_scales);
+                second += tmem_scaled_matmul(shared, matrix, shared_scales, matrix_scales);
+                let contribution = tmem_scaled_matmul(transposed, source.transpose([1, 0]), columns, source_scales);
+                updates.reduce_sum([index, 0u32], contribution);
+                index += 1u32;
+            }
+
+            x.store(first as bf16);
+            y.store(second as bf16);
+        }
+
+        let matrix = ArrayType::new_static(DataType::F8E4M3FN, [128, 256]);
+        let definition = products::definition(
+            &matrix,
+            &matrix,
+            &ArrayType::new_static(DataType::F8E8M0FNU, [128, 8]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [256, 256]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [256, 8]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [256, 128]),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [256, 4]),
+            &ArrayType::new_static(DataType::F32, [256, 256]),
+        )
+        .unwrap();
+        assert_scaled_matrix_order(&definition);
+    }
+
+    #[test]
+    fn test_schedule_with_matrix_order_nvfp4_projection() {
+        /// Both updates depend on the ordinary `FP8` projection and the packed `NVFP4` projection.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn products(
+            #[input(data_type = U8, rank = 2)] fixed: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] scales: &Array,
+            #[input(data_type = U8, rank = 2)] tiles: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] blocks: &Array,
+            #[input(data_type = F8E4M3FN, rank = 2)] left: &Array,
+            #[input(data_type = F8E5M2, rank = 2)] right: &Array,
+            #[inout(data_type = F32, rank = 2)] totals: &mut Array,
+            #[output(data_type = BF16, shape = [128, 128])] x: &mut Array,
+            #[output(data_type = BF16, shape = [128, 128])] y: &mut Array,
+        ) {
+            let elements = fixed.load();
+            let factors = scales.load();
+            let codes = tiles.tiles([128, 64]).pad(0);
+            let groups = blocks.tiles([128, 8]).pad(1);
+            let matrix = left.load();
+            let rows = right.tiles([128, 128]).pad(0);
+            let updates = totals.tiles([128, 128]);
+            let mut first = zeros::<f32>([128, 128]);
+            let mut second = zeros::<f32>([128, 128]);
+            let mut index = 0u32;
+
+            #[bound(2)]
+            while index < 2u32 {
+                let input = rows.load([index, 0u32]);
+                let a = matrix.dot::<f32>(input.transpose([1, 0]));
+                let b = tmem_scaled_matmul(elements, codes.load([index, 0u32]), factors, groups.load([index, 0u32]));
+                let shared = (a + b).maximum(-448.0).minimum(448.0) as f8e4m3fn;
+                let other = (a - b).maximum(-448.0).minimum(448.0) as f8e4m3fn;
+
+                first += shared.dot::<f32>(input);
+                second += other.dot::<f32>(input);
+                updates.reduce_sum([index, 0u32], shared.transpose([1, 0]).dot::<f32>(matrix));
+                index += 1u32;
+            }
+
+            x.store(first as bf16);
+            y.store(second as bf16);
+        }
+
+        let definition = products::definition(
+            &ArrayType::new_static(DataType::U8, [128, 64]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [128, 8]),
+            &ArrayType::new_static(DataType::U8, [256, 64]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [256, 8]),
+            &ArrayType::new_static(DataType::F8E4M3FN, [128, 128]),
+            &ArrayType::new_static(DataType::F8E5M2, [256, 128]),
+            &ArrayType::new_static(DataType::F32, [256, 128]),
+        )
+        .unwrap();
+        assert_scaled_matrix_order(&definition);
+    }
+
+    #[test]
+    fn test_schedule_with_projection_slot() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let first = step.body().load(0).unwrap();
+        let second = step.body().load(1).unwrap();
+        let offset = PipelineOffset::new(65536);
+        let collective = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let pinned = collective.clone().with_projection_slot(&first, offset).unwrap();
+        assert_invalid_at(
+            pinned.clone().with_projection_slot(&first, PipelineOffset::new(0)),
+            first.instruction(),
+            "the projection load already has a slot",
+        );
+        assert_invalid_at(
+            pinned.with_projection_slot(&second, offset),
+            second.instruction(),
+            "two projection slots cannot start at byte 65536",
+        );
+
+        let other = other_work();
+        let foreign = other.entry().only_loop().unwrap().body().load(0).unwrap();
+        assert_invalid_at(
+            collective.with_projection_slot(&foreign, offset),
+            foreign.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+        assert_invalid(
+            Schedule::ordinary(&work).with_projection_slot(&first, offset),
+            "a projection slot requires a collective schedule",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_projection_slot_compilation() {
+        let definition = project::<0, 256>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let first = step.body().load(0).unwrap();
+        let second = step.body().load(1).unwrap();
+        let target = dual_target(448);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+        let placement = |plan| {
+            let options = options.clone().with_loop_schedule(plan);
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            report.require_applied("collective_protocol").unwrap();
+            let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+            let module = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+            (key, module.hash().to_vec(), module.shared_memory_bytes())
+        };
+
+        // The two stages alternate the slots. Pinning either first-iteration load determines both addresses.
+        let plan = Schedule::collective(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+        let low = PipelineOffset::new(65536);
+        let high = PipelineOffset::new(98304);
+        let original = placement(plan.clone());
+        let moved = plan.clone().with_projection_slot(&first, high).unwrap();
+        let changed = placement(moved.clone());
+        assert_eq!(changed, placement(moved.with_projection_slot(&second, low).unwrap()));
+        assert_eq!(original, placement(plan.clone().with_projection_slot(&first, low).unwrap()));
+        assert_ne!(original.0, changed.0);
+        assert_ne!(original.1, changed.1);
+        assert_eq!(original.2, changed.2);
+
+        let invalid = plan.with_projection_slot(&first, PipelineOffset::new(65537)).unwrap();
+        let options = options.with_loop_schedule(invalid);
+        let error = Compiler.admit(&kernel, &target, &options, &schedule).unwrap_err();
+        let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else { panic!() };
+        assert_eq!(location.instruction(), first.instruction());
+        assert_eq!(
+            requested,
+            "cannot apply `Collective` (requires an equal-sized projection slot at the requested byte offset)",
+        );
+    }
+
+    #[test]
+    fn test_schedule_with_projection_copy_order() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let first = step.body().product(0).unwrap();
+        let order = ProjectionCopyOrder::InvariantFirst;
+        let schedule = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let schedule = schedule.with_projection_copy_order(&first, order).unwrap();
+        let requested = LoopSchedule::from(schedule.clone());
+        assert_eq!(requested.collective_choices().unwrap().copy_orders, [(first.instruction(), order)]);
+        assert_invalid_at(
+            schedule.with_projection_copy_order(&first, ProjectionCopyOrder::ChangingFirst),
+            first.instruction(),
+            "the projection already has a copy order",
+        );
+        assert_invalid(
+            Schedule::ordinary(&work).with_projection_copy_order(&first, order),
+            "a projection copy order requires a collective schedule",
+        );
+    }
+
+    #[test]
+    fn test_schedule_without_protocol_verification() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let order = CollectiveOrder::new(&step, &[CollectiveStep::Join]).unwrap();
+        let schedule = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+
+        // SAFETY: No unchecked schedule in this test is launched.
+        let incomplete = unsafe { schedule.with_collective_order(order).unwrap().without_protocol_verification() };
+        assert_invalid(incomplete, "skipping verification requires explicit collective and matrix orders");
+    }
+
+    #[test]
+    fn test_schedule_without_protocol_verification_compilation() {
+        let definition = project::<0, 256>();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let body = step.body();
+        let target = dual_target(448);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+        let plan = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let plan = plan.with_collective_order(collective_order(&step, RowPublication::Together)).unwrap();
+        let order = MatrixOrder::from_products(
+            &plan,
+            &step,
+            [&body.product(0).unwrap(), &body.product(1).unwrap()],
+            [&body.update(0).unwrap().product(), &body.update(1).unwrap().product()],
+        )
+        .unwrap();
+        let complete = plan.clone().with_matrix_order(order).unwrap();
+        let key = |plan| {
+            let requested = options.clone().with_loop_schedule(plan);
+            let report = Compiler.report(&kernel, &target, &requested, &schedule);
+            report.require_applied("collective_protocol").unwrap();
+            Compiler.code_generation_key(&target, &requested, &report).unwrap()
+        };
+
+        // SAFETY: The matrix and role orders above have just passed the dependency proof. Only their keys are compared.
+        let checked = key(complete.clone());
+        let unchecked = unsafe { complete.without_protocol_verification() }.unwrap();
+        assert_ne!(checked, key(unchecked));
+
+        // All actions are present. Delaying the first projection until the rows are ready lets the row warps
+        // read its tensor columns before the matrix warp writes them.
+        let stale = MatrixOrder::new(&step, |issuer| {
+            issuer.product(&body.product(1)?, 0)?;
+            issuer.wait(Completion::Ready)?;
+            issuer.product(&body.product(0)?, 0)?;
+            issuer.wait(Completion::Staged(0))?;
+            issuer.product(&body.update(1)?.product(), 0)?;
+            issuer.wait(Completion::Staged(1))?;
+            issuer.product(&body.update(0)?.product(), 0)?;
+            issuer.wait_previous(Completion::Released)?;
+            issuer.product(&body.only_reduction()?.product()?, 0)?;
+            issuer.commit(Completion::Reduced)
+        })
+        .unwrap();
+        let plan = plan.with_matrix_order(stale).unwrap();
+        let stale = options.clone().with_loop_schedule(plan.clone());
+        let error = Compiler.admit(&kernel, &target, &stale, &schedule).unwrap_err();
+        let KernelCompilationError::Compiler(Error::Instruction { location, source }) = error else { panic!() };
+        assert_eq!(location.instruction(), step.instruction());
+        let expected = "collective loop reads `256..320` in `Rows(0)` before `Matrix` writes generation 0";
+        assert!(matches!(*source, Error::Invalid { message } if message == expected));
+
+        // SAFETY: This deliberately stale order is compiled only for inspection. Never launch it.
+        let unchecked = unsafe { plan.without_protocol_verification() }.unwrap();
+        let unchecked = options.with_loop_schedule(unchecked);
+        let report = Compiler.report(&kernel, &target, &unchecked, &schedule);
+        assert_eq!(report.settings()["collective_protocol"], KernelSetting::Applied("unverified".into()));
+        Compiler.compile(&kernel, &target, &unchecked, &schedule).unwrap();
+        let error = Compiler.interpret(&kernel, &target, &unchecked, &schedule, vec![], 1).unwrap_err();
+        let KernelCompilationError::Compiler(Error::Invalid { message }) = error else { panic!() };
+        assert_eq!(message, "cannot interpret an unverified GPU schedule");
+    }
+
+    #[test]
+    fn test_schedule_publication() {
+        let (work, other) = (projection_work(), other_work());
+        let step = work.entry().only_loop().unwrap();
+        let foreign = other.entry().only_loop().unwrap();
+        let schedule = Schedule::collective(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+        assert_eq!(schedule.publication(&step).unwrap(), RowPublication::Early);
+        for (schedule, step, expected) in [
+            (&schedule, &foreign, "the collective schedule belongs to a different loop"),
+            (&Schedule::ordinary(&work), &step, "the library orders require a collective schedule"),
+        ] {
+            let Err(Error::Instruction { location, source }) = schedule.publication(step) else { panic!() };
+            assert_eq!(location.instruction(), step.instruction());
+            assert!(matches!(*source, Error::Invalid { message } if message == expected));
+        }
+    }
+
+    #[test]
+    fn test_schedule_validate() {
+        let definition = sum_definition(192);
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let load = work.entry().only_loop().unwrap().body().load(0).unwrap();
+        let schedule = Schedule::ordinary(&work);
+        let copies = schedule.clone().with_copies(|copies| copies.stage(&load, 2, None)).unwrap();
+        let rows = schedule.clone().with_rows(64, |roles| roles.assign(0..1, &negation(&work))).unwrap();
+        let dynamic = schedule.with_dynamic_grid().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let cluster = target.clone().with_blocks_per_cluster(2).unwrap();
+        let unsupported = Target::new(12, 1).unwrap().with_blocks_per_cluster(2).unwrap().with_ptx_version(8, 6);
+        for (schedule, target, expected) in [
+            (&copies, &cluster, "a copy ring requires one block per cluster"),
+            (&rows, &target, "the schedule requires one block of 64 threads"),
+            (&dynamic, &unsupported, "a two-block dynamic grid requires cluster launch control multicast"),
+        ] {
+            let Err(Error::Invalid { message }) = schedule.validate(&kernel, target) else { panic!() };
+            assert_eq!(message, expected);
+        }
+
+        let other = copy_definition(ArrayType::scalar(DataType::F32));
+        assert!(matches!(
+            copies.validate(&other.verify().unwrap(), &target),
+            Err(Error::Invalid { message })
+                if message == "the loop schedule belongs to a different kernel or loop configuration",
+        ));
+    }
+
+    #[test]
+    fn test_schedule_validate_shared_region() {
+        let definition = shared_product_loops();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().loop_at(0).unwrap();
+        let product = step.body().product(0).unwrap();
+        let schedule = Schedule::ordinary(&work).with_groups(&step, |groups| groups.issue(&[&product])).unwrap();
+        let Err(Error::Instruction { location, source }) = schedule.validate(&kernel, &Target::new(9, 0).unwrap())
+        else {
+            panic!("expected a located error");
+        };
+        assert_eq!(location.instruction(), step.instruction());
+        assert!(matches!(
+            *source,
+            Error::Invalid { message } if message == "a scheduled product group requires a region with a unique use",
+        ));
+    }
+
+    #[test]
+    fn test_copies_stage() {
+        let work = projection_work();
+        let step = work.entry().only_loop().unwrap();
+        let first = step.body().load(0).unwrap();
+        let second = step.body().load(1).unwrap();
+        let other = other_work();
+        assert_invalid_at(
+            Schedule::ordinary(&other).with_copies(|copies| copies.stage(&first, 2, None)),
+            first.instruction(),
+            "the instruction belongs to a different kernel",
+        );
+
+        // The loop runs at most three iterations. A required depth cannot be clipped to this limit.
+        for (stages, expected) in [
+            (1, "a copy ring requires between 2 and 8 stages, got 1"),
+            (9, "a copy ring requires between 2 and 8 stages, got 9"),
+            (4, "a ring of 4 stages exceeds the loop's bound of 3 iterations"),
+        ] {
+            assert_invalid_at(
+                Schedule::ordinary(&work).with_copies(|copies| copies.stage(&first, stages, None)),
+                step.instruction(),
+                expected,
+            );
+        }
+
+        assert_invalid_at(
+            Schedule::ordinary(&work).with_copies(|copies| {
+                copies.stage(&first, 2, None)?;
+                copies.stage(&second, 3, None)
+            }),
+            step.instruction(),
+            "the loop already has a ring of 2 stages, got 3",
+        );
+        assert_invalid_at(
+            Schedule::ordinary(&work).with_copies(|copies| {
+                copies.stage(&first, 2, None)?;
+                copies.stage(&first, 2, None)
+            }),
+            first.instruction(),
+            "a tile load can only be scheduled once",
+        );
+    }
+
+    #[test]
+    fn test_copies_stage_unknown_counter() {
+        /// The index grows by a different amount in each iteration, so the compiler cannot compute the lookahead.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[input(data_type = U32, rank = 0)] limit: &Array,
+            #[output(data_type = F32, shape = [4])] output: &mut Array,
+        ) {
+            let tiles = input.tiles([4]).pad(0.0);
+            let end = limit.load();
+            let mut total = zeros::<f32>([4]);
+            let mut index = 0u32;
+            #[bound(4)]
+            while index < end {
+                total += tiles.load([index]);
+                index += index + 1u32;
+            }
+            output.store(total);
+        }
+
+        let definition =
+            sum::definition(&ArrayType::new_static(DataType::F32, [16]), &ArrayType::scalar(DataType::U32)).unwrap();
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let load = step.body().load(0).unwrap();
+        assert_invalid_at(
+            Schedule::ordinary(&work).with_copies(|copies| copies.stage(&load, 2, None)),
+            step.instruction(),
+            "a copy ring requires a loop with a known counter",
+        );
+    }
+
+    #[test]
+    fn test_copies_stage_unknown_address() {
+        /// A changing carry supplies the row. Only the counter has a known range during lookahead.
+        #[kernel(crate = "ryft_kernels")]
+        fn select(
+            #[input(data_type = U8, rank = 1)] source: &Array,
+            #[output(data_type = U8, shape = [4])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([4]).pad(0);
+            let mut tile = tiles.load([0u32]);
+            let mut row = 0u32;
+            let mut index = 0u32;
+            #[bound(4)]
+            while index < 4u32 {
+                tile = tiles.load([row]);
+                row += index;
+                index += 1u32;
+            }
+            output.store(tile);
+        }
+
+        let definition = select::definition(&ArrayType::new_static(DataType::U8, [16])).unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let initial = work.entry().load(0).unwrap();
+        assert_invalid_at(
+            Schedule::ordinary(&work).with_copies(|copies| copies.stage(&initial, 2, None)),
+            initial.instruction(),
+            "only a loop body can stage a tile load",
+        );
+
+        let load = work.entry().only_loop().unwrap().body().load(0).unwrap();
+        let copies = Schedule::ordinary(&work).with_copies(|copies| copies.stage(&load, 2, None)).unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        Compiler.admit(&kernel, &target, &Options::default(), &schedule).unwrap();
+
+        // Automatic staging may decline this load. Explicit staging must point to the load that blocked it.
+        let options = Options::default().with_loop_schedule(copies);
+        let Err(KernelCompilationError::Unsupported { operation, requested, location: Some(location), .. }) =
+            Compiler.admit(&kernel, &target, &options, &schedule)
+        else {
+            panic!("expected a rejected tile load");
+        };
+        assert_eq!(location.instruction(), load.instruction());
+        assert_eq!(operation, TILE_LOAD_OPERATION_NAME);
+        assert_eq!(requested, "tile coordinates cannot be bounded before the iteration");
+    }
+
+    #[test]
+    fn test_warp_roles_assign() {
+        let definition = sum_definition(192);
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let row = negation(&work);
+        let assign = |warps: Range<u32>| Schedule::ordinary(&work).with_rows(64, |roles| roles.assign(warps, &row));
+        assign(1..2).unwrap();
+        for warps in [1..1, 1..3] {
+            let expected = format!("expected a non-empty range of warps in `0..2`, got `{warps:?}`");
+            assert_invalid_at(assign(warps), row.instruction(), &expected);
+        }
+
+        let repeated = Schedule::ordinary(&work).with_rows(64, |roles| {
+            roles.assign(0..1, &row)?;
+            roles.assign(1..2, &row)
+        });
+        assert_invalid_at(repeated, row.instruction(), "a row can only be assigned once");
+
+        let other = other_work();
+        let foreign = Schedule::ordinary(&other).with_rows(64, |roles| roles.assign(0..1, &row));
+        assert_invalid_at(foreign, row.instruction(), "the instruction belongs to a different kernel");
+    }
+
+    #[test]
+    fn test_warp_roles_assign_strip() {
+        // One warp evaluates four adjacent columns per thread. The square can stay in a register only when the
+        // following multiplication consumes each element once.
+        let cube = |reuse| {
+            let input = Array::matrix(4, 128, vec![2.0f32; 512]).unwrap();
+            let parameter =
+                KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+            KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+                let input = references[0].read()?;
+                let square = input.mul(&input)?;
+                let result = square.mul(if reuse { &square } else { &input })?;
+                let zero = input.context().scalar::<i64>(0)?;
+                input.context().tile_store(&references[0], [4, 128], &[zero.clone(), zero], &result)
+            })
+            .unwrap()
+        };
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(64).unwrap();
+        let schedule = KernelSchedule::new();
+        for reuse in [false, true] {
+            let definition = cube(reuse);
+            let kernel = definition.verify().unwrap();
+            let work = LoopWork::new(&kernel).unwrap();
+            let entry = work.entry();
+            let rows = entry.rows_feeding(entry.store(0).unwrap().input()).unwrap();
+            let plan = Schedule::ordinary(&work).with_rows(64, |roles| roles.assign_strip(1..2, 4, &rows)).unwrap();
+            let options = Options::default().with_loop_schedule(plan);
+            if reuse {
+                assert!(matches!(
+                    Compiler.admit(&kernel, &target, &options, &schedule),
+                    Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
+                        if location.instruction() == rows[0].instruction()
+                            && requested == "a register result must feed only the next operation at the same shape",
+                ));
+                continue;
+            }
+
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            for (row, destination) in rows.iter().zip(["registers", "shared memory"]) {
+                let id = row.instruction();
+                let setting = format!("row_warps[{},{}]", id.region().index(), id.index());
+                assert_eq!(
+                    report.settings()[&setting],
+                    KernelSetting::Applied(format!("1..2, strip width 4, {destination}")),
+                );
+            }
+            let shared = Compiler.compile(&kernel, &target, &Options::default(), &schedule).unwrap();
+            let fused = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(shared.shared_memory_bytes() - fused.shared_memory_bytes(), 512 * 4);
+        }
+    }
+
+    #[test]
+    fn test_warp_roles_assign_strip_loop() {
+        // Each thread in warp zero updates four columns in place. Warp one then reduces the final rows.
+        let matrix = ArrayType::new_static(DataType::F32, [32, 4]);
+        let parameters = vec![
+            KernelParameter::whole_array(matrix.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(matrix, KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [32]), KernelParameterAccess::WriteOnly)
+                .unwrap(),
+        ];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let outputs = context.while_loop(
+                2,
+                None,
+                vec![references[0].read()?, references[1].read()?],
+                |context, _| context.lift(ArrayIrValue::Array(Array::scalar(true)?)),
+                |_, inputs| {
+                    let square = inputs[1].mul(&inputs[1])?;
+                    Ok(vec![inputs[0].add(&square)?, inputs[1].clone()])
+                },
+            )?;
+            references[2].write(&outputs[0].sum(&[1])?)
+        })
+        .unwrap();
+
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let entry = work.entry();
+        let body = entry.only_loop().unwrap().body();
+        let rows = body.rows_feeding(body.carry(0).unwrap().output()).unwrap();
+        let reduction = entry.rows().next().unwrap();
+        let plan = Schedule::ordinary(&work)
+            .with_rows(64, |roles| {
+                roles.assign_strip(0..1, 4, &rows)?;
+                roles.assign(1..2, &reduction)
+            })
+            .unwrap();
+
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(64).unwrap();
+        let options = Options::default().with_loop_schedule(plan);
+        let schedule = KernelSchedule::new();
+        let ordinary = Compiler.compile(&kernel, &target, &Options::default(), &schedule).unwrap();
+        let explicit = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(ordinary.shared_memory_bytes() - explicit.shared_memory_bytes(), 32 * 4 * 4);
+    }
+
+    #[test]
+    fn test_warp_roles_assign_strip_transpose() {
+        // The shape and use count agree, but transposition changes which thread needs an intermediate element.
+        let matrix = ArrayType::new_static(DataType::F32, [16, 16]);
+        let parameter = KernelParameter::whole_array(matrix, KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
+            let input = references[0].read()?;
+            references[0].write(&input.mul(&input)?.matrix_transpose()?)
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let rows = work.entry().rows().collect::<Vec<_>>();
+        let plan = Schedule::ordinary(&work).with_rows(64, |roles| roles.assign_strip(0..1, 4, &rows)).unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(64).unwrap();
+        let options = Options::default().with_loop_schedule(plan);
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &options, &KernelSchedule::new()),
+            Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
+                if location.instruction() == rows[0].instruction()
+                    && requested == "a register strip requires consecutive pointwise operations",
+        ));
+    }
+
+    #[test]
+    fn test_warp_roles_assign_strip_invalid() {
+        // Ten doublings form a chain that is longer than one strip.
+        let array = ArrayType::new_static(DataType::F32, [64]);
+        let parameter = KernelParameter::whole_array(array, KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let mut value = references[0].read()?;
+            for _ in 0..10 {
+                value = value.add(&value)?;
+            }
+            references[0].write(&value)
+        })
+        .unwrap();
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let rows = work.entry().rows().collect::<Vec<_>>();
+        let strip = |columns, rows: &[WorkRow<'_>]| {
+            Schedule::ordinary(&work).with_rows(64, |roles| roles.assign_strip(0..1, columns, rows))
+        };
+        strip(8, &rows[..8]).unwrap();
+        assert_invalid(strip(1, &[]), "a row strip requires at least one operation");
+        assert_invalid_at(
+            strip(3, &rows[..2]),
+            rows[0].instruction(),
+            "a row strip must span one, two, four or eight columns",
+        );
+        assert_invalid_at(strip(1, &rows), rows[8].instruction(), "a row strip has at most eight operations");
+        assert_invalid_at(
+            strip(1, &[rows[0].clone(), rows[2].clone()]),
+            rows[2].instruction(),
+            "a row strip requires consecutive operations in one region",
+        );
+    }
+}

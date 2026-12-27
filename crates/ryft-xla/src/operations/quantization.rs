@@ -144,25 +144,51 @@ impl LowerableOperation for ScaledDotOperation {
         };
 
         if let Some(permutations) = custom_call_permutations {
-            // The custom call needs bounded storage in `[batch, free, contracting]` order. Pad elements with zeros so
-            // they contribute nothing, and pad scales with ones, which `f8e8m0fnu` can represent.
+            // cuDNN reads at least 128 bits along the contracting dimension. A 16-element NVFP4 block occupies only
+            // 64 bits, so complete the final pair of blocks together with its scale.
+            let contracting = dimensions.lhs_contracting_dimensions()[0];
+            let pad_block = input_types[0].data_type() == DataType::F4E2M1FN
+                && matches!(input_types[2].dimension(contracting), Dimension::Static(blocks) if blocks % 2 == 1);
+
+            // The custom call needs bounded storage in `[batch, free, contracting]` order. Pad elements with zeros
+            // so they contribute nothing, and pad scales with ones, which `f8e8m0fnu` can represent.
             let mut operands = Vec::with_capacity(input_values.len());
             for (index, (value, r#type)) in input_values.iter().zip(input_types).enumerate() {
                 let padding_value = if index < 2 { 0.0 } else { 1.0 };
-                let value = r#type.lower_padded_physical_storage(
+                let mut value = r#type.lower_padded_physical_storage(
                     *value,
                     PhysicalStoragePadding::Constant(padding_value),
                     block,
                     mlir_context,
                     location,
                 )?;
+
                 let permutation = &permutations[index % 2];
-                if permutation.iter().enumerate().all(|(axis, source)| axis == *source) {
-                    operands.push(value);
-                    continue;
+                if permutation.iter().enumerate().any(|(axis, source)| axis != *source) {
+                    let transposed = block.append_operation(stable_hlo::transpose(value, permutation, location)?)?;
+                    value = transposed.result(0)?.as_ref();
                 }
-                let transposed = block.append_operation(stable_hlo::transpose(value, permutation, location)?)?;
-                operands.push(transposed.result(0)?.as_ref());
+
+                if pad_block {
+                    let fill = ArrayType::scalar(r#type.data_type()).lower_f64_splat(padding_value, block, location)?;
+                    let rank = r#type.rank();
+
+                    let mut high = vec![0; rank];
+                    high[rank - 1] = if index < 2 { 16 } else { 1 };
+
+                    let padded = block.append_operation(stable_hlo::pad(
+                        value,
+                        fill,
+                        &vec![0; rank],
+                        &high,
+                        &vec![0; rank],
+                        location,
+                    )?)?;
+
+                    value = padded.result(0)?.as_ref();
+                }
+
+                operands.push(value);
             }
 
             let output_type = output_types[0].physical_bound_type()?.lower(mlir_context, location)?;
@@ -493,9 +519,9 @@ mod tests {
         AddOperation, Array as CoreArray, ArrayOperation, BlockQuantize, BlockQuantizedValue, BlockScaleFormat,
         BlockScaleRule, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledGlobalScaling,
         ConvertElementType, Device, DeviceMesh, DimensionBounds, DimensionVariable, DotDimensionNumbers, EagerContext,
-        Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder as ArrayIrProgramBuilder,
-        ProjectedContext, RandomAlgorithm, RandomState, ScaledDot, Sharding, Typed, block_scaled_dot, differentiate_at,
-        f4e2m1fn, f8e4m3fn,
+        Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Nvfp4GlobalScaling, Nvfp4ScaleSelection, Placeholder,
+        ProgramBuilder as ArrayIrProgramBuilder, ProjectedContext, RandomAlgorithm, RandomState, ScaledDot, Sharding,
+        Typed, block_scaled_dot, differentiate_at, f4e2m1fn, f8e4m3fn,
     };
     use ryft_mlir::Context as MlirContext;
 
@@ -542,6 +568,29 @@ mod tests {
         Ok(unproject_plain_program(program))
     }
 
+    /// Compiles one `NVFP4` rule and returns its element codes, block scales and outer scales.
+    fn compile_nvfp4(values: &[f32], shape: [usize; 2], rule: BlockScaleRule) -> Result<(Array, Array, Array), Error> {
+        let client = execution_client();
+        let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
+        let session = Session::builder().client(client).build()?;
+        let input = replicated_array(&session, &mesh, DataType::F32, &shape, &values_to_bytes(values));
+        let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType, ArrayType)> = compile(
+            // The traced function cannot return errors, so it panics on the errors of the operations it stages.
+            move |input| {
+                let BlockQuantizedValue { elements, scales, global_scale } = input
+                    .block_quantize_with_options(16, DataType::F4E2M1FN, DataType::F8E4M3FN, rule, -1, None, None)
+                    .unwrap();
+                (elements, scales, global_scale.unwrap())
+            },
+            input.r#type().into_owned(),
+            &session,
+            CompilationOptions::new(mesh),
+        )?;
+
+        compiled.executable().execute(&session, input)
+    }
+
     #[test]
     fn test_compile_block_quantize_dynamic_extents() -> Result<(), Error> {
         let client = execution_client();
@@ -582,40 +631,58 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_block_quantize_four_over_six_matches_codec() -> Result<(), Error> {
-        // The compiled four-over-six rule reproduces the bytes of the `NVFP4` checkpoint codec, like the reference
-        // backend does. The first row ties with adjacent pairs but favors four with a left fold, and it has a subnormal
-        // scale. Encoders derived from rounded global scales would change an element in the second and fourth rows and
-        // the scale of the second block in the third row.
+    fn test_compile_block_quantize_nvfp4_global_scale() -> Result<(), Error> {
+        // With separate `f32` divisions, the scaled magnitude of 3.5 lies just below the halfway point. Combining the
+        // denominators gives exactly 3.5, which rounds to 4 instead of 3. In the second block, multiplying by the
+        // rounded reciprocal of six rounds the scale up instead of down.
         let client = execution_client();
         let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
         let session = Session::builder().client(client).build()?;
-        let placed = |data_type: DataType, shape: &[usize]| {
-            ArrayType::new_static(data_type, shape.to_vec())
-                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), shape.len()))
-        };
-        let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType, ArrayType)> = compile(
+        let mut values = [0.0f32; 32];
+        values[..4].copy_from_slice(&[6.0, 3.5, -3.5, -6.0]);
+        values[16] = 7.125f32.next_down();
+        let input = replicated_array(&session, &mesh, DataType::F32, &[1, 2, 16], &values_to_bytes(&values));
+        let scales = [6.0f32 / 2688.0, 1.0];
+        let scale = replicated_array(&session, &mesh, DataType::F32, &[1, 2, 1], &values_to_bytes(&scales));
+        let compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
             // The traced function cannot return errors, so it panics on the errors of the operations it stages.
-            |input| {
-                let BlockQuantizedValue { elements, scales, global_scale } = input
+            |(input, scale)| {
+                let BlockQuantizedValue { elements, scales, .. } = input
                     .block_quantize_with_options(
                         16,
                         DataType::F4E2M1FN,
                         DataType::F8E4M3FN,
-                        BlockScaleRule::FourOverSix,
+                        BlockScaleRule::Standard,
                         -1,
-                        None,
+                        Some(&scale),
                         None,
                     )
                     .unwrap();
-                (elements, scales, global_scale.unwrap())
+                (elements, scales)
             },
-            placed(DataType::F32, &[4, 32])?,
+            (input.r#type().into_owned(), scale.r#type().into_owned()),
             &session,
-            CompilationOptions::new(mesh.clone()),
+            CompilationOptions::new(mesh),
         )?;
-        let mut values = [0f32; 128];
+
+        let (elements, scales) = compiled.executable().execute(&session, (input, scale))?;
+        assert_eq!(scales.copy_to_host_bytes()?, vec![126, 57]);
+        let mut codes = vec![0u8; 32];
+        codes[..4].copy_from_slice(&[7, 5, 13, 15]);
+        codes[16] = 7;
+        assert_eq!(elements.copy_to_host_bytes()?, codes);
+        Ok(())
+    }
+
+    #[test]
+    fn test_compile_block_quantize_four_over_six_per_slice_matches_codec() -> Result<(), Error> {
+        // The compiled four-over-six rule reproduces the bytes of the `NVFP4` checkpoint codec, like the reference
+        // backend does. The first row ties with adjacent pairs but favors four with a left fold, and it has a subnormal
+        // scale. Encoders derived from rounded global scales would change an element in the second and fourth rows and
+        // the scale of the second block in the third row. In the last row, an approximate division can move the scaled
+        // value of `31.875` just below the midpoint `0.75`, changing its code from 2 to 1.
+        let mut values = [0f32; 160];
         values[..8].copy_from_slice(&[8.0, 5.0, 6.0, 7.0, 1.0, 2.0, 5.0, 3.0]);
         values[16] = -0.000_1;
         [(32, -1456.0), (37, 182.0), (44, 912.0)]
@@ -627,14 +694,10 @@ mod tests {
         [(119, -1792.0), (123, 10240.0), (124, -1280.0)]
             .into_iter()
             .for_each(|(index, value)| values[index] = value);
-        let input = Array::from_host_buffer(
-            &session,
-            placed(DataType::F32, &[4, 32])?,
-            mesh.clone(),
-            None,
-            values_to_bytes(&values).as_slice(),
-        )?;
-        let (elements, scales, global_scale) = compiled.executable().execute(&session, input)?;
+        values[128..131].copy_from_slice(&[255.0, 31.875, 42.5]);
+        let (elements, scales, global_scale) =
+            compile_nvfp4(&values, [5, 32], BlockScaleRule::four_over_six(Nvfp4GlobalScaling::PerSlice))?;
+
         let global_scales = values
             .as_chunks::<32>()
             .0
@@ -642,14 +705,39 @@ mod tests {
             .map(|row| row.iter().copied().map(f32::abs).fold(0.0, f32::max) * (1.0f32 / 1536.0))
             .collect::<Vec<_>>();
         assert_eq!(values_from_bytes::<f32>(&global_scale.copy_to_host_bytes()?), global_scales);
-        assert_eq!(scales.copy_to_host_bytes()?, vec![120, 2, 120, 0, 120, 118, 0, 120]);
-        let mut codes = vec![0u8; 128];
+        assert_eq!(scales.copy_to_host_bytes()?, vec![120, 2, 120, 0, 120, 118, 0, 120, 120, 0]);
+        let mut codes = vec![0u8; 160];
         codes[..8].copy_from_slice(&[7, 6, 6, 7, 2, 3, 6, 4]);
         codes[16] = 14;
         [(32, 15), (37, 2), (44, 6)].into_iter().for_each(|(index, code)| codes[index] = code);
         [(69, 15), (83, 9), (85, 14)].into_iter().for_each(|(index, code)| codes[index] = code);
         [(119, 10), (123, 7), (124, 10)].into_iter().for_each(|(index, code)| codes[index] = code);
+        codes[128..131].copy_from_slice(&[7, 2, 2]);
         assert_eq!(elements.copy_to_host_bytes()?, codes);
+        Ok(())
+    }
+
+    #[test]
+    fn test_compile_block_quantize_nvfp4_per_group_matches_codec() -> Result<(), Error> {
+        // Both rows use the second row's maximum. Dividing by 2688 favors four in the first block. Multiplying by the
+        // rounded reciprocal would favor six and change both non-zero elements.
+        let mut values = [0f32; 32];
+        values[..2].copy_from_slice(&[1.375, 0.25]);
+        values[16] = 33.0;
+
+        for (scale_selection, first_scale, first_codes) in
+            [(Nvfp4ScaleSelection::Six, 0x59, [7, 2]), (Nvfp4ScaleSelection::FourOverSix, 0x5e, [6, 1])]
+        {
+            let rule = BlockScaleRule::Nvfp4 { global_scaling: Nvfp4GlobalScaling::PerGroup, scale_selection };
+            let (elements, scales, global_scale) = compile_nvfp4(&values, [2, 16], rule)?;
+
+            assert_eq!(values_from_bytes::<f32>(&global_scale.copy_to_host_bytes()?), vec![33f32 / 2688.0]);
+            assert_eq!(scales.copy_to_host_bytes()?, vec![first_scale, 0x7e]);
+            let mut codes = vec![0u8; 32];
+            codes[..2].copy_from_slice(&first_codes);
+            codes[16] = 7;
+            assert_eq!(elements.copy_to_host_bytes()?, codes);
+        }
         Ok(())
     }
 
@@ -806,8 +894,16 @@ mod tests {
                 module {
                   func.func @main(%arg0: tensor<2x16xf4E2M1FN>, %arg1: tensor<2x16xf4E2M1FN>, %arg2: tensor<2x1xf8E4M3FN>, %arg3: tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32> {
                     %0:4 = stablehlo.optimization_barrier %arg0, %arg1, %arg2, %arg3 : tensor<2x16xf4E2M1FN>, tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, tensor<2x1xf8E4M3FN>
-                    %1 = stablehlo.custom_call @__op$block_scaled_dot(%0#0, %0#1, %0#2, %0#3) {operand_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>], result_layouts = [dense<[1, 0]> : tensor<2xindex>]} : (tensor<2x16xf4E2M1FN>, tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32>
-                    return %1 : tensor<2x2xf32>
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>
+                    %1 = stablehlo.pad %0#0, %cst, low = [0, 0], high = [0, 16], interior = [0, 0] : (tensor<2x16xf4E2M1FN>, tensor<f4E2M1FN>) -> tensor<2x32xf4E2M1FN>
+                    %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>
+                    %2 = stablehlo.pad %0#1, %cst_0, low = [0, 0], high = [0, 16], interior = [0, 0] : (tensor<2x16xf4E2M1FN>, tensor<f4E2M1FN>) -> tensor<2x32xf4E2M1FN>
+                    %cst_1 = stablehlo.constant dense<1.000000e+00> : tensor<f8E4M3FN>
+                    %3 = stablehlo.pad %0#2, %cst_1, low = [0, 0], high = [0, 1], interior = [0, 0] : (tensor<2x1xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<2x2xf8E4M3FN>
+                    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f8E4M3FN>
+                    %4 = stablehlo.pad %0#3, %cst_2, low = [0, 0], high = [0, 1], interior = [0, 0] : (tensor<2x1xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<2x2xf8E4M3FN>
+                    %5 = stablehlo.custom_call @__op$block_scaled_dot(%1, %2, %3, %4) {operand_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>], result_layouts = [dense<[1, 0]> : tensor<2xindex>]} : (tensor<2x32xf4E2M1FN>, tensor<2x32xf4E2M1FN>, tensor<2x2xf8E4M3FN>, tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32>
+                    return %5 : tensor<2x2xf32>
                   }
                 }
             "#},
@@ -1205,12 +1301,24 @@ mod tests {
                       tensor<2x1xf8E4M3FN>, %arg3: tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32> {
                     %0:4 = stablehlo.optimization_barrier %arg0, %arg1, %arg2, %arg3 : tensor<2x16xf4E2M1FN>, \
                         tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, tensor<2x1xf8E4M3FN>
-                    %1 = stablehlo.custom_call @__op$block_scaled_dot(%0#0, %0#1, %0#2, %0#3) {operand_layouts = \
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>
+                    %1 = stablehlo.pad %0#0, %cst, low = [0, 0], high = [0, 16], interior = [0, 0] : \
+                        (tensor<2x16xf4E2M1FN>, tensor<f4E2M1FN>) -> tensor<2x32xf4E2M1FN>
+                    %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>
+                    %2 = stablehlo.pad %0#1, %cst_0, low = [0, 0], high = [0, 16], interior = [0, 0] : \
+                        (tensor<2x16xf4E2M1FN>, tensor<f4E2M1FN>) -> tensor<2x32xf4E2M1FN>
+                    %cst_1 = stablehlo.constant dense<1.000000e+00> : tensor<f8E4M3FN>
+                    %3 = stablehlo.pad %0#2, %cst_1, low = [0, 0], high = [0, 1], interior = [0, 0] : \
+                        (tensor<2x1xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<2x2xf8E4M3FN>
+                    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f8E4M3FN>
+                    %4 = stablehlo.pad %0#3, %cst_2, low = [0, 0], high = [0, 1], interior = [0, 0] : \
+                        (tensor<2x1xf8E4M3FN>, tensor<f8E4M3FN>) -> tensor<2x2xf8E4M3FN>
+                    %5 = stablehlo.custom_call @__op$block_scaled_dot(%1, %2, %3, %4) {operand_layouts = \
                         [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : \
                         tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>], result_layouts = [dense<[1, 0]> : \
-                        tensor<2xindex>]} : (tensor<2x16xf4E2M1FN>, tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, \
-                        tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32>
-                    return %1 : tensor<2x2xf32>
+                        tensor<2xindex>]} : (tensor<2x32xf4E2M1FN>, tensor<2x32xf4E2M1FN>, tensor<2x2xf8E4M3FN>, \
+                        tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32>
+                    return %5 : tensor<2x2xf32>
                   }
                   func.func @main(%arg0: tensor<2x16xf4E2M1FN>, %arg1: tensor<2x16xf4E2M1FN>, %arg2: \
                       tensor<2x1xf8E4M3FN>, %arg3: tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32> {

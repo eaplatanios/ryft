@@ -26,7 +26,8 @@ license.workspace = true
 
 [package.metadata.docs.rs]
 features = [
-    "checkpoints", "datasets", "optimizers", "cutile", "cuda-12", "cuda-13", "rocm-10", "tpu", "neuron", "metal", "mps",
+    "checkpoints", "datasets", "optimizers", "cutile", "mosaic", "cuda-12", "cuda-13",
+    "rocm-10", "tpu", "neuron", "metal", "mps",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
@@ -86,6 +87,7 @@ rocm = ["dep:ryft-rocm", "ryft-triton?/rocm"]
 
 cuda-12 = ["cuda", "xla", "ryft-cuda/cuda-12", "ryft-triton?/cuda-12"]
 cuda-13 = ["cuda", "xla", "ryft-cuda/cuda-13", "ryft-triton?/cuda-13"]
+transformer-engine = ["cuda", "xla", "ryft-cuda/transformer-engine"]
 rocm-10 = ["rocm", "xla", "ryft-rocm/rocm-10", "ryft-triton?/rocm-10"]
 
 tpu = ["xla", "ryft-xla/tpu"]
@@ -156,12 +158,21 @@ path = "examples/kernels/mosaic.rs"
 required-features = ["mosaic"]
 
 [[example]]
+name = "kernels_mosaic_schedule"
+path = "examples/kernels/mosaic_schedule.rs"
+required-features = ["mosaic"]
+
+[[example]]
 name = "kernels_packed_inputs"
 path = "examples/kernels/packed_inputs.rs"
 
 [[example]]
 name = "kernels_paged_decode"
 path = "examples/kernels/paged_decode/main.rs"
+
+[[example]]
+name = "kernels_prompt_tree_attention"
+path = "examples/kernels/prompt_tree_attention/main.rs"
 
 [[example]]
 name = "kernels_rules"
@@ -190,6 +201,11 @@ required-features = ["cutile"]
 name = "mlir_stable_hlo_matmul"
 path = "examples/mlir/stable_hlo_matmul.rs"
 required-features = ["ryft-mlir", "ryft-pjrt"]
+
+[[example]]
+name = "models_mixed_precision"
+path = "examples/models/mixed_precision.rs"
+required-features = ["xla"]
 
 [[example]]
 name = "models_mlp"

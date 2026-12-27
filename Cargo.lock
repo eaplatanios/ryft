@@ -2711,6 +2711,7 @@ dependencies = [
 name = "ryft-cuda"
 version = "0.0.1"
 dependencies = [
+ "cc",
  "cutile-ir",
  "hex",
  "indoc",
@@ -2909,6 +2910,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

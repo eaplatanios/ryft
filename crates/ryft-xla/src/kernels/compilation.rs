@@ -929,7 +929,7 @@ pub(super) mod tests {
     }
 
     /// Adds one to each of two elements. The repeated, unsorted scopes distinguish first-use order from sorted order.
-    pub(in crate::kernels) fn add_one_definition() -> KernelDefinition {
+    pub(crate) fn add_one_definition() -> KernelDefinition {
         let vector = ArrayType::new_static(DataType::F32, [2]);
         let add_one_call = KernelCallOperation::new(
             Grid::empty(),
@@ -1056,7 +1056,7 @@ pub(super) mod tests {
 
     /// Builds a [`CompiledKernel`] with a real executable to test the signature checks in [`Session::load_kernel`].
     /// The definition declares an `i32` scalar identity, so another data type or a capture creates a mismatch.
-    pub(in crate::kernels) fn kernel_with_executable(
+    pub(crate) fn kernel_with_executable(
         session: &Session,
         mesh: &DeviceMesh,
         data_type: DataType,

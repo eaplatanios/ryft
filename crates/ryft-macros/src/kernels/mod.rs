@@ -5,7 +5,7 @@ use std::rc::Rc;
 use proc_macro2::{Literal, Span, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
-use syn::parse::Parser;
+use syn::parse::{ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -940,8 +940,8 @@ impl KernelCodeGenerator {
         let visibility = &function.vis;
         let name = &function.sig.ident;
 
-        // Without a callable the module owns the kernel documentation and `definition` is the only function that can
-        // receive the remaining attributes (e.g., `#[allow(...)]`, `#[deprecated]`, and `#[inline]`).
+        // Without a callable the module owns the kernel documentation and `definition` receives the remaining
+        // attributes (e.g., `#[allow(...)]`, `#[deprecated]`, and `#[inline]`).
         let (module_attributes, definition_attributes): (Vec<_>, Vec<_>) = function
             .attrs
             .iter()
@@ -999,8 +999,8 @@ impl KernelCodeGenerator {
             });
         }
 
+        let extension = self.extension.as_ref().map(|path| quote!(<#path>));
         let (definition, bind_peers) = if peers.is_empty() {
-            let extension = self.extension.as_ref().map(|path| quote!(<#path>));
             (quote!(#kernels::KernelDefinition #extension), TokenStream::new())
         } else {
             let peer_constructor = if rank_count.is_some() {
@@ -1009,7 +1009,7 @@ impl KernelCodeGenerator {
                 quote!(#kernels::PeerKernel::new(__kernel_definition, __kernel_peers))
             };
             (
-                quote!(#kernels::PeerKernel),
+                quote!(#kernels::PeerKernel #extension),
                 quote!(.and_then(|__kernel_definition| {
                     let __kernel_peers = ::std::vec![#(#peers),*];
                     #peer_constructor
@@ -1169,7 +1169,6 @@ impl KernelCodeGenerator {
         let metadata = self.generate_metadata_bindings(&scope);
         let context_import = scope.context_import(core);
         let companion = (!self.definition_only()).then(|| self.generate_callable(function, true));
-
         Ok(quote! {
             #[doc = #module_documentation]
             #(#module_attributes)*
@@ -1450,6 +1449,8 @@ impl KernelCodeGenerator {
                     syn::BinOp::BitXorAssign(_) => Some(syn::BinOp::BitXor(syn::token::Caret(span))),
                     syn::BinOp::BitAndAssign(_) => Some(syn::BinOp::BitAnd(syn::token::And(span))),
                     syn::BinOp::BitOrAssign(_) => Some(syn::BinOp::BitOr(syn::token::Or(span))),
+                    syn::BinOp::ShlAssign(_) => Some(syn::BinOp::Shl(syn::token::Shl(span))),
+                    syn::BinOp::ShrAssign(_) => Some(syn::BinOp::Shr(syn::token::Shr(span))),
                     _ => None,
                 };
                 if let Some(op) = operator {
@@ -1691,8 +1692,8 @@ impl KernelCodeGenerator {
     /// Generates an ordinary Rust call or one of the built-in functions recognized by its unqualified name (i.e.,
     /// `zeros::<T>(shape)`, `ones::<T>(shape)`, `full(shape, literal)`, `scalar::<T>(size)`, `iota::<T>(extent)`,
     /// `iota_nd::<T>(shape, axis)`, `scratch::<T>(shape)`, `scratch_aligned::<T>(shape, alignment)`,
-    /// `concatenate([inputs], axis)`, and `select(mask, on_true, on_false)`). Shapes, extents, axes, and alignments are
-    /// shape metadata, `T` is the element type, and `full` may also name its element type explicitly (e.g.,
+    /// `concatenate([inputs], axis)`, and `select(mask, on_true, on_false)`). Shapes, extents, axes, and alignments
+    /// are shape metadata, `T` is the element type, and `full` may also name its element type explicitly (e.g.,
     /// `full::<f32>(shape, 0.5)`) instead of taking it from its literal. `iota` counts along the only axis of a vector,
     /// `iota_nd` counts along the selected axis of a tile, and `scratch` uses the natural alignment of `T`.
     fn generate_call(&self, call: &syn::ExprCall, scope: &Scope, results: CallResults) -> syn::Result<GeneratedValue> {
@@ -1747,9 +1748,10 @@ impl KernelCodeGenerator {
             ));
         }
 
+        let accepts_element_type = !matches!(helper, Helper::Concatenate | Helper::Select);
         let element = match &segment.arguments {
             syn::PathArguments::None => None,
-            arguments if matches!(helper, Helper::Concatenate | Helper::Select) => {
+            arguments if !accepts_element_type => {
                 return Err(syn::Error::new_spanned(
                     arguments,
                     format!("kernel `{name}` does not take an element type"),
@@ -1766,7 +1768,7 @@ impl KernelCodeGenerator {
             }
         };
 
-        if element.is_none() && !matches!(helper, Helper::Full | Helper::Concatenate | Helper::Select) {
+        if accepts_element_type && element.is_none() && !matches!(helper, Helper::Full) {
             return Err(syn::Error::new_spanned(call, format!("kernel `{name}` requires one explicit element type")));
         }
 
@@ -1894,9 +1896,10 @@ impl KernelCodeGenerator {
         Ok(GeneratedValue { tokens, kind })
     }
 
-    /// Generates the lowering of `left op right`, where `op` is one of `+`, `-`, `*`, `/`, `%`, `&`, `|`, and `^`, into
-    /// the corresponding elementwise array operation or checked dimension operation when an input is a first-class
-    /// `Dimension`. `&&` and `||` are rejected, because both inputs of a staged predicate are always evaluated.
+    /// Generates the lowering of `left op right`, where `op` is one of `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`,
+    /// and `>>`, into the corresponding elementwise array operation or checked dimension operation when an input is a
+    /// first-class `Dimension`. `&&` and `||` are rejected, because both inputs of a staged predicate are always
+    /// evaluated.
     fn generate_arithmetic(&self, binary: &syn::ExprBinary, scope: &Scope) -> syn::Result<GeneratedValue> {
         let function = match binary.op {
             syn::BinOp::Add(_) => ("add", BinaryFunction::ArrayOrDimension("Add")),
@@ -1907,6 +1910,8 @@ impl KernelCodeGenerator {
             syn::BinOp::BitAnd(_) => ("and", BinaryFunction::Array("And")),
             syn::BinOp::BitOr(_) => ("or", BinaryFunction::Array("Or")),
             syn::BinOp::BitXor(_) => ("xor", BinaryFunction::Array("Xor")),
+            syn::BinOp::Shl(_) => ("shift_left", BinaryFunction::Array("Shift")),
+            syn::BinOp::Shr(_) => ("shift_right", BinaryFunction::Array("Shift")),
             syn::BinOp::And(_) => {
                 return Err(syn::Error::new_spanned(
                     binary.op,
@@ -2516,13 +2521,12 @@ impl KernelParser {
                     "peer kernels do not accept `inout` or `prefetch` parameters",
                 ));
             }
-            if self.extension.is_some()
-                || self.batch.is_some()
+            if self.batch.is_some()
                 || self.grid.iter().flatten().any(|axis| matches!(axis.extent, GridExtent::Symbolic(_)))
             {
                 return Err(syn::Error::new_spanned(
                     &peer.name,
-                    "peer bindings cannot be combined with `extension`, `batch`, or symbolic grid axes",
+                    "peer bindings cannot be combined with `batch` or symbolic grid axes",
                 ));
             }
         }
@@ -3441,7 +3445,7 @@ impl PipelineArguments {
     /// Parse a single positional bound followed by named options in any order.
     fn parse(attribute: &syn::Attribute) -> syn::Result<Self> {
         let invalid = || syn::Error::new_spanned(attribute, "kernel `#[pipeline(...)]` requires one static extent");
-        attribute.parse_args_with(|input: syn::parse::ParseStream| {
+        attribute.parse_args_with(|input: ParseStream| {
             let bound = input.parse().map_err(|_| invalid())?;
             let mut arguments = Self { bound, window: None, stages: None, results: None };
             while !input.is_empty() {
@@ -5276,6 +5280,8 @@ mod tests {
             (parse_quote!(left & accumulator), quote!(<_ as #core::And>::and)),
             (parse_quote!(left | accumulator), quote!(<_ as #core::Or>::or)),
             (parse_quote!(left ^ accumulator), quote!(<_ as #core::Xor>::xor)),
+            (parse_quote!(left << accumulator), quote!(<_ as #core::Shift>::shift_left)),
+            (parse_quote!(left >> accumulator), quote!(<_ as #core::Shift>::shift_right)),
         ] {
             assert_eq!(arithmetic(expression), Ok(quote!(#function(&(#left), &(#accumulator))?).to_string()));
         }
@@ -5310,7 +5316,7 @@ mod tests {
             "use `|` instead of `||`, because kernel predicates are staged values",
         );
         assert_eq!(
-            arithmetic(parse_quote!(left << accumulator)).unwrap_err(),
+            arithmetic(parse_quote!(left += accumulator)).unwrap_err(),
             "unsupported kernel arithmetic operator",
         );
     }
@@ -5641,8 +5647,8 @@ mod tests {
         assert_eq!(error(quote!(batch(x::field))), "kernel `batch` requires argument names");
         assert_eq!(error(quote!(batch(0))), "kernel `batch` requires argument names");
         assert_eq!(
-            error(quote!(schedule = [1])),
-            "unsupported `kernel` argument `schedule` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
+            error(quote!(unknown = [1])),
+            "unsupported `kernel` argument `unknown` (expected `crate = \"...\"`, `inline`, `inline_helpers(...)`, \
             `batch(...)`, `extension = ...`, `requires = ...`, or `grid(...)`)",
         );
         assert_eq!(error(quote!(grid(i = 1), grid(j = 1))), "duplicate ryft attribute `grid`");
@@ -5744,12 +5750,9 @@ mod tests {
                 #[output(data_type = F32, shape = [4])] output: &mut Array,
             ) {}
         };
-        for attributes in [quote!(grid(i = symbolic(rows))), quote!(extension = Family), quote!(batch(local))] {
+        for attributes in [quote!(grid(i = symbolic(rows))), quote!(batch(local))] {
             let error = KernelParser::new(attributes).extract_code_generator(&function).err().unwrap();
-            assert_eq!(
-                error.to_string(),
-                "peer bindings cannot be combined with `extension`, `batch`, or symbolic grid axes",
-            );
+            assert_eq!(error.to_string(), "peer bindings cannot be combined with `batch` or symbolic grid axes");
         }
 
         let invalid_source = "`peer` must name an earlier local `input`";

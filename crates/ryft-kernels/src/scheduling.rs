@@ -467,6 +467,9 @@ where
                 | KernelOperation::MaskedSwap(_)
                 | KernelOperation::MaskedAtomicAddUpdate(_)
                 | KernelOperation::WindowMask(_) => (1, false),
+                KernelOperation::Extension(_) if operation.is_exchange() => {
+                    return Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason: "exchange points" }));
+                }
                 KernelOperation::Extension(extension) => {
                     let cost = validate_extension_replay_cost(extension).map_err(ProgramError::custom)?;
 
@@ -501,6 +504,14 @@ where
 
             for (input, mode) in effects.reference_accesses() {
                 if mode != ReferenceAccessMode::AtomicAccumulate {
+                    continue;
+                }
+
+                // Tile starts are independent of the reference transforms. A scalar tile can address one element of
+                // an arbitrary view even when the view itself contains many elements.
+                if let KernelOperation::TileStore(store) = operation
+                    && (store.block_shape().contains(&0) || store.block_shape().iter().all(|&size| size == 1))
+                {
                     continue;
                 }
 
@@ -868,6 +879,7 @@ mod tests {
     use crate::authoring::{MappingExpression, ParameterWindow};
     use crate::calls::{KernelCallOperation, KernelParameter};
     use crate::grids::GridAxis;
+    use crate::indexing::TileStoreOperation;
     use crate::memory::{
         AsyncCopyOperation, MaskedAtomicAddUpdateOperation, SCRATCH_OPERATION_NAME, ScratchOperation, WaitOperation,
     };
@@ -2092,6 +2104,45 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_definition_interpret_interleavings_atomic_tile_store() {
+        let vector = ArrayType::new_static(DataType::I32, [3]);
+        let call = KernelCallOperation::from_windows(
+            Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
+            vec![(vector, KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray)],
+            vec![],
+        )
+        .unwrap();
+
+        let definition = |width| {
+            KernelDefinition::trace(call.clone(), |(references, _)| {
+                let context = references[0].context();
+                let start = context.lift(TestValue::Dimension(DimensionValue::constant(1)?))?;
+                let tile = context.lift(TestValue::Array(Array::vector(vec![3i32; width])?))?;
+                let store = TileStoreOperation::new(vec![width], BoundaryPolicy::Masked)?.with_atomic_add();
+                context.bind(store, vec![], &[references[0].clone(), start, tile])?;
+                Ok(())
+            })
+            .unwrap()
+        };
+
+        // A scalar tile is indivisible even when its destination has more than one element.
+        let input = Array::vector(vec![1i32, 2, 3]).unwrap();
+        let options = KernelDebugOptions::new();
+        let scalar: KernelDefinition = definition(1);
+        let executions = scalar.interpret_interleavings(vec![input.clone()], &options, 2).unwrap();
+        assert_eq!(executions.len(), 2);
+        let expected = Ok(vec![Array::vector(vec![1i32, 8, 3]).unwrap()]);
+        assert_eq!(executions[0].result(), &expected);
+        assert_eq!(executions[1].result(), &expected);
+
+        // A multi-element update could interleave with the other program between its two additions.
+        assert_eq!(
+            definition(2).interpret_interleavings(vec![input], &options, 2),
+            Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason: "non-scalar atomic updates" })),
+        );
+    }
+
+    #[test]
     fn test_kernel_definition_interpret_interleavings_masked_atomic_add_update() {
         // Both programs target a single element. Only the mask at point zero enables the update.
         let call = KernelCallOperation::from_windows(
@@ -2421,6 +2472,21 @@ mod tests {
                 Err(ProgramError::custom(KernelSchedulingError::Unsupported {
                     reason: "extension operations of unknown replay cost",
                 })),
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_definition_interpret_interleavings_rejects_exchange_points() {
+        let definition = KernelDefinition::<TestExtension>::trace(scalar_output_call(), |(references, _)| {
+            let operation = KernelOperation::Extension(TestExtension::Exchange { publish: 0, receive: 1 });
+            references[0].context().bind(operation, vec![], &references).map(drop)
+        })
+        .unwrap();
+        for options in extension_step_budgets() {
+            assert_eq!(
+                definition.interpret_interleavings(vec![], &options, 1),
+                Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason: "exchange points" })),
             );
         }
     }

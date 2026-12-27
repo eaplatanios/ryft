@@ -1,17 +1,69 @@
 //! Builds and serializes the host and device code of a Mosaic GPU kernel.
 //!
-//! The host entry point `{kernel_name}_mosaic_gpu` accepts an XLA stream token and an array of buffer pointers.
-//! Each buffer retains its native slot through conversion to a flat memref. The host initializes any TMA descriptors
-//! before launching the device body with its planned shared memory.
+//! This module emits everything around the kernel body and, once the body is complete, serializes the result for the
+//! native Mosaic runtime. It runs during emission only. Planning has already chosen the buffer order, the shared memory
+//! layout and the tensor maps. Use [`Compiler::module`](crate::kernels::gpu::Compiler::module) to inspect a generated
+//! module.
 //!
-//! The compiler lowers NVGPU operations before serialization and leaves the launch intact. Mosaic moves the flat
-//! memref descriptors into the launch before outlining, so the kernel can capture the underlying buffer pointers.
+//! # Generated Module
+//!
+//! The host entry point `{kernel_name}_mosaic_gpu` accepts an XLA stream token and an array of buffer pointers.
+//!
+//! ```text
+//!   ┌─ module {kernel_name} (compute capability as attributes) ─────────────────────────┐
+//!   │  `mosaic_gpu_init_tma_desc`   declaration of the runtime's descriptor initializer │
+//!   │  `global_scratch`             constant memory, sized by the runtime               │
+//!   │  `dynamic_smem`               shared memory symbol, if the kernel uses any        │
+//!   │  `__nv_fmodf`, `__nv_fmod`    declarations for floating-point remainders, if any  │
+//!   │                                                                                   │
+//!   │  ┌─ host function `{kernel_name}_mosaic_gpu`(stream token, buffers) ───────────┐  │
+//!   │  │  1. for each array buffer    load `buffers[slot]` and wrap it in a memref   │  │
+//!   │  │  2. for each tensor map      initialize one 128-byte TMA descriptor         │  │
+//!   │  │  3. launch                   grid, block and cluster extents, shared bytes  │  │
+//!   │  │     ┌─ device body `gpu.launch` ───────────────────────────────────────┐    │  │
+//!   │  │     │  typed views of the shared allocation at their planned offsets   │    │  │
+//!   │  │     │  addresses of the captured TMA descriptors                       │    │  │
+//!   │  │     │  kernel body                                                     │    │  │
+//!   │  │     └──────────────────────────────────────────────────────────────────┘    │  │
+//!   │  └─────────────────────────────────────────────────────────────────────────────┘  │
+//!   └───────────────────────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! A _slot_ is the position of a buffer in the native pointer array. Slots need not be consecutive because XLA inserts
+//! an assertion token between the input and output buffers of some kernels. Each buffer retains its slot through
+//! conversion to a _flat memref_ (i.e., a rank-1 memref of its elements in row-major order). The device body captures
+//! these memrefs from the host function. The host initializes any TMA descriptors before launching the device body.
+//!
+//! # Device Block Arguments
+//!
+//! The launch supplies its indices and extents as block arguments, in triples. All work varies along the first (`x`)
+//! coordinate of each triple.
+//!
+//!   | Block Arguments | Contents                                       | Present            |
+//!   | --------------- | ---------------------------------------------- | ------------------ |
+//!   | 0 to 2          | Block index in the launch grid (`x`, `y`, `z`) | Always             |
+//!   | 3 to 5          | Thread index in the block (`x`, `y`, `z`)      | Always             |
+//!   | 6 to 8          | Launch grid extents, in blocks                 | Always             |
+//!   | 9 to 11         | Block extents, in threads                      | Always             |
+//!   | 12 to 14        | Cluster index (`x`, `y`, `z`)                  | Two-block clusters |
+//!   | 15 to 17        | Launch grid extents, in clusters               | Two-block clusters |
+//!
+//! The kernel body reads argument 3 as its thread index and argument 9 as the number of threads. A single block finds
+//! its logical program through argument 0. A cluster uses argument 12 instead, and argument 0 modulo the cluster size
+//! is the rank of the block within its cluster. A persistent worker starts with that program and then advances by the
+//! number of workers. With a dynamic grid, a block takes every program after its first from the hardware queue.
+//!
+//! # Serialization
+//!
+//! The compiler lowers NVGPU operations before serialization and leaves the launch intact. Mosaic moves the flat memref
+//! descriptors into the launch before outlining, so the kernel can capture the underlying buffer pointers.
 
 use ryft_core::{ArrayType, DataType};
+use ryft_kernels::{GridExecution, KernelExtension, VerifiedKernel};
 use ryft_mlir::dialects::gpu::{Dim3, LaunchProperties};
 use ryft_mlir::dialects::llvm::Linkage;
 use ryft_mlir::dialects::mosaic::gpu::{mosaic_gpu_serde_pass_manager, mosaic_gpu_serde_version};
-use ryft_mlir::dialects::{arith, builtin, func, gpu, llvm, memref, nvvm};
+use ryft_mlir::dialects::{arith, builtin, func, gpu, llvm, memref, nvvm, scf};
 use ryft_mlir::{
     Attribute, Block, Context, DetachedBlock, DialectHandle, Module, Operation, Size, SymbolVisibility, Type, TypeRef,
     UnknownLocationRef, Value, WalkOrder, WalkResult,
@@ -19,27 +71,87 @@ use ryft_mlir::{
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
 use crate::kernels::gpu::lowering::memory::validate_tma_type;
+use crate::kernels::gpu::lowering::pipeline::panel_columns;
 use crate::kernels::gpu::lowering::validation::validate_array;
-use crate::kernels::gpu::lowering::{KernelValue, SharedMemory, append};
+use crate::kernels::gpu::lowering::{KernelValue, Lowering, Participants, Plan, SharedMemory, append};
+use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::{Error, Target};
 
-/// Size in bytes of one CUDA tensor map passed by value to the outlined kernel.
+/// Size in bytes of one CUDA tensor map (i.e., one TMA descriptor) passed by value to the outlined kernel. The
+/// descriptors count toward the kernel's parameter limit, which bounds how many copies a kernel can plan.
 pub(super) const TMA_DESCRIPTOR_BYTES: usize = 128;
+
+/// Shape and shared memory layout of the window that one TMA transfer moves between a global array and shared memory.
+///
+/// Planning selects a window for each transfer. [`build`] turns it into a tensor map on the host, and the device code
+/// looks the descriptor up by the value that owns it together with its window. The two matrix variants hold the shape
+/// `[rows, columns]` of the window in elements. They split the columns into groups, because a tensor map transfers at
+/// most 256 elements along one axis, and they differ in the order in which the groups lie in shared memory. For a
+/// window of two groups `A` and `B` this is:
+///
+/// ```text
+///   global window         `Rows`                    `Swizzled`
+///
+///   row 0  │ A0 │ B0 │    A0 B0 A1 B1 A2 B2 …       A0 A1 A2 … B0 B1 B2 …
+///   row 1  │ A1 │ B1 │    dense rows                every row of a group,
+///   row 2  │ A2 │ B2 │                              then the next group
+/// ```
+///
+/// The resulting tensor maps for a parameter of shape `[height, pitch]` list the slowest axis first.
+///
+///   | Variant    | Tensor Map Shape                 | Window                           | Swizzle         |
+///   | ---------- | -------------------------------- | -------------------------------- | --------------- |
+///   | `Whole`    | Parameter shape                  | Parameter shape                  | None            |
+///   | `Rows`     | `[height, pitch / group, group]` | `[rows, columns / group, group]` | None            |
+///   | `Swizzled` | `[pitch / group, height, group]` | `[columns / group, rows, group]` | 64 or 128 bytes |
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+pub(super) enum TmaWindow {
+    /// The entire dense parameter in its original shape. Explicit asynchronous copies use it, as does an atomic
+    /// addition of a complete tile. Every extent is at most 256.
+    Whole,
+
+    /// Consecutive rows of a potentially strided matrix, stored densely. A group has 256 columns, or all columns of a
+    /// narrower window. Tile reductions from an ordinary shared array use it.
+    Rows([usize; 2]),
+
+    /// Groups of 64 or 128 bytes per row with a matching swizzle. A group has as many columns as [`panel_columns`]
+    /// returns, which is 128 bytes except for a window of 64 columns of an 8-bit type. Product pipelines use it for the
+    /// matrix inputs that the tensor cores read and for the slabs of a reduced product. Explicit products use it for
+    /// the same inputs and for the slabs of a streamed store.
+    Swizzled([usize; 2]),
+}
 
 /// Builds a Mosaic GPU module using the native runtime's host buffer ABI.
 ///
-/// `body` receives the launch block, global buffer memrefs, shared memory memrefs, and TMA descriptor pointers in
-/// declaration order. Each `tma_sources` entry indexes `buffer_layout`. The host captures the descriptor for each
-/// complete window by value through the pinned native Mosaic ABI. This function terminates the launch block.
+/// Returns the unserialized module, whose structure the [module documentation](self) illustrates. The lowering entry
+/// point calls this function once per kernel with a `body` callback that emits the device code. This function
+/// terminates the launch block afterwards.
 ///
 /// Block arguments 0–11 are `block_id.{x,y,z}`, `thread_id.{x,y,z}`, `grid_dim.{x,y,z}`, and `block_dim.{x,y,z}`.
 /// Clustered launches append cluster IDs and grid dimensions in clusters. Arguments 15–17 lower to PTX `%nclusterid`,
-/// which counts clusters along each axis. Physical grid dimensions count CTAs and must be divisible by the target's
-/// cluster dimensions.
+/// which counts clusters along each axis.
 ///
-/// Each entry in `buffer_layout` pairs a slot in the native pointer array with the buffer's static, dense row-major
-/// type. Untiled explicit row-major layouts are accepted. Global and shared memrefs are flat, with one element for
-/// scalar arrays. Shared buffers are typed views into one dynamic allocation at their planned byte offsets.
+/// Global and shared memrefs are flat, with one element for scalar arrays. Shared buffers are typed views into one
+/// dynamic allocation at their planned byte offsets. The launch captures all descriptors by value through the pinned
+/// native Mosaic ABI.
+///
+/// # Parameters
+///
+///   - `mlir_context`: Context that owns the module.
+///   - `target`: Supplies the compute capability, the threads per block and the blocks per cluster.
+///   - `kernel_name`: Name of the module and prefix of the host entry point.
+///   - `buffer_layout`: Pairs of a slot in the native pointer array and the static, dense row-major type of the buffer.
+///     Untiled explicit row-major layouts are accepted.
+///   - `shared_memory`: Planned layout of the shared allocation of each block.
+///   - `tma_sources`: Pairs of an index into `buffer_layout` and the window that the descriptor transfers.
+///   - `grid`: Launch grid extents in physical blocks. The first extent must be divisible by the blocks per cluster.
+///   - `body`: Receives the launch block, the global memrefs in the order of `buffer_layout`, the shared memrefs in the
+///     order of the planned buffers and the descriptor pointers in the order of `tma_sources`.
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] if the grid or a slot exceeds the native limits, if the grid does not consist of complete
+/// clusters or if a TMA source index is out of bounds. Errors from type validation and from `body` propagate.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build<'c, 't, B>(
     mlir_context: &'c Context<'t>,
@@ -47,7 +159,7 @@ pub(super) fn build<'c, 't, B>(
     kernel_name: &str,
     buffer_layout: &[(usize, ArrayType)],
     shared_memory: &SharedMemory,
-    tma_sources: &[usize],
+    tma_sources: &[(usize, TmaWindow)],
     grid: [usize; 3],
     body: B,
 ) -> Result<Module<'c, 't>, Error>
@@ -214,15 +326,251 @@ where
     Ok(module)
 }
 
-/// Converts an admitted scalar data type to its native storage element type. Integer signedness is an operation
-/// property, so all integer memrefs use signless MLIR integers. Boolean storage uses `i1` with one byte per element.
+impl<'c, 't> Lowering<'c, 't> {
+    /// Changes the register limit once per warpgroup. All four warps in each group take the same branch.
+    /// The increase can block until the other group has released its share of the block's register pool.
+    pub(super) fn redistribute_registers(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        limits: [u16; 2],
+    ) -> Result<(), Error> {
+        let context = self.mlir_context;
+        let group = |limit: u16, other: u16| -> Result<_, Error> {
+            let mut body = context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+            let action =
+                if limit < other { nvvm::SetMaxRegisterAction::Decrease } else { nvvm::SetMaxRegisterAction::Increase };
+            let action = context.nvvm_set_max_register_action_attribute(action)?;
+            let count = context.integer_attribute(context.signless_integer_type(32), i64::from(limit));
+            let attributes = [("regCount", count.as_ref()), ("action", action.as_ref())];
+            body.append_operation(nvvm::setmaxregister(&[], &[], &attributes, false, self.location)?)?;
+            body.append_operation(scf::r#yield(&[], self.location)?)?;
+            Ok(body.try_into()?)
+        };
+
+        let width = self.index(block, 128)?;
+        let first = append(
+            block,
+            arith::cmpi(self.thread, width, arith::IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
+        )?;
+        let [left, right] = limits;
+        block.append_operation(scf::r#if(
+            first,
+            &[],
+            group(left, right)?,
+            Some(group(right, left)?),
+            self.location,
+        )?)?;
+
+        Ok(())
+    }
+
+    /// Runs the initial program and one more program per successful cancellation. All threads read the same response.
+    /// The wait publishes the asynchronous write and the fence and barrier protect the response from reuse while
+    /// another thread is reading it.
+    ///
+    /// ```text
+    /// cluster leader  request ───────────┐                             next request
+    ///                                    ▼                                  ▲
+    /// all threads     current program ── wait ── query ── fence ── barrier ─┘
+    /// ```
+    ///
+    /// In a two-block cluster the leader multicasts the response to the same address in both blocks. Each block
+    /// initializes and waits on its own barrier. A failed request ends the loop. Both querying the coordinates of
+    /// a failed request and issuing another request after failure have undefined behavior.
+    pub(super) fn dynamic_grid(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        initial: KernelValue<'c, 't>,
+        storage: KernelValue<'c, 't>,
+        run: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let location = self.location;
+        let address = self.shared_address(block, storage)?;
+        let response = self.shared_pointer_at(block, address)?;
+        let offset = self.integer(block, 64, 16)?;
+        let barrier = append(block, arith::addi(address, offset, location)?)?;
+        let barrier = self.shared_pointer_at(block, barrier)?;
+        let one = self.integer(block, 32, 1)?;
+        self.with_participants(block, Participants::FirstThread, |_, first| {
+            first.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, location)?)?;
+            first.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, location)?)?;
+            Ok(())
+        })?;
+
+        self.barrier(block)?;
+
+        let index = self.mlir_context.index_type().as_ref();
+        let word = self.mlir_context.signless_integer_type(32).as_ref();
+        let zero = self.integer(block, 32, 0)?;
+        let arguments = [(index, location), (word, location)];
+        let mut program = self.mlir_context.block(&arguments);
+        let current = program.argument(0)?.as_ref();
+        let phase = program.argument(1)?.as_ref();
+
+        // Each block receives 16 bytes, even though only one thread in the cluster issues the request.
+        self.with_participants(&mut program, Participants::FirstThread, |lowering, first| {
+            let bytes = lowering.integer(first, 32, 16)?;
+            lowering.expect_transfer(first, barrier, bytes)?;
+
+            let request = |block: &mut DetachedBlock<'c, 't>, attributes| {
+                block.append_operation(nvvm::clusterlaunchcontrol_try_cancel(
+                    &[response, barrier],
+                    &[],
+                    attributes,
+                    false,
+                    location,
+                )?)?;
+                Ok(())
+            };
+
+            if let Some(rank) = lowering.cluster_rank {
+                let zero = lowering.index(first, 0)?;
+                let leader =
+                    append(first, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, location)?)?;
+                let multicast = [("multicast", lowering.mlir_context.unit_attribute().as_ref())];
+                lowering.when(first, leader, |block| request(block, &multicast))
+            } else {
+                request(first, &[])
+            }
+        })?;
+
+        run(self, &mut program, current)?;
+
+        if self.cluster_rank.is_some() {
+            // The peer must acquire the multicast write at cluster scope. The NVVM wait operation only supports block
+            // scope, so repeat the cluster intrinsic until the barrier changes phase.
+            let mut poll = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+            let ready = self.integer_intrinsic(
+                &mut poll,
+                "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta",
+                &[barrier, phase],
+                1,
+            )?;
+            let yes = self.integer(&mut poll, 1, 1)?;
+            let pending = append(&mut poll, arith::xori(ready, yes, location)?)?;
+            poll.append_operation(scf::condition(pending, &[], location)?)?;
+            let mut retry = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+            retry.append_operation(scf::r#yield(&[], location)?)?;
+            program.append_operation(scf::r#while(&[], &[], poll.try_into()?, retry.try_into()?, location)?)?;
+        } else {
+            self.await_transfer(&mut program, barrier, phase)?;
+        }
+
+        // LLVM can speculate the coordinate intrinsic out of a conditional. Keep the test and predicated query in one
+        // instruction sequence. A failed claim returns all ones, outside the signed 32-bit launch range.
+        let query = concat!(
+            "{\n",
+            "  .reg .b128 response;\n",
+            "  .reg .pred success;\n",
+            "  ld.shared.b128 response, [$1];\n",
+            "  clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 success, response;\n",
+            "  mov.b32 $0, 0xffffffff;\n",
+            "  @success clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 $0, response;\n",
+            "}",
+        );
+        let pointer = append(&mut program, arith::trunci(address, word, location)?)?;
+        let id = self.inline_assembly(&mut program, query, "=r,r,~{memory}", &[pointer], word)?;
+        let failure = self.integer(&mut program, 32, u32::MAX.into())?;
+        let success =
+            append(&mut program, arith::cmpi(id, failure, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
+
+        // The returned coordinate identifies the first block. The grid decoder takes the cluster index instead.
+        let next = append(&mut program, arith::index_castui(id, index, location)?)?;
+        let next = if self.cluster_rank.is_some() {
+            let size = self.index(&mut program, 2)?;
+            append(&mut program, arith::divui(next, size, location)?)?
+        } else {
+            next
+        };
+
+        // Publish the local reads before either block can start the next asynchronous write to both responses.
+        self.fence_async_shared(&mut program)?;
+        self.barrier(&mut program)?;
+        if self.cluster_rank.is_some() {
+            self.fence_async_shared_space(&mut program, nvvm::SharedSpace::Cluster)?;
+        }
+
+        let phase = append(&mut program, arith::xori(phase, one, location)?)?;
+        program.append_operation(scf::condition(success, &[next, phase], location)?)?;
+        let mut body = self.mlir_context.block(&arguments);
+        let values = [body.argument(0)?.as_ref(), body.argument(1)?.as_ref()];
+        body.append_operation(scf::r#yield(&values, location)?)?;
+        block.append_operation(scf::r#while(
+            &[initial, zero],
+            &[index, word],
+            program.try_into()?,
+            body.try_into()?,
+            location,
+        )?)?;
+
+        self.with_participants(block, Participants::FirstThread, |_, first| {
+            first.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, location)?)?;
+            Ok(())
+        })
+    }
+
+    /// Decodes one launch index. A dynamic grid supplies the index of a canceled cluster on each subsequent visit.
+    pub(super) fn program<Extension: KernelExtension + Into<GpuOperation>>(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        kernel: &VerifiedKernel<'_, Extension>,
+        plan: &Plan,
+        globals: &[KernelValue<'c, 't>],
+        mut remaining: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let location = self.location;
+        if let Some((count, width)) = plan.channel_groups {
+            let count = self.index(block, count)?;
+            let width = self.index(block, width)?;
+            let group = append(block, arith::remui(remaining, count, location)?)?;
+            self.first_channel = Some(append(block, arith::muli(group, width, location)?)?);
+            remaining = append(block, arith::divui(remaining, count, location)?)?;
+        }
+
+        // Decode the flattened launch index with the last parallel axis varying fastest.
+        let mut coordinates = vec![self.index(block, 0)?; plan.grid_extents.len()];
+        for axis in (0..coordinates.len()).rev() {
+            if kernel.definition().operation().grid().axes()[axis].execution() == GridExecution::Parallel {
+                let extent = self.index(block, plan.grid_extents[axis])?;
+                coordinates[axis] = append(block, arith::remui(remaining, extent, location)?)?;
+                remaining = append(block, arith::divui(remaining, extent, location)?)?;
+            }
+        }
+
+        // The launch already holds the allocations if the block runs several programs.
+        let owns_products = !plan.pairs_products() && !self.products.is_allocated();
+        if owns_products {
+            self.allocate_products(block, &plan.matrix.placement)?;
+        }
+
+        self.grid(block, kernel, plan, globals, &mut coordinates, 0)?;
+
+        if owns_products {
+            self.release_products(block, &plan.matrix.placement)?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Converts an admitted scalar data type to its native storage element type.
+///
+/// Integer signedness is an operation property, so all integer memrefs use signless MLIR integers. Boolean storage uses
+/// `i1` with one byte per element. The 8-bit floating-point formats are stored as `i8`, which keeps their bits. Every
+/// other floating-point type maps to the MLIR type of the same format.
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] for a data type without native storage.
 pub(super) fn element_type<'c, 't>(
     mlir_context: &'c Context<'t>,
     data_type: DataType,
 ) -> Result<TypeRef<'c, 't>, Error> {
     Ok(match data_type {
         DataType::Boolean => mlir_context.signless_integer_type(1).as_ref(),
-        DataType::U8 | DataType::F8E4M3FN | DataType::F8E8M0FNU => mlir_context.signless_integer_type(8).as_ref(),
+        DataType::I8 | DataType::U8 | DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F8E8M0FNU => {
+            mlir_context.signless_integer_type(8).as_ref()
+        }
         DataType::I32 | DataType::U32 => mlir_context.signless_integer_type(32).as_ref(),
         DataType::I64 | DataType::U64 => mlir_context.signless_integer_type(64).as_ref(),
         DataType::F16 => mlir_context.float16_type().as_ref(),
@@ -238,9 +586,21 @@ pub(super) fn element_type<'c, 't>(
     })
 }
 
-/// Serializes verified IR with the pinned Mosaic source version. This replaces the module's operations with their
-/// stable serialized forms in place and enables unregistered dialects in the module's context. Callers use a fresh
-/// compilation context and retain the resulting bytecode.
+/// Serializes a complete module to MLIR bytecode with the pinned Mosaic source version.
+///
+/// The module goes through these steps before any bytes are written.
+///
+///   1. Verify the module.
+///   2. Lower NVGPU operations to NVVM. If the module contains WGMMA instructions, also lower NVVM to LLVM.
+///   3. Replace the operations with their stable serialized forms, which records the serialization version.
+///   4. Verify the module again and check that the recorded version is the pinned [`MOSAIC_GPU_SERDE_VERSION`].
+///
+/// This changes the module in place and enables unregistered dialects in the module's context, so the module is no
+/// longer useful for inspection afterwards. Callers use a fresh compilation context and retain the resulting bytecode.
+///
+/// # Errors
+///
+/// Returns an internal error that names the failed step.
 pub(crate) fn serialize(module: &Module<'_, '_>) -> Result<Vec<u8>, Error> {
     if !module.verify()? {
         return Err(ryft_mlir::Error::internal("the Mosaic GPU source module failed verification").into());
@@ -293,14 +653,20 @@ pub(crate) fn serialize(module: &Module<'_, '_>) -> Result<Vec<u8>, Error> {
         .ok_or_else(|| ryft_mlir::Error::internal("failed to write Mosaic GPU bytecode").into())
 }
 
-/// Attribute identifying a native buffer argument in the pinned Mosaic lowering.
+/// Attribute that gives the native slot of a buffer to the pinned Mosaic lowering. The name is part of the contract
+/// with that lowering, which uses it to identify the buffer, so it must match the pinned version exactly.
 const KERNEL_ARGUMENT_INDEX_ATTRIBUTE: &str = "mosaic_gpu.from_kernel_arg_idx";
 
-/// Attribute identifying the original host memref cast before native lowering.
+/// Unit attribute that marks the original host memref cast of a buffer before native lowering. Like
+/// [`KERNEL_ARGUMENT_INDEX_ATTRIBUTE`], its name must match the pinned Mosaic lowering exactly.
 const ORIGINAL_KERNEL_ARGUMENT_ATTRIBUTE: &str = "mosaic_gpu.original_kernel_arg";
 
-/// Loads the pointer at `buffers[index]` and wraps it in a rank-1 memref descriptor for the array's elements
-/// in row-major order. The native lowering uses the original argument index to identify the buffer.
+/// Loads the pointer at `buffers[index]` in the host function and returns it as a flat memref of the array's elements
+/// in row-major order.
+///
+/// `index` is the native slot of the buffer. The pointer is wrapped in a rank-1 memref descriptor, whose cast to a
+/// memref carries the slot as an attribute because the native lowering uses the original argument index to identify the
+/// buffer.
 fn kernel_argument<'c, 't>(
     mlir_context: &'c Context<'t>,
     block: &mut DetachedBlock<'c, 't>,
@@ -309,10 +675,7 @@ fn kernel_argument<'c, 't>(
     r#type: &ArrayType,
     location: UnknownLocationRef<'c, 't>,
 ) -> Result<KernelValue<'c, 't>, Error> {
-    let (memref, count) = memref_type(mlir_context, r#type, false)?;
     let pointer_type = mlir_context.llvm_pointer_type(0)?.as_ref();
-    let i32_type = mlir_context.signless_integer_type(32);
-    let i64_type = mlir_context.signless_integer_type(64);
     let slot = append(
         block,
         llvm::get_element_ptr(
@@ -325,8 +688,23 @@ fn kernel_argument<'c, 't>(
             location,
         )?,
     )?;
-
     let pointer = append(block, llvm::load(slot, pointer_type, None, false, location)?)?;
+    global_buffer(mlir_context, block, pointer, r#type, Some(index), location)
+}
+
+/// Wraps a global address in a flat memref. Only a pointer taken from the original host argument list has an argument
+/// index. A peer address loaded from the device metadata has the same layout but no such index.
+pub(super) fn global_buffer<'c, 't>(
+    mlir_context: &'c Context<'t>,
+    block: &mut DetachedBlock<'c, 't>,
+    pointer: KernelValue<'c, 't>,
+    r#type: &ArrayType,
+    index: Option<usize>,
+    location: UnknownLocationRef<'c, 't>,
+) -> Result<KernelValue<'c, 't>, Error> {
+    let (memref, count) = memref_type(mlir_context, r#type, false)?;
+    let pointer_type = mlir_context.llvm_pointer_type(0)?.as_ref();
+    let i64_type = mlir_context.signless_integer_type(64);
 
     // The flat memref has one size and a unit stride. Both pointers refer to the start of the allocation.
     let array_type = mlir_context.llvm_array_type(i64_type, 1)?.as_ref();
@@ -342,6 +720,7 @@ fn kernel_argument<'c, 't>(
     let i64_constant = |block: &mut DetachedBlock<'c, 't>, value: usize| {
         append(block, llvm::constant(mlir_context.integer_attribute(i64_type, value as i64), i64_type, location)?)
     };
+
     let mut descriptor = append(block, llvm::undef(descriptor_type, location)?)?;
     descriptor = insert(block, descriptor, pointer, &[0])?;
     descriptor = insert(block, descriptor, pointer, &[1])?;
@@ -353,20 +732,38 @@ fn kernel_argument<'c, 't>(
     descriptor = insert(block, descriptor, stride, &[4, 0])?;
 
     let mut cast = builtin::unrealized_conversion_cast(&[descriptor], &[memref], location)?;
-    cast.set_attribute(KERNEL_ARGUMENT_INDEX_ATTRIBUTE, mlir_context.integer_attribute(i32_type, index as i64));
-    cast.set_attribute(ORIGINAL_KERNEL_ARGUMENT_ATTRIBUTE, mlir_context.unit_attribute());
+    if let Some(index) = index {
+        let i32_type = mlir_context.signless_integer_type(32);
+        cast.set_attribute(KERNEL_ARGUMENT_INDEX_ATTRIBUTE, mlir_context.integer_attribute(i32_type, index as i64));
+        cast.set_attribute(ORIGINAL_KERNEL_ARGUMENT_ATTRIBUTE, mlir_context.unit_attribute());
+    }
+
     append(block, cast)
 }
 
-/// Initializes CUDA tensor maps on the host. The runtime accepts a single LLVM array argument by value, so the
-/// launch captures one aligned array and addresses each descriptor at its original offset.
+/// Initializes one CUDA tensor map per entry of `sources` on the host and returns their addresses in the launch block,
+/// in the same order. Without sources it emits nothing.
+///
+/// The runtime accepts a single LLVM array argument by value, so the launch captures one aligned array and addresses
+/// each descriptor at its original offset (i.e., [`TMA_DESCRIPTOR_BYTES`] times its position). [`TmaWindow`] describes
+/// the tensor map of each window.
+///
+/// # Parameters
+///
+///   - `mlir_context`: Context that owns the module.
+///   - `block`: Block of the host function, which receives the initialization.
+///   - `launch`: Block of the device body, which receives the address calculations.
+///   - `buffers`: Native array of buffer pointers.
+///   - `buffer_layout`: Slot and type of each buffer.
+///   - `sources`: Pairs of an index into `buffer_layout` and a window.
+///   - `location`: Source location of the generated operations.
 fn tma_descriptors<'c, 't>(
     mlir_context: &'c Context<'t>,
     block: &mut DetachedBlock<'c, 't>,
     launch: &mut DetachedBlock<'c, 't>,
     buffers: KernelValue<'c, 't>,
     buffer_layout: &[(usize, ArrayType)],
-    sources: &[usize],
+    sources: &[(usize, TmaWindow)],
     location: UnknownLocationRef<'c, 't>,
 ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
     if sources.is_empty() {
@@ -402,12 +799,10 @@ fn tma_descriptors<'c, 't>(
 
     let one = constant(block, 1)?;
     let storage = append(block, llvm::alloca(one, storage_type, pointer_type, Some(64), false, location)?)?;
-    for (index, &source) in sources.iter().enumerate() {
+    for (index, &(source, matrix)) in sources.iter().enumerate() {
         let (slot, r#type) = buffer_layout
             .get(source)
             .ok_or_else(|| Error::Invalid { message: "the TMA source buffer index is out of bounds".to_owned() })?;
-        validate_tma_type(r#type)?;
-
         let shape = r#type.static_shape().unwrap();
         let shape = shape.dimensions();
         let descriptor = address(block, storage, byte, TMA_DESCRIPTOR_BYTES * index)?;
@@ -415,24 +810,53 @@ fn tma_descriptors<'c, 't>(
         let source_slot = address(block, buffers, pointer_type, *slot)?;
         let source_pointer = append(block, llvm::load(source_slot, pointer_type, None, false, location)?)?;
 
-        // The host initializer takes strides in elements and converts to byte strides for CUDA. These dense
-        // descriptors cover the entire source, so the window and global size vectors are identical.
-        let count = constant(block, shape.len())?;
-        let sizes = append(block, llvm::alloca(count, integer_type, pointer_type, Some(8), false, location)?)?;
-        let strides = append(block, llvm::alloca(count, integer_type, pointer_type, Some(8), false, location)?)?;
-        for (axis, &extent) in shape.iter().enumerate() {
-            let size = constant(block, extent)?;
-            let size_pointer = address(block, sizes, integer_type.as_ref(), axis)?;
-            block.append_operation(llvm::store(size, size_pointer, None, false, location)?)?;
-            let stride = constant(block, shape[axis + 1..].iter().product())?;
-            let stride_pointer = address(block, strides, integer_type.as_ref(), axis)?;
-            block.append_operation(llvm::store(stride, stride_pointer, None, false, location)?)?;
-        }
+        // The host initializer converts element strides to byte strides.
+        let mut vector = |values: &[usize]| -> Result<_, Error> {
+            let count = constant(block, values.len())?;
+            let array = append(block, llvm::alloca(count, integer_type, pointer_type, Some(8), false, location)?)?;
+            for (axis, &value) in values.iter().enumerate() {
+                let value = constant(block, value)?;
+                let pointer = address(block, array, integer_type.as_ref(), axis)?;
+                block.append_operation(llvm::store(value, pointer, None, false, location)?)?;
+            }
+            Ok(array)
+        };
 
-        // These are the runtime element codes. A 64-bit float uses the same raw transport as an unsigned integer.
+        let (rank, sizes, strides, window, swizzle) = match matrix {
+            TmaWindow::Whole => {
+                validate_tma_type(r#type)?;
+                let sizes = vector(shape)?;
+                let strides = (0..shape.len()).map(|axis| shape[axis + 1..].iter().product()).collect::<Vec<_>>();
+                (shape.len(), sizes, vector(&strides)?, sizes, 16)
+            }
+            TmaWindow::Rows([rows, columns]) => {
+                // A tensor map can transfer at most 256 elements along one axis. Adjacent groups still
+                // occupy consecutive columns in the dense shared tile.
+                let group = columns.min(256);
+                let pitch = shape[1];
+                let sizes = vector(&[shape[0], pitch / group, group])?;
+                let strides = vector(&[pitch, group, 1])?;
+                let window = vector(&[rows, columns / group, group])?;
+                (3, sizes, strides, window, 16)
+            }
+            TmaWindow::Swizzled([rows, columns]) => {
+                // Visit all selected rows before moving to the next group. Each row of a group spans one swizzle.
+                let group = panel_columns(r#type.data_type(), columns);
+                let pitch = shape[1];
+                let sizes = vector(&[pitch / group, shape[0], group])?;
+                let strides = vector(&[group, pitch, 1])?;
+                let window = vector(&[columns / group, rows, group])?;
+                (3, sizes, strides, window, group * r#type.data_type().bit_width() / 8)
+            }
+        };
+
+        let count = constant(block, rank)?;
+
+        // The runtime transports 8- and 64-bit floats as unsigned integers of the same width.
         let element = constant(
             block,
             match r#type.data_type() {
+                DataType::F8E4M3FN | DataType::F8E5M2 => 1,
                 DataType::U32 => 3,
                 DataType::U64 | DataType::F64 => 4,
                 DataType::F16 => 5,
@@ -445,11 +869,11 @@ fn tma_descriptors<'c, 't>(
         )?;
 
         // The initializer maps 16 to CU_TENSOR_MAP_SWIZZLE_NONE.
-        let swizzle = constant(block, 16)?;
+        let swizzle = constant(block, swizzle)?;
         block.append_operation(func::call(
             "mosaic_gpu_init_tma_desc",
             func::CallProperties {
-                arguments: [descriptor, source_pointer, element, count, sizes, strides, swizzle, sizes]
+                arguments: [descriptor, source_pointer, element, count, sizes, strides, swizzle, window]
                     .into_iter()
                     .map(Into::into)
                     .collect(),
@@ -465,7 +889,8 @@ fn tma_descriptors<'c, 't>(
     (0..sources.len()).map(|index| address(launch, base, byte, TMA_DESCRIPTOR_BYTES * index)).collect()
 }
 
-/// Returns typed views of the shared allocation in buffer order.
+/// Declares the dynamic shared memory symbol and returns one typed view of it per planned buffer, in buffer order. Each
+/// view starts at the byte offset that planning assigned. A kernel without shared buffers declares no symbol.
 fn dynamic_shared_memory<'c, 't>(
     module: &Module<'c, 't>,
     block: &mut DetachedBlock<'c, 't>,
@@ -506,7 +931,9 @@ fn dynamic_shared_memory<'c, 't>(
     Ok(shared)
 }
 
-/// Returns the flat memref type and its element count. Shared storage uses CUDA address space `3`.
+/// Returns the flat memref type that stores an array and its element count, which is one for a rank-0 array. Shared
+/// storage uses CUDA address space `3`. Returns the error of [`validate_array`] if the array has no dense native
+/// layout.
 pub(super) fn memref_type<'c, 't>(
     mlir_context: &'c Context<'t>,
     r#type: &ArrayType,
@@ -527,15 +954,24 @@ pub(super) fn memref_type<'c, 't>(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use pretty_assertions::assert_eq;
 
     use ryft_core::{Layout, StridedLayout, TiledLayout};
+    use ryft_kernels::{
+        Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration, KernelDefinition,
+        KernelSchedule, KernelSetting,
+    };
     use ryft_mlir::BlockArgumentRef;
+    use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
     use ryft_mlir::dialects::nvgpu;
 
-    use crate::kernels::gpu::DEFAULT_SHARED_MEMORY_BYTES;
-    use crate::kernels::gpu::lowering::tests::{deserialize, integer_constant, producer};
-    use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::lowering::module;
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, producer};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
+    use crate::kernels::gpu::tests::{copy_definition, named_operations, operations};
+    use crate::kernels::gpu::{Compiler, DEFAULT_SHARED_MEMORY_BYTES, Options};
 
     use super::*;
 
@@ -741,12 +1177,197 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_redistribute_registers() {
+        let definition = copy_definition(ArrayType::new_static(DataType::F32, [256]));
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let schedule = KernelSchedule::new();
+        let target = Target::new(9, 0).unwrap().with_threads_per_block(256).unwrap();
+        let mut keys = Vec::new();
+        for limits in [[192, 64], [64, 192]] {
+            // SAFETY: The test inspects the emitted operations without launching the kernel.
+            let choice = unsafe { Schedule::ordinary(&work).with_register_limits(limits) }.unwrap();
+            let options = Options::default().with_loop_schedule(LoopSchedule::Explicit(choice));
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(
+                report.settings()["unverified_register_limits"],
+                KernelSetting::Applied(format!("128 per thread, then {limits:?}")),
+            );
+            keys.push(Compiler.code_generation_key(&target, &options, &report).unwrap());
+
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let [first, second] = named_operations(&module, "nvvm.setmaxregister");
+            let branch = first.parent_operation().unwrap().unwrap();
+            assert_eq!(second.parent_operation().unwrap().unwrap(), branch);
+            assert_ne!(first.parent_block().unwrap(), second.parent_block().unwrap());
+            let split = producer(branch.operand_value(0).unwrap());
+            assert_eq!(
+                split.integer_attribute("predicate").unwrap().signless_value(),
+                IntegerComparisonPredicate::UnsignedLessThan as i64,
+            );
+            assert_eq!(integer_constant(split.operand_value(1).unwrap()), 128);
+            for (operation, limit) in [first, second].into_iter().zip(limits) {
+                let action = operation.attribute("action").unwrap().unwrap();
+                let action = action.cast::<nvvm::SetMaxRegisterActionAttributeRef>().unwrap();
+                assert_eq!(action.value().unwrap().as_str(), if limit < 128 { "decrease" } else { "increase" });
+                assert_eq!(operation.integer_attribute("regCount").unwrap().signless_value(), i64::from(limit));
+            }
+            assert_serializes(&module);
+        }
+        assert_ne!(keys[0], keys[1]);
+    }
+
+    #[test]
+    fn test_lowering_dynamic_grid() {
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3), GridAxis::parallel(4)]).unwrap();
+        let definition: KernelDefinition =
+            KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let choice = Schedule::ordinary(&work).with_dynamic_grid().unwrap();
+        let options = Options::default().with_loop_schedule(LoopSchedule::Explicit(choice));
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new().with_persistent_workers(NonZeroUsize::MIN);
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert_eq!(report.settings()["persistent_workers"], KernelSetting::Ignored("1".into()));
+        assert_eq!(
+            report.settings()["dynamic_grid"],
+            KernelSetting::Applied("response at byte 0, completion barrier at byte 16".into()),
+        );
+
+        let context = Context::new();
+        let (module, _, _, bytes) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(bytes, 24);
+        let [request] = named_operations(&module, "nvvm.clusterlaunchcontrol.try.cancel");
+        assert!(request.attribute("multicast").unwrap().is_none());
+        let [charge] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
+        let [wait] = named_operations(&module, "nvvm.mbarrier.try_wait.parity");
+        assert_eq!(request.operand_value(1).unwrap(), charge.operand_value(0).unwrap());
+        assert_eq!(request.operand_value(1).unwrap(), wait.operand_value(0).unwrap());
+        assert_eq!(integer_constant(charge.operand_value(1).unwrap()), 16);
+
+        // Failure must neither extract an undefined coordinate nor start another request.
+        let [query] = named_operations(&module, "llvm.inline_asm");
+        let assembly = query.string_attribute("asm_string").unwrap().string().to_string();
+        assert!(assembly.contains("@success clusterlaunchcontrol.query_cancel.get_first_ctaid::x"));
+        let [condition] = named_operations(&module, "scf.condition");
+        let success = producer(condition.operand_value(0).unwrap());
+        assert_eq!(success.name().as_str(), Ok("arith.cmpi"));
+        assert_eq!(producer(success.operand_value(0).unwrap()), query);
+        let next = producer(condition.operand_value(1).unwrap());
+        assert_eq!(producer(next.operand_value(0).unwrap()), query);
+        let [steps] = named_operations(&module, "scf.for");
+        assert_eq!(integer_constant(steps.operand_value(1).unwrap()), 3);
+        assert_serializes(&module);
+
+        for unsupported in [Target::new(9, 0).unwrap(), target.clone().with_ptx_version(8, 5)] {
+            assert!(matches!(
+                Plan::new(&kernel, &unsupported, &options, &schedule),
+                Err(Error::Invalid { message })
+                    if message == "a dynamic grid requires SM 100 or later and PTX 8.6 or later",
+            ));
+        }
+        let schedule = schedule.with_maximum_scratch_bytes(23);
+        assert!(matches!(Plan::new(&kernel, &target, &options, &schedule), Err(Error::SharedMemory { .. })));
+
+        let grid = Grid::new(vec![GridAxis::parallel(0)]).unwrap();
+        let empty: KernelDefinition =
+            KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
+        let kernel = empty.verify().unwrap();
+        let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
+        let options = Options::default().with_loop_schedule(LoopSchedule::Explicit(choice));
+        assert!(matches!(
+            Plan::new(&kernel, &target, &options, &schedule),
+            Err(Error::Invalid { message }) if message == "a dynamic grid requires at least one parallel program",
+        ));
+    }
+
+    #[test]
+    fn test_lowering_dynamic_grid_cluster() {
+        let grid = Grid::new(vec![GridAxis::parallel(7)]).unwrap();
+        let definition: KernelDefinition =
+            KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
+        let kernel = definition.verify().unwrap();
+        let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
+        let options = Options::default().with_loop_schedule(LoopSchedule::Explicit(choice));
+        let schedule = KernelSchedule::new();
+        let cluster = |major, minor| Target::new(major, minor).unwrap().with_blocks_per_cluster(2).unwrap();
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &cluster(10, 0), &options, &schedule).unwrap();
+
+        // Every block charges its local barrier. Only the first thread in the first block issues the request.
+        let [request] = named_operations(&module, "nvvm.clusterlaunchcontrol.try.cancel");
+        assert!(request.attribute("multicast").unwrap().is_some());
+        let [charge] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
+        let leader = request.parent_operation().unwrap().unwrap();
+        assert_eq!(leader.parent_operation().unwrap(), charge.parent_operation().unwrap());
+        let first = producer(charge.parent_operation().unwrap().unwrap().operand_value(0).unwrap());
+        assert_eq!(first.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(), 3);
+        assert_eq!(integer_constant(first.operand_value(1).unwrap()), 1);
+        let rank = producer(leader.operand_value(0).unwrap());
+        assert_eq!(producer(rank.operand_value(0).unwrap()).name().as_str(), Ok("arith.remui"));
+        assert_eq!(integer_constant(rank.operand_value(1).unwrap()), 0);
+        let [wait] = named_operations(&module, "llvm.call_intrinsic");
+        assert_eq!(
+            wait.string_attribute("intrin").unwrap().string().as_str(),
+            Ok("llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta"),
+        );
+        assert_eq!(request.operand_value(1).unwrap(), wait.operand_value(0).unwrap());
+        assert_eq!(charge.operand_value(0).unwrap(), wait.operand_value(0).unwrap());
+
+        // Both the initial launch and a successful claim feed a cluster index to the grid decoder.
+        let [program, _] = named_operations(&module, "scf.while");
+        assert_eq!(program.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(), 12);
+        let [_, condition] = named_operations(&module, "scf.condition");
+        let next = producer(condition.operand_value(1).unwrap());
+        assert_eq!(next.name().as_str(), Ok("arith.divui"));
+        assert_eq!(integer_constant(next.operand_value(1).unwrap()), 2);
+        let [query] = named_operations(&module, "llvm.inline_asm");
+        let cast = producer(next.operand_value(0).unwrap());
+        assert_eq!(producer(cast.operand_value(0).unwrap()), query);
+
+        // Both barriers must be visible before the first multicast, and all readers must finish before reuse.
+        let [publish] = named_operations(&module, "nvvm.fence.mbarrier.init");
+        let [release, acquire] = named_operations(&module, "nvvm.fence.proxy");
+        let [setup, _, reuse] = named_operations(&module, "nvvm.cluster.wait");
+        let mut sequence = operations(&module).into_iter();
+        for event in [publish, setup, charge, request, wait, query, release, reuse, acquire, condition] {
+            assert!(sequence.any(|operation| operation == event));
+        }
+        assert_serializes(&module);
+
+        for supported in [
+            cluster(10, 3).with_ptx_version(8, 8),
+            cluster(10, 7).with_ptx_version(9, 4),
+            cluster(11, 0).with_ptx_version(9, 0),
+            cluster(12, 1).with_ptx_version(8, 8),
+        ] {
+            Compiler.admit(&kernel, &supported, &options, &schedule).unwrap();
+        }
+        for unsupported in [
+            cluster(10, 3).with_ptx_version(8, 7),
+            cluster(10, 7).with_ptx_version(9, 3),
+            cluster(11, 0).with_ptx_version(8, 8),
+            cluster(12, 9),
+        ] {
+            assert!(matches!(
+                Compiler.module(&context, &kernel, &unsupported, &options, &schedule),
+                Err(Error::Invalid { message })
+                    if message == "a two-block dynamic grid requires cluster launch control multicast",
+            ));
+        }
+    }
+
+    #[test]
     fn test_element_type() {
         let mlir_context = Context::new();
         for (data_type, expected) in [
             (DataType::Boolean, "i1"),
+            (DataType::I8, "i8"),
             (DataType::U8, "i8"),
             (DataType::F8E4M3FN, "i8"),
+            (DataType::F8E5M2, "i8"),
             (DataType::F8E8M0FNU, "i8"),
             (DataType::I32, "i32"),
             (DataType::U32, "i32"),
@@ -760,7 +1381,7 @@ mod tests {
             assert_eq!(element_type(&mlir_context, data_type).unwrap().to_string(), expected);
         }
 
-        for data_type in [DataType::Token, DataType::I8, DataType::I16, DataType::U16] {
+        for data_type in [DataType::Token, DataType::I16, DataType::U16] {
             assert!(matches!(
                 element_type(&mlir_context, data_type),
                 Err(Error::Unsupported { operation: "buffer", reason })
@@ -848,23 +1469,37 @@ mod tests {
             &mlir_context,
             &Target::new(9, 0).unwrap(),
             "descriptors",
-            &[(2, ArrayType::new_static(DataType::I64, [4])), (5, ArrayType::new_static(DataType::BF16, [2, 8]))],
+            &[
+                (2, ArrayType::new_static(DataType::I64, [4])),
+                (5, ArrayType::new_static(DataType::BF16, [2, 8])),
+                (8, ArrayType::new_static(DataType::F32, [256, 1024])),
+                (9, ArrayType::new_static(DataType::F8E4M3FN, [256, 512])),
+                (10, ArrayType::new_static(DataType::F8E5M2, [256, 512])),
+            ],
             &SharedMemory::default(),
-            &[1, 0],
+            &[
+                (1, TmaWindow::Whole),
+                (0, TmaWindow::Whole),
+                (2, TmaWindow::Rows([16, 512])),
+                (2, TmaWindow::Swizzled([64, 32])),
+                (3, TmaWindow::Swizzled([64, 512])),
+                (4, TmaWindow::Swizzled([128, 64])),
+            ],
             [1, 1, 1],
             |_, _, _, descriptors| {
-                assert_eq!(descriptors.len(), 2);
+                assert_eq!(descriptors.len(), 6);
                 Ok(())
             },
         )
         .unwrap();
         assert!(module.verify().unwrap());
 
-        // The descriptors use buffer indices 1 and 0, which map to native slots 5 and 2.
+        // Two descriptors address slot 8. Dense rows keep adjacent column groups together. The swizzled
+        // layout visits all rows before the next group. A half panel uses a 64-byte swizzle.
         let mut stores = Vec::new();
         let mut calls = Vec::new();
         let mut capture = None;
-        let maps = mlir_context.llvm_array_type(mlir_context.signless_integer_type(8), 256).unwrap();
+        let maps = mlir_context.llvm_array_type(mlir_context.signless_integer_type(8), 768).unwrap();
         for operation in operations(&module) {
             match operation.name().as_str().unwrap() {
                 "llvm.store" => {
@@ -885,11 +1520,17 @@ mod tests {
 
         let storage = capture.unwrap();
         assert_eq!(producer(storage).integer_attribute("alignment").unwrap().signless_value(), 64);
-        assert_eq!(calls.len(), 2);
-        assert_eq!(stores.len(), 6);
-        for (index, (slot, code, sizes, strides)) in
-            [(5, 7, &[2, 8][..], &[8, 1][..]), (2, 10, &[4][..], &[1][..])].into_iter().enumerate()
-        {
+        let expected = [
+            (5, 7, &[2, 8][..], &[8, 1][..], 16, &[2, 8][..]),
+            (2, 10, &[4][..], &[1][..], 16, &[4][..]),
+            (8, 6, &[256, 4, 256][..], &[1024, 256, 1][..], 16, &[16, 2, 256][..]),
+            (8, 6, &[32, 256, 32][..], &[32, 1024, 1][..], 128, &[1, 64, 32][..]),
+            (9, 1, &[4, 256, 128][..], &[128, 512, 1][..], 128, &[4, 64, 128][..]),
+            (10, 1, &[8, 256, 64][..], &[64, 512, 1][..], 64, &[1, 128, 64][..]),
+        ];
+        assert_eq!(calls.len(), expected.len());
+        assert_eq!(stores.len(), 42);
+        for (index, (slot, code, sizes, strides, bytes, tile)) in expected.into_iter().enumerate() {
             let call = calls[index];
             assert_eq!(call.attribute("callee").unwrap().unwrap().to_string(), "@mosaic_gpu_init_tma_desc");
             let arguments = call.operand_values().collect::<Result<Vec<_>, _>>().unwrap();
@@ -904,12 +1545,11 @@ mod tests {
             let slot_pointer = producer(producer(source).operand_value(0).unwrap());
             assert_eq!(slot_pointer.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(), 1);
             assert_eq!(slot_pointer.dense_integer_32_array_attribute_usize_value("rawConstantIndices", 0), Ok(slot));
-            for (argument, expected) in [(element, code), (rank, sizes.len() as i64), (swizzle, 16)] {
+            for (argument, expected) in [(element, code), (rank, sizes.len() as i64), (swizzle, bytes)] {
                 assert_eq!(producer(argument).integer_attribute("value").unwrap().signless_value(), expected);
             }
 
-            assert_eq!(shape, window);
-            for (pointer, expected) in [(shape, sizes), (steps, strides)] {
+            for (pointer, expected) in [(shape, sizes), (steps, strides), (window, tile)] {
                 let actual = stores
                     .iter()
                     .filter(|(base, _, _)| *base == pointer)

@@ -236,7 +236,14 @@ impl Array {
         } else {
             r#type.with_layout(Layout::from_pjrt(buffer.specification()?.layout)?)
         };
-        Self::from_addressable_buffers_internal(session, r#type, Some(sharding), mesh, None, vec![buffer], false)
+
+        let array =
+            Self::from_addressable_buffers_internal(session, r#type, Some(sharding), mesh, None, vec![buffer], false)?;
+
+        // Slices and concatenations of shard regions run on this device alone, even when the whole array belongs
+        // to a session with a named mesh.
+        let session = session.with_derived_mesh(&array);
+        array.with_session(&session)
     }
 
     /// Returns this array, which a host upload of a placement has just created on the calling thread (e.g., with

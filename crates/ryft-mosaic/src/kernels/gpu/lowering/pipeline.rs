@@ -1,53 +1,388 @@
-//! Proves which tile loads a Mosaic GPU loop can issue ahead of their consumers.
+//! Proves which tile loads of a loop can be issued ahead of the iterations that consume them and plans the copy ring.
 //!
-//! An eligible loop has a known counter range or a runtime limit that can only shorten that range. Each tile must come
-//! from a read-only parameter and fit its mapped window for every iteration. A product pipeline can also fill a whole
-//! tile with padding when an indirect index falls outside that window. The compiler reconstructs element starts from
-//! the future counter, unchanged inputs and a read-only index table. The original ordered checks stay in place.
+//! A tile that is copied from global memory only when an iteration needs it makes that iteration wait for the whole
+//! transfer. A copy pipeline issues the copy for a later iteration while the current one computes. This is only sound
+//! if the compiler can compute the address of the future tile and knows that no iteration in between can change its
+//! contents. This module proves both facts and describes the result as a [`Pipeline`].
+//!
+//! During planning, [`plan_loop`] analyzes ordinary loops for [`Plan`]. [`plan_product_loop`] serves the product
+//! pipeline in `products.rs` and [`plan_reducing_loop`] serves the two-block schedules in `dual/`. All three share the
+//! proof in `plan_copies`. During emission, the [`Lowering`] functions at the end of this module recompute each proven
+//! address for a future counter and issue the copies. The warmup, the waits and the drain of ordinary loops live in
+//! [`memory`](crate::kernels::gpu::lowering::memory).
+//!
+//! # Timeline of an Ordinary Loop
+//!
+//! The tile of counter value `i` always occupies slot `i % stages`. With three stages and counter values 0 to `,
+//! the copies and reads of one load proceed as follows, from top to bottom.
+//!
+//! ```text
+//! ┌────────────────────┬─────────────────────┬─────────────────────┬─────────────────────┐
+//! │ Step               │ Slot 0              │ Slot 1              │ Slot 2              │
+//! ├────────────────────┼─────────────────────┼─────────────────────┼─────────────────────┤
+//! │ warmup, distance 0 │ issue tile 0        │                     │                     │
+//! │ warmup, distance 1 │ hold tile 0         │ issue tile 1        │                     │
+//! │ iteration 0        │ wait, read tile 0   │ hold tile 1         │ issue tile 2        │
+//! │ iteration 1        │ issue tile 3        │ wait, read tile 1   │ hold tile 2         │
+//! │ iteration 2        │ hold tile 3         │ issue tile 4        │ wait, read tile 2   │
+//! │ iteration 3        │ wait, read tile 3   │ hold tile 4         │                     │
+//! │ iteration 4        │                     │ wait, read tile 4   │                     │
+//! │ drain              │                     │                     │                     │
+//! └────────────────────┴─────────────────────┴─────────────────────┴─────────────────────┘
+//! ```
+//!
+//! A held slot contains an issued tile that the loop has yet to read. Even if the transfer has already finished,
+//! the next copy into that slot must wait for the readers to finish. A blank cell holds no live tile.
+//!
+//!   1. `Lowering::begin_pipeline` initializes one transaction barrier per stage if the loop uses bulk copies.
+//!   2. The warmup issues the first `stages - 1` tiles before the loop starts.
+//!   3. Each iteration first issues the tile that is `stages - 1` iterations ahead, then waits for its own tile. A
+//!      block barrier publishes that tile before the body reads it.
+//!   4. The block barrier at the end of the body retires the readers, so the next iteration can refill the slot.
+//!   5. The drain leaves no copy group outstanding and invalidates the transaction barriers.
+//!
+//! Every issue is guarded by `future < end`, where `end` includes the runtime limit. No copy starts for an iteration
+//! that will not run, so iterations 3 and 4 issue nothing. With `cp.async`, they still commit an empty copy group,
+//! which keeps the wait depth constant at `stages - 1`.
+//!
+//! In a product pipeline, the copy issuer runs its own loop over the iterations instead of a warmup. From iteration
+//! `stages` onward it first waits for the release of the slot that iteration `i - stages` used. There, slots count
+//! iterations from zero even if the counter starts elsewhere. The two-block schedules use only the proven windows of a
+//! [`Pipeline`] and arrange their own storage and transfers.
+//!
+//! # Ring Layout
+//!
+//! An ordinary loop gives each load its own ring. A product pipeline places all tiles of an iteration in one slot,
+//! followed by one 32-bit word per index table. The example shows two loads `A` and `B`, first with three stages and
+//! then with two stages and two tables.
+//!
+//! ```text
+//! ordinary loop (`plan_loop`), one buffer per load
+//! ┌──────────┬──────────┬──────────┐  ┌──────────┬──────────┬──────────┐
+//! │ A slot 0 │ A slot 1 │ A slot 2 │  │ B slot 0 │ B slot 1 │ B slot 2 │
+//! └──────────┴──────────┴──────────┘  └──────────┴──────────┴──────────┘
+//!
+//! product pipeline (`plan_product_loop`), one buffer with every load in each slot
+//! ┌───┬───┬─────────┬─────────┬─────────┬───┬───┬─────────┬─────────┬─────────┐
+//! │ A │ B │ table 0 │ table 1 │ padding │ A │ B │ table 0 │ table 1 │ padding │
+//! └───┴───┴─────────┴─────────┴─────────┴───┴───┴─────────┴─────────┴─────────┘
+//! ├─────────────── slot 0 ──────────────┼─────────────── slot 1 ──────────────┤
+//! ```
+//!
+//! # Eligibility
+//!
+//! A load can run ahead if all of the following hold.
+//!
+//!   - **Loop:** [`VerifiedKernel::loop_bounds`] recognizes the counter range. A runtime limit is allowed because it
+//!     can only shorten that range. At least two stages remain after clipping the request to [`MAXIMUM_COPY_GROUPS`]
+//!     and the number of iterations. A reducing loop accepts one stage.
+//!   - **Body:** The body contains no explicit asynchronous copy. An ordinary body has a single caller, runs in a
+//!     single-block cluster and can contain nested bounded loops but no other nested regions. A product body contains
+//!     no nested regions.
+//!   - **Source:** The reference names a kernel parameter directly, without transforms. The parameter is read-only. A
+//!     product pipeline also accepts a read-write parameter whose tile it replaces in place, provided that the read
+//!     precedes the store, both cover the same tile and different iterations write disjoint tiles.
+//!   - **Window:** The block mapping selects a complete window for every program. The tile lies inside that window in
+//!     every iteration. The exception is a masked load indexed by a table, which can also lie wholly outside the window
+//!     if tiles are aligned. Such a tile is filled with its constant padding.
+//!   - **Start:** Every coordinate has the form `scale * index + offset` with a known maximum, as described by
+//!     [`Start`]. The [`Index`] is the counter, its quotient or masked bits, an unchanged loop input or an entry of a
+//!     read-only [`IndexTable`]. An ordinary loop can follow one table and a product pipeline can follow several.
+//!   - **Transfer:** The tile is contiguous and aligned for a bulk copy of a multiple of 16 bytes, or its rows are
+//!     aligned for transfers of 16, 8 or 4 bytes. A product pipeline requires a bulk copy or a [`MatrixCopy`] for every
+//!     tile.
+//!
+//! In an ordinary loop, a load that fails a condition stays in its own iteration while the others run ahead. For tiles
+//! with 8-bit elements, the planner records the reason as [`LoopLoad::Fallback`]. If the loop itself requests several
+//! stages, [`Plan`] turns the failure into an error. In a product pipeline or a reducing loop, one ineligible load
+//! rejects the whole schedule. See [`CopySchedule`].
+//!
+//! An explicit tensor memory product can also use [`MatrixCopy`] without lookahead. [`matrix_transfers`]
+//! checks that each load can wait until the product and that each block can transfer its part of both matrices.
+//! A [`ProductRing`](crate::kernels::gpu::lowering::products::ProductRing) runs such copies ahead of their products.
+//!
+//! A product pipeline can eliminate checked scalar conversions only when the full input range is valid.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayType, Atom, AtomId,
-    ComparisonDirection, Concretizable, DataType, DimensionOperation, Instruction, InstructionId, RegionRef, Typed,
-    ValueId,
+    ComparisonDirection, Concretizable, DataType, DimensionOperation, EffectClass, Instruction, InstructionId,
+    Operation, RegionRef, Typed, ValueId,
 };
 use ryft_kernels::{
     BoundaryPolicy, KernelDefinition, KernelExtension, KernelOperation, KernelParameterAccess, VerifiedKernel,
 };
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
-use ryft_mlir::dialects::{arith, llvm, scf, vector};
-use ryft_mlir::{Block, DetachedBlock, Type, Value};
+use ryft_mlir::dialects::{arith, llvm, nvvm, scf, vector};
+use ryft_mlir::{Attribute, Block, DetachedBlock, Type, Value};
 
-use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, append, arrays};
-use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS};
+use crate::kernels::gpu::lowering::validation::{atom_use_counts, tmem_operation};
+use crate::kernels::gpu::lowering::{
+    KernelValue, LoopLoad, Lowered, Lowering, Participants, Plan, Reference, append, arrays,
+};
+use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::tmem::TmemOperation;
+use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS, Target};
 
-/// A loop whose eligible loads share a single completion signal per iteration.
+/// Number of 16-bit elements in one row of a 128-byte swizzle group (i.e., 64).
+pub(super) const MATRIX_COLUMNS: usize = swizzle_columns(DataType::BF16);
+
+/// Byte alignment of a swizzled matrix in shared memory.
+///
+/// A 128-byte swizzle repeats every eight rows, which is `8 * 128 = 1024` bytes. Hardware derives the pattern from the
+/// bits of the byte address, so a matrix that starts at a multiple of 1024 begins at the first row of the pattern. This
+/// keeps its base offset zero. Refer to [`MatrixCopy`] for the layout.
+pub(super) const MATRIX_ALIGNMENT: usize = 1024;
+
+/// Returns the number of elements of `data_type` in one 128-byte row of a swizzle group, which is the innermost
+/// dimension of the tensor map (e.g., 64 for `BF16` and 128 for `F8E4M3FN`).
+pub(super) const fn swizzle_columns(data_type: DataType) -> usize {
+    128 * 8 / data_type.bit_width()
+}
+
+/// Returns the number of columns in one swizzle group of a matrix with the given number of columns.
+///
+/// This is [`swizzle_columns`] except for a 64-column matrix with 8-bit elements. A block that owns half of a
+/// 128-column FP8 matrix transfers one 64-byte swizzle per row.
+pub(super) fn panel_columns(data_type: DataType, columns: usize) -> usize {
+    if columns == 64 && data_type.bit_width() == 8 { 64 } else { swizzle_columns(data_type) }
+}
+
+/// A matrix tile that a TMA copy transfers from a complete parameter into swizzled shared memory.
+///
+/// The rows of the tile can be strided in global memory. The tensor map gathers them, so a tile does not need to be
+/// contiguous like a [bulk copy](Lowering::bulk_copy). The planners create one instance per matrix, `module.rs` builds
+/// the matching tensor map on the host and [`Lowering::copy_matrix`] issues the transfer. Sibling loops can share the
+/// tensor map of a parameter. A [slab](Self::slab) describes the opposite direction, in which
+/// [`Lowering::store_product`] writes a part of an output tile from shared to global memory.
+///
+/// The transfer splits the columns into groups of [`panel_columns`] and stores all rows of one group before the next
+/// group. Within a group, the 16-byte sectors of each row are permuted. With the 128-byte swizzle, the sector index is
+/// combined by exclusive or with the row index modulo eight.
+///
+/// ```text
+/// shared memory order of a matrix with R rows
+/// ┌──────────────────────────┬──────────────────────────┬───┐
+/// │ group 0, rows 0 to R - 1 │ group 1, rows 0 to R - 1 │ ┄ │
+/// └──────────────────────────┴──────────────────────────┴───┘
+///
+/// source sector (16 bytes) held at each byte offset of a group row
+/// byte offset      0   16   32   48   64   80   96  112
+/// row 0 mod 8      0    1    2    3    4    5    6    7
+/// row 1 mod 8      1    0    3    2    5    4    7    6
+/// row 2 mod 8      2    3    0    1    6    7    4    5
+/// row 3 mod 8      3    2    1    0    7    6    5    4
+/// row 4 mod 8      4    5    6    7    0    1    2    3
+/// row 5 mod 8      5    4    7    6    1    0    3    2
+/// row 6 mod 8      6    7    4    5    2    3    0    1
+/// row 7 mod 8      7    6    5    4    3    2    1    0
+/// ```
+///
+/// The matrix descriptors name the same swizzle, so either orientation of a product can read the same tile.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) struct MatrixCopy {
+    /// Entry input that owns the tensor map.
+    input: ValueId,
+
+    /// Position of that input in the kernel call.
+    parameter: usize,
+
+    /// Element type of the source matrix.
+    data_type: DataType,
+
+    /// Number of rows and columns transferred per copy, in elements.
+    shape: [usize; 2],
+}
+
+impl MatrixCopy {
+    /// Describes a transfer of `shape`, or returns `None` if one tensor map box cannot express it.
+    ///
+    /// The box has the dimensions `[groups, rows, group columns]`. It must span whole swizzle groups and a multiple of
+    /// eight rows, with at most 256 positions along each of the two outer axes. The caller must check the alignment of
+    /// the tile within its parameter.
+    fn new(input: ValueId, parameter: usize, data_type: DataType, shape: &[usize]) -> Option<Self> {
+        let &[rows, columns] = shape else { return None };
+        if !matches!(data_type, DataType::F16 | DataType::BF16 | DataType::F8E4M3FN | DataType::F8E5M2) {
+            return None;
+        }
+
+        let group = panel_columns(data_type, columns);
+        if rows > 256 || columns / group > 256 || !rows.is_multiple_of(8) || !columns.is_multiple_of(group) {
+            return None;
+        }
+
+        Some(Self { input, parameter, data_type, shape: [rows, columns] })
+    }
+
+    /// Describes the tile that the block mapping of a read-only entry input selects from the full parameter.
+    ///
+    /// Returns `None` if `input` is not an entry input, the parameter is not read-only, its mapping can select a
+    /// partial tile, its elements are not `BF16` or FP8 or the shape does not fit one tensor map box. Complete tiles
+    /// start at multiples of their extents, so the only remaining stride to check is the physical row pitch, which must
+    /// span whole swizzle groups.
+    pub(super) fn entry<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        input: ValueId,
+    ) -> Option<Self> {
+        let definition = kernel.definition();
+        if input.region() != definition.body().entry() {
+            return None;
+        }
+
+        let call = definition.operation();
+        let position = source_parameter(definition, input)?;
+        let parameter = call.parameters().get(position)?;
+        let mapping = parameter.mapping();
+        let array = parameter.r#type();
+        let matrix = Self::new(input, position, array.data_type(), mapping.block_shape())?;
+        let shape = array.static_shape()?;
+        if parameter.access() != KernelParameterAccess::ReadOnly
+            || !matches!(array.data_type(), DataType::BF16 | DataType::F8E4M3FN | DataType::F8E5M2)
+            || !mapping.has_complete_tiles(call.grid(), shape.dimensions())
+            || !shape.dimensions()[1].is_multiple_of(swizzle_columns(matrix.data_type))
+        {
+            return None;
+        }
+
+        Some(matrix)
+    }
+
+    /// Describes this block's part of a tile load from a complete read-only parameter window. The grid mapping,
+    /// the start within the window and the split between blocks must all preserve whole swizzle groups.
+    fn tile<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        id: InstructionId,
+        starts: &[Option<Start>],
+        axis: usize,
+        blocks: usize,
+    ) -> Option<Self> {
+        let definition = kernel.definition();
+        let instruction = definition.body().instruction(id).ok()?;
+        let KernelOperation::TileLoad(load) = instruction.operation() else { return None };
+        let &[rows, columns] = load.block_shape() else { return None };
+        let source = ValueId::new(id.region(), instruction.inputs()[0]);
+        let position = source_parameter(definition, source)?;
+        let call = definition.operation();
+        let parameter = &call.parameters()[position];
+        let mapping = parameter.mapping();
+        let array = parameter.r#type();
+        let shape = array.static_shape()?;
+        let row = starts[instruction.inputs()[1].index()]?;
+        let column = starts[instruction.inputs()[2].index()]?;
+        if parameter.access() != KernelParameterAccess::ReadOnly
+            || !matches!(array.data_type(), DataType::BF16 | DataType::F16)
+            || !load.transforms().is_empty()
+            || !mapping.has_complete_tiles(call.grid(), shape.dimensions())
+            || !shape.dimensions()[1].is_multiple_of(MATRIX_COLUMNS)
+            || !mapping.block_shape()[1].is_multiple_of(MATRIX_COLUMNS)
+            || row.maximum.checked_add(rows)? > mapping.block_shape()[0]
+            || column.maximum.checked_add(columns)? > mapping.block_shape()[1]
+            || !column.is_multiple_of(MATRIX_COLUMNS)
+        {
+            return None;
+        }
+
+        let entry = definition.body().entry_region_ref();
+        let input = ValueId::new(entry.id(), entry.input_ids()[position]);
+
+        let mut tile = [rows, columns];
+        tile[axis] /= blocks;
+
+        Self::new(input, position, array.data_type(), &tile)
+    }
+
+    /// Describes one slab of the tile that the block mapping of an entry input selects. A slab has the 128 rows of one
+    /// block and the columns of one swizzle group, and [`Lowering::store_product`] writes a tile slab by slab.
+    ///
+    /// Returns `None` if a slab does not fit one tensor map box or if the tiles or the rows of the parameter do not
+    /// span whole swizzle groups. The caller must check that the mapping only selects complete tiles.
+    pub(super) fn slab<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        input: ValueId,
+    ) -> Option<Self> {
+        let definition = kernel.definition();
+        let position = source_parameter(definition, input)?;
+        let parameter = &definition.operation().parameters()[position];
+        let array = parameter.r#type();
+        let columns = swizzle_columns(array.data_type());
+        let matrix = Self::new(input, position, array.data_type(), &[128, columns])?;
+        let extents = [parameter.mapping().block_shape()[1], array.static_shape()?.dimensions()[1]];
+        extents.iter().all(|extent| extent.is_multiple_of(columns)).then_some(matrix)
+    }
+
+    /// Returns the entry input that owns the descriptor.
+    pub(super) fn input(self) -> ValueId {
+        self.input
+    }
+
+    /// Returns the parameter whose global address initializes the descriptor.
+    pub(super) fn parameter(self) -> usize {
+        self.parameter
+    }
+
+    /// Returns the element type of the source matrix.
+    pub(super) fn data_type(self) -> DataType {
+        self.data_type
+    }
+
+    /// Returns the number of rows and columns of the tile, before subdividing its columns into swizzle groups.
+    pub(super) fn shape(self) -> [usize; 2] {
+        self.shape
+    }
+
+    /// Returns the number of bytes that one transfer credits to its completion barrier.
+    pub(super) fn bytes(self) -> usize {
+        self.shape[0] * self.shape[1] * (self.data_type.bit_width() / 8)
+    }
+
+    /// Selects a smaller tensor map box within the same parameter. The new `shape` must satisfy the same constraints as
+    /// the original and cannot exceed it along either axis.
+    pub(super) fn panel(self, shape: [usize; 2]) -> Self {
+        debug_assert!(Self::new(self.input, self.parameter, self.data_type, &shape).is_some());
+        debug_assert!(shape[0] <= self.shape[0] && shape[1] <= self.shape[1]);
+        Self { shape, ..self }
+    }
+}
+
+/// The copy plan of one loop. It holds the counter range and the loads that run ahead, which share a single completion
+/// signal per iteration.
+///
+/// [`plan_loop`], [`plan_product_loop`] and [`plan_reducing_loop`] build it. [`Plan`] keeps the pipelines of ordinary
+/// loops by body region, sizes their rings and assigns their transaction barriers. A product schedule owns its pipeline
+/// instead. Emission reads the plan to issue, wait for and address each tile.
 pub(super) struct Pipeline {
-    /// Position of the induction variable in the loop state.
+    /// Position of the counter (i.e., the induction variable) in the loop state.
     counter: usize,
 
     /// Counter values before applying any runtime limit.
     range: Range<usize>,
 
-    /// Position of the invariant exclusive runtime limit, if present.
+    /// Position of the invariant exclusive runtime limit in the loop state, if present.
     limit: Option<usize>,
 
-    /// Number of slots per load.
+    /// Number of iterations whose tiles can be live at once, which is also the number of slots per load.
     stages: usize,
 
-    /// Number of transaction barrier slots reserved by enclosing loops.
+    /// Number of transaction barriers (8 bytes each) reserved by enclosing loops in the shared barrier array.
     barrier_offset: usize,
 
-    /// Read-only byte table supplying an indirect tile index. All dependent loads share one lookup per copy group.
-    table: Option<IndexTable>,
+    /// Read-only tables supplying indirect tile indices. All dependent loads share one lookup per copy group. Only a
+    /// product pipeline can have more than one table.
+    tables: Vec<IndexTable>,
 
-    /// Eligible tiles in body instruction order.
+    /// Eligible tiles in slot order. This is the body instruction order unless a matrix had to move first for
+    /// alignment.
     loads: Vec<PipelineLoad>,
 
-    /// Combined transfer size when every tile occupies one contiguous interval aligned to 16 bytes.
+    /// Combined transfer size of one iteration in bytes, or `None` if any tile supports neither a contiguous bulk copy
+    /// nor a matrix transfer.
     bulk_bytes: Option<usize>,
+
+    /// Tiles that a product pipeline writes in every iteration, in body instruction order.
+    stores: Vec<PipelineStore>,
 }
 
 impl Pipeline {
@@ -78,36 +413,70 @@ impl Pipeline {
 
     /// Returns the instruction that reads this iteration's indirect tile index.
     pub(super) fn table_instruction(&self) -> Option<InstructionId> {
-        self.table.as_ref().map(|table| table.instruction)
+        self.tables.first().map(|table| table.instruction)
     }
 
-    /// Returns the single byte read by the current iteration to index its tiles.
+    /// Returns the scalar read by the current iteration to index its tiles.
     pub(super) fn table_entry(&self) -> Option<AtomId> {
-        self.table.as_ref().map(|table| table.output)
+        self.tables.first().map(|table| table.output)
     }
 
-    /// Returns the loads to issue together for each iteration, in source order.
+    /// Returns the instruction and the output of every table lookup, in the order of their words in a slot.
+    pub(super) fn tables(&self) -> impl Iterator<Item = (InstructionId, AtomId)> {
+        self.tables.iter().map(|table| (table.instruction, table.output))
+    }
+
+    /// Returns the tiles that every iteration of a product pipeline writes.
+    pub(super) fn stores(&self) -> &[PipelineStore] {
+        &self.stores
+    }
+
+    /// Returns the loads to issue together for each iteration, in slot order.
     pub(super) fn loads(&self) -> &[PipelineLoad] {
         &self.loads
     }
 
-    /// The transaction barrier has a 20-bit byte count. Keep ordinary copies when one 16-byte transfer per thread
-    /// suffices for the whole iteration.
+    /// Returns the bytes that one bulk transaction transfers per iteration, or `None` if the loop uses ordinary copy
+    /// groups.
+    ///
+    /// The transaction barrier has a 20-bit byte count, which bounds the size from above. Ordinary copies are kept when
+    /// one 16-byte transfer for each of the block's `threads` suffices for the whole iteration.
+    /// [`Plan::build`](crate::kernels::gpu::lowering::Plan::build) reserves transaction barriers only for pipelines for
+    /// which this returns a size. If those barriers do not fit, the loop still uses ordinary copy groups.
     pub(super) fn bulk_bytes(&self, threads: u32) -> Option<usize> {
         self.bulk_bytes.filter(|&bytes| bytes > 16 * threads as usize && bytes < 1 << 20)
     }
 
-    /// Returns the maximum transaction size of a product pipeline, excluding its locally written metadata.
+    /// Returns whether any tile has no legal row-wise transfer, so that the plan is only valid with bulk copies.
+    ///
+    /// If the rings or the transaction barriers of such a pipeline do not fit in shared memory,
+    /// [`Plan::build`](crate::kernels::gpu::lowering::Plan::build) plans the kernel again without these tiles.
+    pub(super) fn requires_bulk(&self) -> bool {
+        self.loads.iter().any(|load| load.width.is_none())
+    }
+
+    /// Returns the maximum transaction size of one iteration in bytes, excluding any locally written table entries.
+    /// Padded tiles reduce the actual size at runtime. Panics if a load requires ordinary copies.
     pub(super) fn total_bytes(&self) -> usize {
         self.bulk_bytes.unwrap()
     }
 
-    /// Keeps the next slot aligned even when the copy issuer also publishes the table entry as a 32-bit word.
-    pub(super) fn slot_bytes(&self) -> usize {
-        (self.total_bytes() + 4 * usize::from(self.table.is_some())).next_multiple_of(16)
+    /// Returns the bytes occupied by the transfers and their table entries, before alignment padding.
+    pub(super) fn payload_bytes(&self) -> usize {
+        self.total_bytes() + 4 * self.tables.len()
     }
 
-    /// Product inputs appear in the slot in load order, regardless of the order of the products that use them.
+    /// Returns the distance between consecutive slots of a product pipeline in bytes.
+    ///
+    /// Rounding up keeps the next slot aligned even when the copy issuer also publishes table entries as 32-bit words.
+    /// Slots with a swizzled matrix are aligned to [`MATRIX_ALIGNMENT`] and all others to 16 bytes.
+    pub(super) fn slot_bytes(&self) -> usize {
+        let alignment = if self.loads.iter().any(|load| load.matrix.is_some()) { MATRIX_ALIGNMENT } else { 16 };
+        self.payload_bytes().next_multiple_of(alignment)
+    }
+
+    /// Returns the byte offset of the tile produced by `value` within a product pipeline slot, or `None` if no load
+    /// produces it. Tiles appear in load order, regardless of the order of the products that use them.
     pub(super) fn load_offset(&self, value: ValueId) -> Option<usize> {
         let mut offset = 0;
         for load in &self.loads {
@@ -119,17 +488,26 @@ impl Pipeline {
         None
     }
 
-    /// Each simulated stage needs a distinct transaction identity within the body, outside its source atoms.
+    /// Returns the identity of the transaction barrier of one stage in the recorded synchronization events. Each
+    /// simulated stage needs a distinct identity within the body that cannot collide with a source atom.
     pub(super) fn barrier(&self, stage: usize) -> ValueId {
         ValueId::new(self.loads[0].output.region(), AtomId::new(usize::MAX - stage))
     }
 
     /// Places this loop's transaction barriers after those of its enclosing loops.
+    ///
+    /// The barriers of all loops share one array. Nested loops are live together and need disjoint intervals, while
+    /// sibling loops can reuse the same one. The `offset` counts barriers.
     pub(super) fn set_barrier_offset(&mut self, offset: usize) {
         self.barrier_offset = offset;
     }
 
-    /// Narrows an exclusive matrix operand to the columns owned by this block and returns the new ring size.
+    /// Narrows a tile with a single consumer to the columns owned by this block and returns the new ring size in bytes.
+    ///
+    /// An ordinary loop that splits its sum across blocks calls it. Each output channel covers `stride` consecutive
+    /// elements of a row, so the tile keeps `width * stride` elements per row. Returns `None` if no load produces
+    /// `value`, in which case the caller narrows the buffer itself. A tile with several rows is no longer contiguous
+    /// after narrowing, so the loop loses its bulk transfer.
     pub(super) fn partition(&mut self, value: ValueId, width: usize, stride: usize) -> Option<usize> {
         let load = self.loads.iter_mut().find(|load| load.output == value)?;
         let rows = load.tile.static_shape()?.dimensions()[0];
@@ -142,29 +520,63 @@ impl Pipeline {
         self.bulk_bytes = self.bulk_bytes.filter(|_| rows == 1).map(|total| total - previous + bytes);
         Some(bytes * self.stages)
     }
+
+    /// Narrows a matrix transfer with a single consumer to `channels` columns owned by this block.
+    ///
+    /// Each group spans complete swizzles across a multiple of eight rows, preserving alignment for the following
+    /// transfers. Returns `None` if `value` is not an unpartitioned matrix load or if `channels` is not a smaller
+    /// divisor of its columns that spans whole swizzle groups. The product pipeline is then rejected.
+    pub(super) fn partition_matrix(&mut self, value: ValueId, channels: usize) -> Option<()> {
+        let load = self.loads.iter_mut().find(|load| load.output == value)?;
+        let matrix = load.matrix?;
+        let [rows, columns] = matrix.shape;
+        if load.channel_stride != 0
+            || channels >= columns
+            || !columns.is_multiple_of(channels)
+            || !channels.is_multiple_of(swizzle_columns(matrix.data_type))
+        {
+            return None;
+        }
+
+        let total = self.bulk_bytes.as_mut()?;
+        let previous = load.bytes();
+        let shape = [rows, channels];
+        load.matrix = Some(matrix.panel(shape));
+        load.tile = ArrayType::new_static(load.tile.data_type(), shape);
+        load.channel_stride = 1;
+        *total -= previous - load.bytes();
+        Some(())
+    }
 }
 
-/// An aligned tile read from an immutable global window.
+/// One tile load that runs ahead. It reads an aligned tile that does not change before the iteration that consumes it.
+///
+/// `plan_copies` builds it. The [`Lowering`] functions recompute its address from [`Self::starts`] for a future
+/// counter.
 pub(super) struct PipelineLoad {
     /// Load instruction in the body.
     instruction: InstructionId,
 
-    /// Immutable tile produced by the load.
+    /// Tile produced by the load.
     output: ValueId,
 
     /// Position of the source reference in the loop state.
     source: usize,
 
-    /// Type of one ring slot.
+    /// Type of one ring slot, after any partitioning.
     tile: ArrayType,
 
-    /// Elements per output channel in a partitioned copy, or zero for a complete tile.
+    /// Tensor map for a matrix transferred in swizzled order, which both orientations of a product can read directly.
+    matrix: Option<MatrixCopy>,
+
+    /// Elements per output channel in a partitioned copy, or zero for a complete tile. Emission multiplies it by the
+    /// first channel owned by the block to shift the second coordinate.
     channel_stride: usize,
 
-    /// Consecutive elements moved by each asynchronous transfer.
-    width: usize,
+    /// Consecutive elements per row-wise transfer (4, 8 or 16 bytes), absent for a tile requiring a bulk transfer.
+    width: Option<usize>,
 
-    /// First element along each axis, relative to the source window.
+    /// First element along each axis, relative to the source window and before any channel shift.
     starts: Vec<Start>,
 
     /// Literal element bits for an indirect tile that can lie wholly outside the source.
@@ -192,29 +604,125 @@ impl PipelineLoad {
         &self.tile
     }
 
-    /// Returns the number of elements to copy per transfer.
-    pub(super) fn width(&self) -> usize {
-        self.width
+    /// Returns the tensor map box if the copy feeds a swizzled matrix input.
+    pub(super) fn matrix(&self) -> Option<MatrixCopy> {
+        self.matrix
     }
 
-    /// Returns the size of one slot. Admission checks the size of the full ring before selecting bulk copies.
+    /// Whether this load can read its complete window without a table lookup, a channel offset or padding.
+    pub(super) fn is_direct(&self) -> bool {
+        self.padding.is_none()
+            && self.channel_stride == 0
+            && self.starts.iter().all(|start| !matches!(start.index, Index::Table(..)))
+    }
+
+    /// Returns the number of elements to copy per ordinary transfer. Panics for a tile that requires a bulk transfer.
+    pub(super) fn width(&self) -> usize {
+        self.width.unwrap()
+    }
+
+    /// Returns the size of one slot of this load in bytes. Admission checks the size of the full ring before selecting
+    /// bulk copies.
     pub(super) fn bytes(&self) -> usize {
         self.tile.element_count().unwrap().unwrap() * (self.tile.data_type().bit_width() / 8)
     }
 }
 
-/// Bounds scalar captures in the region containing the loop. Grid coordinates and the enclosing loop's counter
-/// keep their bounds through exact conversions and arithmetic.
+impl Plan {
+    /// Returns whether an explicit matrix product transfers this tile directly to its packing buffer.
+    pub(crate) fn stages_matrix(&self, id: InstructionId) -> bool {
+        self.matrix.staged.contains(&id)
+    }
+
+    /// Returns whether an explicit tensor memory load [streams](Lowering::store_product) its result to global memory.
+    pub(crate) fn streams_products(&self) -> bool {
+        !self.matrix.stores.is_empty()
+    }
+
+    /// Replaces two single-use loads and their packing steps with one transaction at the matrix instruction. Both
+    /// windows must be immutable and complete. Otherwise, the original loads retain padding and snapshot semantics.
+    /// Each explicit issue must drain before another one or a loop boundary, so later issues with the same tensor
+    /// maps can reuse the shared buffers.
+    pub(super) fn plan_matrix_transfers<Extension: KernelExtension + Into<GpuOperation>>(
+        &mut self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        counter: Option<(usize, Range<usize>)>,
+        capacity: usize,
+        skip_storage: &mut [bool],
+    ) {
+        let blocks = target.blocks_per_cluster() as usize;
+        let starts = capture_starts(region, counter);
+        let counts = atom_use_counts(region);
+        for (index, instruction) in region.instructions().iter().enumerate() {
+            let id = InstructionId::new(region.id(), index);
+            if !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { left_in_tmem: false, .. })) {
+                continue;
+            }
+
+            let Some((loads, pair)) = matrix_transfers(kernel, id, &starts, &counts, blocks) else { continue };
+            if let Some((&owner, _)) = self.matrix.transfers.iter().find(|(_, copies)| **copies == pair) {
+                // A product ring already owns the pair that its loop reserved.
+                if owner != id {
+                    self.matrix.transports.insert(id, owner);
+                }
+            } else if self.matrix.transfers.len() < capacity {
+                self.matrix.transfers.insert(id, pair);
+            } else {
+                continue;
+            }
+
+            self.matrix.staged.extend(loads);
+            for input in &instruction.inputs()[..2] {
+                skip_storage[input.index()] = true;
+            }
+        }
+    }
+}
+
+/// Returns the loads of both inputs of the explicit product `id` and the copies that can replace them.
+///
+/// Returns `None` unless each block owns 128 output rows and each input comes from a tile load without another use that
+/// [`MatrixCopy::tile`] accepts. The `starts` come from [`capture_starts`] and `counts` from [`atom_use_counts`], both
+/// for the region of the product. In a cluster of several `blocks`, each copy describes the part of one block.
+pub(super) fn matrix_transfers<Extension: KernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    id: InstructionId,
+    starts: &[Option<Start>],
+    counts: &[usize],
+    blocks: usize,
+) -> Option<([InstructionId; 2], [MatrixCopy; 2])> {
+    let instructions = kernel.definition().body().region(id.region()).ok()?.instructions();
+    let transfer = |axis: usize| {
+        let input = instructions[id.index()].inputs()[axis];
+        let index = instructions[..id.index()].iter().position(|instruction| instruction.outputs() == [input])?;
+        let load = InstructionId::new(id.region(), index);
+        let copy = MatrixCopy::tile(kernel, load, starts, axis, blocks)?;
+        (counts[input.index()] == 1).then_some((load, copy))
+    };
+    let ((left, rows), (right, columns)) = (transfer(0)?, transfer(1)?);
+    (rows.shape()[0] == 128).then_some(([left, right], [rows, columns]))
+}
+
+/// Bounds the scalars of the region containing a loop, before the loop is analyzed.
+///
+/// Returns one entry per atom of `region`. An entry is `None` if the value has no proven form or maximum. Grid
+/// coordinates and the enclosing loop's counter keep their bounds through exact conversions and arithmetic. The
+/// optional `induction` gives the position and range of that enclosing counter in the region inputs.
+///
+/// [`plan_loop`] and [`plan_product_loop`] use the result to bound the values that the loop captures. Other planners
+/// use it to check that a coordinate is zero or a multiple of a tile extent.
 pub(super) fn capture_starts<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     induction: Option<(usize, Range<usize>)>,
 ) -> Vec<Option<Start>> {
     let mut starts = literals(region);
-    for (position, &input) in region.input_ids().iter().enumerate() {
+    for &input in region.input_ids() {
         if let ArrayIrType::Dimension(dimension) = region.atoms()[input.index()].r#type().as_ref()
             && let Some(maximum) = dimension.maximum_extent()
         {
-            starts[input.index()] = Some(Start::new(Index::Input(position), maximum));
+            starts[input.index()] = Some(Start::new(Index::Capture, maximum));
         }
     }
 
@@ -222,65 +730,135 @@ pub(super) fn capture_starts<Extension: KernelExtension>(
         && !range.is_empty()
     {
         let input = region.input_ids()[position];
-        starts[input.index()] = Some(Start::new(Index::Input(position), range.end - 1));
+        starts[input.index()] = Some(Start::new(Index::Capture, range.end - 1));
     }
 
     for instruction in region.instructions() {
         if let [output] = instruction.outputs() {
-            starts[output.index()] = start(region, instruction, &starts, &[]);
+            // A captured dimension is already evaluated. Its verified bound also covers expressions such as
+            // the quotient and remainder of a grid coordinate, which the copy issuer cannot reconstruct.
+            starts[output.index()] = start(region, instruction, &starts, &[]).or_else(|| {
+                let r#type = region.atoms()[output.index()].r#type();
+                let ArrayIrType::Dimension(dimension) = r#type.as_ref() else { return None };
+                Some(Start::new(Index::Capture, dimension.maximum_extent()?))
+            });
         }
     }
 
     starts
 }
 
-/// Returns a plan only when at least two iterations can overlap. The caller supplies a single-use body in a
-/// single-block cluster and the scalar bounds in the region containing the loop.
+/// Plans the copies of an ordinary loop, or returns `None` if no tile can run ahead or fewer than two iterations can
+/// overlap. The loop then loads every tile in its own iteration.
+///
+/// The caller supplies a loop with a single-use body in a single-block cluster. The first attempt also accepts tiles
+/// that only a bulk copy can transfer. If the combined transfer does not qualify for [`Pipeline::bulk_bytes`], a second
+/// attempt leaves those tiles in their own iterations.
+///
+/// # Parameters
+///
+///   - `bounds`: Counter position, counter range and optional limit position from [`VerifiedKernel::loop_bounds`].
+///   - `requested`: Number of stages before clipping.
+///   - `captures`: Scalar bounds in the region containing the loop, from [`capture_starts`].
+///   - `bulk_threads`: Threads per block if tiles without a legal row-wise transfer are allowed.
+///   - `decisions`: Receives the reason why a packed tile or scale must stay in the original iteration, even if no
+///     other tile can run ahead.
 pub(super) fn plan_loop<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
     bounds: (usize, Range<usize>, Option<usize>),
     requested: usize,
     captures: &[Option<Start>],
+    bulk_threads: Option<u32>,
+    decisions: &mut HashMap<InstructionId, LoopLoad>,
 ) -> Option<Pipeline> {
-    plan_copies(kernel, id, bounds, requested, captures, false)
+    let mut plan = |narrow| {
+        plan_copies(kernel, id, bounds.clone(), requested, captures, CopySchedule::Ordinary { decisions, narrow })
+    };
+    let pipeline = plan(bulk_threads.is_some())?;
+    if pipeline.requires_bulk() && pipeline.bulk_bytes(bulk_threads?).is_none() {
+        return plan(false);
+    }
+    Some(pipeline)
 }
 
+/// Plans the copies of a product pipeline, or returns `None` if any tile of the body is ineligible. The caller then
+/// falls back to ordinary lowering.
+///
 /// A product pipeline must supply every tile in the body from a single contiguous ring. Its producer can fill wholly
-/// invalid tiles and stores the index used by the row computations alongside the tiles.
+/// invalid tiles and stores the index used by the row computations alongside the tiles. The `entry` bounds come from
+/// [`capture_starts`] and `swizzled` names the loads that must arrive as a [`MatrixCopy`].
 pub(super) fn plan_product_loop<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
     requested: usize,
     entry: &[Option<Start>],
+    swizzled: &[ValueId],
 ) -> Option<Pipeline> {
-    plan_copies(kernel, id, kernel.loop_bounds(id)?, requested, entry, true)
+    let schedule = CopySchedule::Product { swizzled, reducing: false };
+    plan_copies(kernel, id, kernel.loop_bounds(id)?, requested, entry, schedule)
 }
 
-/// Proves the common bounds, index expressions and immutable storage for both copy schedules.
+/// Plans the inputs of a two-block schedule with direct transfers and a single additive reduction.
+///
+/// Each iteration waits for its matrices before reusing their staging area, so one stage suffices even when the
+/// reduction drains asynchronously. Returns `None` unless every load [is direct](PipelineLoad::is_direct), no table is
+/// read and the body has exactly one reduction store. The caller then rejects the two-block schedule.
+pub(super) fn plan_reducing_loop<Extension: KernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    id: InstructionId,
+    requested: usize,
+    swizzled: &[ValueId],
+) -> Option<Pipeline> {
+    let entry = capture_starts(kernel.definition().body().entry_region_ref(), None);
+    let schedule = CopySchedule::Product { swizzled, reducing: true };
+    let pipeline = plan_copies(kernel, id, kernel.loop_bounds(id)?, requested, &entry, schedule)?;
+    if pipeline.stores.len() != 1 || !pipeline.tables.is_empty() || !pipeline.loads.iter().all(PipelineLoad::is_direct)
+    {
+        return None;
+    }
+
+    Some(pipeline)
+}
+
+/// Proves the common bounds, index expressions and immutable storage for all copy schedules.
+///
+/// The function walks the body once in instruction order. It tracks the [`Start`] of every scalar and classifies each
+/// tile load as an index table, an eligible load or a failure. A failure keeps the load in its iteration for
+/// [`CopySchedule::Ordinary`] and returns `None` for [`CopySchedule::Product`].
 fn plan_copies<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
     bounds: (usize, Range<usize>, Option<usize>),
     requested: usize,
     captures: &[Option<Start>],
-    product: bool,
+    mut schedule: CopySchedule<'_>,
 ) -> Option<Pipeline> {
     let program = kernel.definition().body();
+
+    let (product, reducing, narrow, swizzled) = match &schedule {
+        CopySchedule::Product { swizzled, reducing } => (true, *reducing, false, *swizzled),
+        CopySchedule::Ordinary { narrow, .. } => (false, false, *narrow, &[][..]),
+    };
+
     if product && id.region() != program.entry() {
         return None;
     }
+
     let instruction = program.instruction(id).ok()?;
     let body = program.region_ref(instruction.regions()[1]).ok()?;
+
     let mut tile_count = 0;
     let mut nested = false;
     for instruction in body.instructions() {
         if matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
             return None;
         }
+
         nested |= !instruction.regions().is_empty();
         tile_count += usize::from(matches!(instruction.operation(), KernelOperation::TileLoad(_)));
     }
+
     if tile_count == 0 || (nested && product) {
         return None;
     }
@@ -300,7 +878,7 @@ fn plan_copies<Extension: KernelExtension>(
 
     let (counter, range, limit) = bounds;
     let stages = requested.min(MAXIMUM_COPY_GROUPS).min(range.len());
-    if stages < 2 {
+    if stages == 0 || (stages == 1 && !reducing) {
         return None;
     }
 
@@ -310,7 +888,7 @@ fn plan_copies<Extension: KernelExtension>(
     for (position, &input) in body.input_ids().iter().enumerate() {
         let capture = Index::Input(position);
         starts[input.index()] = if position == counter {
-            Some(Start::new(Index::Counter, range.end - 1))
+            Some(Start::new(Index::Counter(1, None), range.end - 1))
         } else if body.output_ids()[position] != input {
             None
         } else if let Some(start) = captures[instruction.inputs()[position].index()] {
@@ -326,15 +904,107 @@ fn plan_copies<Extension: KernelExtension>(
         };
     }
 
+    let base = limit.filter(|_| reducing).and_then(|limit| counter_base(kernel.definition(), id, limit, captures));
     let call = kernel.definition().operation();
     let mut comparisons = vec![None; body.atoms().len()];
-    let mut loads = Vec::new();
+    let mut loads = Vec::<PipelineLoad>::new();
     let mut bulk_bytes = Some(0usize);
-    let mut table = None;
+    let mut matrices_first = false;
+    let mut tables = Vec::new();
+    let mut selected = None;
+    let mut ordinary = 0usize;
+    let mut stores = Vec::<PipelineStore>::new();
     for (index, current) in body.instructions().iter().enumerate() {
-        let [output] = current.outputs() else { continue };
         let inputs = current.inputs();
+
+        // A product pipeline replaces the entire body. Only a checked scalar conversion whose full input
+        // range is proven by `start` can lose its assertion when the copy issuer reconstructs the index.
+        if product && current.operation().effects().classes().contains(EffectClass::OrderedAssertion) {
+            if !matches!(current.operation(), KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(_))) {
+                return None;
+            }
+            starts[current.outputs()[0].index()] = Some(start(body, current, &starts, &comparisons)?);
+            continue;
+        }
+
+        if product && let KernelOperation::TileStore(store) = current.operation() {
+            let block = store.block_shape();
+            let source = body.input_ids().iter().position(|input| *input == inputs[0])?;
+            let root = ValueId::new(id.region(), instruction.inputs()[source]);
+            let parameter = &call.parameters()[source_parameter(kernel.definition(), root)?];
+            let mapping = parameter.mapping();
+            let shape = parameter.r#type().static_shape()?;
+            let coordinates =
+                inputs[1..=block.len()].iter().map(|input| starts[input.index()]).collect::<Option<Vec<_>>>()?;
+
+            // Every computation thread writes consecutive elements in a complete tile. A vector store also needs a
+            // 16-byte aligned base, including the physical row stride, mapped window and within-window offset.
+            let (&width, leading) = block.split_last()?;
+            let last = leading.len();
+            let start = coordinates[last];
+            let eligible = if reducing {
+                store.is_reduction() && block.len() == 2
+            } else {
+                !store.is_atomic() && leading.iter().all(|&size| size == 1)
+            };
+            if !eligible
+                || !store.transforms().is_empty()
+                || !mapping.has_complete_tiles(call.grid(), shape.dimensions())
+                || coordinates.iter().zip(block).zip(mapping.block_shape()).any(|((start, size), extent)| {
+                    matches!(start.index, Index::Table(..))
+                        || start.limit.is_some()
+                        || start.maximum.checked_add(*size).is_none_or(|end| end > *extent)
+                })
+                || width > 128
+                    && [shape.dimensions()[last], mapping.block_shape()[last], start.scale, start.offset]
+                        .into_iter()
+                        .any(|extent| !extent.is_multiple_of(128 / parameter.r#type().data_type().bit_width()))
+            {
+                return None;
+            }
+
+            // A reduction may revisit a tile. Other stores need a disjoint interval on at least one axis.
+            // A prefetched read must precede the store and cover exactly the same tile.
+            let disjoint = coordinates
+                .iter()
+                .zip(block)
+                .any(|(start, &size)| matches!(start.index, Index::Counter(1, _)) && start.scale >= size);
+            if (!disjoint && !reducing)
+                || stores.iter().any(|store| instruction.inputs()[store.source] == root.atom())
+                || loads.iter().any(|load| {
+                    instruction.inputs()[load.source] == root.atom()
+                        && (!disjoint
+                            || coordinates != load.starts
+                            || load.tile.static_dimensions().as_deref() != Some(block))
+                })
+            {
+                return None;
+            }
+
+            let value = inputs[block.len() + 1];
+            stores.push(PipelineStore { value, source, block: block.to_vec(), starts: coordinates });
+
+            continue;
+        }
+
+        let [output] = current.outputs() else { continue };
         if let KernelOperation::Portable(operation) = current.operation() {
+            if let Some((position, maximum, divisor)) = base
+                && let ArrayIrOperation::Array(ArrayOperation::Add(_)) = operation
+                && let [left, right] = inputs
+            {
+                let input = body.input_ids()[position];
+                let step = if *left == input { *right } else { *left };
+                if inputs.contains(&input)
+                    && let Some(Start { index: Index::Counter(stride, None), scale: 1, offset: 0, .. }) =
+                        starts[step.index()]
+                    && stride == divisor
+                {
+                    starts[output.index()] = Some(Start::new(Index::Counter(divisor, Some(position)), maximum));
+                    continue;
+                }
+            }
+
             if let ArrayIrOperation::Array(ArrayOperation::Compare(compare)) = operation
                 && compare.direction() == ComparisonDirection::LessThan
             {
@@ -350,23 +1020,40 @@ fn plan_copies<Extension: KernelExtension>(
             continue;
         }
 
-        // Scratch can have the same type as a parameter window. Require a direct binding to a read-only parameter and a
-        // complete window for every program.
+        // Scratch can have the same type as a parameter window. Require a direct binding to a parameter and a
+        // complete window for every program. A read after a store cannot move ahead of it.
         let Some(source) = body.input_ids().iter().position(|input| *input == inputs[0]) else { continue };
         let root = ValueId::new(id.region(), instruction.inputs()[source]);
-        let Some(parameter) = source_parameter(kernel.definition(), root) else { continue };
-        let parameter = &call.parameters()[parameter];
+        if stores.iter().any(|store| instruction.inputs()[store.source] == root.atom()) {
+            return None;
+        }
+        let Some(position) = source_parameter(kernel.definition(), root) else { continue };
+        let parameter = &call.parameters()[position];
         let shape = parameter.r#type().static_shape().unwrap();
         let mapping = parameter.mapping();
-        if parameter.access() != KernelParameterAccess::ReadOnly
-            || !mapping.has_complete_tiles(call.grid(), shape.dimensions())
-        {
+        let updated = product && !reducing && parameter.access() == KernelParameterAccess::ReadWrite;
+        if !(updated || parameter.access() == KernelParameterAccess::ReadOnly) {
             continue;
         }
 
-        let Some(coordinates) =
+        let instruction = InstructionId::new(body.id(), index);
+        let tile = body.atoms()[output.index()].r#type().as_array_type().unwrap().clone();
+        let mut fallback = |reason| {
+            if let CopySchedule::Ordinary { decisions, .. } = &mut schedule
+                && tile.data_type().bit_width() == 8
+            {
+                decisions.insert(instruction, LoopLoad::Fallback(reason));
+            }
+        };
+        if !mapping.has_complete_tiles(call.grid(), shape.dimensions()) {
+            fallback("the mapped window may extend beyond the source");
+            continue;
+        }
+
+        let Some(mut coordinates) =
             inputs[1..=block.len()].iter().map(|input| starts[input.index()]).collect::<Option<Vec<_>>>()
         else {
+            fallback("tile coordinates cannot be bounded before the iteration");
             continue;
         };
 
@@ -378,79 +1065,148 @@ fn plan_copies<Extension: KernelExtension>(
                 return start.limit.is_none();
             }
             padded = true;
-            product
-                && load.boundary_policy() == BoundaryPolicy::Masked
+            load.boundary_policy() == BoundaryPolicy::Masked
                 && !load.requires_runtime_assertion()
-                && matches!(start.index, Index::Table(_))
+                && matches!(start.index, Index::Table(..))
                 && start.limit.is_none_or(|limit| limit == *extent)
-                && start.scale.is_multiple_of(*size)
-                && start.offset.is_multiple_of(*size)
+                && start.is_multiple_of(*size)
                 && extent.is_multiple_of(*size)
         });
         if !eligible {
+            fallback("tile may extend beyond the source window");
             continue;
         }
 
-        // Read a single byte only after proving its address. Keep the original load for the loop's own consumers.
-        let tile = body.atoms()[output.index()].r#type().as_array_type().unwrap().clone();
-        if table.is_none() && tile.data_type() == DataType::U8 && block.iter().all(|&size| size == 1) {
-            table = Some(IndexTable {
-                instruction: InstructionId::new(body.id(), index),
+        // The ordinary issuer reads one index. Choose it on the first eligible use so unrelated scalar loads
+        // cannot displace a table. Every dependent coordinate will refer to the sole retained entry.
+        let mut table = selected;
+        if !product
+            && coordinates.iter_mut().any(|start| {
+                let Index::Table(index, _) = &mut start.index else { return false };
+                if start.scale != 0 && *table.get_or_insert(*index) != *index {
+                    return true;
+                }
+                *index = 0;
+                false
+            })
+        {
+            fallback("tile coordinates require more than one index table");
+            continue;
+        }
+
+        // Read a table entry only after proving its address. The ordinary schedule keeps the original load for
+        // the loop's own consumers. A product pipeline can follow more than one table per iteration.
+        let maximum = match tile.data_type() {
+            DataType::U8 => Some(u8::MAX as usize),
+            DataType::U32 => Some(u32::MAX as usize),
+            _ => None,
+        };
+
+        if let Some(maximum) = maximum
+            && !updated
+            && (product || (table.is_none() && tile_count > 1))
+            && block.iter().all(|&size| size == 1)
+            && !padded
+        {
+            starts[output.index()] = Some(Start::new(Index::Table(tables.len(), None), maximum));
+            tables.push(IndexTable {
+                instruction,
                 output: *output,
                 source,
-                starts: coordinates,
+                data_type: tile.data_type(),
+                starts: coordinates.clone(),
             });
-            starts[output.index()] = Some(Start::new(Index::Table(None), u8::MAX as usize));
-            continue;
+
+            if product || tile.data_type() == DataType::U8 {
+                fallback("tile rows are not aligned for a 4-byte copy");
+                continue;
+            }
         }
 
-        // Every row, mapped block and indexed tile must begin at a transfer boundary. No transfer crosses a row.
+        // Each ordinary transfer stays within one row, including for packed elements and scale bytes.
         let bytes = match tile.data_type() {
+            DataType::I8 | DataType::U8 | DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F8E8M0FNU => 1,
             DataType::BF16 | DataType::F16 => 2,
             DataType::I32 | DataType::U32 | DataType::F32 => 4,
             DataType::I64 | DataType::U64 | DataType::F64 => 8,
             _ => continue,
         };
         let last = block.len() - 1;
-        let Some(width) =
-            [16, 8, 4].into_iter().filter(|&size| size >= bytes).map(|size| size / bytes).find(|&width| {
-                [
-                    shape.dimensions()[last],
-                    mapping.block_shape()[last],
-                    block[last],
-                    coordinates[last].scale,
-                    coordinates[last].offset,
-                ]
-                .into_iter()
-                .all(|elements| elements.is_multiple_of(width))
-            })
-        else {
-            continue;
+
+        let aligned = |axis: usize, width| {
+            [
+                shape.dimensions()[axis],
+                mapping.block_shape()[axis],
+                block[axis],
+                coordinates[axis].scale,
+                coordinates[axis].offset,
+            ]
+            .into_iter()
+            .all(|elements| elements.is_multiple_of(width))
         };
 
-        // After the first non-singleton axis, a contiguous tile must cover every trailing dimension of the physical
-        // parameter, including any part outside the mapped window.
-        let contiguous = block
-            .iter()
-            .zip(shape.dimensions())
-            .skip_while(|(size, _)| **size == 1)
-            .skip(1)
-            .all(|(size, extent)| size == extent);
+        let width = [16, 8, 4]
+            .into_iter()
+            .filter(|&size| size >= bytes)
+            .map(|size| size / bytes)
+            .find(|&width| aligned(last, width));
+
+        // A bulk transfer can span narrow rows. After the first non-singleton axis the tile must cover every
+        // physical dimension. Requiring whole tiles along that axis also aligns each leading stride.
+        let first = block.iter().position(|&extent| extent > 1).unwrap_or(last);
+        let contiguous = block[first + 1..] == shape.dimensions()[first + 1..];
         let size = block.iter().try_fold(bytes, |size, &extent| size.checked_mul(extent))?;
-        bulk_bytes = bulk_bytes.filter(|_| contiguous && width * bytes == 16).and_then(|total| total.checked_add(size));
+
+        // Every matrix spans complete swizzle patterns in the ring. A reducing loop stages its matrices
+        // in separate aligned slots.
+        let matrix = if swizzled.contains(&ValueId::new(body.id(), *output)) {
+            let matrix = MatrixCopy::new(root, position, tile.data_type(), block)?;
+            if updated
+                || !aligned(0, 8)
+                || !aligned(1, swizzle_columns(matrix.data_type))
+                || !reducing && !size.is_multiple_of(MATRIX_ALIGNMENT)
+                || mapping.block_shape() != shape.dimensions()
+            {
+                return None;
+            }
+            matrices_first |= !reducing && !bulk_bytes?.is_multiple_of(MATRIX_ALIGNMENT);
+            Some(matrix)
+        } else {
+            None
+        };
+
+        let bulk = matrix.is_some()
+            || contiguous && (width == Some(16 / bytes) || (size.is_multiple_of(16) && aligned(first, block[first])));
+        if width.is_none() && !(bulk && (narrow || product && bytes == 1)) {
+            fallback("tile rows are not aligned for a 4-byte copy");
+            continue;
+        }
 
         let padding = if padded {
             let input = ValueId::new(body.id(), inputs[block.len() + 1]);
-            let value = array_literal(kernel.definition(), input)?;
+            let Some(value) = array_literal(kernel.definition(), input).filter(|_| bulk) else {
+                fallback("padding requires a constant and complete aligned tiles");
+                continue;
+            };
             Some(arrays::element_bits(value.storage_bytes()))
         } else {
             None
         };
+
+        selected = table;
+
+        if bulk {
+            bulk_bytes = bulk_bytes.and_then(|total| total.checked_add(size));
+        } else {
+            ordinary += 1;
+        }
+
         loads.push(PipelineLoad {
-            instruction: InstructionId::new(body.id(), index),
+            instruction,
             output: ValueId::new(body.id(), *output),
             source,
             tile,
+            matrix,
             channel_stride: 0,
             width,
             starts: coordinates,
@@ -458,15 +1214,29 @@ fn plan_copies<Extension: KernelExtension>(
         });
     }
 
-    let table = table.filter(|_| {
-        loads
-            .iter()
-            .flat_map(|load| &load.starts)
-            .any(|start| start.scale != 0 && matches!(start.index, Index::Table(_)))
-    });
+    if !product {
+        let instruction = selected.map(|index| tables[index].instruction);
+        tables.retain(|table| Some(table.instruction) == instruction);
 
-    if product && (tile_count != loads.len() + usize::from(table.is_some()) || bulk_bytes? >= 1 << 20) {
+        // A word is itself eligible for a four-byte copy unless it supplies the dependent addresses.
+        if let Some(table) = tables.first()
+            && table.data_type == DataType::U32
+        {
+            loads.retain(|load| load.instruction != table.instruction);
+            ordinary -= 1;
+        }
+    }
+
+    let bulk_bytes = bulk_bytes.filter(|_| ordinary == 0);
+
+    if product && (tile_count != loads.len() + tables.len() || bulk_bytes? >= 1 << 20) {
         return None;
+    }
+
+    // Independent copies share one completion signal. Move the matrices ahead of shorter loads only
+    // when the original order would misalign one of them. This preserves the slot size and byte count.
+    if matrices_first {
+        loads.sort_by_key(|load| load.matrix.is_none());
     }
 
     (!loads.is_empty()).then_some(Pipeline {
@@ -475,15 +1245,118 @@ fn plan_copies<Extension: KernelExtension>(
         limit,
         stages,
         barrier_offset: 0,
-        table,
+        tables,
         loads,
         bulk_bytes,
+        stores,
     })
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Issues a single iteration from the copy lane after the preceding readers release the slot. Every issued tile
-    /// shares the same transaction barrier. The ordinary stores of the table entry and padding precede its arrival.
+    /// Recovers the row and column of a complete window in the tensor map from its flat element offset. The offset
+    /// includes both the grid mapping and any dynamic window within it.
+    pub(super) fn matrix_origin(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        window: &Reference<'c, 't>,
+    ) -> Result<[KernelValue<'c, 't>; 2], Error> {
+        let pitch = self.index(block, window.strides[0])?;
+        let row = append(block, arith::divui(window.offset, pitch, self.location)?)?;
+        let column = append(block, arith::remui(window.offset, pitch, self.location)?)?;
+        Ok([row, column])
+    }
+
+    /// Issues one panel from the thread elected by the caller. The `row` and `column` are element offsets relative to
+    /// the source window and `destination` is a shared memory byte address. The caller charges the transfer to the
+    /// barrier before issuing it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn issue_matrix_panel(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        matrix: MatrixCopy,
+        source: &Reference<'c, 't>,
+        row: KernelValue<'c, 't>,
+        column: KernelValue<'c, 't>,
+        destination: KernelValue<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let [top, left] = self.matrix_origin(block, source)?;
+        let row = append(block, arith::addi(top, row, self.location)?)?;
+        let column = append(block, arith::addi(left, column, self.location)?)?;
+        let destination = self.shared_pointer_at(block, destination)?;
+        self.copy_matrix(block, matrix, &[row, column], destination, barrier, nvvm::CtaGroupKind::Cta2)
+    }
+
+    /// Stages complete matrices in swizzled shared memory and waits for them.
+    ///
+    /// Thread zero of the block issues all copies as one transaction. It then waits for `barrier` and invalidates it,
+    /// and a block barrier publishes the matrices to the other threads. Every thread of the block must reach this code.
+    pub(super) fn stage_matrices(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        copies: &[(MatrixCopy, &Reference<'c, 't>, KernelValue<'c, 't>)],
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        self.initialize_barrier(block, barrier)?;
+        self.with_participants(block, Participants::FirstThread, |lowering, body| {
+            let bytes = copies.iter().map(|(matrix, _, _)| matrix.bytes()).sum::<usize>();
+            let bytes = lowering.integer(body, 32, bytes as u64)?;
+            lowering.expect_transfer(body, barrier, bytes)?;
+
+            for &(matrix, source, destination) in copies {
+                let starts = lowering.matrix_origin(body, source)?;
+                lowering.copy_matrix(body, matrix, &starts, destination, barrier, nvvm::CtaGroupKind::Cta1)?;
+            }
+
+            let phase = lowering.integer(body, 32, 0)?;
+            lowering.await_transfer(body, barrier, phase)?;
+            body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
+            Ok(())
+        })?;
+        self.barrier(block)
+    }
+
+    /// Stages one 32-bit value per thread from consecutive elements of `source`. The thread index selects both the
+    /// element and its position in `destination`. The caller publishes the rows together at the next block barrier.
+    pub(super) fn stage_rows(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        destination: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let index = append(block, arith::addi(source.offset, self.thread, self.location)?)?;
+        let value = self.load(block, &source.buffer, index)?;
+        let thread = append(
+            block,
+            arith::index_castui(self.thread, self.mlir_context.signless_integer_type(32), self.location)?,
+        )?;
+        let pointer = append(
+            block,
+            llvm::get_element_ptr(
+                destination,
+                &[thread],
+                destination.r#type()?,
+                self.mlir_context.dense_i32_array_attribute(&[i32::MIN])?.as_ref(),
+                self.mlir_context.type_attribute(value.r#type()?).as_ref(),
+                None,
+                self.location,
+            )?,
+        )?;
+        block.append_operation(llvm::store(value, pointer, Some(4), false, self.location)?)?;
+        Ok(())
+    }
+
+    /// Issues all copies of one product pipeline iteration from the copy issuer.
+    ///
+    /// The caller must have waited until the preceding readers released the slot. The table entries and the padding are
+    /// ordinary stores that precede the arrival on `ready`, so one transaction barrier publishes the complete slot.
+    ///
+    /// # Parameters
+    ///
+    ///   - `carries`: Entry values by loop input position.
+    ///   - `index`: Source counter value of the iteration whose tiles are copied.
+    ///   - `slot`: Shared memory byte address of the slot.
+    ///   - `ready`: Transaction barrier of the slot.
     pub(super) fn issue_product_copies(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -493,44 +1366,49 @@ impl<'c, 't> Lowering<'c, 't> {
         slot: KernelValue<'c, 't>,
         ready: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        let row = self.pipeline_row(block, pipeline, |position| carries[position].as_ref().unwrap(), index)?;
-        if let Some(row) = row {
-            let pointer = self.table_pointer(block, pipeline, slot)?;
+        let carry = |position: usize| carries[position].as_ref().unwrap();
+        let rows = self.pipeline_rows(block, pipeline, carry, index)?;
+        for (table, &row) in rows.iter().enumerate() {
+            let pointer = self.table_pointer(block, pipeline, slot, table)?;
             let value =
                 append(block, arith::index_castui(row, self.mlir_context.signless_integer_type(32), self.location)?)?;
             block.append_operation(llvm::store(value, pointer, Some(4), false, self.location)?)?;
         }
 
-        let mut transfers = Vec::with_capacity(pipeline.loads.len());
-        let mut bytes = self.integer(block, 32, pipeline.total_bytes() as u64)?;
+        let mut addresses = Vec::with_capacity(pipeline.loads.len());
         let mut offset = 0;
         for load in &pipeline.loads {
-            let source = carries[load.source].as_ref().unwrap().reference();
-            let starts =
-                self.pipeline_starts(block, load, |position| carries[position].as_ref().unwrap(), index, row)?;
-            let address = self.add_offset(block, slot, offset)?;
-            let mut valid = None;
-            if let Some(padding) = load.padding {
-                for ((start, &coordinate), &extent) in load.starts.iter().zip(&starts).zip(&source.shape) {
-                    if start.maximum < extent {
-                        continue;
-                    }
-                    let end = self.index(block, extent)?;
-                    let inside = append(
-                        block,
-                        arith::cmpi(coordinate, end, IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
-                    )?;
-                    valid = Some(match valid {
-                        None => inside,
-                        Some(previous) => append(block, arith::andi(previous, inside, self.location)?)?,
-                    });
-                }
+            addresses.push(self.add_offset(block, slot, offset)?);
+            offset += load.bytes();
+        }
 
-                // Use the transfer predicate itself for the transaction count, including when no bytes are copied.
-                let inside = valid.unwrap();
-                let one = self.integer(block, 1, 1)?;
-                let invalid = append(block, arith::xori(inside, one, self.location)?)?;
-                self.when(block, invalid, |body| self.fill_tile(body, load, address, padding))?;
+        self.issue_bulk_copies(block, pipeline, carry, index, &rows, &addresses, ready)
+    }
+
+    /// Issues one transaction with the bulk and matrix copies of one iteration, for ordinary loops and product
+    /// pipelines.
+    ///
+    /// Invalid tiles are filled before the arrival, and the barrier is charged only for the transfers that will issue.
+    /// The `rows` hold the table entries from [`Self::pipeline_rows`] and `addresses` holds one shared memory byte
+    /// address per load.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn issue_bulk_copies<'o>(
+        &'o self,
+        block: &mut DetachedBlock<'c, 't>,
+        pipeline: &Pipeline,
+        carry: impl Fn(usize) -> &'o Lowered<'c, 't> + Copy,
+        index: KernelValue<'c, 't>,
+        rows: &[KernelValue<'c, 't>],
+        addresses: &[KernelValue<'c, 't>],
+        ready: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let mut transfers = Vec::with_capacity(pipeline.loads.len());
+        let mut bytes = self.integer(block, 32, pipeline.total_bytes() as u64)?;
+        for (load, &address) in pipeline.loads.iter().zip(addresses) {
+            let source = carry(load.source).reference();
+            let starts = self.pipeline_starts(block, load, carry, index, rows)?;
+            let valid = self.prepare_pipeline_load(block, load, source, &starts, address, true)?;
+            if let Some(inside) = valid {
                 let size = self.integer(block, 32, load.bytes() as u64)?;
                 let zero = self.integer(block, 32, 0)?;
                 let skipped = append(block, arith::select(inside, zero, size, self.location)?)?;
@@ -538,18 +1416,27 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             transfers.push((load, source, starts, address, valid));
-            offset += load.bytes();
         }
 
         // Even an entirely padded iteration must advance the ready barrier so the consumers can proceed.
         self.expect_transfer(block, ready, bytes)?;
         for (load, source, starts, address, valid) in transfers {
             let copy = |body: &mut DetachedBlock<'c, 't>| {
+                let destination = self.shared_pointer_at(body, address)?;
+                if let Some(matrix) = load.matrix {
+                    // Apply the channel offset only after testing the original tile for padding.
+                    let mut starts = starts;
+                    if load.channel_stride != 0 {
+                        self.shift_channels(body, &mut starts, load.channel_stride)?;
+                    }
+                    return self.copy_matrix(body, matrix, &starts, destination, ready, nvvm::CtaGroupKind::Cta1);
+                }
+
                 let dimensions = load.tile.static_shape().unwrap();
                 let source = self.window(body, source, &starts, dimensions.dimensions())?;
-                let destination = self.shared_pointer_at(body, address)?;
                 self.bulk_copy(body, &source, destination, ready, load.bytes())
             };
+
             if let Some(valid) = valid {
                 self.when(block, valid, copy)?;
             } else {
@@ -559,31 +1446,86 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Reads the original table byte, including for an iteration whose dependent tile needed padding.
+    /// Fills a padded slot if its tile lies outside the source window and returns the predicate for a valid tile.
+    ///
+    /// Returns `None` if the load never needs padding. Otherwise, the tile is either transferred as a whole or filled
+    /// locally. The caller must use the same predicate to guard the transfer and its contribution to the transaction
+    /// count. Set `bulk` if only the copy issuer runs this code. Otherwise, the function elects that thread for the
+    /// fill.
+    pub(super) fn prepare_pipeline_load(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        load: &PipelineLoad,
+        source: &Reference<'c, 't>,
+        starts: &[KernelValue<'c, 't>],
+        address: KernelValue<'c, 't>,
+        bulk: bool,
+    ) -> Result<Option<KernelValue<'c, 't>>, Error> {
+        let Some(padding) = load.padding else { return Ok(None) };
+        let mut valid = None;
+        for ((start, &coordinate), &extent) in load.starts.iter().zip(starts).zip(&source.shape) {
+            if start.maximum < extent {
+                continue;
+            }
+            let end = self.index(block, extent)?;
+            let inside = append(
+                block,
+                arith::cmpi(coordinate, end, IntegerComparisonPredicate::UnsignedLessThan, self.location)?,
+            )?;
+            valid = Some(match valid {
+                None => inside,
+                Some(previous) => append(block, arith::andi(previous, inside, self.location)?)?,
+            });
+        }
+
+        let one = self.integer(block, 1, 1)?;
+        let mut invalid = append(block, arith::xori(valid.unwrap(), one, self.location)?)?;
+        if !bulk {
+            // Several threads issue ordinary copies, but only the copy issuer fills an invalid slot.
+            let issuer = self.index(block, self.copy_issuer() as usize)?;
+            let elected =
+                append(block, arith::cmpi(self.thread, issuer, IntegerComparisonPredicate::Equal, self.location)?)?;
+            invalid = append(block, arith::andi(invalid, elected, self.location)?)?;
+        }
+
+        self.when(block, invalid, |body| self.fill_tile(body, load, address, padding))?;
+
+        Ok(valid)
+    }
+
+    /// Returns the original entry of the index table at position `table` in a published slot, at the width of its
+    /// element type. This includes the entry of an iteration whose dependent tile needed padding.
     pub(super) fn product_table_entry(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
         slot: KernelValue<'c, 't>,
+        table: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        let pointer = self.table_pointer(block, pipeline, slot)?;
+        let pointer = self.table_pointer(block, pipeline, slot, table)?;
         let word = self.mlir_context.signless_integer_type(32);
         let value = append(block, llvm::load(pointer, word, Some(4), false, self.location)?)?;
-        append(block, arith::trunci(value, self.mlir_context.signless_integer_type(8), self.location)?)
+        match pipeline.tables[table].data_type.bit_width() {
+            32 => Ok(value),
+            width => {
+                append(block, arith::trunci(value, self.mlir_context.signless_integer_type(width), self.location)?)
+            }
+        }
     }
 
-    /// The table word follows all copied tiles in its slot.
+    /// Returns a pointer to the 32-bit word of one table in a slot. The words follow all copied tiles.
     fn table_pointer(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
         slot: KernelValue<'c, 't>,
+        table: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        let address = self.add_offset(block, slot, pipeline.total_bytes())?;
+        let address = self.add_offset(block, slot, pipeline.total_bytes() + 4 * table)?;
         self.shared_pointer_at(block, address)
     }
 
-    /// The single producer lane fills an invalid tile with aligned stores of the original element bits.
+    /// Fills an invalid tile from the single producer thread with aligned 16-byte stores of the original element bits.
     fn fill_tile(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -594,7 +1536,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let width = load.tile.data_type().bit_width();
         let source = self.integer(block, width, padding)?;
         let element = self.mlir_context.signless_integer_type(width);
-        let dimensions = [VectorTypeDimension::Fixed(load.width)];
+        let dimensions = [VectorTypeDimension::Fixed(128 / width)];
         let result_type = self.mlir_context.vector_type(element, &dimensions, self.location)?.as_ref();
         let value =
             append(block, vector::broadcast(vector::BroadcastArguments { source, result_type }, self.location)?)?;
@@ -615,79 +1557,123 @@ impl<'c, 't> Lowering<'c, 't> {
         self.fence_async_shared(block)
     }
 
-    /// Reads the indirect index inside the same trip-count guard as its dependent transfers.
-    pub(super) fn pipeline_row<'o>(
+    /// Reads the entry of every index table for the given counter value, in table order. The caller emits this inside
+    /// the same trip count guard as the dependent transfers. A later table can use the entry of an earlier one.
+    pub(super) fn pipeline_rows<'o>(
         &'o self,
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
         carry: impl Fn(usize) -> &'o Lowered<'c, 't> + Copy,
         index: KernelValue<'c, 't>,
-    ) -> Result<Option<KernelValue<'c, 't>>, Error> {
-        let Some(table) = &pipeline.table else { return Ok(None) };
-        let source = carry(table.source).reference();
-        let mut offset = source.offset;
-        for (start, &stride) in table.starts.iter().zip(&source.strides) {
-            let coordinate = self.pipeline_start(block, start, carry, index, None)?;
-            let stride = self.index(block, stride)?;
-            let step = append(block, arith::muli(coordinate, stride, self.location)?)?;
-            offset = append(block, arith::addi(offset, step, self.location)?)?;
+    ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+        let mut rows = Vec::with_capacity(pipeline.tables.len());
+        for table in &pipeline.tables {
+            let source = carry(table.source).reference();
+            let mut offset = source.offset;
+            for (start, &stride) in table.starts.iter().zip(&source.strides) {
+                let coordinate = self.pipeline_start(block, start, carry, index, &rows)?;
+                let stride = self.index(block, stride)?;
+                let step = append(block, arith::muli(coordinate, stride, self.location)?)?;
+                offset = append(block, arith::addi(offset, step, self.location)?)?;
+            }
+            let value = self.load(block, &source.buffer, offset)?;
+            rows.push(append(block, arith::index_castui(value, self.mlir_context.index_type(), self.location)?)?);
         }
-        let value = self.load(block, &source.buffer, offset)?;
-        Ok(Some(append(block, arith::index_castui(value, self.mlir_context.index_type(), self.location)?)?))
+        Ok(rows)
     }
 
-    /// Reconstructs the proven element starts for one future counter without reading any mutable loop state.
+    /// Selects the complete source window of a [direct load](PipelineLoad::is_direct) in the current iteration.
+    pub(super) fn pipeline_window<'o>(
+        &'o self,
+        block: &mut DetachedBlock<'c, 't>,
+        load: &PipelineLoad,
+        carry: impl Fn(usize) -> &'o Lowered<'c, 't> + Copy,
+        index: KernelValue<'c, 't>,
+    ) -> Result<Reference<'c, 't>, Error> {
+        let starts = self.pipeline_starts(block, load, carry, index, &[])?;
+        let shape = load.tile.static_shape().unwrap();
+        self.window(block, carry(load.source).reference(), &starts, shape.dimensions())
+    }
+
+    /// Selects the window of the destination that the current iteration writes.
+    pub(super) fn pipeline_store_window<'o>(
+        &'o self,
+        block: &mut DetachedBlock<'c, 't>,
+        store: &PipelineStore,
+        carry: impl Fn(usize) -> &'o Lowered<'c, 't> + Copy,
+        index: KernelValue<'c, 't>,
+    ) -> Result<Reference<'c, 't>, Error> {
+        let starts = store
+            .starts
+            .iter()
+            .map(|start| self.pipeline_start(block, start, carry, index, &[]))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.window(block, carry(store.source).reference(), &starts, &store.block)
+    }
+
+    /// Returns the element starts of a load for one future counter value without reading any mutable loop state. A
+    /// partitioned load starts at the first channel of this block, except that a matrix is shifted only after its
+    /// padding check.
     pub(super) fn pipeline_starts<'o>(
         &'o self,
         block: &mut DetachedBlock<'c, 't>,
         load: &PipelineLoad,
         carry: impl Fn(usize) -> &'o Lowered<'c, 't> + Copy,
         index: KernelValue<'c, 't>,
-        row: Option<KernelValue<'c, 't>>,
+        rows: &[KernelValue<'c, 't>],
     ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
         let mut starts = load
             .starts
             .iter()
-            .map(|start| self.pipeline_start(block, start, carry, index, row))
+            .map(|start| self.pipeline_start(block, start, carry, index, rows))
             .collect::<Result<Vec<_>, _>>()?;
-        if load.channel_stride != 0 {
+        if load.matrix.is_none() && load.channel_stride != 0 {
             self.shift_channels(block, &mut starts, load.channel_stride)?;
         }
         Ok(starts)
     }
 
-    /// Emits a single coordinate. All scalar captures are immutable for the lifetime of the loop.
+    /// Emits a single coordinate as `scale * index + offset`. All scalar captures are immutable for the lifetime of the
+    /// loop.
     fn pipeline_start<'o>(
         &'o self,
         block: &mut DetachedBlock<'c, 't>,
         start: &Start,
         carry: impl Fn(usize) -> &'o Lowered<'c, 't>,
         index: KernelValue<'c, 't>,
-        row: Option<KernelValue<'c, 't>>,
+        rows: &[KernelValue<'c, 't>],
     ) -> Result<KernelValue<'c, 't>, Error> {
         if start.scale == 0 {
             return self.index(block, start.offset);
         }
 
-        let mut value = match start.index {
-            Index::Counter => index,
-            Index::Table(None) => row.unwrap(),
-            Index::Input(position) | Index::Table(Some(position)) => {
-                let base = match carry(position) {
-                    Lowered::Dimension(extent) => *extent,
-                    Lowered::Array(input) => {
-                        let zero = self.index(block, 0)?;
-                        let scalar = self.load(block, input, zero)?;
-                        append(block, arith::index_castui(scalar, self.mlir_context.index_type(), self.location)?)?
-                    }
-                    _ => unreachable!(),
-                };
-                if matches!(start.index, Index::Table(_)) {
-                    append(block, arith::addi(base, row.unwrap(), self.location)?)?
-                } else {
-                    base
-                }
+        let (offset, base) = match start.index {
+            Index::Capture => unreachable!(),
+            Index::Input(position) => (None, Some(position)),
+            Index::Table(table, base) => (Some(rows[table]), base),
+            Index::Counter(1, base) => (Some(index), base),
+            Index::Counter(divisor, base) => {
+                let divisor = self.index(block, divisor)?;
+                (Some(append(block, arith::divui(index, divisor, self.location)?)?), base)
             }
+            Index::Masked(mask, base) => {
+                let mask = self.index(block, mask)?;
+                (Some(append(block, arith::andi(index, mask, self.location)?)?), base)
+            }
+        };
+        let mut value = if let Some(position) = base {
+            let base = match carry(position) {
+                Lowered::Dimension(extent) => *extent,
+                Lowered::Array(input) => {
+                    let zero = self.index(block, 0)?;
+                    let scalar = self.load(block, input, zero)?;
+                    append(block, arith::index_castui(scalar, self.mlir_context.index_type(), self.location)?)?
+                }
+                _ => unreachable!(),
+            };
+            if let Some(offset) = offset { append(block, arith::addi(base, offset, self.location)?)? } else { base }
+        } else {
+            offset.unwrap()
         };
 
         if start.scale != 1 {
@@ -704,36 +1690,85 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// A single byte read for each iteration's indirect tile coordinates.
+/// The two ways of planning a loop, which differ in what happens to a load that cannot run ahead.
+enum CopySchedule<'a> {
+    /// Keep the load in its own iteration and report the reason in `decisions`. If `narrow` is set, accept tiles that
+    /// only a bulk copy can transfer.
+    Ordinary { decisions: &'a mut HashMap<InstructionId, LoopLoad>, narrow: bool },
+
+    /// Reject the loop unless every tile runs ahead. Only the loads in `swizzled` arrive as swizzled matrices. A
+    /// `reducing` loop uses direct windows and a separate destination for the reduction.
+    Product { swizzled: &'a [ValueId], reducing: bool },
+}
+
+/// A tile that the body of a product loop writes in every iteration, either as a complete store or as a reduction.
+///
+/// `plan_copies` builds it. The computation warps write a complete store. The two-block schedules issue the reduction
+/// into the window from [`Lowering::pipeline_store_window`].
+pub(super) struct PipelineStore {
+    /// Stored array.
+    value: AtomId,
+
+    /// Position of the destination reference in the loop state.
+    source: usize,
+
+    /// Extents of the written window in elements.
+    block: Vec<usize>,
+
+    /// First element along each axis, relative to the destination window.
+    starts: Vec<Start>,
+}
+
+impl PipelineStore {
+    /// Returns the stored array.
+    pub(super) fn value(&self) -> AtomId {
+        self.value
+    }
+}
+
+/// A read-only parameter that supplies one scalar index per iteration for the coordinates of other tiles.
 struct IndexTable {
     /// Load instruction in the body.
     instruction: InstructionId,
 
-    /// Byte produced by the load.
+    /// Index produced by the load.
     output: AtomId,
 
     /// Position of the table reference in the loop state.
     source: usize,
 
+    /// Element type of the table (i.e., `U8` or `U32`).
+    data_type: DataType,
+
     /// First element along each axis, relative to the source window.
     starts: Vec<Start>,
 }
 
-/// One coordinate available to the producer before the loop body runs.
+/// The variable part of a [`Start`], available to the producer before the loop body runs. Input positions refer to the
+/// loop state.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Index {
-    /// Future induction value.
-    Counter,
+    /// A bound in the enclosing region. The loop receives the computed value through one immutable input.
+    Capture,
+
+    /// Future induction value divided by a positive stride, optionally added to an invariant input.
+    Counter(usize, Option<usize>),
+
+    /// Bits selected from the future induction value, optionally added to an invariant input.
+    Masked(usize, Option<usize>),
 
     /// Position of an unchanged dimension or scalar.
     Input(usize),
 
-    /// The byte looked up for this iteration, optionally added to a fixed base input.
-    Table(Option<usize>),
+    /// The entry of the selected table for this iteration, optionally added to an invariant input.
+    Table(usize, Option<usize>),
 }
 
 /// A non-negative element start of the form `scale * index + offset`.
-#[derive(Copy, Clone)]
+///
+/// For example, a loop that reads tiles of 128 rows at `128 * step + 64` for `step` in `0..4` has the counter as its
+/// index, scale 128, offset 64 and maximum 448. The producer evaluates the same expression for a future counter.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct Start {
     /// Variable part of this coordinate.
     index: Index,
@@ -741,10 +1776,10 @@ pub(super) struct Start {
     /// Multiplier of the selected index. A zero multiplier represents a constant.
     scale: usize,
 
-    /// Constant displacement.
+    /// Constant displacement in elements.
     offset: usize,
 
-    /// Inclusive upper bound over the entire counter range.
+    /// Inclusive upper bound of the whole expression over the entire counter range.
     maximum: usize,
 
     /// Cap applied by a masked indirect load, in elements. The original upper bound still checks arithmetic overflow.
@@ -757,18 +1792,41 @@ impl Start {
         Self { index, scale: 1, offset: 0, maximum, limit: None }
     }
 
-    /// Returns an exact constant independent of the loop state.
-    fn constant(value: usize) -> Self {
-        Self { index: Index::Counter, scale: 0, offset: value, maximum: value, limit: None }
+    /// Returns whether the coordinate is always zero.
+    pub(super) fn is_zero(&self) -> bool {
+        self.scale == 0 && self.offset == 0
     }
 
-    /// Keep a cap only for indirect inputs. The window check must prove that the cap is the first invalid start.
+    /// Returns an exact displacement when no runtime coordinate or masked limit contributes to this start.
+    pub(super) fn constant_value(&self) -> Option<usize> {
+        (self.scale == 0 && self.limit.is_none()).then_some(self.offset)
+    }
+
+    /// Whether every possible coordinate, including the masked limit, falls on a tile boundary. A coordinate that can
+    /// only be zero does so with any scale.
+    pub(super) fn is_multiple_of(&self, size: usize) -> bool {
+        self.maximum == 0
+            || self.scale.is_multiple_of(size)
+                && self.offset.is_multiple_of(size)
+                && self.limit.is_none_or(|limit| limit.is_multiple_of(size))
+    }
+
+    /// Returns an exact constant independent of the loop state.
+    fn constant(value: usize) -> Self {
+        Self { index: Index::Counter(1, None), scale: 0, offset: value, maximum: value, limit: None }
+    }
+
+    /// Applies the cap of a minimum or a masked selection to this coordinate.
+    ///
+    /// Returns the coordinate unchanged if it cannot exceed the constant `limit`. Otherwise, only an indirect
+    /// coordinate keeps the cap and all others return `None`. The window check must prove that the cap is the first
+    /// invalid start.
     fn capped(mut self, limit: Self) -> Option<Self> {
         if limit.scale != 0 || limit.limit.is_some() {
             return None;
         }
         if self.maximum > limit.offset {
-            if !matches!(self.index, Index::Table(_)) || self.limit.is_some() {
+            if !matches!(self.index, Index::Table(..)) || self.limit.is_some() {
                 return None;
             }
             self.limit = Some(limit.offset);
@@ -777,8 +1835,63 @@ impl Start {
     }
 }
 
-/// Seeds the coordinates of constant atoms before processing the region in instruction order.
-fn literals<Extension: KernelExtension>(
+/// Proves that adding an invariant base to the counter of a reducing loop stays below an exclusive end.
+///
+/// For a loop limit of `min(max(end, base), extent) - base`, the lower clamp prevents unsigned wraparound and the upper
+/// clamp bounds every executed iteration, even when the input end exceeds the array. Multiplying the limit by a
+/// positive factor permits the same proof for the counter divided by that factor.
+///
+/// Returns the loop position of the base, the inclusive maximum of the sum and the factor. If the limit has another
+/// form, the function returns `None` and `plan_copies` does not accept a sum of the counter and an input.
+fn counter_base<Extension: KernelExtension>(
+    definition: &KernelDefinition<Extension>,
+    id: InstructionId,
+    limit: usize,
+    captures: &[Option<Start>],
+) -> Option<(usize, usize, usize)> {
+    let program = definition.body();
+    let instruction = program.instruction(id).ok()?;
+    let entry = program.entry_region_ref();
+    let limit = instruction.inputs()[limit];
+    let r#type = entry.atoms()[limit.index()].r#type();
+    let producer = |atom| {
+        let operation = program.instruction(program.producer(ValueId::new(id.region(), atom)).ok()??).ok()?;
+        let KernelOperation::Portable(ArrayIrOperation::Array(array)) = operation.operation() else { return None };
+        operation
+            .inputs()
+            .iter()
+            .all(|input| entry.atoms()[input.index()].r#type() == r#type)
+            .then_some((array, operation.inputs()))
+    };
+
+    let (limit, divisor) = if let (ArrayOperation::Mul(_), [count, factor]) = producer(limit)? {
+        let factor = integer_literal(array_literal(definition, ValueId::new(id.region(), *factor))?)?;
+        if factor == 0 || r#type.as_array_type().ok()?.data_type() != DataType::U32 {
+            return None;
+        }
+        (*count, factor)
+    } else {
+        (limit, 1)
+    };
+    let (ArrayOperation::Sub(_), [end, base]) = producer(limit)? else { return None };
+    let (ArrayOperation::Min(_), [lower, extent]) = producer(*end)? else { return None };
+    let (ArrayOperation::Max(_), inputs) = producer(*lower)? else { return None };
+    let extent = integer_literal(array_literal(definition, ValueId::new(id.region(), *extent))?)?;
+    if !inputs.contains(base)
+        || captures[base.index()]?.maximum > extent
+        || extent.checked_mul(divisor)? > u32::MAX as usize
+    {
+        return None;
+    }
+
+    let position = instruction.inputs().iter().position(|input| input == base)?;
+    let body = program.region_ref(instruction.regions()[1]).ok()?;
+    (body.input_ids()[position] == body.output_ids()[position]).then_some((position, extent.checked_sub(1)?, divisor))
+}
+
+/// Returns one entry per atom of the region with the coordinates of its integer constants. The callers then add the
+/// remaining coordinates in instruction order.
+pub(super) fn literals<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
 ) -> Vec<Option<Start>> {
     region
@@ -792,19 +1905,29 @@ fn literals<Extension: KernelExtension>(
         .collect()
 }
 
-/// Follows a reference through single-use bounded loop bodies. An atom number identifies an input only within
-/// its own region, and a shared body could receive a different parameter or scratch allocation at each call.
-fn source_parameter<Extension: KernelExtension>(
+/// Returns the position of the kernel parameter that a reference names, or `None` if it cannot be proven.
+pub(super) fn source_parameter<Extension: KernelExtension>(
+    definition: &KernelDefinition<Extension>,
+    source: ValueId,
+) -> Option<usize> {
+    let source = reference_source(definition, source)?;
+    let entry = definition.body().entry_region_ref();
+    if source.region() != entry.id() {
+        return None;
+    }
+    entry.input_ids().iter().position(|&input| input == source.atom())
+}
+
+/// Follows a captured reference to its allocation or entry input through single-use bounded loop bodies. A shared body
+/// could receive a different parameter or scratch allocation at each call.
+pub(super) fn reference_source<Extension: KernelExtension>(
     definition: &KernelDefinition<Extension>,
     mut source: ValueId,
-) -> Option<usize> {
+) -> Option<ValueId> {
     let program = definition.body();
-    loop {
+    while source.region() != program.entry() {
         let region = program.region(source.region()).ok()?;
-        let position = region.input_ids().iter().position(|&input| input == source.atom())?;
-        if source.region() == program.entry() {
-            return Some(position);
-        }
+        let Some(position) = region.input_ids().iter().position(|&input| input == source.atom()) else { break };
 
         let analysis = definition.references().analysis().analysis();
         let mut bindings = analysis.region_input_bindings().iter().filter(|binding| binding.input() == source);
@@ -817,10 +1940,12 @@ fn source_parameter<Extension: KernelExtension>(
         operation.iteration_bound()?;
         source = ValueId::new(binding.instruction().region(), parent.inputs()[position]);
     }
+    Some(source)
 }
 
-/// The authoring API can represent a literal as either a constant atom or a constant instruction.
-fn array_literal<Extension: KernelExtension>(
+/// Returns the array behind a literal, or `None` for any other value. The authoring API can represent a literal as
+/// either a constant atom or a constant instruction.
+pub(super) fn array_literal<Extension: KernelExtension>(
     definition: &KernelDefinition<Extension>,
     value: ValueId,
 ) -> Option<&Array> {
@@ -837,7 +1962,7 @@ fn array_literal<Extension: KernelExtension>(
     Some(value.value())
 }
 
-/// Returns the non-negative value of a scalar integer literal, ignoring unrelated arrays in the body.
+/// Returns the non-negative value of a scalar integer literal, or `None` for any other array.
 fn integer_literal(array: &Array) -> Option<usize> {
     let r#type = array.r#type();
     if r#type.rank() != 0 || !r#type.data_type().is_integer() {
@@ -846,8 +1971,12 @@ fn integer_literal(array: &Array) -> Option<usize> {
     array.concretize().ok()
 }
 
-/// Propagates a single affine coordinate through pure arithmetic and proven scalar conversions. The bounds must hold at
-/// each intermediate result, since a wrapped scalar or a failing conversion could change the source address.
+/// Propagates a single affine coordinate through one instruction with pure arithmetic or a proven scalar conversion.
+///
+/// Returns `None` if the output does not have the form of a [`Start`]. The bounds must hold at each intermediate
+/// result, since a wrapped scalar or a failing conversion could change the source address. The `starts` hold the
+/// coordinates of the preceding atoms, and `comparisons` holds the inputs of each preceding less-than comparison so
+/// that a selection between the same two inputs is recognized as a minimum.
 fn start<Extension: KernelExtension>(
     body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     instruction: &Instruction<KernelOperation<Extension>>,
@@ -882,6 +2011,20 @@ fn start<Extension: KernelExtension>(
         {
             starts[value.index()]?.capped(starts[limit.index()]?)?
         }
+        (ArrayIrOperation::Array(operation @ (ArrayOperation::Div(_) | ArrayOperation::And(_))), [left, right])
+            if body.atoms()[output.index()].r#type().as_array_type().ok()?.data_type() == DataType::U32 =>
+        {
+            let Start { index: Index::Counter(1, None), scale: 1, offset: 0, maximum, .. } = starts[left.index()]?
+            else {
+                return None;
+            };
+            let Start { scale: 0, offset, .. } = starts[right.index()]? else { return None };
+            if matches!(operation, ArrayOperation::Div(_)) {
+                Start::new(Index::Counter(offset, None), maximum.checked_div(offset)?)
+            } else {
+                Start::new(Index::Masked(offset, None), maximum.min(offset))
+            }
+        }
         (_, [left, right]) => {
             let (mut value, mut constant) = (starts[left.index()]?, starts[right.index()]?);
             if constant.scale != 0 && value.scale == 0 {
@@ -894,17 +2037,30 @@ fn start<Extension: KernelExtension>(
                         return None;
                     }
 
-                    // An invariant base can translate the table index into the enclosing parameter.
+                    // Two captures may vary independently. Keep an alignment only when both terms share it.
+                    // Inside the loop, the issuer must reproduce the addition from a base and a table entry.
                     if constant.scale != 0 {
-                        let ((Index::Input(base), Index::Table(None)) | (Index::Table(None), Index::Input(base))) =
-                            (value.index, constant.index)
-                        else {
-                            return None;
+                        value.index = match (value.index, constant.index) {
+                            (Index::Capture, Index::Capture) => {
+                                if !constant.scale.is_multiple_of(value.scale) {
+                                    value.scale = 1;
+                                }
+                                Index::Capture
+                            }
+                            (Index::Input(base), Index::Masked(mask, None))
+                            | (Index::Masked(mask, None), Index::Input(base))
+                                if value.scale == 1 && constant.scale == 1 =>
+                            {
+                                Index::Masked(mask, Some(base))
+                            }
+                            (Index::Input(base), Index::Table(table, None))
+                            | (Index::Table(table, None), Index::Input(base))
+                                if value.scale == 1 && constant.scale == 1 =>
+                            {
+                                Index::Table(table, Some(base))
+                            }
+                            _ => return None,
                         };
-                        if value.scale != 1 || constant.scale != 1 {
-                            return None;
-                        }
-                        value.index = Index::Table(Some(base));
                     }
                     value.offset = value.offset.checked_add(constant.offset)?;
                     value.maximum = value.maximum.checked_add(constant.maximum)?;
@@ -943,9 +2099,13 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Add, Compare, Mul, ReferenceRead, bf16};
+    use ryft_core::{
+        Add, Compare, Context as CoreContext, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, Mul,
+        ReferenceRead, Reshape, bf16,
+    };
     use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelParameter, KernelSchedule, ParameterWindow,
+        Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelInstructionLocation,
+        KernelParameter, KernelSchedule, KernelSetting, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation, Type, Value};
@@ -953,7 +2113,7 @@ mod tests {
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, loop_id, producer};
     use crate::kernels::gpu::lowering::{Plan, module};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Mma, Options, Target};
+    use crate::kernels::gpu::{Compiler, Mma, Options, Target};
 
     use super::*;
 
@@ -962,7 +2122,105 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
         let id = loop_id(definition);
-        plan_loop(&kernel, id, kernel.loop_bounds(id)?, 4, &capture_starts(entry, None))
+        plan_loop(&kernel, id, kernel.loop_bounds(id)?, 4, &capture_starts(entry, None), Some(32), &mut HashMap::new())
+    }
+
+    #[test]
+    fn test_matrix_copy_entry() {
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::parallel(2)]).unwrap();
+        let parameters = [
+            (DataType::BF16, [255, 512]),
+            (DataType::BF16, [256, 513]),
+            (DataType::BF16, [256, 512]),
+            (DataType::F8E4M3FN, [256, 576]),
+            (DataType::F8E4M3FN, [256, 512]),
+        ]
+        .into_iter()
+        .map(|(data_type, shape)| {
+            let window = ParameterWindow::BlockIndices {
+                block_shape: vec![128, 256],
+                boundary: BoundaryPolicy::Masked,
+                indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::GridCoordinate(1)],
+            };
+            (ArrayType::new_static(data_type, shape), KernelParameterAccess::ReadOnly, window)
+        })
+        .collect();
+        let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let [partial, unaligned, complete, half_swizzle, narrow] =
+            [0, 1, 2, 3, 4].map(|index| ValueId::new(entry.id(), entry.input_ids()[index]));
+
+        // A complete last tile and an aligned physical row pitch are independent requirements.
+        assert!(MatrixCopy::entry(&kernel, partial).is_none());
+        assert!(MatrixCopy::entry(&kernel, unaligned).is_none());
+        let matrix = MatrixCopy::entry(&kernel, complete).unwrap();
+        assert_eq!(matrix.input(), complete);
+        assert_eq!(matrix.parameter(), 2);
+        assert_eq!(matrix.shape(), [128, 256]);
+        assert_eq!(matrix.bytes(), 128 * 256 * 2);
+
+        // A 64-element pitch increment is only half a swizzle for an 8-bit matrix.
+        assert!(MatrixCopy::entry(&kernel, half_swizzle).is_none());
+        let matrix = MatrixCopy::entry(&kernel, narrow).unwrap();
+        assert_eq!(matrix.bytes(), 128 * 256);
+        assert_eq!(matrix.panel([128, 128]).bytes(), 128 * 128);
+        assert_eq!(matrix.panel([128, 64]).bytes(), 128 * 64);
+    }
+
+    #[test]
+    fn test_pipeline_partition_matrix() {
+        let parameters = [
+            ArrayType::new_static(DataType::U32, [2]),
+            ArrayType::new_static(DataType::BF16, [8, 512]),
+            ArrayType::new_static(DataType::BF16, [4, 128]),
+        ]
+        .into_iter()
+        .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
+        .collect();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            context.for_loop(0..2, None, references.clone(), |index, state| {
+                let body = index.context();
+                let column = body.tile_load(&state[0], [1], std::slice::from_ref(&index), Some(0u32))?.reshape([])?;
+                body.tile_load(&state[2], [2, 128], &[index.clone(), body.scalar::<i64>(0)?], Some(0f32))?;
+                body.tile_load(&state[1], [8, 256], &[body.scalar::<u32>(0)?, column], Some(0f32))?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        let kernel = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let (id, load) = entry
+            .instructions_in_closure()
+            .find(|(_, op)| matches!(op.operation(), KernelOperation::TileLoad(load) if load.block_shape() == [8, 256]))
+            .unwrap();
+        let matrix = ValueId::new(id.region(), load.outputs()[0]);
+        let mut pipeline =
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[matrix]).unwrap();
+
+        // The 512-byte load cannot precede a matrix that needs a 1024-byte aligned destination.
+        let direct = pipeline.loads()[1].output();
+        assert_eq!(pipeline.load_offset(matrix), Some(0));
+        assert!(!pipeline.loads()[0].is_direct());
+        assert!(pipeline.loads()[1].is_direct());
+
+        // Only the tensor map can span the gaps between rows. Each group must contain whole swizzles and fit exactly.
+        assert_eq!(pipeline.partition_matrix(direct, 64), None);
+        assert_eq!(pipeline.partition_matrix(matrix, 32), None);
+        assert_eq!(pipeline.partition_matrix(matrix, 192), None);
+        assert_eq!(pipeline.partition_matrix(matrix, 128), Some(()));
+
+        // Keep the original column index for padding while reducing the transaction and moving the next tile.
+        let load = &pipeline.loads()[0];
+        assert_eq!(load.starts[1].scale, 256);
+        assert_eq!(load.padding, Some(0));
+        assert_eq!(load.matrix().unwrap().shape(), [8, 128]);
+        assert_eq!(pipeline.load_offset(direct), Some(2048));
+        assert_eq!(pipeline.total_bytes(), 2560);
     }
 
     #[test]
@@ -974,7 +2232,7 @@ mod tests {
         let definition = KernelDefinition::trace(call, |(references, coordinates)| {
             let context = references[0].context();
             let state = vec![references[0].clone(), coordinates[0].clone()];
-            context.for_loop(1..4, state, |index, state| {
+            context.for_loop(1..4, None, state, |index, state| {
                 let body = index.context();
                 let row = index.mul(&body.scalar::<i64>(2)?)?.add(&body.scalar::<i64>(1)?)?;
                 let indices = [state[1].clone(), row, body.scalar::<i64>(0)?];
@@ -1008,10 +2266,10 @@ mod tests {
         let definition = |explicit_copy| {
             KernelDefinition::trace(call.clone(), |(references, _)| {
                 let context = references[0].context();
-                context.for_loop(0..3, references.clone(), |index, state| {
+                context.for_loop(0..3, None, references.clone(), |index, state| {
                     let body = index.context();
                     body.tile_load(&state[1], [4], std::slice::from_ref(&index), Some(0f32))?;
-                    body.for_loop(0..2, state, |index, state| {
+                    body.for_loop(0..2, None, state, |index, state| {
                         let body = index.context();
                         if explicit_copy {
                             let scratch = body.scratch::<f32>([12], 16)?;
@@ -1045,7 +2303,8 @@ mod tests {
             })
             .unwrap();
         let starts = capture_starts(entry.with_id(id.region()).unwrap(), None);
-        let pipeline = plan_loop(&kernel, id, kernel.loop_bounds(id).unwrap(), 4, &starts).unwrap();
+        let pipeline =
+            plan_loop(&kernel, id, kernel.loop_bounds(id).unwrap(), 4, &starts, Some(32), &mut HashMap::new()).unwrap();
         assert_eq!(pipeline.loads().len(), 1);
         assert_eq!(pipeline.loads()[0].source(), 2);
     }
@@ -1091,24 +2350,25 @@ mod tests {
         let starts = &pipeline.loads()[0].starts;
         assert!(matches!(starts[0].index, Index::Input(_)));
         assert_eq!(starts[0].maximum, 2);
-        assert_eq!(starts[1].index, Index::Counter);
+        assert_eq!(starts[1].index, Index::Counter(1, None));
         assert_eq!(starts[1].maximum, 1);
     }
 
     #[test]
     fn test_plan_loop_index_table() {
         /// Fetch two tiles from the same row of a packed window.
-        #[kernel(crate = "ryft_kernels", grid(group = 2))]
+        #[kernel(crate = "ryft_kernels", grid(group = 2, member = 2))]
         fn gather(
             #[input(data_type = U8, rank = 2)] table: &Array,
             #[input(data_type = U32, rank = 2)] left: &Array,
             #[input(data_type = U32, rank = 2)] right: &Array,
-            #[output(data_type = U32, shape = [2, 4], block = [1, 4], index = [group, 0])] output: &mut Array,
+            #[output(data_type = U32, shape = [4, 4], block = [1, 4], index = [group * 2 + member, 0])]
+            output: &mut Array,
         ) {
             let rows = table.tiles([1, 1]).pad(0);
             let x = left.tiles([1, 4]).pad(0);
             let y = right.tiles([1, 4]).pad(0);
-            let head = group as u32;
+            let head = (group as u32) * 2u32 + (member as u32);
             let base = head * 512u32;
             let first = 256u32;
             let mut sum = zeros::<u32>([1, 4]);
@@ -1121,20 +2381,21 @@ mod tests {
         }
 
         let definition = |slots, rows| {
-            let table = ArrayType::new_static(DataType::U8, [2, slots]);
+            let table = ArrayType::new_static(DataType::U8, [4, slots]);
             let values = ArrayType::new_static(DataType::U32, [rows, 4]);
             gather::definition(&table, &values, &values).unwrap()
         };
 
-        // The table must cover all three iterations and the last window must fit even when the byte is 255.
-        assert!(plan(&definition(258, 1024)).is_none());
-        assert!(plan(&definition(259, 1023)).is_none());
-        let definition = definition(259, 1024);
+        // The table must cover all three iterations. The last byte can select a missing row in the shorter window.
+        assert!(plan(&definition(258, 2048)).is_none());
+        assert_eq!(plan(&definition(259, 2047)).unwrap().loads()[0].padding, Some(0));
+        let definition = definition(259, 2048);
         let pipeline = plan(&definition).unwrap();
         let table = definition.body().instruction(pipeline.table_instruction().unwrap()).unwrap();
         assert_eq!(table.outputs(), &[pipeline.table_entry().unwrap()]);
         assert_eq!(pipeline.loads().len(), 2);
-        assert_eq!(pipeline.loads()[0].starts[0].maximum, 1023);
+        assert_eq!(pipeline.loads()[0].starts[0].maximum, 2047);
+        assert_eq!(pipeline.loads()[0].padding, None);
 
         // Each issue reads just one byte for the two transfers, including during warmup.
         let mlir_context = Context::new();
@@ -1159,6 +2420,172 @@ mod tests {
                 && operation.operand_value(0).unwrap().r#type().unwrap() == byte
         }));
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_plan_loop_index_table_after_scalar() {
+        for (scalar, table) in [(DataType::U32, DataType::U8), (DataType::U8, DataType::U32)] {
+            let parameters = [
+                ArrayType::new_static(scalar, [3]),
+                ArrayType::new_static(table, [3]),
+                ArrayType::new_static(DataType::F32, [256, 4]),
+            ]
+            .into_iter()
+            .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
+            .collect();
+            let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+            let definition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                context.for_loop(0..3, None, references.clone(), |index, state| {
+                    let body = index.context();
+                    let slot = std::slice::from_ref(&index);
+                    body.tile_load(&state[0], [1], slot, Some(0u8))?;
+                    let row = body.tile_load(&state[1], [1], slot, Some(0u8))?.reshape([])?;
+                    body.tile_load(&state[2], [1, 4], &[row, body.scalar::<u32>(0)?], Some(0f32))?;
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap();
+
+            // Only the second scalar selects a row. A preceding word still has its own four-byte transfer.
+            let pipeline = plan(&definition).unwrap();
+            assert_eq!(pipeline.tables[0].data_type, table);
+            assert_eq!(pipeline.loads().len(), 1 + usize::from(scalar == DataType::U32));
+            assert_eq!(pipeline.loads().last().unwrap().starts[0].index, Index::Table(0, None));
+        }
+    }
+
+    #[test]
+    fn test_lowering_issue_pipeline_indexed_tiles() {
+        /// Select a column of factors using a table shared by two groups of rows.
+        #[kernel(crate = "ryft_kernels", grid(block = 4))]
+        fn gather<const WIDE: usize>(
+            #[input(data_type = U32, rank = 2)] table: &Array,
+            #[input(data_type = F32, rank = 2)] factors: &Array,
+            #[output(data_type = F32, shape = [4, 256], block = [1, 256], index = [block, 0])] output: &mut Array,
+        ) {
+            let slots = table.tiles([1, 1]).pad(0);
+            let columns = factors.tiles([256, 1]).pad(1.0);
+            let group = (block / 2) as u32;
+            let member = (block % 2) as u32;
+            let mut sum = zeros::<f32>([256, 1]);
+            for slot in 0..3 {
+                let index = slots.load([member, slot as u32]).reshape([]);
+                #[specialize]
+                let row = if WIDE == 1 { (group as u64) + (index as u64) } else { (group + index) as u64 };
+                sum += columns.load([row, 0u64]);
+            }
+            output.store(sum.reshape([1, 256]));
+        }
+
+        let table = ArrayType::new_static(DataType::U32, [2, 3]);
+        let factors = |rows| ArrayType::new_static(DataType::F32, [rows, 1]);
+
+        // A wrapped address could refer to a different tile. A partial column needs per-element masking.
+        for definition in [
+            gather::definition::<0>(&table, &factors(512)).unwrap(),
+            gather::definition::<1>(&table, &factors(511)).unwrap(),
+        ] {
+            let pipeline = plan(&definition).unwrap();
+            assert!(pipeline.table_entry().is_none());
+            assert_eq!(pipeline.loads().len(), 1);
+            assert_eq!(pipeline.loads()[0].tile().data_type(), DataType::U32);
+        }
+
+        let definition = gather::definition::<1>(&table, &factors(512)).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(32).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default();
+        let (bulk, _, _, bytes) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+
+        // A transfer covers all 256 rows. Each local fill still writes 16 bytes, even with one element per row.
+        for copy in named_operations::<2>(&bulk, "nvvm.cp.async.bulk.shared.cluster.global") {
+            assert_eq!(integer_constant(copy.operand_value(3).unwrap()), 1024);
+        }
+        let word = context.signless_integer_type(32);
+        let vector = context.vector_type(word, &[VectorTypeDimension::Fixed(4)], context.unknown_location()).unwrap();
+        for fill in named_operations::<2>(&bulk, "vector.broadcast") {
+            assert_eq!(fill.result(0).unwrap().r#type().unwrap(), vector.as_ref());
+            assert_eq!(integer_constant(fill.operand_value(0).unwrap()), 1f32.to_bits() as i64);
+        }
+        assert_serializes(&bulk);
+
+        // Without space for the transaction barriers, invalid tiles must still skip the global load.
+        let schedule = schedule.with_maximum_scratch_bytes(bytes - 1);
+        let (ordinary, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        for copy in named_operations::<2>(&ordinary, "nvgpu.device_async_copy") {
+            let group = copy.parent_operation().unwrap().unwrap();
+            let valid = group.parent_operation().unwrap().unwrap();
+            assert_eq!(valid.name().as_str(), Ok("scf.if"));
+            assert_eq!(valid.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.if"));
+        }
+        assert_serializes(&ordinary);
+    }
+
+    #[test]
+    fn test_plan_loop_scale_rows() {
+        let parameters = [
+            ArrayType::new_static(DataType::U8, [96, 16]),
+            ArrayType::new_static(DataType::F8E4M3FN, [96, 5]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [95, 4]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [3, 129, 4]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [3, 256, 1]),
+        ]
+        .into_iter()
+        .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
+        .collect();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            context.for_loop(0..3, None, references.clone(), |index, state| {
+                let body = index.context();
+                let zero = body.scalar::<i64>(0)?;
+                let indices = [index.clone(), zero.clone()];
+                body.tile_load(&state[0], [32, 16], &indices, Some(0u8))?;
+                body.tile_load(&state[1], [32, 4], &indices, Some(1u8))?;
+                body.tile_load(&state[2], [32, 4], &indices, Some(1u8))?;
+                let indices = [index.clone(), zero.clone(), zero];
+                body.tile_load(&state[3], [1, 128, 4], &indices, Some(1u8))?;
+                body.tile_load(&state[4], [1, 256, 1], &indices, Some(1u8))?;
+                Ok(state)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        // The fourth source's 516-byte stride precludes bulk transfers for the group. Only the first and
+        // fourth tiles have complete rows wide enough for ordinary copies.
+        let pipeline = plan(&definition).unwrap();
+        assert_eq!(pipeline.loads().iter().map(PipelineLoad::width).collect::<Vec<_>>(), [16, 4]);
+        assert_eq!(pipeline.bulk_bytes(32), None);
+
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
+        let loads = definition
+            .body()
+            .entry_region_ref()
+            .instructions_in_closure()
+            .enumerate()
+            .filter(|(_, (_, instruction))| matches!(instruction.operation(), KernelOperation::TileLoad(_)))
+            .collect::<Vec<_>>();
+        for (position, reason) in
+            [(1, "tile rows are not aligned for a 4-byte copy"), (2, "tile may extend beyond the source window")]
+        {
+            let (ordinal, (id, load)) = loads[position];
+            let location = KernelInstructionLocation::new(id, load.provenance().clone());
+            assert_eq!(
+                report.settings()[&format!("instruction[{ordinal}]")],
+                KernelSetting::Emulated {
+                    requested: "cp.async".into(),
+                    effective: format!("ordinary tile load at {location} ({reason})"),
+                },
+            );
+        }
     }
 
     #[test]
@@ -1243,7 +2670,7 @@ mod tests {
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region_ref();
             let id = loop_id(&definition);
-            plan_product_loop(&kernel, id, 4, &capture_starts(entry, None))
+            plan_product_loop(&kernel, id, 4, &capture_starts(entry, None), &[])
         };
 
         // The table must fit, and every input tile must be wholly valid and contiguous or wholly padded.
@@ -1260,6 +2687,174 @@ mod tests {
         assert_eq!(plan.load_offset(direct.output()), Some(32));
         assert_eq!(plan.total_bytes(), 64);
         assert_eq!(plan.slot_bytes(), 80);
+    }
+
+    #[test]
+    fn test_plan_product_loop_checked_conversion() {
+        let pipeline = |lower, upper| {
+            let bounds = DimensionBounds::new(lower, Some(upper)).unwrap();
+            let source = ArrayType::new_static(DataType::F32, [3, 32]);
+            let parameter = KernelParameter::whole_array(source, KernelParameterAccess::ReadOnly).unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                context.for_loop(0..3, None, references.clone(), |index, state| {
+                    let body = index.context();
+                    let indices = [index.clone(), body.scalar::<i64>(0)?];
+                    body.tile_load(&state[0], [1, 32], &indices, Some(0f32))?;
+                    let dimension = DimensionVariable::new("position", bounds);
+                    body.bind(
+                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(dimension.into())),
+                        vec![],
+                        std::slice::from_ref(&index),
+                    )?;
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region_ref();
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[])
+        };
+
+        // The conversion is observable even though no tile uses its result.
+        assert!(pipeline(0, 3).is_some());
+        assert!(pipeline(1, 3).is_none());
+        assert!(pipeline(0, 2).is_none());
+    }
+
+    #[test]
+    fn test_plan_product_loop_byte_tiles() {
+        let pipeline = |rows, columns| {
+            let parameters = [
+                ArrayType::new_static(DataType::U32, [2]),
+                ArrayType::new_static(DataType::U8, [512, 16]),
+                ArrayType::new_static(DataType::F8E4M3FN, [512, 1]),
+                ArrayType::new_static(DataType::F8E8M0FNU, [rows, columns]),
+            ]
+            .into_iter()
+            .map(|array| KernelParameter::whole_array(array, KernelParameterAccess::ReadOnly).unwrap())
+            .collect();
+            let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                context.for_loop(0..2, None, references.clone(), |index, state| {
+                    let body = index.context();
+                    let row = body.tile_load(&state[0], [1], std::slice::from_ref(&index), Some(0u8))?.reshape([])?;
+                    let indices = [row, body.scalar::<u32>(0)?];
+                    body.tile_load(&state[1], [256, 16], &indices, Some(1u8))?;
+                    body.tile_load(&state[2], [256, 1], &indices, Some(1u8))?;
+                    body.tile_load(&state[3], [256, 1], &indices, Some(1u8))?;
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region_ref();
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[])
+        };
+
+        // Narrow rows must cover a complete contiguous tile. Invalid indices fill each tile with its encoding of one.
+        assert!(pipeline(511, 1).is_none());
+        assert!(pipeline(512, 2).is_none());
+        let plan = pipeline(512, 1).unwrap();
+        assert_eq!(plan.total_bytes(), 256 * 18);
+        assert_eq!(plan.loads().iter().map(|load| load.padding).collect::<Vec<_>>(), [Some(1), Some(0x38), Some(0x7f)]);
+    }
+
+    #[test]
+    fn test_plan_product_loop_store() {
+        let pipeline = |columns, repeat, read_after_store| {
+            let input = ArrayType::new_static(DataType::F32, [2, 256]);
+            let output = ArrayType::new_static(DataType::F32, [2, columns]);
+            let parameters = vec![
+                KernelParameter::whole_array(input, KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(output, KernelParameterAccess::ReadWrite).unwrap(),
+            ];
+            let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                context.for_loop(0..2, None, references.clone(), |index, state| {
+                    let body = index.context();
+                    let zero = body.scalar::<i64>(0)?;
+                    let indices = [index.clone(), zero.clone()];
+                    let tile = body.tile_load(&state[0], [1, 256], &indices, Some(0f32))?;
+                    let destination = if repeat { [zero.clone(), zero] } else { indices };
+                    body.tile_store(&state[1], [1, 256], &destination, &tile)?;
+                    if read_after_store {
+                        body.tile_load(&state[1], [1, 256], &destination, Some(0f32))?;
+                    }
+                    Ok(state)
+                })?;
+                Ok(())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            let entry = definition.body().entry_region_ref();
+            plan_product_loop(&kernel, loop_id(&definition), 2, &capture_starts(entry, None), &[])
+        };
+
+        // The second row must still be aligned. Iterations must write disjoint tiles, and prefetching a read
+        // of the updated tile would fetch the old value.
+        assert!(pipeline(256, false, false).is_some());
+        assert!(pipeline(257, false, false).is_none());
+        assert!(pipeline(256, true, false).is_none());
+        assert!(pipeline(256, false, true).is_none());
+    }
+
+    #[test]
+    fn test_plan_reducing_loop() {
+        /// Uses the same tile indices for a load and either an atomic addition or a reduction.
+        #[kernel(crate = "ryft_kernels", grid(tile = 2))]
+        fn accumulate<const LIMIT: usize, const STRIDE: usize, const STRICT: usize>(
+            #[input(data_type = F32, rank = 2)] source: &Array,
+            #[input(data_type = U32, rank = 0)] end: &Array,
+            #[inout(data_type = F32, rank = 2)] destination: &mut Array,
+        ) {
+            let rows = source.tiles([1, 256]).pad(0.0);
+            let updates = destination.tiles([1, 256]);
+            let first = tile as u32;
+            let count = (end.load().maximum(first).minimum(scalar::<u32>(LIMIT)) - first) * 2u32;
+            let mut offset = 0u32;
+
+            #[bound(4)]
+            while offset < count {
+                let row = first + offset / scalar::<u32>(STRIDE);
+                let column = offset & 1u32;
+                let values = rows.load([row, column]);
+                #[specialize]
+                if STRICT == 1 {
+                    updates.atomic_accumulate([row, column], values);
+                } else {
+                    updates.reduce_sum([row, column], values);
+                }
+                offset += 1u32;
+            }
+        }
+
+        let matrix = ArrayType::new_static(DataType::F32, [2, 512]);
+        let end = ArrayType::scalar(DataType::U32);
+        let definition = accumulate::definition::<2, 2, 0>(&matrix, &end, &matrix).unwrap();
+        let kernel = definition.verify().unwrap();
+        let plan = plan_reducing_loop(&kernel, loop_id(&definition), 1, &[]).unwrap();
+        assert_eq!(plan.loads()[0].starts, plan.stores()[0].starts);
+        let [row, column] = plan.loads()[0].starts.as_slice() else { unreachable!() };
+        assert!(matches!(row.index, Index::Counter(2, Some(_))));
+        assert_eq!(column.index, Index::Masked(1, None));
+        assert_eq!((row.maximum, column.maximum), (1, 256));
+
+        // Reject clipped stores, a divisor that disagrees with the limit and ordered atomic additions.
+        let source = ArrayType::new_static(DataType::F32, [3, 512]);
+        for definition in [
+            accumulate::definition::<3, 2, 0>(&source, &end, &matrix).unwrap(),
+            accumulate::definition::<2, 1, 0>(&matrix, &end, &matrix).unwrap(),
+            accumulate::definition::<2, 2, 1>(&matrix, &end, &matrix).unwrap(),
+        ] {
+            let kernel = definition.verify().unwrap();
+            assert!(plan_reducing_loop(&kernel, loop_id(&definition), 1, &[]).is_none());
+        }
     }
 
     #[test]
@@ -1316,5 +2911,59 @@ mod tests {
         assert_eq!(integer_constant(skipped.operand_value(2).unwrap()), 2048);
         assert_eq!(direct.parent_operation().unwrap(), arrival.parent_operation().unwrap());
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_issue_product_copies_strided_matrix() {
+        /// Both products read the same tile of the second column group, in opposite orientations.
+        #[kernel(crate = "ryft_kernels")]
+        fn gather(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = U8, rank = 1)] table: &Array,
+            #[output(data_type = F32, shape = [128, 64])] output: &mut Array,
+        ) {
+            let matrix = left.load();
+            let tiles = right.tiles([32, 64]).pad(0.0);
+            let slots = table.tiles([1]).pad(0);
+            let mut total = zeros::<f32>([128, 64]);
+            for iteration in 0..2 {
+                let row = slots.load([iteration as u32]).reshape([]);
+                let tile = tiles.load([row, 1u32]);
+                let values = matrix.dot::<f32>(tile.transpose([1, 0])) as bf16;
+                total += values.dot::<f32>(tile);
+            }
+            output.store(total);
+        }
+
+        let definition = |rows| {
+            let left = ArrayType::new_static(DataType::BF16, [128, 64]);
+            let right = ArrayType::new_static(DataType::BF16, [rows, 128]);
+            let table = ArrayType::new_static(DataType::U8, [2]);
+            gather::definition(&left, &right, &table).unwrap()
+        };
+        let complete = definition(64);
+        let kernel = complete.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0)
+            .unwrap()
+            .with_threads_per_block(192)
+            .unwrap()
+            .with_maximum_shared_memory_bytes(227 * 1024)
+            .unwrap();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let transfer = KernelSetting::Applied("cp.async.bulk.tensor".into());
+        assert!(report.settings().values().any(|setting| *setting == transfer));
+        let (module, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let [copy] = named_operations(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
+        assert_eq!(copy.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.if"));
+        assert_serializes(&module);
+
+        // A partial final tile needs elementwise masking, so the ordinary lowering must retain the original layout.
+        let partial = definition(63);
+        let kernel = partial.verify().unwrap();
+        assert!(!Plan::new(&kernel, &target, &options, &schedule).unwrap().pairs_products());
     }
 }

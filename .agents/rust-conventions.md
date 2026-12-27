@@ -41,6 +41,8 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 - Keep unsafe boundaries explicit and small.
 - Prefer explicit ownership and lifetime modeling over implicit behavior.
 - Use the narrowest visibility that reaches actual callers; keep module-internal helpers private.
+- Write visibility only as `pub`, `pub(crate)`, `pub(super)` or private. Never use a path, as in
+  `pub(in crate::kernels)`. When `pub(super)` does not reach a caller, use `pub(crate)`.
 - Keep struct fields private, including from sibling modules of the same crate. Expose construction through
   constructors and `with_*` builder functions and reads through accessor functions instead of marking fields `pub`,
   `pub(crate)`, or `pub(super)`. Structs that mirror a C layout in an `ffi` module are the exception.
@@ -200,7 +202,9 @@ two facades have the same shortest path length, use the owning module (e.g., `Ta
 - **Other Workspace Crate:** Use root re-exports when available (e.g., `ryft_core::Typed`, `ryft_pjrt::Event`),
   otherwise the shortest facade.
 - **Tests:** Use `use super::*` for the owning module's items. Import other items by the same rules at the top of
-  the test module and refer to them by name. Use an alias when names collide.
+  the test module and refer to them by name. Use an alias when names collide. Never write a top-level
+  `#[cfg(test)] use`. An import or re-export that only tests need goes inside the owning `tests` module, and other
+  test modules import shared helpers from there (e.g., `crate::lowering::tests::producer`).
 - **Sealing Traits:** Keep `sealed::Sealed` or `private::Sealed` inline in bounds and implementations outside the
   sealing module. Do not import the sealing trait.
 

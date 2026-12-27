@@ -950,7 +950,7 @@ mod tests {
         assert_eq!(ShardDescriptor::new(3, Device::new(7, 2), vec![2..5, 0..4]).slice(), [2..5, 0..4].as_slice());
 
         // A rank-0 shard has no dimensions to slice.
-        assert_eq!(ShardDescriptor::new(0, Device::new(7, 2), vec![]).slice(), [].as_slice());
+        assert!(ShardDescriptor::new(0, Device::new(7, 2), vec![]).slice().is_empty());
     }
 
     #[test]

@@ -567,12 +567,14 @@ impl Group {
         for (index, rank) in self.ranks.iter().enumerate() {
             rank.select(&self.driver)?;
             let peer = &self.ranks[1 - index];
+
             // SAFETY: The local stream orders its own clear. CUDA permits waiting on the other context's event.
             api.validate_status(
                 unsafe { (self.cuda.stream_wait())(rank.stream, peer.completed, 0) },
                 "cuStreamWaitEvent",
             )?;
         }
+
         Ok(())
     }
 

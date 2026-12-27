@@ -23,7 +23,7 @@ use ryft_core::{
 };
 use ryft_kernels::{
     KernelCallContext, KernelCatalog, KernelCompilerReport, KernelContract, KernelDefinition, KernelEnvironment,
-    KernelExecutionKey, KernelOperation, KernelSchedule, KernelTuningKey, KernelVariant, NoKernelExtension,
+    KernelExecutionKey, KernelOperation, KernelSchedule, KernelTuningKey, KernelVariant,
 };
 
 use crate::arrays::host::dense_host_value_bytes;
@@ -60,7 +60,8 @@ impl KernelTuner {
     /// The reference comes first in the report and wins ties. A different contract or generation never inherits a
     /// previous executable by label. Repeated [`KernelCatalog::select`] calls operate on warmed programs.
     ///
-    /// The compiler binding verifies each portable call once for its report, admission and code generation key.
+    /// The selected compiler binding recovers its own extension family and verifies each call once for its report,
+    /// admission and code generation key. A call using an unsupported extension excludes its region from the search.
     /// Equivalent regions can share a trial only if every corresponding pair of calls has matching
     /// [tuning keys](KernelCompilerReport::tuning_key). A missing key keeps distinct requests separate.
     /// Lowering independently verifies the staged calls before compilation.
@@ -312,6 +313,8 @@ impl<'o> KernelRegion<'o> {
     }
 
     /// Stages a single portable definition and takes its output-to-input alias map from the call itself.
+    /// For a kernel with compiler extensions, stage the call in [`Self::new`] using a matching
+    /// [`KernelCompilerBinding::new_with_extensions`](crate::KernelCompilerBinding::new_with_extensions) binding.
     #[track_caller]
     pub fn kernel(name: impl Into<String>, options: CompilationOptions, definition: &'o KernelDefinition) -> Self {
         Self {
@@ -981,7 +984,7 @@ impl Search<'_> {
                         && call.has_kernel_attribute()
                     {
                         return Err(KernelTuningError::Invalid {
-                            message: "expected a portable definition before kernel selection".into(),
+                            message: "expected a staged kernel definition before kernel selection".into(),
                         });
                     }
 
@@ -994,8 +997,7 @@ impl Search<'_> {
                         });
                     }
 
-                    // Rebuild the definition from the body attached to this call. Conversion fails if the body
-                    // requires a target extension that the portable compiler binding cannot inspect.
+                    // Keep extensions intact until the semantic key identifies the binding for this call.
                     let [body] = instruction.regions() else {
                         return Err(KernelTuningError::Invalid { message: "expected one kernel body".into() });
                     };
@@ -1003,12 +1005,6 @@ impl Search<'_> {
                         .region_ref(*body)
                         .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
                     let definition = definition_from_body(call, body)
-                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
-                    let portable = definition
-                        .body()
-                        .map_operations(|operation| operation.clone().map_extension(NoKernelExtension::try_from))
-                        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
-                    let definition = KernelDefinition::new(definition.operation().clone(), portable)
                         .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
                     // Direct calls can share a trial across equivalent requests. Keep the exact requests in the
@@ -1475,7 +1471,7 @@ mod tests {
     use ryft_core::{
         Add, AddOperation, Array, ArrayIrOperation, ArrayIrValue, ArrayType, Context, DataType, Device, DeviceMesh,
         DiskCache, FillLike, Layout, MeshAxis, MeshAxisType, ParameterProjection, ProgramError, ProvenanceScope,
-        ReferenceRead, ReferenceWrite, StagedFunction, TiledLayout, Typed,
+        Reduce, ReferenceRead, ReferenceWrite, StagedFunction, TiledLayout, Typed,
     };
     use ryft_kernels::{
         KernelCallContext, KernelCatalog, KernelContextExtension, KernelContract, KernelDefinition, KernelEnvironment,
@@ -1485,7 +1481,8 @@ mod tests {
 
     use crate::kernels::compilation::tests::add_one_definition;
     use crate::kernels::staging::KernelExecutionFacts;
-    use crate::kernels::tests::{cpu_binding, definition};
+    use crate::kernels::staging::tests::{extended_definition, extension_binding};
+    use crate::kernels::tests::{binding, cpu_binding, definition};
     use crate::kernels::tuning::tests::schedule_binding;
     use crate::kernels::tuning::{KernelTuner, KernelTuningBudget, KernelTuningError};
     use crate::tests::{ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered};
@@ -1665,6 +1662,41 @@ mod tests {
         assert_eq!(catalog.generation(), 2);
         let result = pending.r#await().unwrap();
         assert_eq!(result[0].as_array().unwrap().copy_to_host().unwrap(), Array::vector(vec![3f32, 4.0]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_tuner_prepare_contract_with_extensions() {
+        let fixture = Fixture::new();
+        let definition = extended_definition(1);
+        let assigned = binding(1).with_kernel(&definition, extension_binding::<0>("fixture")).unwrap();
+        let alternatives = [("assigned", assigned), ("other family", extension_binding::<1>("fixture"))]
+            .into_iter()
+            .map(|(name, binding)| {
+                let options = fixture.compilation.clone().with_kernel_compiler_binding(binding);
+                KernelRegion::new(name, options, |inputs| {
+                    let input = inputs.project_parameters::<ArrayType>()?.remove(0);
+                    let two = input.fill_like(2f32)?.reduce_max(&[0])?;
+                    let result = input.value().context().call_projected_kernel(&definition, &[two])?;
+                    Ok(vec![input.add(&result[0])?.into_value()])
+                })
+            })
+            .collect();
+        let report = fixture.prepare(&KernelTuner::new(None), alternatives, &mut KernelCatalog::new(0)).unwrap();
+
+        // The assigned compiler inspects the extension before rejecting the CPU. The wrong family cannot
+        // inspect the same call even though the two compiler configurations agree.
+        let [_, assigned, other] = report.candidates() else { panic!("expected three candidates") };
+        assert_eq!(assigned.compiler_reports().len(), 1);
+        assert_eq!(assigned.rejection(), Some("invalid kernel custom call: fixture execution platform mismatch"));
+        assert!(other.compiler_reports().is_empty());
+        assert_eq!(
+            other.rejection(),
+            Some(
+                "invalid kernel custom call: kernel extension operation `fixture.identity` does not belong to the \
+                 family of the selected compiler"
+            ),
+        );
+        assert_eq!(report.winner(), "ordinary");
     }
 
     #[test]

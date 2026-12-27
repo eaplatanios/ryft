@@ -1047,7 +1047,21 @@ fn terminate_group(pid: u32) -> io::Result<()> {
     // Darwin excludes zombies when counting members eligible for a group signal and reports `EPERM` when no live
     // members remain. Preserve an actual permission error on a live process group.
     #[cfg(target_os = "macos")]
-    if error.raw_os_error() == Some(libc::EPERM) {
+    if error.raw_os_error() == Some(libc::EPERM) && wait_for_group_exit(pgid)? {
+        return Ok(());
+    }
+
+    if error.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(error) }
+}
+
+/// Darwin can reject the signal while the leader is exiting, before `waitid` reports its exit. Give the sole
+/// remaining leader up to 5 ms to finish. The supervisor keeps it unreaped, reserving the group ID.
+#[cfg(target_os = "macos")]
+fn wait_for_group_exit(pgid: libc::pid_t) -> io::Result<bool> {
+    let deadline = Instant::now() + Duration::from_millis(5);
+    loop {
+        // Check membership after observing exit so the leader cannot spawn a descendant after the last check.
+        let exited = has_exited(pgid as u32)?;
         let mut members = [0 as libc::pid_t; 64];
 
         // SAFETY: `__error` returns this thread's `errno` slot, and `members` is a writable `pid_t` buffer of
@@ -1059,11 +1073,19 @@ fn terminate_group(pid: u32) -> io::Result<()> {
             (count, *libc::__error())
         };
 
-        if list_errno == 0 && (count == 0 || (count == 1 && members[0] == pgid && has_exited(pid)?)) {
-            return Ok(());
+        match (list_errno, count) {
+            (0, 0) => return Ok(true),
+            (0, 1) if members[0] == pgid => {}
+            _ => return Ok(false),
         }
+
+        let now = Instant::now();
+        if exited || now >= deadline {
+            return Ok(exited);
+        }
+
+        std::thread::sleep(Duration::from_micros(100).min(deadline - now));
     }
-    if error.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(error) }
 }
 
 /// Observes termination without reaping the child so its identifier stays reserved until the group is signaled.
@@ -1090,22 +1112,24 @@ fn supervise(
     deadline: Instant,
     #[cfg(unix)] terminate: impl FnOnce(u32) -> io::Result<()>,
 ) -> Result<ExitStatus, String> {
-    // Version queries often finish in less than a millisecond. Back off to the usual polling interval during
-    // longer compilations, always observing the same deadline and cancellation and diagnostic limits.
+    // Version queries often finish in less than a millisecond. Back off to the usual polling interval during longer
+    // compilations, always observing the same deadline and cancellation and diagnostic limits.
     let mut interval = Duration::from_micros(100);
     let reason = loop {
         // Observe only the leader here. Waiting for the entire job would let a stray descendant keep a completed
         // invocation alive until its deadline.
         #[cfg(unix)]
         let exited = has_exited(child.id());
+
         #[cfg(windows)]
         let exited = child.inner_mut().try_wait().map(|status| status.is_some());
         let exited = match exited {
             Ok(exited) => exited,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
-            // Another process-wide reaper may have taken ownership, so never signal an unreserved numeric identifier.
             #[cfg(unix)]
             Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                // Another process-wide reaper may have taken ownership, so never signal an unreserved numeric
+                // identifier.
                 return Err(format!("lost child ownership: {error}"));
             }
             Err(error) => break Some(format!("failed while observing child: {error}")),
@@ -1115,6 +1139,7 @@ fn supervise(
         if Instant::now() >= deadline {
             break Some("timed out".to_owned());
         }
+
         if exited {
             break None;
         }
@@ -2841,6 +2866,26 @@ mod tests {
         for pid in [0, 1, u32::MAX] {
             assert_eq!(terminate_group(pid).unwrap_err().raw_os_error(), Some(libc::EINVAL));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_wait_for_group_exit() {
+        // Keeping stdin open prevents the leader from exiting during the entire grace interval.
+        let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+        let pgid = libc::pid_t::try_from(child.id()).unwrap();
+        assert!(!wait_for_group_exit(pgid).unwrap());
+
+        drop(child.stdin.take());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !has_exited(child.id()).unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        assert!(wait_for_group_exit(pgid).unwrap());
+        assert!(child.wait().unwrap().success());
     }
 
     #[cfg(unix)]

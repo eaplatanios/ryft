@@ -161,7 +161,8 @@ so the inputs, targets and mask have indices 14, 15 and 16.
 For many different batch sizes, [Dynamic Shapes and Padding](../compilation/dynamic-shapes-and-padding.md) shows how to
 group several sizes in one bucket with [`with_input_extent_bucketing`][bucketing]. Group the batch axes `(14, 0)`,
 `(15, 0)` and `(16, 0)` together. Keep the masked sum and valid count because [XLA rejects a mean over a dynamic
-dimension](../compilation/dynamic-shapes-and-padding.md#limits).
+dimension](../compilation/dynamic-shapes-and-padding.md#limits). To train on several devices, compile the buckets
+[for static shapes](../compilation/dynamic-shapes-and-padding.md#compiling-buckets-for-static-shapes).
 
 ### Saving the State
 

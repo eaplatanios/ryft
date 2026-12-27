@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use ryft_core::{
-    CustomCallAttribute, CustomCallInputOutputAlias, CustomCallOperation, DataType, DeviceMesh, EffectClass, Memory,
-    Operation, Permutation, Typed,
+    ArrayType, CustomCallAttribute, CustomCallInputOutputAlias, CustomCallOperation, DataType, DeviceMesh, EffectClass,
+    Memory, Operation, Permutation, Sharding, ShardingDimension, TypeError, Typed,
 };
 use ryft_kernels::{KernelEffects, KernelExtension, VerifiedKernel};
 use ryft_pjrt::extensions::ffi::{
@@ -64,7 +64,21 @@ use crate::{
 
 pub mod pjrt;
 
+mod cublaslt;
+mod mxfp8;
+mod nvfp4;
+
+#[cfg(feature = "transformer-engine")]
+mod transformer_engine;
+
+pub use mxfp8::Mxfp8Quantizer;
+pub use nvfp4::{Nvfp4Quantizer, Nvfp4Recipe};
 pub use pjrt::{ClientExtension, DeviceExtension, FfiBufferExtension, FfiExecutionContextExtension};
+
+#[cfg(feature = "transformer-engine")]
+pub use transformer_engine::{
+    TRANSFORMER_ENGINE_RUNTIME_IDENTIFIER, TransformerEngineQuantizer, transformer_engine_runtime_provider,
+};
 
 #[cfg(feature = "cutile")]
 pub use crate::kernels::cutile::{CuTileBinding, CuTileCustomCallAdapter, CuTileSubmission};
@@ -229,7 +243,7 @@ impl CudaKernelCustomCallAdapter {
             artifact
         };
 
-        let (expected_envelope, expected) = adapter.signature(kernel, &artifact)?;
+        let (expected_envelope, expected) = adapter.signature(kernel, &artifact, None)?;
         let inputs = kernel.definition().operation().parameter_input_types().cloned().collect::<Vec<_>>();
         if !operation.input_layouts().is_empty() && operation.input_layouts().len() != inputs.len() {
             return Err(KernelCallError::Invalid {
@@ -363,6 +377,7 @@ impl CudaKernelCustomCallAdapter {
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         output: &CudaKernelArtifact,
+        output_sharding: Option<&Sharding>,
     ) -> Result<(CudaEnvelope, CustomCallOperation), KernelCallError> {
         if self.target_name.is_empty() || self.target_name.contains('\0') {
             return Err(KernelCallError::Invalid {
@@ -451,6 +466,8 @@ impl CudaKernelCustomCallAdapter {
             .collect::<Result<Vec<_>, _>>()?;
 
         let launch = output.launch_dimensions();
+        let input_count = input_layouts.len() + usize::from(self.assertions);
+        let output_count = outputs.len() + usize::from(self.assertions);
         let envelope = CudaEnvelope {
             version: Self::ENVELOPE_VERSION,
             format: output.format().to_string(),
@@ -468,12 +485,13 @@ impl CudaKernelCustomCallAdapter {
             assertions: self.assertions,
             argument_bindings,
             parameter_types,
-            input_count: input_layouts.len() + usize::from(self.assertions),
-            output_count: outputs.len() + usize::from(self.assertions),
             input_layouts,
             output_layouts,
+            input_count,
+            output_count,
         };
 
+        let outputs = replicated_outputs(outputs, output_sharding)?;
         let mut operation = CustomCallOperation::new(self.target_name.clone(), outputs)
             .with_input_layouts(logical.parameter_input_types().map(|array| array.layout().cloned()))
             .with_input_output_aliases(
@@ -490,6 +508,29 @@ impl CudaKernelCustomCallAdapter {
         }
 
         Ok((envelope, operation))
+    }
+
+    /// Attaches the image to a call whose outputs share the given mesh and manual variation. The kernel definition
+    /// describes local buffers, so the placement affects only the call and leaves the wire metadata unchanged.
+    fn custom_call_with_sharding<Extension: KernelExtension>(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        output: &CudaKernelArtifact,
+        output_sharding: Option<&Sharding>,
+    ) -> Result<CustomCallOperation, KernelCallError> {
+        let (envelope, operation) = self.signature(kernel, output, output_sharding)?;
+
+        // The generic adapter can receive a compiled image separately from its definition. Reject a mismatched plan
+        // before XLA attaches the supplied definition's semantic digest.
+        if let Some(snapshots) = output.input_snapshots()
+            && CudaInputSnapshots::new(kernel, &self.parameters)?.as_ref() != Some(snapshots)
+        {
+            return Err(KernelCallError::Invalid {
+                message: "the CUDA snapshot bindings differ from the verified kernel".to_owned(),
+            });
+        }
+
+        envelope.attach(operation, output.bytes())
     }
 }
 
@@ -512,18 +553,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CudaKernelArtifact, Ext
         kernel: &VerifiedKernel<'_, Extension>,
         output: &CudaKernelArtifact,
     ) -> Result<CustomCallOperation, KernelCallError> {
-        let (envelope, operation) = self.signature(kernel, output)?;
-
-        // The generic adapter can receive a compiled image separately from its definition. Reject a mismatched plan
-        // before XLA attaches the supplied definition's semantic digest.
-        if let Some(snapshots) = output.input_snapshots()
-            && CudaInputSnapshots::new(kernel, &self.parameters)?.as_ref() != Some(snapshots)
-        {
-            return Err(KernelCallError::Invalid {
-                message: "the CUDA snapshot bindings differ from the verified kernel".to_owned(),
-            });
-        }
-        envelope.attach(operation, output.bytes())
+        self.custom_call_with_sharding(kernel, output, None)
     }
 }
 
@@ -1049,9 +1079,22 @@ impl CudaCallSite {
     /// stateless FFI execution callbacks when the plugin does not support staged GPU custom calls.
     fn register(client: &'static Client<'static>) -> Result<(), PjrtError> {
         client.register_ffi_type(CUDA_RUNTIME_TYPE_NAME, CUDA_RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
+        client.register_ffi_type(
+            cublaslt::CUBLASLT_RUNTIME_TYPE_NAME,
+            cublaslt::CUBLASLT_RUNTIME_TYPE_ID,
+            FfiTypeInformation::new(None),
+        )?;
+        client.register_ffi_handler(
+            cublaslt::SCALED_MATMUL_CUSTOM_CALL_TARGET,
+            "CUDA",
+            FfiHandler::from(cublaslt::scaled_matmul_handler as XLA_FFI_Handler),
+            FfiHandlerTraits::NONE,
+        )?;
+
         if Self::register_staged(client, CUDA_KERNEL_CUSTOM_CALL_TARGET, cuda_kernel_handler::<true>)? {
             return Ok(());
         }
+
         client.register_ffi_handler(
             CUDA_KERNEL_CUSTOM_CALL_TARGET,
             "CUDA",
@@ -1204,14 +1247,18 @@ struct CudaKernelRuntime {
 
     /// Stable allocation borrowed by native handlers through [`CUDA_RUNTIME_TYPE_ID`].
     launcher: Arc<CudaKernelLauncher>,
+
+    /// Stable allocation through which the cuBLASLt product handler loads its library on first use.
+    products: Arc<cublaslt::CublasLtRuntime>,
 }
 
 impl CudaKernelRuntime {
     /// Loads the driver with `limits` and idempotently registers the shared handler for this CUDA plugin.
     fn new(client: &'static Client<'static>, limits: CudaKernelCacheLimits) -> Result<Self, XlaError> {
         let launcher = Arc::new(client.cuda_kernel_launcher_with_cache_limits(limits)?);
+        let products = Arc::new(cublaslt::CublasLtRuntime::new(client.cuda_version()?));
         CudaCallSite::register(client)?;
-        Ok(Self { client, launcher })
+        Ok(Self { client, launcher, products })
     }
 }
 
@@ -1232,10 +1279,30 @@ impl RuntimeExtension for CudaKernelRuntime {
         let data = Arc::as_ptr(&self.launcher).cast_mut().cast();
         resources.retain(Arc::clone(&self.launcher));
 
-        // SAFETY: The invocation owns a strong reference through completion. Handlers borrow the shared launcher under
-        // `CUDA_RUNTIME_TYPE_ID` and its cache synchronizes concurrent submissions.
-        unsafe { resources.add_ffi_user_data(FfiUserData::new(CUDA_RUNTIME_TYPE_ID, data)) }
+        let products = Arc::as_ptr(&self.products).cast_mut().cast();
+        resources.retain(Arc::clone(&self.products));
+
+        // SAFETY: The invocation owns strong references through completion. Handlers borrow the shared launcher under
+        // `CUDA_RUNTIME_TYPE_ID`, whose cache synchronizes concurrent submissions, and the immutable product state
+        // under its own type ID.
+        unsafe {
+            resources.add_ffi_user_data(FfiUserData::new(CUDA_RUNTIME_TYPE_ID, data))?;
+            resources.add_ffi_user_data(FfiUserData::new(cublaslt::CUBLASLT_RUNTIME_TYPE_ID, products))
+        }
     }
+}
+
+/// Places whole output arrays on the mesh of `sharding`, preserving its manual variation at each output rank.
+/// Without a declared placement the custom call infers the outputs' manual variation from its inputs.
+fn replicated_outputs(outputs: Vec<ArrayType>, sharding: Option<&Sharding>) -> Result<Vec<ArrayType>, TypeError> {
+    let Some(sharding) = sharding else { return Ok(outputs) };
+    outputs
+        .into_iter()
+        .map(|output| {
+            let sharding = sharding.with_dimensions(vec![ShardingDimension::Replicated; output.rank()])?;
+            Ok(output.with_sharding(sharding)?)
+        })
+        .collect()
 }
 
 /// Requires one physical pointer per logical parameter and valid storage bits for static scalar arguments.
@@ -1364,16 +1431,25 @@ pub(crate) mod tests {
     use std::convert::Infallible;
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use std::env;
+    #[cfg(feature = "cuda-13")]
+    use std::fs;
+    #[cfg(feature = "cuda-13")]
+    use std::io::ErrorKind;
+    #[cfg(feature = "cuda-13")]
+    use std::process::Command;
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
     use serde_json::Value as JsonValue;
 
+    #[cfg(feature = "cuda-13")]
+    use tempfile::tempdir;
+
     use ryft_core::{
-        Array as CoreArray, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, Context, CustomCall,
-        CustomCallBatching, Device, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, EffectClasses,
-        Layout, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder, ReferenceRead, ReferenceWrite,
-        StagedFunction, TiledLayout,
+        Array as CoreArray, ArrayIrOperation, ArrayIrValue, ArrayOperation, Context, CustomCall, CustomCallBatching,
+        Device, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, EffectClasses, Layout, LogicalMesh,
+        MeshAxis, MeshAxisType, Placeholder, ProgramBuilder, ReferenceRead, ReferenceWrite, StagedFunction,
+        TiledLayout,
     };
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KERNEL_KEY_VERSION, KernelCallOperation, KernelDefinition, KernelOperation,
@@ -1472,6 +1548,73 @@ pub(crate) mod tests {
                 other => PjrtError::internal(other.to_string()),
             })?;
         Ok(Some((major, session.client())))
+    }
+
+    /// Compiles the source under test for the selected Blackwell device, preserving subnormal values.
+    #[cfg(feature = "cuda-13")]
+    pub(super) fn packing_session(source: &str) -> Result<Option<(Session, Vec<u8>)>, XlaError> {
+        let Some((13, client)) = cuda_client()? else { return Ok(None) };
+        if client.addressable_devices()?[0].cuda_compute_capability()?.architecture() != "sm_100" {
+            return Ok(None);
+        }
+
+        let compiler = env::var_os("CUDA_NVCC").unwrap_or_else(|| "/usr/local/cuda/bin/nvcc".into());
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("pack.cu");
+        let image = directory.path().join("pack.ptx");
+        fs::write(&path, source).unwrap();
+        let result = Command::new(compiler)
+            .args(["-std=c++17", "--ptx", "-arch=sm_100a", "--ftz=false"])
+            .arg(&path)
+            .arg("-o")
+            .arg(&image)
+            .output();
+        match result {
+            Ok(result) => assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr)),
+            Err(error) if error.kind() == ErrorKind::NotFound && env::var_os("CUDA_NVCC").is_none() => {
+                eprintln!("skipping packing test because `nvcc` is unavailable (`CUDA_NVCC` is unset)");
+                return Ok(None);
+            }
+            Err(error) => panic!("failed to run nvcc ({error})"),
+        }
+
+        // SAFETY: These tests submit only their matching packing kernels and exclude graph capture.
+        let provider = unsafe { runtime_provider() };
+        let extensions = RuntimeExtensions::new().with_provider(provider)?;
+        let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+        Ok(Some((session, fs::read(image).unwrap())))
+    }
+
+    /// Compares every output buffer of the CUDA packer with its interpreted kernel definition.
+    #[cfg(feature = "cuda-13")]
+    pub(super) fn check_pack_launch(
+        session: &Session,
+        definition: &KernelDefinition,
+        call: CustomCallOperation,
+        inputs: Vec<CoreArray>,
+    ) -> Result<(), XlaError> {
+        let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            move |_, _, arguments| Ok(CustomCall::custom_call(&call, &arguments)?),
+            vec![],
+            inputs.iter().map(|input| Type::from(input.r#type().into_owned())).collect(),
+            CompilationOptions::new(session.mesh([])?),
+        )
+        .unwrap();
+        let executable = staged.lower(session)?.compile(session)?.into_executable();
+        let arguments = inputs
+            .iter()
+            .map(|input| {
+                Array::from_host_buffer(session, input.r#type().into_owned(), None, None, input.storage_bytes())
+                    .map(Value::Array)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = executable.execute(session, arguments)?;
+        let expected = definition.interpret(inputs, 1).unwrap();
+        assert_eq!(outputs.len(), expected.len());
+        for (output, expected) in outputs.iter().zip(expected) {
+            assert_eq!(output.as_array().unwrap().copy_to_host()?, expected);
+        }
+        Ok(())
     }
 
     /// Returns a scalar identity kernel definition with a functional read-write alias and no external reference slot.
@@ -1600,7 +1743,7 @@ pub(crate) mod tests {
 
     /// Provides a native call frame whose buffers, attributes and stage state live for the callback. A missing
     /// descriptor represents a null buffer handle.
-    fn with_cuda_test_frame<R>(
+    pub(super) fn with_cuda_test_frame<R>(
         fields: &[(&str, &[u8])],
         inputs: &mut [Option<XLA_FFI_Buffer>],
         outputs: &mut [Option<XLA_FFI_Buffer>],
@@ -3329,7 +3472,8 @@ pub(crate) mod tests {
         let client = cpu_client(1)?;
         let session = Session::builder().client(client).build()?;
         let launcher = Arc::new(test_launcher_for_version(CudaVersion::CUDA_12_0));
-        let runtime = CudaKernelRuntime { client, launcher };
+        let products = Arc::new(cublaslt::CublasLtRuntime::new(CudaVersion::CUDA_12_0));
+        let runtime = CudaKernelRuntime { client, launcher, products };
         assert_eq!(runtime.validate(&session.mesh([])?), Ok(()));
 
         let foreign_device = Device::from_pjrt(&cpu_client(2)?.addressable_devices()?[1])?;
@@ -3358,7 +3502,8 @@ pub(crate) mod tests {
             fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), XlaError> {
                 let launcher = Arc::new(test_launcher_for_version(CudaVersion::CUDA_12_0));
                 let observer = Arc::downgrade(&launcher);
-                CudaKernelRuntime { client: self.client, launcher }.prepare(resources)?;
+                let products = Arc::new(cublaslt::CublasLtRuntime::new(CudaVersion::CUDA_12_0));
+                CudaKernelRuntime { client: self.client, launcher, products }.prepare(resources)?;
                 assert_eq!(observer.strong_count(), 1);
                 self.launcher.set(observer).unwrap();
                 Ok(())
@@ -3391,6 +3536,11 @@ pub(crate) mod tests {
         let provider_id = "ryft.test.cuda.forwarding_runtime";
         for client in [client_a, client_b] {
             client.register_ffi_type(CUDA_RUNTIME_TYPE_NAME, CUDA_RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
+            client.register_ffi_type(
+                cublaslt::CUBLASLT_RUNTIME_TYPE_NAME,
+                cublaslt::CUBLASLT_RUNTIME_TYPE_ID,
+                FfiTypeInformation::new(None),
+            )?;
             client.register_ffi_handler(
                 target,
                 "CPU",
@@ -3538,6 +3688,11 @@ pub(crate) mod tests {
         let target = "ryft.test.cuda.unaliased_read_write";
         let provider_id = "ryft.test.cuda.real_runtime";
         client.register_ffi_type(CUDA_RUNTIME_TYPE_NAME, CUDA_RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
+        client.register_ffi_type(
+            cublaslt::CUBLASLT_RUNTIME_TYPE_NAME,
+            cublaslt::CUBLASLT_RUNTIME_TYPE_ID,
+            FfiTypeInformation::new(None),
+        )?;
         client.register_ffi_handler(
             target,
             "CPU",
@@ -3546,7 +3701,8 @@ pub(crate) mod tests {
         )?;
 
         let launcher = Arc::new(test_launcher_for_version(CudaVersion::CUDA_12_0));
-        let runtime = Arc::new(CudaKernelRuntime { client, launcher });
+        let products = Arc::new(cublaslt::CublasLtRuntime::new(CudaVersion::CUDA_12_0));
+        let runtime = Arc::new(CudaKernelRuntime { client, launcher, products });
         let provider = Arc::new(ForwardingProvider { identifier: provider_id, extension: runtime });
         let session = Session::builder()
             .client(client)

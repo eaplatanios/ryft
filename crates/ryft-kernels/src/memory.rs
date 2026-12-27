@@ -903,32 +903,7 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         };
 
         let reference = reference.with_transforms(&self.transforms, &inputs[3..])?;
-        let masks = mask.elements::<bool>()?;
-        if !masks.iter().any(|&active| active) {
-            return Ok(vec![]);
-        }
-
-        let view_referent = reference.r#type().referent().clone();
-        let updated = Array::from_logical_bytes(view_referent.clone(), &value.logical_bytes())?;
-        if masks.iter().all(|&active| active) {
-            reference.add_update(&updated)?;
-            return Ok(vec![]);
-        }
-
-        let width = ArrayAddressing::element_byte_width_for_data_type(view_referent.data_type());
-        reference.update(|current| {
-            let sum_bytes = current.add(&updated)?.logical_bytes();
-            let mut blended = current.logical_bytes();
-
-            for (element, &active) in masks.iter().enumerate() {
-                if active {
-                    let range = element * width..(element + 1) * width;
-                    blended[range.clone()].copy_from_slice(&sum_bytes[range]);
-                }
-            }
-
-            Ok((Array::from_logical_bytes(view_referent, &blended)?, ()))
-        })?;
+        masked_atomic_add(&reference, value, &mask.elements::<bool>()?)?;
 
         Ok(vec![])
     }
@@ -1497,6 +1472,39 @@ fn validate_masked_types(
     }
 
     Ok(referent)
+}
+
+/// Atomically adds the active elements of an update with the selected referent type. A tile on the edge of a masked
+/// parameter window uses the same operation with the window's validity mask.
+pub(crate) fn masked_atomic_add(
+    reference: &ArrayReference<Array>,
+    value: &Array,
+    mask: &[bool],
+) -> Result<(), ProgramError> {
+    if !mask.iter().any(|&active| active) {
+        return Ok(());
+    }
+
+    let view_referent = reference.r#type().referent().clone();
+    let updated = Array::from_logical_bytes(view_referent.clone(), &value.logical_bytes())?;
+    if mask.iter().all(|&active| active) {
+        return reference.add_update(&updated);
+    }
+
+    let width = ArrayAddressing::element_byte_width_for_data_type(view_referent.data_type());
+    reference.update(|current| {
+        let sum_bytes = current.add(&updated)?.logical_bytes();
+        let mut blended = current.logical_bytes();
+
+        for (element, &active) in mask.iter().enumerate() {
+            if active {
+                let range = element * width..(element + 1) * width;
+                blended[range.clone()].copy_from_slice(&sum_bytes[range]);
+            }
+        }
+
+        Ok((Array::from_logical_bytes(view_referent, &blended)?, ()))
+    })
 }
 
 /// Interprets a masked load, store, or swap over one resolved reference view. When every mask element is inactive,

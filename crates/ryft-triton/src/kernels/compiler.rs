@@ -1,8 +1,19 @@
-//! In-process native compilation and concrete device artifact validation.
+//! Native compilation and concrete device artifact validation.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(any(feature = "cuda", test))]
+use std::fmt::Write;
+#[cfg(feature = "cuda")]
+use std::fs::{self, File};
+#[cfg(feature = "cuda")]
+use std::io::{self, Read};
+#[cfg(all(feature = "cuda", unix))]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(feature = "cuda")]
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
@@ -32,14 +43,21 @@ use crate::kernels::{
     lowering_sha256,
 };
 
+#[cfg(feature = "cuda")]
+use crate::kernels::CUDA_POINTER_ALIGNMENT;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-use crate::kernels::Artifact;
+use crate::kernels::{Artifact, InstructionCounts};
+
+/// Notice that MLIR prints for the alignment attribute of a pointer parameter, which only Triton's analyses read.
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
+const ALIGNMENT_NOTICE: &str = "Unhandled parameter attribute 'tt.divisibility'\n";
 
 /// Linked native compiler and optional caller-owned cancellation signal.
 ///
-/// Compilation has the same in-process failure model as ordinary XLA compilation. Recoverable native failures return
-/// diagnostics. Cancellation is observed before and after the native call. It cannot interrupt that call or contain
-/// native aborts. Recorded configuration supports AOT compatibility checks without compiling.
+/// The linked compiler runs in process. CUDA kernels that require PTX 9.4 also run `ptxas` at compile time so drivers
+/// with an older PTX parser can load the cubin. Cancellation is observed between stages and before publishing the
+/// result. It cannot interrupt a native call or contain native aborts. Recorded configuration supports AOT
+/// compatibility checks without compiling.
 #[derive(Clone, Debug)]
 pub struct Compiler {
     /// Toolchain facts captured before any configuration queries.
@@ -197,7 +215,10 @@ impl Compiler {
         });
 
         let valid_toolchain = match target {
-            Target::Cuda { .. } => versions["cuda_available"] == json!(true) && cuda_ptx_version(versions).is_some(),
+            Target::Cuda { major, .. } => {
+                versions["cuda_available"] == json!(true)
+                    && cuda_ptx_version(versions).is_some_and(|(version, _)| *major != 11 || version == "9.0")
+            }
             Target::Rocm { .. } => {
                 // The shared version record includes the CUDA fields even when only ROCm is available.
                 versions["rocm_available"] == json!(true)
@@ -346,11 +367,11 @@ impl KernelCompiler for Compiler {
             .with_dense_body(kernel, |id, operation| match operation {
                 KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
                     let stages = operation.pipeline_stages()?;
-                    let pipeline = lowering::Pipeline::new(kernel, id, stages.get())?;
+                    let counted = lowering::CountedLoop::new(kernel, id, Some(stages))?;
                     let instruction = kernel.definition().body().instruction(id).unwrap();
                     let location = KernelInstructionLocation::new(id, instruction.provenance().clone());
                     let requested = format!("tt.num_stages = {stages} at {location}");
-                    if let Err(reason) = pipeline {
+                    if let Err(reason) = counted {
                         return Some(KernelSetting::Rejected { requested, reason: reason.into() });
                     }
 
@@ -454,23 +475,36 @@ impl KernelCompiler for Compiler {
         }
 
         let context = Context::new();
-        let lowered = lowering::lower_for_target(&context, kernel, target, options, schedule)?.into_parts();
+        let lowering::Lowered { module, grid, parameter_types, ordered_atomics, accelerated } =
+            lowering::lower_for_target(&context, kernel, target, options, schedule)?;
 
         #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         {
-            let _ = lowered;
+            let _ = (module, grid, parameter_types, ordered_atomics, accelerated);
             Err(target.unavailable_backend().into())
         }
 
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         let compile = || -> Result<CompiledKernel, Error> {
-            let (module, grid, parameter_types) = lowered;
+            #[cfg(not(feature = "cuda"))]
+            let _ = ordered_atomics;
+
             let configuration = self.configuration(target, options, schedule)?;
             let configuration_key = serde_json::to_vec(&configuration)?;
 
             let (platform, architecture, threads_per_warp) = match target {
-                Target::Cuda { major, minor } => ("cuda", format!("{major}.{minor}"), 32),
+                Target::Cuda { major, minor } => {
+                    let suffix = if accelerated { "a" } else { "" };
+                    ("cuda", format!("{major}.{minor}{suffix}"), 32)
+                }
                 Target::Rocm { architecture } => ("rocm", architecture.clone(), 64),
+            };
+
+            // MLIR prints a notice for the alignment attribute of each CUDA pointer. Reserve room for these notices
+            // so that they do not displace the diagnostics of the kernel.
+            let notices = match target {
+                Target::Cuda { .. } => parameter_types.len() * ALIGNMENT_NOTICE.len(),
+                Target::Rocm { .. } => 0,
             };
 
             let mut native = NativeCompilation(RYFT_XLA_Triton_Compile_Args::new(
@@ -480,7 +514,7 @@ impl KernelCompiler for Compiler {
                 options.warp_count() as i32,
                 schedule.pipeline_stages().map_or(2, |stages| stages.get()) as i32,
                 options.maximum_artifact_bytes(),
-                options.maximum_diagnostic_bytes(),
+                options.maximum_diagnostic_bytes() + notices,
             ));
 
             if self.cancellation.load(Ordering::Acquire) {
@@ -498,9 +532,17 @@ impl KernelCompiler for Compiler {
             }
 
             let limit = options.maximum_diagnostic_bytes();
-            let diagnostics = unsafe { copy_native_bytes(native.0.diagnostics, native.0.diagnostics_size, limit)? };
+            let diagnostics =
+                unsafe { copy_native_bytes(native.0.diagnostics, native.0.diagnostics_size, limit + notices)? };
             let diagnostics = decode_diagnostics(&diagnostics, limit);
             if !success {
+                // Older bridges reject the suffix before entering LLVM. Retrying without it can abort the process
+                // when LLVM selects instructions for the matrix intrinsics emitted by Triton.
+                if accelerated && diagnostics.trim() == "invalid target or compiler options" {
+                    return Err(Error::Unavailable {
+                        message: format!("matrix products require a ryft-xla-sys archive supporting `{architecture}`"),
+                    });
+                }
                 return Err(Error::Compilation { message: diagnostics });
             }
 
@@ -540,15 +582,32 @@ impl KernelCompiler for Compiler {
                 copy_native_bytes(native.0.artifact, native.0.artifact_size, options.maximum_artifact_bytes())?
             };
 
+            let instructions: Option<InstructionCounts>;
             let artifact = match target {
                 #[cfg(feature = "cuda")]
-                Target::Cuda { .. } => {
+                Target::Cuda { major, .. } => {
                     let ptx = std::str::from_utf8(&bytes)
                         .map_err(|_| Error::Artifact { message: "PTX is not UTF-8".into() })?;
-                    let version = cuda_ptx_version(&configuration["versions"]).unwrap();
-                    let architecture = validate_ptx(ptx, version, target, &metadata)?;
-                    Artifact::Cuda(CudaKernelArtifact::new(
-                        CudaArtifactFormat::Ptx,
+                    let (version, noftz) = cuda_ptx_version(&configuration["versions"]).unwrap();
+                    let tokens = tokens(ptx)?;
+                    let architecture = validate_ptx(&tokens, version, &architecture, &metadata)?;
+                    instructions = Some(InstructionCounts::of(&tokens));
+                    let native = noftz && *major >= 9;
+                    let limit = options.maximum_artifact_bytes();
+                    let (format, bytes) = match lower_ptx_atomics(ptx, &tokens, native, ordered_atomics, limit)? {
+                        Some(ptx) if native => {
+                            if self.cancellation.load(Ordering::Acquire) {
+                                return Err(Error::Canceled);
+                            }
+
+                            (CudaArtifactFormat::Cubin, assemble_ptx(&ptx, &architecture, options)?)
+                        }
+                        Some(ptx) => (CudaArtifactFormat::Ptx, ptx),
+                        None => (CudaArtifactFormat::Ptx, bytes),
+                    };
+
+                    let artifact = CudaKernelArtifact::new(
+                        format,
                         bytes,
                         "ryft_kernel",
                         architecture,
@@ -558,16 +617,21 @@ impl KernelCompiler for Compiler {
                             1,
                             vec![CudaKernelParameterType::DevicePointer; metadata.argument_count],
                         )?,
-                    )?)
+                    )?;
+
+                    Artifact::Cuda(artifact.with_pointer_alignment(CUDA_POINTER_ALIGNMENT)?)
                 }
                 #[cfg(feature = "rocm")]
-                Target::Rocm { architecture } => Artifact::Rocm(RocmKernelArtifact::new(
-                    bytes.into(),
-                    "ryft_kernel",
-                    architecture,
-                    metadata.argument_count,
-                    RocmKernelLaunchDimensions::new(grid, [metadata.block_dimension_x, 1, 1], shared_memory_bytes)?,
-                )?),
+                Target::Rocm { architecture } => {
+                    instructions = None;
+                    Artifact::Rocm(RocmKernelArtifact::new(
+                        bytes.into(),
+                        "ryft_kernel",
+                        architecture,
+                        metadata.argument_count,
+                        RocmKernelLaunchDimensions::new(grid, [metadata.block_dimension_x, 1, 1], shared_memory_bytes)?,
+                    )?)
+                }
                 #[cfg(not(all(feature = "cuda", feature = "rocm")))]
                 _ => return Err(target.unavailable_backend()),
             };
@@ -587,6 +651,7 @@ impl KernelCompiler for Compiler {
                 semantic_key: kernel.definition().semantic_key()?,
                 configuration_key,
                 diagnostics,
+                instructions,
             })
         };
 
@@ -689,10 +754,11 @@ fn linked_versions() -> Result<Value, Error> {
     }))
 }
 
-/// Decodes a bounded native prefix. A replacement character can take more bytes than the truncated UTF-8 sequence.
+/// Decodes a bounded native prefix without the alignment notices. A replacement character can take more bytes than the
+/// truncated UTF-8 sequence.
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
 fn decode_diagnostics(bytes: &[u8], limit: usize) -> String {
-    let mut diagnostics = String::from_utf8_lossy(bytes).into_owned();
+    let mut diagnostics = String::from_utf8_lossy(bytes).replace(ALIGNMENT_NOTICE, "");
     diagnostics.truncate(diagnostics.floor_char_boundary(limit));
     diagnostics
 }
@@ -772,21 +838,149 @@ fn tokens(source: &str) -> Result<Vec<&str>, Error> {
     Ok(tokens)
 }
 
-/// Returns the PTX ISA version for a qualified CUDA header and assembler pair.
-fn cuda_ptx_version(versions: &Value) -> Option<&'static str> {
+/// Qualified assembler for PTX 9.4 non-flushing global `F32` additions.
+const PTXAS_NOFTZ_VERSION: &str = "13.4.92";
+
+/// Returns the bridge's PTX version and whether the assembler supports non-flushing global `F32` additions. The bridge
+/// caps its output at PTX 9.0 even with the CUDA 13.4 assembler.
+fn cuda_ptx_version(versions: &Value) -> Option<(&'static str, bool)> {
     match (versions["cuda_toolkit_version"].as_u64()?, versions["assembler_version"].as_str()?) {
-        (12090, "12.9.86") => Some("8.8"),
-        (13040, "13.0.88") => Some("9.0"),
+        (12090, "12.9.86") => Some(("8.8", false)),
+        (13040, "13.0.88" | "13.2.51") => Some(("9.0", false)),
+        (13040, PTXAS_NOFTZ_VERSION) => Some(("9.0", true)),
         _ => None,
     }
 }
 
+/// Lowers strict `F32` additions after Triton has assigned each element to one thread. A tensor-level retry would keep
+/// the whole program in a loop until its last thread succeeds. Inline assembly before layout could also update an
+/// element more than once when the layout replicates it.
+///
+/// The pinned CUDA lowering emits one predicated instruction per element. Preserve its predicate, including the
+/// ownership check for replicated values. Reject unfamiliar forms instead of silently flushing subnormals.
+#[cfg(any(feature = "cuda", test))]
+fn lower_ptx_atomics(
+    source: &str,
+    tokens: &[&str],
+    native: bool,
+    ordered: bool,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    if !source.contains("atom.") && !source.contains("red.") {
+        return Ok(None);
+    }
+
+    let invalid = || Error::Artifact { message: "unexpected PTX for a strict F32 addition".into() };
+    let mut output = String::new();
+    let mut cursor = 0;
+    for &opcode in tokens {
+        if !(opcode.starts_with("atom.") || opcode.starts_with("red."))
+            || !opcode.contains(".add.")
+            || !opcode.ends_with(".f32")
+            || opcode.contains(".relaxed.")
+        {
+            continue;
+        }
+
+        // LLVM emits the scalar spelling. Triton emits the tensor spelling as inline PTX.
+        if !matches!(opcode, "atom.acq_rel.gpu.global.add.f32" | "atom.global.gpu.acq_rel.add.f32") {
+            return Err(invalid());
+        }
+
+        let range = source.substr_range(opcode).unwrap();
+        let start = source[..range.start].rfind('\n').map_or(0, |index| index + 1);
+        let predicate = source[start..range.start].trim();
+        let (operands, _) = source[range.end..].split_once(';').ok_or_else(invalid)?;
+        let end = range.end + operands.len() + 1;
+        if start < cursor || operands.contains('\n') {
+            return Err(invalid());
+        }
+
+        let mut parts = operands.split(',').map(str::trim);
+        let (Some(result), Some(address), Some(value), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid());
+        };
+
+        if !address.starts_with('[') || !address.ends_with(']') || !result.starts_with('%') || value.is_empty() {
+            return Err(invalid());
+        }
+
+        output.push_str(&source[cursor..start]);
+        cursor = end;
+        let offset = range.start;
+        output.push_str("{\n");
+        if !predicate.is_empty() {
+            let predicate = predicate.strip_prefix('@').ok_or_else(invalid)?;
+            let (negate, register) = predicate.strip_prefix('!').map_or(("!", predicate), |register| ("", register));
+            if !register.starts_with("%p") || register[2..].parse::<u32>().is_err() {
+                return Err(invalid());
+            }
+            writeln!(output, "@{negate}{register} bra ryft_done_{offset};").unwrap();
+        }
+
+        // A sole addition has no program-order edges. Otherwise use the PTX mapping for a sequentially
+        // consistent update, keeping both fences outside the retry loop.
+        if ordered {
+            output.push_str("fence.sc.gpu;\n");
+        }
+
+        if native {
+            let order = if ordered { "acquire" } else { "relaxed" };
+            writeln!(output, "atom.{order}.gpu.global.add.noftz.f32 {result}, {address}, {value};").unwrap();
+        } else {
+            // The CAS compares bits. A floating-point comparison would mishandle NaNs and signed zeros.
+            writeln!(
+                output,
+                ".reg .b32 expected, observed, desired;\n\
+                 .reg .f32 prior, update, sum;\n\
+                 .reg .pred failed;\n\
+                 mov.b32 update, {value};\n\
+                 mov.u32 observed, 0;\n\
+                 ryft_retry_{offset}:\n\
+                 mov.b32 expected, observed;\n\
+                 mov.b32 prior, expected;\n\
+                 add.rn.f32 sum, prior, update;\n\
+                 mov.b32 desired, sum;\n\
+                 atom.relaxed.gpu.global.cas.b32 observed, {address}, expected, desired;\n\
+                 setp.ne.b32 failed, observed, expected;\n\
+                 @failed bra ryft_retry_{offset};\n\
+                 mov.b32 {result}, observed;",
+            )
+            .unwrap();
+
+            if ordered {
+                output.push_str("fence.acquire.gpu;\n");
+            }
+        }
+
+        write!(output, "ryft_done_{offset}:\n}}").unwrap();
+
+        if output.len() + (source.len() - cursor) > limit {
+            return Err(Error::Artifact { message: "lowered PTX exceeds the artifact size limit".into() });
+        }
+    }
+
+    if cursor == 0 {
+        return Ok(None);
+    }
+
+    output.push_str(&source[cursor..]);
+
+    if native {
+        // The validated version declaration precedes the function body, so its range is unchanged.
+        let header = tokens.windows(2).find(|pair| pair[0] == ".version").ok_or_else(invalid)?;
+        output.replace_range(source.substr_range(header[1]).unwrap(), "9.4");
+    }
+
+    Ok(Some(output.into_bytes()))
+}
+
 /// Requires the actual PTX declaration and resources to agree with the toolchain and post-LLVM native signature.
 #[cfg(any(feature = "cuda", test))]
-fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadata) -> Result<String, Error> {
+fn validate_ptx(tokens: &[&str], version: &str, capability: &str, metadata: &Metadata) -> Result<String, Error> {
     const INVALID_PTX: &str = "PTX declarations differ from the native artifact contract";
 
-    let tokens = tokens(source)?;
     let unique = |name: &str| -> Result<usize, Error> {
         let mut positions = tokens.iter().enumerate().filter_map(|(index, token)| (*token == name).then_some(index));
         match (positions.next(), positions.next()) {
@@ -795,11 +989,7 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
         }
     };
 
-    let Target::Cuda { major, minor } = target else {
-        return Err(Error::Artifact { message: INVALID_PTX.into() });
-    };
-
-    let architecture = format!("sm_{major}{minor}");
+    let architecture = format!("sm_{}", capability.replace('.', ""));
     if tokens.get(unique(".version")? + 1) != Some(&version)
         || tokens.get(unique(".address_size")? + 1) != Some(&"64")
         || tokens.get(unique(".target")? + 1).copied() != Some(architecture.as_str())
@@ -816,7 +1006,7 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
 
     for parameter in 0..metadata.argument_count {
         if tokens.get(index..index + 5) != Some(&[".param", ".u64", ".ptr", ".global", ".align"][..])
-            || tokens.get(index + 5) != Some(&"1")
+            || tokens.get(index + 5) != Some(&"16")
             || tokens.get(index + 6).is_none_or(|name| {
                 name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_$".contains(&byte))
             })
@@ -861,6 +1051,77 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
     Ok(architecture)
 }
 
+/// Assembles PTX 9.4 on the compiler host. An older driver can load the resulting cubin even when its JIT
+/// cannot parse the non-flushing addition. The bridge can find a different toolkit from the one on `PATH`,
+/// so check the executable against the version in the compiler key before using it.
+#[cfg(feature = "cuda")]
+fn assemble_ptx(ptx: &[u8], architecture: &str, options: &Options) -> Result<Vec<u8>, Error> {
+    let version = Command::new("ptxas")
+        .arg("--version")
+        .output()
+        .map_err(|error| Error::Unavailable { message: format!("could not run `ptxas --version`: {error}") })?;
+    if !version.status.success()
+        || !String::from_utf8_lossy(&version.stdout)
+            .split_ascii_whitespace()
+            .any(|word| word.strip_prefix('V') == Some(PTXAS_NOFTZ_VERSION))
+    {
+        return Err(Error::IncompatibleVersions);
+    }
+
+    let mut directory = tempfile::Builder::new();
+
+    #[cfg(unix)]
+    directory.permissions(fs::Permissions::from_mode(0o700));
+
+    let directory = directory.tempdir().map_err(assembler_error)?;
+    let input = directory.path().join("kernel.ptx");
+    let output = directory.path().join("kernel.cubin");
+    let log = directory.path().join("diagnostics");
+    fs::write(&input, ptx).map_err(assembler_error)?;
+
+    let status = Command::new("ptxas")
+        .args(["--gpu-name", architecture, "-o"])
+        .arg(&output)
+        .arg(input)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(File::create(&log).map_err(assembler_error)?)
+        .status()
+        .map_err(assembler_error)?;
+
+    let (file, limit) = if status.success() {
+        (output, options.maximum_artifact_bytes())
+    } else {
+        (log, options.maximum_diagnostic_bytes())
+    };
+
+    let mut bytes = Vec::new();
+    File::open(file)
+        .map_err(assembler_error)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(assembler_error)?;
+    if !status.success() {
+        if bytes.is_empty() {
+            bytes = format!("ptxas failed ({status})").into_bytes();
+        }
+
+        return Err(Error::Compilation { message: decode_diagnostics(&bytes, limit) });
+    }
+
+    if bytes.len() > limit {
+        return Err(Error::Artifact { message: "cubin exceeds the artifact size limit".into() });
+    }
+
+    Ok(bytes)
+}
+
+/// Identifies I/O failures in the assembly stage separately from diagnostics emitted by `ptxas`.
+#[cfg(feature = "cuda")]
+fn assembler_error(error: io::Error) -> Error {
+    Error::Compilation { message: format!("could not assemble PTX with `ptxas`: {error}") }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ptr::null;
@@ -897,7 +1158,7 @@ mod tests {
         .target sm_121
         .address_size 64
         .visible .entry ryft_kernel(
-            .param .u64 .ptr .global .align 1 pointer
+            .param .u64 .ptr .global .align 16 pointer
         )
         .reqntid 128, 1, 1
         { ret; }
@@ -959,19 +1220,19 @@ mod tests {
 
     /// Emits an unsupported operation while lowering the body of a staged loop.
     #[kernel(crate = "ryft_kernels", inline)]
-    fn root(value: &Array) -> Array {
-        value.sqrt()
+    fn sine(value: &Array) -> Array {
+        value.sin()
     }
 
     /// Carries the result through a region so that the outer loop must preserve the inner diagnostic.
     #[kernel(crate = "ryft_kernels")]
-    fn iterated_root(
+    fn iterated_sine(
         #[input(data_type = F32, rank = 0)] input: &Array,
         #[output(data_type = F32, shape = [])] output: &mut Array,
     ) {
         let mut value = input.load();
         for step in 0..2 {
-            value = root(value);
+            value = sine(value);
         }
         output.store(value);
     }
@@ -1123,6 +1384,13 @@ mod tests {
             changed[field] = json!("0".repeat(40));
             assert!(matches!(Compiler::validate_versions(&changed, &target), Err(Error::IncompatibleVersions)));
         }
+
+        // PTX 9.0 introduced the SM110 target.
+        let target = Target::Cuda { major: 11, minor: 0 };
+        Compiler::validate_versions(&versions, &target).unwrap();
+        versions["cuda_toolkit_version"] = json!(12090);
+        versions["assembler_version"] = json!("12.9.86");
+        assert!(matches!(Compiler::validate_versions(&versions, &target), Err(Error::IncompatibleVersions)));
     }
 
     #[test]
@@ -1498,12 +1766,12 @@ mod tests {
 
     #[test]
     fn test_compiler_admit_instruction_location() {
-        let definition = iterated_root::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let definition = iterated_sine::definition(&ArrayType::scalar(DataType::F32)).unwrap();
         let kernel = definition.verify().unwrap();
         let entry = definition.body().entry_region_ref();
         let (id, instruction) = entry
             .instructions_in_closure()
-            .find(|(_, instruction)| instruction.operation().name() == "sqrt")
+            .find(|(_, instruction)| instruction.operation().name() == "sin")
             .unwrap();
         assert_ne!(id.region(), entry.id());
 
@@ -1519,7 +1787,7 @@ mod tests {
             let error = result.unwrap_err();
             let KernelCompilationError::Unsupported {
                 owner,
-                operation: "sqrt",
+                operation: "sin",
                 requested,
                 capability,
                 location: Some(location),
@@ -1531,12 +1799,12 @@ mod tests {
 
             assert_eq!(owner, "ryft_triton::kernels");
             assert_eq!(capability, "direct Triton lowering");
-            assert_eq!(requested, "array operation or shape is outside the portable Triton subset");
-            assert!(matches!(source.as_ref(), Error::Unsupported { operation: "sqrt", reason } if reason == requested));
+            assert_eq!(requested, "requires a device math library, which the native compiler does not link");
+            assert!(matches!(source.as_ref(), Error::Unsupported { operation: "sin", reason } if reason == requested));
             assert_eq!(location.instruction(), id);
             assert_eq!(location.provenance(), instruction.provenance());
 
-            // The loop, the call to `root` and the operation inside it each introduce one source scope.
+            // The loop, the call to `sine` and the operation inside it each introduce one source scope.
             assert_eq!(location.to_string().matches(file!()).count(), 3);
             assert!(error.to_string().ends_with(&format!(" at {location}")));
         }
@@ -1698,6 +1966,7 @@ mod tests {
             match (target.clone(), output.artifact()) {
                 #[cfg(feature = "cuda")]
                 (Target::Cuda { major, minor }, Artifact::Cuda(artifact)) => {
+                    assert_eq!(artifact.format(), CudaArtifactFormat::Ptx);
                     assert_eq!(artifact.symbol(), "ryft_kernel");
                     assert_eq!(artifact.target_architecture(), format!("sm_{major}{minor}"));
                     assert_eq!(artifact.launch_dimensions().grid(), [1, 1, 1]);
@@ -1723,6 +1992,40 @@ mod tests {
             assert!(matches!(deployment.compile(&kernel, &target, &options, &schedule),
                 Err(KernelCompilationError::Compiler(Error::Invalid { message }))
                     if message == "recorded compiler configuration cannot compile new kernels"));
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_compiler_compile_native_atomic_addition() {
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[inout(data_type = F32, rank = 1)] total: &mut Array,
+        ) {
+            total.atomic_accumulate(input.load());
+        }
+
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+
+        let compiler = Compiler::new();
+        let array = ArrayType::new_static(DataType::F32, [4]);
+        let definition = update::definition(&array, &array).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Cuda { major: 10, minor: 0 };
+        let options = Options::default();
+        let output = compiler.compile(&kernel, &target, &options, &KernelSchedule::default()).unwrap();
+        assert!(matches!(output.artifact(), Artifact::Cuda(artifact) if artifact.pointer_alignment() == 16));
+
+        if linked_versions().unwrap()["assembler_version"] == "13.4.92" {
+            assert!(matches!(output.artifact(), Artifact::Cuda(artifact)
+                if artifact.format() == CudaArtifactFormat::Cubin && artifact.target_architecture() == "sm_100"));
+        } else {
+            assert!(matches!(output.artifact(), Artifact::Cuda(artifact)
+                if artifact.format() == CudaArtifactFormat::Ptx
+                    && std::str::from_utf8(artifact.bytes()).unwrap().contains("atom.relaxed.gpu.global.cas.b32")));
         }
     }
 
@@ -1843,11 +2146,92 @@ mod tests {
     }
 
     #[test]
+    fn test_cuda_ptx_version() {
+        let mut versions = versions();
+        assert_eq!(cuda_ptx_version(&versions), Some(("9.0", false)));
+        versions["assembler_version"] = json!("13.2.51");
+        assert_eq!(cuda_ptx_version(&versions), Some(("9.0", false)));
+
+        // The native bridge still emits 9.0. Only strict additions need the newer assembler.
+        versions["assembler_version"] = json!("13.4.92");
+        assert_eq!(cuda_ptx_version(&versions), Some(("9.0", true)));
+        versions["cuda_toolkit_version"] = json!(12090);
+        assert_eq!(cuda_ptx_version(&versions), None);
+    }
+
+    #[test]
+    fn test_lower_ptx_atomics() {
+        // A thread with an inactive or replicated element skips the entire retry loop. Only failed comparisons retry.
+        let source = "@%p1 atom.global.gpu.acq_rel.add.f32 %r2, [ %rd1 + 0 ], %r3;";
+        let instructions = tokens(source).unwrap();
+        let bytes = lower_ptx_atomics(source, &instructions, false, true, 1024).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            indoc! {"
+                {
+                @!%p1 bra ryft_done_5;
+                fence.sc.gpu;
+                .reg .b32 expected, observed, desired;
+                .reg .f32 prior, update, sum;
+                .reg .pred failed;
+                mov.b32 update, %r3;
+                mov.u32 observed, 0;
+                ryft_retry_5:
+                mov.b32 expected, observed;
+                mov.b32 prior, expected;
+                add.rn.f32 sum, prior, update;
+                mov.b32 desired, sum;
+                atom.relaxed.gpu.global.cas.b32 observed, [ %rd1 + 0 ], expected, desired;
+                setp.ne.b32 failed, observed, expected;
+                @failed bra ryft_retry_5;
+                mov.b32 %r2, observed;
+                fence.acquire.gpu;
+                ryft_done_5:
+                }"},
+        );
+
+        // LLVM emits scalar additions inside a branch. An isolated addition needs no inter-instruction fences.
+        let scalar = ".version 9.0\natom.acq_rel.gpu.global.add.f32 %r3, [%rd1], %r2;";
+        let bytes = lower_ptx_atomics(scalar, &tokens(scalar).unwrap(), true, false, 1024).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            indoc! {"
+                .version 9.4
+                {
+                atom.relaxed.gpu.global.add.noftz.f32 %r3, [%rd1], %r2;
+                ryft_done_13:
+                }"},
+        );
+
+        // Reductions and comments stay untouched, even with the new assembler.
+        let reduction = "red.global.gpu.relaxed.add.f32 [%rd0], %r1; // atom.global.gpu.acq_rel.add.f32";
+        assert_eq!(lower_ptx_atomics(reduction, &tokens(reduction).unwrap(), true, false, 1024).unwrap(), None);
+        assert!(matches!(
+            lower_ptx_atomics(source, &instructions, false, true, source.len()),
+            Err(Error::Artifact { message }) if message == "lowered PTX exceeds the artifact size limit"
+        ));
+        let vector = source.replace(".add.", ".add.v2.");
+        assert!(matches!(
+            lower_ptx_atomics(&vector, &tokens(&vector).unwrap(), false, true, 1024),
+            Err(Error::Artifact { message }) if message == "unexpected PTX for a strict F32 addition"
+        ));
+    }
+
+    #[test]
     fn test_validate_ptx() {
-        let target = Target::Cuda { major: 12, minor: 1 };
-        assert_eq!(validate_ptx(PTX, "9.0", &target, &metadata()).unwrap(), "sm_121");
-        assert_eq!(validate_ptx(&PTX.replace("9.0", "8.8"), "8.8", &target, &metadata()).unwrap(), "sm_121");
-        assert!(matches!(validate_ptx(PTX, "8.8", &target, &metadata()), Err(Error::Artifact { message })
+        let header = tokens(PTX).unwrap();
+        assert_eq!(validate_ptx(&header, "9.0", "12.1", &metadata()).unwrap(), "sm_121");
+
+        let accelerated = PTX.replace("sm_121", "sm_103a");
+        let accelerated = tokens(&accelerated).unwrap();
+        assert_eq!(validate_ptx(&accelerated, "9.0", "10.3a", &metadata()).unwrap(), "sm_103a");
+        for capability in ["10.3", "10.0a"] {
+            assert!(matches!(validate_ptx(&accelerated, "9.0", capability, &metadata()), Err(Error::Artifact { .. })));
+        }
+
+        let older = PTX.replace("9.0", "8.8");
+        assert_eq!(validate_ptx(&tokens(&older).unwrap(), "8.8", "12.1", &metadata()).unwrap(), "sm_121");
+        assert!(matches!(validate_ptx(&header, "8.8", "12.1", &metadata()), Err(Error::Artifact { message })
             if message == "PTX declarations differ from the native artifact contract"));
 
         for source in [
@@ -1858,13 +2242,34 @@ mod tests {
             PTX.replace("9.0", "8.0"),
             format!("{PTX}\n{PTX}"),
         ] {
-            assert!(matches!(validate_ptx(&source, "9.0", &target, &metadata()), Err(Error::Artifact { message })
+            let changed = tokens(&source).unwrap();
+            assert!(matches!(validate_ptx(&changed, "9.0", "12.1", &metadata()), Err(Error::Artifact { message })
                 if message == "PTX declarations differ from the native artifact contract"));
         }
 
         let mut changed = metadata();
         changed.argument_count = 2;
-        assert!(matches!(validate_ptx(PTX, "9.0", &target, &changed), Err(Error::Artifact { message })
+        assert!(matches!(validate_ptx(&header, "9.0", "12.1", &changed), Err(Error::Artifact { message })
             if message == "PTX declarations differ from the native artifact contract"));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_assemble_ptx_output_limits() {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1")
+            || linked_versions().unwrap()["assembler_version"] != "13.4.92"
+        {
+            return;
+        }
+
+        let options = Options::default().with_output_limits(1, 16).unwrap();
+        assert!(matches!(
+            assemble_ptx(PTX.as_bytes(), "sm_121", &options),
+            Err(Error::Artifact { message }) if message == "cubin exceeds the artifact size limit"
+        ));
+        assert!(matches!(
+            assemble_ptx(b"invalid", "sm_121", &options),
+            Err(Error::Compilation { message }) if message.len() == 16
+        ));
     }
 }

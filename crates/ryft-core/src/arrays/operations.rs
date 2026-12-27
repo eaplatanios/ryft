@@ -14,15 +14,16 @@ use crate::contexts::Context;
 use crate::macros::check_count;
 use crate::operations::{
     AbsOperation, Add, AddOperation, AndOperation, ArgMaxOperation, ArgMinOperation, ArithmeticOperations, Assert,
-    AssertOperation, Atan2Operation, AxisIndexOperation, BroadcastLikeOperation, BroadcastOperation,
-    COMPOSITE_TRANSPOSE_OPERATION_NAME, CallOperation, CallOperationKey, Capability, CastOperation, CeilOperation,
-    CholeskyOperation, ClampOperation, CollectiveOperations, Compare, CompareOperation, ComplexOperation,
-    ComplexOperations, CompositeConversion, CompositeOperation, CompositeOperationKey, CompositeTransposeOperation,
-    ConcatenateOperation, ConditionOperation, ConjugateOperation, ConstantOperation, ConstantOperations,
-    ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation, Cumulative, CumulativeOperation, CustomCall,
-    CustomCallOperation, CustomCallOperationKey, DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation,
-    DimensionFromScalar, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation,
-    DimensionMinimum, DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
+    AssertOperation, Atan2Operation, AxisIndexOperation, BitManipulationOperations, BroadcastLikeOperation,
+    BroadcastOperation, COMPOSITE_TRANSPOSE_OPERATION_NAME, CallOperation, CallOperationKey, Capability, CastOperation,
+    CeilOperation, CholeskyOperation, ClampOperation, CollectiveOperations, Compare, CompareOperation,
+    ComplexOperation, ComplexOperations, CompositeConversion, CompositeOperation, CompositeOperationKey,
+    CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, ConjugateOperation, ConstantOperation,
+    ConstantOperations, ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation,
+    CountLeadingZerosOperation, Cumulative, CumulativeOperation, CustomCall, CustomCallOperation,
+    CustomCallOperationKey, DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation, DimensionFromScalar,
+    DimensionFromScalarOperation, DimensionMaxOperation, DimensionMaximum, DimensionMinOperation, DimensionMinimum,
+    DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
     DimensionSizeOperation, DimensionSubOperation, DimensionToScalar, DimensionToScalarOperation, Div, DivOperation,
     DotOperation, DotOperations, Dropout, DropoutOperation, DynamicBroadcastOperation, DynamicManipulationOperations,
     DynamicReshapeOperation, DynamicRngBitGenerator, DynamicSliceOperation, DynamicUpdateSliceOperation, Einsum, Erf,
@@ -43,11 +44,12 @@ use crate::operations::{
     ScatterOperation, Select, SelectOperation, SerializedBroadcastOperation, SerializedCastOperation,
     SerializedGatherOperation, SerializedIotaOperation, SerializedReshapeOperation, SerializedRngBitGeneratorOperation,
     SerializedScanOperation, SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation,
-    ShardingOperations, SignOperation, SinOperation, SingularValueDecompositionOperation, SliceOperation, Softmax,
-    Sort, SortOperation, SqrtOperation, StopGradient, StopGradientOperation, Sub, SubOperation, Tag, TagOperation,
-    TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation, TriangularSolveOperation,
-    TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
-    decode_dimension_arithmetic, encode_dimension_arithmetic, encode_dimension_arithmetic_key,
+    ShardingOperations, ShiftOperation, SignOperation, SinOperation, SingularValueDecompositionOperation,
+    SliceOperation, Softmax, Sort, SortOperation, SqrtOperation, StopGradient, StopGradientOperation, Sub,
+    SubOperation, Tag, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
+    TriangularSolveOperation, TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation,
+    ZeroLikeOperation, ZeroOperation, decode_dimension_arithmetic, encode_dimension_arithmetic,
+    encode_dimension_arithmetic_key,
 };
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
@@ -108,6 +110,8 @@ pub enum ArrayOperation<V: Value<Type = ArrayType>> {
     And(AndOperation<ArrayType>),
     Or(OrOperation<ArrayType>),
     Xor(XorOperation<ArrayType>),
+    Shift(ShiftOperation<ArrayType>),
+    CountLeadingZeros(CountLeadingZerosOperation<ArrayType>),
     Complex(ComplexOperation<ArrayType>),
     Real(RealOperation<ArrayType>),
     Imaginary(ImaginaryOperation<ArrayType>),
@@ -267,6 +271,8 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             Self::And(_) => SerializedArrayOperation::And,
             Self::Or(_) => SerializedArrayOperation::Or,
             Self::Xor(_) => SerializedArrayOperation::Xor,
+            Self::Shift(inner) => SerializedArrayOperation::Shift(*inner),
+            Self::CountLeadingZeros(_) => SerializedArrayOperation::CountLeadingZeros,
             Self::Complex(_) => SerializedArrayOperation::Complex,
             Self::Real(_) => SerializedArrayOperation::Real,
             Self::Imaginary(_) => SerializedArrayOperation::Imaginary,
@@ -508,6 +514,8 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             SerializedArrayOperation::And => Self::And(AndOperation::new()),
             SerializedArrayOperation::Or => Self::Or(OrOperation::new()),
             SerializedArrayOperation::Xor => Self::Xor(XorOperation::new()),
+            SerializedArrayOperation::Shift(inner) => Self::Shift(inner),
+            SerializedArrayOperation::CountLeadingZeros => Self::CountLeadingZeros(CountLeadingZerosOperation::new()),
             SerializedArrayOperation::Complex => Self::Complex(ComplexOperation::new()),
             SerializedArrayOperation::Real => Self::Real(RealOperation::new()),
             SerializedArrayOperation::Imaginary => Self::Imaginary(ImaginaryOperation::new()),
@@ -767,6 +775,8 @@ pub enum SerializedArrayOperation {
     And,
     Or,
     Xor,
+    Shift(ShiftOperation<ArrayType>),
+    CountLeadingZeros,
     Complex,
     Real,
     Imaginary,
@@ -866,6 +876,7 @@ pub trait ArrayOperations<T = <Self as Capability>::Universe>:
     + Erf<T>
     + RoundingOperations<T>
     + LogicalOperations<T>
+    + BitManipulationOperations<T>
     + ComplexOperations<T>
     + ReductionOperations<T>
     + Cumulative<T>
@@ -903,6 +914,7 @@ impl<
         + Erf<T>
         + RoundingOperations<T>
         + LogicalOperations<T>
+        + BitManipulationOperations<T>
         + ComplexOperations<T>
         + ReductionOperations<T>
         + Cumulative<T>
@@ -2154,8 +2166,8 @@ mod tests {
         DynamicBroadcastOperation, DynamicReshapeOperation, FactorKind, GatherDimensionNumbers, MulOperation,
         NamedComposite, ParallelAllGatherOutputVariance, ParallelCastTarget, RaggedDotDimensionNumbers,
         RandomAlgorithm, ReduceOperation, ReductionKind, RematerializationOptimizationBarrier, RoundingMethod,
-        ScanOperation, ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance,
-        TriangleKind, TriangularSolveOptions, WhileOperation, ZeroOperation,
+        ScanOperation, ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, ShiftKind, SortDirection,
+        Tolerance, TriangleKind, TriangularSolveOptions, WhileOperation, ZeroOperation,
     };
     use crate::parameters::Placeholder;
     use crate::partial::{PartialEvaluationContext, PartialValue, ResidualPolicyReference};
@@ -2420,6 +2432,19 @@ mod tests {
             (ArrayOperation::And(AndOperation::new()), serde_json::json!("And")),
             (ArrayOperation::Or(OrOperation::new()), serde_json::json!("Or")),
             (ArrayOperation::Xor(XorOperation::new()), serde_json::json!("Xor")),
+            (ArrayOperation::Shift(ShiftOperation::new(ShiftKind::Left)), serde_json::json!({ "Shift": "Left" })),
+            (
+                ArrayOperation::Shift(ShiftOperation::new(ShiftKind::RightLogical)),
+                serde_json::json!({ "Shift": "RightLogical" }),
+            ),
+            (
+                ArrayOperation::Shift(ShiftOperation::new(ShiftKind::RightArithmetic)),
+                serde_json::json!({ "Shift": "RightArithmetic" }),
+            ),
+            (
+                ArrayOperation::CountLeadingZeros(CountLeadingZerosOperation::new()),
+                serde_json::json!("CountLeadingZeros"),
+            ),
             (ArrayOperation::Complex(ComplexOperation::new()), serde_json::json!("Complex")),
             (ArrayOperation::Real(RealOperation::new()), serde_json::json!("Real")),
             (ArrayOperation::Imaginary(ImaginaryOperation::new()), serde_json::json!("Imaginary")),

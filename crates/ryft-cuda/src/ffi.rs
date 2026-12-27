@@ -1102,13 +1102,13 @@ fn validate_driver_version(required: i32, loaded: i32) -> Result<(), Error> {
 
 /// Returns canonical CUDA driver library names for the current platform.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn library_candidates() -> &'static [&'static str] {
+pub(crate) fn library_candidates() -> &'static [&'static str] {
     &["libcuda.so.1"]
 }
 
 /// Returns canonical CUDA driver library names for the current platform.
 #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
-fn library_candidates() -> &'static [&'static str] {
+pub(crate) fn library_candidates() -> &'static [&'static str] {
     &["nvcuda.dll"]
 }
 
@@ -1117,7 +1117,7 @@ fn library_candidates() -> &'static [&'static str] {
     all(target_os = "linux", target_pointer_width = "64"),
     all(target_os = "windows", target_pointer_width = "64"),
 )))]
-fn library_candidates() -> &'static [&'static str] {
+pub(crate) fn library_candidates() -> &'static [&'static str] {
     &[]
 }
 
