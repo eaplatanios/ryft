@@ -10,24 +10,25 @@
 //! The first rows are identified by their two consumers. With block scales, each orientation must be encoded
 //! independently. A transpose of the codes alone would change which elements share a scale.
 
+use std::cell::OnceCell;
+
 use ryft_core::{ArrayIrOperation, ArrayMemberType, ArrayOperation, AtomId, DataType, InstructionId, Typed};
-use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
+use ryft_kernels::{KernelExtension, KernelOperation, KernelProducers, VerifiedKernel};
 
 use crate::kernels::gpu::lowering::memory::{Reduction, plan_collective_reduction, plan_reduction};
 use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::scheduling::dependencies::Producers;
 
 /// The two-block recognizer requires two projections, two updates and one reduction. Keep the instruction
 /// identities as well as the row inputs. At 128 channels all five products can have the same shape.
-pub(super) struct ProductLoop {
+pub(super) struct ProductLoop<'a> {
     /// Loop that contains the products. All other instructions in this type belong to the body of this loop.
     instruction: InstructionId,
 
     /// Index from each value of the loop body to the instruction that computes it.
-    producers: Producers,
+    producers: &'a KernelProducers,
 
     /// Products from which the row expressions compute the transformed matrices. If the updates reuse the changing
     /// tiles of the projections, each projection has the position of its update in `sums`. Otherwise, they follow
@@ -65,7 +66,7 @@ struct Sum {
     product: InstructionId,
 }
 
-impl ProductLoop {
+impl<'a> ProductLoop<'a> {
     /// Resolves every changed carry other than the counter and accounts for the only store.
     ///
     /// # Parameters
@@ -74,6 +75,7 @@ impl ProductLoop {
     ///   - `id`: Loop to match, which must be an instruction of `kernel`.
     ///   - `counter`: Position of the iteration counter in the loop state.
     ///   - `collective`: Whether both blocks issue each product together, which also permits block-scaled products.
+    ///   - `producers`: Index of the body's producers. Only loops with five products need this index.
     ///
     /// # Errors
     ///
@@ -84,6 +86,7 @@ impl ProductLoop {
         id: InstructionId,
         counter: usize,
         collective: bool,
+        producers: &'a OnceCell<KernelProducers>,
     ) -> Result<Self, (InstructionId, &'static str)> {
         let program = kernel.definition().body();
         let body = program.region_ref(program.instruction(id).unwrap().regions()[1]).unwrap();
@@ -124,8 +127,7 @@ impl ProductLoop {
             if collective { plan_collective_reduction(kernel, store) } else { plan_reduction(kernel, store) };
         let destination = destination.ok_or((store, "requires a complete, aligned `F32` tile reduction"))?;
 
-        let producers = Producers::new(body.atoms().len(), instructions);
-
+        let producers = producers.get_or_init(|| kernel.producers(body.id()).unwrap());
         let product = |atom| {
             let producer = InstructionId::new(body.id(), producers.get(atom)?);
             products.contains(&producer).then_some(producer)
@@ -176,7 +178,7 @@ impl ProductLoop {
                 continue;
             }
 
-            let (_, contribution) = producers.addition(instructions, input, output).ok_or(unsupported)?;
+            let (_, contribution) = producers.addition(position).ok_or(unsupported)?;
             let product = product(contribution).ok_or(unsupported)?;
             if !is_matrix(input, [128, channels]) {
                 return Err(unsupported);
@@ -289,17 +291,18 @@ mod tests {
 
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelOperation, KernelSchedule};
 
+    use crate::kernels::gpu::Compiler;
     use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
-    use crate::kernels::gpu::lowering::dual::tests::target;
+    use crate::kernels::gpu::lowering::dual::tests::{cluster_options, target};
     use crate::kernels::gpu::operations::GpuOperation;
-    use crate::kernels::gpu::scheduling::LoopSchedule;
     use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
-    use crate::kernels::gpu::{Compiler, Mma, Options};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
 
     #[test]
     fn test_product_loop_new() {
-        let target = target(COLLECTIVE_THREADS);
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Collective);
+        let target = target();
+        let options = cluster_options(COLLECTIVE_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // The wrong scales are well typed. Only the reduction reads them with the transposed codes.
@@ -312,7 +315,8 @@ mod tests {
             .filter(|(_, op)| matches!(op.operation(), KernelOperation::Extension(GpuOperation::BlockScaledMatmul)))
             .last()
             .unwrap();
-        let reason = "cannot apply `Collective` (requires codes and scales from the same `MXFP8` quantization)";
+        let reason =
+            "cannot apply `Products(SplitProducts)` (requires codes and scales from the same `MXFP8` quantization)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
@@ -328,7 +332,8 @@ mod tests {
             .instructions_in_closure()
             .find(|(_, op)| matches!(op.operation(), KernelOperation::TileStore(_)))
             .unwrap();
-        let reason = "cannot apply `Collective` (requires a product of transposed rows as the reduction input)";
+        let reason =
+            "cannot apply `Products(SplitProducts)` (requires a product of transposed rows as the reduction input)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })

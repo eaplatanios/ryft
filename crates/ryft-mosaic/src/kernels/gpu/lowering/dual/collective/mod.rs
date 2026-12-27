@@ -71,7 +71,7 @@ use ryft_core::{Array, ArrayIrValue, ArrayMemberType, AtomId, InstructionId, Reg
 use ryft_kernels::{KernelExtension, KernelOperation};
 use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
 use ryft_mlir::dialects::{arith, memref, nvvm};
-use ryft_mlir::{Block, DetachedBlock, Type};
+use ryft_mlir::{Block, DetachedBlock};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::dual::work::ProductLoop;
@@ -118,7 +118,7 @@ impl DualProducts {
     pub(super) fn apply_collective_schedule(
         &mut self,
         choices: &CollectiveChoices,
-        work: &ProductLoop,
+        work: &ProductLoop<'_>,
     ) -> Result<(), (InstructionId, &'static str)> {
         for &(id, offset) in choices.slots() {
             let Sources::Collective(inputs) = &mut self.sources else {
@@ -248,7 +248,7 @@ impl Protocol {
 
         let zero = lowering.index(block, 0)?;
         let width = lowering.index(block, columns / 2)?;
-        let rank = lowering.cluster_rank.unwrap();
+        let rank = lowering.pair_rank.unwrap();
         let height = lowering.index(block, 64)?;
         let first_row = append(block, arith::muli(rank, height, location)?)?;
         let first_channel = lowering.first_channel.unwrap_or(zero);
@@ -905,26 +905,13 @@ impl<'c, 't> Lowering<'c, 't> {
         let source = self.shared_pointer_at(block, source)?;
         let destination = self.row_major_index(block, rank, bytes, exchange)?;
         let destination = self.shared_pointer_at(block, destination)?;
-        let pointer = self.mlir_context.llvm_pointer_type(7)?;
-        let destination = append(block, nvvm::mapa(&[destination, peer], &[pointer.as_ref()], &[], false, location)?)?;
-        let barrier = self.mapped_barrier(block, received, peer)?;
-
-        self.expect_transfer(block, received, bytes)?;
-
-        block.append_operation(nvvm::cp_async_bulk_shared_cluster_shared_cta(
-            &[destination, source, barrier, bytes],
-            &[],
-            &[],
-            false,
-            location,
-        )?)?;
-
+        self.send_rows(block, peer, source, destination, received, bytes)?;
         self.await_transfer(block, received, phase)
     }
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
@@ -932,7 +919,8 @@ pub(crate) mod tests {
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule};
     use ryft_mlir::{Context, Operation};
 
-    use crate::kernels::gpu::lowering::dual::tests::{project_definition, target};
+    use crate::kernels::gpu::Compiler;
+    use crate::kernels::gpu::lowering::dual::tests::{cluster_options, project_definition, target};
     use crate::kernels::gpu::lowering::tests::{integer_constant, producer};
     use crate::kernels::gpu::scheduling::collectives::CollectiveStep::{
         Acquire, ClearSums, Copy, InitializeBarriers, Read, Reduce, Release, StageMatrices, StageRows, StoreSum,
@@ -943,11 +931,8 @@ pub(crate) mod tests {
     use crate::kernels::gpu::scheduling::work::LoopWork;
     use crate::kernels::gpu::scheduling::{LoopSchedule, MatrixIssuer, MatrixOrder};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, Mma, Options};
 
     use super::*;
-
-    pub(crate) use super::protocol::tests::{Site, Thread};
 
     #[test]
     fn test_dual_products_apply_collective_schedule_roles() {
@@ -956,7 +941,7 @@ pub(crate) mod tests {
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
         let body = step.body();
-        let plan = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
         let order = CollectiveOrder::from_products(
             &plan,
             &step,
@@ -964,12 +949,12 @@ pub(crate) mod tests {
             [&body.update(0).unwrap().product(), &body.update(1).unwrap().product()],
         )
         .unwrap();
-        let target = target(COLLECTIVE_THREADS);
+        let target = target();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let options = |steps: &[CollectiveStep]| {
             let order = CollectiveOrder::new(&step, steps).unwrap();
             let plan = plan.clone().with_collective_order(order).unwrap();
-            Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(plan))
+            cluster_options(COLLECTIVE_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan))
         };
         let position = |action| order.steps().iter().position(|&step| step == action).unwrap();
         let key = |steps| {
@@ -1025,7 +1010,7 @@ pub(crate) mod tests {
                 panic!()
             };
             assert_eq!(location.instruction(), step.instruction());
-            assert_eq!(requested, format!("cannot apply `Collective` ({reason})"));
+            assert_eq!(requested, format!("cannot apply `Products(SplitProducts)` ({reason})"));
         }
     }
 
@@ -1035,10 +1020,10 @@ pub(crate) mod tests {
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
-        let plan = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
-        let target = target(COLLECTIVE_THREADS);
+        let plan = Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let target = target();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let options = Options::default().with_mma(Mma::Tmem);
+        let options = cluster_options(COLLECTIVE_THREADS);
         let original = Compiler.report(&kernel, &target, &options, &schedule);
         let key = Compiler.code_generation_key(&target, &options, &original).unwrap();
         let body = step.body();
@@ -1100,8 +1085,8 @@ pub(crate) mod tests {
         assert_eq!(location.instruction(), step.instruction());
         assert_eq!(
             requested,
-            "cannot apply `Collective` (the copy order must contain every projection and update transaction \
-             exactly once)",
+            "cannot apply `Products(SplitProducts)` (the copy order must contain every projection and update \
+             transaction exactly once)",
         );
 
         // The second panel waits for the first product to release its slot. Staging this panel before the first
@@ -1122,10 +1107,10 @@ pub(crate) mod tests {
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
         let first = step.body().product(0).unwrap();
-        let plan = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+        let plan = Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let target = target(COLLECTIVE_THREADS);
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = target();
+        let options = cluster_options(COLLECTIVE_THREADS);
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
 
@@ -1166,15 +1151,16 @@ pub(crate) mod tests {
             (2, "a projection copy order requires a projection"),
         ] {
             let product = step.body().product(index).unwrap();
-            let plan = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+            let plan =
+                Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
             let plan = plan.with_projection_copy_order(&product, ProjectionCopyOrder::InvariantFirst).unwrap();
-            let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(plan));
-            let error = Compiler.admit(&kernel, &target(COLLECTIVE_THREADS), &options, &schedule).unwrap_err();
+            let options = cluster_options(COLLECTIVE_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
+            let error = Compiler.admit(&kernel, &target(), &options, &schedule).unwrap_err();
             let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
                 panic!()
             };
             assert_eq!(location.instruction(), product.instruction());
-            assert_eq!(requested, format!("cannot apply `Collective` ({reason})"));
+            assert_eq!(requested, format!("cannot apply `Products(SplitProducts)` ({reason})"));
         }
     }
 
@@ -1202,9 +1188,10 @@ pub(crate) mod tests {
                 issuer.commit(Completion::Reduced)
             })
             .unwrap();
-            let plan = Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
+            let plan =
+                Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap();
             let plan = plan.with_matrix_order(order).unwrap();
-            Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(plan))
+            cluster_options(COLLECTIVE_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan))
         };
         let panels = options(&|issuer| {
             for panel in 0..2 {
@@ -1213,7 +1200,7 @@ pub(crate) mod tests {
             }
             Ok(())
         });
-        Compiler.admit(&kernel, &target(COLLECTIVE_THREADS), &panels, &schedule).unwrap();
+        Compiler.admit(&kernel, &target(), &panels, &schedule).unwrap();
 
         // The first panel initializes the output that the second one accumulates into. An update has a single panel,
         // and only a projection with one panel can advance.
@@ -1235,12 +1222,12 @@ pub(crate) mod tests {
             (unavailable, &updates[1], "requires an available panel"),
             (advanced, &first, "cannot advance this product into the next iteration"),
         ] {
-            let error = Compiler.admit(&kernel, &target(COLLECTIVE_THREADS), &options, &schedule).unwrap_err();
+            let error = Compiler.admit(&kernel, &target(), &options, &schedule).unwrap_err();
             let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else {
                 panic!()
             };
             assert_eq!(location.instruction(), product.instruction());
-            assert_eq!(requested, format!("cannot apply `Collective` ({reason})"));
+            assert_eq!(requested, format!("cannot apply `Products(SplitProducts)` ({reason})"));
         }
     }
 
@@ -1251,11 +1238,11 @@ pub(crate) mod tests {
         let work = LoopWork::new(&kernel).unwrap();
         let step = work.entry().only_loop().unwrap();
         let placement = CollectivePlacement::new(|pins| pins.matrix_warp(12)).unwrap();
-        let plan = Schedule::collective(&step, RowPublication::Early, placement).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(plan));
+        let plan = Schedule::split_products(&step, RowPublication::Early, placement).unwrap();
+        let options = cluster_options(COLLECTIVE_THREADS).with_loop_schedule(LoopSchedule::Explicit(plan));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
-        let module = Compiler.module(&context, &kernel, &target(COLLECTIVE_THREADS), &options, &schedule).unwrap();
+        let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
 
         // Electing one thread per warp requires both bounds. Otherwise the copy warp elects a second issuer.
         let [election] = named_operations(&module, "nvvm.elect.sync");

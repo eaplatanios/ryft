@@ -80,7 +80,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let columns = plan.columns();
-        let rank = self.cluster_rank.take().unwrap();
+        let rank = self.pair_rank.take().unwrap();
         let zero = self.index(block, 0)?;
         let producer = append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, location)?)?;
         let consumer = append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
@@ -270,13 +270,13 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Joins both blocks of the independent schedule with a block barrier followed by a cluster barrier.
     ///
-    /// Everywhere else in this schedule [`Self::cluster_rank`] is unset, so barriers stay local to a block and
+    /// Everywhere else in this schedule [`Self::pair_rank`] is unset, so barriers stay local to a block and
     /// transfers and products complete independently. This function restores `rank` only for the duration of the
     /// rendezvous. All threads of both blocks must reach it.
     fn publish_products(&mut self, block: &mut DetachedBlock<'c, 't>, rank: KernelValue<'c, 't>) -> Result<(), Error> {
-        self.cluster_rank = Some(rank);
+        self.pair_rank = Some(rank);
         self.barrier(block)?;
-        self.cluster_rank = None;
+        self.pair_rank = None;
         Ok(())
     }
 }
@@ -290,16 +290,16 @@ mod tests {
     use ryft_kernels::KernelSchedule;
     use ryft_mlir::{Context, Operation};
 
-    use crate::kernels::gpu::lowering::dual::tests::{dual_products, project_definition, target};
+    use crate::kernels::gpu::Compiler;
+    use crate::kernels::gpu::lowering::dual::tests::{cluster_options, lower, project_definition, target};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
-    use crate::kernels::gpu::scheduling::{IndependentOrder, LoopSchedule, LoopWork, Schedule};
+    use crate::kernels::gpu::scheduling::{IndependentOrder, LoopSchedule, LoopWork, ProductSchedule, Schedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, Mma, Options};
 
     #[test]
     fn test_lowering_independent_products() {
         let context = Context::new();
-        let module = dual_products::<256>(&context, 128);
+        let module = lower(&context, &project_definition::<256>(), ProductSchedule::WholeProducts);
 
         // Each CTA issues its own products. Both projections must be available before the updates begin.
         let mut products = Vec::new();
@@ -362,11 +362,11 @@ mod tests {
             blocks.retire()
         })
         .unwrap();
-        let plan = Schedule::independent(order);
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Explicit(plan));
+        let plan = Schedule::whole_products(order);
+        let options = cluster_options(128).with_loop_schedule(LoopSchedule::Explicit(plan));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
-        let module = Compiler.module(&context, &kernel, &target(128), &options, &schedule).unwrap();
+        let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
 
         // Both projections trade places, so the first one now uses the resident tensor memory input.
         let issue = operations(&module)

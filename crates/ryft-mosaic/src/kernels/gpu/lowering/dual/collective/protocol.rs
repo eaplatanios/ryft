@@ -948,253 +948,28 @@ impl Graph {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
 
     use ryft_kernels::{KernelDefinition, KernelExtension, KernelSchedule};
-    use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
-    use ryft_mlir::dialects::nvvm::{
-        SharedSpace, SharedSpaceAttributeRef, Tcgen05FenceKind, Tcgen05FenceKindAttributeRef,
-    };
-    use ryft_mlir::{Attribute, Block, Context, Operation, OperationRef, OperationResultRef, Region, Value, ValueRef};
+    use ryft_mlir::dialects::nvvm::{SharedSpace, Tcgen05FenceKind};
+    use ryft_mlir::{Block, Context, Operation, OperationRef, Region};
 
     use crate::kernels::gpu::lowering::dual::scaled::tests::scaled_definition;
     use crate::kernels::gpu::lowering::dual::tests::{
-        mixed_definition, project_definition, scaled_projection_definition, target,
+        cluster_options, mixed_definition, project_definition, scaled_projection_definition, target,
     };
+    use crate::kernels::gpu::lowering::tests::{Site, thread_sites};
     use crate::kernels::gpu::lowering::{EntrySchedule, Plan};
-    use crate::kernels::gpu::scheduling::LoopSchedule;
     use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
     use crate::kernels::gpu::scheduling::collectives::tests::{drain_mut, issues_mut, replace_first_panel};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Options};
+    use crate::kernels::gpu::{Compiler, GpuOperation};
 
     use super::*;
-
-    /// One operation of a thread that synchronizes with other threads or starts asynchronous work. A barrier consists
-    /// of the rank of its block and its logical index. The instructions of one product count as a single site and so do
-    /// consecutive scale copies.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) enum Site {
-        Initialize { barrier: [usize; 2], arrivals: usize },
-        Wait { barrier: [usize; 2], parity: usize, cluster: bool },
-        Expect { barrier: [usize; 2], bytes: usize },
-        Arrive { barrier: [usize; 2] },
-        Commit { barrier: [usize; 2], mask: usize },
-        Retire { barrier: [usize; 2] },
-        Copy { barrier: [usize; 2], destination: usize },
-        Exchange { barrier: [usize; 2], destination: [usize; 2], source: usize, bytes: usize },
-        CopyScales { source: usize, column: usize },
-        Product { inputs: [usize; 2], column: usize },
-        Join { index: usize, threads: usize },
-        Fence(Tcgen05FenceKind),
-        Publish(SharedSpace),
-        WaitStores { reads_only: bool },
-        Other(String),
-    }
-
-    /// Follows one thread through an emitted module. Addresses are relative to the shared allocation of the block and
-    /// to the first tensor memory column.
-    pub(crate) struct Thread<'o, 'c, 't> {
-        pub(crate) rank: usize,
-        pub(crate) index: usize,
-        pub(crate) barriers: usize,
-        pub(crate) slots: Vec<u8>,
-        pub(crate) values: Vec<(ValueRef<'o, 'c, 't>, usize)>,
-        pub(crate) sites: Vec<Site>,
-    }
-
-    impl<'o, 'c, 't> Thread<'o, 'c, 't> {
-        /// Bits below the rank of the block in a mapped address, which counts from one.
-        const MAPPED: usize = 40;
-
-        /// Computes an integer or an address from the launch arguments. Returns [`None`] if it depends on loaded data.
-        fn evaluate(&self, value: ValueRef<'o, 'c, 't>) -> Option<usize> {
-            if let Some(&(_, result)) = self.values.iter().rev().find(|(known, _)| *known == value) {
-                return Some(result);
-            }
-
-            let operation = value.cast::<OperationResultRef>()?.operation().unwrap();
-            let input = |index| self.evaluate(operation.operand_value(index).unwrap());
-            Some(match operation.name().as_str().unwrap() {
-                "arith.constant" => operation.integer_attribute("value").ok()?.signless_value() as usize,
-                "arith.index_cast"
-                | "arith.index_castui"
-                | "arith.extui"
-                | "arith.trunci"
-                | "llvm.addrspacecast"
-                | "llvm.inline_asm"
-                | "llvm.inttoptr"
-                | "llvm.ptrtoint"
-                | "memref.extract_aligned_pointer_as_index" => input(0)?,
-                "memref.view" => input(1)?,
-                "nvvm.mapa" => input(0)? + ((input(1)? + 1) << Self::MAPPED),
-
-                // Both allocations start at zero. The caller supplies the only other loaded value, the iteration count.
-                "memref.load" => 0,
-                "arith.addi" => input(0)?.wrapping_add(input(1)?),
-                "arith.andi" => input(0)? & input(1)?,
-                "arith.divui" => input(0)? / input(1)?,
-                "arith.minui" => input(0)?.min(input(1)?),
-                "arith.muli" => input(0)?.wrapping_mul(input(1)?),
-                "arith.ori" => input(0)? | input(1)?,
-                "arith.remui" => input(0)? % input(1)?,
-                "arith.select" => input(if input(0)? != 0 { 1 } else { 2 })?,
-                "arith.shrui" => input(0)? >> input(1)?,
-                "arith.subi" => input(0)?.wrapping_sub(input(1)?),
-                "arith.xori" => input(0)? ^ input(1)?,
-                "arith.cmpi" => {
-                    let (a, b) = (input(0)?, input(1)?);
-                    let predicate = operation.integer_attribute("predicate").unwrap().signless_value();
-                    usize::from(match predicate {
-                        value if value == IntegerComparisonPredicate::Equal as i64 => a == b,
-                        value if value == IntegerComparisonPredicate::NotEqual as i64 => a != b,
-                        value if value == IntegerComparisonPredicate::UnsignedLessThan as i64 => a < b,
-                        value if value == IntegerComparisonPredicate::UnsignedGreaterThanOrEqual as i64 => a >= b,
-                        _ => return None,
-                    })
-                }
-                _ => return None,
-            })
-        }
-
-        /// Splits an address into the rank of its block and the offset there.
-        fn locate(&self, value: ValueRef<'o, 'c, 't>) -> [usize; 2] {
-            let address = self.evaluate(value).unwrap();
-            let block = (address >> Self::MAPPED).checked_sub(1).unwrap_or(self.rank);
-            [block, address & ((1 << Self::MAPPED) - 1)]
-        }
-
-        /// Finds the logical index of a completion barrier.
-        fn barrier(&self, value: ValueRef<'o, 'c, 't>) -> [usize; 2] {
-            let [block, address] = self.locate(value);
-            let slot = (address - self.barriers) / 8;
-            [block, self.slots.iter().position(|&index| usize::from(index) == slot).unwrap()]
-        }
-
-        /// Records the sites of `operation` in execution order. If a predicate depends on data, both branches run, so
-        /// that no site can hide there.
-        pub(crate) fn run(&mut self, operation: OperationRef<'o, 'c, 't>) {
-            let operand = |index| operation.operand_value(index).unwrap();
-            let value = |thread: &Self, index| thread.evaluate(operand(index)).unwrap();
-            let intrinsic = operation.string_attribute("intrin");
-            let kind = operation.name();
-            let name = match &intrinsic {
-                Ok(name) => name.string().as_str().unwrap(),
-                Err(_) => kind.as_str().unwrap(),
-            };
-            match name {
-                "scf.if" => {
-                    let taken = self.evaluate(operand(0));
-                    for (index, skipped) in [(0, Some(false)), (1, Some(true))] {
-                        if taken.map(|taken| taken != 0) != skipped {
-                            self.run_region(operation, index);
-                        }
-                    }
-                }
-                "scf.for" => {
-                    let block = operation.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
-                    let [start, end, step] = [0, 1, 2].map(|index| value(self, index));
-                    for iteration in (start..end).step_by(step) {
-                        self.values.push((block.argument(0).unwrap().as_ref(), iteration));
-                        self.run_region(operation, 0);
-                        self.values.pop();
-                    }
-                }
-                "scf.while" => {
-                    self.run_region(operation, 0);
-                    self.run_region(operation, 1);
-                }
-                "nvvm.elect.sync" => {
-                    self.values
-                        .push((operation.result(0).unwrap().as_ref(), usize::from(self.index.is_multiple_of(32))));
-                }
-                "nvvm.mbarrier.init" => {
-                    let barrier = self.barrier(operand(0));
-                    self.sites.push(Site::Initialize { barrier, arrivals: value(self, 1) });
-                }
-                "nvvm.mbarrier.try_wait.parity" => {
-                    let barrier = self.barrier(operand(0));
-                    self.sites.push(Site::Wait { barrier, parity: value(self, 1), cluster: false });
-                }
-                "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta" => {
-                    let barrier = self.barrier(operand(0));
-                    self.sites.push(Site::Wait { barrier, parity: value(self, 1), cluster: true });
-                }
-                "nvvm.mbarrier.arrive.expect_tx" => {
-                    let barrier = self.barrier(operand(0));
-                    self.sites.push(Site::Expect { barrier, bytes: value(self, 1) });
-                }
-                "llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster" => {
-                    self.sites.push(Site::Arrive { barrier: self.barrier(operand(0)) });
-                }
-                "nvvm.mbarrier.inval" => self.sites.push(Site::Retire { barrier: self.barrier(operand(0)) }),
-                "nvvm.tcgen05.commit" => {
-                    let barrier = self.barrier(operand(0));
-                    let mask = if operation.operand_count() == 1 { 1 << self.rank } else { value(self, 1) };
-                    self.sites.push(Site::Commit { barrier, mask });
-                }
-                "nvvm.cp.async.bulk.tensor.shared.cluster.global" => {
-                    let [_, destination] = self.locate(operand(0));
-                    self.sites.push(Site::Copy { barrier: self.barrier(operand(5)), destination });
-                }
-                "nvvm.cp.async.bulk.shared.cluster.shared.cta" => {
-                    self.sites.push(Site::Exchange {
-                        barrier: self.barrier(operand(2)),
-                        destination: self.locate(operand(0)),
-                        source: value(self, 1),
-                        bytes: value(self, 3),
-                    });
-                }
-                "nvvm.tcgen05.cp" => {
-                    if !matches!(self.sites.last(), Some(Site::CopyScales { .. })) {
-                        let source = (value(self, 1) & 0x3fff) << 4;
-                        self.sites.push(Site::CopyScales { source, column: value(self, 0) });
-                    }
-                }
-                name if name.starts_with("llvm.nvvm.tcgen05.mma.shared") => {
-                    let column = value(self, 0);
-                    if !matches!(self.sites.last(), Some(Site::Product { column: last, .. }) if *last == column) {
-                        let inputs = [1, 2].map(|index| (value(self, index) & 0x3fff) << 4);
-                        self.sites.push(Site::Product { inputs, column });
-                    }
-                }
-                "llvm.nvvm.barrier.cta.sync.count" => {
-                    self.sites.push(Site::Join { index: value(self, 0), threads: value(self, 1) });
-                }
-                "nvvm.tcgen05.fence" => {
-                    let kind = operation.attribute("kind").unwrap().unwrap();
-                    let kind = kind.cast::<Tcgen05FenceKindAttributeRef>().unwrap();
-                    self.sites.push(Site::Fence(kind.value().unwrap()));
-                }
-                "nvvm.fence.proxy" => {
-                    let space = operation.attribute("space").unwrap().unwrap();
-                    let space = space.cast::<SharedSpaceAttributeRef>().unwrap();
-                    self.sites.push(Site::Publish(space.value().unwrap()));
-                }
-                "nvvm.cp.async.bulk.wait_group" => {
-                    assert_eq!(operation.integer_attribute("group").unwrap().signless_value(), 0);
-                    self.sites.push(Site::WaitStores { reads_only: operation.has_attribute("read") });
-                }
-                "nvvm.tcgen05.ld" | "nvvm.tcgen05.st" | "nvvm.tcgen05.wait" => {}
-                name if ["barrier", "cluster", "cp.async", "fence", "tcgen05"].iter().any(|s| name.contains(s)) => {
-                    self.sites.push(Site::Other(name.to_owned()));
-                }
-                _ => {}
-            }
-        }
-
-        /// Records the sites of one region of `operation`, which can be absent.
-        fn run_region(&mut self, operation: OperationRef<'o, 'c, 't>, index: usize) {
-            for block in operation.region(index).unwrap().blocks().unwrap() {
-                for operation in block.unwrap().operations().unwrap() {
-                    self.run(operation.unwrap());
-                }
-            }
-        }
-    }
 
     /// Lists the sites of one thread from the initialization of the barriers to their retirement. The dependency
     /// graph supplies every action of the two issuing warps. The other warps follow the protocol's steps.
@@ -1388,11 +1163,11 @@ pub(super) mod tests {
     #[track_caller]
     fn assert_emits_verified_sites<Extension: KernelExtension + Into<GpuOperation>>(
         definition: &KernelDefinition<Extension>,
-        selection: LoopSchedule,
     ) {
         let kernel = definition.verify().unwrap();
-        let target = target(COLLECTIVE_THREADS);
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(selection);
+        let target = target();
+        let options = cluster_options(COLLECTIVE_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new();
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         let EntrySchedule::Dual(products) = plan.entry else { panic!("expected collective products") };
@@ -1422,24 +1197,17 @@ pub(super) mod tests {
         for count in 0..=2 {
             for rank in 0..2 {
                 for index in [0, 32, 128, 256, 288, 384, 385, 416, 417] {
-                    let mut thread = Thread {
+                    let sites = thread_sites(
+                        body,
+                        &steps[first..=last],
                         rank,
                         index,
-                        barriers: products.bytes() - 8 * SIGNALS,
-                        slots: products.placement.slots().to_vec(),
-                        values: vec![
-                            (body.argument(0).unwrap().as_ref(), rank),
-                            (body.argument(3).unwrap().as_ref(), index),
-                            (limit, count),
-                        ],
-                        sites: Vec::new(),
-                    };
-                    for &step in &steps[first..=last] {
-                        thread.run(step);
-                    }
-
+                        products.bytes() - 8 * SIGNALS,
+                        products.placement.slots(),
+                        Some((limit, count)),
+                    );
                     let expected = verified_sites(&products, count, rank, index);
-                    assert_eq!(thread.sites, expected, "thread {index} of block {rank} with {count} iterations");
+                    assert_eq!(sites, expected, "thread {index} of block {rank} with {count} iterations");
                 }
             }
         }
@@ -1450,21 +1218,22 @@ pub(super) mod tests {
         definition: KernelDefinition<Extension>,
     ) -> Box<DualProducts> {
         let kernel = definition.verify().unwrap();
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Collective);
+        let options = cluster_options(COLLECTIVE_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let plan = Plan::new(&kernel, &target(COLLECTIVE_THREADS), &options, &schedule).unwrap();
+        let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
         let EntrySchedule::Dual(products) = plan.entry else { panic!("expected collective products") };
         products
     }
 
     #[test]
     fn test_protocol_graph_emitted_sites() {
-        assert_emits_verified_sites(&project_definition::<128>(), LoopSchedule::Collective);
-        assert_emits_verified_sites(&project_definition::<256>(), LoopSchedule::Collective);
-        assert_emits_verified_sites(&project_definition::<512>(), LoopSchedule::Collective);
-        assert_emits_verified_sites(&mixed_definition(), LoopSchedule::Collective);
-        assert_emits_verified_sites(&scaled_projection_definition(), LoopSchedule::Collective);
-        assert_emits_verified_sites(&scaled_definition::<0>(), LoopSchedule::Collective);
+        assert_emits_verified_sites(&project_definition::<128>());
+        assert_emits_verified_sites(&project_definition::<256>());
+        assert_emits_verified_sites(&project_definition::<512>());
+        assert_emits_verified_sites(&mixed_definition());
+        assert_emits_verified_sites(&scaled_projection_definition());
+        assert_emits_verified_sites(&scaled_definition::<0>());
     }
 
     #[test]

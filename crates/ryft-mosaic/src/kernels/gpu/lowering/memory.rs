@@ -13,16 +13,16 @@
 //! - **Copy groups** (`cp.async`) are the default for an explicit [`AsyncCopyOperation`]. Each thread copies its share
 //!   of the elements in transfers of 4, 8 or 16 bytes and commits them as one group. Each thread commits its groups in
 //!   issue order. [`KernelSchedule::buffering_depth`](ryft_kernels::KernelSchedule::buffering_depth) bounds the number
-//!   of pending groups, with a default of one. The compiler also uses copy groups to prefetch the inputs of a matrix
-//!   product, and for the tiles of a pipelined loop when a bulk copy does not apply.
+//!   of pending groups. The default is two when a pair splits a pointwise output and one otherwise. Copy groups
+//!   also prefetch matrix inputs and the tiles of a pipelined loop when a bulk copy does not apply.
 //! - **TMA copies** (`cp.async.bulk.tensor`) replace the copy groups of explicit copies when [`Options::with_tma`]
 //!   selects them. Each copy has its own descriptor, which the host builds, and its own transaction barrier.
 //! - **Bulk copies** (`cp.async.bulk`) load the tiles of a pipelined loop. All tiles of one iteration share one
 //!   transaction barrier, and the loop keeps one barrier per pipeline stage. Contiguous tiles need no descriptor. A
 //!   product pipeline can use the same barrier for strided matrices, which it copies with `cp.async.bulk.tensor` and
 //!   one descriptor per source that every iteration reuses. An ordinary loop selects bulk copies only if every
-//!   prefetched tile allows them, the barriers fit in shared memory and one iteration moves more than 16 bytes per
-//!   thread.
+//!   prefetched tile allows them and the barriers fit in shared memory. A single block also requires more than 16
+//!   bytes per thread per iteration. A pair needs bulk copies to keep future transfers pending across a rendezvous.
 //!
 //!   |                   | Copy Groups                    | TMA Copies                | Bulk Copies                  |
 //!   | ----------------- | ------------------------------ | ------------------------- | ---------------------------- |
@@ -35,6 +35,10 @@
 //!   | Shape limits      | Rows aligned to the transfer   | Rank 1 to 5, extents <257 | Contiguous tile or matrix    |
 //!   | Size multiple     | 4 bytes, except a last element | 16 bytes per row          | 16 bytes per tile            |
 //!   | Shared alignment  | 16 bytes                       | 128 bytes                 | 16 bytes, 1024 with matrices |
+//!
+//! In a pair, the first block can multicast a whole TMA copy or a contiguous bulk copy of replicated scales.
+//! The mask selects exactly the pair. Each block charges its own barrier for the full byte count. Scale transfers
+//! borrow the completion barrier of the tensor memory copy and finish before either block packs the scales.
 //!
 //! The element sizes for copy groups describe explicit copies. A pipelined loop can also move 1-byte elements in
 //! transfers of 4 bytes or more. The copy issuer is thread zero, or the first thread of the last warp when the block
@@ -64,18 +68,21 @@
 //! Issuing `c` at full depth first completes `a`. This wait covers only the transfers of the waiting thread, so `a`
 //! still needs the block barrier at its own wait before other threads can read it. Waiting for `b` before `a` would
 //! also complete `a`, because groups complete in order. A destination can be reused after its wait, once a later block
-//! barrier has ordered the last reads. In a two-block cluster every block barrier first drains all pending groups,
+//! barrier has ordered the last reads. In a cooperating pair every block barrier first drains all pending groups,
 //! because the peer observes shared storage only after a full local drain.
 //!
 //! # Stores to Global Memory
 //!
-//! One thread can write a complete shared tile, or add it to global memory, through the asynchronous proxy. A bulk
-//! store drains its group before the block can reuse the source or observe the destination. Stores and reductions that
-//! stream a product out of tensor memory do not drain after every transfer. If one block owns the whole product of a
-//! reduction, it alternates between two shared slots of 32 KiB, so one transfer can progress while the block stages the
-//! next slab. If two blocks split the product, each block stages two slabs of 8 KiB together and refills them once
-//! their shared reads finish. Stores of 16-bit elements alternate between up to two slots of 16 KiB, and each block of
-//! a cluster stores its own 128 rows.
+//! One thread can write a complete shared tile, or add it to global memory, through the asynchronous proxy. Two
+//! adjacent copies to independent outputs can share a fence, commit and wait. The issuer drains the group before the
+//! block can reuse either source or observe either destination.
+//!
+//! Stores and reductions that stream a product out of tensor memory do not drain after every transfer. If one block
+//! owns the whole product of a reduction, it alternates between two shared slots of 32 KiB, so one transfer can
+//! progress while the block stages the next slab. If two blocks split the product, each block stages two slabs of 8
+//! KiB together and refills them once their shared reads finish. Stores of 16-bit elements alternate between up to two
+//! slots of 16 KiB, and each block stores its own 128 rows of the program's output. When a second group of four warps
+//! stores the previous product, only those warps join the barriers that protect the slots.
 //!
 //! # Ownership and Synchronization
 //!
@@ -93,7 +100,7 @@ use std::ops::Range;
 
 use ryft_core::{
     ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex,
-    ArrayReferenceTransformPath, ArraySliceAxis, ArrayType, AtomId, DataType, InstructionId, Operation,
+    ArrayReferenceTransformPath, ArraySliceAxis, ArrayType, AtomId, DataType, Instruction, InstructionId, Operation,
     ReferenceAccessMode, ReferenceRoot, ReferenceSource, ReferenceTransform, Typed, ValueId,
 };
 use ryft_kernels::{
@@ -107,17 +114,36 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationR
 use crate::kernels::gpu::lowering::dual::collective::CollectiveBarriers;
 use crate::kernels::gpu::lowering::module::{TMA_DESCRIPTOR_BYTES, TmaWindow, memref_type};
 use crate::kernels::gpu::lowering::pipeline::{self, MatrixCopy, Pipeline, PipelineLoad, panel_columns};
-use crate::kernels::gpu::lowering::tmem::Tmem;
+use crate::kernels::gpu::lowering::tmem::{RowOperation, Tmem};
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, validate_array};
 use crate::kernels::gpu::lowering::{
-    AtomicUpdate, Buffer, KernelValue, Lowered, Lowering, MatrixPlan, Participants, Plan, Reference, Storage, append,
-    element_count, is_whole_reference_transforms, is_whole_slice, shape,
+    AtomicUpdate, Buffer, EntrySchedule, KernelValue, Lowered, Lowering, MatrixPlan, Participants, Plan, Reference,
+    Storage, append, element_count, is_whole_reference_transforms, is_whole_slice, shape,
 };
 use crate::kernels::gpu::operations::AtomicOperation;
 use crate::kernels::gpu::scheduling::collectives::{CollectiveStep, REDUCTION_SLAB};
 use crate::kernels::gpu::scheduling::placement::Completion;
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
-use crate::kernels::gpu::{Error, Options, Target};
+use crate::kernels::gpu::{Error, Launch, Options, Target};
+
+/// How a tensor map transfer distributes data and reports completion. A multicast completes at the local
+/// barrier of each destination. A matrix transfer can instead charge both blocks' bytes to one barrier.
+pub(super) enum TmaLoad {
+    /// Copies one tile into the shared memory of the issuing block.
+    Tile,
+
+    /// Copies one tile into the shared memory of both blocks of a pair.
+    Multicast,
+
+    /// Copies a matrix input of a tensor memory product. The group says which blocks' bytes the barrier expects.
+    Matrix(nvvm::CtaGroupKind),
+
+    /// Copies a channels-last image window with one native image instruction.
+    Image,
+
+    /// Gathers four rows with a common column range in one native instruction.
+    Gather,
+}
 
 /// One explicit copy in the entry region that uses a TMA descriptor and a transaction barrier of its own.
 ///
@@ -167,6 +193,9 @@ pub(super) enum BulkStore {
     /// Add the tile to a window of the destination tensor map.
     Add(Reduction),
 }
+
+/// One materialized source, destination window and transfer in a bulk store group.
+type StoreTransfer<'a, 'c, 't> = (&'a Buffer<'c, 't>, &'a Reference<'c, 't>, BulkStore);
 
 /// An additive transfer to a global parameter through one tensor map, which every issue of the reduction reuses.
 ///
@@ -224,6 +253,9 @@ pub(super) enum CopyToken<'c, 't> {
 pub(super) enum CopyRole {
     /// Prefetch a matrix input using the last `n` threads, with wider transfers on aligned rows.
     Matrix(u32),
+
+    /// Multicast a contiguous scale matrix from thread zero of the first block of a pair.
+    Scales,
 
     /// Distribute an explicit copy over a contiguous range of threads chosen by the kernel author.
     Threads(Range<u32>),
@@ -335,10 +367,10 @@ impl<'c, 't> Lowering<'c, 't> {
     /// one `cp.async` group distributed over the selected threads of the block. Every thread commits and waits for the
     /// same groups, including threads that issue matrix instructions instead of copying.
     ///
-    /// If [`copy_depth`](crate::kernels::gpu::lowering::copy_depth) groups are already pending, the function first
-    /// waits for the oldest one. That wait does not publish the completed copy, so its token still needs its own
-    /// [`wait`](Self::wait). A copy without a vector transfer adds no group to the queue. Registering the destination
-    /// makes later reads subject to [`record_copy_read`](Self::record_copy_read).
+    /// If the queue has reached [`Plan::copy_depth`], the function waits for the oldest group first. That wait
+    /// does not publish the completed copy, so its token still needs its own [`wait`](Self::wait). A copy without
+    /// a vector transfer adds no group to the queue. Registering the destination makes later reads subject to
+    /// [`record_copy_read`](Self::record_copy_read).
     ///
     /// # Parameters
     ///
@@ -347,7 +379,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `token`: Canonical value that identifies the copy in the queue of groups or among the TMA descriptors.
     ///   - `role`: Threads assigned to the copy. [`None`] uses the block's copy warp if it has one, or every thread
     ///     otherwise. A matrix prefetch of `F16` or `BF16` rows with a stride divisible by eight moves 16 bytes at a
-    ///     time.
+    ///     time. A copy of complete, aligned 32-bit rows can transfer four elements per thread.
     ///
     /// # Errors
     ///
@@ -385,24 +417,32 @@ impl<'c, 't> Lowering<'c, 't> {
 
         let matrix = matches!(role, Some(CopyRole::Matrix(_)));
         let threads = match role {
+            Some(CopyRole::Scales) => return self.tma_copy(block, source, destination, token, None, 0),
             Some(CopyRole::Threads(threads)) => threads,
             Some(CopyRole::Matrix(count)) => self.copy_threads(count),
             None => self.copy_threads(self.synchronization[0].participants().get()),
         };
         let thread = threads.start;
-        if let Some(descriptor) = self.tma_descriptors.get(&(token, TmaWindow::Whole)).copied() {
+        let descriptor = self.tma_descriptors.get(&(token, TmaWindow::Whole)).copied();
+        if descriptor.is_some() {
             return self.tma_copy(block, source, destination, token, descriptor, thread);
         }
 
-        // XLA buffers start on 16-byte boundaries. Tensor memory type inference requires `K` divisible by 16 and `N`
-        // divisible by eight. With eight elements per sector, a row stride divisible by eight thus keeps every complete
-        // matrix tile aligned across programs.
-        let width = if !matches!(data_type, DataType::F16 | DataType::BF16) {
-            1
-        } else if matrix && shape(&source.buffer.r#type)?[1].is_multiple_of(8) {
-            8
-        } else {
-            2
+        // XLA and scratch buffers start on 16-byte boundaries. Matrix tiles have widths divisible by eight.
+        // For 32-bit elements, require a complete physical row so that dynamic leading indices also preserve
+        // alignment. Keep scalar transfers if the threads can already copy the tile in one round.
+        let width = match data_type {
+            DataType::F16 | DataType::BF16 if matrix && shape(&source.buffer.r#type)?[1].is_multiple_of(8) => 8,
+            DataType::F16 | DataType::BF16 => 2,
+            DataType::F32 | DataType::I32 | DataType::U32
+                if count > threads.len()
+                    && from.last().is_some_and(|row| row.start() == 0 && row.size().is_multiple_of(4))
+                    && shape(&source.buffer.r#type)?.last().copied() == from.last().map(|axis| axis.size())
+                    && to.last().is_some_and(|axis| axis.size().is_multiple_of(4)) =>
+            {
+                4
+            }
+            _ => 1,
         };
 
         let transfers = count / width;
@@ -738,7 +778,8 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Waits for the tiles of iteration `current` and publishes them to all readers with a block barrier.
+    /// Waits for the current iteration's tiles and publishes them to all consumers.
+    /// The pair `(start, current)` counts barrier rotations from the actual first iteration.
     ///
     /// The caller passes [`None`] once after the loop. With copy groups this final wait drains the loop's remaining
     /// groups. With bulk copies every issued transfer has already been waited for by the iteration that consumed it, so
@@ -747,7 +788,7 @@ impl<'c, 't> Lowering<'c, 't> {
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
-        current: Option<KernelValue<'c, 't>>,
+        current: Option<(KernelValue<'c, 't>, KernelValue<'c, 't>)>,
     ) -> Result<(), Error> {
         if let Some((barriers, _)) = self.bulk_transfer(pipeline) {
             return self.wait_bulk(block, pipeline, barriers, current);
@@ -783,7 +824,7 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         pipeline: &Pipeline,
         barriers: KernelValue<'c, 't>,
-        current: Option<KernelValue<'c, 't>>,
+        current: Option<(KernelValue<'c, 't>, KernelValue<'c, 't>)>,
     ) -> Result<(), Error> {
         // Replay includes one full ring but only the first consumer. Retire the other simulated slots at loop exit. On
         // the device each iteration waits for its own transfers.
@@ -796,11 +837,10 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
         }
 
-        if let Some(index) = current {
+        if let Some((start, index)) = current {
             self.with_participants(block, Participants::CopyIssuer, |lowering, body| {
                 let stages = lowering.index(body, pipeline.stages())?;
                 let barrier = lowering.pipeline_barrier(body, pipeline, barriers, index, stages)?;
-                let start = lowering.index(body, pipeline.range().start)?;
                 let relative = append(body, arith::subi(index, start, lowering.location)?)?;
                 let rotation = append(body, arith::divui(relative, stages, lowering.location)?)?;
                 let one = lowering.index(body, 1)?;
@@ -812,7 +852,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 lowering.await_transfer(body, barrier, phase)
             })?;
         } else {
-            self.barrier(block)?;
+            // The issuer retires its own block's barriers. The join below orders storage reuse across blocks.
+            self.block_barrier(block)?;
             self.with_participants(block, Participants::CopyIssuer, |lowering, body| {
                 for stage in 0..pipeline.stages() {
                     let barrier = pipeline.barrier(stage);
@@ -931,25 +972,36 @@ impl<'c, 't> Lowering<'c, 't> {
         block: &mut DetachedBlock<'c, 't>,
         barrier: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
+        self.set_transaction_barrier(block, barrier)?;
+        self.barrier(block)
+    }
+
+    /// Initializes the barrier and fences the shared accesses. The caller must join all participants before issue.
+    pub(super) fn set_transaction_barrier(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
             let one = lowering.integer(body, 32, 1)?;
             body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
             body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
-        self.fence_async_shared(block)?;
-        self.barrier(block)
+        self.fence_async_shared(block)
     }
 
     /// Completes the copy of `token` and publishes it to the block. The wait covers one TMA transaction, or the
     /// smallest prefix of the group queue that contains an ordinary copy. Newer groups stay pending in a single block.
     /// In a cluster, the block barrier drains them as well.
     ///
-    /// Only `thread` waits for a TMA transaction, and it must be the thread that issued the copy. The copy groups
-    /// belong to every thread, so all of them wait for a group and `thread` has no effect.
+    /// Only `thread` waits for a TMA transaction in this block. A separate warp may have issued the copy, or a
+    /// peer block may have multicast it. Copy groups belong to every thread, so all of them wait for a group
+    /// and `thread` has no effect.
     ///
     /// The block barrier publishes the result even if a wait for a later group or a capacity drain already completed
-    /// the copy, because those waits only cover the transfers of each waiting thread.
+    /// the copy, because those waits only cover the transfers of each waiting thread. Consecutive waits in a pair
+    /// can share one publication because the first one drains every group.
     pub(super) fn wait(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -961,7 +1013,11 @@ impl<'c, 't> Lowering<'c, 't> {
             CopyToken::Tma { barrier, owner } => return self.wait_tma(block, barrier, owner, thread),
         };
 
-        if let Some(position) = self.copy_groups.iter().position(|(owner, _)| *owner == token) {
+        if self.pair_rank.is_some() {
+            if self.copy_groups.is_empty() && self.ends_with_barrier(block)? {
+                return Ok(());
+            }
+        } else if let Some(position) = self.copy_groups.iter().position(|(owner, _)| *owner == token) {
             self.wait_groups(block, self.copy_groups.len() - position - 1)?;
         }
 
@@ -1010,13 +1066,22 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: KernelValue<'c, 't>,
         barrier: KernelValue<'c, 't>,
         bytes: usize,
+        multicast: bool,
     ) -> Result<(), Error> {
         let bytes = self.integer(block, 32, bytes as u64)?;
         let element_bytes = source.buffer.r#type.data_type().bit_width() / 8;
         let source = self.element_pointer(block, source.buffer.memref(), source.offset, element_bytes, 1)?;
-        let segments = self.mlir_context.dense_i32_array_attribute(&[1, 1, 1, 1, 0, 0])?;
+        let mut operands = vec![destination, source, barrier, bytes];
+        if multicast {
+            operands[0] = append(
+                block,
+                llvm::addrspacecast(destination, self.mlir_context.llvm_pointer_type(7)?, self.location)?,
+            )?;
+            operands.push(self.pair_mask(block, 0b11)?);
+        }
+        let segments = self.mlir_context.dense_i32_array_attribute(&[1, 1, 1, 1, i32::from(multicast), 0])?;
         block.append_operation(nvvm::cp_async_bulk_shared_cluster_global(
-            &[destination, source, barrier, bytes],
+            &operands,
             &[],
             &[("operandSegmentSizes", segments.as_ref())],
             false,
@@ -1025,41 +1090,86 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Writes or adds a materialized shared tile to global memory from the first thread. Every thread first fences its
-    /// shared writes and joins a block barrier, which publishes the tile to the asynchronous proxy. The issuer waits
-    /// for the global write, and a second block barrier holds the other threads until then. The block can therefore
-    /// reuse the source or start another iteration as soon as this function's operations finish.
+    /// Pairs adjacent copies that thread zero can issue together. Transfers in one bulk group are unordered.
+    /// [`plan_bulk_stores`] requires each destination to be a distinct write-only parameter used just once.
+    /// The only transforms it accepts preserve the starting address and cover the entire window.
+    ///
+    /// Both sources must already be in shared memory. Keep the ordinary instruction path for schedules that
+    /// redirect stores, partition the output or signal a dependent launch between writes.
+    pub(super) fn bulk_store_pair<'a, Extension: KernelExtension>(
+        &self,
+        plan: &Plan,
+        first: InstructionId,
+        instructions: &[Instruction<KernelOperation<Extension>>],
+        values: &'a [Option<Lowered<'c, 't>>],
+    ) -> Option<[StoreTransfer<'a, 'c, 't>; 2]> {
+        if plan.bulk_stores.len() < 2
+            || !matches!(plan.entry, EntrySchedule::Ordinary)
+            || self.first_channel.is_some()
+            || plan.matrix.placement.scaled_sum().is_some()
+            || plan.choices.launch_store().is_some()
+        {
+            return None;
+        }
+
+        let transfer = |id: InstructionId| {
+            let &BulkStore::Copy(bytes) = plan.bulk_stores.get(&id)? else { return None };
+            let inputs = instructions[id.index()].inputs();
+            let Lowered::Array(source) = values[inputs[1].index()].as_ref()? else { return None };
+            let destination = values[inputs[0].index()].as_ref()?.reference();
+            matches!(source.storage, Storage::Shared(_)).then_some((source, destination, BulkStore::Copy(bytes)))
+        };
+        Some([transfer(first)?, transfer(InstructionId::new(first.region(), first.index() + 1))?])
+    }
+
+    /// Writes one tile, a pair of independent tiles or one reduction from the first thread. Every thread first fences
+    /// its shared writes and joins a block barrier, which publishes the sources to the asynchronous proxy. A full wait
+    /// completes all global writes before the final barrier lets any thread reuse storage or start another iteration.
     pub(super) fn bulk_store(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        source: &Buffer<'c, 't>,
-        destination: &Reference<'c, 't>,
-        store: BulkStore,
+        transfers: &[StoreTransfer<'_, 'c, 't>],
     ) -> Result<(), Error> {
         self.fence_async_shared(block)?;
         self.barrier(block)?;
-        if self.copy_destinations.contains(&source.owner) {
-            self.record_tile_read(source, 1)?;
+
+        // Attribute each read of an explicit copy to the instruction that consumes it.
+        let first = self.current_instruction.unwrap();
+        for (index, &(source, _, _)) in transfers.iter().enumerate() {
+            if self.copy_destinations.contains(&source.owner) {
+                self.current_instruction = Some(InstructionId::new(first.region(), first.index() + index));
+                self.record_tile_read(source, 1)?;
+            }
         }
+        self.current_instruction = Some(first);
 
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
-            let input = lowering.shared_pointer(body, source.memref())?;
-            match store {
-                BulkStore::Copy(bytes) => {
-                    let width = ArrayAddressing::element_byte_width_for_data_type(source.r#type.data_type());
-                    let output =
-                        lowering.element_pointer(body, destination.buffer.memref(), destination.offset, width, 1)?;
-                    let size = lowering.integer(body, 32, bytes as u64)?;
-                    let segments = lowering.mlir_context.dense_i32_array_attribute(&[1, 1, 1, 0, 0])?;
-                    body.append_operation(nvvm::cp_async_bulk_global_shared_cta(
-                        &[output, input, size],
-                        &[],
-                        &[("operandSegmentSizes", segments.as_ref())],
-                        false,
-                        lowering.location,
-                    )?)?;
+            for &(source, destination, store) in transfers {
+                let input = lowering.shared_pointer(body, source.memref())?;
+                match store {
+                    BulkStore::Copy(bytes) => {
+                        let width = ArrayAddressing::element_byte_width_for_data_type(source.r#type.data_type());
+                        let output = lowering.element_pointer(
+                            body,
+                            destination.buffer.memref(),
+                            destination.offset,
+                            width,
+                            1,
+                        )?;
+                        let size = lowering.integer(body, 32, bytes as u64)?;
+                        let segments = lowering.mlir_context.dense_i32_array_attribute(&[1, 1, 1, 0, 0])?;
+                        body.append_operation(nvvm::cp_async_bulk_global_shared_cta(
+                            &[output, input, size],
+                            &[],
+                            &[("operandSegmentSizes", segments.as_ref())],
+                            false,
+                            lowering.location,
+                        )?)?;
+                    }
+                    BulkStore::Add(reduction) => {
+                        lowering.reduce_tile(body, reduction, destination, None, &[(input, 0)])?
+                    }
                 }
-                BulkStore::Add(reduction) => lowering.reduce_tile(body, reduction, destination, None, &[(input, 0)])?,
             }
 
             body.append_operation(nvvm::cp_async_bulk_commit_group(&[], &[], &[], false, lowering.location)?)?;
@@ -1118,7 +1228,8 @@ impl<'c, 't> Lowering<'c, 't> {
         let width = match reduction.window {
             TmaWindow::Whole => return emit(block, slabs[0].0, &[zero; 5][..destination.shape.len()]),
             TmaWindow::Rows([_, columns]) => columns.min(256),
-            TmaWindow::Swizzled(_) => 32,
+            TmaWindow::Swizzled(_) | TmaWindow::Interleaved(_) => 32,
+            TmaWindow::Gather(_) | TmaWindow::Image(_) => unreachable!("a load cannot reduce"),
         };
 
         // A masked tile may have an offset that aliases the next row. Check both extents before decoding it.
@@ -1214,7 +1325,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let slot = self.add_offset(block, shared, slab % 2 * Reduction::SLOT_BYTES)?;
             let floats = self.tmem_load_vector(block, row_base, column, columns)?;
             let words = self.tmem_pack_vector(block, floats, DataType::F32, columns)?;
-            self.wait_slots(block, 1, false)?;
+            self.wait_slots(block, Participants::FirstThread, 1, false)?;
             self.stage_slab(block, slot, offset, words, 0..columns)?;
             self.fence_async_shared(block)?;
             block.append_operation(gpu::barrier(None, self.location)?)?;
@@ -1234,22 +1345,31 @@ impl<'c, 't> Lowering<'c, 't> {
     /// Drains every transfer issued by [`reduce_product`](Self::reduce_product) before the block can release or reuse
     /// its shared storage. The global updates are complete when this function's block barrier finishes.
     pub(super) fn wait_reductions(&mut self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
-        self.wait_slots(block, 0, false)
+        self.wait_slots(block, Participants::FirstThread, 0, false)
     }
 
     /// Waits as in [`wait_stores`](Self::wait_stores) until at most `remaining` bulk groups are pending. Only the
-    /// issuing thread owns the bulk groups, so a block barrier publishes its wait to all threads that write the slots.
+    /// issuing thread owns the bulk groups, so a barrier publishes its wait to all threads that write the slots.
     fn wait_slots(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
+        issuer: Participants,
         remaining: usize,
         reads_only: bool,
     ) -> Result<(), Error> {
-        self.with_participants(block, Participants::FirstThread, |lowering, body| {
-            lowering.wait_stores(body, remaining, reads_only)
-        })?;
-        block.append_operation(gpu::barrier(None, self.location)?)?;
-        Ok(())
+        self.with_participants(block, issuer, |lowering, body| lowering.wait_stores(body, remaining, reads_only))?;
+        self.join_slots(block, issuer)
+    }
+
+    /// Joins the threads that share the slots of `issuer`. An ordinary transfer uses the whole block, or the store
+    /// warps of a [product stream](Plan::stream). A delayed store uses the second group of four warps, which can
+    /// progress independently of the first group.
+    fn join_slots(&mut self, block: &mut DetachedBlock<'c, 't>, issuer: Participants) -> Result<(), Error> {
+        match issuer {
+            Participants::FirstThread => self.join_threads(block),
+            Participants::Thread(128) => self.warp_barrier(block, 2, 128),
+            _ => unreachable!(),
+        }
     }
 
     /// Writes a completed product in tensor memory to a global window by streaming it through up to two shared slots.
@@ -1259,9 +1379,9 @@ impl<'c, 't> Lowering<'c, 't> {
     /// threads stage the next slab during the transfer. The slots alternate as in
     /// [`reduce_product`](Self::reduce_product), except that a slot is free again as soon as its transfer has read it.
     ///
-    /// The calling block supplies one thread per row, and every block of a cluster stores its own 128 rows. The global
-    /// writes are complete when this function's last barrier finishes, so later stores can reuse the slots and replace
-    /// the same elements.
+    /// The calling block supplies one thread per row. When two blocks cooperate, the block's rank within its pair
+    /// selects the 128 rows to store in the program's window. The global writes are complete when this function's
+    /// last barrier finishes, so later stores can reuse the slots and replace the same elements.
     ///
     /// # Parameters
     ///
@@ -1270,7 +1390,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///     slabs, or for one if the window has no second slab.
     ///   - `source`: Accumulator with `F32` elements.
     ///   - `destination`: Complete global window that receives the product.
-    ///   - `factors`: Values to multiply into each row before the conversion to the element type of the destination.
+    ///   - `operations`: Arithmetic to apply to each row before the conversion to the element type of the destination.
     pub(super) fn store_product(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1278,37 +1398,70 @@ impl<'c, 't> Lowering<'c, 't> {
         slots: KernelValue<'c, 't>,
         source: &Tmem<'c, 't>,
         destination: &Reference<'c, 't>,
-        factors: &[&Reference<'c, 't>],
+        operations: &[RowOperation<&Reference<'c, 't>>],
     ) -> Result<(), Error> {
         self.record_tmem_load(source)?;
 
-        let columns = slab.shape()[1];
         let (row, _, base) = self.tmem_row(block, destination, source)?;
-        let scales = self.row_scales(block, row, factors, columns)?;
+        let operations = self.row_operations(block, row, operations, slab.shape()[1])?;
+        self.store_slabs(block, slab, slots, base, destination, &operations, Participants::FirstThread)?;
+        self.barrier(block)
+    }
+
+    /// Stores the previous product while the first four warps compute the next one. Only threads 128 through 255
+    /// enter this path. The caller owns the handoff of the accumulator and reserves barrier 2 for these four warps.
+    /// Both [tensor memory](Self::tmem_lane) and [shared memory](Self::slab_offset) count rows modulo 128.
+    ///
+    /// The parameters are those of [`Self::store_product`] without row arithmetic. The destination must be complete.
+    pub(super) fn store_previous_product(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        slab: MatrixCopy,
+        slots: KernelValue<'c, 't>,
+        source: &Tmem<'c, 't>,
+        destination: &Reference<'c, 't>,
+    ) -> Result<(), Error> {
+        let base = self.tmem_row_base(block, source)?;
+        let issuer = Participants::Thread(128);
+        self.store_slabs(block, slab, slots, base, destination, &[], issuer)
+    }
+
+    /// Stages consecutive slabs from the calling warp's tensor memory rows at `base`. Each slab is visible to
+    /// `issuer` before it starts the transfer. On return, `issuer` has waited for every global write. The caller
+    /// joins the participating threads before releasing the accumulator or reusing the slots.
+    #[allow(clippy::too_many_arguments)]
+    fn store_slabs(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        slab: MatrixCopy,
+        slots: KernelValue<'c, 't>,
+        base: KernelValue<'c, 't>,
+        destination: &Reference<'c, 't>,
+        operations: &[RowOperation<[KernelValue<'c, 't>; 2]>],
+        issuer: Participants,
+    ) -> Result<(), Error> {
+        let columns = slab.shape()[1];
         let offset = self.slab_offset(block)?;
         let window = self.partition_matrix(block, destination, 0, slab)?;
         let slots = self.shared_address(block, slots)?;
         let slots = append(block, arith::trunci(slots, self.mlir_context.signless_integer_type(32), self.location)?)?;
 
         for (index, column) in (0..destination.shape[1]).step_by(columns).enumerate() {
-            let mut values = self.tmem_load_vector(block, base, column, columns)?;
-            for &[_, scale] in &scales {
-                values = append(block, arith::mulf(values, scale, self.location)?)?;
-            }
-
+            self.record_stream_load();
+            let values = self.tmem_load_vector(block, base, column, columns)?;
+            let values = self.transform_row(block, values, operations)?;
             let words = self.tmem_pack_vector(block, values, slab.data_type(), 32)?;
 
             let slot = self.add_offset(block, slots, index % 2 * slab.bytes())?;
             if index > 1 {
-                self.wait_slots(block, 1, true)?;
+                self.wait_slots(block, issuer, 1, true)?;
             }
 
             self.stage_slab(block, slot, offset, words, 0..32)?;
             self.fence_async_shared(block)?;
 
-            block.append_operation(gpu::barrier(None, self.location)?)?;
-
-            self.with_participants(block, Participants::FirstThread, |lowering, body| {
+            self.join_slots(block, issuer)?;
+            self.with_participants(block, issuer, |lowering, body| {
                 let [row, start] = lowering.matrix_origin(body, &window)?;
                 let column = lowering.index(body, column)?;
                 let start = append(body, arith::addi(start, column, lowering.location)?)?;
@@ -1331,11 +1484,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::Before)?;
-        self.with_participants(block, Participants::FirstThread, |lowering, body| {
-            lowering.wait_stores(body, 0, false)
-        })?;
-
-        self.barrier(block)
+        self.with_participants(block, issuer, |lowering, body| lowering.wait_stores(body, 0, false))
     }
 
     /// Adds this block's 64 rows of a collective product in tensor memory to a global window. The four reduction warps
@@ -1360,7 +1509,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `destination`: Global window with 128 rows and 128 or 256 columns that receives the sum of both blocks.
     ///   - `tensor`: Tensor memory address of the first column of the product.
-    ///   - `rank`: Rank of this block in the cluster, as a 32-bit integer.
+    ///   - `rank`: Rank of this block in its pair, as a 32-bit integer.
     ///   - `shared`: Shared byte address of the two slabs, which occupy [`Reduction::COLLECTIVE_SHARED_BYTES`].
     ///   - `issuer`: Predicate that is true only in the thread that issues and waits for the transfers.
     ///   - `steps`: Verified tensor reads, release and paired slab transfers in issue order.
@@ -1520,19 +1669,20 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Issues an explicit TMA copy of the full source parameter for [`issue_copy`](Self::issue_copy). The first thread
-    /// initializes the transaction barrier in the storage of `owner`. The issuing thread charges the barrier with the
-    /// size of the array and starts the transfer. Other pending copies are unaffected in a single block.
+    /// Transfers a full parameter through its descriptor, or a contiguous scale tile without one. Each block
+    /// initializes its own transaction barrier in the storage of `owner` and expects the full transfer size.
+    /// Only the first block of a pair issues the multicast. Both destinations receive the same bytes and
+    /// completion, so each synchronization record tracks the transfer against its local barrier.
     fn tma_copy(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         source: &Reference<'c, 't>,
         destination: &Reference<'c, 't>,
         owner: ValueId,
-        descriptor: KernelValue<'c, 't>,
+        descriptor: Option<KernelValue<'c, 't>>,
         thread: u32,
     ) -> Result<CopyToken<'c, 't>, Error> {
-        let bytes = ArrayAddressing::new(source.buffer.r#type.clone())?.storage_byte_len();
+        let bytes = ArrayAddressing::new(destination.buffer.r#type.clone())?.storage_byte_len();
         let barrier = self.shared_pointer(block, self.storage[&owner].memref())?;
         let destination_pointer = self.shared_pointer(block, destination.buffer.memref())?;
 
@@ -1557,14 +1707,30 @@ impl<'c, 't> Lowering<'c, 't> {
         )?;
 
         self.with_participants(block, Participants::Thread(thread), |lowering, body| {
-            let bytes = lowering.integer(body, 32, bytes as u64)?;
-            lowering.expect_transfer(body, barrier, bytes)?;
-            let zero = lowering.integer(body, 32, 0)?;
-            let coordinates = vec![zero; source.shape.len()];
+            let expected = lowering.integer(body, 32, bytes as u64)?;
+            lowering.expect_transfer(body, barrier, expected)?;
 
-            // A local copy uses the original TMA instruction. Even an explicit `cta_group::1` requires tensor memory
-            // support and fails instruction selection on Hopper and SM 12.x.
-            lowering.issue_tma(body, descriptor, &coordinates, destination_pointer, barrier, None)
+            let issue = |body: &mut DetachedBlock<'c, 't>| {
+                if let Some(descriptor) = descriptor {
+                    let zero = lowering.integer(body, 32, 0)?;
+                    let coordinates = vec![zero; source.shape.len()];
+                    let load = if lowering.pair_rank.is_some() { TmaLoad::Multicast } else { TmaLoad::Tile };
+                    lowering.issue_tma(body, descriptor, &coordinates, destination_pointer, barrier, load)
+                } else {
+                    lowering.bulk_copy(body, source, destination_pointer, barrier, bytes, true)
+                }
+            };
+
+            // Initialization includes a pair barrier. An early completion on the peer cannot finish its
+            // phase until its local arrival also adds the expected byte count.
+            if let Some(rank) = lowering.pair_rank {
+                let zero = lowering.index(body, 0)?;
+                let leader =
+                    append(body, arith::cmpi(rank, zero, IntegerComparisonPredicate::Equal, lowering.location)?)?;
+                lowering.when(body, leader, issue)
+            } else {
+                issue(body)
+            }
         })?;
 
         Ok(CopyToken::Tma { barrier, owner })
@@ -1578,7 +1744,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `starts`: First row and column of the window in the source matrix, in elements.
     ///   - `destination`: Shared pointer that receives the swizzled window.
-    ///   - `ctas`: Number of blocks in the cluster that receive the data.
+    ///   - `ctas`: Number of cooperating blocks that receive the data.
     pub(super) fn copy_matrix(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1588,9 +1754,16 @@ impl<'c, 't> Lowering<'c, 't> {
         barrier: KernelValue<'c, 't>,
         ctas: nvvm::CtaGroupKind,
     ) -> Result<(), Error> {
-        let coordinates = self.matrix_coordinates(block, matrix, starts)?;
-        let descriptor = self.tma_descriptors[&(matrix.input(), TmaWindow::Swizzled(matrix.shape()))];
-        self.issue_tma(block, descriptor, &coordinates, destination, barrier, Some(ctas))
+        let [first, row, group] = self.matrix_coordinates(block, matrix, starts)?;
+        let mut coordinates = vec![first, row, group];
+        if let TmaWindow::Interleaved(_) = matrix.window() {
+            // The two innermost dimensions are the columns of a group and eight rows. The window covers both in full.
+            let rows = self.integer(block, 32, 8)?;
+            coordinates = vec![first, first, group, append(block, arith::divui(row, rows, self.location)?)?];
+        }
+
+        let descriptor = self.tma_descriptors[&(matrix.input(), matrix.window())];
+        self.issue_tma(block, descriptor, &coordinates, destination, barrier, TmaLoad::Matrix(ctas))
     }
 
     /// Returns the tensor map coordinates of the window that starts at the given row and column, innermost dimension
@@ -1612,14 +1785,14 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Transfers one tensor map window after its issuer has charged the expected bytes to the barrier.
-    fn issue_tma(
+    pub(super) fn issue_tma(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         descriptor: KernelValue<'c, 't>,
         coordinates: &[KernelValue<'c, 't>],
         destination: KernelValue<'c, 't>,
         barrier: KernelValue<'c, 't>,
-        ctas: Option<nvvm::CtaGroupKind>,
+        load: TmaLoad,
     ) -> Result<(), Error> {
         let destination =
             append(block, llvm::addrspacecast(destination, self.mlir_context.llvm_pointer_type(7)?, self.location)?)?;
@@ -1628,12 +1801,37 @@ impl<'c, 't> Lowering<'c, 't> {
         operands.extend_from_slice(coordinates);
         operands.push(barrier);
 
-        let segments = self.mlir_context.dense_i32_array_attribute(&[1, 1, coordinates.len() as i32, 1, 0, 0, 0, 0])?;
+        let offsets = if matches!(load, TmaLoad::Image) {
+            let zero = self.integer(block, 16, 0)?;
+            operands.extend(std::iter::repeat_n(zero, coordinates.len() - 2));
+            coordinates.len() - 2
+        } else {
+            0
+        };
+        let multicast = matches!(load, TmaLoad::Multicast);
+        if multicast {
+            operands.push(self.pair_mask(block, 0b11)?);
+        }
+        let sizes = [1, 1, coordinates.len() as i32, 1, offsets as i32, i32::from(multicast), 0, 0];
+        let segments = self.mlir_context.dense_i32_array_attribute(&sizes)?;
 
         let mut attributes = vec![("operandSegmentSizes", segments.as_ref())];
-        if let Some(ctas) = ctas {
-            let group = self.mlir_context.nvvm_cta_group_kind_attribute(ctas)?;
-            attributes.push(("group", group.as_ref()));
+        match load {
+            TmaLoad::Image | TmaLoad::Gather => {
+                let mode = if matches!(load, TmaLoad::Image) {
+                    nvvm::TmaLoadMode::Im2col
+                } else {
+                    nvvm::TmaLoadMode::TileGather4
+                };
+                let mode = self.mlir_context.nvvm_tma_load_mode_attribute(mode)?;
+                attributes.push(("mode", mode.as_ref()));
+            }
+            TmaLoad::Matrix(ctas) => {
+                let group = self.mlir_context.nvvm_cta_group_kind_attribute(ctas)?;
+                attributes.push(("group", group.as_ref()));
+            }
+            // Even an explicit `cta_group::1` requires tensor memory support and fails on Hopper and SM 12.x.
+            TmaLoad::Tile | TmaLoad::Multicast => {}
         }
 
         block.append_operation(nvvm::cp_async_bulk_tensor_shared_cluster_global(
@@ -1647,9 +1845,9 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Waits for one TMA copy in `thread`, which issued it. Then a block barrier publishes its writes and `thread`
-    /// invalidates the transaction barrier. Other TMA copies stay pending. A second block barrier orders the
-    /// invalidation before the barrier storage can be reused.
+    /// Waits for one TMA copy in `thread`. A block barrier publishes its writes and `thread` invalidates the
+    /// local transaction barrier. Other TMA copies stay pending. Both blocks join after invalidation, before
+    /// the barrier storage can be reused.
     fn wait_tma(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1660,9 +1858,17 @@ impl<'c, 't> Lowering<'c, 't> {
         self.record_synchronization(None, thread, SynchronizationEvent::WaitBarrier { barrier: owner, generation: 0 })?;
         self.with_participants(block, Participants::Thread(thread), |lowering, body| {
             let phase = lowering.integer(body, 32, 0)?;
-            lowering.await_transfer(body, barrier, phase)
+            if lowering.pair_rank.is_some() {
+                // The peer's completion can come from another block. Acquire it at cluster scope.
+                lowering.wait_cluster_barrier(body, barrier, phase)
+            } else {
+                lowering.await_transfer(body, barrier, phase)
+            }
         })?;
-        self.barrier(block)?;
+
+        // Even a multicast completes against a separate barrier in each block. Only local threads use that
+        // barrier, so they can retire it before joining the other block.
+        self.block_barrier(block)?;
         self.record_synchronization(None, thread, SynchronizationEvent::InvalidateBarrier { barrier: owner })?;
         self.with_participants(block, Participants::Thread(thread), |lowering, body| {
             body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
@@ -1913,7 +2119,7 @@ pub(super) fn validate_copy<Extension: KernelExtension>(
         if !scratch || !operation.destination_transforms().is_empty() {
             return Err(copy_error("loop copies require a whole scratch allocation in the body"));
         }
-        return validate_loop_copy(kernel, id, operation, target, options);
+        return validate_loop_copy(kernel, id, operation, options);
     }
 
     // Static indexing can remove singleton axes without changing the physical transfer. A TMA descriptor
@@ -1944,6 +2150,9 @@ pub(super) fn validate_copy<Extension: KernelExtension>(
     };
 
     if options.tma() {
+        if !target.supports_bulk_copies() {
+            return Err(copy_error("a TMA copy requires PTX 8.0 or later"));
+        }
         validate_source_window(parameter, operation.source_transforms(), call.grid())?;
         Ok(())
     } else if inputs.len() > 2 {
@@ -1992,18 +2201,21 @@ pub(super) fn contiguous_tile_bytes(parameter: &KernelParameter) -> Option<usize
 ///
 /// The destination must be a write-only parameter with this write as its only use, and the write must cover a complete
 /// contiguous tile of at least 32 KiB. All other writes are absent from the result and keep their ordinary per-thread
-/// stores. The result is empty for a two-block cluster, where writes keep the predicate that restricts them to the
-/// first block.
+/// stores. When two blocks cooperate, writes keep the predicate that restricts them to the first block of each pair.
 pub(super) fn plan_bulk_stores<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     target: &Target,
+    launch: Launch,
 ) -> HashMap<InstructionId, BulkStore> {
     /// Smallest tile in bytes to write with a bulk store. Below 32 KiB the proxy fence and group wait offset the
     /// savings from replacing the per-thread stores.
     const MINIMUM_BYTES: usize = 32 * 1024;
 
     let mut stores = HashMap::new();
-    if target.blocks_per_cluster() != 1 || target.maximum_shared_memory_bytes() < MINIMUM_BYTES {
+    if !target.supports_bulk_copies()
+        || launch.blocks_per_program() != 1
+        || target.maximum_shared_memory_bytes() < MINIMUM_BYTES
+    {
         return stores;
     }
 
@@ -2048,7 +2260,8 @@ pub(super) fn plan_bulk_reduction<Extension: KernelExtension>(
     /// descriptor and wait for both single and queued calls.
     const MINIMUM_BYTES: usize = 8 * 1024;
 
-    if target.blocks_per_cluster() != 1
+    if !target.supports_bulk_copies()
+        || plan.launch.blocks_per_program() != 1
         || plan.channel_groups.is_some()
         || plan.tma_copies.len() >= descriptor_capacity(plan.buffer_types.len())
     {
@@ -2476,9 +2689,10 @@ fn source_axes(
 /// destination.
 ///
 /// A complete mapped input and an unchanged reference carry keep the clamped selection valid. Every issue and wait runs
-/// uniformly before the next iteration reuses the local scratch allocation. The copy must use copy groups in a single
-/// block, without native matrix instructions, nested regions or extensions in the body. After any static leading
-/// indices, a scalar `I64` index selects one complete `F32`, `F16` or `BF16` tile along the next axis.
+/// uniformly before the next iteration reuses the local scratch allocation. Each block copies into its own scratch
+/// and drains its groups before publishing to its partner. The body cannot contain native matrix instructions,
+/// nested regions or extensions. After any static leading indices, a scalar `I64` index selects one complete `F32`,
+/// `F16` or `BF16` tile along the next axis.
 ///
 /// # Errors
 ///
@@ -2488,7 +2702,6 @@ fn validate_loop_copy<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
     operation: &AsyncCopyOperation,
-    target: &Target,
     options: &Options,
 ) -> Result<(), Error> {
     let definition = kernel.definition();
@@ -2496,12 +2709,11 @@ fn validate_loop_copy<Extension: KernelExtension>(
     let region = body.region(id.region())?;
     if options.tma()
         || options.mma().is_some()
-        || target.blocks_per_cluster() != 1
         || region.instructions().iter().any(|instruction| {
             !instruction.regions().is_empty() || matches!(instruction.operation(), KernelOperation::Extension(_))
         })
     {
-        return Err(copy_error("loop copies require one CTA per cluster and a flat body without TMA or native MMA"));
+        return Err(copy_error("loop copies require a flat body without TMA or native MMA"));
     }
 
     // Atom numbers in this region can coincide with unrelated entry parameters. Resolve the actual binding,
@@ -2597,16 +2809,26 @@ mod tests {
         TileStream, WAIT_OPERATION_NAME, WaitOperation,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{BlockArgumentRef, Context, Module, Operation, Type, Value};
+    use ryft_mlir::{BlockArgumentRef, Context, Module, Operation, Region, Type, Value};
+
+    #[cfg(feature = "xla")]
+    use ryft_xla::KernelCompilerBinding;
 
     use crate::kernels::gpu::authoring::tmem_matmul;
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, integer_constant, lower_module, lowering, producer, rejection, render_module, tma_definition,
+        assert_serializes, evaluate, integer_constant, is_shared, lower_module, lowering, producer, rejection,
+        render_module, tma_definition,
     };
     use crate::kernels::gpu::lowering::{SharedMemory, module};
+    use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
     use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, DEFAULT_SHARED_MEMORY_BYTES, ExplicitKernel, GpuOperation};
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel_outputs};
+    #[cfg(feature = "xla")]
+    use crate::xla::MosaicGpuCustomCallAdapter;
 
     use super::*;
 
@@ -2630,6 +2852,7 @@ mod tests {
         module::build(
             mlir_context,
             &Target::new(9, 0)?,
+            Launch::new(32)?,
             "copy",
             &[(0, r#type.clone())],
             &SharedMemory::new(buffers, DEFAULT_SHARED_MEMORY_BYTES)?,
@@ -2672,6 +2895,68 @@ mod tests {
         )
     }
 
+    /// Sums a runtime range of tiles with a three-stage ring in each block of a pair.
+    fn runtime_start_definition() -> (KernelDefinition<GpuOperation>, Options) {
+        /// A late start reaches the limit before the trip budget. An earlier start can exhaust the budget first.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn sum(
+            #[input(data_type = F32, rank = 1)] source: &Array,
+            #[input(data_type = U32, rank = 0)] start: &Array,
+            #[output(data_type = F32, shape = [128])] output: &mut Array,
+            #[output(data_type = U32, shape = [])] count: &mut Array,
+        ) {
+            let tiles = source.tiles([128]).pad(0.0);
+            let mut index = start.load();
+            let mut total = zeros::<f32>([128]);
+            #[bound(7)]
+            while index < 10u32 {
+                total += tiles.load([index]);
+                index += 1u32;
+            }
+            output.store(total);
+            count.store(index);
+        }
+
+        let definition =
+            sum::definition(&ArrayType::new_static(DataType::F32, [10 * 128]), &ArrayType::scalar(DataType::U32))
+                .unwrap();
+        let kernel = definition.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let load = work.entry().only_loop().unwrap().body().load(0).unwrap();
+        let copies = Schedule::ordinary(&work).with_copies(|copies| copies.stage(&load, 3, None)).unwrap();
+        let launch = Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch).with_loop_schedule(copies);
+        (definition, options)
+    }
+
+    /// Writes each of two tiles to multiple outputs, using both adjacent and separated bulk stores.
+    fn bulk_store_pair_definition() -> KernelDefinition<GpuOperation> {
+        /// The first three stores can use the asynchronous proxy. Two writes to the same output require ordinary
+        /// stores and separate the third transfer from the fourth one.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+        fn distribute(
+            #[input(data_type = F32, rank = 1)] left: &Array,
+            #[input(data_type = F32, rank = 1)] right: &Array,
+            #[output(data_type = F32, shape = [8192])] first: &mut Array,
+            #[output(data_type = F32, shape = [8192])] second: &mut Array,
+            #[output(data_type = F32, shape = [8192])] third: &mut Array,
+            #[output(data_type = F32, shape = [8192])] fourth: &mut Array,
+            #[output(data_type = F32, shape = [8192])] repeated: &mut Array,
+        ) {
+            let x = left.load();
+            let y = right.load();
+            first.store(x);
+            second.store(y);
+            third.store(x);
+            repeated.store(y);
+            fourth.store(y);
+            repeated.store(x);
+        }
+
+        let tile = ArrayType::new_static(DataType::F32, [8192]);
+        distribute::definition(&tile, &tile).unwrap()
+    }
+
     /// Copies a selected parameter into a local scratch array and waits for completion.
     fn copy_definition(source: KernelParameter, destination: ArrayType, copy: AsyncCopyOperation) -> KernelDefinition {
         let call = KernelCallOperation::new(Grid::empty(), vec![source]).unwrap();
@@ -2709,6 +2994,29 @@ mod tests {
             context.wait(&token)
         })
         .unwrap()
+    }
+
+    /// Checks the transferred bytes and full completion of each group in a kernel that writes 32 KiB tiles.
+    fn bulk_store_events(module: &Module<'_, '_>) -> Vec<&'static str> {
+        let mut sequence = Vec::new();
+        for operation in operations(module) {
+            match operation.name().as_str().unwrap() {
+                "gpu.barrier" => sequence.push("barrier"),
+                "nvvm.fence.proxy" => sequence.push("fence"),
+                "nvvm.cp.async.bulk.global.shared.cta" => {
+                    assert_eq!(integer_constant(operation.operand_value(2).unwrap()), 32 * 1024);
+                    sequence.push("store");
+                }
+                "nvvm.cp.async.bulk.commit.group" => sequence.push("commit"),
+                "nvvm.cp.async.bulk.wait_group" => {
+                    assert_eq!(operation.integer_attribute("group").unwrap().signless_value(), 0);
+                    assert!(!operation.has_attribute("read"));
+                    sequence.push("wait");
+                }
+                _ => {}
+            }
+        }
+        sequence
     }
 
     #[test]
@@ -2767,16 +3075,35 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_issue_copy_full_rows() {
+        let context = Context::new();
+        for (columns, start, width) in [(64, 0, 4), (65, 0, 1), (68, 1, 1)] {
+            // A multiple of four elements per selection alone proves neither the stride nor the origin.
+            let source = ArrayType::new_static(DataType::F32, [8, columns]);
+            let source = KernelParameter::whole_array(source, KernelParameterAccess::ReadOnly).unwrap();
+            let destination = ArrayType::new_static(DataType::F32, [8, 64]);
+            let axes = vec![ArraySliceAxis::new(0, 8, 1), ArraySliceAxis::new(start, 64, 1)];
+            let copy = AsyncCopyOperation::new().with_source_transforms(vec![ArrayReferenceTransform::Slice { axes }]);
+            let definition = copy_definition(source, destination, copy);
+            let module = lower_module(&context, &definition);
+            let [copy] = named_operations(&module, "nvgpu.device_async_copy");
+            assert_eq!(copy.integer_attribute(nvgpu::DST_ELEMENTS_ATTRIBUTE).unwrap().signless_value(), width);
+            assert_serializes(&module);
+        }
+    }
+
+    #[test]
     fn test_lowering_issue_copy_warp_specialized_pipeline() {
         let context = Context::new();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(96).unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let launch = Launch::new(96).unwrap();
         for (columns, tma) in [(65, false), (64, true)] {
             let input = ArrayType::new_static(DataType::BF16, [1, columns]);
             let output = ArrayType::new_static(DataType::F32, [1, columns]);
             let input = KernelParameter::whole_array(input, KernelParameterAccess::ReadOnly).unwrap();
             let output = KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap();
             let call = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
-            let (definition, choice) = ExplicitKernel::trace(call, &target, |kernel, references, _| {
+            let (definition, choice) = ExplicitKernel::trace(call, launch, |kernel, references, _| {
                 kernel.warp_specialized_pipeline(
                     [TileStream::chunks(&references[0], 0, 1)],
                     1,
@@ -2788,7 +3115,8 @@ mod tests {
             .unwrap();
             let kernel = definition.verify().unwrap();
             let options = Options::default().with_loop_schedule(choice).with_tma(tma);
-            let (module, _, _, _) = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            let (module, .., resolved) = module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+            assert_eq!(resolved, launch);
 
             // Thread 64 issues a whole TMA transfer or the scalar tail left over after 32 aligned pairs.
             let issuer = if tma {
@@ -2914,7 +3242,7 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
-        let (lowered, _, _, bytes) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+        let (lowered, _, _, bytes, _) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         let bulk = KernelSetting::Applied("cp.async.bulk".into());
         assert_eq!(report.settings().values().filter(|setting| **setting == bulk).count(), 2);
@@ -2951,7 +3279,7 @@ mod tests {
         assert_eq!(integer_constant(rotation.operand_value(1).unwrap()), 3);
         let relative = producer(rotation.operand_value(0).unwrap());
         assert_eq!(relative.name().as_str(), Ok("arith.subi"));
-        assert_eq!(integer_constant(relative.operand_value(1).unwrap()), 1);
+        assert_eq!(evaluate(relative.operand_value(1).unwrap(), vec![]), 1);
         assert_serializes(&lowered);
 
         // The same ring still fits without barriers when the budget is one byte short.
@@ -2963,10 +3291,153 @@ mod tests {
             Compiler.code_generation_key(&target, &options, &report).unwrap(),
         );
 
-        let (fallback, _, _, _) = module(&mlir_context, &kernel, &target, &options, &smaller).unwrap();
+        let (fallback, ..) = module(&mlir_context, &kernel, &target, &options, &smaller).unwrap();
         let [_, _, _] = named_operations(&fallback, "nvvm.cp.async.commit.group");
         let [] = named_operations(&fallback, "nvvm.mbarrier.init");
         assert_serializes(&fallback);
+
+        // An older toolchain uses the same copy groups even with room for transaction barriers.
+        let older = target.with_ptx_version(7, 8);
+        let (fallback, ..) = module(&mlir_context, &kernel, &older, &options, &schedule).unwrap();
+        let [_, _, _] = named_operations(&fallback, "nvvm.cp.async.commit.group");
+        let [] = named_operations(&fallback, "nvvm.mbarrier.init");
+    }
+
+    #[test]
+    fn test_lowering_issue_pipeline_cluster_store() {
+        #[kernel(crate = "ryft_kernels")]
+        fn copy(
+            #[input(data_type = F32, rank = 1)] source: &Array,
+            #[output(data_type = F32, shape = [128])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([128]).pad(0.0);
+            output.store(zeros::<f32>([128]));
+            for index in 0..5 {
+                output.store(tiles.load([index]));
+            }
+        }
+
+        let definition = copy::definition(&ArrayType::new_static(DataType::F32, [5 * 128])).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let launch = Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let (lowered, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+
+        // A write through a reference keeps the cluster barrier inside the loop.
+        let [_] = named_operations(&lowered, "nvvm.mbarrier.try_wait.parity");
+        assert!(operations(&lowered).into_iter().any(|operation| {
+            operation.name().as_str() == Ok("nvvm.cluster.wait")
+                && operation.parent_operation().unwrap().unwrap().name().as_str() == Ok("scf.for")
+        }));
+        assert_serializes(&lowered);
+    }
+
+    #[test]
+    fn test_lowering_issue_pipeline_runtime_start() {
+        let (definition, options) = runtime_start_definition();
+        let kernel = definition.verify().unwrap();
+        let launch = options.launch().unwrap();
+        let schedule = KernelSchedule::default();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let (lowered, _, _, bytes, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let [_, _, _] = named_operations(&lowered, "nvvm.cp.async.bulk.shared.cluster.global");
+        let [wait] = named_operations(&lowered, "nvvm.mbarrier.try_wait.parity");
+        let phase = wait.operand_value(1).unwrap();
+        let loop_operation = operations(&lowered)
+            .into_iter()
+            .find(|operation| {
+                operation.name().as_str() == Ok("scf.for")
+                    && operation.operand_value(0).unwrap().r#type().unwrap()
+                        == context.signless_integer_type(64).as_ref()
+            })
+            .unwrap();
+        let start = loop_operation.operand_value(0).unwrap();
+        let end = loop_operation.operand_value(1).unwrap();
+        let body = loop_operation.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+
+        // The counter starts from an immutable parameter. No thread needs to publish a shared snapshot.
+        let read = producer(producer(start).operand_value(0).unwrap());
+        let load = operations(&lowered)
+            .into_iter()
+            .find(|operation| {
+                operation.name().as_str() == Ok("memref.load") && operation.parent_operation().unwrap() == Some(read)
+            })
+            .unwrap();
+        assert!(!is_shared(load.operand_value(0).unwrap()));
+
+        // A private ring needs no cluster join until both blocks have retired their transaction barriers.
+        let events = operations(&lowered)
+            .into_iter()
+            .skip_while(|operation| operation.name().as_str() != Ok("nvvm.mbarrier.init"))
+            .filter_map(|operation| match operation.name().as_str().unwrap() {
+                "gpu.barrier" => Some("block"),
+                "nvvm.cluster.wait" => Some("cluster"),
+                "nvvm.mbarrier.inval" => Some("invalidate"),
+                _ => None,
+            })
+            .take(9)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            ["block", "block", "block", "block", "invalidate", "invalidate", "invalidate", "block", "cluster"]
+        );
+
+        // The final output store already joins both blocks.
+        let joins = operations(&lowered)
+            .into_iter()
+            .rev()
+            .take_while(|operation| operation.name().as_str() != Ok("memref.store"))
+            .filter(|operation| operation.name().as_str() == Ok("nvvm.cluster.wait"));
+        assert_eq!(joins.count(), 1);
+
+        let counter = body.argument(0).unwrap().as_ref();
+        for (first, last) in [(1, 8), (5, 10), (10, 10), (11, 11), (u32::MAX as usize, u32::MAX as usize)] {
+            assert_eq!(evaluate(end, vec![(start, first)]), last);
+            for step in first..last {
+                assert_eq!(evaluate(phase, vec![(start, first), (counter, step)]), (step - first) / 3 % 2);
+            }
+        }
+        assert_serializes(&lowered);
+
+        // Losing one barrier must never put pending ordinary copy groups across a cluster publication.
+        let smaller = schedule.with_maximum_scratch_bytes(bytes - 1);
+        assert!(module(&context, &kernel, &target, &options, &smaller).is_err());
+        let options = Options::default().with_launch(launch);
+        let smaller = smaller.with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let (fallback, ..) = module(&context, &kernel, &target, &options, &smaller).unwrap();
+        let [] = named_operations(&fallback, "nvvm.cp.async.commit.group");
+        let [] = named_operations(&fallback, "nvvm.mbarrier.init");
+        assert_serializes(&fallback);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_issue_pipeline_runtime_start_gpu() {
+        let session = gpu_session();
+        let (definition, options) = runtime_start_definition();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(10, 0).unwrap(),
+            options,
+            KernelSchedule::new(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+
+        // The first run wraps the ring twice. A single remaining tile and empty ranges do not fill the ring.
+        let source = Array::vector((1..=10 * 128).map(|i| i as f32).collect()).unwrap();
+        for first in [1u32, 5, 9, 10, 11, u32::MAX] {
+            let inputs = [source.clone(), Array::scalar(first).unwrap()];
+            let expected = definition.interpret(inputs.to_vec(), 1).unwrap();
+            let actual = run_gpu_kernel_outputs(&session, &definition, binding.clone(), &inputs);
+            assert_eq!(actual, [expected[0].logical_bytes(), expected[1].logical_bytes()], "start = {first}");
+        }
     }
 
     #[test]
@@ -3006,14 +3477,14 @@ mod tests {
             let kernel = definition.verify().unwrap();
 
             // Each scale tile is a single aligned interval even though its rows are narrower than 16 bytes.
-            let (bulk, _, _, bytes) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let (bulk, _, _, bytes, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
             let copies = named_operations::<12>(&bulk, "nvvm.cp.async.bulk.shared.cluster.global");
             let sizes = copies.map(|copy| integer_constant(copy.operand_value(3).unwrap()));
             assert_eq!(sizes.as_slice(), tiles.map(|(_, [rows, columns])| (rows * columns) as i64).repeat(3));
             assert_serializes(&bulk);
 
             let schedule = schedule.with_maximum_scratch_bytes(bytes - 1);
-            let (ordinary, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let (ordinary, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
 
             // A one-byte row has no ordinary transfer. Dropping the scale rings leaves room for the remaining
             // bulk transfers and their barriers.
@@ -3056,26 +3527,11 @@ mod tests {
         let rows = copy.batched(2, &[Some(0), Some(0)], 10).unwrap();
         let columns = copy.batched(2, &[Some(0), Some(1)], 10).unwrap();
         let full = lower_module(&context, &rows);
-        let mut sequence = Vec::new();
-        for operation in operations(&full) {
-            match operation.name().as_str().unwrap() {
-                "gpu.barrier" => sequence.push("barrier"),
-                "nvvm.fence.proxy" => sequence.push("fence"),
-                "nvvm.cp.async.bulk.global.shared.cta" => {
-                    assert_eq!(integer_constant(operation.operand_value(2).unwrap()), 32 * 1024);
-                    sequence.push("store");
-                }
-                "nvvm.cp.async.bulk.commit.group" => sequence.push("commit"),
-                "nvvm.cp.async.bulk.wait_group" => {
-                    assert_eq!(operation.integer_attribute("group").unwrap().signless_value(), 0);
-                    assert!(!operation.has_attribute("read"));
-                    sequence.push("wait");
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(sequence, ["barrier", "fence", "barrier", "store", "commit", "wait", "barrier"]);
+        assert_eq!(bulk_store_events(&full), ["barrier", "fence", "barrier", "store", "commit", "wait", "barrier"]);
         assert_serializes(&full);
+
+        let older = Target::new(9, 0).unwrap().with_ptx_version(7, 8);
+        assert!(plan_bulk_stores(&rows.verify().unwrap(), &older, Launch::new(32).unwrap()).is_empty());
 
         let strided = lower_module(&context, &columns);
         let [] = named_operations(&strided, "nvvm.cp.async.bulk.global.shared.cta");
@@ -3085,6 +3541,53 @@ mod tests {
         // An ordinary store through a subview must stay ordered with the following whole-window store.
         let mixed = copy::definition::<1>(&input).unwrap();
         let [] = named_operations(&lower_module(&context, &mixed), "nvvm.cp.async.bulk.global.shared.cta");
+    }
+
+    #[test]
+    fn test_lowering_bulk_store_pair() {
+        let context = Context::new();
+        let definition = bulk_store_pair_definition();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(64 * 1024).unwrap();
+        let module = Compiler.module(&context, &kernel, &target, &Options::default(), &KernelSchedule::new()).unwrap();
+
+        // The first issuer drains both writes before any thread can reuse either source.
+        let stores = named_operations::<4>(&module, "nvvm.cp.async.bulk.global.shared.cta");
+        assert_eq!(stores[0].parent_operation().unwrap(), stores[1].parent_operation().unwrap());
+        assert_ne!(stores[0].operand_value(0).unwrap(), stores[1].operand_value(0).unwrap());
+        assert_ne!(stores[0].operand_value(1).unwrap(), stores[1].operand_value(1).unwrap());
+
+        let pair = ["fence", "barrier", "store", "store", "commit", "wait", "barrier"];
+        let single = ["fence", "barrier", "store", "commit", "wait", "barrier"];
+        let expected = [&["barrier", "barrier"][..], &pair, &single, &["barrier"], &single, &["barrier"]].concat();
+        assert_eq!(bulk_store_events(&module), expected);
+        assert_serializes(&module);
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    #[ignore = "requires a GPU with compute capability 10.0 and PJRT_PLUGIN_CUDA_13_LIB"]
+    fn test_lowering_bulk_store_pair_gpu() {
+        let session = gpu_session();
+        let definition = bulk_store_pair_definition();
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(64 * 1024).unwrap(),
+            Options::default(),
+            KernelSchedule::new(),
+            MosaicGpuCustomCallAdapter,
+            1,
+        )
+        .unwrap();
+
+        let inputs = [0, 8192].map(|start| Array::vector((start..start + 8192).map(|i| i as f32).collect()).unwrap());
+        let outputs = run_gpu_kernel_outputs(&session, &definition, binding, &inputs);
+        assert_eq!(outputs.len(), 5);
+        for (output, source) in outputs.iter().zip([0, 1, 0, 1, 0]) {
+            let expected = inputs[source].logical_bytes();
+            assert_eq!(output.len(), expected.len());
+            assert_eq!(output.iter().zip(expected).position(|(&a, b)| a != b), None);
+        }
     }
 
     #[test]
@@ -3112,7 +3615,8 @@ mod tests {
 
         let context = Context::new();
         let array = ArrayType::new_static(DataType::U32, [16, 128]);
-        let single = lower_module(&context, &sum::definition::<u32, 1>(&array, &array).unwrap());
+        let definition = sum::definition::<u32, 1>(&array, &array).unwrap();
+        let single = lower_module(&context, &definition);
         let [launch] = named_operations(&single, "gpu.launch");
         assert_eq!(integer_constant(launch.operand_value(7).unwrap()), 8 * 1024);
         let [storage] = named_operations(&single, "memref.global");
@@ -3125,6 +3629,11 @@ mod tests {
         assert_eq!(integer_constant(reduction.operand_value(5).unwrap()), 0);
         let [] = named_operations(&single, "llvm.atomicrmw");
         assert_serializes(&single);
+
+        let older = Target::new(9, 0).unwrap().with_ptx_version(7, 8);
+        let kernel = definition.verify().unwrap();
+        let plan = Plan::new(&kernel, &older, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert!(plan.bulk_stores.is_empty());
 
         // The update inside the loop also disqualifies the one in the entry region.
         let repeated = lower_module(&context, &sum::definition::<u32, 3>(&array, &array).unwrap());
@@ -3182,26 +3691,22 @@ mod tests {
             copy.store(element.load());
         }
 
-        for blocks in [1, 2] {
-            let left = ArrayType::new_static(DataType::BF16, [128 * blocks, 64]);
+        for blocks in [1, 2, 4] {
+            let height = if blocks == 1 { 128 } else { 256 };
+            let left = ArrayType::new_static(DataType::BF16, [height, 64]);
             let right = ArrayType::new_static(DataType::BF16, [64, 512]);
-            let rows = ArrayType::new_static(DataType::F32, [128 * blocks, 1]);
+            let rows = ArrayType::new_static(DataType::F32, [height, 1]);
             let definition = match blocks {
                 1 => scaled::definition::<128>(&left, &right, &rows),
                 _ => scaled::definition::<256>(&left, &right, &rows),
             }
             .unwrap();
-            let target = Target::new(10, 0)
-                .unwrap()
-                .with_threads_per_block(128)
-                .unwrap()
-                .with_blocks_per_cluster(blocks as u32)
-                .unwrap()
-                .with_maximum_shared_memory_bytes(227 * 1024)
-                .unwrap();
+            let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
             let context = Context::new();
             let kernel = definition.verify().unwrap();
-            let options = Options::default().with_tma(true);
+            let options = Options::default()
+                .with_launch(Launch::new(128).unwrap().with_blocks_per_cluster(blocks).unwrap())
+                .with_tma(true);
             let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
 
             // The third and fourth slab wait until the transfer two slabs earlier has read their slot. The last wait
@@ -3259,17 +3764,47 @@ mod tests {
             });
             assert_eq!(slots, [0, 128 * 128, 0, 128 * 128]);
             assert_eq!(columns, [0, 64, 128, 192]);
+
+            if blocks == 2 {
+                // Deallocation already joins both blocks. The end of the program needs no second exchange.
+                let waits = operations(&module)
+                    .into_iter()
+                    .skip_while(|operation| operation.name().as_str() != Ok("nvvm.tcgen05.dealloc"))
+                    .take_while(|operation| operation.name().as_str() != Ok("nvvm.tcgen05.relinquish_alloc_permit"))
+                    .filter(|operation| operation.name().as_str() == Ok("nvvm.cluster.wait"));
+                assert_eq!(waits.count(), 1);
+            }
+
+            if blocks == 4 {
+                // Both pairs share a cluster. Each pair stores a different column window, starting its rows at
+                // 0 and 128 again even for physical blocks 2 and 3.
+                let [launch] = named_operations(&module, "gpu.launch");
+                assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 4);
+                let cast = producer(stores[0].operand_value(3).unwrap());
+                let row = producer(cast.operand_value(0).unwrap());
+                assert_eq!(row.name().as_str(), Ok("arith.divui"));
+                assert_eq!(integer_constant(row.operand_value(1).unwrap()), 512);
+                let window = producer(row.operand_value(0).unwrap());
+                let offset = producer(window.operand_value(1).unwrap());
+                assert_eq!(offset.name().as_str(), Ok("arith.muli"));
+                assert_eq!(integer_constant(offset.operand_value(1).unwrap()), 128 * 512);
+                let rank = producer(offset.operand_value(0).unwrap());
+                assert_eq!(rank.name().as_str(), Ok("arith.remui"));
+                assert_eq!(rank.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(), 0);
+                assert_eq!(integer_constant(rank.operand_value(1).unwrap()), 2);
+            }
+
             assert_serializes(&module);
 
-            // A block that runs several programs keeps its allocation. Only the barriers of the store, of the loop over
-            // programs and of the final release then follow the last transfer. A cluster keeps the barriers at the end
-            // of the program if other work follows the store.
+            // A persistent worker keeps its allocation until the final release. A single block synchronizes on
+            // the store and the loop back edge. A pair uses the store's exchange for both, unless more work follows.
             let barriers = |module: &Module<'_, '_>| {
                 let mut events = Vec::new();
                 for operation in operations(module) {
                     match operation.name().as_str().unwrap() {
                         "nvvm.cp.async.bulk.wait_group" => events.clear(),
                         "gpu.barrier" => events.push("barrier"),
+                        "nvvm.mapa" => events.push("map peer"),
                         "nvvm.cluster.wait" => events.push("cluster wait"),
                         "memref.store" => events.push("write"),
                         "nvvm.tcgen05.dealloc" => break,
@@ -3278,10 +3813,14 @@ mod tests {
                 }
                 events
             };
-            let pair = if blocks == 2 { &["barrier", "cluster wait"][..] } else { &["barrier"] };
+            let pair: &[_] = match blocks {
+                1 => &["barrier"],
+                2 => &["barrier", "cluster wait"],
+                _ => &["barrier", "map peer", "barrier"],
+            };
             let schedule = KernelSchedule::new().with_persistent_workers(NonZeroUsize::MIN);
             let repeated = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
-            assert_eq!(barriers(&repeated), pair.repeat(3));
+            assert_eq!(barriers(&repeated), pair.repeat(if blocks == 1 { 3 } else { 2 }));
             assert_serializes(&repeated);
 
             if blocks == 2 {
@@ -3289,7 +3828,7 @@ mod tests {
                 let definition = followed::definition(&left, &right, &rows, &element).unwrap();
                 let kernel = definition.verify().unwrap();
                 let repeated = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
-                assert_eq!(barriers(&repeated), [pair, &["write"], pair, &["write"], &pair.repeat(3)].concat());
+                assert_eq!(barriers(&repeated), [pair, &["write"], pair, &["write"], &pair.repeat(2)].concat());
                 assert_serializes(&repeated);
             }
         }
@@ -3408,7 +3947,7 @@ mod tests {
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
         let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(3).unwrap());
-        let (module, _, _, _) =
+        let (module, ..) =
             module(&mlir_context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &schedule).unwrap();
 
         let mut waits = Vec::new();
@@ -3473,6 +4012,45 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_wait_tma_multicast() {
+        let definition = tma_definition(1);
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_tma(true).with_launch(launch);
+        let target = Target::new(10, 0).unwrap();
+        let (module, ..) = module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+
+        // Each block charges and waits on its own local barrier. The multicast covers both destinations once.
+        let [copy] = named_operations(&module, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
+        let [charge] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
+        let [wait] = named_operations(&module, "llvm.call_intrinsic");
+        assert_eq!(
+            wait.string_attribute("intrin").unwrap().string().as_str(),
+            Ok("llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta"),
+        );
+        assert_eq!(copy.attribute("group").unwrap(), None);
+        assert_eq!(integer_constant(copy.operand_value(4).unwrap()), 0b11);
+        assert_eq!(copy.operand_value(3).unwrap(), charge.operand_value(0).unwrap());
+        assert_eq!(copy.operand_value(3).unwrap(), wait.operand_value(0).unwrap());
+
+        // Each block retires its own barrier before the pair joins to reuse storage.
+        let events = operations(&module)
+            .into_iter()
+            .skip_while(|operation| *operation != wait)
+            .filter_map(|operation| match operation.name().as_str().unwrap() {
+                "gpu.barrier" => Some("block"),
+                "nvvm.mbarrier.inval" => Some("invalidate"),
+                "nvvm.cluster.wait" => Some("cluster"),
+                _ => None,
+            })
+            .take(4)
+            .collect::<Vec<_>>();
+        assert_eq!(events, ["block", "invalidate", "block", "cluster"]);
+        assert_serializes(&module);
+    }
+
+    #[test]
     fn test_lowering_wait_tma_out_of_order() {
         /// Consume the second tile while the first copy still owns its destination.
         #[kernel(crate = "ryft_kernels")]
@@ -3496,7 +4074,7 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let mlir_context = Context::new();
         let options = Options::default().with_tma(true);
-        let (module, _, _, bytes) =
+        let (module, _, _, bytes, _) =
             module(&mlir_context, &kernel, &Target::new(9, 0).unwrap(), &options, &KernelSchedule::default()).unwrap();
 
         // The tiles start 128 bytes apart. The two barriers, two snapshots and sum
@@ -3556,6 +4134,23 @@ mod tests {
             result.map_err(Error::into_cause),
             Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
                 if reason == "the TMA source must be a full read-only global reference parameter",
+        ));
+    }
+
+    #[test]
+    fn test_validate_copy_ptx_version() {
+        let definition = tma_definition(1);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::new();
+
+        Plan::new(&kernel, &target.clone().with_ptx_version(8, 0), &options, &schedule).unwrap();
+        let older = target.with_ptx_version(7, 8);
+        assert!(matches!(
+            Plan::new(&kernel, &older, &options, &schedule).map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
+                if reason == "a TMA copy requires PTX 8.0 or later",
         ));
     }
 
@@ -3636,7 +4231,7 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default().with_tma(true);
         let schedule = KernelSchedule::default();
-        let (lowered, _, _, _) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
+        let (lowered, ..) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
         let [copy] = named_operations(&lowered, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
         assert_eq!(copy.operand_count(), 5);
         assert_serializes(&lowered);
@@ -3679,7 +4274,7 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::new();
-        let (lowered, _, _, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let (lowered, ..) = module(&context, &kernel, &target, &options, &schedule).unwrap();
 
         // Follow the issued source address back to its row. The zero used to check synchronization must never replace
         // the signed runtime index in the address calculation.
@@ -4005,7 +4600,8 @@ mod tests {
             })
             .unwrap()
         };
-        let validate = |definition: &KernelDefinition, target: &Target, options: &Options| {
+        let target = Target::new(12, 1).unwrap();
+        let validate = |definition: &KernelDefinition, options: &Options| {
             let kernel = definition.verify().unwrap();
             let (id, copy) = definition
                 .body()
@@ -4016,21 +4612,21 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            validate_copy(&kernel, id, copy, target, options)
+            validate_copy(&kernel, id, copy, &target, options)
         };
 
-        let target = Target::new(12, 1).unwrap();
-        let options = Options::default();
+        let launch = Launch::new(32).unwrap();
+        let options = Options::default().with_launch(launch);
         let source = KernelParameterAccess::ReadOnly;
         let complete = definition(0, source, 16);
-        validate(&complete, &target, &options).unwrap();
+        validate(&complete, &options).unwrap();
         assert!(matches!(
-            validate(&definition(1, source, 16), &target, &options),
+            validate(&definition(1, source, 16), &options),
             Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
                 if reason == "loop copies need a leading dynamic `I64` index and full `F32`, `F16`, or `BF16` tiles",
         ));
         assert!(matches!(
-            validate(&definition(0, KernelParameterAccess::ReadWrite, 16), &target, &options),
+            validate(&definition(0, KernelParameterAccess::ReadWrite, 16), &options),
             Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
                 if reason == "loop copies require one direct loop body with a read-only global source",
         ));
@@ -4039,7 +4635,7 @@ mod tests {
         let aligned = definition(0, source, 8);
         let kernel = aligned.verify().unwrap();
         let mlir_context = Context::new();
-        let (lowered, _, _, _) = module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+        let (lowered, ..) = module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
         assert_serializes(&lowered);
 
         let excessive = definition(0, source, 32);
@@ -4063,16 +4659,20 @@ mod tests {
                 if reason == "scratch alignment above 16 bytes is not supported",
         ));
 
-        for result in [
-            validate(&complete, &target, &options.clone().with_tma(true)),
-            validate(&complete, &target.with_blocks_per_cluster(2).unwrap(), &options),
-        ] {
-            assert!(matches!(
-                result,
-                Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
-                    if reason == "loop copies require one CTA per cluster and a flat body without TMA or native MMA",
-            ));
-        }
+        assert!(matches!(
+            validate(&complete, &options.clone().with_tma(true)),
+            Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
+                if reason == "loop copies require a flat body without TMA or native MMA",
+        ));
+
+        let kernel = complete.verify().unwrap();
+        let options = options.with_launch(launch.with_blocks_per_cluster(4).unwrap());
+        let (lowered, ..) = module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
+        let [copy] = named_operations(&lowered, "nvgpu.device_async_copy");
+        let [wait] = named_operations(&lowered, "nvgpu.device_async_wait");
+        let vectors = copy.parent_operation().unwrap().unwrap();
+        assert_eq!(vectors.parent_operation().unwrap(), wait.parent_operation().unwrap());
+        assert_serializes(&lowered);
     }
 
     #[test]

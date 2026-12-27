@@ -101,7 +101,7 @@ impl ScaledSources {
     /// uses the instruction's original location to explain the decline.
     pub(super) fn new<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
-        work: &ProductLoop,
+        work: &ProductLoop<'_>,
         copies: &Pipeline,
         setup: &mut [bool],
     ) -> Result<Self, (InstructionId, &'static str)> {
@@ -453,7 +453,7 @@ impl<'c, 't> Lowering<'c, 't> {
         [data, scales]: [&Reference<'c, 't>; 2],
     ) -> Result<(), Error> {
         let width = self.index(block, tile.rows() / 2)?;
-        let first = append(block, arith::muli(self.cluster_rank.unwrap(), width, self.location)?)?;
+        let first = append(block, arith::muli(self.pair_rank.unwrap(), width, self.location)?)?;
         let destinations =
             [self.add_offset(block, shared, tile.data())?, self.add_offset(block, shared, tile.scales())?];
         let offset = |block: &mut DetachedBlock<'c, 't>, source: &Reference<'c, 't>, stride| {
@@ -495,13 +495,13 @@ pub(super) mod tests {
     use ryft_mlir::{Attribute, Context, Operation};
 
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
-    use crate::kernels::gpu::lowering::dual::tests::target;
+    use crate::kernels::gpu::lowering::dual::tests::{cluster_options, target};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant};
     use crate::kernels::gpu::quantization::mxfp8_quantize;
-    use crate::kernels::gpu::scheduling::LoopSchedule;
     use crate::kernels::gpu::scheduling::collectives::COLLECTIVE_THREADS;
+    use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Options};
+    use crate::kernels::gpu::{Compiler, GpuOperation};
 
     /// Builds two scaled projections, two scaled updates and a scaled reduction.
     pub(crate) fn scaled_definition<const MISMATCH: usize>() -> KernelDefinition<GpuOperation> {
@@ -581,8 +581,9 @@ pub(super) mod tests {
 
     #[test]
     fn test_scaled_sources_new() {
-        let target = target(COLLECTIVE_THREADS);
-        let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Collective);
+        let target = target();
+        let options = cluster_options(COLLECTIVE_THREADS)
+            .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         // A reshape gives the required shape but leaves the contracted elements in the wrong order.
@@ -594,7 +595,7 @@ pub(super) mod tests {
             .instructions_in_closure()
             .find(|(_, op)| matches!(op.operation(), KernelOperation::Extension(GpuOperation::BlockScaledMatmul)))
             .unwrap();
-        let reason = "cannot apply `Collective` (requires a transposed `MXFP8` right-hand side input)";
+        let reason = "cannot apply `Products(SplitProducts)` (requires a transposed `MXFP8` right-hand side input)";
         assert!(matches!(
             Compiler.admit(&kernel, &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { location: Some(location), requested, .. })
@@ -604,8 +605,8 @@ pub(super) mod tests {
 
     #[test]
     fn test_lowering_issue_encoded_products() {
-        let target = target(COLLECTIVE_THREADS);
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = target();
+        let options = cluster_options(COLLECTIVE_THREADS);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
         for swap in [false, true] {

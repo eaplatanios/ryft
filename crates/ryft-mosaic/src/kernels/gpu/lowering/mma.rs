@@ -84,23 +84,25 @@
 //!
 //! [`Mma::Warp`]: crate::kernels::gpu::Mma::Warp
 //! [`Mma::Wgmma`]: crate::kernels::gpu::Mma::Wgmma
-//! [`GpuOperation::WarpMma`]: crate::kernels::gpu::operations::GpuOperation::WarpMma
-//! [`GpuOperation::Wgmma`]: crate::kernels::gpu::operations::GpuOperation::Wgmma
 //! [ptx]: https://docs.nvidia.com/cuda/parallel-thread-execution/#asynchronous-warpgroup-level-matrix-instructions
 
+use std::ops::Range;
+
 use ryft_core::{
-    ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, DotOperation, Operation as CoreOperation,
-    ScaledDotOperation,
+    Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId,
+    DataType, DotOperation, InstructionId, Operation as CoreOperation, RegionRef, ScaledDotOperation, ValueId,
 };
+use ryft_kernels::{KernelExtension, KernelOperation};
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Operation as MlirOperation, Type, Value};
 
 use crate::kernels::gpu::lowering::module::element_type;
-use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Plan, append, shape};
-use crate::kernels::gpu::operations::supports_warp_mma;
+use crate::kernels::gpu::lowering::validation::array_type;
+use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowered, Lowering, Plan, append, shape};
+use crate::kernels::gpu::operations::{GpuOperation, supports_warp_mma};
 use crate::kernels::gpu::scheduling::wgmma::WgmmaStep;
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
-use crate::kernels::gpu::{Error, Target, wgmma_issue_width};
+use crate::kernels::gpu::{Error, Launch, Options, wgmma_issue_width};
 
 /// Largest representable stride in 16-byte units in the 14-bit field of a shared memory matrix descriptor.
 pub(super) const MAX_DESCRIPTOR_STRIDE: usize = (1 << 14) - 1;
@@ -108,27 +110,28 @@ pub(super) const MAX_DESCRIPTOR_STRIDE: usize = (1 << 14) - 1;
 /// Checks that `mma.sync` can compute a portable product, which planning requires before it selects
 /// [`Lowering::warp_matmul`] under [`Mma::Warp`](crate::kernels::gpu::Mma::Warp).
 ///
-/// The instruction consumes complete register fragments, so the block must consist of whole warps, `M` and `K` must be
-/// positive multiples of 16 and `N` a positive multiple of 8. Both inputs must be `BF16`, with ordinary matrix
-/// multiplication dimensions, default precision and explicit `F32` accumulation. The threads load their fragments
-/// directly from the input arrays, so no shared packing buffers are needed.
+/// The block must consist of whole warps, `K` must be a positive multiple of 16 and `N` a positive multiple of 8.
+/// A short matrix can fill a single 16-row fragment. Larger matrices require complete fragments. Both inputs must be
+/// `BF16`, with ordinary matrix multiplication dimensions, default precision and explicit `F32` accumulation. The
+/// threads load their fragments directly from the input arrays, so no shared packing buffers are needed.
 pub(super) fn validate_warp(
-    target: &Target,
+    launch: Launch,
     operation: &DotOperation,
     inputs: &[ArrayType],
     output: &ArrayType,
 ) -> Result<(), Error> {
-    if !target.threads_per_block().is_multiple_of(32)
+    if !launch.threads_per_block().is_multiple_of(32)
         || operation.dimensions() != DotOperation::matmul().dimensions()
         || !operation.precision().is_default()
         || operation.accumulation_type() != Some(DataType::F32)
-        || !supports_warp_mma(&inputs[0], &inputs[1])
+        || !supports_warp_mma(&inputs[0], &inputs[1], true)
         || operation.infer_output_types(inputs, &[])?.as_slice() != std::slice::from_ref(output)
     {
         return Err(Error::Unsupported {
             operation: operation.name(),
             reason: "`mma.sync` requires whole warps and ordinary `BF16` matmul with explicit `F32` accumulation \
-                     and positive M, N and K divisible by 16, 8 and 16 respectively"
+                     and positive M, N and K. M must be at most 16 or divisible by 16, N divisible by 8 and K \
+                     divisible by 16"
                 .to_owned(),
         });
     }
@@ -175,7 +178,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// A portable product takes two matrices and starts at zero. It can add `sum` after the contraction to consume a
     /// deferred product without materializing it. An explicit warp product takes an initial accumulator before the two
     /// matrices. Its four registers start with the corresponding elements of that accumulator. A final block barrier
-    /// publishes `output`. Both products require [complete fragments](supports_warp_mma) and whole warps.
+    /// publishes `output`. Only the portable product can have fewer than 16 rows.
     pub(super) fn warp_matmul(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -201,7 +204,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let two = self.index(block, 2)?;
         let pair = append(block, arith::muli(pair, two, location)?)?;
 
-        self.strided(block, warp, (left[0] / 16) * (columns / 8), warps, |lowering, body, tile| {
+        self.strided(block, warp, left[0].div_ceil(16) * (columns / 8), warps, |lowering, body, tile| {
             let tiles = lowering.index(body, columns / 8)?;
             let rows = append(body, arith::divui(tile, tiles, location)?)?;
             let cols = append(body, arith::remui(tile, tiles, location)?)?;
@@ -215,6 +218,16 @@ impl<'c, 't> Lowering<'c, 't> {
             let upper = lowering.index(body, left[1])?;
             let context = lowering.mlir_context;
             let float = context.float32_type();
+
+            // Every lane must issue the instruction. Repeat valid rows for the unused lanes of a short product.
+            // With eight rows or fewer, both halves can use the same registers.
+            let mut top = row;
+            let mut bottom = append(body, arith::addi(row, eight, location)?)?;
+            if left[0] < 16 {
+                let height = lowering.index(body, left[0])?;
+                let partial = if left[0] <= 8 { &mut top } else { &mut bottom };
+                *partial = append(body, arith::remui(*partial, height, location)?)?;
+            }
 
             let address = |body: &mut DetachedBlock<'c, 't>, index: usize| {
                 let dr = lowering.index(body, (index / 2) * 8)?;
@@ -240,16 +253,18 @@ impl<'c, 't> Lowering<'c, 't> {
             let k = reduction.argument(0)?.as_ref();
             let k = append(&mut reduction, arith::addi(k, pair, location)?)?;
             let high = append(&mut reduction, arith::addi(k, eight, location)?)?;
-            let bottom = append(&mut reduction, arith::addi(row, eight, location)?)?;
             let one = lowering.index(&mut reduction, 1)?;
             let mut registers = Vec::with_capacity(10);
 
             // Pack consecutive BF16 values along K in PTX m16n8k16 row.col register order.
             for offset in [k, high] {
-                for r in [row, bottom] {
+                let mut pack = |r| {
                     let start = lowering.row_major_index(&mut reduction, r, upper, offset)?;
-                    registers.push(lowering.pack_pair(&mut reduction, lhs, start, one)?);
-                }
+                    lowering.pack_pair(&mut reduction, lhs, start, one)
+                };
+                let first = pack(top)?;
+                registers.push(first);
+                registers.push(if left[0] <= 8 { first } else { pack(bottom)? });
             }
 
             for offset in [k, high] {
@@ -295,18 +310,33 @@ impl<'c, 't> Lowering<'c, 't> {
                 location,
             )?)?;
 
-            for index in 0..4 {
-                let address = address(body, index)?;
+            // Each lane owns a pair of columns in each half. Ignore the replicated rows, including when
+            // reading the addend. Adding after the contraction preserves the rounding of the product.
+            for half in 0..left[0].div_ceil(8).min(2) {
+                let store = |body: &mut DetachedBlock<'c, 't>| {
+                    for index in [2 * half, 2 * half + 1] {
+                        let address = address(body, index)?;
+                        let mut value = result.result(index)?.as_ref();
+                        if let Some(sum) = sum {
+                            let previous = lowering.load(body, sum, address)?;
+                            value = append(body, arith::addf(previous, value, location)?)?;
+                        }
+                        lowering.store(body, output, address, value)?;
+                    }
+                    Ok(())
+                };
 
-                // A deferred dot feeds exactly one addition. Add after the contraction so the existing sum
-                // does not change the rounding of the product.
-                let mut value = result.result(index)?.as_ref();
-                if let Some(sum) = sum {
-                    let previous = lowering.load(body, sum, address)?;
-                    value = append(body, arith::addf(previous, value, location)?)?;
+                let rows = left[0] - 8 * half;
+                if rows < 8 {
+                    let limit = lowering.index(body, rows)?;
+                    let less = arith::IntegerComparisonPredicate::UnsignedLessThan;
+                    let active = append(body, arith::cmpi(group, limit, less, location)?)?;
+                    lowering.when(body, active, store)?;
+                } else {
+                    store(body)?;
                 }
-                lowering.store(body, output, address, value)?;
             }
+
             Ok(())
         })?;
 
@@ -424,6 +454,106 @@ pub(super) fn scaled_requirements(
     requirements(&DotOperation::matmul().with_accumulation_type(DataType::F32), &inputs[..2], output)
 }
 
+/// Number of instructions for one verified contraction. Each instruction consumes 32 bytes from each row.
+fn wgmma_issues(left: &ArrayType) -> usize {
+    left.dimension(1).value().unwrap() / wgmma_issue_width(left.data_type())
+}
+
+/// Each thread owns half a row of the result, with two elements per register for a packed accumulator.
+fn wgmma_register_count(output: &ArrayType) -> usize {
+    output.dimension(1).value().unwrap() / if output.data_type() == DataType::F16 { 4 } else { 2 }
+}
+
+/// Unscaled products pack identical inputs in the same way only when they occur on the same side.
+/// The last two inputs are the matrices, optionally preceded by an initial accumulator.
+fn shared_wgmma_inputs(first: &[AtomId], second: &[AtomId]) -> [bool; 2] {
+    [0, 1].map(|i| first[first.len() - 2 + i] == second[second.len() - 2 + i])
+}
+
+impl Plan {
+    /// Gives two consecutive independent products a common final wait. Require private output storage and keep the
+    /// combined accumulator footprint within that of a single 256-column product. A selected commit order always keeps
+    /// its own final wait, even if it matched the default order before pairing.
+    pub(super) fn plan_wgmma_pairs<Extension: KernelExtension + Into<GpuOperation>>(
+        &mut self,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        options: &Options,
+        buffers: Range<usize>,
+        first_scratch: usize,
+    ) {
+        let scratch = &mut self.instruction_scratch[first_scratch..];
+        let choices = options.loop_schedule().ordinary_choices();
+        let buffers = &self.storage[buffers];
+        let mut previous = None;
+        for (index, instruction) in region.instructions().iter().enumerate() {
+            let id = InstructionId::new(region.id(), index);
+            let Some(left) = options.wgmma_lhs_index(instruction.operation()) else {
+                previous = None;
+                continue;
+            };
+            let output = instruction.outputs()[0];
+            let owner = ValueId::new(region.id(), output);
+            if matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ScaledDot(_)))
+            ) || choices.is_some_and(|choices| choices.wgmma().contains_key(&id))
+                || buffers.binary_search_by_key(&owner, |(id, _)| *id).is_err()
+            {
+                previous = None;
+                continue;
+            }
+
+            let explicit = matches!(instruction.operation(), KernelOperation::Extension(_));
+            let issues = wgmma_issues(&array_type(region, instruction.inputs()[left]));
+            let registers = wgmma_register_count(&array_type(region, output));
+
+            // Both operations must have the same ordering with respect to outstanding copy groups. The
+            // second cannot use the first result, including as an initial value for its own accumulation.
+            if let Some((first, native, value, count, live)) = previous.take()
+                && native == explicit
+                && !instruction.inputs().contains(&value)
+                && live + registers <= 128
+            {
+                self.wgmma_pairs.insert(first, count + issues);
+
+                // Each packed input stays live through the common wait. The second product only
+                // allocates the inputs that the first has not already packed.
+                let shared = shared_wgmma_inputs(region.instructions()[index - 1].inputs(), instruction.inputs());
+                let slot = scratch.binary_search_by_key(&id, |(owner, _)| *owner).unwrap();
+                for position in [1, 0] {
+                    if shared[position] {
+                        scratch[slot].1.remove(position);
+                    }
+                }
+            } else {
+                previous = Some((id, explicit, output, issues, registers));
+            }
+        }
+    }
+}
+
+/// The matrices, packing buffers and accumulator of one warpgroup product. For a product with an explicit
+/// order the instruction identifies the boundaries of its commit groups.
+struct Wgmma<'a, 'c, 't> {
+    /// Instruction that the product lowers, which also selects its explicit order if the schedule has one.
+    instruction: InstructionId,
+
+    /// Shared memory that receives the packed left and right matrices.
+    packed: [KernelValue<'c, 't>; 2],
+
+    /// Left and right matrices before packing.
+    inputs: [&'a Buffer<'c, 't>; 2],
+
+    /// Initial value of the accumulator. Without it the accumulator starts at zero.
+    initial: Option<&'a Buffer<'c, 't>>,
+
+    /// Destination of the accumulator, whose type selects the type of the accumulator.
+    output: &'a Buffer<'c, 't>,
+
+    /// Block scales of the left and right matrices of a scaled product.
+    scales: [Option<&'a Buffer<'c, 't>>; 2],
+}
+
 impl<'c, 't> Lowering<'c, 't> {
     /// Emits a complete WGMMA product with `M = 64`. The type of `output` selects the type of the accumulator.
     ///
@@ -458,23 +588,186 @@ impl<'c, 't> Lowering<'c, 't> {
         output: &Buffer<'c, 't>,
         scales: [Option<&Buffer<'c, 't>>; 2],
     ) -> Result<(), Error> {
-        let id = self.current_instruction.unwrap();
-        let order = plan.choices.wgmma().get(&id);
+        let instruction = self.current_instruction.unwrap();
+        let scratch = &self.instruction_scratch[&instruction];
+        let product = Wgmma {
+            instruction,
+            packed: [scratch[0], scratch[1]],
+            inputs: [&inputs[0], &inputs[1]],
+            initial,
+            output,
+            scales,
+        };
+        self.wgmma_products(block, plan, &[product], wgmma_issues(&inputs[0].r#type))
+    }
 
-        let scratch = &self.instruction_scratch[&id];
-        let scratch = [scratch[0], scratch[1]];
-        let shapes = [shape(&inputs[0].r#type)?, shape(&inputs[1].r#type)?];
-        let contraction = shapes[0][1];
-        let columns = shapes[1][1];
+    /// Packs and issues two adjacent independent products. Both results are available after the common wait.
+    pub(super) fn wgmma_pair<Extension: KernelExtension + Into<GpuOperation>>(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        plan: &Plan,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        index: usize,
+        values: &mut [Option<Lowered<'c, 't>>],
+        groups: usize,
+    ) -> Result<(), Error> {
+        if !self.copy_groups.is_empty()
+            && matches!(region.instructions()[index].operation(), KernelOperation::Extension(_))
+        {
+            self.wait_groups(block, 0)?;
+            self.barrier(block)?;
+        }
 
-        self.wgmma_pack(block, inputs, &shapes, scratch, scales)?;
+        let outputs = [index, index + 1].map(|i| {
+            let atom = region.instructions()[i].outputs()[0];
+            self.storage[&ValueId::new(region.id(), atom)].clone()
+        });
+        let first = &self.instruction_scratch[&InstructionId::new(region.id(), index)];
+        let shared =
+            shared_wgmma_inputs(region.instructions()[index].inputs(), region.instructions()[index + 1].inputs());
+        let products = [0, 1].map(|i| {
+            let id = InstructionId::new(region.id(), index + i);
+            let mut scratch = self.instruction_scratch[&id].iter();
+            let packed = [0, 1].map(|j| if i == 1 && shared[j] { first[j] } else { *scratch.next().unwrap() });
+            let instruction = &region.instructions()[index + i];
+            let input = |position: usize| values[instruction.inputs()[position].index()].as_ref().unwrap().array();
+            let initial = (instruction.inputs().len() == 3).then(|| input(0));
+            let left = usize::from(initial.is_some());
+            Wgmma {
+                instruction: id,
+                packed,
+                inputs: [input(left), input(left + 1)],
+                initial,
+                output: &outputs[i],
+                scales: [None, None],
+            }
+        });
+
+        self.wgmma_products(block, plan, &products, groups)?;
+
+        for output in outputs {
+            let index = output.owner.atom().index();
+            values[index] = Some(Lowered::Array(output));
+        }
+
+        Ok(())
+    }
+
+    /// Publishes all packed inputs together and initializes all accumulator registers before the warpgroup fence.
+    /// The two products of a pair occupy one sequence of commit groups. Even if a partial wait completes one
+    /// product early, neither its registers nor its packed inputs are overwritten before the final wait.
+    fn wgmma_products(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        plan: &Plan,
+        products: &[Wgmma<'_, 'c, 't>],
+        groups: usize,
+    ) -> Result<(), Error> {
+        let mut previous = None;
+        for product in products {
+            self.current_instruction = Some(product.instruction);
+            self.wgmma_pack(block, product, previous)?;
+            previous = Some(product);
+        }
         self.fence_async_shared(block)?;
         self.record_uniform_synchronization(SynchronizationEvent::AsyncProxyFence)?;
         self.barrier(block)?;
 
+        let mut accumulators = Vec::with_capacity(products.len());
+        for product in products {
+            self.current_instruction = Some(product.instruction);
+            accumulators.push(self.wgmma_accumulator(block, product)?);
+        }
+
+        block.append_operation(nvvm::wgmma_fence_aligned(&[], &[], &[], false, self.location)?)?;
+
+        for product in products {
+            self.current_instruction = Some(product.instruction);
+            self.record_uniform_synchronization(SynchronizationEvent::WgmmaFence {
+                accumulator: product.output.owner,
+            })?;
+        }
+
+        let mut start = 0;
+        for (product, accumulator) in products.iter().zip(&mut accumulators) {
+            self.current_instruction = Some(product.instruction);
+            *accumulator = self.wgmma_issue(block, plan, product, *accumulator, start, groups)?;
+            start += wgmma_issues(&product.inputs[0].r#type);
+        }
+
+        for (product, accumulator) in products.iter().zip(accumulators) {
+            self.current_instruction = Some(product.instruction);
+            self.wgmma_store(block, product.output, accumulator)?;
+        }
+
+        self.barrier(block)
+    }
+
+    /// Initializes the accumulator tuple of one thread from the input matrix or zeros.
+    fn wgmma_accumulator(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        product: &Wgmma<'_, 'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let Wgmma { initial, output, .. } = *product;
+        let columns = output.r#type.dimension(1).value().unwrap();
+        let data_type = output.r#type.data_type();
+        let element = element_type(self.mlir_context, data_type)?;
+
+        // Each `F16` register holds two adjacent columns of a row, with the earlier one in the low half.
+        let packed = data_type == DataType::F16;
+        let register_type = if packed { self.mlir_context.signless_integer_type(32).as_ref() } else { element };
+        let registers = wgmma_register_count(&output.r#type);
+        let accumulator_type = self.mlir_context.llvm_literal_struct_type(&vec![register_type; registers], false)?;
+        let mut values = Vec::with_capacity(registers);
+        if let Some(initial) = initial {
+            self.wgmma_registers(block, columns, |block, position, index| {
+                if !packed {
+                    values.push(self.load(block, initial, index)?);
+                } else if position % 2 == 0 {
+                    let stride = self.index(block, 1)?;
+                    values.push(self.pack_pair(block, initial, index, stride)?);
+                }
+                Ok(())
+            })?;
+        } else {
+            let zero = if data_type == DataType::F32 {
+                let zero = self.mlir_context.float_attribute(self.mlir_context.float32_type(), 0.0);
+                append(block, arith::constant(zero, self.location)?)?
+            } else {
+                self.integer(block, 32, 0)?
+            };
+            values.resize(registers, zero);
+        }
+
+        // The NVVM fence takes no register operands. Tie each initial value to its own output register before
+        // the fence, even when all are zero. Otherwise, LLVM can materialize the second accumulator between
+        // products, forcing the assembler to drain the first product before the second can issue.
+        let outputs = "=r,".repeat(registers);
+        let inputs = (0..registers).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        self.inline_assembly(block, "", &(outputs + &inputs), &values, accumulator_type.as_ref())
+    }
+
+    /// Issues the native instructions of one contraction in order. `start` counts the groups issued by a
+    /// preceding independent product, if any. Only the final issue of the sequence drains the group queue.
+    fn wgmma_issue(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        plan: &Plan,
+        product: &Wgmma<'_, 'c, 't>,
+        mut accumulator: KernelValue<'c, 't>,
+        start: usize,
+        groups: usize,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let Wgmma { instruction, inputs, output, .. } = *product;
+        let order = plan.choices.wgmma().get(&instruction);
+        let scratch = product.packed;
+        let columns = output.r#type.dimension(1).value().unwrap();
+        let data_type = output.r#type.data_type();
+
         // PTX 8.8 section 9.7.15.5.1.2.2 puts the stride in bits 32–45 and the 32-byte swizzle code of 3 in bits 62–63.
         let width = wgmma_issue_width(inputs[0].r#type.data_type());
-        let issues = contraction / width;
+        let issues = wgmma_issues(&inputs[0].r#type);
         let fields = (((issues * 16) as u64) << 32) | (3 << 62);
         let descriptors =
             [self.mma_descriptor(block, scratch[0], fields)?, self.mma_descriptor(block, scratch[1], fields)?];
@@ -487,62 +780,12 @@ impl<'c, 't> Lowering<'c, 't> {
             _ => unreachable!(),
         });
 
-        let data_type = output.r#type.data_type();
-        let element = element_type(self.mlir_context, data_type)?;
         let accumulation_type = match data_type {
             DataType::I32 => nvvm::WgmmaType::S32,
             DataType::F16 => nvvm::WgmmaType::F16,
             DataType::F32 => nvvm::WgmmaType::F32,
             _ => unreachable!(),
         };
-
-        // Each `F16` register holds two adjacent columns of a row, with the earlier one in the low half.
-        let packed = data_type == DataType::F16;
-        let register_type = if packed { self.mlir_context.signless_integer_type(32).as_ref() } else { element };
-        let registers = columns / if packed { 4 } else { 2 };
-        let accumulator_type = self.mlir_context.llvm_literal_struct_type(&vec![register_type; registers], false)?;
-        let mut accumulator = append(block, llvm::undef(accumulator_type, self.location)?)?;
-        let mut insert = |block: &mut DetachedBlock<'c, 't>, register: usize, value| -> Result<(), Error> {
-            accumulator = append(
-                block,
-                llvm::insert_value(
-                    accumulator,
-                    value,
-                    accumulator_type.as_ref(),
-                    self.mlir_context.dense_i64_array_attribute(&[register as i64])?.as_ref(),
-                    self.location,
-                )?,
-            )?;
-            Ok(())
-        };
-
-        if let Some(initial) = initial {
-            self.wgmma_registers(block, columns, |block, position, index| {
-                if !packed {
-                    let value = self.load(block, initial, index)?;
-                    insert(block, position, value)
-                } else if position % 2 == 0 {
-                    let stride = self.index(block, 1)?;
-                    let value = self.pack_pair(block, initial, index, stride)?;
-                    insert(block, position / 2, value)
-                } else {
-                    Ok(())
-                }
-            })?;
-        } else {
-            let zero = if data_type == DataType::F32 {
-                let zero = self.mlir_context.float_attribute(self.mlir_context.float32_type(), 0.0);
-                append(block, arith::constant(zero, self.location)?)?
-            } else {
-                self.integer(block, 32, 0)?
-            };
-            for register in 0..registers {
-                insert(block, register, zero)?;
-            }
-        }
-
-        block.append_operation(nvvm::wgmma_fence_aligned(&[], &[], &[], false, self.location)?)?;
-        self.record_uniform_synchronization(SynchronizationEvent::WgmmaFence { accumulator: output.owner })?;
 
         let attributes = [
             (
@@ -570,7 +813,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 block,
                 nvvm::wgmma_mma_async(
                     &[accumulator, left, right],
-                    &[accumulator_type.as_ref()],
+                    &[accumulator.r#type()?],
                     &attributes,
                     false,
                     self.location,
@@ -593,7 +836,7 @@ impl<'c, 't> Lowering<'c, 't> {
             // An explicit order replaces both the groups and the waits of the enclosing pipeline.
             let step = match order {
                 Some(order) => order.steps()[issue],
-                None => WgmmaStep::for_stages(issue, issues, self.mma_stages),
+                None => WgmmaStep::for_stages(start + issue, groups, self.mma_stages),
             };
             let wait = match step {
                 WgmmaStep::Issue => continue,
@@ -608,6 +851,21 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
 
+        Ok(accumulator)
+    }
+
+    /// Writes the completed accumulator registers of one product to its output buffer.
+    fn wgmma_store(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        output: &Buffer<'c, 't>,
+        accumulator: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let columns = output.r#type.dimension(1).value().unwrap();
+        let data_type = output.r#type.data_type();
+        let element = element_type(self.mlir_context, data_type)?;
+        let packed = data_type == DataType::F16;
+        let register_type = if packed { self.mlir_context.signless_integer_type(32).as_ref() } else { element };
         self.wgmma_registers(block, columns, |block, position, index| {
             let register = if packed { position / 2 } else { position };
             let mut value = append(
@@ -628,8 +886,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             self.store(block, output, index, value)
-        })?;
-        self.barrier(block)
+        })
     }
 
     /// Visits each accumulator element of the calling thread with its position and its flat index in the row-major
@@ -692,10 +949,11 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `major`: Index along the dimension that is not contracted, i.e., the row of a left-hand side input or the
     ///     column of a right-hand side input.
     ///   - `reduction`: Index along the contracting dimension.
-    ///   - `contraction`: Extent of the contracting dimension in elements. Each row must fill whole 32-byte groups.
+    ///   - `contraction`: Extent of the contracting dimension in elements. Each row must fill whole atoms.
     ///   - `element_bytes`: Size of an element in bytes. Callers that move packed bytes pass one and count the other
     ///     arguments in bytes.
-    ///   - `swizzle`: Number of contraction bytes in each row of an atom, which is 32, 64 or 128.
+    ///   - `swizzle`: Number of contraction bytes in each row of an atom, which is 16, 32, 64 or 128. A single 16-byte
+    ///     sector needs no swizzle.
     pub(super) fn swizzled_index(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -760,24 +1018,26 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::ori(address, fields, self.location)?)
     }
 
-    /// Packs both WGMMA inputs into `scratch` with the contracting dimension varying fastest and multiplies them by any
-    /// scales. Transposing the right-hand side input makes the descriptor stride advance by eight columns there and by
-    /// eight rows on the left-hand side.
+    /// Packs the WGMMA inputs with the contracting dimension varying fastest, applying any scales and skipping matrices
+    /// already packed for the preceding product. Transposing the right-hand side input makes the descriptor stride
+    /// advance by eight columns there and by eight rows on the left-hand side.
     ///
     /// The threads of the block divide the elements. The caller must fence the writes for the asynchronous proxy and
     /// issue a block barrier before any thread issues a product.
     fn wgmma_pack(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        inputs: &[Buffer<'c, 't>],
-        shapes: &[Vec<usize>; 2],
-        scratch: [KernelValue<'c, 't>; 2],
-        scales: [Option<&Buffer<'c, 't>>; 2],
+        product: &Wgmma<'_, 'c, 't>,
+        previous: Option<&Wgmma<'_, 'c, 't>>,
     ) -> Result<(), Error> {
-        let contraction = shapes[0][1];
-        for (position, source) in inputs.iter().enumerate() {
-            let scratch = scratch[position];
-            let dimensions = &shapes[position];
+        let contraction = product.inputs[0].r#type.dimension(1).value().unwrap();
+        for (position, source) in product.inputs.into_iter().enumerate() {
+            let scratch = product.packed[position];
+            if previous.is_some_and(|previous| previous.packed[position] == scratch) {
+                continue;
+            }
+
+            let dimensions = shape(&source.r#type)?;
             let element_bytes = source.r#type.data_type().bit_width() / 8;
             self.distributed(block, dimensions.iter().product(), |lowering, body, index| {
                 let width = lowering.index(body, dimensions[1])?;
@@ -787,7 +1047,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let swizzled = lowering.swizzled_index(body, major, reduction, contraction, element_bytes, 32)?;
 
                 let mut value = lowering.load(body, source, index)?;
-                if let Some(scale) = scales[position] {
+                if let Some(scale) = product.scales[position] {
                     let scale_shape = shape(&scale.r#type)?;
                     let scale_width = lowering.index(body, scale_shape[1])?;
                     let block_size = contraction / scale_shape[if position == 0 { 1 } else { 0 }];
@@ -847,12 +1107,13 @@ mod tests {
 
     use ryft_core::{ArrayIrOperation, ArrayOperation, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelCompiler, KernelDefinition, KernelOperation, KernelParameter,
-        KernelParameterAccess, KernelSchedule,
+        Grid, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelOperation,
+        KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
     };
-    use ryft_mlir::{BlockArgumentRef, Context, IntegerAttributeRef, Module, Operation, Value, ValueRef};
+    use ryft_macros::kernel;
+    use ryft_mlir::{BlockArgumentRef, Context, IntegerAttributeRef, Module, Operation, Region, Value, ValueRef};
 
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, producer};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, evaluate, integer_constant, producer};
     use crate::kernels::gpu::lowering::{module, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
@@ -883,6 +1144,55 @@ mod tests {
             let inputs = [references[0].read()?, references[1].read()?];
             let result = references[0].context().bind(operation, vec![], &inputs)?;
             references[2].write(&result[0])
+        })
+        .unwrap()
+    }
+
+    /// Two adjacent products sharing the left matrix. The accumulating case shares both matrices and
+    /// reads a separate initial value. The dependent case uses the first result as that initial value.
+    #[derive(Clone, Copy)]
+    enum WgmmaPair {
+        Explicit,
+        Portable,
+        Accumulating,
+        Dependent,
+    }
+
+    fn wgmma_pair(columns: usize, pair: WgmmaPair) -> KernelDefinition<GpuOperation> {
+        let input = |shape| {
+            KernelParameter::whole_array(ArrayType::new_static(DataType::BF16, shape), KernelParameterAccess::ReadOnly)
+                .unwrap()
+        };
+        let result = ArrayType::new_static(DataType::F32, [64, columns]);
+        let third = if matches!(pair, WgmmaPair::Accumulating) {
+            KernelParameter::whole_array(result.clone(), KernelParameterAccess::ReadOnly).unwrap()
+        } else {
+            input([32, columns])
+        };
+        let output = KernelParameter::whole_array(result, KernelParameterAccess::WriteOnly).unwrap();
+        let parameters = vec![input([64, 32]), input([32, columns]), third, output.clone(), output];
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
+
+        KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let left = references[0].read()?;
+            let right = references[1].read()?;
+            let other = references[2].read()?;
+            let operation = if matches!(pair, WgmmaPair::Portable) {
+                let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot)))
+            } else {
+                KernelOperation::Extension(GpuOperation::Wgmma { accumulate: false })
+            };
+            let first = context.bind(operation.clone(), vec![], &[left.clone(), right.clone()])?;
+            let accumulate = KernelOperation::Extension(GpuOperation::Wgmma { accumulate: true });
+            let second = match pair {
+                WgmmaPair::Accumulating => context.bind(accumulate, vec![], &[other, left, right])?,
+                WgmmaPair::Dependent => context.bind(accumulate, vec![], &[first[0].clone(), left, other])?,
+                _ => context.bind(operation, vec![], &[left, other])?,
+            };
+            references[3].write(&first[0])?;
+            references[4].write(&second[0])
         })
         .unwrap()
     }
@@ -968,17 +1278,17 @@ mod tests {
 
     #[test]
     fn test_validate_warp() {
-        let target = Target::new(10, 0).unwrap();
         let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
-        for (threads, rows, columns, contraction) in [(48, 16, 8, 16), (32, 8, 8, 16), (32, 16, 4, 16), (32, 16, 8, 8)]
+        for (threads, rows, columns, contraction) in
+            [(48, 16, 8, 16), (32, 0, 8, 16), (32, 17, 8, 16), (32, 16, 4, 16), (32, 16, 8, 8)]
         {
-            let target = target.clone().with_threads_per_block(threads).unwrap();
+            let launch = Launch::new(threads).unwrap();
             let inputs = [
                 ArrayType::new_static(DataType::BF16, [rows, contraction]),
                 ArrayType::new_static(DataType::BF16, [contraction, columns]),
             ];
             let output = ArrayType::new_static(DataType::F32, [rows, columns]);
-            assert!(matches!(validate_warp(&target, &dot, &inputs, &output), Err(Error::Unsupported { .. })));
+            assert!(matches!(validate_warp(launch, &dot, &inputs, &output), Err(Error::Unsupported { .. })));
         }
     }
 
@@ -988,8 +1298,8 @@ mod tests {
         let operation = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot)));
         let definition = definition(operation, [DataType::BF16; 2], 32, 24);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(160).unwrap();
-        let options = Options::default().with_mma(Mma::Warp);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(160).unwrap()).with_mma(Mma::Warp);
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
         let [mma] = named_operations(&module, "llvm.call_intrinsic");
@@ -1011,6 +1321,91 @@ mod tests {
         }
         assert_eq!(stores, [50 * 24 + 22, 50 * 24 + 23, 58 * 24 + 22, 58 * 24 + 23]);
         assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_lowering_warp_matmul_short_rows() {
+        /// The final addition can consume the product in registers.
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[inout(data_type = F32, rank = 2)] result: &mut Array,
+        ) {
+            let sum = result.load();
+            result.store(sum + left.load().dot::<f32>(right.load()));
+        }
+
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_mma(Mma::Warp);
+        for (rows, contraction, columns, threads) in
+            [(1, 16, 8, 32), (4, 128, 16, 64), (4, 16, 128, 512), (8, 16, 8, 32), (11, 16, 136, 512)]
+        {
+            let left = ArrayType::new_static(DataType::BF16, [rows, contraction]);
+            let right = ArrayType::new_static(DataType::BF16, [contraction, columns]);
+            let sum = ArrayType::new_static(DataType::F32, [rows, columns]);
+            let definition = update::definition(&left, &right, &sum).unwrap();
+            let kernel = definition.verify().unwrap();
+
+            let schedule = KernelSchedule::new();
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(report.settings()["threads_per_block"], KernelSetting::Applied(threads.to_string()));
+
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            let [mma] = named_operations(&module, "llvm.call_intrinsic");
+            let reduction = mma.parent_operation().unwrap().unwrap();
+            assert_eq!(reduction.name().as_str(), Ok("scf.for"));
+
+            // Each group of four lanes supplies one row of each half. Check all lanes in the first tile.
+            let ops = operations(&module);
+            let loads = ops.iter().filter(|op| {
+                op.name().as_str() == Ok("memref.load") && op.parent_operation().unwrap() == Some(reduction)
+            });
+            let halves = rows.div_ceil(8);
+            assert_eq!(loads.clone().count(), 4 * halves + 4);
+            for (i, load) in loads.take(4 * halves).enumerate() {
+                let half = (i / 2) % halves;
+                let offset = 8 * (i / (2 * halves)) + i % 2;
+                for thread in 0..32 {
+                    let row = (thread / 4 + 8 * half) % rows;
+                    let index = index_at(load.operand_value(1).unwrap(), 0, thread);
+                    assert_eq!(index, row * contraction + 2 * (thread % 4) + offset);
+                }
+            }
+
+            // Each valid address in the first eight columns receives one store. The row half and the position
+            // within a column pair select the lane's result register.
+            let [launch] = named_operations(&module, "gpu.launch");
+            let body = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let lane = body.argument(3).unwrap().as_ref();
+            let mut stores = Vec::new();
+            for op in ops.iter().filter(|op| op.name().as_str() == Ok("memref.store")) {
+                let add = producer(op.operand_value(0).unwrap());
+                if add.name().as_str() != Ok("arith.addf") {
+                    continue;
+                }
+                let load = producer(add.operand_value(0).unwrap());
+                assert_eq!(load.name().as_str(), Ok("memref.load"));
+                assert_eq!(load.operand_value(1).unwrap(), op.operand_value(2).unwrap());
+                let parent = op.parent_operation().unwrap().unwrap();
+                assert_eq!(load.parent_operation().unwrap(), Some(parent));
+                for thread in 0..32 {
+                    if parent.name().as_str() != Ok("scf.if")
+                        || evaluate(parent.operand_value(0).unwrap(), vec![(lane, thread)]) != 0
+                    {
+                        let address = index_at(op.operand_value(2).unwrap(), 0, thread);
+                        let register = 2 * (address / columns / 8) + address % 2;
+                        assert_eq!(add.operand_value(1).unwrap(), reduction.result(register).unwrap().as_ref());
+                        stores.push(address);
+                    }
+                }
+            }
+            stores.sort_unstable();
+            let expected = (0..rows).flat_map(|row| row * columns..row * columns + 8).collect::<Vec<_>>();
+            assert_eq!(stores, expected);
+            assert_serializes(&module);
+        }
     }
 
     #[test]
@@ -1042,8 +1437,8 @@ mod tests {
         assert_eq!(addresses, [18 * 16 + 14, 18 * 16 + 15, 26 * 16 + 14, 26 * 16 + 15]);
         assert_serializes(&module);
 
-        let target = target.with_threads_per_block(48).unwrap();
-        let result = Compiler.module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default());
+        let options = Options::default().with_launch(Launch::new(48).unwrap());
+        let result = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default());
         assert!(matches!(
             result.map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "mosaic_gpu.warp_mma", reason })
@@ -1158,8 +1553,9 @@ mod tests {
         let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
         let portable = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot)));
         let explicit = KernelOperation::Extension(GpuOperation::Wgmma { accumulate: false });
-        let options = Options::default().with_mma(Mma::Wgmma);
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let defaults = Options::default().with_launch(Launch::new(128).unwrap());
+        let options = defaults.clone().with_mma(Mma::Wgmma);
 
         // Each entry specifies the wait immediately after one commit. Nine groups fit in shared memory but exceed
         // the maximum of eight outstanding groups, even when the operation is selected explicitly.
@@ -1168,13 +1564,13 @@ mod tests {
             (portable.clone(), &options, DataType::F16, 1, &[Some(0), Some(0)][..], 11_264),
             (portable.clone(), &options, DataType::F16, 2, &[None, Some(0)], 11_264),
             (portable, &options, DataType::BF16, 2, &[None, Some(1), Some(0)], 15_872),
-            (explicit, &Options::default(), DataType::BF16, 8, &nine_groups, 43_520),
+            (explicit, &defaults, DataType::BF16, 8, &nine_groups, 43_520),
         ] {
             let definition = definition(operation, [data_type; 2], waits.len() * 16, 8);
             let kernel = definition.verify().unwrap();
             let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             let mlir_context = Context::new();
-            let (module, _, _, shared) = module(&mlir_context, &kernel, &target, options, &schedule).unwrap();
+            let (module, _, _, shared, _) = module(&mlir_context, &kernel, &target, options, &schedule).unwrap();
             assert_eq!(shared, bytes);
 
             let mut issued = Vec::new();
@@ -1212,11 +1608,139 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_wgmma_pair() {
+        let context = Context::new();
+        let target = Target::new(9, 0).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(4).unwrap());
+        for pair in [WgmmaPair::Explicit, WgmmaPair::Portable, WgmmaPair::Accumulating] {
+            let definition = wgmma_pair(16, pair);
+            let kernel = definition.verify().unwrap();
+            let options = match pair {
+                WgmmaPair::Portable => Options::default().with_mma(Mma::Wgmma),
+                _ => Options::default(),
+            };
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            let (&id, &issues) = plan.wgmma_pairs.first_key_value().unwrap();
+            assert_eq!(issues, 4);
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            let setting = format!("wgmma_pair[{},{}]", id.region().index(), id.index());
+            assert_eq!(report.settings()[&setting], KernelSetting::Applied("4 issues with a shared final wait".into()));
+            assert_eq!(report.effective_schedule(), schedule);
+
+            // A shared matrix is packed only once. The second product can share both matrices and
+            // still use a distinct initial accumulator.
+            let shared = matches!(pair, WgmmaPair::Accumulating);
+            if shared {
+                assert!(plan.instruction_scratch[1].1.is_empty());
+            } else {
+                assert_eq!(plan.instruction_scratch[1].1, [ArrayType::new_static(DataType::BF16, [32 * 16])]);
+            }
+
+            let bytes = plan.shared_memory.bytes;
+            let schedule = schedule.with_maximum_scratch_bytes(bytes);
+            for (stages, expected) in [(2, &[(2, 1), (3, 1), (4, 0)][..]), (4, &[(4, 0)])] {
+                let schedule = schedule.with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+                let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+                let [a, b, c, d] = named_operations(&module, "nvvm.wgmma.mma_async");
+                assert_eq!(producer(b.operand_value(0).unwrap()), a);
+                assert_eq!(producer(d.operand_value(0).unwrap()), c);
+                let [first, second] = named_operations(&module, "llvm.inline_asm");
+                assert_eq!(producer(a.operand_value(0).unwrap()), first);
+                assert_eq!(producer(c.operand_value(0).unwrap()), second);
+
+                // A fence with no register operands cannot keep LLVM from moving register initialization
+                // into the middle of the issue sequence. Both tied tuples must precede the common fence.
+                let [fence] = named_operations(&module, "nvvm.wgmma.fence.aligned");
+                let preparation = operations(&module)
+                    .into_iter()
+                    .filter(|operation| [first, second, fence, a].contains(operation))
+                    .collect::<Vec<_>>();
+                assert_eq!(preparation, [first, second, fence, a]);
+
+                let mut commits = 0;
+                let mut waits = Vec::new();
+                let mut packed = 0;
+                let mut stores = [0; 2];
+                for operation in operations(&module) {
+                    match operation.name().as_str().unwrap() {
+                        "nvvm.wgmma.commit.group.sync.aligned" => commits += 1,
+                        "nvvm.wgmma.wait.group.sync.aligned" => {
+                            let bound =
+                                operation.attribute("group").unwrap().unwrap().cast::<IntegerAttributeRef>().unwrap();
+                            waits.push((commits, bound.signless_value()));
+                        }
+                        "memref.store" => {
+                            let index = operation.operand_value(2).unwrap();
+                            if index.cast::<BlockArgumentRef>().is_none()
+                                && producer(index).name().as_str() == Ok("arith.xori")
+                            {
+                                packed += 1;
+                            }
+                        }
+                        "llvm.extractvalue" => {
+                            assert_eq!(waits.last(), Some(&(4, 0)));
+                            let source = producer(operation.operand_value(0).unwrap());
+                            let index = [b, d].iter().position(|&last| last == source).unwrap();
+                            stores[index] += 1;
+                        }
+                        _ => (),
+                    }
+                }
+                assert_eq!(waits, expected);
+                assert_eq!(packed, if shared { 2 } else { 3 });
+                assert_eq!(stores, [8, 8]);
+                assert_serializes(&module);
+            }
+        }
+    }
+
+    #[test]
+    fn test_plan_plan_wgmma_pairs() {
+        let target = Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let independent = wgmma_pair(16, WgmmaPair::Explicit);
+        let kernel = independent.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let first = work.entry().product(0).unwrap();
+        let choice = Schedule::ordinary(&work)
+            .with_wgmma(&first, |groups| {
+                for _ in 0..2 {
+                    groups.issue()?;
+                    groups.commit()?;
+                }
+                groups.wait(0)
+            })
+            .unwrap();
+
+        // The explicit order matches one product's default boundaries but requires its own final wait.
+        let ordered = options.clone().with_loop_schedule(choice);
+        let key = |options| {
+            let report = Compiler.report(&kernel, &target, options, &schedule);
+            Compiler.code_generation_key(&target, options, &report).unwrap()
+        };
+        assert_ne!(key(&options), key(&ordered));
+        let ordinary = Plan::new(&kernel, &target, &ordered, &schedule).unwrap();
+        assert!(ordinary.wgmma_pairs.is_empty());
+        let paired = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(ordinary.shared_memory.bytes, paired.shared_memory.bytes + 64 * 32 * 2);
+        let serial = KernelSchedule::new();
+        assert!(Plan::new(&kernel, &target, &options, &serial).unwrap().wgmma_pairs.is_empty());
+
+        // The second accumulator either depends on the first or needs more registers than a single wide product.
+        for definition in [wgmma_pair(16, WgmmaPair::Dependent), wgmma_pair(136, WgmmaPair::Explicit)] {
+            let kernel = definition.verify().unwrap();
+            let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+            assert!(plan.wgmma_pairs.is_empty());
+        }
+    }
+
+    #[test]
     fn test_lowering_wgmma_initial_accumulator() {
         let definition = wgmma_accumulate_definition(64, [DataType::BF16; 2]);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert_eq!(report.effective_schedule().pipeline_stages(), NonZeroUsize::new(2));
@@ -1226,17 +1750,17 @@ mod tests {
         let [first, second] = named_operations(&module, "nvvm.wgmma.mma_async");
         assert_eq!(producer(second.operand_value(0).unwrap()), first);
 
-        // Walk backwards through the eight register inserts. Thread 43 starts with the same four pairs in rows 18 and
-        // 26 that it will store after the last wait.
-        let mut accumulator = first.operand_value(0).unwrap();
-        for (register, address) in [294, 295, 422, 423, 302, 303, 430, 431].into_iter().enumerate().rev() {
-            let insert = producer(accumulator);
-            assert_eq!(insert.name().as_str(), Ok("llvm.insertvalue"));
-            assert_eq!(insert.dense_integer_64_array_attribute("position").unwrap().value(0), register as i64);
-            let load = producer(insert.operand_value(1).unwrap());
+        // Thread 43 starts with the same four pairs in rows 18 and 26 that it will store after the last wait.
+        let registers = producer(first.operand_value(0).unwrap());
+        assert_eq!(registers.name().as_str(), Ok("llvm.inline_asm"));
+        assert_eq!(
+            registers.string_attribute("constraints").unwrap().string().as_str(),
+            Ok("=r,=r,=r,=r,=r,=r,=r,=r,0,1,2,3,4,5,6,7"),
+        );
+        for (register, address) in [294, 295, 422, 423, 302, 303, 430, 431].into_iter().enumerate() {
+            let load = producer(registers.operand_value(register).unwrap());
             assert_eq!(load.name().as_str(), Ok("memref.load"));
             assert_eq!(index_at(load.operand_value(1).unwrap(), 0, 43), address);
-            accumulator = insert.operand_value(0).unwrap();
         }
         assert_serializes(&module);
 
@@ -1249,7 +1773,7 @@ mod tests {
                 if reason.contains("M = 64"),
         ));
 
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(10, 0).unwrap();
         let result = Compiler.module(&context, &kernel, &target, &options, &schedule);
         assert!(matches!(
             result.map_err(Error::into_cause),
@@ -1276,8 +1800,8 @@ mod tests {
             }
         }
 
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::default();
         let addresses = [294, 295, 422, 423, 302, 303, 430, 431];
         for (data_types, accumulator_type, registers, instruction) in [
@@ -1305,18 +1829,13 @@ mod tests {
             assert_eq!(producer(second.operand_value(0).unwrap()), first);
 
             // Thread 43 owns the same elements for every accumulator type. A register holds two adjacent `F16` columns.
-            let mut accumulator = first.operand_value(0).unwrap();
+            let initial = producer(first.operand_value(0).unwrap());
             let mut loads = Vec::new();
-            for register in (0..registers).rev() {
-                let insert = producer(accumulator);
-                assert_eq!(insert.name().as_str(), Ok("llvm.insertvalue"));
-                assert_eq!(insert.dense_integer_64_array_attribute("position").unwrap().value(0), register as i64);
+            for register in 0..registers {
                 let mut elements = Vec::new();
-                collect_loads(insert.operand_value(1).unwrap(), &mut elements);
+                collect_loads(initial.operand_value(register).unwrap(), &mut elements);
                 loads.push(elements);
-                accumulator = insert.operand_value(0).unwrap();
             }
-            loads.reverse();
             assert_eq!(loads, addresses.chunks(8 / registers).map(<[usize]>::to_vec).collect::<Vec<_>>());
 
             let mut stores = Vec::new();
@@ -1351,7 +1870,8 @@ mod tests {
 
             let restored_context = Context::new();
             let restored = deserialize(&restored_context, &serialize(&module).unwrap());
-            for operation in named_operations::<2>(&restored, "llvm.inline_asm") {
+            let [_, first, second] = named_operations(&restored, "llvm.inline_asm");
+            for operation in [first, second] {
                 let assembly = operation.string_attribute("asm_string").unwrap().string().to_string();
                 assert!(assembly.contains(instruction), "{assembly}");
             }
@@ -1363,15 +1883,16 @@ mod tests {
         let context = Context::new();
         let module = Compiler.module(&context, &definition.verify().unwrap(), &target, &options, &schedule).unwrap();
         let [first, _] = named_operations(&module, "nvvm.wgmma.mma_async");
-        let insert = producer(first.operand_value(0).unwrap());
-        assert_eq!(integer_constant(insert.operand_value(1).unwrap()), 0);
+        let initial = producer(first.operand_value(0).unwrap());
+        assert_eq!(integer_constant(initial.operand_value(0).unwrap()), 0);
         assert_wgmma_layout(&module, [4 * 64 + 32, 36 * 16 + 4], [400, 404]);
         assert_serializes(&module);
     }
 
     #[test]
     fn test_lowering_wgmma_i8_rejects_incompatible_contracts() {
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         for (contraction, columns, expected) in [
             (32, 24, None),
             (32, 48, None),
@@ -1386,7 +1907,7 @@ mod tests {
             let definition = definition(operation, [DataType::I8; 2], contraction, columns);
             let kernel = definition.verify().unwrap();
             let context = Context::new();
-            let result = Compiler.module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default());
+            let result = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default());
             let reason = result.err().map(|error| match error.into_cause() {
                 Error::Unsupported { operation: "mosaic_gpu.wgmma", reason } => reason,
                 error => panic!("unexpected error {error}"),
@@ -1417,8 +1938,8 @@ mod tests {
             .unwrap();
 
         // The default pipeline depth affects no instructions once the schedule specifies every wait.
-        let options = Options::default().with_loop_schedule(order);
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_loop_schedule(order);
+        let target = Target::new(9, 0).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(9).unwrap());
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert_eq!(report.effective_schedule().pipeline_stages(), None);
@@ -1447,9 +1968,9 @@ mod tests {
 
     #[test]
     fn test_lowering_wgmma_fp8() {
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
-        let options = Options::default();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let formats = [(DataType::F8E4M3FN, "e4m3"), (DataType::F8E5M2, "e5m2")];
         for (left, a) in formats {
             for (right, b) in formats {
@@ -1484,8 +2005,8 @@ mod tests {
 
     #[test]
     fn test_lowering_wgmma_fp8_rejects_incompatible_contracts() {
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let schedule = KernelSchedule::default();
         let types = [DataType::F8E5M2, DataType::F8E4M3FN];
         let operation = KernelOperation::Extension(GpuOperation::Wgmma { accumulate: false });
@@ -1516,11 +2037,10 @@ mod tests {
             16,
         );
         let kernel = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let mlir_context = Context::new();
-        let module = Compiler
-            .module(&mlir_context, &kernel, &target, &Options::default(), &KernelSchedule::default())
-            .unwrap();
+        let module = Compiler.module(&mlir_context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
         assert!(module.verify().unwrap());
 
         assert_wgmma_layout(&module, [4 * 32 + 16, 20 * 16 + 4], [200, 204]);
@@ -1567,9 +2087,9 @@ mod tests {
         .unwrap();
 
         let mlir_context = Context::new();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
         let kernel = definition.verify().unwrap();
-        let options = Options::default().with_mma(Mma::Wgmma);
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
         let schedule = KernelSchedule::default();
         let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
 

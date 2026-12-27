@@ -33,8 +33,8 @@
 //! The [`collective`](crate::kernels::gpu::scheduling::collectives) module lists all completion barriers of the
 //! schedule along with their users.
 
-use ryft_mlir::dialects::{arith, llvm, nvvm, scf};
-use ryft_mlir::{Block, DetachedBlock, Type, TypeRef, UnknownLocationRef};
+use ryft_mlir::dialects::{llvm, nvvm};
+use ryft_mlir::{Block, DetachedBlock, Type};
 
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
@@ -109,22 +109,6 @@ impl<'c, 't> Lowering<'c, 't> {
         self.warp_barrier(block, barriers.placement.join(WarpJoin::Reduction).index(), REDUCTION_THREADS.len())
     }
 
-    /// Synchronizes a fixed set of whole warps in one block. The aligned `nvvm.barrier` operation would require every
-    /// thread in the block to execute the same instruction.
-    ///
-    /// # Parameters
-    ///
-    ///   - `block`: MLIR block that receives the operation.
-    ///   - `id`: Native barrier index, which must be below 16. Groups of warps that synchronize independently need
-    ///     different indices.
-    ///   - `threads`: Number of threads that must arrive, which must be a non-zero multiple of 32.
-    fn warp_barrier(&self, block: &mut DetachedBlock<'c, 't>, id: usize, threads: usize) -> Result<(), Error> {
-        debug_assert!(id < 16 && threads != 0 && threads.is_multiple_of(32));
-        let id = self.integer(block, 32, id as u64)?;
-        let threads = self.integer(block, 32, threads as u64)?;
-        self.void_intrinsic(block, "llvm.nvvm.barrier.cta.sync.count", &[id, threads])
-    }
-
     /// Initializes a local completion barrier with the expected number of arrivals per phase. A single thread must run
     /// the operation, and the caller must publish it before any thread of either block uses the barrier.
     pub(super) fn init_signal(
@@ -170,7 +154,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Returns the address of the leader's copy of `barrier` in the cluster address space. Both blocks contribute to
     /// this single barrier, which has the same shared memory offset in the leader as `barrier` has locally.
-    pub(super) fn leader_barrier(
+    pub(crate) fn leader_barrier(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barrier: KernelValue<'c, 't>,
@@ -190,16 +174,7 @@ impl<'c, 't> Lowering<'c, 't> {
         completion: Completion,
     ) -> Result<(), Error> {
         let leader = self.leader_barrier(block, barriers.completion(completion))?;
-        let one = self.integer(block, 32, 1)?;
-
-        // The mapped pointer selects the destination. Disable multicast and leave the CTA mask empty.
-        let mask = self.integer(block, 32, 0)?;
-        let multicast = self.integer(block, 1, 0)?;
-        self.void_intrinsic(
-            block,
-            "llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster",
-            &[leader, one, mask, multicast],
-        )
+        self.arrive_cluster_barrier(block, leader)
     }
 
     /// Waits until the phase of `barrier` with parity `phase` completes. Only a thread of the leader can run this wait,
@@ -211,21 +186,7 @@ impl<'c, 't> Lowering<'c, 't> {
         barrier: KernelValue<'c, 't>,
         phase: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
-        let mut condition = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-        let ready = self.integer_intrinsic(
-            &mut condition,
-            "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta",
-            &[barrier, phase],
-            1,
-        )?;
-        let one = self.integer(&mut condition, 1, 1)?;
-        let pending = append(&mut condition, arith::xori(ready, one, self.location)?)?;
-        condition.append_operation(scf::condition(pending, &[], self.location)?)?;
-
-        let mut body = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-        body.append_operation(scf::r#yield(&[], self.location)?)?;
-        block.append_operation(scf::r#while(&[], &[], condition.try_into()?, body.try_into()?, self.location)?)?;
-        Ok(())
+        self.wait_cluster_barrier(block, barrier, phase)
     }
 }
 

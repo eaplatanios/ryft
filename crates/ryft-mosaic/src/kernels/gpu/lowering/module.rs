@@ -45,13 +45,16 @@
 //!   | 3 to 5          | Thread index in the block (`x`, `y`, `z`)      | Always             |
 //!   | 6 to 8          | Launch grid extents, in blocks                 | Always             |
 //!   | 9 to 11         | Block extents, in threads                      | Always             |
-//!   | 12 to 14        | Cluster index (`x`, `y`, `z`)                  | Two-block clusters |
-//!   | 15 to 17        | Launch grid extents, in clusters               | Two-block clusters |
+//!   | 12 to 14        | Cluster index (`x`, `y`, `z`)                  | Clustered launches |
+//!   | 15 to 17        | Launch grid extents, in clusters               | Clustered launches |
 //!
 //! The kernel body reads argument 3 as its thread index and argument 9 as the number of threads. A single block finds
-//! its logical program through argument 0. A cluster uses argument 12 instead, and argument 0 modulo the cluster size
-//! is the rank of the block within its cluster. A persistent worker starts with that program and then advances by the
-//! number of workers. With a dynamic grid, a block takes every program after its first from the hardware queue.
+//! its logical program through argument 0. In a cluster, each consecutive pair of blocks runs one program. Argument
+//! 12 selects a group of programs and argument 0 modulo the cluster size selects a block within that group.
+//!
+//! A persistent worker starts with its assigned program and advances by the number of workers. A
+//! [dynamic grid](crate::kernels::gpu::scheduling::Schedule::with_dynamic_grid) claims an entire cluster at a time.
+//! Every pair joins the claim even if its program lies beyond the end of the grid.
 //!
 //! # Serialization
 //!
@@ -75,7 +78,7 @@ use crate::kernels::gpu::lowering::pipeline::panel_columns;
 use crate::kernels::gpu::lowering::validation::validate_array;
 use crate::kernels::gpu::lowering::{KernelValue, Lowering, Participants, Plan, SharedMemory, append};
 use crate::kernels::gpu::operations::GpuOperation;
-use crate::kernels::gpu::{Error, Target};
+use crate::kernels::gpu::{Error, Launch, Target};
 
 /// Size in bytes of one CUDA tensor map (i.e., one TMA descriptor) passed by value to the outlined kernel. The
 /// descriptors count toward the kernel's parameter limit, which bounds how many copies a kernel can plan.
@@ -97,18 +100,31 @@ pub(super) const TMA_DESCRIPTOR_BYTES: usize = 128;
 ///   row 2  │ A2 │ B2 │                              then the next group
 /// ```
 ///
-/// The resulting tensor maps for a parameter of shape `[height, pitch]` list the slowest axis first.
+/// `Interleaved` is the variant of `Swizzled` that moves on to the next group after every eight rows. Shared memory
+/// then holds `A0 … A7 B0 … B7 A8 … A15 B8 …`.
 ///
-///   | Variant    | Tensor Map Shape                 | Window                           | Swizzle         |
-///   | ---------- | -------------------------------- | -------------------------------- | --------------- |
-///   | `Whole`    | Parameter shape                  | Parameter shape                  | None            |
-///   | `Rows`     | `[height, pitch / group, group]` | `[rows, columns / group, group]` | None            |
-///   | `Swizzled` | `[pitch / group, height, group]` | `[columns / group, rows, group]` | 64 or 128 bytes |
-#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+/// The tensor maps list the slowest axis first. Matrix parameters have shape `[height, pitch]`. The swizzle is given
+/// in bytes.
+///
+///   | Variant       | Tensor Map Shape                        | Window                                  | Swizzle   |
+///   | ------------- | --------------------------------------- | --------------------------------------- | --------- |
+///   | `Whole`       | Parameter shape                         | Parameter shape                         | None      |
+///   | `Gather`      | `[height, pitch]`                       | `[1, columns]`                          | None      |
+///   | `Image`       | Parameter shape                         | `[pixels, channels]`                    | None      |
+///   | `Rows`        | `[height, pitch / group, group]`        | `[rows, columns / group, group]`        | None      |
+///   | `Swizzled`    | `[pitch / group, height, group]`        | `[columns / group, rows, group]`        | 64 or 128 |
+///   | `Interleaved` | `[height / 8, pitch / group, 8, group]` | `[rows / 8, columns / group, 8, group]` | 64 or 128 |
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) enum TmaWindow {
     /// The entire dense parameter in its original shape. Explicit asynchronous copies use it, as does an atomic
     /// addition of a complete tile. Every extent is at most 256.
     Whole,
+
+    /// Four independently selected rows share a start column. The tensor map describes one row.
+    Gather(usize),
+
+    /// Consecutive pixels in a channels-last image, with unit spatial strides and no swizzle.
+    Image([usize; 2]),
 
     /// Consecutive rows of a potentially strided matrix, stored densely. A group has 256 columns, or all columns of a
     /// narrower window. Tile reductions from an ordinary shared array use it.
@@ -119,6 +135,12 @@ pub(super) enum TmaWindow {
     /// matrix inputs that the tensor cores read and for the slabs of a reduced product. Explicit products use it for
     /// the same inputs and for the slabs of a streamed store.
     Swizzled([usize; 2]),
+
+    /// Swizzled groups as in [`Self::Swizzled`] that alternate after every eight rows. The number of rows and the first
+    /// row must be multiples of eight. No window reaches the rows after the last complete set of eight. Adjacent groups
+    /// of the same global rows arrive one after the other, which suits the row-major parameter better. The inputs of a
+    /// product stream use it.
+    Interleaved([usize; 2]),
 }
 
 /// Builds a Mosaic GPU module using the native runtime's host buffer ABI.
@@ -138,7 +160,8 @@ pub(super) enum TmaWindow {
 /// # Parameters
 ///
 ///   - `mlir_context`: Context that owns the module.
-///   - `target`: Supplies the compute capability, the threads per block and the blocks per cluster.
+///   - `target`: Supplies the compute capability.
+///   - `launch`: Supplies the threads per block and the blocks per cluster.
 ///   - `kernel_name`: Name of the module and prefix of the host entry point.
 ///   - `buffer_layout`: Pairs of a slot in the native pointer array and the static, dense row-major type of the buffer.
 ///     Untiled explicit row-major layouts are accepted.
@@ -156,6 +179,7 @@ pub(super) enum TmaWindow {
 pub(super) fn build<'c, 't, B>(
     mlir_context: &'c Context<'t>,
     target: &Target,
+    launch: Launch,
     kernel_name: &str,
     buffer_layout: &[(usize, ArrayType)],
     shared_memory: &SharedMemory,
@@ -178,15 +202,15 @@ where
         return Err(Error::Invalid { message: "buffer layout or launch grid exceeds native ABI limits".to_owned() });
     }
 
-    if !grid[0].is_multiple_of(target.blocks_per_cluster() as usize) {
+    if !grid[0].is_multiple_of(launch.blocks_per_cluster() as usize) {
         return Err(Error::Invalid { message: "physical grid must be divisible by the cluster dimensions".to_owned() });
     }
 
     mlir_context.load_dialect(DialectHandle::mosaic_gpu()?)?;
 
     let compute_capability = target.compute_capability();
-    let clustered = target.blocks_per_cluster() != 1;
-    let block = [target.threads_per_block() as usize, 1, 1];
+    let clustered = launch.blocks_per_cluster() != 1;
+    let block = [launch.threads_per_block() as usize, 1, 1];
     let location = mlir_context.unknown_location();
     let module = mlir_context.module(location)?;
 
@@ -204,6 +228,33 @@ where
 
     // Every kernel declares the TMA descriptor initializer and a scratch global in constant memory.
     // The runtime supplies its size.
+    if tma_sources.iter().any(|(_, window)| matches!(window, TmaWindow::Image(_))) {
+        let arguments = [
+            pointer_type,
+            pointer_type,
+            i64_type,
+            i64_type,
+            pointer_type,
+            pointer_type,
+            i64_type,
+            pointer_type,
+            pointer_type,
+            i64_type,
+            i64_type,
+            pointer_type,
+        ];
+        module.body()?.append_operation(func::func(
+            "mosaic_gpu_init_tma_im2col_desc",
+            func::FuncAttributes {
+                arguments: arguments.into_iter().map(Into::into).collect(),
+                visibility: SymbolVisibility::Private,
+                ..Default::default()
+            },
+            mlir_context.region(),
+            location,
+        )?)?;
+    }
+
     let descriptor_initializer_arguments =
         [pointer_type, pointer_type, i64_type, i64_type, pointer_type, pointer_type, i64_type, pointer_type];
     module.body()?.append_operation(func::func(
@@ -265,7 +316,7 @@ where
 
     let cluster_dimensions = if clustered {
         let mut dimensions = Vec::with_capacity(3);
-        for size in [target.blocks_per_cluster(), 1, 1] {
+        for size in [launch.blocks_per_cluster(), 1, 1] {
             dimensions.push(append(
                 &mut function_block,
                 arith::constant(mlir_context.integer_attribute(index_type, size as i64), location)?,
@@ -364,9 +415,46 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Runs the initial program and one more program per successful cancellation. All threads read the same response.
-    /// The wait publishes the asynchronous write and the fence and barrier protect the response from reuse while
-    /// another thread is reading it.
+    /// Runs the programs of a persistent worker with a deferred output store. The offset identifies the previous
+    /// program's destination and the phase selects which accumulator receives the current product. Advancing the phase
+    /// on every iteration lets the final drain select the previous accumulator even when the worker runs only once.
+    /// A worker with no programs retains the initial offset indicating that there is nothing to store.
+    pub(super) fn persistent_grid(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        first: KernelValue<'c, 't>,
+        parallel_count: usize,
+        stride: KernelValue<'c, 't>,
+        run: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let location = self.location;
+        let upper = self.index(block, parallel_count)?;
+        let index = self.mlir_context.index_type().as_ref();
+        let word = self.mlir_context.signless_integer_type(32).as_ref();
+        let mut body = self.mlir_context.block(&[(index, location), (word, location), (index, location)]);
+        let current = body.argument(0)?.as_ref();
+        let phase = body.argument(1)?.as_ref();
+
+        let store = self.deferred_store.as_mut().unwrap();
+        let initial = [store.phase, store.offset];
+        store.phase = phase;
+        store.offset = body.argument(2)?.as_ref();
+        run(self, &mut body, current)?;
+
+        let one = self.integer(&mut body, 32, 1)?;
+        let phase = append(&mut body, arith::xori(phase, one, location)?)?;
+        let store = self.deferred_store.as_mut().unwrap();
+        body.append_operation(scf::r#yield(&[phase, store.offset], location)?)?;
+        let result =
+            block.append_operation(scf::r#for(first, upper, stride, &initial, false, body.try_into()?, location)?)?;
+        store.phase = result.result(0)?.as_ref();
+        store.offset = result.result(1)?.as_ref();
+        Ok(())
+    }
+
+    /// Runs the programs assigned to this cluster, then those of each cluster it successfully cancels. All threads
+    /// read the same response. The wait publishes the asynchronous write and the fence and barrier protect the
+    /// response from reuse while another thread is reading it.
     ///
     /// ```text
     /// cluster leader  request ───────────┐                             next request
@@ -374,12 +462,24 @@ impl<'c, 't> Lowering<'c, 't> {
     /// all threads     current program ── wait ── query ── fence ── barrier ─┘
     /// ```
     ///
-    /// In a two-block cluster the leader multicasts the response to the same address in both blocks. Each block
-    /// initializes and waits on its own barrier. A failed request ends the loop. Both querying the coordinates of
-    /// a failed request and issuing another request after failure have undefined behavior.
+    /// In a clustered launch, the first block multicasts the response to the same address in every block of the
+    /// cluster. Each block initializes and waits on its own barrier. A failed request ends the loop. Both querying
+    /// the coordinates of a failed request and issuing another request after failure have undefined behavior.
+    ///
+    /// A deferred store carries its destination offset through the loop and shares the claim barrier's phase.
+    /// Even a failed claim forwards the current program's offset and the next phase to the final drain.
+    ///
+    /// # Parameters
+    ///
+    ///   - `block`: Launch body, outside any guard on the program index.
+    ///   - `launch`: Physical dimensions of the cluster whose first block the request identifies.
+    ///   - `initial`: Cluster index along `x`, or the block index for a single block.
+    ///   - `storage`: Shared storage for a 16-byte response followed by an 8-byte completion barrier.
+    ///   - `run`: Decodes a cluster index and runs the active programs. Only this step may skip a pair at the tail.
     pub(super) fn dynamic_grid(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
+        launch: Launch,
         initial: KernelValue<'c, 't>,
         storage: KernelValue<'c, 't>,
         run: impl FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
@@ -397,64 +497,140 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
 
-        self.barrier(block)?;
+        // Each issuer fenced its barrier. All pairs, including idle ones, join the first multicast.
+        if self.pair_base.is_some() {
+            self.block_barrier(block)?;
+            self.full_cluster_barrier(block)?;
+        } else {
+            self.rendezvous(block)?;
+        }
 
         let index = self.mlir_context.index_type().as_ref();
         let word = self.mlir_context.signless_integer_type(32).as_ref();
-        let zero = self.integer(block, 32, 0)?;
-        let arguments = [(index, location), (word, location)];
-        let mut program = self.mlir_context.block(&arguments);
+        let inputs: &[_] = match &self.deferred_store {
+            Some(store) => &[initial, store.phase, store.offset],
+            None => &[initial, self.integer(block, 32, 0)?],
+        };
+        let types = [index, word, index];
+        let arguments = types.map(|r#type| (r#type, location));
+        let arguments = &arguments[..inputs.len()];
+        let mut program = self.mlir_context.block(arguments);
         let current = program.argument(0)?.as_ref();
         let phase = program.argument(1)?.as_ref();
 
         // Each block receives 16 bytes, even though only one thread in the cluster issues the request.
         self.with_participants(&mut program, Participants::FirstThread, |lowering, first| {
-            let bytes = lowering.integer(first, 32, 16)?;
-            lowering.expect_transfer(first, barrier, bytes)?;
-
-            let request = |block: &mut DetachedBlock<'c, 't>, attributes| {
-                block.append_operation(nvvm::clusterlaunchcontrol_try_cancel(
-                    &[response, barrier],
-                    &[],
-                    attributes,
-                    false,
-                    location,
-                )?)?;
-                Ok(())
-            };
-
-            if let Some(rank) = lowering.cluster_rank {
-                let zero = lowering.index(first, 0)?;
-                let leader =
-                    append(first, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, location)?)?;
-                let multicast = [("multicast", lowering.mlir_context.unit_attribute().as_ref())];
-                lowering.when(first, leader, |block| request(block, &multicast))
-            } else {
-                request(first, &[])
-            }
+            lowering.claim_grid(first, response, barrier)
         })?;
 
+        if let Some(store) = &mut self.deferred_store {
+            store.phase = phase;
+            store.offset = program.argument(2)?.as_ref();
+        }
         run(self, &mut program, current)?;
 
-        if self.cluster_rank.is_some() {
-            // The peer must acquire the multicast write at cluster scope. The NVVM wait operation only supports block
-            // scope, so repeat the cluster intrinsic until the barrier changes phase.
-            let mut poll = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-            let ready = self.integer_intrinsic(
-                &mut poll,
-                "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta",
-                &[barrier, phase],
-                1,
-            )?;
-            let yes = self.integer(&mut poll, 1, 1)?;
-            let pending = append(&mut poll, arith::xori(ready, yes, location)?)?;
-            poll.append_operation(scf::condition(pending, &[], location)?)?;
-            let mut retry = self.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-            retry.append_operation(scf::r#yield(&[], location)?)?;
-            program.append_operation(scf::r#while(&[], &[], poll.try_into()?, retry.try_into()?, location)?)?;
+        if self.pair_rank.is_some() {
+            self.wait_cluster_barrier(&mut program, barrier, phase)?;
         } else {
             self.await_transfer(&mut program, barrier, phase)?;
         }
+
+        let pointer = append(&mut program, arith::trunci(address, word, location)?)?;
+        let (success, next) = self.query_grid(&mut program, launch, pointer)?;
+
+        // The next multicast overwrites every response. Even an idle pair must finish its reads before reuse.
+        self.fence_async_shared(&mut program)?;
+        self.block_barrier(&mut program)?;
+        if self.pair_rank.is_some() {
+            if self.deferred_store.is_some() {
+                // A single pair shares this rendezvous with the end of its program.
+                self.cluster_barrier(&mut program)?;
+            } else {
+                self.full_cluster_barrier(&mut program)?;
+            }
+            self.fence_async_shared_space(&mut program, nvvm::SharedSpace::Cluster)?;
+        }
+
+        let phase = append(&mut program, arith::xori(phase, one, location)?)?;
+        let outputs: &[_] = match &self.deferred_store {
+            Some(store) => &[next, phase, store.offset],
+            None => &[next, phase],
+        };
+
+        program.append_operation(scf::condition(success, outputs, location)?)?;
+
+        let mut body = self.mlir_context.block(arguments);
+        let values = body.arguments().map(|argument| Ok(argument?.as_ref())).collect::<Result<Vec<_>, Error>>()?;
+        body.append_operation(scf::r#yield(&values, location)?)?;
+        let result = block.append_operation(scf::r#while(
+            inputs,
+            &types[..inputs.len()],
+            program.try_into()?,
+            body.try_into()?,
+            location,
+        )?)?;
+
+        if let Some(store) = &mut self.deferred_store {
+            store.phase = result.result(1)?.as_ref();
+            store.offset = result.result(2)?.as_ref();
+        }
+
+        self.with_participants(block, Participants::FirstThread, |_, first| {
+            first.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, location)?)?;
+            Ok(())
+        })
+    }
+
+    /// Expects a response to a request for a grid index and requests it. In a cluster, only the first block issues the
+    /// request, and the response arrives at the same address in every block. The caller selects one thread per block.
+    ///
+    /// # Parameters
+    ///
+    ///   - `response`: Pointer to the 16 shared bytes that receive the response.
+    ///   - `barrier`: Pointer to the barrier that completes when the response has arrived.
+    pub(super) fn claim_grid(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        response: KernelValue<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        let location = self.location;
+        let bytes = self.integer(block, 32, 16)?;
+        self.expect_transfer(block, barrier, bytes)?;
+
+        let request = |block: &mut DetachedBlock<'c, 't>, attributes| {
+            block.append_operation(nvvm::clusterlaunchcontrol_try_cancel(
+                &[response, barrier],
+                &[],
+                attributes,
+                false,
+                location,
+            )?)?;
+            Ok(())
+        };
+
+        if let Some(rank) = self.pair_rank {
+            // Rank zero leads its own pair. Only rank zero of the first pair can claim another cluster.
+            let rank =
+                if let Some(base) = self.pair_base { append(block, arith::addi(base, rank, location)?)? } else { rank };
+            let zero = self.index(block, 0)?;
+            let leader = append(block, arith::cmpi(rank, zero, arith::IntegerComparisonPredicate::Equal, location)?)?;
+            let multicast = [("multicast", self.mlir_context.unit_attribute().as_ref())];
+            self.when(block, leader, |block| request(block, &multicast))
+        } else {
+            request(block, &[])
+        }
+    }
+
+    /// Reads a response at a 32-bit shared address. Returns whether the request succeeded, together with the launch
+    /// index of the cluster or block that it returned, which is only valid in that case.
+    pub(super) fn query_grid(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        launch: Launch,
+        response: KernelValue<'c, 't>,
+    ) -> Result<(KernelValue<'c, 't>, KernelValue<'c, 't>), Error> {
+        let location = self.location;
 
         // LLVM can speculate the coordinate intrinsic out of a conditional. Keep the test and predicated query in one
         // instruction sequence. A failed claim returns all ones, outside the signed 32-bit launch range.
@@ -468,48 +644,24 @@ impl<'c, 't> Lowering<'c, 't> {
             "  @success clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 $0, response;\n",
             "}",
         );
-        let pointer = append(&mut program, arith::trunci(address, word, location)?)?;
-        let id = self.inline_assembly(&mut program, query, "=r,r,~{memory}", &[pointer], word)?;
-        let failure = self.integer(&mut program, 32, u32::MAX.into())?;
-        let success =
-            append(&mut program, arith::cmpi(id, failure, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
+        let word = self.mlir_context.signless_integer_type(32).as_ref();
+        let id = self.inline_assembly(block, query, "=r,r,~{memory}", &[response], word)?;
+        let failure = self.integer(block, 32, u32::MAX.into())?;
+        let success = append(block, arith::cmpi(id, failure, arith::IntegerComparisonPredicate::NotEqual, location)?)?;
 
         // The returned coordinate identifies the first block. The grid decoder takes the cluster index instead.
-        let next = append(&mut program, arith::index_castui(id, index, location)?)?;
-        let next = if self.cluster_rank.is_some() {
-            let size = self.index(&mut program, 2)?;
-            append(&mut program, arith::divui(next, size, location)?)?
+        let next = append(block, arith::index_castui(id, self.mlir_context.index_type(), location)?)?;
+        let next = if self.pair_rank.is_some() {
+            let size = self.index(block, launch.blocks_per_cluster() as usize)?;
+            append(block, arith::divui(next, size, location)?)?
         } else {
             next
         };
 
-        // Publish the local reads before either block can start the next asynchronous write to both responses.
-        self.fence_async_shared(&mut program)?;
-        self.barrier(&mut program)?;
-        if self.cluster_rank.is_some() {
-            self.fence_async_shared_space(&mut program, nvvm::SharedSpace::Cluster)?;
-        }
-
-        let phase = append(&mut program, arith::xori(phase, one, location)?)?;
-        program.append_operation(scf::condition(success, &[next, phase], location)?)?;
-        let mut body = self.mlir_context.block(&arguments);
-        let values = [body.argument(0)?.as_ref(), body.argument(1)?.as_ref()];
-        body.append_operation(scf::r#yield(&values, location)?)?;
-        block.append_operation(scf::r#while(
-            &[initial, zero],
-            &[index, word],
-            program.try_into()?,
-            body.try_into()?,
-            location,
-        )?)?;
-
-        self.with_participants(block, Participants::FirstThread, |_, first| {
-            first.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, location)?)?;
-            Ok(())
-        })
+        Ok((success, next))
     }
 
-    /// Decodes one launch index. A dynamic grid supplies the index of a canceled cluster on each subsequent visit.
+    /// Decodes the logical program assigned to one block or pair of blocks.
     pub(super) fn program<Extension: KernelExtension + Into<GpuOperation>>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -527,9 +679,18 @@ impl<'c, 't> Lowering<'c, 't> {
             remaining = append(block, arith::divui(remaining, count, location)?)?;
         }
 
-        // Decode the flattened launch index with the last parallel axis varying fastest.
+        // Usually the last parallel axis varies fastest. For a rectangular grid of independent product
+        // tiles, traverse the shorter axis first to limit the number of distinct inputs in each pass.
+        let store = if plan.stream.is_some() { plan.matrix.stores.keys().next().copied() } else { plan.deferred_store };
+        let short_first = matches!(plan.grid_extents.as_slice(), [rows, columns] if rows < columns)
+            && store.is_some_and(|load| {
+                let output = plan.matrix.stores[&load].parameter();
+                let mapping = kernel.definition().operation().parameters()[output].mapping();
+                mapping.tiling_axes().is_some_and(|axes| axes == [Some(0), Some(1)])
+            });
         let mut coordinates = vec![self.index(block, 0)?; plan.grid_extents.len()];
-        for axis in (0..coordinates.len()).rev() {
+        for index in 0..coordinates.len() {
+            let axis = if short_first { index } else { coordinates.len() - 1 - index };
             if kernel.definition().operation().grid().axes()[axis].execution() == GridExecution::Parallel {
                 let extent = self.index(block, plan.grid_extents[axis])?;
                 coordinates[axis] = append(block, arith::remui(remaining, extent, location)?)?;
@@ -568,9 +729,12 @@ pub(super) fn element_type<'c, 't>(
 ) -> Result<TypeRef<'c, 't>, Error> {
     Ok(match data_type {
         DataType::Boolean => mlir_context.signless_integer_type(1).as_ref(),
-        DataType::I8 | DataType::U8 | DataType::F8E4M3FN | DataType::F8E5M2 | DataType::F8E8M0FNU => {
-            mlir_context.signless_integer_type(8).as_ref()
-        }
+        DataType::I8
+        | DataType::U8
+        | DataType::F8E4M3FN
+        | DataType::F8E5M2
+        | DataType::F8E5M3FNU
+        | DataType::F8E8M0FNU => mlir_context.signless_integer_type(8).as_ref(),
         DataType::I32 | DataType::U32 => mlir_context.signless_integer_type(32).as_ref(),
         DataType::I64 | DataType::U64 => mlir_context.signless_integer_type(64).as_ref(),
         DataType::F16 => mlir_context.float16_type().as_ref(),
@@ -823,8 +987,11 @@ fn tma_descriptors<'c, 't>(
         };
 
         let (rank, sizes, strides, window, swizzle) = match matrix {
-            TmaWindow::Whole => {
-                validate_tma_type(r#type)?;
+            TmaWindow::Gather(width) => (2, vector(shape)?, vector(&[shape[1], 1])?, vector(&[1, width])?, 16),
+            TmaWindow::Whole | TmaWindow::Image(_) => {
+                if matrix == TmaWindow::Whole {
+                    validate_tma_type(r#type)?;
+                }
                 let sizes = vector(shape)?;
                 let strides = (0..shape.len()).map(|axis| shape[axis + 1..].iter().product()).collect::<Vec<_>>();
                 (shape.len(), sizes, vector(&strides)?, sizes, 16)
@@ -848,6 +1015,15 @@ fn tma_descriptors<'c, 't>(
                 let window = vector(&[columns / group, rows, group])?;
                 (3, sizes, strides, window, group * r#type.data_type().bit_width() / 8)
             }
+            TmaWindow::Interleaved([rows, columns]) => {
+                // Visit eight rows of every selected group before moving to the next eight rows.
+                let group = panel_columns(r#type.data_type(), columns);
+                let pitch = shape[1];
+                let sizes = vector(&[shape[0] / 8, pitch / group, 8, group])?;
+                let strides = vector(&[8 * pitch, group, pitch, 1])?;
+                let window = vector(&[rows / 8, columns / group, 8, group])?;
+                (4, sizes, strides, window, group * r#type.data_type().bit_width() / 8)
+            }
         };
 
         let count = constant(block, rank)?;
@@ -870,15 +1046,31 @@ fn tma_descriptors<'c, 't>(
 
         // The initializer maps 16 to CU_TENSOR_MAP_SWIZZLE_NONE.
         let swizzle = constant(block, swizzle)?;
+        let mut arguments = vec![descriptor, source_pointer, element, count, sizes, strides, swizzle];
+        let initializer = if let TmaWindow::Image([pixels, channels]) = matrix {
+            // The image indices already include the filter offsets. The bounding box covers the whole image.
+            let word = mlir_context.signless_integer_type(32);
+            let mut spatial = |value| -> Result<_, Error> {
+                let length = constant(block, rank - 2)?;
+                let array = append(block, llvm::alloca(length, word, pointer_type, Some(4), false, location)?)?;
+                let scalar = append(block, arith::constant(mlir_context.integer_attribute(word, value), location)?)?;
+                for axis in 0..rank - 2 {
+                    let pointer = address(block, array, word.as_ref(), axis)?;
+                    block.append_operation(llvm::store(scalar, pointer, None, false, location)?)?;
+                }
+                Ok(array)
+            };
+            let corner = spatial(0)?;
+            let step = spatial(1)?;
+            arguments.extend([corner, corner, constant(block, channels)?, constant(block, pixels)?, step]);
+            "mosaic_gpu_init_tma_im2col_desc"
+        } else {
+            arguments.push(window);
+            "mosaic_gpu_init_tma_desc"
+        };
         block.append_operation(func::call(
-            "mosaic_gpu_init_tma_desc",
-            func::CallProperties {
-                arguments: [descriptor, source_pointer, element, count, sizes, strides, swizzle, window]
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-                ..Default::default()
-            },
+            initializer,
+            func::CallProperties { arguments: arguments.into_iter().map(Into::into).collect(), ..Default::default() },
             location,
         )?)?;
     }
@@ -975,13 +1167,20 @@ mod tests {
 
     use super::*;
 
+    /// Isolates dynamic grid scheduling from the operations of each program.
+    fn dynamic_grid_definition(programs: usize) -> KernelDefinition {
+        let grid = Grid::new(vec![GridAxis::parallel(programs)]).unwrap();
+        KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap()
+    }
+
     #[test]
     fn test_build() {
         let mlir_context = Context::new();
-        let target = Target::new(12, 1).unwrap().with_threads_per_block(64).unwrap();
+        let target = Target::new(12, 1).unwrap();
         let module = build(
             &mlir_context,
             &target,
+            Launch::new(64).unwrap(),
             "mixed_buffers",
             &[(0, ArrayType::scalar(DataType::I32)), (2, ArrayType::new_static(DataType::F32, [2, 3]))],
             &SharedMemory::new(vec![(ArrayType::new_static(DataType::F32, [2, 3]), 16)], DEFAULT_SHARED_MEMORY_BYTES)
@@ -1032,6 +1231,7 @@ mod tests {
             let module = build(
                 &mlir_context,
                 &target,
+                Launch::new(32).unwrap(),
                 "shared_tile",
                 &[],
                 &SharedMemory::new(buffers, target.maximum_shared_memory_bytes()).unwrap(),
@@ -1066,6 +1266,7 @@ mod tests {
         let module = build(
             &mlir_context,
             &target,
+            Launch::new(32).unwrap(),
             "aligned_tiles",
             &[],
             &SharedMemory::new(storage, target.maximum_shared_memory_bytes()).unwrap(),
@@ -1097,10 +1298,12 @@ mod tests {
     #[test]
     fn test_build_cluster() {
         let mlir_context = Context::new();
-        let target = Target::new(9, 0).unwrap().with_blocks_per_cluster(2).unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let dimensions = Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap();
         let module = build(
             &mlir_context,
             &target,
+            dimensions,
             "clustered",
             &[],
             &SharedMemory::new(vec![(ArrayType::scalar(DataType::F32), 16)], DEFAULT_SHARED_MEMORY_BYTES).unwrap(),
@@ -1122,14 +1325,16 @@ mod tests {
         let segments = launch.attribute("operandSegmentSizes").unwrap().unwrap();
         assert_eq!(segments.to_string(), "array<i32: 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0>");
 
+        // Four blocks form two complete pairs but leave the last pair of a six-block cluster missing.
         let result = build(
             &mlir_context,
             &target,
+            dimensions.with_blocks_per_cluster(6).unwrap(),
             "invalid_cluster",
             &[],
             &SharedMemory::default(),
             &[],
-            [3, 1, 1],
+            [4, 1, 1],
             |_, _, _, _| panic!("invalid launch must be rejected before body construction"),
         );
         assert!(matches!(
@@ -1144,6 +1349,7 @@ mod tests {
         let result = build(
             &mlir_context,
             &Target::new(9, 0).unwrap(),
+            Launch::new(32).unwrap(),
             "empty",
             &[],
             &SharedMemory::default(),
@@ -1163,6 +1369,7 @@ mod tests {
         let result = build(
             &mlir_context,
             &Target::new(9, 0).unwrap(),
+            Launch::new(32).unwrap(),
             "invalid_slot",
             &[(i32::MAX as usize + 1, ArrayType::scalar(DataType::I32))],
             &SharedMemory::default(),
@@ -1182,7 +1389,7 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let work = LoopWork::new(&kernel).unwrap();
         let schedule = KernelSchedule::new();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(256).unwrap();
+        let target = Target::new(9, 0).unwrap();
         let mut keys = Vec::new();
         for limits in [[192, 64], [64, 192]] {
             // SAFETY: The test inspects the emitted operations without launching the kernel.
@@ -1237,10 +1444,11 @@ mod tests {
         );
 
         let context = Context::new();
-        let (module, _, _, bytes) = module(&context, &kernel, &target, &options, &schedule).unwrap();
+        let (module, _, _, bytes, _) = module(&context, &kernel, &target, &options, &schedule).unwrap();
         assert_eq!(bytes, 24);
         let [request] = named_operations(&module, "nvvm.clusterlaunchcontrol.try.cancel");
         assert!(request.attribute("multicast").unwrap().is_none());
+        let [] = named_operations(&module, "nvvm.cluster.wait");
         let [charge] = named_operations(&module, "nvvm.mbarrier.arrive.expect_tx");
         let [wait] = named_operations(&module, "nvvm.mbarrier.try_wait.parity");
         assert_eq!(request.operand_value(1).unwrap(), charge.operand_value(0).unwrap());
@@ -1271,9 +1479,7 @@ mod tests {
         let schedule = schedule.with_maximum_scratch_bytes(23);
         assert!(matches!(Plan::new(&kernel, &target, &options, &schedule), Err(Error::SharedMemory { .. })));
 
-        let grid = Grid::new(vec![GridAxis::parallel(0)]).unwrap();
-        let empty: KernelDefinition =
-            KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
+        let empty = dynamic_grid_definition(0);
         let kernel = empty.verify().unwrap();
         let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
         let options = Options::default().with_loop_schedule(LoopSchedule::Explicit(choice));
@@ -1285,16 +1491,14 @@ mod tests {
 
     #[test]
     fn test_lowering_dynamic_grid_cluster() {
-        let grid = Grid::new(vec![GridAxis::parallel(7)]).unwrap();
-        let definition: KernelDefinition =
-            KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
+        let definition = dynamic_grid_definition(7);
         let kernel = definition.verify().unwrap();
         let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
-        let options = Options::default().with_loop_schedule(LoopSchedule::Explicit(choice));
+        let launch = Launch::new(32).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch).with_loop_schedule(LoopSchedule::Explicit(choice));
         let schedule = KernelSchedule::new();
-        let cluster = |major, minor| Target::new(major, minor).unwrap().with_blocks_per_cluster(2).unwrap();
         let context = Context::new();
-        let module = Compiler.module(&context, &kernel, &cluster(10, 0), &options, &schedule).unwrap();
+        let module = Compiler.module(&context, &kernel, &Target::new(10, 0).unwrap(), &options, &schedule).unwrap();
 
         // Every block charges its local barrier. Only the first thread in the first block issues the request.
         let [request] = named_operations(&module, "nvvm.clusterlaunchcontrol.try.cancel");
@@ -1330,33 +1534,93 @@ mod tests {
         // Both barriers must be visible before the first multicast, and all readers must finish before reuse.
         let [publish] = named_operations(&module, "nvvm.fence.mbarrier.init");
         let [release, acquire] = named_operations(&module, "nvvm.fence.proxy");
+        let [start] = named_operations(&module, "nvvm.cluster.arrive.relaxed");
+        let [_, finish] = named_operations(&module, "nvvm.cluster.arrive");
         let [setup, _, reuse] = named_operations(&module, "nvvm.cluster.wait");
         let mut sequence = operations(&module).into_iter();
-        for event in [publish, setup, charge, request, wait, query, release, reuse, acquire, condition] {
+        for event in [publish, start, setup, charge, request, wait, query, release, finish, reuse, acquire, condition] {
             assert!(sequence.any(|operation| operation == event));
         }
         assert_serializes(&module);
 
         for supported in [
-            cluster(10, 3).with_ptx_version(8, 8),
-            cluster(10, 7).with_ptx_version(9, 4),
-            cluster(11, 0).with_ptx_version(9, 0),
-            cluster(12, 1).with_ptx_version(8, 8),
+            Target::new(10, 3).unwrap().with_ptx_version(8, 8),
+            Target::new(10, 7).unwrap().with_ptx_version(9, 4),
+            Target::new(11, 0).unwrap().with_ptx_version(9, 0),
+            Target::new(12, 1).unwrap().with_ptx_version(8, 8),
         ] {
             Compiler.admit(&kernel, &supported, &options, &schedule).unwrap();
         }
         for unsupported in [
-            cluster(10, 3).with_ptx_version(8, 7),
-            cluster(10, 7).with_ptx_version(9, 3),
-            cluster(11, 0).with_ptx_version(8, 8),
-            cluster(12, 9),
+            Target::new(10, 3).unwrap().with_ptx_version(8, 7),
+            Target::new(10, 7).unwrap().with_ptx_version(9, 3),
+            Target::new(11, 0).unwrap().with_ptx_version(8, 8),
+            Target::new(12, 9).unwrap(),
         ] {
             assert!(matches!(
                 Compiler.module(&context, &kernel, &unsupported, &options, &schedule),
                 Err(Error::Invalid { message })
-                    if message == "a two-block dynamic grid requires cluster launch control multicast",
+                    if message == "a clustered dynamic grid requires cluster launch control multicast",
             ));
         }
+    }
+
+    #[test]
+    fn test_lowering_dynamic_grid_cluster_tail() {
+        let definition = dynamic_grid_definition(7);
+        let kernel = definition.verify().unwrap();
+        let choice = Schedule::ordinary(&LoopWork::new(&kernel).unwrap()).with_dynamic_grid().unwrap();
+        let launch = Launch::new(32).unwrap().with_blocks_per_cluster(6).unwrap();
+        let options = Options::default().with_launch(launch).with_loop_schedule(choice);
+        let target = Target::new(10, 0).unwrap();
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::new()).unwrap();
+
+        // Seven programs need three clusters of three pairs. The final cluster has two idle pairs.
+        let [launch] = named_operations(&module, "gpu.launch");
+        assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 18);
+        assert_eq!(integer_constant(launch.operand_value(7).unwrap()), 6);
+
+        // The first thread of physical block zero issues the only request, even with three pair leaders.
+        let [request] = named_operations(&module, "nvvm.clusterlaunchcontrol.try.cancel");
+        assert!(request.attribute("multicast").unwrap().is_some());
+        let leader = request.parent_operation().unwrap().unwrap();
+        let elected = producer(leader.operand_value(0).unwrap());
+        let rank = producer(elected.operand_value(0).unwrap());
+        assert_eq!(rank.name().as_str(), Ok("arith.addi"));
+        assert_eq!(integer_constant(elected.operand_value(1).unwrap()), 0);
+
+        // Only the program body is guarded. Every block queries the response and waits for all the readers.
+        let [query] = named_operations(&module, "llvm.inline_asm");
+        let body = query.parent_block().unwrap().unwrap();
+        let mut steps = body.operations().unwrap().map(Result::unwrap);
+        let first = leader.parent_operation().unwrap().unwrap();
+        assert!(steps.any(|step| step == first));
+        let guard = steps.find(|step| step.name().as_str() == Ok("scf.if")).unwrap();
+        assert!(steps.any(|step| step == query));
+        assert!(steps.any(|step| step.name().as_str() == Ok("nvvm.cluster.wait")));
+
+        // The elected block and the program index must use the same pair base for every successful claim.
+        let active = producer(guard.operand_value(0).unwrap());
+        assert_eq!(
+            active.integer_attribute("predicate").unwrap().signless_value(),
+            IntegerComparisonPredicate::UnsignedLessThan as i64,
+        );
+        assert_eq!(integer_constant(active.operand_value(1).unwrap()), 7);
+        let program = producer(active.operand_value(0).unwrap());
+        let start = producer(program.operand_value(0).unwrap());
+        let pair = producer(program.operand_value(1).unwrap());
+        assert_eq!(start.operand_value(0).unwrap(), body.argument(0).unwrap().as_ref());
+        assert_eq!(integer_constant(start.operand_value(1).unwrap()), 3);
+        assert_eq!(pair.operand_value(0).unwrap(), rank.operand_value(0).unwrap());
+        assert_eq!(integer_constant(pair.operand_value(1).unwrap()), 2);
+
+        let condition = steps.last().unwrap();
+        assert_eq!(condition.name().as_str(), Ok("scf.condition"));
+        let next = producer(condition.operand_value(1).unwrap());
+        assert_eq!(next.name().as_str(), Ok("arith.divui"));
+        assert_eq!(integer_constant(next.operand_value(1).unwrap()), 6);
+        assert_serializes(&module);
     }
 
     #[test]
@@ -1368,6 +1632,7 @@ mod tests {
             (DataType::U8, "i8"),
             (DataType::F8E4M3FN, "i8"),
             (DataType::F8E5M2, "i8"),
+            (DataType::F8E5M3FNU, "i8"),
             (DataType::F8E8M0FNU, "i8"),
             (DataType::I32, "i32"),
             (DataType::U32, "i32"),
@@ -1396,6 +1661,7 @@ mod tests {
         let module = build(
             &mlir_context,
             &Target::new(9, 0).unwrap(),
+            Launch::new(32).unwrap(),
             "serialization",
             &[],
             &SharedMemory::new(vec![(ArrayType::new_static(DataType::F32, [4]), 16)], DEFAULT_SHARED_MEMORY_BYTES)
@@ -1422,6 +1688,7 @@ mod tests {
         let module = build(
             &mlir_context,
             &Target::new(9, 0).unwrap(),
+            Launch::new(32).unwrap(),
             "async_serialization",
             &[(0, r#type.clone())],
             &SharedMemory::new(vec![(r#type, 16)], DEFAULT_SHARED_MEMORY_BYTES).unwrap(),
@@ -1468,6 +1735,7 @@ mod tests {
         let module = build(
             &mlir_context,
             &Target::new(9, 0).unwrap(),
+            Launch::new(32).unwrap(),
             "descriptors",
             &[
                 (2, ArrayType::new_static(DataType::I64, [4])),
@@ -1484,22 +1752,24 @@ mod tests {
                 (2, TmaWindow::Swizzled([64, 32])),
                 (3, TmaWindow::Swizzled([64, 512])),
                 (4, TmaWindow::Swizzled([128, 64])),
+                (3, TmaWindow::Interleaved([64, 256])),
             ],
             [1, 1, 1],
             |_, _, _, descriptors| {
-                assert_eq!(descriptors.len(), 6);
+                assert_eq!(descriptors.len(), 7);
                 Ok(())
             },
         )
         .unwrap();
         assert!(module.verify().unwrap());
 
-        // Two descriptors address slot 8. Dense rows keep adjacent column groups together. The swizzled
-        // layout visits all rows before the next group. A half panel uses a 64-byte swizzle.
+        // Two descriptors address slot 8. Dense rows keep adjacent column groups together. The swizzled layout visits
+        // all rows before the next group. A half panel uses a 64-byte swizzle. The interleaved layout visits eight rows
+        // of all groups before the next eight rows.
         let mut stores = Vec::new();
         let mut calls = Vec::new();
         let mut capture = None;
-        let maps = mlir_context.llvm_array_type(mlir_context.signless_integer_type(8), 768).unwrap();
+        let maps = mlir_context.llvm_array_type(mlir_context.signless_integer_type(8), 896).unwrap();
         for operation in operations(&module) {
             match operation.name().as_str().unwrap() {
                 "llvm.store" => {
@@ -1527,9 +1797,10 @@ mod tests {
             (8, 6, &[32, 256, 32][..], &[32, 1024, 1][..], 128, &[1, 64, 32][..]),
             (9, 1, &[4, 256, 128][..], &[128, 512, 1][..], 128, &[4, 64, 128][..]),
             (10, 1, &[8, 256, 64][..], &[64, 512, 1][..], 64, &[1, 128, 64][..]),
+            (9, 1, &[32, 4, 8, 128][..], &[4096, 128, 512, 1][..], 128, &[8, 2, 8, 128][..]),
         ];
         assert_eq!(calls.len(), expected.len());
-        assert_eq!(stores.len(), 42);
+        assert_eq!(stores.len(), 54);
         for (index, (slot, code, sizes, strides, bytes, tile)) in expected.into_iter().enumerate() {
             let call = calls[index];
             assert_eq!(call.attribute("callee").unwrap().unwrap().to_string(), "@mosaic_gpu_init_tma_desc");

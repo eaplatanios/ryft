@@ -17,27 +17,27 @@
 //!
 //! # Schedules
 //!
-//! The number of threads per block selects the schedule. The data type is that of `W` and `Z` before any block
-//! quantization.
+//! Each [product schedule](ProductSchedule) determines the warps that participate in a block. The data type is that
+//! of `W` and `Z` before any block quantization.
 //!
-//!   | Schedule    | Threads per block | `W` and `Z` | Projections                              | `N`           |
-//!   | ----------- | ----------------- | ----------- | ---------------------------------------- | ------------- |
-//!   | Independent | 128               | `BF16`      | Ordinary                                 | 128, 256      |
-//!   | Collective  | 448               | `BF16`      | Ordinary                                 | 128, 256, 512 |
-//!   | Collective  | 448               | `F8E4M3FN`  | Ordinary, or one of them block-scaled    | 128, 256, 512 |
-//!   | Collective  | 448               | `F32`       | Block-scaled, as are the other products  | 256, 512      |
+//!   | Schedule        | Threads per block | `W` and `Z` | Projections                             | `N`           |
+//!   | --------------- | ----------------- | ----------- | --------------------------------------- | ------------- |
+//!   | `WholeProducts` | 128               | `BF16`      | Ordinary                                | 128, 256      |
+//!   | `SplitProducts` | 448               | `BF16`      | Ordinary                                | 128, 256, 512 |
+//!   | `SplitProducts` | 448               | `F8E4M3FN`  | Ordinary, or one of them block-scaled   | 128, 256, 512 |
+//!   | `SplitProducts` | 448               | `F32`       | Block-scaled, as are the other products | 256, 512      |
 //!
 //! In the _independent_ schedule each block issues whole products. The first block computes both projections and `D`
-//! while its peer updates both sums. In the _collective_ schedule both blocks contribute 64 rows to every product. The
-//! [`collective`] module describes that division and its synchronization.
+//! while its peer updates both sums. In the _collective_ schedule both blocks contribute 64 rows to every product.
+//! The [`collective`] module describes that division and its synchronization.
 //!
 //! # Kernel Shape
 //!
-//! [`DualProducts::new`] recognizes a kernel only if all of the following hold.
+//! [`DualProducts::new`] recognizes a kernel only if all of the following hold:
 //!
 //!   - The entry region has no outputs, every grid axis is parallel and no instruction has an ordered assertion.
 //!   - The first loop of the entry region counts up from zero to a non-zero constant bound, optionally shortened by an
-//!     invariant runtime limit. It requests at most two pipeline stages.
+//!     invariant runtime limit. Its own stage count, when present, must be two.
 //!   - The instructions before the loop are read-only and have no nested regions. The ones that remain after this
 //!     module takes over the matrix reads do not depend on those matrices.
 //!   - The loop body has exactly five products, one additive tile store and otherwise only read-only instructions. A
@@ -55,9 +55,9 @@
 //!
 //! # Compiler Phases
 //!
-//! During planning, [`Plan::new`] tries this module for targets with two blocks per cluster, 128 or 448 threads per
-//! block and tensor memory products. If [`DualProducts::new`] returns [`None`], planning continues with the ordinary
-//! lowering. Otherwise [`DualProducts::assign`] replaces the storage of the plan.
+//! During planning, [`Plan::new`] tries the two-block schedules allowed by the kernel's matrix policy and any launch
+//! or schedule request. Both schedules analyze the same entry loop and share its index of producers. When the loop
+//! matches, [`DualProducts::assign`] replaces the storage of the plan.
 //!
 //! During emission, the host entry point builds one tensor map for each of the [`DualProducts::matrices`] and one for
 //! the [`DualProducts::reduction`]. The walk over the entry region emits the instructions that [`DualProducts::setup`]
@@ -69,29 +69,29 @@
 //! through mapped addresses. Each cluster barrier follows a block barrier.
 //!
 //! ```text
-//!           first block (cluster rank 0)                  peer (cluster rank 1)
-//!         ┌─────────────────────────────────────────┐   ┌──────────────────────────────────┐
-//!  setup  │ copy `A` to shared memory               │   │ write initial `P` and `Q` to     │
-//!         │ write `B` to tensor memory              │   │ tensor memory                    │
-//!         ├─────────────────────────────────────────┴───┴──────────────────────────────────┤
-//!         │ cluster barrier                                                                │
-//!         ├─────────────────────────────────────────┬───┬──────────────────────────────────┤
-//!  each   │ copy `X`, then issue `U = A · Xᵀ`       │   │ copy `R` and `S` to shared       │
-//!  itera- │ copy `Y`, then issue `V = B · Yᵀ`       │   │ memory                           │
-//!  tion   │ read `U` and `V`, compute the rows      │   │                                  │
-//!         │ store `Wᵀ` in local shared memory       │   │                                  │
-//!         │ store `W` and `Z` in the peer ──────────┼───┼─▶ shared tiles 0 and 1           │
-//!         ├─────────────────────────────────────────┴───┴──────────────────────────────────┤
-//!         │ cluster barrier, after which the peer can read `W` and `Z`                     │
-//!         ├─────────────────────────────────────────┬───┬──────────────────────────────────┤
-//!         │ issue `D = Wᵀ · F`                      │   │ issue `P += W · R`               │
-//!         │ add `D` to global memory in slabs of 64 │   │ issue `Q += Z · S`               │
-//!         │ columns through two reduction buffers   │   │                                  │
-//!         ├─────────────────────────────────────────┴───┴──────────────────────────────────┤
-//!         │ cluster barrier, after which the first block can overwrite `W` and `Z`         │
-//!         ├─────────────────────────────────────────┬───┬──────────────────────────────────┤
-//!  exit   │ wait for the last reductions            │   │ convert and store `P` and `Q`    │
-//!         └─────────────────────────────────────────┘   └──────────────────────────────────┘
+//!              first block (cluster rank 0)                  peer (cluster rank 1)
+//!            ┌─────────────────────────────────────────┐   ┌──────────────────────────────────┐
+//!  setup     │ copy `A` to shared memory               │   │ write initial `P` and `Q` to     │
+//!            │ write `B` to tensor memory              │   │ tensor memory                    │
+//!            ├─────────────────────────────────────────┴───┴──────────────────────────────────┤
+//!            │ cluster barrier                                                                │
+//!            ├─────────────────────────────────────────┬───┬──────────────────────────────────┤
+//!  each      │ copy `X`, then issue `U = A · Xᵀ`       │   │ copy `R` and `S` to shared       │
+//!  iteration │ copy `Y`, then issue `V = B · Yᵀ`       │   │ memory                           │
+//!            │ read `U` and `V`, compute the rows      │   │                                  │
+//!            │ store `Wᵀ` in local shared memory       │   │                                  │
+//!            │ store `W` and `Z` in the peer ──────────┼───┼─▶ shared tiles 0 and 1           │
+//!            ├─────────────────────────────────────────┴───┴──────────────────────────────────┤
+//!            │ cluster barrier, after which the peer can read `W` and `Z`                     │
+//!            ├─────────────────────────────────────────┬───┬──────────────────────────────────┤
+//!            │ issue `D = Wᵀ · F`                      │   │ issue `P += W · R`               │
+//!            │ add `D` to global memory in slabs of 64 │   │ issue `Q += Z · S`               │
+//!            │ columns through two reduction buffers   │   │                                  │
+//!            ├─────────────────────────────────────────┴───┴──────────────────────────────────┤
+//!            │ cluster barrier, after which the first block can overwrite `W` and `Z`         │
+//!            ├─────────────────────────────────────────┬───┬──────────────────────────────────┤
+//!  exit      │ wait for the last reductions            │   │ convert and store `P` and `Q`    │
+//!            └─────────────────────────────────────────┘   └──────────────────────────────────┘
 //! ```
 //!
 //! Both blocks use the same shared memory allocation size but place different matrices in it. Offsets count tiles of 32
@@ -141,13 +141,14 @@
 //! `D` once both blocks have read it. The scales of the other three products replace `U` and `V` once the transformed
 //! rows are in shared memory.
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrValue, ArrayMemberType, ArrayType, AtomId, DataType, EffectClass, InstructionId,
     Operation as CoreOperation, RegionId, RegionRef, Typed, ValueId,
 };
-use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, VerifiedKernel};
+use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, KernelProducers, VerifiedKernel};
 use ryft_mlir::DetachedBlock;
 use ryft_mlir::dialects::arith;
 
@@ -164,7 +165,8 @@ use crate::kernels::gpu::lowering::tiles::transpose_input;
 use crate::kernels::gpu::lowering::validation::read_only;
 use crate::kernels::gpu::lowering::{LoopLoad, Lowered, Lowering, Plan, ScalarView, SharedMemory, Storage, append};
 use crate::kernels::gpu::operations::GpuOperation;
-use crate::kernels::gpu::scheduling::collectives::{COLLECTIVE_THREADS, TILE_BYTES, panel_width};
+use crate::kernels::gpu::scheduling::ProductSchedule;
+use crate::kernels::gpu::scheduling::collectives::{REDUCTION_THREADS, ROW_THREADS, TILE_BYTES, panel_width};
 use crate::kernels::gpu::scheduling::explicit::RowPublication;
 use crate::kernels::gpu::scheduling::independent::{INPUT_OFFSETS, IndependentPlan};
 use crate::kernels::gpu::scheduling::placement::{
@@ -177,6 +179,9 @@ pub(super) mod collective;
 mod independent;
 mod scaled;
 mod work;
+
+/// Four warps read and write all 128 rows of each block's own tensor memory allocation.
+pub(super) const WHOLE_PRODUCT_THREADS: u32 = 4 * 32;
 
 /// Sources of the two inputs of one projection in a collective with ordinary updates.
 enum Projection {
@@ -377,15 +382,15 @@ impl DualProducts {
     /// Matches a kernel against the shape in the module documentation and plans its matrix sources, copies and rows.
     ///
     /// The row expressions can use any supported element-wise operations, provided they never depend on the two sums or
-    /// on a different strip of either projection. Returns [`None`] if the entry region has no loop.
+    /// on a different strip of either projection. Returns [`None`] for one block or an entry region without a loop.
     ///
     /// # Parameters
     ///
     ///   - `kernel`: Kernel to match.
     ///   - `plan`: Plan under construction, before any instruction has been planned.
     ///   - `options`: Compiler options, which bound the work of the row computation by the instruction limit.
-    ///   - `threads`: Number of threads per block. [`COLLECTIVE_THREADS`] selects the collective schedule and any other
-    ///     value selects the independent one.
+    ///   - `schedule`: How the blocks divide the products.
+    ///   - `producers`: Index of producers in the body of the first entry loop, shared across attempts on this kernel.
     ///
     /// # Errors
     ///
@@ -396,11 +401,17 @@ impl DualProducts {
         kernel: &VerifiedKernel<'_, Extension>,
         plan: &Plan,
         options: &Options,
-        threads: u32,
+        schedule: ProductSchedule,
+        producers: &OnceCell<KernelProducers>,
     ) -> Result<Option<Self>, (InstructionId, &'static str)> {
+        let collective = match schedule {
+            ProductSchedule::SingleBlock => return Ok(None),
+            ProductSchedule::WholeProducts => false,
+            ProductSchedule::SplitProducts => true,
+        };
+
         let definition = kernel.definition();
         let entry = definition.body().entry_region_ref();
-        let collective = threads == COLLECTIVE_THREADS;
 
         let Some((index, instruction, operation)) =
             entry
@@ -437,12 +448,12 @@ impl DualProducts {
             return Err(unsupported);
         }
 
-        let stages = operation.pipeline_stages().map_or(plan.default_stages, |stages| stages.get());
-        if stages > 2 {
-            return Err((id, "requires at most two pipeline stages for the two-block product loop"));
+        // Both protocols overlap two iterations. A loop-local count of one explicitly disables lookahead.
+        if operation.pipeline_stages().map_or(plan.default_stages > 2, |stages| stages.get() != 2) {
+            return Err((id, "requires two pipeline stages for the two-block product loop"));
         }
 
-        let work = ProductLoop::new(kernel, id, counter, collective)?;
+        let work = ProductLoop::new(kernel, id, counter, collective, producers)?;
         let channels = work.channels();
 
         // Two clusters of two blocks share each grid point for the widest output.
@@ -469,7 +480,7 @@ impl DualProducts {
             Update { initial: initialize(second, &mut setup).ok_or(unsupported)?, output: two },
         ];
         if collective && !updates.iter().all(|update| update.initial.is_zero()) {
-            return Err(unsupported);
+            return Err((id, "requires both sums to start at zero"));
         }
 
         let unsupported = (id, "requires projections with compatible types and shared matrix inputs");
@@ -791,7 +802,11 @@ impl DualProducts {
         let width = self.channels.min(256);
         let panels = match &self.sources {
             Sources::Independent { plan, .. } => {
-                return format!("128 threads per block, {} channels, {}", self.channels, plan.description());
+                return format!(
+                    "{WHOLE_PRODUCT_THREADS} threads per block, {} channels, {}",
+                    self.channels,
+                    plan.description()
+                );
             }
             Sources::Collective(inputs) => [inputs.columns(0), inputs.columns(1)],
             Sources::Scaled(_) => [self.channels; 2],
@@ -803,10 +818,13 @@ impl DualProducts {
             Sources::Collective(_) => "TMA copies",
             Sources::Scaled(_) => "scale packing without a copy issuer",
         };
+        let copy = if self.has_copy_warp() { "copy" } else { "idle" };
+        let rows = ROW_THREADS.len() / 32;
+        let reductions = REDUCTION_THREADS.len() / 32;
         let order = self.protocol.as_ref().unwrap().order();
         format!(
-            "8 row warps, 4 reduction warps, 1 copy warp, 1 matrix warp, {width} output channels per cluster, \
-             projection panels {panels:?}, {copies}, {order}",
+            "{rows} row warps, {reductions} reduction warps, 1 {copy} warp, 1 matrix warp, {width} output channels per \
+             cluster, projection panels {panels:?}, {copies}, {order}",
         )
     }
 
@@ -1006,35 +1024,39 @@ impl DualProducts {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayIrOperation, ArrayType, DataType};
+    use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, DataType, OneOperation};
     use ryft_kernels::{
-        KernelCompilationError, KernelCompiler, KernelDefinition, KernelExtension, KernelOperation, KernelSchedule,
-        KernelSetting,
+        KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelExtension,
+        KernelOperation, KernelSchedule, KernelSetting,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::nvvm;
     use ryft_mlir::{Attribute, Context, Module, Operation};
 
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, loop_id, producer};
-    use crate::kernels::gpu::scheduling::LoopSchedule;
+    use crate::kernels::gpu::lowering::Plan;
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, loop_id, producer};
+    use crate::kernels::gpu::scheduling::explicit::{RowPublication, Schedule};
+    use crate::kernels::gpu::scheduling::placement::CollectivePlacement;
+    use crate::kernels::gpu::scheduling::work::LoopWork;
+    use crate::kernels::gpu::scheduling::{LoopSchedule, ProductSchedule};
     use crate::kernels::gpu::tests::{named_operations, operations};
-    use crate::kernels::gpu::{Compiler, GpuOperation, Mma, Options, Target};
+    use crate::kernels::gpu::{Compiler, Error, GpuOperation, Launch, Mma, Options, Target};
 
-    /// Describes a device with clusters of two blocks. The number of threads per block selects the schedule.
-    pub(super) fn target(threads: u32) -> Target {
-        Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(threads)
-            .unwrap()
-            .with_blocks_per_cluster(2)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap()
+    /// Makes the full shared memory budget of a Blackwell block available to both two-block schedules.
+    pub(super) fn target() -> Target {
+        Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap()
+    }
+
+    /// Pins the two-block launch while allowing the compiler to select the compatible product schedule.
+    pub(super) fn cluster_options(threads: u32) -> Options {
+        let launch = Launch::new(threads).unwrap().with_blocks_per_cluster(2).unwrap();
+        Options::default().with_launch(launch).with_mma(Mma::Tmem)
     }
 
     /// Builds two projections, two running sums and a reduction with a runtime iteration limit.
@@ -1095,33 +1117,35 @@ mod tests {
         project::definition::<WIDTH>(&matrix, &matrix, &matrix, &matrix, &limit, &totals).unwrap()
     }
 
-    /// Lowers a pair of `BF16` projections for the requested tile width and number of threads per block.
-    pub(super) fn dual_products<'c, 't, const WIDTH: usize>(context: &'c Context<'t>, threads: u32) -> Module<'c, 't> {
-        lower(context, &project_definition::<WIDTH>(), threads)
-    }
-
-    /// Verifies the kernel and lowers it with two pipeline stages and two blocks per cluster.
+    /// Checks that pinning the launch selects the same implementation as requiring the two-block schedule.
     pub(super) fn lower<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         context: &'c Context<'t>,
         definition: &KernelDefinition<Extension>,
-        threads: u32,
+        selection: ProductSchedule,
     ) -> Module<'c, 't> {
+        let (threads, family) = match selection {
+            ProductSchedule::WholeProducts => (128, "whole_products"),
+            ProductSchedule::SplitProducts => (448, "split_products"),
+            ProductSchedule::SingleBlock => unreachable!(),
+        };
         let kernel = definition.verify().unwrap();
-        let target = target(threads);
-        let selection = if threads == 128 { LoopSchedule::Independent } else { LoopSchedule::Collective };
-        let options = Options::default().with_mma(Mma::Tmem);
-        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let automatic = Compiler.report(&kernel, &target, &options, &schedule);
-        let required = options.with_loop_schedule(selection);
+        let target = target();
+        let schedule = KernelSchedule::new();
+        let pinned = cluster_options(threads);
+        let required = Options::default().with_mma(Mma::Tmem).with_loop_schedule(LoopSchedule::Products(selection));
+
         let report = Compiler.report(&kernel, &target, &required, &schedule);
-        assert_eq!(report, automatic);
-        let family = if threads == 128 { "independent" } else { "collective" };
+        assert_eq!(report, Compiler.report(&kernel, &target, &pinned, &schedule));
         assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied(family.into()));
-        if threads == 448 {
+        if selection == ProductSchedule::SplitProducts {
             report.require_applied("collective_protocol").unwrap();
         }
 
-        Compiler.module(context, &kernel, &target, &required, &schedule).unwrap()
+        let module = Compiler.module(context, &kernel, &target, &pinned, &schedule).unwrap();
+        let [launch] = named_operations(&module, "gpu.launch");
+        assert_eq!(integer_constant(launch.operand_value(4).unwrap()), i64::from(threads));
+        assert_eq!(integer_constant(launch.operand_value(7).unwrap()), 2);
+        module
     }
 
     /// Projects one streamed and one resident tile before rounding both row expressions to `F8E4M3FN`.
@@ -1234,11 +1258,142 @@ mod tests {
     }
 
     #[test]
+    fn test_dual_products_new() {
+        let definition = project_definition::<256>();
+        let kernel = definition.verify().unwrap();
+        let target = target();
+        let options = Options::default().with_mma(Mma::Tmem);
+        let schedule = KernelSchedule::new();
+
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert!(plan.entry.dual().unwrap().is_collective());
+        assert_eq!(plan.launch, Launch::new(448).unwrap().with_blocks_per_cluster(2).unwrap());
+        assert_eq!(plan.pipeline_stages(), 2);
+
+        let compiled = Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let context = Context::new();
+        let module = deserialize(&context, compiled.module());
+        let [launch] = named_operations(&module, "gpu.launch");
+
+        assert_eq!(compiled.launch(), plan.launch);
+        assert_eq!(report.settings()["threads_per_block"], KernelSetting::Applied("448".into()));
+        assert_eq!(report.settings()["blocks_per_cluster"], KernelSetting::Applied("2".into()));
+        assert_eq!(integer_constant(launch.operand_value(4).unwrap()), i64::from(plan.launch.threads_per_block()));
+        assert_eq!(integer_constant(launch.operand_value(7).unwrap()), i64::from(plan.launch.blocks_per_cluster()));
+
+        // Even the correct warp count cannot satisfy a two-block request in a single block.
+        let required = options.clone().with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let pinned = required.clone().with_launch(Launch::new(448).unwrap());
+        let reason = "`Products(SplitProducts)` requires `Mma::Tmem`, 2 blocks per cluster and 448 threads per block";
+        assert!(matches!(
+            Compiler.admit(&kernel, &target, &pinned, &schedule),
+            Err(KernelCompilationError::Compiler(Error::Invalid { message })) if message == reason,
+        ));
+
+        // Only the independent schedule can preload nonzero sums. Keep every other part of the loop unchanged.
+        let program = definition
+            .body()
+            .map_operations(|operation| match operation {
+                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Zero(zero)))
+                    if zero.r#type().data_type() == DataType::F32 =>
+                {
+                    let one = OneOperation::new(zero.r#type().clone());
+                    Ok(KernelOperation::Portable(ArrayIrOperation::from(one)))
+                }
+                operation => Ok(operation.clone()),
+            })
+            .unwrap();
+        let definition = KernelDefinition::new(definition.operation().clone(), program).unwrap();
+        let kernel = definition.verify().unwrap();
+
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
+        assert!(!plan.entry.dual().unwrap().is_collective());
+        assert_eq!(plan.launch, Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap());
+        assert_eq!(plan.pipeline_stages(), 2);
+
+        // A required schedule must report the failed constraint instead of trying the other decomposition.
+        let error = Compiler.admit(&kernel, &target, &required, &schedule).unwrap_err();
+        let KernelCompilationError::Unsupported { location: Some(location), requested, source, .. } = error else {
+            panic!()
+        };
+        assert_eq!(location.instruction(), loop_id(&definition));
+        assert_eq!(requested, "cannot apply `Products(SplitProducts)` (requires both sums to start at zero)");
+
+        // Only automatic selection explains the fallback. The resulting whole products share one tuning trial.
+        let whole = options.clone().with_loop_schedule(LoopSchedule::Products(ProductSchedule::WholeProducts));
+        let automatic = Compiler.report(&kernel, &target, &options, &schedule);
+        let report = Compiler.report(&kernel, &target, &whole, &schedule);
+        let reason = format!("SplitProducts: {} at {location}", source.unwrap());
+        assert_eq!(automatic, Compiler.report(&kernel, &target, &options, &schedule));
+        assert_eq!(automatic.settings()["schedule_fallback"], KernelSetting::Ignored(reason));
+        assert_eq!(report.settings().get("schedule_fallback"), None);
+
+        let key = Compiler.code_generation_key(&target, &options, &automatic).unwrap();
+        let required_key = Compiler.code_generation_key(&target, &whole, &report).unwrap();
+        assert_eq!(key, required_key);
+        assert_eq!(automatic.tuning_key(key).unwrap(), report.tuning_key(required_key).unwrap());
+    }
+
+    #[test]
+    fn test_dual_products_new_tuning_key() {
+        let definition = project_definition::<256>();
+        let kernel = definition.verify().unwrap();
+        let target = target();
+        let schedule = KernelSchedule::new();
+
+        let work = LoopWork::new(&kernel).unwrap();
+        let step = work.entry().only_loop().unwrap();
+        let order = Schedule::split_products(&step, RowPublication::Early, CollectivePlacement::default()).unwrap();
+
+        let options = Options::default().with_mma(Mma::Tmem);
+        let pinned = cluster_options(448);
+        let split = options.clone().with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
+        let explicit = options.clone().with_loop_schedule(order);
+        let whole = options.clone().with_loop_schedule(LoopSchedule::Products(ProductSchedule::WholeProducts));
+
+        // Each request has different constraints before admission.
+        let choices = [&options, &pinned, &split, &explicit, &whole];
+        let requests = choices.map(|choice| Compiler.configuration_key(&target, choice, &schedule).unwrap());
+        assert_eq!(requests.iter().collect::<HashSet<_>>().len(), choices.len());
+
+        // Only the last request changes the launch and the products each block issues.
+        let [automatic, pinned, split, explicit, whole] = choices.map(|choice| {
+            let report = Compiler.report(&kernel, &target, choice, &schedule);
+            let key = Compiler.code_generation_key(&target, choice, &report).unwrap();
+            let trial = report.tuning_key(key.clone()).unwrap();
+            (key, trial)
+        });
+        assert_eq!(automatic, pinned);
+        assert_eq!(automatic, split);
+        assert_eq!(automatic, explicit);
+        assert_ne!(automatic.0, whole.0);
+        assert_ne!(automatic.1, whole.1);
+    }
+
+    #[test]
+    fn test_dual_products_new_scratch_limit() {
+        let definition = project_definition::<128>();
+        let kernel = definition.verify().unwrap();
+        let target = target();
+        let options = cluster_options(448);
+        let schedule = KernelSchedule::new().with_maximum_scratch_bytes(0);
+
+        // Ordinary tensor memory lowering cannot use this launch. Keep the split schedule's resource diagnostic.
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert!(matches!(report.settings()["maximum_scratch_bytes"], KernelSetting::Rejected { .. }));
+        assert!(matches!(
+            Plan::new(&kernel, &target, &options, &schedule),
+            Err(Error::SharedMemory { maximum: 0, .. })
+        ));
+    }
+
+    #[test]
     fn test_dual_products_new_pipeline_stages() {
         let definition = project_definition::<256>();
-        for (threads, selection) in [(128, LoopSchedule::Independent), (448, LoopSchedule::Collective)] {
-            let target = target(threads);
-            let options = Options::default().with_mma(Mma::Tmem).with_loop_schedule(selection.clone());
+        let target = target();
+        for (threads, selection) in [(128, ProductSchedule::WholeProducts), (448, ProductSchedule::SplitProducts)] {
+            let options = cluster_options(threads).with_loop_schedule(LoopSchedule::Products(selection));
             for stages in 1..=3 {
                 let program = definition
                     .body()
@@ -1254,8 +1409,7 @@ mod tests {
                 let kernel = definition.verify().unwrap();
                 let result = Compiler.admit(&kernel, &target, &options, &KernelSchedule::new());
 
-                // Both schedules overlap two iterations. A loop that asks for one still gets both stages.
-                if stages <= 2 {
+                if stages == 2 {
                     result.unwrap();
                     continue;
                 }
@@ -1269,8 +1423,8 @@ mod tests {
                 assert_eq!(
                     requested,
                     format!(
-                        "cannot apply `{selection:?}` (requires at most two pipeline stages for the two-block product \
-                         loop)"
+                        "cannot apply `{:?}` (requires two pipeline stages for the two-block product loop)",
+                        options.loop_schedule(),
                     ),
                 );
             }
@@ -1280,7 +1434,7 @@ mod tests {
     #[test]
     fn test_lowering_collective_dual_products_with_one_output_panel() {
         let context = Context::new();
-        let module = dual_products::<128>(&context, 448);
+        let module = lower(&context, &project_definition::<128>(), ProductSchedule::SplitProducts);
 
         // Each block owns 64 output columns. Two pairs of 32-column transfers drain the reduction.
         let [launch] = named_operations(&module, "gpu.launch");
@@ -1293,8 +1447,9 @@ mod tests {
     #[test]
     fn test_lowering_collective_dual_products() {
         let context = Context::new();
-        for (module, partitions) in [(dual_products::<256>(&context, 448), 1), (dual_products::<512>(&context, 448), 2)]
-        {
+        for (definition, partitions) in [(project_definition::<256>(), 1), (project_definition::<512>(), 2)] {
+            let module = lower(&context, &definition, ProductSchedule::SplitProducts);
+
             // Each of the four grid points needs one cluster per 256 output columns.
             let [launch] = named_operations(&module, "gpu.launch");
             assert_eq!(integer_constant(launch.operand_value(1).unwrap()), 8 * partitions);
@@ -1379,7 +1534,7 @@ mod tests {
     fn test_lowering_collective_dual_products_with_mixed_inputs() {
         let context = Context::new();
         let definition = mixed_definition();
-        let module = lower(&context, &definition, 448);
+        let module = lower(&context, &definition, ProductSchedule::SplitProducts);
 
         // Only the `BF16` projection needs two panels. The reduction reads the same rounded bytes transposed.
         let mut bf16 = 0;
@@ -1410,7 +1565,7 @@ mod tests {
     fn test_lowering_collective_dual_products_with_one_scaled_projection() {
         let definition = scaled_projection_definition();
         let context = Context::new();
-        let module = lower(&context, &definition, 448);
+        let module = lower(&context, &definition, ProductSchedule::SplitProducts);
 
         // The two blocks each publish their packed inputs to the leader's first load barrier.
         let barriers = named_operations::<18>(&module, "nvvm.mbarrier.init");
