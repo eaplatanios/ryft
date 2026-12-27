@@ -1,17 +1,15 @@
-//! Encode text as a sequence of [token identifiers](TokenId) and decode it one chunk at a time or all at once. Load a
-//! byte pair encoding (BPE) vocabulary and its rules from `tokenizer.json` with [`HuggingFaceTokenizer::from_file`] or
-//! from `tekken.json` with [`TekkenTokenizer::from_file`]. Both implement [`Tokenizer`].
+//! Encode text as a sequence of [token identifiers](TokenId) and decode it one chunk at a time or all at once.
 //!
-//! [`Tokenizer::encode`] takes a [`SpecialTokenEncoding`] argument. Use [`SpecialTokenEncoding::Literal`] for user
-//! input so that text spelling a special token stays ordinary text. Use [`SpecialTokenEncoding::Parse`] to recognize
-//! special tokens in trusted text. Encoding never adds tokens that the text does not contain. If a model expects a
-//! token at the start of its input, insert it yourself (e.g., [`HuggingFaceTokenizer::start_token`]).
-//!
-//! Pass [`SpecialTokenDecoding::Keep`] to [`Tokenizer::decode`] or [`Tokenizer::decoder`] to include special token
-//! strings in the decoded text. Pass [`SpecialTokenDecoding::Skip`] to omit them.
+//! [`Tokenizer::encode`] takes a [`SpecialTokenEncoding`] argument. Use [`SpecialTokenEncoding::Literal`] if you
+//! want text spelling of a special token (e.g., the "begin of sequence" token) to be treated ordinary text, and use
+//! [`SpecialTokenEncoding::Parse`] to recognize special tokens instead of treating them as ordinary text. Encoding
+//! never adds tokens that the text does not contain. If a model expects a token at the start of its input, insert it
+//! yourself (e.g., [`HuggingFaceTokenizer::start_token`]). Pass [`SpecialTokenDecoding::Keep`] to [`Tokenizer::decode`]
+//! or [`Tokenizer::decoder`] to include special token strings in the decoded text, and pass
+//! [`SpecialTokenDecoding::Skip`] to omit them.
 //!
 //! Use [`Tokenizer::token_bytes`] to inspect a vocabulary entry even when its bytes do not form valid UTF-8.
-//! [`Tokenizer::token_ids_for_bytes`] finds every token with those bytes.
+//! [`Tokenizer::token_ids_for_bytes`] finds every token whose text representation matches those bytes.
 //!
 //! # Decoding Tokens as They Arrive
 //!
@@ -21,14 +19,14 @@
 //! byte before it emits any text.
 //!
 //! ```rust
-//! use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, Tokenizer};
-//!
+//! # use ryft_sequences::{HuggingFaceTokenizer, SpecialTokenDecoding, SpecialTokenEncoding, TokenDecoder, Tokenizer};
 //! # fn main() -> Result<(), ryft_sequences::TokenizerError> {
 //! let tokenizer = HuggingFaceTokenizer::from_json(r#"{
 //!     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
 //!     "decoder": {"type": "ByteLevel"},
 //!     "model": {"type": "BPE", "vocab": {"Ã": 0, "©": 1}, "merges": []}
 //! }"#)?;
+//!
 //! let tokens = tokenizer.encode("é", SpecialTokenEncoding::Literal)?;
 //! assert_eq!(tokens, [0, 1]);
 //! assert_eq!(tokenizer.token_bytes(0), Some("Ã".as_bytes()));
@@ -43,7 +41,8 @@
 //! ```
 //!
 //! After the last chunk, append the text that [`TokenDecoder::finish`] returns. The result matches
-//! [`Tokenizer::decode`] on the entire sequence. Normalization can make the decoded text differ from the input.
+//! [`Tokenizer::decode`] on the entire sequence. Note that, normalization can make the decoded text differ from the
+//! original input text.
 //!
 //! # Tracing Tokens to Text
 //!
@@ -53,14 +52,14 @@
 //! the token `ab` comes from the first two bytes of the text, and these bytes come from that token when decoding it:
 //!
 //! ```rust
-//! use ryft_sequences::{HuggingFaceTokenizer, Projection, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer};
-//!
+//! # use ryft_sequences::{HuggingFaceTokenizer, Projection, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let tokenizer = HuggingFaceTokenizer::from_json(r#"{
 //!     "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
 //!     "decoder": {"type": "ByteLevel"},
 //!     "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]}
 //! }"#)?;
+//!
 //! let (tokens, alignment) = tokenizer.encode_with_alignment("aba", SpecialTokenEncoding::Literal)?.into_parts();
 //! assert_eq!(tokens, [2, 0]);
 //! assert_eq!(alignment.sources(&[0..1])?, [0..2]);
@@ -74,10 +73,8 @@
 //! # }
 //! ```
 //!
-//! To align a stream, pass the same [`AlignmentBuilder`] to every call of its [`TokenDecoder`]. Use
-//! [`Tokenizer::encoder`] to encode the output of another [`Processor`].
-
-// TODO(eaplatanios): Review this module.
+//! To align a stream, pass the same [`AlignmentBuilder`] to every call of its [`TokenDecoder`].
+//! Use [`Tokenizer::encoder`] to encode the output of another [`Processor`].
 
 pub mod hugging_face;
 pub mod tekken;
@@ -95,15 +92,18 @@ use thiserror::Error;
 
 use crate::{AlignmentBuilder, Processed, Processor};
 
+// TODO(eaplatanios): Should we rename this to `TokenizationError`?
 /// Error produced when loading a tokenizer definition, encoding text, or decoding tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum TokenizerError {
     #[error("failed to read the tokenizer definition from `{path}`: {message}")]
     Io { path: String, message: String },
 
+    // TODO(eaplatanios): Is a tokenizer "definition" a first class concept here or should this be folded into `TokenizerError::Io`?
     #[error("invalid tokenizer definition: {message}")]
     InvalidDefinition { message: String },
 
+    // TODO(eaplatanios): Is a tokenizer "definition" a first class concept here or should this be folded into `TokenizerError::Io`?
     #[error("unsupported tokenizer definition: {message}")]
     UnsupportedDefinition { message: String },
 
@@ -114,16 +114,20 @@ pub enum TokenizerError {
     Decoding { message: String },
 }
 
+// TODO(eaplatanios): What does "axis" mean in this context? This feels a bit out of place and hard to understand.
 /// Axis whose positions count the UTF-8 bytes of a text. A position can be inside a character.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bytes;
 
+// TODO(eaplatanios): What does "axis" mean in this context? This feels a bit out of place and hard to understand.
 /// Axis whose positions count the tokens of a sequence, no matter which identifiers they have.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Tokens;
 
-/// Index of a token in a vocabulary. Indices may have gaps and are always less than [`Tokenizer::vocabulary_size`].
+/// Unique identifier of a token in a vocabulary.
 pub type TokenId = usize;
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// How [`Tokenizer::encode`] interprets special token strings in the input.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
