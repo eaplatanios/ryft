@@ -142,7 +142,7 @@ use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::pipeline::swizzle_columns;
 use crate::kernels::gpu::lowering::scaled::ScaleLayout;
-use crate::kernels::gpu::lowering::tmem::{ScaleCopy, Tmem, Transport};
+use crate::kernels::gpu::lowering::tmem::{RowOperation, ScaleCopy, Tmem, Transport};
 use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only, tmem_operation};
 use crate::kernels::gpu::lowering::{
     Buffer, IndependentArray, KernelValue, Lowered, Lowering, MatrixPlan, Plan, Reference, ScalarView, Storage, append,
@@ -152,7 +152,7 @@ use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::quantization::QuantizationOperation;
 use crate::kernels::gpu::scheduling::pipelines::{PipelineLayout, PipelineOrder};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
-use crate::kernels::gpu::{Error, Mma, Options, Target};
+use crate::kernels::gpu::{Error, Mma, Options};
 
 /// One logical matrix product that the compiler manages. Each issue computes a contiguous interval of output channels.
 ///
@@ -408,7 +408,7 @@ impl ScaledSum {
 /// a loop never changes. [`Lowering::begin_product_loop`] copies those once, before the loop.
 #[derive(Copy, Clone)]
 struct Scales {
-    /// Number of rows of the left-hand side input across the cluster, which is 128 per block.
+    /// Number of rows of the left-hand side input for one program, which is 128 per block.
     rows: usize,
 
     /// Number of scale blocks per row.
@@ -676,7 +676,7 @@ impl Placement {
     ///   | 4     | Signs of the right-hand side scales | The product uses `NVFP4`                                  |
     ///   | Last  | Packed right-hand side input        | `direct` is `false`                                       |
     ///
-    /// The right-hand side buffer covers one issue. In a cluster of two blocks each block packs half of it.
+    /// The right-hand side buffer covers one issue. When two blocks cooperate, each packs half of it.
     /// [`Plan::share_transports`] can insert more packed left-hand side inputs just before it.
     ///
     /// # Parameters
@@ -715,22 +715,27 @@ impl Placement {
     ///
     /// The final plan checks that an unscaled `F8E4M3FN` product has a matching collective or paired schedule and that
     /// a product with 16 output channels belongs to a pair of projections (see [`Plan::unsupported_product`]).
-    /// `collective` states whether the product belongs to the body of a collective schedule, which also accepts an
+    /// `rows` is the number of logical rows assigned to the product. Only a collective schedule also accepts an
     /// `F8E5M2` right-hand side input.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Unsupported`] if the target has no tensor memory support or runs two blocks per cluster, or if
-    /// the shapes, data types or dimensions do not match the native instruction.
+    /// Returns [`Error::Unsupported`] if the shapes, data types or dimensions do not match the native instruction.
     pub(super) fn add(
         &mut self,
         id: InstructionId,
-        target: &Target,
         operation: &DotOperation,
         inputs: &[ArrayType; 2],
+        rows: usize,
         collective: bool,
     ) -> Result<(), Error> {
-        tmem::admit(target)?;
+        if rows != 128 {
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "ordinary `tcgen05` matrix multiplication requires one block per cluster".to_owned(),
+            });
+        }
+
         let data_type = inputs[0].data_type();
         let right = inputs[1].data_type();
         let compatible = match data_type {
@@ -738,8 +743,7 @@ impl Placement {
             DataType::F8E4M3FN => right == data_type || collective && right == DataType::F8E5M2,
             _ => false,
         };
-        if target.blocks_per_cluster() != 1
-            || operation.dimensions() != DotOperation::matmul().dimensions()
+        if operation.dimensions() != DotOperation::matmul().dimensions()
             || !operation.precision().is_default()
             || operation.accumulation_type() != Some(DataType::F32)
             || !compatible
@@ -796,21 +800,20 @@ impl Placement {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Unsupported`] if the options do not select [`Mma::Tmem`], the target does not have one block
-    /// per 128 output rows or the scales exceed the native limits.
+    /// Returns [`Error::Unsupported`] if the options do not select [`Mma::Tmem`], the input does not have the
+    /// expected number of logical rows or the scales exceed the native limits.
     pub(super) fn add_scaled(
         &mut self,
         id: InstructionId,
-        target: &Target,
         options: &Options,
         inputs: &[ArrayType; 4],
+        expected_rows: usize,
     ) -> Result<(), Error> {
-        tmem::admit(target)?;
         let left = shape(&inputs[0])?;
         let rows = left[0];
         let channels = shape(&inputs[3])?[0];
         let blocks = shape(&inputs[2])?[1];
-        if options.mma() != Some(Mma::Tmem) || rows != 128 * target.blocks_per_cluster() as usize {
+        if options.mma() != Some(Mma::Tmem) || rows != expected_rows {
             return Err(Error::Unsupported {
                 operation: GpuOperation::BlockScaledMatmul.name(),
                 reason: "native block scaling requires `Mma::Tmem` and one block per 128 output rows".to_owned(),
@@ -1158,6 +1161,7 @@ impl Placement {
             }
             let condition = entry.with_id(instruction.regions()[0])?;
             let body = entry.with_id(instruction.regions()[1])?;
+
             // A product in the predicate can replace a retained input or either set of scales before the body runs.
             if condition.instructions_in_closure().any(|(id, _)| self.contains(id))
                 || body.instructions().iter().any(|instruction| !instruction.regions().is_empty())
@@ -2154,9 +2158,8 @@ impl Plan {
 ///
 /// The instruction dispatch in `mod.rs` selects it for each managed product and passes it to [`Lowering::product`].
 pub(super) enum ProductOutput<'a, 'c, 't> {
-    /// A materialized array or global window, followed by factors in evaluation order that multiply each row as the
-    /// computation warps load it from tensor memory.
-    Array(Reference<'c, 't>, Vec<&'a Reference<'c, 't>>),
+    /// A materialized array or global window and the arithmetic to apply as the computation warps load each row.
+    Array(Reference<'c, 't>, Vec<RowOperation<&'a Reference<'c, 't>>>),
 
     /// The [`ScaledSum`], updated directly or after applying one `F32` factor per row and one per column.
     Sum(Option<[&'a Buffer<'c, 't>; 2]>),
@@ -2256,7 +2259,12 @@ impl<'c, 't> Lowering<'c, 't> {
             self.current_instruction = Some(id);
             let columns = plan.matrix.columns[&owner];
             let address_slot = self.storage[&owner].memref();
-            let allocation = self.tmem_allocate_explicit(block, operation, owner, columns, address_slot, None)?;
+            let allocation = if plan.deferred_store.is_some() || plan.stream.is_some() {
+                // Keep the entire allocation for release. Each iteration uses only one of its two halves.
+                self.tmem_allocate(block, owner, 2 * columns, address_slot)?
+            } else {
+                self.tmem_allocate_explicit(block, operation, owner, columns, address_slot, None)?
+            };
             self.launch_tmem.insert(owner, allocation);
         }
         self.current_instruction = None;
@@ -2464,7 +2472,7 @@ impl<'c, 't> Lowering<'c, 't> {
     /// with row and column factors.
     ///
     /// A product with `resident_sum` or a [`ScaledSum`] without factors accumulates in place and skips the first store
-    /// and the final load. In a cluster, the function also gathers the rows of the other block into a shared result.
+    /// and the final load. When two blocks cooperate, each gathers its partner's rows into the shared result.
     ///
     /// # Parameters
     ///
@@ -2533,11 +2541,11 @@ impl<'c, 't> Lowering<'c, 't> {
                 right.offset = append(block, arith::addi(right.offset, shift, self.location)?)?;
                 right.shape[axis] = product.width;
             }
-            let interval = if let ProductOutput::Array(array, factors) = &output {
+            let interval = if let ProductOutput::Array(array, operations) = &output {
                 let mut array = array.clone();
                 array.offset = append(block, arith::addi(array.offset, offset, self.location)?)?;
                 array.shape[1] = product.width;
-                Some((array, factors))
+                Some((array, operations))
             } else {
                 None
             };
@@ -2579,7 +2587,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 Transport::new(transport)
                     .with_packed_left(packed_left)
                     .with_tile(tile.map(|layout| layout.with_column_offset(start))),
-                direct || product.accumulator.is_some(),
+                (direct || product.accumulator.is_some()).into(),
                 scale_inputs
                     .as_ref()
                     .zip(scales.as_ref())
@@ -2606,9 +2614,14 @@ impl<'c, 't> Lowering<'c, 't> {
                 let sum = self.products.slots[1].clone().unwrap();
                 self.tmem_update_sum(block, &destination, &sum, start, row, column)?;
             } else if product.resident_sum.is_none()
-                && let Some((array, factors)) = interval
+                && let Some((array, operations)) = interval
             {
-                self.tmem_load(block, &destination, &array, factors, None, None)?;
+                self.tmem_load(block, &destination, (&array, None), operations, None, None)?;
+
+                // Only the last interval publishes the complete rows in the exchange below.
+                if start + product.width < channels && self.gathers_rows(&array.buffer) {
+                    self.barrier(block)?;
+                }
             }
         }
 
@@ -2678,7 +2691,7 @@ impl<'c, 't> Lowering<'c, 't> {
             slot(5 + self.products.issued),
             self.storage[&slot(4)].memref(),
             scratch[1],
-            if side == 0 && self.cluster_rank.is_some() { ScaleCopy::Partitioned } else { ScaleCopy::Replicated },
+            if side == 0 && self.pair_rank.is_some() { ScaleCopy::Partitioned } else { ScaleCopy::Replicated },
         )?;
 
         self.products.issued += 1;
@@ -2798,7 +2811,6 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context, Operation as MlirOperation};
 
-    use crate::kernels::gpu::Compiler;
     use crate::kernels::gpu::authoring::tmem_scaled_matmul;
     use crate::kernels::gpu::lowering::tests::{
         assert_serializes, double_projection_definition, integer_constant, loop_id, producer,
@@ -2807,6 +2819,7 @@ mod tests {
     use crate::kernels::gpu::quantization::{mxfp8_quantize, nvfp4_quantize};
     use crate::kernels::gpu::tests::{named_operations, operations, projection_definition};
     use crate::kernels::gpu::tmem::TmemOperation;
+    use crate::kernels::gpu::{Compiler, Launch, Target};
 
     use super::*;
 
@@ -2861,14 +2874,23 @@ mod tests {
     }
 
     #[test]
+    fn test_placement_add_cluster() {
+        let definition = product(128, 128, &[]);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch).with_mma(Mma::Tmem);
+        assert!(matches!(
+            Plan::new(&kernel, &target, &options, &KernelSchedule::new()).map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "dot", reason })
+                if reason == "ordinary `tcgen05` matrix multiplication requires one block per cluster",
+        ));
+    }
+
+    #[test]
     fn test_placement_reserve() {
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
 
         // A 256-channel result leaves space for one persistent 128-column input and an independent 128-column
@@ -2933,12 +2955,22 @@ mod tests {
             assert!(matches!(&report.settings()[key], KernelSetting::Rejected { reason, .. }
                 if reason.contains("requires 256 columns but only 0 are available")));
         }
+
+        // A managed product keeps its reservation for the whole launch, even if the explicit allocation is brief.
+        let exclusive = product(32, 32, &[544]);
+        let exclusive = exclusive.verify().unwrap();
+        let target = Target::new(10, 7).unwrap().with_ptx_version(9, 4);
+        assert!(matches!(
+            Plan::new(&exclusive, &target, &options, &schedule).map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
+                if reason == "exclusive tensor memory cannot coexist with managed products",
+        ));
     }
 
     #[test]
     fn test_placement_reserve_block_scaled() {
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
         let context = Context::new();
         let definition = |fixed: &[u16]| {
@@ -3001,13 +3033,8 @@ mod tests {
         }
 
         let context = Context::new();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
 
         // The 128-column sum fits beside the first product. A 256-column sum needs its own allocation.
@@ -3087,13 +3114,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
 
@@ -3140,13 +3162,8 @@ mod tests {
             output.store(total);
         }
 
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
         let context = Context::new();
 
@@ -3206,8 +3223,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         let product = plan.matrix.placement.products.values().next().unwrap();
@@ -3245,13 +3262,8 @@ mod tests {
         }
 
         let context = Context::new();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
 
         // The changing `MXFP8` scales need four columns. Only the separate 256-column sum leaves
@@ -3283,13 +3295,8 @@ mod tests {
 
     #[test]
     fn test_matrix_plan_pair() {
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
         let pair = |contraction| {
             let definition = projection_definition::<1, 32, 1>(contraction, 256);
@@ -3309,13 +3316,8 @@ mod tests {
 
     #[test]
     fn test_matrix_plan_pair_two_projections() {
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let pair = |contraction, additional| {
             let definition = double_projection_definition(contraction, additional);
@@ -3337,8 +3339,8 @@ mod tests {
     fn test_matrix_plan_pair_block_scaled() {
         let definition = scaled_projection_definition::<0>();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         let pair = plan.matrix.pair(&kernel, loop_id(&definition)).unwrap();
@@ -3399,13 +3401,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         assert!(plan.pairs_products());
@@ -3445,13 +3442,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(128 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(128 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
 
         // The multiply stays deferred. The subtraction writes its result into the product slot before quantization.
@@ -3473,8 +3465,8 @@ mod tests {
             &[],
         );
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         assert!(matches!(
             Plan::new(&kernel, &target, &options, &KernelSchedule::new()).map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "dot", reason })
@@ -3486,13 +3478,8 @@ mod tests {
     fn test_plan_split_product() {
         let definition = product(512, 512, &[]);
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert_eq!(
@@ -3556,13 +3543,8 @@ mod tests {
         let right = ArrayType::new_static(DataType::F16, [96, 512]);
         let definition = sum::definition::<1>(&left, &right).unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let context = Context::new();
 
@@ -3638,13 +3620,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let context = Context::new();
         let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
 
@@ -3725,13 +3702,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(52 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(52 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
@@ -3779,15 +3751,10 @@ mod tests {
         .unwrap();
         let kernel = definition.verify().unwrap();
         let context = Context::new();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
         let schedule = KernelSchedule::default();
         for threads in [128, 192] {
-            let target = Target::new(10, 0)
-                .unwrap()
-                .with_threads_per_block(threads)
-                .unwrap()
-                .with_maximum_shared_memory_bytes(227 * 1024)
-                .unwrap();
+            let options = Options::default().with_launch(Launch::new(threads).unwrap()).with_mma(Mma::Tmem);
             let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
             let mut sequence = Vec::new();
             for operation in operations(&module) {
@@ -3839,13 +3806,8 @@ mod tests {
         )
         .unwrap();
         let kernel = definition.verify().unwrap();
-        let target = Target::new(10, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Tmem);
         let schedule = KernelSchedule::new();
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         let counts = plan.instruction_scratch.iter().map(|(_, buffers)| buffers.len()).collect::<Vec<_>>();

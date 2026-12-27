@@ -1323,8 +1323,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     else {
                         continue;
                     };
-                    let value =
-                        self.scalar(block, operation, data_type(inputs[0]).unwrap(), DataType::U32, &arguments)?;
+                    let source = data_type(*inputs.last().unwrap()).unwrap();
+                    let value = self.scalar(block, operation, source, DataType::U32, &arguments)?;
                     Some((value, value))
                 }
                 _ => None,
@@ -1624,7 +1624,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             row
                         }
                         _ => {
-                            let source = array(inputs[0]).data_type();
+                            let source = array(*inputs.last().unwrap()).data_type();
                             let mut row = Vec::with_capacity(width);
                             let mut elements = Vec::with_capacity(inputs.len());
                             for column in 0..width {
