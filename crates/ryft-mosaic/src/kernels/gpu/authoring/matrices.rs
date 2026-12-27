@@ -92,8 +92,8 @@ where
     }
 
     /// Views a whole tensor memory allocation. A [store](TmemOperation::Store) initializes an accumulator or a left
-    /// input. Only an accumulator supports a [load](TmemOperation::Load). Pass the left input directly to
-    /// [`TmemOperation::MmaFromTmem`] without a layout change or transpose.
+    /// input and a [load](TmemOperation::Load) reads it back. Pass the left input directly to [`TmemOperation::Mma`] or
+    /// another product with `left_in_tmem`, without a layout change or transpose.
     ///
     /// The caller owns the allocation and must wait for outstanding products before accessing or releasing it.
     ///
@@ -289,9 +289,6 @@ enum Layout {
 mod tests {
     use std::num::NonZeroUsize;
 
-    #[cfg(feature = "xla")]
-    use std::path::PathBuf;
-
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
@@ -310,18 +307,14 @@ mod tests {
     };
 
     #[cfg(feature = "xla")]
-    use ryft_core::{CompilationTracer, MeshAxis, MeshAxisType, StagedFunction};
-    #[cfg(feature = "xla")]
-    use ryft_kernels::KernelCallContext;
-    #[cfg(feature = "xla")]
-    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_plugin};
-    #[cfg(feature = "xla")]
-    use ryft_xla::{Array as XlaArray, CompilationOptions, KernelCompilerBinding, Session, Value as XlaValue};
+    use ryft_xla::KernelCompilerBinding;
 
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::wgmma_accumulate_definition;
     use crate::kernels::gpu::{Compiler, ExplicitKernel, Options, Target};
 
+    #[cfg(feature = "xla")]
+    use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
     #[cfg(feature = "xla")]
     use crate::xla::MosaicGpuCustomCallAdapter;
 
@@ -483,7 +476,8 @@ mod tests {
                 Operation = KernelOperation<GpuOperation>,
             >,
     {
-        let token = [TmemOperation::Mma { accumulate }.issue(left, right, None, None, accumulator)?];
+        let token =
+            [TmemOperation::Mma { accumulate, left_in_tmem: false }.issue(left, right, None, None, accumulator)?];
         tmem(accumulator.context(), TmemOperation::Commit, &token)?;
         tmem(accumulator.context(), TmemOperation::Wait, &token)?;
         Ok(())
@@ -582,7 +576,7 @@ mod tests {
                 let column = context.scalar::<u32>(tile)?;
                 let left_tile = MatrixRef::tile(left, [rows, depth], [&row, &step])?;
                 let right_tile = MatrixRef::tile(right, [depth, columns], [&step, &column])?;
-                let product = TmemOperation::Mma { accumulate: false };
+                let product = TmemOperation::Mma { accumulate: false, left_in_tmem: false };
                 let token = [product.issue(&left_tile, &right_tile, None, None, accumulator)?];
                 tmem(context, TmemOperation::Commit, &token)?;
                 if tile > 0 {
@@ -1268,59 +1262,36 @@ mod tests {
     #[test]
     #[ignore = "requires a Blackwell GPU and PJRT_PLUGIN_CUDA_13_LIB"]
     fn test_tutorial_matmul_buffered_gpu() {
-        let path = PathBuf::from(std::env::var_os("PJRT_PLUGIN_CUDA_13_LIB").unwrap());
-        let options = ClientOptions::GPU(GpuClientOptions {
-            allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-            ..Default::default()
-        });
-        let session = Session::builder().plugin(load_plugin(&path).unwrap()).client_options(options).build().unwrap();
-        let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
-        let session = session.with_device_mesh(mesh.clone());
+        let session = gpu_session();
 
         for (blocks, width, tiles) in BUFFERED_CASES {
             let tile = [128 * blocks, width, width];
             let [m, n, k] = [2 * tile[0], tiles * width, 2 * width];
             let definition = buffered_matmul([m, n, k], tile);
-            let (options, schedule) = schedule(&definition.verify().unwrap(), Traversal::Static);
-            let target = target(blocks, 128);
-            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
-                Compiler,
-                target,
-                options,
-                schedule,
-                MosaicGpuCustomCallAdapter,
-                2,
-            )
-            .unwrap();
-            let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
-                |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                    Ok(inputs[0].context().call_kernel(&definition, &inputs)?)
-                },
-                vec![],
-                definition.operation().input_types(),
-                CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
-            )
-            .unwrap();
-            let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
-
             let inputs =
                 vec![matrix(DataType::F16, k, &elements(m * k, 1)), matrix(DataType::F16, n, &elements(k * n, 2))];
-            let arguments = inputs.iter().map(|input| {
-                let r#type = input.r#type().into_owned();
-                XlaValue::Array(
-                    XlaArray::from_host_buffer(&session, r#type, None, None, input.storage_bytes()).unwrap(),
-                )
-            });
-            let outputs = compiled.executable().execute(&session, arguments.collect()).unwrap();
-            let [XlaValue::Array(output)] = outputs.as_slice() else { panic!("expected one array") };
-            let output = output.copy_to_host_bytes().unwrap();
-            let expected = definition.interpret(inputs, 2).unwrap().remove(0);
-
-            // All sums are small integers, so the compiled kernel and the interpreter must agree exactly. Report the
-            // position of the first wrong byte, since a comparison of the buffers would print both.
+            let expected = definition.interpret(inputs.clone(), 2).unwrap().remove(0);
             let expected = expected.storage_bytes();
-            assert_eq!(output.len(), expected.len());
-            assert_eq!(output.iter().zip(expected).position(|(actual, expected)| actual != expected), None);
+
+            // A single resident worker runs both programs with the same tensor memory allocations.
+            for traversal in [Traversal::Static, Traversal::Resident(1)] {
+                let (options, schedule) = schedule(&definition.verify().unwrap(), traversal);
+                let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                    Compiler,
+                    target(blocks, 128),
+                    options,
+                    schedule,
+                    MosaicGpuCustomCallAdapter,
+                    2,
+                )
+                .unwrap();
+                let output = run_gpu_kernel(&session, &definition, binding, &inputs);
+
+                // All sums are small integers, so the compiled kernel and the interpreter must agree exactly. Report
+                // the position of the first wrong byte, since a comparison of the buffers would print both.
+                assert_eq!(output.len(), expected.len());
+                assert_eq!(output.iter().zip(expected).position(|(actual, expected)| actual != expected), None);
+            }
         }
     }
 

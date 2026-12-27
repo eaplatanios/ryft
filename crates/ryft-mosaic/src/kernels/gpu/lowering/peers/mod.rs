@@ -633,7 +633,6 @@ impl<'c, 't> PeerMemory<'c, 't> {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::path::PathBuf;
 
     use pretty_assertions::assert_eq;
 
@@ -650,7 +649,6 @@ mod tests {
     };
     use ryft_macros::kernel;
     use ryft_mlir::Context;
-    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_plugin};
     use ryft_xla::{
         Array as XlaArray, ArrayTracer, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelStagingContext,
         Session, Value as XlaValue,
@@ -658,7 +656,7 @@ mod tests {
 
     use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
-    use crate::kernels::gpu::tests::{named_operations, operations};
+    use crate::kernels::gpu::tests::{gpu_session, named_operations, operations};
     use crate::kernels::gpu::tmem::TmemOperation;
     use crate::kernels::gpu::{Compiler, ExplicitKernel};
     use crate::xla::MosaicGpuCustomCallAdapter;
@@ -752,16 +750,6 @@ mod tests {
         .unwrap();
         let peers = vec![PeerBinding::Input { parameter: 1, source: 0 }, PeerBinding::Output { parameter: 3 }];
         PeerKernel::new(definition, peers).unwrap()
-    }
-
-    /// Creates a session on the CUDA devices of this machine.
-    fn gpu_session() -> Session {
-        let path = PathBuf::from(std::env::var_os("PJRT_PLUGIN_CUDA_13_LIB").unwrap());
-        let options = ClientOptions::GPU(GpuClientOptions {
-            allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-            ..Default::default()
-        });
-        Session::builder().plugin(load_plugin(&path).unwrap()).client_options(options).build().unwrap()
     }
 
     /// Returns the mesh axis over both devices, the sharding by rows and the global types of the matrix and
@@ -1743,7 +1731,7 @@ mod tests {
                     let range = step * DEPTH..(step + 1) * DEPTH;
                     let tile = left.slice_ranges(&[None, Some(range.clone())])?.read()?;
                     let right_tile = right.slice_ranges(&[Some(range.clone()), None])?.read()?;
-                    let product = TmemOperation::Mma { accumulate: step > 0 };
+                    let product = TmemOperation::Mma { accumulate: step > 0, left_in_tmem: false };
                     let token = tmem(product, &[tile.clone(), right_tile, accumulator.clone()])?;
                     tmem(TmemOperation::Commit, &token)?;
                     if let Some(next) = next {

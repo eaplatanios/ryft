@@ -142,8 +142,8 @@ use crate::kernels::gpu::lowering::epilogue::{Epilogue, Initializer};
 use crate::kernels::gpu::lowering::mma::MAX_DESCRIPTOR_STRIDE;
 use crate::kernels::gpu::lowering::pipeline::swizzle_columns;
 use crate::kernels::gpu::lowering::scaled::ScaleLayout;
-use crate::kernels::gpu::lowering::tmem::{Tmem, Transport};
-use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only};
+use crate::kernels::gpu::lowering::tmem::{ScaleCopy, Tmem, Transport};
+use crate::kernels::gpu::lowering::validation::{atom_use_counts, read_only, tmem_operation};
 use crate::kernels::gpu::lowering::{
     Buffer, IndependentArray, KernelValue, Lowered, Lowering, MatrixPlan, Plan, Reference, ScalarView, Storage, append,
     arrays, shape, tmem,
@@ -610,6 +610,11 @@ impl Placement {
         self.products.contains_key(&id)
     }
 
+    /// Returns whether the kernel has any compiler-managed tensor memory product.
+    pub(super) fn has_products(&self) -> bool {
+        !self.products.is_empty()
+    }
+
     /// Returns the total width of the four shared allocations in columns. Explicit allocations are not included.
     pub(super) fn reserved_columns(&self) -> usize {
         self.columns.iter().sum()
@@ -691,7 +696,7 @@ impl Placement {
             // packing, so the two signed inputs need separate slots.
             let scale_type = if product.data_type == DataType::U8 { DataType::F8E4M3FN } else { DataType::F8E8M0FNU };
             let source = ArrayType::new_static(scale_type, [product.width.max(128), scales.blocks]);
-            buffers.push(tmem::scale_requirements(&source, false).unwrap());
+            buffers.push(tmem::scale_requirements(&source, ScaleCopy::Replicated).unwrap());
             if product.data_type == DataType::U8 {
                 buffers.push(ArrayType::new_static(DataType::U8, [scales.rows, scales.blocks]));
                 buffers.push(ArrayType::new_static(DataType::U8, [product.width, scales.blocks]));
@@ -2227,13 +2232,45 @@ impl<'c, 't> Lowering<'c, 't> {
             if width > 0 {
                 let owner = slot(index);
                 let address = self.storage[&owner].memref();
-                self.products.slots[index] =
-                    Some(self.tmem_allocate(block, owner, width, DataType::F32, None, address, None)?);
+                self.products.slots[index] = Some(self.tmem_allocate(block, owner, width, address)?);
             }
         }
 
         self.current_instruction = None;
 
+        Ok(())
+    }
+
+    /// Allocates the tensor memory that all programs of the block share. Refer to [`MatrixPlan::launch_allocations`].
+    ///
+    /// The caller must hold the allocations until the block has finished its last program. The barrier between two
+    /// programs joins the last readers of one program before the next one overwrites the columns.
+    pub(super) fn allocate_launch_tmem<Extension: KernelExtension + Into<GpuOperation>>(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        plan: &Plan,
+        entry: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+    ) -> Result<(), Error> {
+        for &(id, owner) in &plan.matrix.launch_allocations {
+            let operation = tmem_operation(&entry.instructions()[id.index()]).unwrap();
+            self.current_instruction = Some(id);
+            let columns = plan.matrix.columns[&owner];
+            let address_slot = self.storage[&owner].memref();
+            let allocation = self.tmem_allocate_explicit(block, operation, owner, columns, address_slot, None)?;
+            self.launch_tmem.insert(owner, allocation);
+        }
+        self.current_instruction = None;
+        Ok(())
+    }
+
+    /// Releases the allocations of [`Self::allocate_launch_tmem`] after the last program of the block.
+    pub(super) fn release_launch_tmem(&mut self, block: &mut DetachedBlock<'c, 't>, plan: &Plan) -> Result<(), Error> {
+        for (id, owner) in &plan.matrix.launch_allocations {
+            self.current_instruction = Some(*id);
+            let allocation = self.launch_tmem.remove(owner).unwrap();
+            self.tmem_release(block, &allocation)?;
+        }
+        self.current_instruction = None;
         Ok(())
     }
 
@@ -2543,7 +2580,10 @@ impl<'c, 't> Lowering<'c, 't> {
                     .with_packed_left(packed_left)
                     .with_tile(tile.map(|layout| layout.with_column_offset(start))),
                 direct || product.accumulator.is_some(),
-                scale_inputs.as_ref(),
+                scale_inputs
+                    .as_ref()
+                    .zip(scales.as_ref())
+                    .map(|(inputs, [_, source])| (inputs, [product.width, source.shape[1]])),
                 None,
             )?;
 
@@ -2638,7 +2678,7 @@ impl<'c, 't> Lowering<'c, 't> {
             slot(5 + self.products.issued),
             self.storage[&slot(4)].memref(),
             scratch[1],
-            side == 0 && self.cluster_rank.is_some(),
+            if side == 0 && self.cluster_rank.is_some() { ScaleCopy::Partitioned } else { ScaleCopy::Replicated },
         )?;
 
         self.products.issued += 1;

@@ -12,8 +12,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Added tensor memory operations in bounded loop bodies. A loop can keep an accumulator across iterations or allocate
   and release it in each iteration.
-- Added `TmemOperation::Store` to write a whole array into tensor memory and `TmemOperation::AllocateInput` and
-  `TmemOperation::MmaFromTmem` to reuse an `F16`, `BF16`, `I8`, `F8E4M3FN` or `F8E5M2` left input there across products.
+- Added `TmemOperation::Store` to write a whole array into tensor memory and `TmemOperation::AllocateInput` and the
+  `left_in_tmem` field of `TmemOperation::Mma` to reuse an `F32`, `F16`, `BF16`, `I8`, `F8E4M3FN` or `F8E5M2` left input
+  there across products. The allocation also holds packed `E2M1` pairs for block-scaled products. `TmemOperation::Load`
+  can return these inputs and block scales as arrays.
+- Added `TmemOperation::LoadReduce` to load an `F32` or `I32` accumulator or an `F32` left input together with the
+  minimum or maximum of each row.
 - Added support for dynamic shared memory above 48 KiB per block. XLA checks the target limit against each selected
   device.
 - Added prefetching of complete tiles from read-only inputs across loop iterations. The compiler report identifies
@@ -30,6 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added asynchronous stores of explicit tensor memory products. With `Options::with_tma` and 128 threads per block, the
   compiler writes complete `F16` and `BF16` output tiles in slabs of 64 columns through up to two shared slots of 16 KiB
   if they fit. The compiler report lists each such store.
+- Added sharing of explicit accumulators and left-hand side inputs in tensor memory between the programs of a block.
+  On a dynamic grid or with persistent workers, the block allocates them once instead of once for each program.
 - Added a 192-thread launch for tensor memory products with separate warps for matrix instructions and copies.
 - Added direct matrix reads of tiles packed in 8 × 8 cells, including transposed tiles.
 - Added `Mma::Tmem` for portable matrix products with `F32` accumulation. The compiler reports where it places the
@@ -79,14 +85,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   global parameters.
 - Added `format_tmem_sparse_metadata`, `TmemOperation::CopySparseMetadata` and `TmemOperation::MmaSparse` for 2:4 sparse
   products on Blackwell with one or two blocks. `TmemOperation::MmaSparseBlockScaled` accepts FP8 inputs with one scale
-  per 64 logical contraction positions.
+  per 64 logical contraction positions, and packed `E2M1` inputs with signed `F8E4M3FN` scales per 32 logical elements
+  or `F8E8M0FNU` scales per 32 or 64. With `left_in_tmem`, `TmemOperation::MmaSparse` reads the retained values from
+  tensor memory.
+- `TmemOperation::MmaBlockScaled` now accepts any pair of `F8E4M3FN` and `F8E5M2` matrices and `TmemOperation::MmaNvfp4`
+  accepts `F8E8M0FNU` scales per 16 or 32 elements. With `left_in_tmem`, both read the left input from tensor memory.
+  Products of different widths can share one allocation of right scales with 128 or 256 rows. Host interpretation of
+  these products follows the rounding measured on compute capability 10.0.
 - Explicit Hopper warpgroup products now accept mixed `F8E4M3FN` and `F8E5M2` inputs.
   `GpuOperation::Wgmma { accumulate: true }` starts from a supplied accumulator and `Schedule::with_wgmma` controls
   issue, commit and wait positions within each product.
 - Explicit Hopper and Blackwell products now accept two signed `I8` matrices with an `I32` sum, and `F16`, `F8E4M3FN`
   or `F8E5M2` matrices with an `F16` sum. The accumulator selects the type through the new `data_type` field of
-  `TmemOperation::Allocate`. `TmemOperation::Mma` also multiplies any pair of `F8E4M3FN` and `F8E5M2` matrices
-  without block scales.
+  `TmemOperation::Allocate`. `TmemOperation::Mma` also multiplies any pair of `F8E4M3FN` and `F8E5M2` matrices without
+  block scales, and two `F32` matrices as `TF32`. Host interpretation of the `TF32` products matches the results
+  measured on compute capability 10.0 bit for bit.
+- Added tensor memory products with 64 rows per block, for a total of 64 rows in one block or 128 rows in two.
+  Two blocks also support block scales in this form.
+- Explicit tensor memory products now accept output widths that are not powers of two, down to 8 columns. One block can
+  also compute 512 columns in a dense product.
 - Added signed `I8` storage, bit-preserving array operations and conversion to `F32` for mixed matrix products.
 - Added array lowerings for `clamp`, `sign`, `abs`, `pow`, `exp_m1`, square roots, logarithms, rounding, trigonometric,
   hyperbolic, logistic and error functions, shifts, leading zero counts, slices and concatenations. Division and
@@ -101,6 +118,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- `TmemOperation::Mma`, `TmemOperation::MmaBlockScaled` and `TmemOperation::MmaNvfp4` now require a `left_in_tmem`
+  field. Set it to `false` to keep passing the left input as an immutable array.
 - The compiler now packs contiguous `MXFP8` inputs in 16-byte vectors. A loop can pack an invariant left input once
   even when its block scales change on each iteration.
 - A loop can pack invariant `NVFP4` elements with their scale signs once, prefetch changing scales and keep a sum of
@@ -127,6 +146,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A warp encoding a 64-element `NVFP4` row with its own outer scale now computes each input once and packs two
   consecutive values per lane. For wider `BF16` rows with a multiple of 64 elements and their own outer scale, each
   lane packs a pair after the row maximum is known.
+- Loops whose predicate compares the induction variable with an unchanged runtime limit now use `scf.for`. The threads
+  hold the limit and the other unchanged scalars in registers instead of shared memory.
+- A tile load of a single element from a read-only parameter now stays in a register of each thread if the load has no
+  dynamic index and the kernel only reshapes it to a scalar. Neither the load nor arithmetic on such scalars needs a
+  barrier.
+- The two blocks of a cluster no longer wait for each other after a tensor memory product completes. They also skip the
+  closing pair of barriers of a program that already ends with such a pair.
 
 ### Fixed
 

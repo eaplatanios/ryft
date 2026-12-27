@@ -394,9 +394,9 @@ impl<'c, 't> Lowering<'c, 't> {
             return self.tma_copy(block, source, destination, token, descriptor, thread);
         }
 
-        // XLA buffers start on 16-byte boundaries. Tensor memory type inference requires `K` divisible by 16 and
-        // `N` a power of two of at least 32. With eight elements per sector, a row stride divisible by eight thus
-        // keeps every complete matrix tile aligned across programs.
+        // XLA buffers start on 16-byte boundaries. Tensor memory type inference requires `K` divisible by 16 and `N`
+        // divisible by eight. With eight elements per sector, a row stride divisible by eight thus keeps every complete
+        // matrix tile aligned across programs.
         let width = if !matches!(data_type, DataType::F16 | DataType::BF16) {
             1
         } else if matrix && shape(&source.buffer.r#type)?[1].is_multiple_of(8) {
@@ -1292,7 +1292,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         for (index, column) in (0..destination.shape[1]).step_by(columns).enumerate() {
             let mut values = self.tmem_load_vector(block, base, column, columns)?;
-            for &scale in &scales {
+            for &[_, scale] in &scales {
                 values = append(block, arith::mulf(values, scale, self.location)?)?;
             }
 
@@ -3168,6 +3168,20 @@ mod tests {
             output.store((tmem_matmul(left.load(), right.load()) * rows.load()) as bf16);
         }
 
+        /// Stores the same product and then copies one element.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(column = 2))]
+        fn followed(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2, block = [64, 256], index = [0, column])] right: &Array,
+            #[input(data_type = F32, rank = 2)] rows: &Array,
+            #[input(data_type = F32, rank = 2, block = [1, 1], index = [0, column])] element: &Array,
+            #[output(data_type = BF16, shape = [256, 512], block = [256, 256], index = [0, column])] output: &mut Array,
+            #[output(data_type = F32, shape = [1, 2], block = [1, 1], index = [0, column])] copy: &mut Array,
+        ) {
+            output.store((tmem_matmul(left.load(), right.load()) * rows.load()) as bf16);
+            copy.store(element.load());
+        }
+
         for blocks in [1, 2] {
             let left = ArrayType::new_static(DataType::BF16, [128 * blocks, 64]);
             let right = ArrayType::new_static(DataType::BF16, [64, 512]);
@@ -3246,6 +3260,38 @@ mod tests {
             assert_eq!(slots, [0, 128 * 128, 0, 128 * 128]);
             assert_eq!(columns, [0, 64, 128, 192]);
             assert_serializes(&module);
+
+            // A block that runs several programs keeps its allocation. Only the barriers of the store, of the loop over
+            // programs and of the final release then follow the last transfer. A cluster keeps the barriers at the end
+            // of the program if other work follows the store.
+            let barriers = |module: &Module<'_, '_>| {
+                let mut events = Vec::new();
+                for operation in operations(module) {
+                    match operation.name().as_str().unwrap() {
+                        "nvvm.cp.async.bulk.wait_group" => events.clear(),
+                        "gpu.barrier" => events.push("barrier"),
+                        "nvvm.cluster.wait" => events.push("cluster wait"),
+                        "memref.store" => events.push("write"),
+                        "nvvm.tcgen05.dealloc" => break,
+                        _ => (),
+                    }
+                }
+                events
+            };
+            let pair = if blocks == 2 { &["barrier", "cluster wait"][..] } else { &["barrier"] };
+            let schedule = KernelSchedule::new().with_persistent_workers(NonZeroUsize::MIN);
+            let repeated = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(barriers(&repeated), pair.repeat(3));
+            assert_serializes(&repeated);
+
+            if blocks == 2 {
+                let element = ArrayType::new_static(DataType::F32, [1, 2]);
+                let definition = followed::definition(&left, &right, &rows, &element).unwrap();
+                let kernel = definition.verify().unwrap();
+                let repeated = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+                assert_eq!(barriers(&repeated), [pair, &["write"], pair, &["write"], &pair.repeat(3)].concat());
+                assert_serializes(&repeated);
+            }
         }
     }
 

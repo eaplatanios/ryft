@@ -657,7 +657,7 @@ impl Plan {
         let counts = atom_use_counts(region);
         for (index, instruction) in region.instructions().iter().enumerate() {
             let id = InstructionId::new(region.id(), index);
-            if !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. })) {
+            if !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { left_in_tmem: false, .. })) {
                 continue;
             }
 
@@ -683,9 +683,9 @@ impl Plan {
 
 /// Returns the loads of both inputs of the explicit product `id` and the copies that can replace them.
 ///
-/// Returns `None` unless each input comes from a tile load without another use that [`MatrixCopy::tile`] accepts. The
-/// `starts` come from [`capture_starts`] and `counts` from [`atom_use_counts`], both for the region of the product. In
-/// a cluster of several `blocks`, each copy describes the part of one block.
+/// Returns `None` unless each block owns 128 output rows and each input comes from a tile load without another use that
+/// [`MatrixCopy::tile`] accepts. The `starts` come from [`capture_starts`] and `counts` from [`atom_use_counts`], both
+/// for the region of the product. In a cluster of several `blocks`, each copy describes the part of one block.
 pub(super) fn matrix_transfers<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
@@ -702,7 +702,7 @@ pub(super) fn matrix_transfers<Extension: KernelExtension>(
         (counts[input.index()] == 1).then_some((load, copy))
     };
     let ((left, rows), (right, columns)) = (transfer(0)?, transfer(1)?);
-    Some(([left, right], [rows, columns]))
+    (rows.shape()[0] == 128).then_some(([left, right], [rows, columns]))
 }
 
 /// Bounds the scalars of the region containing a loop, before the loop is analyzed.

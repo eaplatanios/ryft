@@ -88,18 +88,19 @@ where
     Ok(ValueProjection::<ArrayType>::into_projected(result)?)
 }
 
-/// Multiplies matrices of shapes `[M, K]` and `[K, N]` into a fresh array of shape `[M, N]` with `F32` elements, or
-/// `I32` elements for `I8` inputs. The [`TmemOperation::Mma`] contract requires 128 or 256 rows, a positive multiple of
-/// 32 bytes per row for `K`, and a power of two from 32 through 256 for `N`. Both inputs must have the same `F16`,
-/// `BF16` or `I8` type, or each can independently use `F8E4M3FN` or `F8E5M2`.
+/// Multiplies matrices of shapes `[M, K]` and `[K, N]` into a fresh array of shape `[M, N]` with `F32` elements,
+/// or `I32` elements for `I8` inputs. The [`TmemOperation::Mma`] contract requires 64, 128 or 256 rows, a positive
+/// multiple of 32 bytes per row for `K`, and a multiple of 8 up to 256 or exactly 512 for `N`. `I8` inputs, 64 rows and
+/// two blocks need larger multiples, as that operation describes. Both inputs must have the same `F32`, `F16`, `BF16`,
+/// or `I8` type, or each can independently use `F8E4M3FN` or `F8E5M2`. `F32` inputs lose their low 13 mantissa bits.
 ///
 /// The accumulator and its completion token are private to this call. The helper commits and waits for the
 /// multiplication, loads the result, then releases the accumulator before returning. A staging error must abort the
 /// enclosing trace. Use [`with_tmem_accumulator`] to sum several products in the same allocation.
 ///
 /// Use this helper in the kernel entry region or in a bounded loop body. Each iteration gets its own accumulator.
-/// Native lowering requires compute capability 10.0, 10.1 or 11.0 and one block of 128 threads per 128 rows in each
-/// cluster. A single block can also use 192 threads to dedicate separate warps to matrix instructions and copies.
+/// Native lowering requires compute capability 10.0, 10.1 or 11.0 and one block of 128 threads per 64 or 128 rows in
+/// each cluster. A single block can also use 192 threads to dedicate separate warps to matrix instructions and copies.
 ///
 /// # Errors
 ///
@@ -324,9 +325,8 @@ where
     /// Reserves the allocation and commits the product. Its token remains private until the next wait.
     fn issue(&self, left: &Tracer<C>, right: &Tracer<C>, accumulate: bool) -> Result<Tracer<C>, ProgramError> {
         let inputs = [left.clone(), right.clone(), self.root.clone()];
-        let operation = GpuOperation::Tmem(TmemOperation::Mma { accumulate });
+        let operation = GpuOperation::Tmem(TmemOperation::Mma { accumulate, left_in_tmem: false });
         let token = self.root.context().bind(KernelOperation::Extension(operation), vec![], &inputs)?.remove(0);
-
         let commit = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit));
         self.root.context().bind(commit, vec![], std::slice::from_ref(&token))?;
         Ok(token)
@@ -1315,7 +1315,7 @@ mod tests {
                 let %3:f16[128, 16] = reference_read %0
                     %4:f16[16, 32] = reference_read %1
                     %5:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32, data_type=f32]
-                    %6:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %3 %4 %5
+                    %6:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false, left_in_tmem=false] %3 %4 %5
                     () = mosaic_gpu.tmem.commit %6
                     () = mosaic_gpu.tmem.wait %6
                     %7:f32[128, 32] = mosaic_gpu.tmem.load %5
@@ -1370,11 +1370,10 @@ mod tests {
             ),
             (
                 ArrayType::new_static(DataType::BF16, [128, 16]),
-                concat!(
-                    "tensor memory multiplication requires matching `i8`, `f16` or `bf16` or two `fp8` arrays of ",
-                    "shape `[M, K]` and `[K, N]` and a reference `[M, N]`, with `M` in `{128, 256}`, positive `K` ",
-                    "divisible by 16, or 32 for 8-bit elements, and `N` a power of two in `[32, 256]`",
-                ),
+                "`mosaic_gpu.tmem.mma` requires matching `i8`, `f16`, `bf16` or `f32` or two `fp8` inputs of shapes \
+                 `[M, K]` and `[K, N]` and a destination `[M, N]`, with `M` in `{64, 128, 256}`, positive `K` \
+                 divisible by 16, or 32 for 8-bit elements and 8 for `f32`, and `N` either 512 or divisible by 8 in \
+                 `[8, 256]`, where `i8` elements and `M = 64` each double the divisor",
             ),
         ] {
             let definition = KernelDefinition::trace(call([left, right.clone()]), |(references, _)| {
@@ -1442,15 +1441,15 @@ mod tests {
                 let %4:f16[128, 16] = reference_read %0
                     %5:f16[16, 32] = reference_read %1
                     %6:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32, data_type=f32]
-                    %7:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %4 %5 %6
+                    %7:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false, left_in_tmem=false] %4 %5 %6
                     () = mosaic_gpu.tmem.commit %7
                     %8:bf16[128, 32] = reference_read %2
                     %9:bf16[32, 32] = reference_read %3
                     () = mosaic_gpu.tmem.wait %7
-                    %10:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true] %8 %9 %6
+                    %10:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true, left_in_tmem=false] %8 %9 %6
                     () = mosaic_gpu.tmem.commit %10
                     () = mosaic_gpu.tmem.wait %10
-                    %11:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true] %4 %5 %6
+                    %11:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true, left_in_tmem=false] %4 %5 %6
                     () = mosaic_gpu.tmem.commit %11
                     () = mosaic_gpu.tmem.wait %11
                     %12:f32[128, 32] = mosaic_gpu.tmem.load %6
@@ -1520,10 +1519,10 @@ mod tests {
                 let %2:bf16[256, 16] = reference_read %0
                     %3:bf16[16, 32] = reference_read %1
                     %4:ref<f32[256, 32]> = mosaic_gpu.tmem.allocate [rows=256, columns=32, data_type=f32]
-                    %5:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %2 %3 %4
+                    %5:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false, left_in_tmem=false] %2 %3 %4
                     () = mosaic_gpu.tmem.commit %5
                     () = mosaic_gpu.tmem.wait %5
-                    %6:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true] %2 %3 %4
+                    %6:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true, left_in_tmem=false] %2 %3 %4
                     () = mosaic_gpu.tmem.commit %6
                     () = mosaic_gpu.tmem.wait %6
                     %7:f32[256, 32] = mosaic_gpu.tmem.load %4
@@ -1555,11 +1554,12 @@ mod tests {
         });
         assert_eq!(
             definition.unwrap_err(),
-            KernelError::Program(ProgramError::Type(TypeError::invalid(concat!(
-                "tensor memory multiplication requires matching `i8`, `f16` or `bf16` or two `fp8` arrays of shape ",
-                "`[M, K]` and `[K, N]` and a reference `[M, N]`, with `M` in `{128, 256}`, positive `K` divisible by ",
-                "16, or 32 for 8-bit elements, and `N` a power of two in `[32, 256]`",
-            )))),
+            KernelError::Program(ProgramError::Type(TypeError::invalid(
+                "`mosaic_gpu.tmem.mma` requires matching `i8`, `f16`, `bf16` or `f32` or two `fp8` inputs of shapes \
+                 `[M, K]` and `[K, N]` and a destination `[M, N]`, with `M` in `{64, 128, 256}`, positive `K` \
+                 divisible by 16, or 32 for 8-bit elements and 8 for `f32`, and `N` either 512 or divisible by 8 in \
+                 `[8, 256]`, where `i8` elements and `M = 64` each double the divisor",
+            ))),
         );
     }
 
@@ -1605,11 +1605,11 @@ mod tests {
                 let %2:f16[128, 16] = reference_read %0
                     %3:f16[16, 32] = reference_read %1
                     %4:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32, data_type=f32]
-                    %5:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %2 %3 %4
+                    %5:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false, left_in_tmem=false] %2 %3 %4
                     () = mosaic_gpu.tmem.commit %5
                     () = mosaic_gpu.tmem.wait %5
                     %6:f16[128, 16] = reference_read %0
-                    %7:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true] %6 %3 %4
+                    %7:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true, left_in_tmem=false] %6 %3 %4
                     () = mosaic_gpu.tmem.commit %7
                     () = mosaic_gpu.tmem.wait %7
                     %8:f32[128, 32] = mosaic_gpu.tmem.load %4

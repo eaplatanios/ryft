@@ -134,8 +134,8 @@ impl TileLayout {
     }
 
     /// Selects the first output column of a product that computes a slice of the result. The offset must be a cell
-    /// boundary, i.e., a multiple of eight. Only cell layouts apply it, so [`Self::offset`] ignores it for a swizzled
-    /// matrix.
+    /// boundary, i.e., a multiple of eight. In a swizzled matrix it must start a column group instead, so the output
+    /// columns must be contiguous.
     pub(super) fn with_column_offset(mut self, offset: usize) -> Self {
         debug_assert!(offset.is_multiple_of(8));
         self.column_offset = offset;
@@ -177,7 +177,10 @@ impl TileLayout {
         match self.storage {
             TileStorage::Cells([columns, contraction]) => self.column_offset / 8 * columns + group * 2 * contraction,
             TileStorage::Swizzled { rows, swizzle } => {
-                swizzled_offset(rows, self.contiguous_columns, swizzle, element_bytes, group)
+                let start = self.column_offset * element_bytes;
+                debug_assert!(start.is_multiple_of(swizzle) && (start == 0 || self.contiguous_columns));
+                start / swizzle * rows * swizzle / 16
+                    + swizzled_offset(rows, self.contiguous_columns, swizzle, element_bytes, group)
             }
         }
     }
@@ -312,12 +315,7 @@ pub(super) fn plan_tiles<Extension: KernelExtension + Into<GpuOperation>>(
 
     for (index, instruction) in region.instructions().iter().enumerate() {
         let id = InstructionId::new(region.id(), index);
-        if !matrix.placement.contains(id)
-            && !matches!(
-                tmem_operation(instruction),
-                Some(TmemOperation::Mma { .. } | TmemOperation::MmaFromTmem { .. })
-            )
-        {
+        if !matrix.placement.contains(id) && !matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. })) {
             continue;
         }
 
@@ -499,9 +497,11 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
         let rows = ArrayType::new_static(DataType::BF16, [3, 2048]);
-        for (contraction, columns, stride, leading) in [(32, 64, 32, 8), (64, 32, 8, 32)] {
-            let left = ArrayType::new_static(DataType::BF16, [128, contraction]);
-            let output = ArrayType::new_static(DataType::F32, [128, columns]);
+        for (row_count, contraction, columns, stride, leading) in
+            [(128, 32, 64, 32, 8), (128, 64, 32, 8, 32), (64, 32, 64, 32, 8), (64, 64, 32, 8, 32)]
+        {
+            let left = ArrayType::new_static(DataType::BF16, [row_count, contraction]);
+            let output = ArrayType::new_static(DataType::F32, [row_count, columns]);
             let definition = product::definition::<8, 1>(&left, &rows, &output).unwrap();
             let kernel = definition.verify().unwrap();
             let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
@@ -509,10 +509,14 @@ mod tests {
             // Only the left input needs packing. The right-hand side input has one ring, with no intermediate arrays.
             assert_eq!(plan.matrix.tiles.len(), 1);
             let (&id, &layout) = plan.matrix.tiles.iter().next().unwrap();
-            let transport = ArrayType::new_static(DataType::BF16, [128 * contraction]);
+            let transport = ArrayType::new_static(DataType::BF16, [row_count * contraction]);
             assert_eq!(plan.instruction_scratch, [(id, vec![transport])]);
             assert!(plan.storage.contains(&(layout.source(), ArrayType::new_static(DataType::U8, [3 * 4096]))));
-            assert!(plan.storage.iter().all(|(_, array)| array.element_count().unwrap() != Some(2048)));
+
+            // With 64 rows, the left input or the loaded sum has as many elements as the tile.
+            let mut arrays =
+                plan.storage.iter().map(|(_, array)| array).filter(|array| ![&left, &output].contains(array));
+            assert!(arrays.all(|array| array.element_count().unwrap() != Some(2048)));
 
             let mlir_context = Context::new();
             let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
@@ -534,7 +538,13 @@ mod tests {
                 }
             }
             assert_eq!(copies, 3);
-            assert_eq!(offsets, (0..contraction / 16).map(|group| group * 2 * leading).collect::<Vec<_>>());
+
+            // With 64 rows, a second instruction sequence reads the other half of the output columns.
+            let halves = if row_count == 64 { 2 } else { 1 };
+            let expected = (0..halves).flat_map(|half| {
+                (0..contraction / 16).map(move |group| half * (columns / 2) / 8 * stride + group * 2 * leading)
+            });
+            assert_eq!(offsets, expected.collect::<Vec<_>>());
             assert_serializes(&module);
         }
     }

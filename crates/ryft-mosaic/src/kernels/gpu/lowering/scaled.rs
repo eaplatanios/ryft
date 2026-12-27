@@ -80,7 +80,9 @@ use crate::kernels::gpu::lowering::packing::Source;
 use crate::kernels::gpu::lowering::pipeline::Pipeline;
 use crate::kernels::gpu::lowering::placement::Pair;
 use crate::kernels::gpu::lowering::tiles::{TileLayout, transpose_input};
-use crate::kernels::gpu::lowering::tmem::{ProductInput, SCALE_DESCRIPTOR, ScaleCopy, matrix_descriptor, scale_width};
+use crate::kernels::gpu::lowering::tmem::{
+    ProductInput, ProductScales, SCALE_DESCRIPTOR, ScaleCopy, matrix_descriptor, scale_width,
+};
 use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, MatrixPlan, append};
 use crate::kernels::gpu::scheduling::pipeline::barrier_bytes;
 use crate::kernels::gpu::synchronization::ProductBarrier;
@@ -633,7 +635,11 @@ impl<'c, 't> Lowering<'c, 't> {
                     product.left.bytes,
                     product.right.rows,
                     (!project).into(),
-                    Some(scales),
+                    Some(ProductScales::new(
+                        scales,
+                        product.data_type == DataType::U8,
+                        [product.right.rows, product.left.blocks],
+                    )),
                 )?;
             }
 
@@ -701,6 +707,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let right = self.tmem_descriptor_at(block, right, fields)?;
         let destination = self.tmem_address(block, destination, 0)?;
         let scales = [self.tmem_address(block, scales[0], 0)?, self.tmem_address(block, scales[1], 0)?];
+        let scales = ProductScales::new(scales, packed, [columns, bytes / if packed { 8 } else { 32 }]);
         let data_type = if packed { DataType::U8 } else { DataType::F8E4M3FN };
         self.tmem_issue(
             block,

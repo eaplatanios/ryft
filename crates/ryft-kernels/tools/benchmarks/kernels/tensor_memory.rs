@@ -428,7 +428,7 @@ fn continued_product(sample: &Sample, transfer: Option<TmemOperation>) -> Kernel
         let allocation = TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type };
 
         let mut left = left.read()?;
-        let mut product = TmemOperation::Mma { accumulate: true };
+        let mut product = TmemOperation::Mma { accumulate: true, left_in_tmem: false };
         if let Some(transfer) = transfer {
             let input = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
             let inputs = [left, input.clone()];
@@ -438,7 +438,7 @@ fn continued_product(sample: &Sample, transfer: Option<TmemOperation>) -> Kernel
                 context.bind(Extension(Tmem(transfer)), vec![], &inputs)?;
             }
             left = input;
-            product = TmemOperation::MmaFromTmem { accumulate: true };
+            product = TmemOperation::Mma { accumulate: true, left_in_tmem: true };
         }
 
         let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
@@ -451,6 +451,7 @@ fn continued_product(sample: &Sample, transfer: Option<TmemOperation>) -> Kernel
         if transfer.is_some() {
             context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[left])?;
         }
+
         Ok(())
     })
     .unwrap()
@@ -509,7 +510,7 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
                 let [index, _, accumulator, left, first, second] = state.as_slice() else { unreachable!() };
                 let indices = [index.clone(), body.scalar::<i64>(0)?];
                 let first = body.tile_load(first, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
-                let product = TmemOperation::MmaFromTmem { accumulate: true };
+                let product = TmemOperation::Mma { accumulate: true, left_in_tmem: true };
                 issue_and_wait(product, &[left.clone(), first, accumulator.clone()])?;
 
                 let sum = body
@@ -737,9 +738,9 @@ fn explicit_scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
 
         operands.push(accumulator);
         let product = if data_type == DataType::F8E4M3FN {
-            TmemOperation::MmaNvfp4 { accumulate: false }
+            TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: false }
         } else {
-            TmemOperation::MmaBlockScaled { accumulate: false }
+            TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: false }
         };
         issue_and_wait(product, &operands)?;
 

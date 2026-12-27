@@ -1013,10 +1013,10 @@ impl ProductRing {
             return Err("the loop body contains a nested region");
         }
 
-        let mut products = instructions
-            .iter()
-            .enumerate()
-            .filter(|(_, instruction)| matches!(tmem_operation(instruction), Some(TmemOperation::Mma { .. })));
+        let mut products = instructions.iter().enumerate().filter(|(_, instruction)| {
+            matches!(tmem_operation(instruction), Some(TmemOperation::Mma { left_in_tmem: false, .. }))
+        });
+
         let (Some((index, instruction)), None) = (products.next(), products.next()) else {
             return Err("the loop issues more than one product");
         };
@@ -1026,7 +1026,9 @@ impl ProductRing {
         let starts = capture_starts(body, Some((counter, range.clone())));
         let blocks = target.blocks_per_cluster() as usize;
         let Some((loads, transfers)) = matrix_transfers(kernel, product, &starts, &uses, blocks) else {
-            return Err("a product input has no direct matrix copy");
+            return Err(
+                "the product needs 128 rows per block and inputs from tile loads that matrix copies can replace",
+            );
         };
 
         let Some(completion @ [commit, wait]) = Self::completion(body, index) else {
@@ -1056,7 +1058,8 @@ impl ProductRing {
         // One thread evaluates everything else for its copies. A block barrier in that code would deadlock, so each
         // value must stay in a register.
         let threads = target.threads_per_block();
-        let scalars = uniform_scalars(body, Some(counter), true, None, &HashMap::new(), threads, choices.rows());
+        let scalars =
+            uniform_scalars(body, Some(counter), true, &HashSet::new(), &HashMap::new(), threads, choices.rows());
         let arrays = body
             .atoms()
             .iter()
@@ -1130,7 +1133,7 @@ impl ProductRing {
         let [body, region] = [arena.region_ref(product.region()).ok()?, arena.region_ref(id.region()).ok()?];
         let instructions = region.instructions();
         let index = instructions[..id.index()].iter().rposition(|instruction| {
-            matches!(tmem_operation(instruction), Some(TmemOperation::Mma { accumulate: false }))
+            matches!(tmem_operation(instruction), Some(TmemOperation::Mma { accumulate: false, left_in_tmem: false }))
         })?;
         let [commit, wait] = Self::completion(region, index)?;
         let arithmetic = (index + 1..id.index()).all(|index| {
@@ -1264,11 +1267,9 @@ impl Plan {
     ) -> bool {
         let arena = kernel.definition().body();
         let body = arena.region(arena.instruction(id).unwrap().regions()[1]).unwrap();
-        if !body
-            .instructions()
-            .iter()
-            .any(|instruction| matches!(tmem_operation(instruction), Some(TmemOperation::Mma { accumulate: true })))
-        {
+        if !body.instructions().iter().any(|instruction| {
+            matches!(tmem_operation(instruction), Some(TmemOperation::Mma { accumulate: true, left_in_tmem: false }))
+        }) {
             return false;
         }
 
@@ -1286,6 +1287,7 @@ impl Plan {
                 self.pipeline_loads.extend(loads.map(|load| (load, LoopLoad::Matrix)));
                 Ok(ring)
             });
+
         let planned = ring.is_ok();
         self.product_rings.insert(id, ring);
         planned
@@ -2508,7 +2510,7 @@ mod tests {
 
     use crate::kernels::gpu::lowering::dual::collective::tests::{Site, Thread};
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, double_projection_definition, integer_constant, loop_id, producer,
+        assert_serializes, constant_offset, double_projection_definition, integer_constant, loop_id, producer,
         scaled_projection_definition,
     };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
@@ -2665,7 +2667,7 @@ mod tests {
         let zero = context.scalar::<i64>(0)?;
         let left = context.tile_load(&state[1], [rows, depth], &[zero.clone(), index.clone()], None::<bf16>)?;
         let right = context.tile_load(&state[2], [depth, columns], &[index.clone(), zero], None::<bf16>)?;
-        let product = Extension(Tmem(TmemOperation::Mma { accumulate }));
+        let product = Extension(Tmem(TmemOperation::Mma { accumulate, left_in_tmem: false }));
         let token = context.bind(product, vec![], &[left, right, state[0].clone()])?;
         for &operation in completion {
             context.bind(Extension(Tmem(operation)), vec![], &token)?;
@@ -3131,6 +3133,7 @@ mod tests {
         };
         let allocates =
             |index: &LoopTracer, _: &mut Vec<LoopTracer>| index.context().scratch::<i64>([], 8)?.write(index);
+        let copies = "the product needs 128 rows per block and inputs from tile loads that matrix copies can replace";
         for (definition, reason) in [
             (offset_loop(1), "fewer than two iterations can overlap"),
             (accumulating_loop(tile, 3, nested), "the loop body contains a nested region"),
@@ -3138,7 +3141,8 @@ mod tests {
                 accumulating_loop(tile, 3, |index, state| issue_product(index, state, tile, true, &completion)),
                 "the loop issues more than one product",
             ),
-            (accumulating_loop([128, 128, 16], 3, |_, _| Ok(())), "a product input has no direct matrix copy"),
+            (accumulating_loop([128, 128, 16], 3, |_, _| Ok(())), copies),
+            (accumulating_loop([64, 128, 64], 3, |_, _| Ok(())), copies),
             (accumulating_loop(tile, 3, reads), "the loop reads or replaces the accumulator"),
             (accumulating_loop(tile, 3, updates), "the loop updates another carry"),
             (accumulating_loop(tile, 3, allocates), "the loop contains work besides index arithmetic"),
@@ -3764,17 +3768,16 @@ mod tests {
                     thread.run(operation);
                 }
 
-                // Every step between two block barriers starts by joining the peer and acquiring earlier products. No
-                // product precedes the initialization if the ring computes the first one.
+                // Every step between two block barriers starts by acquiring earlier products, and by joining the peer
+                // unless the step follows a wait for a product. The initialization follows the wait for the product
+                // before the ring. If the ring computes the first product, it follows the allocation instead.
                 let mut join = Vec::new();
                 if blocks == 2 {
                     join.extend([other("nvvm.cluster.arrive"), other("nvvm.cluster.wait")]);
                 }
-                let mut initialization = join.clone();
+                let mut initialization =
+                    if leading { join.clone() } else { vec![Site::Fence(Tcgen05FenceKind::After)] };
                 join.push(Site::Fence(Tcgen05FenceKind::After));
-                if !leading {
-                    initialization.push(Site::Fence(Tcgen05FenceKind::After));
-                }
 
                 let arrivals = [vec![4], vec![1; stages], vec![1, 1, 4, 4], vec![1; stages]].concat();
                 let barriers = match index {
@@ -3866,5 +3869,35 @@ mod tests {
             assert_eq!(accumulates, expected);
             assert_serializes(&module);
         }
+    }
+
+    #[test]
+    fn test_lowering_product_ring_wide_columns() {
+        let tile = [128, 512, 64];
+        let definition = accumulating_loop(tile, 3, |_, _| Ok(()));
+        let kernel = definition.verify().unwrap();
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let context = Context::new();
+        let module = Compiler.module(&context, &kernel, &ring_target(1), &options, &schedule).unwrap();
+
+        // Each product takes four steps along the contraction for each half of the columns. The second half starts 256
+        // columns further in tensor memory and four swizzled groups of 64 columns and 64 rows further in the input.
+        // Each group has 512 units of 16 bytes. A step along the contraction advances by 16 rows, i.e., 128 units.
+        let products = operations(&module)
+            .into_iter()
+            .filter(|operation| {
+                operation.name().as_str() == Ok("llvm.call_intrinsic")
+                    && operation.string_attribute("intrin").unwrap().string().as_str()
+                        == Ok("llvm.nvvm.tcgen05.mma.shared")
+            })
+            .map(|product| [0, 2].map(|index| constant_offset(product.operand_value(index).unwrap())))
+            .collect::<Vec<_>>();
+        let expected = [[0, 0], [256, 2048]]
+            .into_iter()
+            .flat_map(|[address, start]| [0, 128, 256, 384].map(|step| [address, start + step]))
+            .collect::<Vec<_>>();
+        assert_eq!(products, expected);
+        assert_serializes(&module);
     }
 }
