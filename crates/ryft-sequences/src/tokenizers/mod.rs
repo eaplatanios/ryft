@@ -120,8 +120,6 @@ pub struct Tokens;
 /// Unique identifier of a token in a vocabulary.
 pub type TokenId = usize;
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// How [`Tokenizer::encode`] interprets special token strings in the input.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SpecialTokenEncoding {
@@ -146,16 +144,21 @@ pub enum SpecialTokenDecoding {
 ///
 /// For any tokenizer `T`, `&T`, [`Box<T>`](Box), [`Rc<T>`](Rc) and [`Arc<T>`](Arc) forward each call to `T`.
 pub trait Tokenizer {
-    /// Returns the number of token identifiers of this tokenizer (i.e., its largest identifier plus one).
+    /// Incremental decoder that [`Self::decoder`] returns and which borrows this tokenizer.
+    type Decoder<'o>: TokenDecoder
+    where
+        Self: 'o;
+
+    /// Returns the number of token identifiers of this tokenizer.
     fn vocabulary_size(&self) -> usize;
 
-    /// Returns the identifier of the token whose vocabulary string is `token`, including special tokens, or [`None`] if
-    /// the vocabulary has no such token.
+    /// Returns the identifier of the token whose vocabulary string is `token`, including special tokens, or [`None`]
+    /// if the vocabulary has no such token.
     fn token_id(&self, token: &str) -> Option<TokenId>;
 
-    /// Returns every identifier for which [`Self::token_bytes`] returns `Some(bytes)`. Each match appears once, in no
-    /// particular order. If no token matches, the iterator is empty. For example, with byte fallback, the tokens `A`
-    /// and `<0x41>` can both represent the byte `0x41`.
+    /// Returns every identifier for which [`Self::token_bytes`] returns `Some(bytes)`. Each match appears once, in
+    /// no particular order. If no token matches, the iterator is empty. For example, with byte fallback enabled for
+    /// [`HuggingFaceTokenizer`], the tokens `A` and `<0x41>` can both represent the byte `0x41`.
     ///
     /// The default implementation looks up valid UTF-8 with [`Self::token_id`] and yields at most one identifier.
     #[inline]
@@ -179,8 +182,8 @@ pub trait Tokenizer {
         self.token(id).map(str::as_bytes)
     }
 
-    /// Encodes `text`. With [`SpecialTokenEncoding::Literal`], the result contains no special token identifiers. Use
-    /// this when assembling a conversation whose format already specifies where to insert special tokens.
+    /// Encodes `text`. With [`SpecialTokenEncoding::Literal`], the result contains no special token identifiers.
+    /// Use this when assembling a conversation whose format already specifies where to insert special tokens.
     ///
     /// Each call tokenizes its input independently. For example, a tokenizer that merges `a` and `b` into one token
     /// when encoding `ab` cannot merge them across two calls. If the boundary is arbitrary, join the text before
@@ -203,19 +206,14 @@ pub trait Tokenizer {
         Ok(self.encode_with_alignment(text, special_tokens)?.into_parts().0)
     }
 
-    /// Incremental decoder that [`Self::decoder`] returns, which borrows this tokenizer.
-    type Decoder<'o>: TokenDecoder
-    where
-        Self: 'o;
-
     /// Encodes `text` like [`Self::encode`] and aligns the tokens with the bytes of `text`.
     ///
     /// In the [`Alignment`](crate::Alignment), a token comes from the bytes that it encodes in the original text. These
     /// bytes can start or end inside a character. Text that the tokenizer drops has no tokens. A boundary between two
     /// tokens corresponds to the end of the bytes of the first token and to the start of the bytes of the second. It
     /// has no counterpart if both tokens encode parts of the same space, which happens when a Unicode vocabulary
-    /// replaces spaces with `▁` but only has tokens for the individual bytes of that marker. The start and the end of
-    /// the text correspond to the start and the end of the tokens.
+    /// replaces spaces with `▁`, for example, but only has tokens for the individual bytes of that marker. The start
+    /// and the end of the text correspond to the start and the end of the tokens.
     ///
     /// A tokenizer that does not know the origin of each token can align all tokens with the entire text.
     ///
@@ -261,9 +259,9 @@ pub trait Tokenizer {
     /// Decodes `tokens` like [`Self::decode`] and aligns the text with the tokens.
     ///
     /// In the [`Alignment`](crate::Alignment), each character comes from all tokens that contribute to it, so the text
-    /// of a token never starts or ends inside a character. The same holds for a `U+FFFD` that replaces invalid bytes. A
-    /// skipped special token has no text. The boundary between two tokens has no counterpart if it is inside a
-    /// character.
+    /// of a token never starts or ends inside a character. The same holds for a `U+FFFD` that replaces invalid bytes,
+    /// for example. A skipped special token has no text. The boundary between two tokens has no counterpart if it is
+    /// inside a character.
     ///
     /// # Parameters
     ///
@@ -296,6 +294,10 @@ pub trait Tokenizer {
     fn decoder(&self, special_tokens: SpecialTokenDecoding) -> Self::Decoder<'_>;
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
+// TODO(eaplatanios): Should this store a flag to control whether it uses `encode` or `encode_with_alignment`?
+// TODO(eaplatanios): Why is this a single type while for the decoder we are using an associated type?
 /// [`Processor`] that encodes text with a [`Tokenizer`]. Create one with [`Tokenizer::encoder`]. It accepts a [`str`]
 /// and any type that refers to one, such as [`String`].
 #[derive(Clone, Debug)]
