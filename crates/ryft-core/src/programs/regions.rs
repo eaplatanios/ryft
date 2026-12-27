@@ -150,7 +150,7 @@ impl<V: Typed + Parameter, O> Region<V, O> {
 
     /// Returns a vector that has the same length as this [`Region`]'s [`Atom`] table and contains, for every atom, the
     /// index of the [`Instruction`] that produces it. [`None`] is used for inputs and constants.
-    pub(crate) fn instruction_by_output(&self) -> Vec<Option<usize>> {
+    pub fn instruction_by_output(&self) -> Vec<Option<usize>> {
         let mut instruction_by_output = vec![None; self.atoms.len()];
         for (instruction_index, instruction) in self.instructions.iter().enumerate() {
             for output in instruction.outputs().iter().copied() {

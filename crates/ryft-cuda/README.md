@@ -259,12 +259,13 @@ Use the peer launcher when your own cuTile kernel needs data from another GPU. I
 requires 64-bit Linux, CUDA 13, NVLink peer access between every pair, virtual memory support and matching compute
 capability 10.0 or 10.3. Check the fabric before calling the unsafe constructor and supply only trusted code.
 
-With `cutile`, a `#[kernel]` can read another GPU's input with `#[input(peer = local)]` or write a complete result on
-that GPU with `#[output(peer, ...)]`. The two devices run the same body. Each input stays immutable and each output has
-one writer. A kernel cannot consume a result that its peer is still producing.
+With `cutile`, a `#[kernel]` can read the previous GPU's input with `#[input(peer = local)]` or write a complete result
+on the next GPU with `#[output(peer, ...)]`. The group defaults to two devices. Use `#[input(peer = local, ranks = 4)]`
+to form a ring in the launcher's device order. Rank zero reads rank three's immutable input and writes rank one's
+output. Every output has one writer and becomes available after all kernels finish.
 
-For repeated reads, add `chunk_elements` to each peer input you want to stage. In this example, each chunk holds 4,096
-elements.
+On a pair, add `chunk_elements` to each peer input you want to stage for repeated reads. In this example, each chunk
+holds 4,096 elements.
 
 `#[input(peer = left, chunk_elements = 4096, block = [16, 4096], index = [row, 0])]` assigns one producer per row. A
 consumer checks the 16 flags for its complete window once. It uses the local copy only if all 16 are ready. Otherwise,

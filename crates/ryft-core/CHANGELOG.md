@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Exposed `Region::instruction_by_output` for looking up the producers of values in nested regions.
 - Added `Triangle` for keeping the lower or upper triangle of each matrix, with an optional diagonal offset.
 - Added `TriangularSolve` and `TriangularSolveOperation` for solving batches of `f32` and `f64` triangular systems,
   with derivative and batching rules.

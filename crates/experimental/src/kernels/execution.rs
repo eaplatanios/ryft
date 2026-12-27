@@ -176,12 +176,12 @@ impl DeviceRunner {
                 )
             }
             Backend::Mosaic => {
-                let target = gpu::Target::new(major, minor).unwrap();
+                let threads = if alternate { 64 } else { 32 };
                 binding(
                     definitions,
                     gpu::Compiler,
-                    if alternate { target.with_threads_per_block(64).unwrap() } else { target },
-                    gpu::Options::default(),
+                    gpu::Target::new(major, minor).unwrap(),
+                    gpu::Options::default().with_launch(gpu::Launch::new(threads).unwrap()),
                     schedule,
                     ryft_mosaic::xla::MosaicGpuCustomCallAdapter,
                 )

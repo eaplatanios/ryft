@@ -1,9 +1,9 @@
 //! Single-process communication between CUDA devices.
 //!
 //! With the `cutile` feature, `CudaPeerKernel` gathers an immutable input on two to eight NVLink devices. With hardware
-//! multicast, the group can also sum an input or replicate disjoint output shards to every device. A pair can read
-//! inputs and write exclusive outputs on the other device. All ranks must finish before any can consume a result. This
-//! path uses only the CUDA driver.
+//! multicast, the group can also sum an input or replicate disjoint output shards to every device. Direct bindings
+//! read inputs on the previous rank and write exclusive outputs on the next rank. All ranks must finish before any
+//! can consume a result. This path uses only the CUDA driver.
 //!
 //! ## All-Gather and Matrix Product
 //!

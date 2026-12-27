@@ -1274,7 +1274,7 @@ mod gpu {
     };
     use ryft_mlir::{Operation, WalkOrder, WalkResult};
     use ryft_mosaic::kernels::gpu::{
-        Compiler, Error as MosaicError, GpuOperation, Mma, Options as MosaicOptions, Target, tmem_matmul,
+        Compiler, Error as MosaicError, GpuOperation, Launch, Mma, Options as MosaicOptions, Target, tmem_matmul,
     };
     use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft_xla::{
@@ -1802,14 +1802,14 @@ mod gpu {
                 let input = (0..128).map(|index| index as f32 - 64.0).collect::<Vec<_>>();
                 let bytes = input.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>();
                 let expected = input.iter().map(|value| value + 2.0).collect::<Vec<_>>();
+                let launch = Launch::new(32).unwrap();
                 for blocks in [1, 2] {
-                    let target = device_target(client).with_blocks_per_cluster(blocks).unwrap();
                     let actual = execute_definition(
                         client,
                         &definition,
                         vec![bytes.clone()],
-                        target,
-                        MosaicOptions::default(),
+                        device_target(client),
+                        MosaicOptions::default().with_launch(launch.with_blocks_per_cluster(blocks).unwrap()),
                         Execution::Once,
                     )
                     .unwrap();
@@ -1821,8 +1821,8 @@ mod gpu {
                     client,
                     &case.definition,
                     bytes,
-                    device_target(client).with_blocks_per_cluster(2).unwrap(),
-                    MosaicOptions::default(),
+                    device_target(client),
+                    MosaicOptions::default().with_launch(launch.with_blocks_per_cluster(2).unwrap()),
                     Execution::Once,
                 )
                 .unwrap();
@@ -1915,8 +1915,8 @@ mod gpu {
                         client,
                         &case.definition,
                         case.inputs.iter().map(Array::logical_bytes).collect(),
-                        target.with_threads_per_block(128).unwrap(),
-                        MosaicOptions::default().with_mma(Mma::Wgmma),
+                        target,
+                        MosaicOptions::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma),
                         Execution::Reload(KernelSchedule::default()),
                     )
                     .unwrap();
@@ -1928,7 +1928,8 @@ mod gpu {
 
     #[test]
     fn test_attention_wgmma_module() {
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = MosaicOptions::default().with_launch(Launch::new(128).unwrap()).with_mma(Mma::Wgmma);
 
         // The smaller tile must fit the default XLA limit. The larger one exercises a multi-group second dot.
         for (columns, instructions, target) in
@@ -1937,15 +1938,7 @@ mod gpu {
             let definition = attention_definition(DataType::F16, 64, columns, 16);
             let kernel = definition.verify().unwrap();
             let context = ryft_mlir::Context::new();
-            let module = Compiler
-                .module(
-                    &context,
-                    &kernel,
-                    &target,
-                    &MosaicOptions::default().with_mma(Mma::Wgmma),
-                    &KernelSchedule::default(),
-                )
-                .unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &KernelSchedule::default()).unwrap();
             assert_eq!(module.verify(), Ok(true));
             let mut matrix_instructions = 0;
             let mut exponentials = 0;
@@ -1982,7 +1975,6 @@ mod gpu {
         }
 
         let capability = target.compute_capability();
-        let target = target.with_threads_per_block(128).unwrap();
         for (product, data_type, k, stages) in [
             (Product::TensorMemory, DataType::BF16, 16, 1),
             (Product::Dot, DataType::F16, 32, 1),
@@ -2015,7 +2007,7 @@ mod gpu {
                 }
             };
 
-            let mut options = MosaicOptions::default();
+            let mut options = MosaicOptions::default().with_launch(Launch::new(128).unwrap());
             if matches!(product, Product::Dot | Product::ScaledDot) {
                 options = options.with_mma(Mma::Wgmma);
             }

@@ -50,6 +50,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2.22 library that the session loads from a trusted path, and contract them with cuBLASLt. The quantizer declares
   `BF16` as its weight precision, so its products compute current scales after rounding weights to `BF16`. Their forward
   and backward preparations use the same measured maximum, including when gathering weights across devices.
+- `CudaPeerKernel` now supports rings of two to eight GPUs. Each rank reads immutable inputs on the preceding GPU and
+  writes exclusive outputs on the next GPU.
 
 ### Changed
 
@@ -64,6 +66,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - cuTile now ends a zero-based, unit-step `U32` loop at the smaller of its invariant runtime limit and its bound.
 - cuTile can accumulate a matrix product directly into a loop-carried sum when the addition is its only use. This can
   change floating-point rounding.
+- `Nvfp4Quantizer` now divides pairs of values together when packing both orientations. For tiled scales, the column
+  pass reuses the input staged by the row pass in shared memory.
 
 ### Fixed
 
