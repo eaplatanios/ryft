@@ -2974,7 +2974,7 @@ mod tests {
                 let definition = tmem_product(operation, &inputs, source, load, shared, programs);
                 let launch = Launch::new(threads).unwrap().with_blocks_per_cluster(blocks as u32).unwrap();
 
-                // Multicast the right scales for one variant of each split-product block-scaled product. Keep
+                // Multicast the right scales for one variant of each block-scaled split product. Keep
                 // ordinary reads for the other variant so both paths see the same scale values and signs.
                 let multicast = blocks == 2
                     && !shared

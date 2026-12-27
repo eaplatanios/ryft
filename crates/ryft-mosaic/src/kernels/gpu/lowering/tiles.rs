@@ -12,7 +12,7 @@
 //!   | 8-by-8 cells     | `BF16`, `F16`                       | Rows or columns  | Ordinary and pipeline products  |
 //!   | 8-by-16 cells    | `F8E4M3FN` elements of `MXFP8`      | Columns          | Block-scaled pipeline products  |
 //!   | 128-byte swizzle | `BF16`, `F16`, `F8E4M3FN`, `F8E5M2` | Rows or columns  | Pipeline and two-block products |
-//!   | 64-byte swizzle  | `F8E4M3FN`, `F8E5M2`                | Rows or columns  | Split-product products          |
+//!   | 64-byte swizzle  | `F8E4M3FN`, `F8E5M2`                | Rows or columns  | Split products                  |
 //!
 //! The following example shows a matrix of 32 rows and 64 columns in 8-by-8 cells of 16-bit elements. Cells are
 //! numbered in memory order, 128 bytes apart. A cell stores its rows one after another, so each 16-byte row holds eight

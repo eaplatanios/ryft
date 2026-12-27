@@ -1735,7 +1735,7 @@ impl Plan {
             if products.is_split_products() {
                 let channels = product.channels.min(256);
                 return format!(
-                    "{instruction}, split-product products, shared inputs, 64 rows per block, \
+                    "{instruction}, split products, shared inputs, 64 rows per block, \
                      {channels} output channels",
                 );
             }

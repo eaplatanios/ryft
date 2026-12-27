@@ -201,7 +201,7 @@ type StoreTransfer<'a, 'c, 't> = (&'a Buffer<'c, 't>, &'a Reference<'c, 't>, Bul
 ///
 /// Three schedules build this type. [`plan_bulk_reduction`] adds a tile already in shared memory, which
 /// [`Lowering::bulk_store`] emits. [`plan_reduction`] and [`plan_split_product_reduction`] stream a product out of
-/// tensor memory in slabs, which [`Lowering::reduce_product`] and [`Lowering::reduce_split_product_product`] emit.
+/// tensor memory in slabs, which [`Lowering::reduce_product`] and [`Lowering::reduce_split_product`] emit.
 #[derive(Copy, Clone)]
 pub(super) struct Reduction {
     /// Destination index in the kernel call's reference parameter list.
@@ -223,7 +223,7 @@ impl Reduction {
     /// tensor memory product.
     pub(super) const SHARED_BYTES: usize = 2 * Self::SLOT_BYTES;
 
-    /// Shared bytes for [`Lowering::reduce_split_product_product`]. Both pairs of warps stage their slabs together, so
+    /// Shared bytes for [`Lowering::reduce_split_product`]. Both pairs of warps stage their slabs together, so
     /// this holds two consecutive slabs of 8 KiB.
     pub(super) const SPLIT_PRODUCT_SHARED_BYTES: usize = 2 * REDUCTION_SLAB[0] * REDUCTION_SLAB[1] * size_of::<f32>();
 
@@ -275,7 +275,7 @@ impl Plan {
 /// A copy pipeline calls [`begin_pipeline`](Self::begin_pipeline) once, then [`issue_pipeline`](Self::issue_pipeline),
 /// [`wait_pipeline`](Self::wait_pipeline) and [`pipeline_inputs`](Self::pipeline_inputs) in every iteration. Stores to
 /// global memory use [`bulk_store`](Self::bulk_store), [`store_product`](Self::store_product),
-/// [`reduce_product`](Self::reduce_product) or [`reduce_split_product_product`](Self::reduce_split_product_product).
+/// [`reduce_product`](Self::reduce_product) or [`reduce_split_product`](Self::reduce_split_product).
 impl<'c, 't> Lowering<'c, 't> {
     /// Records the read of a reference for the synchronization replay if its storage is the destination of an explicit
     /// copy. The function does nothing for other storage. It emits no operations.
@@ -1487,7 +1487,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.with_participants(block, issuer, |lowering, body| lowering.wait_stores(body, 0, false))
     }
 
-    /// Adds this block's 64 rows of a split-product product in tensor memory to a global window. The four reduction
+    /// Adds this block's 64 rows of a split product in tensor memory to a global window. The four reduction
     /// warps call this function in each block, and only they join its barriers.
     ///
     /// The function stages the two column halves of the product together. Tensor memory stores the second half below
@@ -1515,7 +1515,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `steps`: Verified tensor reads, release and paired slab transfers in issue order.
     ///   - `barriers`: Joins and completions that release the tensor columns and protect the shared slabs.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn reduce_split_product_product(
+    pub(super) fn reduce_split_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         reduction: Reduction,
@@ -2332,8 +2332,8 @@ pub(super) fn plan_reduction<Extension: KernelExtension>(
     matrix_reduction(kernel, id, TmaWindow::Swizzled(Reduction::SLAB))
 }
 
-/// Plans the reduction store `id` of a split-product product partitioned across two blocks, which
-/// [`Lowering::reduce_split_product_product`] emits. Each transfer covers one swizzled slab of 64 rows and 32 columns.
+/// Plans the reduction store `id` of a split product partitioned across two blocks, which
+/// [`Lowering::reduce_split_product`] emits. Each transfer covers one swizzled slab of 64 rows and 32 columns.
 /// [`None`] has the same meaning as for [`plan_reduction`].
 pub(super) fn plan_split_product_reduction<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,

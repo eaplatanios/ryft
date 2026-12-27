@@ -2525,7 +2525,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let (_, release) =
                     this.product_site(block, barriers, &mut synchronization, ProductAction::Accumulate, step)?;
                 if this.pair_rank.is_some() {
-                    this.commit_split_product_product(block, release, 0b11)?;
+                    this.commit_split_product(block, release, 0b11)?;
                 } else {
                     this.commit_product(block, release)?;
                 }

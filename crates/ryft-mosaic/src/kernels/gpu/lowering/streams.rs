@@ -1229,7 +1229,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let barrier = self.leader_barrier(block, barrier)?;
             self.arrive_cluster_barrier(block, barrier)
         } else {
-            self.commit_split_product_product(block, barrier, 0b11)
+            self.commit_split_product(block, barrier, 0b11)
         }
     }
 }

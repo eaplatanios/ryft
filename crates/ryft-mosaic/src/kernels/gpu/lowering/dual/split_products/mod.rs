@@ -574,7 +574,7 @@ impl Protocol {
                         let offset = layout.projection(i, half).start;
                         let left = this.add_offset(block, fixed[i], offset)?;
                         let right = this.add_offset(block, input, offset)?;
-                        this.issue_split_product_product(
+                        this.issue_split_product(
                             block,
                             left,
                             MatrixInput::new(tile, right),
@@ -585,7 +585,7 @@ impl Protocol {
                             false,
                         )?;
                     }
-                    this.commit_split_product_product(block, barriers.completion(complete), 0b11)
+                    this.commit_split_product(block, barriers.completion(complete), 0b11)
                 };
 
                 for &issue in self.issues() {
@@ -660,7 +660,7 @@ impl Protocol {
                                     let [lhs, rhs] = layout.update_inputs(half);
                                     let lhs = this.add_offset(block, left[i], lhs.start)?;
                                     let rhs = this.add_offset(block, input, rhs.start)?;
-                                    this.issue_split_product_product(
+                                    this.issue_split_product(
                                         block,
                                         lhs,
                                         MatrixInput::new(tile, rhs),
@@ -675,7 +675,7 @@ impl Protocol {
                                     } else {
                                         Completion::Updated(slot)
                                     };
-                                    this.commit_split_product_product(block, barriers.completion(completion), 0b11)?;
+                                    this.commit_split_product(block, barriers.completion(completion), 0b11)?;
                                 }
                             }
                             Issue::Reduce => {
@@ -689,7 +689,7 @@ impl Protocol {
                                     true,
                                     data_type,
                                 );
-                                this.issue_split_product_product(
+                                this.issue_split_product(
                                     block,
                                     exchange,
                                     MatrixInput::new(layout, right),
@@ -701,7 +701,7 @@ impl Protocol {
                                 )?;
                             }
                             Issue::Commit { complete } => {
-                                this.commit_split_product_product(block, barriers.completion(complete), 0b11)?;
+                                this.commit_split_product(block, barriers.completion(complete), 0b11)?;
                             }
                         }
                     }
@@ -766,7 +766,7 @@ impl Protocol {
                             this.join_split_product_rows(block, &barriers, None)?;
                         }
                         RowAction::Acquire(completion) => {
-                            this.acquire_split_product_product(block, &barriers, completion, phase)?;
+                            this.acquire_split_product(block, &barriers, completion, phase)?;
                         }
                         RowAction::PackUpdates => {
                             this.when(block, writers, |block| {
@@ -827,8 +827,8 @@ impl Protocol {
                     this.pipeline_store_window(block, &copies.stores()[0], |i| captures[i].as_ref().unwrap(), index)?;
                 let destination = this.window(block, &full, &[zero, first_channel], &[128, columns])?;
 
-                this.acquire_split_product_product(block, &barriers, Completion::Reduced, phase)?;
-                this.reduce_split_product_product(
+                this.acquire_split_product(block, &barriers, Completion::Reduced, phase)?;
+                this.reduce_split_product(
                     block,
                     products.reduction,
                     &destination,

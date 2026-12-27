@@ -27,8 +27,8 @@
 //!   | `SplitProducts` | 448               | `F8E4M3FN`  | Ordinary, or one of them block-scaled   | 128, 256, 512 |
 //!   | `SplitProducts` | 448               | `F32`       | Block-scaled, as are the other products | 256, 512      |
 //!
-//! In the _independent_ schedule each block issues whole products. The first block computes both projections and `D`
-//! while its peer updates both sums. In the _split_product_ schedule both blocks contribute 64 rows to every product.
+//! In the _whole-product_ schedule each block issues whole products. The first block computes both projections and `D`
+//! while its peer updates both sums. In the _split-product_ schedule both blocks contribute 64 rows to every product.
 //! The [`split_products`] module describes that division and its synchronization.
 //!
 //! # Kernel Shape
@@ -63,7 +63,7 @@
 //! the [`DualProducts::reduction`]. The walk over the entry region emits the instructions that [`DualProducts::setup`]
 //! retains and then calls [`DualProducts::emit`], which emits the loop and everything after it.
 //!
-//! # Whole-product Schedule
+//! # Whole-Product Schedule
 //!
 //! Only `W` and `Z` cross between the blocks. The first block writes them directly into the shared memory of its peer
 //! through mapped addresses. Each cluster barrier follows a block barrier.
@@ -1474,7 +1474,7 @@ mod tests {
                                     (128, false) => projections += 1,
                                     (256, false) => sums += 1,
                                     (256, true) => transposed += 1,
-                                    _ => panic!("unexpected split-product product descriptor {descriptor:#x}"),
+                                    _ => panic!("unexpected split product descriptor {descriptor:#x}"),
                                 }
                             }
                             "llvm.nvvm.mbarrier.arrive.scope.cluster.space.cluster" => {

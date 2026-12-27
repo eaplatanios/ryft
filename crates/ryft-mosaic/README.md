@@ -407,7 +407,7 @@ peer outputs to its successor, wrapping at the ends. A single block can run sign
 after the kernel body and at each `ExplicitKernel::exchange`. For a grid of independent blocks, run the body first
 without exchange points. The last block to finish performs the remaining steps for its device.
 
-For example, a split-product matrix product can send its left operand to the next device while multiplying by the local
+For example, a collective matrix product can send its left operand to the next device while multiplying by the local
 right operand. Write the tile into a peer output and call `kernel.exchange(&[tile], &[tile])?` once. Each rank signals
 its successor and waits for its predecessor. The second product then reads the incoming tile directly from local memory.
 This uses one output buffer per device. The verifier rules out further writes to that buffer and any transfer step
@@ -415,7 +415,7 @@ involving it.
 
 On CUDA systems with multicast memory, `MosaicGpuCustomCallAdapter::bind_multimem_peers` lets a single instruction
 store to every device or reduce integers across all devices. XLA allocates the affected outputs in collective memory.
-Floating-point reductions retain mesh order. To move data with XLA split-product schedules instead, use
+Floating-point reductions retain mesh order. To move data with XLA collectives instead, use
 [`KernelStagingContext::stage_peer_protocol`][xla-staging].
 
 ## Compiling for Mosaic GPU
@@ -687,8 +687,8 @@ in place because their positions determine which tensor memory rows they can rea
 Split-product schedules also accept pins for named joins, completion barriers and groups of 128 tensor columns. The
 projections occupy two halves of one group. Moving one moves both, along with the scales that reuse those columns. Use
 `Schedule::with_projection_slot` to assign the changing input of a projection to one of two equal-sized slots. A
-`SplitProductOffset` counts bytes from the start of the pipeline allocation, like the relative bytes of the slots in
-`product_placement`. The completion bytes in that setting and the peer inputs of an whole-product schedule instead count
+`PipelineOffset` counts bytes from the start of the pipeline allocation, like the relative bytes of the slots in
+`product_placement`. The completion bytes in that setting and the peer inputs of a whole-product schedule instead count
 from the start of the block's shared memory. With split copies the projections exchange slots each iteration. A pin
 determines the first iteration. You can also choose which input to copy first for streamed projections and when to
 publish transformed rows. The compiler checks peer arrivals and buffer lifetimes before emitting the split-product

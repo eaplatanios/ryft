@@ -2,7 +2,7 @@
 //! state between them is the pair of transformed tiles that the first block writes into the peer. The two cluster
 //! barriers of each iteration delimit the interval when the peer can read those tiles.
 //!
-//! The [schedule diagram](crate::kernels::gpu::lowering::dual#independent-schedule) shows how matrices map to slots.
+//! The [schedule diagram](crate::kernels::gpu::lowering::dual#whole-product-schedule) shows how matrices map to slots.
 
 use ryft_core::{Array, ArrayIrValue, ArrayMemberType, AtomId, DataType, RegionRef, Typed};
 use ryft_kernels::{KernelExtension, KernelOperation};

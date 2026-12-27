@@ -56,7 +56,7 @@ pub(super) enum Source<'a, 'c, 't> {
 }
 
 /// Order of the scale tiles in shared memory. Each scale group occupies one 128-word tile, or two consecutive tiles for
-/// the right-hand side input of a 128-row split-product product.
+/// the right-hand side input of a 128-row split product.
 ///
 /// The following example lists the tiles of two scale groups, `g0` and `g1`:
 ///
@@ -74,11 +74,11 @@ enum ScaleOrder {
     /// for the next 128 rows.
     Matrix { groups: usize },
 
-    /// Left-hand side input of a split-product product. Each block stores one tile per group for its own 64 rows, which
+    /// Left-hand side input of a split product. Each block stores one tile per group for its own 64 rows, which
     /// fill the first two words of each line.
     Left,
 
-    /// Right-hand side input of a split-product product. Each group has one tile for the first `half` rows, followed by
+    /// Right-hand side input of a split product. Each group has one tile for the first `half` rows, followed by
     /// one for the other `half`. A half has 64 or 128 rows, and one with 64 rows fills only the first two words of each
     /// line. Both blocks store the scales of all rows.
     Right { half: usize },
@@ -148,7 +148,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.pack_scaled_rows(block, sources, destinations, None, rows, contraction_bytes, packed)
     }
 
-    /// Packs one block's half of an input of a split-product product, together with the scales that the block needs.
+    /// Packs one block's half of an input of a split product, together with the scales that the block needs.
     ///
     /// The first 128 threads pack this block's half of a contiguous matrix. Each block needs the scales of its own 64
     /// rows on the left-hand side and the scales of both column halves on the right-hand side. Both source windows
@@ -187,7 +187,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Implements [`Self::pack_scaled`] and [`Self::pack_split_input`].
     ///
-    /// `partition` is `None` for a whole matrix. For a split-product product, it holds the first row of this block's
+    /// `partition` is `None` for a whole matrix. For a split product, it holds the first row of this block's
     /// half and whether the matrix is the left-hand side input. The function then selects that half in the source
     /// before packing local cells. `NVFP4` scales are stored along with their elements. `MXFP8` scales take a second
     /// pass over the rows.

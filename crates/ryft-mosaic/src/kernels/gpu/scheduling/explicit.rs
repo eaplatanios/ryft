@@ -12,7 +12,7 @@ use ryft_kernels::{GridExecution, KernelExtension, KernelOperation, VerifiedKern
 
 use crate::kernels::gpu::scheduling::groups::{GroupOrder, ProductGroups};
 use crate::kernels::gpu::scheduling::issues::MatrixOrder;
-use crate::kernels::gpu::scheduling::placement::{SplitProductOffset, SharedOffset, SplitProductPlacement};
+use crate::kernels::gpu::scheduling::placement::{PipelineOffset, SharedOffset, SplitProductPlacement};
 use crate::kernels::gpu::scheduling::single_block::{SingleBlockOrder, SingleBlockProducts};
 use crate::kernels::gpu::scheduling::split_products::{ProjectionCopyOrder, SplitProductOrder};
 use crate::kernels::gpu::scheduling::wgmma::{WgmmaGroups, WgmmaOrder};
@@ -513,7 +513,7 @@ impl Schedule {
     ///
     /// Rejects a load from another loop, a duplicate pin and a different schedule family. Admission requires a distinct
     /// dense input at one of the compatible offsets listed in `product_placement`.
-    pub fn with_projection_slot(mut self, load: &WorkLoad<'_>, offset: SplitProductOffset) -> Result<Self, Error> {
+    pub fn with_projection_slot(mut self, load: &WorkLoad<'_>, offset: PipelineOffset) -> Result<Self, Error> {
         let choices = Self::split_product_choices(&mut self.assignment, "a projection slot")?;
         let id = load.instruction();
 
@@ -804,8 +804,9 @@ impl Schedule {
                 }
             }
             Assignment::SingleBlock(_) | Assignment::WholeProducts(_) | Assignment::SplitProducts(_) => {
-                // The builders checked the entry loop against this exact source. Those of pipeline and independent
-                // schedules also checked its products, while admission checks the products of a split-product schedule.
+                // The builders checked the entry loop against this exact source. Those of single-block and
+                // whole-product schedules also checked its products, while admission checks the products of a
+                // split-product schedule.
             }
         }
 
@@ -1281,7 +1282,7 @@ pub(crate) struct SplitProductChoices {
     matrix_order: Option<MatrixOrder>,
 
     /// Shared slots of the changing projection inputs in the first iteration, in instruction order.
-    slots: Vec<(InstructionId, SplitProductOffset)>,
+    slots: Vec<(InstructionId, PipelineOffset)>,
 
     /// Order of the two copies in each panel of a projection, in instruction order.
     copy_orders: Vec<(InstructionId, ProjectionCopyOrder)>,
@@ -1314,7 +1315,7 @@ impl SplitProductChoices {
     }
 
     /// Returns the shared slots of the changing projection inputs in the first iteration, in instruction order.
-    pub(crate) fn slots(&self) -> &[(InstructionId, SplitProductOffset)] {
+    pub(crate) fn slots(&self) -> &[(InstructionId, PipelineOffset)] {
         &self.slots
     }
 
@@ -3047,12 +3048,12 @@ mod tests {
         let step = work.entry().only_loop().unwrap();
         let first = step.body().load(0).unwrap();
         let second = step.body().load(1).unwrap();
-        let offset = SplitProductOffset::new(65536);
+        let offset = PipelineOffset::new(65536);
         let split_products =
             Schedule::split_products(&step, RowPublication::Together, SplitProductPlacement::default()).unwrap();
         let pinned = split_products.clone().with_projection_slot(&first, offset).unwrap();
         assert_invalid_at(
-            pinned.clone().with_projection_slot(&first, SplitProductOffset::new(0)),
+            pinned.clone().with_projection_slot(&first, PipelineOffset::new(0)),
             first.instruction(),
             "the projection load already has a slot",
         );
@@ -3096,8 +3097,8 @@ mod tests {
 
         // The two stages alternate the slots. Pinning either first-iteration load determines both addresses.
         let plan = Schedule::split_products(&step, RowPublication::Early, SplitProductPlacement::default()).unwrap();
-        let low = SplitProductOffset::new(65536);
-        let high = SplitProductOffset::new(98304);
+        let low = PipelineOffset::new(65536);
+        let high = PipelineOffset::new(98304);
         let original = placement(plan.clone());
         let moved = plan.clone().with_projection_slot(&first, high).unwrap();
         let changed = placement(moved.clone());
@@ -3107,7 +3108,7 @@ mod tests {
         assert_ne!(original.1, changed.1);
         assert_eq!(original.2, changed.2);
 
-        let invalid = plan.with_projection_slot(&first, SplitProductOffset::new(65537)).unwrap();
+        let invalid = plan.with_projection_slot(&first, PipelineOffset::new(65537)).unwrap();
         let options = options.with_loop_schedule(invalid);
         let error = Compiler.admit(&kernel, &target, &options, &schedule).unwrap_err();
         let KernelCompilationError::Unsupported { location: Some(location), requested, .. } = error else { panic!() };

@@ -409,7 +409,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // Only the issuing thread waits for the scales, so the commit signals only the first block. The barrier of the
         // peer must not advance to a phase that no thread will acquire.
-        self.commit_split_product_product(block, signal, ScaledSources::SCALE_MASK)?;
+        self.commit_split_product(block, signal, ScaledSources::SCALE_MASK)?;
         self.await_transfer(block, signal, phase)?;
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
@@ -423,7 +423,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 REDUCTION_COLUMN
             };
             let destination = self.add_offset(block, tensor, placement.column(column))?;
-            self.issue_scaled_split_product_product(
+            self.issue_scaled_split_product(
                 block,
                 inputs,
                 scales,

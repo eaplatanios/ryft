@@ -1931,7 +1931,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Emits a loop over the indices below `count` that starts at `first` and advances by `stride`. A thread whose
-    /// first index is out of bounds skips the loop and still participates in any following split-product schedule.
+    /// first index is out of bounds skips the loop and still participates in any following collective.
     fn strided<F>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2108,8 +2108,8 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(());
         }
 
-        // The simulator identifies split-product schedules by instruction. Reserve a region outside the program for
-        // barriers emitted by the launch itself. Such barriers have a site but no instruction provenance to report.
+        // The simulator identifies collectives by instruction. Reserve a region outside the program for barriers
+        // emitted by the launch itself. Such barriers have a site but no instruction provenance to report.
         let instruction = self.current_instruction.unwrap_or_else(|| InstructionId::new(RegionId::new(usize::MAX), 0));
         for plan in &mut self.synchronization {
             plan.record_uniform(instruction, event.clone())?;

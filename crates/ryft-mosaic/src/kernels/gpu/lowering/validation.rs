@@ -1541,7 +1541,7 @@ impl Plan {
     }
 
     /// Returns whether `region` is the loop body matched by a split-product schedule. Only that body executes with the
-    /// split-product product and row instructions.
+    /// split product and row instructions.
     pub(super) fn is_split_product_body(&self, region: RegionId) -> bool {
         self.entry.dual().is_some_and(|products| products.is_split_products() && products.body() == region)
     }

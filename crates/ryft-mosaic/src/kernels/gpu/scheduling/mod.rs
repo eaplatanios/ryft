@@ -49,7 +49,7 @@
 //!   | [`ordinary`]       | [`ProductGroups`], [`WgmmaGroups`]     | [`SharedOffset`]                              |
 //!   | [`single_block`]   | [`SingleBlockProducts`]                | [`SharedOffset`]                              |
 //!   | [`whole_products`] | [`WholeProductOrder`]                  | [`SharedOffset`], [`TensorColumn`]            |
-//!   | [`split_products`] | [`SplitProductOrder`], [`MatrixOrder`] | [`SplitProductPlacement`], [`SplitProductOffset`] |
+//!   | [`split_products`] | [`SplitProductOrder`], [`MatrixOrder`] | [`SplitProductPlacement`], [`PipelineOffset`] |
 //!
 //! [`ordinary`]: Schedule::ordinary
 //! [`single_block`]: Schedule::single_block
@@ -95,7 +95,7 @@ pub use explicit::{Copies, RowPublication, Schedule, WarpRoles};
 pub use groups::ProductGroups;
 pub use issues::{MatrixIssuer, MatrixOrder};
 pub use placement::{
-    BarrierOffset, Completion, JoinIndex, SplitProductOffset, SharedOffset, SplitProductPins, SplitProductPlacement,
+    BarrierOffset, Completion, JoinIndex, PipelineOffset, SharedOffset, SplitProductPins, SplitProductPlacement,
     TensorColumn, TensorView, WarpJoin,
 };
 pub use single_block::SingleBlockProducts;
@@ -151,7 +151,7 @@ impl LoopSchedule {
         }
     }
 
-    /// Returns the requested order of both blocks of an independent product loop.
+    /// Returns the requested order of both blocks of a whole-product loop.
     fn whole_product_order(&self) -> Option<&WholeProductOrder> {
         match self.assignment()? {
             Assignment::WholeProducts(order) => Some(order),

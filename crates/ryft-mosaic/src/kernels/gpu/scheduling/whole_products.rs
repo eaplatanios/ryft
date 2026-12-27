@@ -305,7 +305,7 @@ impl WholeProductBlocks<'_> {
         let invalid = |message| product.work().invalid(Some(product.instruction()), message);
         let shape = product.output().r#type().as_array_type()?.static_dimensions();
         let Some(&[128, width @ (128 | 256)]) = shape.as_deref() else {
-            return Err(invalid("an whole-product sum requires 128 rows and 128 or 256 columns".into()));
+            return Err(invalid("a whole-product sum requires 128 rows and 128 or 256 columns".into()));
         };
 
         let start = column.column();
@@ -319,7 +319,7 @@ impl WholeProductBlocks<'_> {
 
         let update = self.actions.iter().filter(|step| matches!(step, Action::Update(_))).count();
         if update >= self.columns.len() {
-            return Err(invalid("an whole-product schedule has only two updates".into()));
+            return Err(invalid("a whole-product schedule has only two updates".into()));
         }
 
         self.update(product)?;
@@ -367,11 +367,7 @@ impl WholeProductBlocks<'_> {
     /// Bounds the record independently of the trip count. Admission checks ordering against the actual work.
     fn push(&mut self, action: Action) -> Result<(), Error> {
         if self.actions.len() == ACTIONS {
-            return Err(self
-                .body
-                .enclosing_loop()
-                .unwrap()
-                .invalid("an whole-product schedule has at most 17 actions"));
+            return Err(self.body.enclosing_loop().unwrap().invalid("a whole-product schedule has at most 17 actions"));
         }
 
         if let Some(instruction) = action.product()
@@ -800,7 +796,7 @@ mod tests {
             }
             Ok(())
         });
-        assert_invalid(long, step.instruction(), "an whole-product schedule has at most 17 actions");
+        assert_invalid(long, step.instruction(), "a whole-product schedule has at most 17 actions");
 
         let work = LoopWork::new(&shared_product_loops().verify().unwrap()).unwrap();
         let step = work.entry().loop_at(0).unwrap();
@@ -880,7 +876,7 @@ mod tests {
         let step = work.entry().only_loop().unwrap();
         let product = step.body().product(1).unwrap();
         let narrow = WholeProductOrder::new(&step, |blocks| blocks.update_at(&product, TensorColumn::new(0)?));
-        assert_invalid(narrow, product.instruction(), "an whole-product sum requires 128 rows and 128 or 256 columns");
+        assert_invalid(narrow, product.instruction(), "a whole-product sum requires 128 rows and 128 or 256 columns");
     }
 
     #[test]

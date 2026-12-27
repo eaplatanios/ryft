@@ -1385,12 +1385,12 @@ impl<'c, 't> Lowering<'c, 't> {
         self.inline_assembly(block, "mov.b32 $0, $1;", "=r,r", &[value], value.r#type()?)
     }
 
-    /// Issues a 128-row split-product product on behalf of both blocks of a pair.
+    /// Issues a 128-row split product on behalf of both blocks of a pair.
     ///
     /// Only the elected thread of the first block may execute the emitted code. Each block supplies 64 rows of the
     /// left-hand side input and half the columns of the right-hand side input, at the same shared memory offsets. The
     /// module documentation shows how the result is distributed among the warps. The caller must first wait for both
-    /// inputs in both blocks and commit with [`Self::commit_split_product_product`] after all issues. This function
+    /// inputs in both blocks and commit with [`Self::commit_split_product`] after all issues. This function
     /// records no synchronization events.
     ///
     /// # Parameters
@@ -1404,7 +1404,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `accumulate`: Whether to add the product to the destination instead of replacing its contents.
     ///   - `transpose_left`: Whether consecutive elements of the left-hand side tile belong to consecutive output rows.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn issue_split_product_product(
+    pub(super) fn issue_split_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         left: KernelValue<'c, 't>,
@@ -1510,7 +1510,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///
     ///   - `barrier`: Pointer to the completion barrier in the shared memory of the calling block.
     ///   - `mask`: Blocks to signal in the pair. `0b11` signals both blocks and `0b01` only the first.
-    pub(super) fn commit_split_product_product(
+    pub(super) fn commit_split_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barrier: KernelValue<'c, 't>,
@@ -2221,7 +2221,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         self.with_participants(block, Participants::TensorIssuer, |lowering, body| {
             if lowering.pair_rank.is_some() {
-                lowering.commit_split_product_product(body, token.barrier, 0b11)
+                lowering.commit_split_product(body, token.barrier, 0b11)
             } else {
                 lowering.commit_product(body, token.barrier)
             }
@@ -4394,7 +4394,7 @@ mod tests {
             ArrayType::new_static(DataType::U8, [512]),
         );
 
-        // Even identically shaped scales need different transports for the two inputs of a split-product product.
+        // Even identically shaped scales need different transports for the two inputs of a split product.
         let scales = ArrayType::new_static(DataType::F8E8M0FNU, [256, 5]);
         assert_eq!(
             scale_requirements(&scales, ScaleCopy::Partitioned).unwrap(),
@@ -5519,7 +5519,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_issue_split_product_product() {
+    fn test_lowering_issue_split_product() {
         let context = Context::new();
         let source = ValueId::new(RegionId::new(0), AtomId::new(0));
         for (data_types, columns, [transpose, contiguous], descriptor, kind, offsets) in [
@@ -5542,7 +5542,7 @@ mod tests {
             let (rows, width) = if contiguous { (128, columns / 2) } else { (64, 512 / bytes) };
             let layout = TileLayout::swizzled_matrix(source, rows, width, contiguous, data_types[1]);
             lowering
-                .issue_split_product_product(
+                .issue_split_product(
                     &mut block,
                     base,
                     MatrixInput::new(layout, base),

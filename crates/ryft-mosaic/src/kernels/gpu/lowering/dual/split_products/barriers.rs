@@ -1,4 +1,4 @@
-//! Barrier primitives for the groups of warps that cooperate on split-product products.
+//! Barrier primitives for the groups of warps that cooperate on split products.
 //!
 //! The split-product schedule never uses a block barrier inside its loops, because its warps run separate loops. During
 //! emission, it uses the functions in this module for two narrower kinds of synchronization.
@@ -72,7 +72,7 @@ impl<'o, 'c, 't> SplitProductBarriers<'o, 'c, 't> {
 impl<'c, 't> Lowering<'c, 't> {
     /// Waits until `completion` reaches parity `phase` in this block and then acquires the products that it covers for
     /// reads of tensor memory.
-    pub(crate) fn acquire_split_product_product(
+    pub(crate) fn acquire_split_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         barriers: &SplitProductBarriers<'_, 'c, 't>,
@@ -275,7 +275,7 @@ mod tests {
         let completions = std::array::from_fn(|index| block.argument(index).unwrap().as_ref());
         let phase = block.argument(SIGNALS).unwrap().as_ref();
         let barriers = SplitProductBarriers::new(&placement, completions);
-        lowering.acquire_split_product_product(&mut block, &barriers, Completion::Staged(0), phase).unwrap();
+        lowering.acquire_split_product(&mut block, &barriers, Completion::Staged(0), phase).unwrap();
         assert_eq!(names(&block), ["arith.constant", "nvvm.mbarrier.try_wait.parity", "nvvm.tcgen05.fence"]);
         let wait = block.operations().unwrap().map(Result::unwrap).nth(1).unwrap();
         assert_eq!(wait.operand_value(0).unwrap(), completions[4]);

@@ -48,7 +48,7 @@ pub(crate) const TENSOR_COLUMNS: usize = 512;
 /// the pipeline. Every split-product schedule reserves all of them even if its products use fewer.
 pub(crate) const SIGNALS: usize = 17;
 
-/// Byte offset from the aligned start of one block's shared memory allocation. Use a [`SplitProductOffset`] to select a
+/// Byte offset from the aligned start of one block's shared memory allocation. Use a [`PipelineOffset`] to select a
 /// slot within the allocation of a split-product schedule.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SharedOffset(usize);
@@ -68,9 +68,9 @@ impl SharedOffset {
 /// Byte offset from the start of a split-product schedule's shared allocation in each block. The compiler chooses where
 /// that allocation starts, and `product_placement` in the compiler report lists the slots relative to it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SplitProductOffset(usize);
+pub struct PipelineOffset(usize);
 
-impl SplitProductOffset {
+impl PipelineOffset {
     /// Requests an exact offset. Admission checks that a projection slot of the right size starts there.
     pub fn new(bytes: usize) -> Self {
         Self(bytes)

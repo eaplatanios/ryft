@@ -669,7 +669,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(RowValues { left, factor, updates, stores })
     }
 
-    /// Computes the two transformed tiles of the independent dual products and writes three tiles to shared memory.
+    /// Computes the two transformed tiles of the whole-product schedule and writes three tiles to shared memory.
     ///
     /// The first block of the cluster calls this function on its 128 threads after both projections complete. Thread
     /// `t` computes row `t` of `X = stores[0]` and `Y = stores[1]`, reading the two projections in strips of [`STRIP`]
@@ -934,7 +934,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let zero = self.index(block, 0)?;
             let leader = append(block, arith::cmpi(self.thread, zero, IntegerComparisonPredicate::Equal, location)?)?;
             self.when(block, leader, |block| self.signal_leader(block, barriers, Completion::Transformed))?;
-            self.acquire_split_product_product(block, barriers, Completion::Projected(1), phase)?;
+            self.acquire_split_product(block, barriers, Completion::Projected(1), phase)?;
         }
 
         publish(block, &widths)

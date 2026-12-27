@@ -10,7 +10,7 @@
 //! `placement.rs`. During emission, the product pipeline calls [`Lowering::pack_scaled_inputs`] before the loop,
 //! [`Lowering::issue_scaled_products`] for each step of the matrix warp and [`Lowering::encode_product_row`] for each
 //! row of a block-scaled update. The two-block schedule in `dual/scaled.rs` plans its own storage, but it shares
-//! [`Input`], [`Tile`], [`Lowering::copy_split_product_scales`] and [`Lowering::issue_scaled_split_product_product`].
+//! [`Input`], [`Tile`], [`Lowering::copy_split_product_scales`] and [`Lowering::issue_scaled_split_product`].
 //!
 //! # Shared Memory
 //!
@@ -687,7 +687,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ///   - `packed`: Whether the matrices use `NVFP4`. Otherwise, they use `MXFP8`.
     ///   - `accumulate`: Whether the product adds to the output instead of overwriting it.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn issue_scaled_split_product_product(
+    pub(super) fn issue_scaled_split_product(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         inputs: [KernelValue<'c, 't>; 2],
@@ -982,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_issue_scaled_split_product_product() {
+    fn test_lowering_issue_scaled_split_product() {
         let context = Context::new();
         for (packed, columns, descriptor, offsets) in
             [(false, 128, 0x28a0_0010, [4, 4]), (true, 256, 0x0840_0480, [20, 20])]
@@ -993,7 +993,7 @@ mod tests {
             lowering.pair_rank = Some(thread);
             let base = lowering.integer(&mut block, 32, 0).unwrap();
             lowering
-                .issue_scaled_split_product_product(&mut block, [base; 2], [base; 2], base, 256, columns, packed, false)
+                .issue_scaled_split_product(&mut block, [base; 2], [base; 2], base, 256, columns, packed, false)
                 .unwrap();
 
             // The sixth issue selects the second byte of the next MXFP8 group or the sixth full NVFP4 group.

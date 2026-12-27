@@ -1172,7 +1172,7 @@ mod tests {
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new();
         let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
-        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split-product products") };
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
 
         let context = Context::new();
         let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
@@ -1224,7 +1224,7 @@ mod tests {
             .with_loop_schedule(LoopSchedule::Products(ProductSchedule::SplitProducts));
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
         let plan = Plan::new(&kernel, &target(), &options, &schedule).unwrap();
-        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split-product products") };
+        let EntrySchedule::Dual(products) = plan.entry else { panic!("expected split products") };
         products
     }
 

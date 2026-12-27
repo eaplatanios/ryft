@@ -673,7 +673,7 @@ impl Launch {
     }
 
     /// Selects one block or a cluster of up to four cooperating pairs. Each pair executes a separate program,
-    /// partitions split-product matrix operations between its two blocks and assigns a single owner to global writes.
+    /// partitions collective matrix operations between its two blocks and assigns a single owner to global writes.
     /// An unassigned pair in the last cluster skips the program. Schedules that prescribe a particular number of
     /// participants still require their original launch dimensions.
     ///
