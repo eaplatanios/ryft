@@ -6,9 +6,10 @@
 //!
 //! - In [`NVFP4`](nvfp4), each block packs 16 elements into eight bytes and stores one scale byte. Pass one group of
 //!   blocks at a time to [`encode_nvfp4`] and save the group's `f32` outer scale alongside the two vectors. A group
-//!   typically holds the weights of one expert or the activations of one token. For weights,
-//!   [`Nvfp4ScaleSelection::Six`] targets a maximum element magnitude of `6`. For activations,
-//!   [`Nvfp4ScaleSelection::FourOverSix`] also tries `4` and keeps it only if it reduces the reconstruction error.
+//!   typically holds the weights of one expert or the activations of one token. Both support either rule for choosing
+//!   the block scales. [`Six`](ryft_core::Nvfp4ScaleSelection::Six) targets a maximum element magnitude of `6`, as in
+//!   the released Inkling 2 Mini weights. [`FourOverSix`](ryft_core::Nvfp4ScaleSelection::FourOverSix) also tries `4`
+//!   and keeps it only if it reduces the reconstruction error.
 //! - In [`MXFP8`](mxfp8), each block stores 32 element bytes and one biased exponent byte. The encoder rounds the scale
 //!   up to the smallest power of two that fits the block.
 //! - In [`MXFP4`](mxfp4), each block packs 32 `F4E2M1FN` elements into 16 bytes and stores one biased exponent byte.
@@ -35,7 +36,7 @@ pub mod nvfp4;
 
 pub use mxfp4::{MXFP4_BLOCK_SIZE, decode_mxfp4, encode_mxfp4};
 pub use mxfp8::{MXFP8_BLOCK_SIZE, decode_mxfp8, encode_mxfp8};
-pub use nvfp4::{NVFP4_BLOCK_SIZE, Nvfp4OuterScale, Nvfp4ScaleSelection, decode_nvfp4, encode_nvfp4};
+pub use nvfp4::{NVFP4_BLOCK_SIZE, Nvfp4OuterScale, decode_nvfp4, encode_nvfp4};
 
 /// Describes a mismatch in block lengths, an invalid byte encoding or a value the codec cannot represent.
 #[derive(Clone, Debug, PartialEq, Error)]

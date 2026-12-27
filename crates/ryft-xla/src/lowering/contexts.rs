@@ -219,7 +219,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
         self.program.target_platform()
     }
 
-    /// Returns the default input precision of ordinary `F32` dots.
+    /// Returns the default input precision of `F32` dots.
     #[inline]
     pub(crate) fn default_f32_dot_precision(&self) -> DotInputPrecision {
         self.program.default_f32_dot_precision()
@@ -768,7 +768,7 @@ impl ProgramLoweringContext {
         self
     }
 
-    /// Sets the default input precision for ordinary `F32` dots throughout this module.
+    /// Sets the default input precision for `F32` dots throughout this module.
     #[inline]
     pub(crate) fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
         Rc::make_mut(&mut self.state).default_f32_dot_precision = precision;
@@ -796,7 +796,7 @@ impl ProgramLoweringContext {
         self.state.target_platform.as_deref()
     }
 
-    /// Returns the default input precision of ordinary `F32` dots.
+    /// Returns the default input precision of `F32` dots.
     #[inline]
     pub(crate) fn default_f32_dot_precision(&self) -> DotInputPrecision {
         self.state.default_f32_dot_precision
@@ -1007,7 +1007,7 @@ struct ProgramLoweringContextState {
     /// to their portable form when it is absent.
     target_platform: Option<Rc<str>>,
 
-    /// Operand precision of ordinary `F32` dots that leave both operands at the default.
+    /// Operand precision of `F32` dots that leave both operands at the default.
     default_f32_dot_precision: DotInputPrecision,
 
     /// Backend representation used to lower ragged dots in this module.

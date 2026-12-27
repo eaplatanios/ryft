@@ -575,7 +575,7 @@ mod tests {
                 assert_eq!(gathered, expected);
                 assert_eq!(product.len(), expected.len());
 
-                for (row, values) in expected.chunks_exact(WIDTH).enumerate() {
+                for (row, values) in expected.as_chunks::<WIDTH>().0.iter().enumerate() {
                     for column in 0..WIDTH {
                         let dot = (0..WIDTH)
                             .map(|k| values[k].to_f32() as i32 * weights[k * WIDTH + column].to_f32() as i32)

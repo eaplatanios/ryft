@@ -19,7 +19,9 @@ use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::authentication::{CacheKey, Purpose};
 use crate::compilation::keys::{CompilationKey, DispatchKey};
-use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
+use crate::compilation::options::{
+    ClientShardyExtension, CompilationOptions, InputExtentBucketing, PjrtCompilationOptionsExtension,
+};
 use crate::compilation::profiling::{ProfileGuidedProgram, validate_profile_guided_client};
 use crate::compilation::programs::{
     CompiledProgram, EagerDispatch, InvocationMetadata, LoweredProgram, OutputDeviceAssignment, RemoteEagerOutputs,
@@ -1822,6 +1824,19 @@ impl CompilationDomain for Session {
         let Value::Array(array) = capture else { return Ok(None) };
         let Some(captured_type) = array.r#type().captured_type() else { return Ok(None) };
         Ok(Some(Constant::Session(RetainedArray::new(array).with_declared_type(captured_type))))
+    }
+
+    fn prepare_dispatch_inputs(
+        &self,
+        mut inputs: Vec<Value>,
+        input_types: &[Type],
+        options: &CompilationOptions,
+    ) -> Result<Vec<Value>, Self::Error> {
+        // Bounded dynamic inputs keep their extents here. Execution pads them, because it also passes their extents.
+        if options.input_extent_bucketing().is_some_and(InputExtentBucketing::has_static_shapes) {
+            self.pad_inputs_to_static_bounds(&mut inputs, input_types)?;
+        }
+        Ok(inputs)
     }
 
     fn call_operation(

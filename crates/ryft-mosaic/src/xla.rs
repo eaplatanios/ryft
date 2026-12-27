@@ -4,12 +4,13 @@
 //! call with dense row-major buffers. The native `mosaic_gpu_v2` handler owns compilation, resource serialization,
 //! caching and execution. [`Target`] checks the live device facts before execution.
 //!
-//! Execution admission requires a pinned CUDA platform version. The native compilation provider checks the actual PTX
-//! compiler and LLVM support before selecting their common PTX ISA. Native compilation and loading remain responsible
-//! for driver compatibility because PJRT does not expose those provider or driver versions here. The `10.1` target
-//! spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.4 runtime and
-//! PTX 9.0. The target must match the exact compute capability of every selected device. Shared memory budgets above
-//! 48 KiB require each device to report sufficient capacity through PJRT's `shared_memory_per_block_optin` attribute.
+//! The pinned CUDA platform must support the [declared PTX ISA](Target::with_ptx_version), if any. The native
+//! compilation provider checks the actual PTX compiler and LLVM support before selecting their common PTX ISA. Native
+//! compilation and loading remain responsible for driver compatibility because PJRT does not expose those provider or
+//! driver versions here. The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires
+//! the pinned CUDA 13.4 runtime and PTX 9.0. The target must match the exact compute capability of every selected
+//! device. Shared memory budgets above 48 KiB require each device to report sufficient capacity through PJRT's
+//! `shared_memory_per_block_optin` attribute.
 //!
 //! [`GpuOperation`] converts to and from the erased [`KernelExtension`](ryft_xla::KernelExtension) carrier.
 //! Stage kernels that use GPU extensions with [`call_kernel`](ryft_kernels::KernelCallContext::call_kernel) and compile
@@ -17,25 +18,30 @@
 //! for that family.
 //!
 //! Use [`stage_peer_kernel`](ryft_xla::KernelStagingContext::stage_peer_kernel) inside a manual
-//! [`shard_map`](ryft_core::shard_map()) for a portable [`PeerKernel`](ryft_kernels::PeerKernel). XLA materializes peer
-//! inputs before the local custom call and routes peer outputs afterward. This keeps the native buffer ABI unchanged
-//! and makes remote consumers visible to XLA's buffer assignment. The native collective barrier precedes the launch,
-//! so it cannot guarantee that local storage remains live through the last remote read.
+//! [`shard_map`](ryft_core::shard_map()) for a [`PeerKernel`](ryft_kernels::PeerKernel) with a portable body or a
+//! body using [`GpuOperation`]. XLA materializes peer inputs before the local custom call and routes peer outputs
+//! afterward. Pass a received output to a second call to order the two stages. This keeps the native buffer ABI
+//! unchanged and makes remote consumers visible to XLA's buffer assignment. The native collective barrier precedes
+//! the launch, so it cannot guarantee that local storage remains live through the last remote read.
+
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
 use ryft_core::{CustomCallOperation, EffectClass, ProgramError};
-use ryft_kernels::{KernelExtension, VerifiedKernel};
+use ryft_kernels::{KernelExtension, KernelSchedule, PeerProtocol, VerifiedKernel};
 use ryft_pjrt::{VERSION as PJRT_VERSION, Value as PjrtValue};
 use ryft_xla::{
-    KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter, KernelExecutionFacts,
-    KernelExtension as XlaKernelExtension, KernelTarget,
+    KernelCallError, KernelCallOperationExtension, KernelCompilerBinding, KernelCustomCallAdapter,
+    KernelExecutionFacts, KernelExtension as XlaKernelExtension, KernelTarget, PeerKernelBinding,
 };
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{
     MOSAIC_GPU_FFI_TARGET, MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION,
 };
 
-use crate::kernels::gpu::{CompiledKernel, DEFAULT_SHARED_MEMORY_BYTES, GpuOperation, Target};
+use crate::kernels::gpu::{
+    CompiledKernel, Compiler, DEFAULT_SHARED_MEMORY_BYTES, GpuOperation, Options, PeerPlan, Target,
+};
 
 /// Adapts checked Mosaic GPU source using the pinned native schemas for binary sources and resources.
 #[derive(Copy, Clone, Debug, Default)]
@@ -56,69 +62,164 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
         kernel: &VerifiedKernel<'_, Extension>,
         compiled: &CompiledKernel,
     ) -> Result<CustomCallOperation, KernelCallError> {
-        let logical = kernel.definition().operation();
-        if !logical.prefetch_types().is_empty() {
+        if compiled.peers().is_some() {
             return Err(KernelCallError::Invalid {
-                message: "Mosaic GPU requires scalar prefetch specialization before custom call construction"
-                    .to_owned(),
+                message: "Mosaic GPU peer modules require their checked peer binding".to_owned(),
             });
         }
+        checked_call(kernel, compiled, false)
+    }
+}
 
-        let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
-        let output_types = logical.parameter_output_types().cloned().collect::<Vec<_>>();
-        let has_assertion = kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion);
+impl MosaicGpuCustomCallAdapter {
+    /// Binds a verified communication protocol to one native Mosaic GPU program per device. The kernel reads
+    /// and writes peer buffers directly. The runtime maps the buffers and rendezvous counters for each invocation.
+    ///
+    /// Pass the returned [binding](PeerKernelBinding::binding) to the compilation options and
+    /// [stage](PeerKernelBinding::stage) the call directly inside a checked manual shard map. Use the protocol's
+    /// exact [device mesh](PeerProtocol::mesh). Each participant must enter the same call in the same order.
+    ///
+    /// The body can read inputs and write outputs of the other device in a pair. If it accesses only its own arrays,
+    /// the protocol can connect two to eight devices. Signals, waits and transfers run before the body, at each
+    /// [exchange point](crate::kernels::gpu::ExplicitKernel::exchange) and after the body.
+    ///
+    /// A device can run a grid of several blocks if the kernel has no exchange points and its protocol starts with
+    /// [`PeerStep::Run`](ryft_kernels::PeerStep::Run). Each block counts its completion in device memory and exits.
+    /// Only block zero waits for the entire grid and then performs the remaining steps, so the grid does not have to
+    /// fit on the device at once.
+    ///
+    /// Every wait, including the one for the grid, traps after about four million polls of its counters, so that a
+    /// failure on one device cannot block the others indefinitely. Balance the work that precedes a signal on one
+    /// device and its wait on another. A trap fails the launch, and the process must restart before it can use CUDA
+    /// again. To communicate through XLA collectives instead, use
+    /// [`stage_peer_protocol`](ryft_xla::KernelStagingContext::stage_peer_protocol).
+    ///
+    /// # Errors
+    ///
+    /// Rejects unverified protocols and unsupported peer accesses, placements, grids or compiler configurations.
+    /// Device support for peer mappings is checked by the native runtime when preparing the executable.
+    pub fn bind_peers<const N: usize>(
+        protocol: &PeerProtocol<'_, N, GpuOperation>,
+        target: Target,
+        options: Options,
+        schedule: KernelSchedule,
+    ) -> Result<PeerKernelBinding<GpuOperation>, KernelCallError> {
+        let plan = PeerPlan::new(protocol).map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
+        let counters = u32::try_from(plan.counter_words()).map_err(|_| KernelCallError::Invalid {
+            message: "Mosaic GPU peer counter count exceeds the supported range".into(),
+        })?;
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            target,
+            options.with_peers(plan.clone()),
+            schedule,
+            PeerAdapter(plan),
+            1,
+        )?;
 
-        // The ordered assertion token occupies one input slot before the array outputs. Check the compiler's
-        // slot mapping independently because the adapter accepts previously compiled artifacts.
-        let output_offset = input_types.len() + usize::from(has_assertion);
-        let parameter_slots = logical.parameter_slots().map(|(input, output)| match output {
-            Some(index) => output_offset + index,
-            None => input.unwrap(),
+        // SAFETY: The compiler and adapter retain the same immutable plan. Its key includes the peer bindings and
+        // instructions, and its terminal rendezvous protects every buffer through the last remote access.
+        unsafe { PeerKernelBinding::new(protocol, binding, counters) }
+    }
+}
+
+/// Checks the logical slots before the runtime appends any private peer buffers and metadata.
+fn checked_call<Extension: KernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    compiled: &CompiledKernel,
+    peers: bool,
+) -> Result<CustomCallOperation, KernelCallError> {
+    let logical = kernel.definition().operation();
+    if !logical.prefetch_types().is_empty() {
+        return Err(KernelCallError::Invalid {
+            message: "Mosaic GPU requires scalar prefetch specialization before custom call construction".to_owned(),
         });
+    }
 
-        if compiled.buffer_types().iter().ne(input_types.iter().chain(&output_types))
-            || compiled.parameter_slots().iter().copied().ne(parameter_slots)
-        {
+    let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
+    let output_types = logical.parameter_output_types().cloned().collect::<Vec<_>>();
+    let has_assertion = kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion);
+
+    // The ordered assertion token occupies one input slot before the array outputs. Check the compiler's
+    // slot mapping independently because the adapter accepts previously compiled artifacts.
+    let output_offset = input_types.len() + usize::from(has_assertion);
+    let parameter_slots = logical.parameter_slots().map(|(input, output)| match output {
+        Some(index) => output_offset + index,
+        None => input.unwrap(),
+    });
+
+    if compiled.buffer_types().iter().ne(input_types.iter().chain(&output_types))
+        || compiled.parameter_slots().iter().copied().ne(parameter_slots)
+    {
+        return Err(KernelCallError::Invalid {
+            message: "Mosaic GPU host buffer ABI differs from the logical kernel boundary".to_owned(),
+        });
+    }
+
+    logical.validate_dense_row_major_buffers("Mosaic GPU")?;
+
+    if !compiled.matches(kernel)? {
+        return Err(KernelCallError::Invalid {
+            message: "Mosaic GPU source differs from the verified kernel definition".to_owned(),
+        });
+    }
+
+    if compiled.module().is_empty() || Sha256::digest(compiled.module()).as_slice() != compiled.hash() {
+        return Err(KernelCallError::Invalid {
+            message: "Mosaic GPU binary source does not match its native cache hash".to_owned(),
+        });
+    }
+
+    if compiled.shared_memory_bytes() > compiled.target().maximum_shared_memory_bytes() {
+        return Err(KernelCallError::Invalid {
+            message: "Mosaic GPU shared memory usage exceeds its admitted target".to_owned(),
+        });
+    }
+
+    let mut operation = CustomCallOperation::new(MOSAIC_GPU_FFI_TARGET, output_types)
+        .with_attribute("module", compiled.module())
+        .with_attribute("kernel_hash", compiled.hash().as_slice())
+        .with_attribute("uses_xla_collective_metadata", peers)
+        .with_attribute("use_custom_barrier", false);
+
+    if has_assertion {
+        operation = operation.with_effect_class(EffectClass::OrderedAssertion);
+    }
+
+    for (output, input) in logical.aliases() {
+        operation = operation.with_input_output_alias(input, output)?;
+    }
+
+    Ok(operation)
+}
+
+/// Only the verified binding can enable the handler's collective ABI.
+struct PeerAdapter(PeerPlan);
+
+impl KernelCustomCallAdapter<CompiledKernel, GpuOperation> for PeerAdapter {
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+        Ok(format!(
+            "Mosaic GPU peer embedding 1; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
+             resources {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; inputs then counters then outputs then counters; \
+             row-major; ordered local ranks; device barrier"
+        )
+        .into_bytes())
+    }
+
+    fn custom_call(
+        &self,
+        kernel: &VerifiedKernel<'_, GpuOperation>,
+        compiled: &CompiledKernel,
+    ) -> Result<CustomCallOperation, KernelCallError> {
+        if compiled.peers() != Some(&self.0) {
             return Err(KernelCallError::Invalid {
-                message: "Mosaic GPU host buffer ABI differs from the logical kernel boundary".to_owned(),
+                message: "Mosaic GPU peer module differs from the verified protocol".into(),
             });
         }
-
-        logical.validate_dense_row_major_buffers("Mosaic GPU")?;
-
-        if !compiled.matches(kernel)? {
-            return Err(KernelCallError::Invalid {
-                message: "Mosaic GPU source differs from the verified kernel definition".to_owned(),
-            });
-        }
-
-        if compiled.module().is_empty() || Sha256::digest(compiled.module()).as_slice() != compiled.hash() {
-            return Err(KernelCallError::Invalid {
-                message: "Mosaic GPU binary source does not match its native cache hash".to_owned(),
-            });
-        }
-
-        if compiled.shared_memory_bytes() > compiled.target().maximum_shared_memory_bytes() {
-            return Err(KernelCallError::Invalid {
-                message: "Mosaic GPU shared memory usage exceeds its admitted target".to_owned(),
-            });
-        }
-
-        let mut operation = CustomCallOperation::new(MOSAIC_GPU_FFI_TARGET, output_types)
-            .with_attribute("module", compiled.module())
-            .with_attribute("kernel_hash", compiled.hash().as_slice())
-            .with_attribute("uses_xla_collective_metadata", false)
-            .with_attribute("use_custom_barrier", false);
-
-        if has_assertion {
-            operation = operation.with_effect_class(EffectClass::OrderedAssertion);
-        }
-
-        for (output, input) in logical.aliases() {
-            operation = operation.with_input_output_alias(input, output)?;
-        }
-
-        Ok(operation)
+        let ranks = (0..self.0.ranks()).map(|rank| rank.to_string()).collect::<Vec<_>>().join(",");
+        Ok(checked_call(kernel, compiled, true)?
+            .with_attribute("xla_replica_ids", ranks)
+            .with_attribute("skip_device_barrier", false))
     }
 }
 
@@ -133,9 +234,27 @@ impl KernelTarget for Target {
                 message: "Mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI".to_owned(),
             });
         }
-        if !matches!(facts.platform_version(), "cuda 12090" | "cuda 13040") {
+
+        let maximum_ptx = match facts.platform_version() {
+            "cuda 12090" => (8, 8),
+            "cuda 13040" => (9, 4),
+            _ => {
+                return Err(KernelCallError::Invalid {
+                    message: "Mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`".to_owned(),
+                });
+            }
+        };
+
+        if let Some((major, minor)) = self.ptx_version()
+            && (major, minor) > maximum_ptx
+        {
             return Err(KernelCallError::Invalid {
-                message: "Mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`".to_owned(),
+                message: format!(
+                    "PTX {}.{} exceeds the version supported by `{}`",
+                    major,
+                    minor,
+                    facts.platform_version(),
+                ),
             });
         }
 
@@ -200,25 +319,38 @@ impl TryFrom<XlaKernelExtension> for GpuOperation {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, ArrayIrOperation, ArrayOperation, ArrayType, Context, CustomCallAttribute, DataType,
-        ReferenceRead, ReferenceWrite, TracingContext,
+        AddOperation, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, Context, CustomCallAttribute, DataType,
+        Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, NamedAxis, ProgramError, ReferenceRead,
+        ReferenceWrite, Sharding, TracingContext, TypeError,
     };
     use ryft_kernels::{
-        KernelCallContext, KernelCompilerConfiguration, KernelDefinition, KernelOperation, KernelSchedule,
-        NoKernelExtension,
+        Grid, KernelCallContext, KernelCallOperation, KernelCompilationError, KernelCompilerConfiguration,
+        KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
+        NoKernelExtension, PeerBinding, PeerKernel, PeerReduction, PeerSignal, PeerStep, PeerWindow,
     };
     use ryft_macros::kernel;
     use ryft_pjrt::Version as PjrtVersion;
-    use ryft_xla::{Constant, KernelCustomCall, KernelDeviceFacts, Operation as XlaOperation, Tracer};
+    use ryft_xla::{
+        Constant, CustomCallOperationKernelExtension, KernelCompilerBinding, KernelCustomCall, KernelDeviceFacts,
+        KernelStagingContext, Operation as XlaOperation, Tracer,
+    };
 
-    use crate::kernels::gpu::tests::{checked_scalar_definition, copy_definition, dense_definition, tmem_definition};
-    use crate::kernels::gpu::{Compiler, Options, TmemOperation};
+    use crate::kernels::gpu::scheduling::{LoopWork, Schedule, SharedOffset};
+    use crate::kernels::gpu::tests::{
+        checked_scalar_definition, copy_definition, dense_definition, projection_definition, tmem_definition,
+        warp_mma_definition,
+    };
+    use crate::kernels::gpu::{Compiler, Error as GpuError, ExplicitKernel, LoopSchedule, Mma, Options, TmemOperation};
 
     use super::*;
+
+    /// Traces XLA programs without an execution session.
+    type TestContext = TracingContext<Constant, XlaOperation>;
 
     /// Describes a device group and its runtime without loading a hardware plugin.
     fn execution_facts(
@@ -241,6 +373,17 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// Pins the first of the two input rings and lets the compiler place the second one.
+    fn prefetch_sum_tiles(kernel: &VerifiedKernel<'_>) -> Result<LoopSchedule, GpuError> {
+        let work = LoopWork::new(kernel)?;
+        let body = work.entry().only_loop()?.body();
+        let plan = Schedule::ordinary(&work).with_copies(|copies| {
+            copies.stage(&body.load(0)?, 3, Some(SharedOffset::new(4096)))?;
+            copies.stage(&body.load(1)?, 3, None)
+        })?;
+        Ok(LoopSchedule::Explicit(plan))
     }
 
     #[test]
@@ -286,6 +429,133 @@ mod tests {
     }
 
     #[test]
+    fn test_mosaic_gpu_custom_call_adapter_custom_call_loop_schedule() {
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(192).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let options = Options::default().with_mma(Mma::Tmem);
+        let ordinary = options.clone().with_loop_schedule(LoopSchedule::Ordinary);
+        let pipeline = options.with_loop_schedule(LoopSchedule::ProductPipeline);
+        let adapter = MosaicGpuCustomCallAdapter;
+        let default =
+            KernelCompilerBinding::new(Compiler, target.clone(), ordinary.clone(), schedule, adapter, 1).unwrap();
+        let assigned =
+            KernelCompilerBinding::new(Compiler, target.clone(), pipeline.clone(), schedule, adapter, 1).unwrap();
+        assert_ne!(default.configuration(), assigned.configuration());
+
+        let definition = projection_definition::<1, 32, 1>(32, 32);
+        let other = copy_definition(ArrayType::scalar(DataType::I32));
+        let binding = default.clone().with_kernel(&definition, assigned.clone()).unwrap();
+        assert_eq!(binding.for_kernel(&other), &default);
+        let report = binding.report(&other).unwrap();
+        assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied("ordinary".into()));
+
+        let report = binding.report(&definition).unwrap();
+        assert_eq!(report.settings()["loop_schedule"], KernelSetting::Applied("product_pipeline".into()));
+        let compiled = definition.verify().unwrap().compile(&Compiler, &target, &pipeline, &schedule).unwrap();
+
+        // A fresh trace of the same kernel selects the same binding. Recheck admission before reusing its module.
+        let retraced = projection_definition::<1, 32, 1>(32, 32);
+        assert_eq!(binding.for_kernel(&retraced), &assigned);
+        binding.admit(&retraced, &execution_facts("cuda 13040", PJRT_VERSION, true, &["10.0"])).unwrap();
+
+        let verified = retraced.verify().unwrap();
+        let configuration = Compiler.configuration_key(&target, &pipeline, &schedule).unwrap();
+        let call = KernelCustomCall::from_output(&verified, &configuration, &compiled, &adapter).unwrap();
+        let key = <MosaicGpuCustomCallAdapter as KernelCustomCallAdapter<CompiledKernel>>::configuration_key(&adapter)
+            .unwrap();
+        assert_eq!(call.operation().validate_kernel_identity(&verified, Some((&configuration, &key))), Ok(()));
+
+        // Returning to the default binding must invalidate the custom call even with the same body and portable hints.
+        let configuration = Compiler.configuration_key(&target, &ordinary, &schedule).unwrap();
+        assert!(matches!(
+            call.operation().validate_kernel_identity(&verified, Some((&configuration, &key))),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel configuration digest differs from the expected binding",
+        ));
+    }
+
+    #[test]
+    fn test_mosaic_gpu_custom_call_adapter_custom_call_explicit_copies() {
+        /// Changing the number of pairs changes the sum. Changing the depth only affects its implementation.
+        #[kernel(crate = "ryft_kernels")]
+        fn sum<const PAIRS: usize, const STAGES: usize>(
+            #[input(data_type = F32, rank = 1)] source: &Array,
+            #[output(data_type = F32, shape = [4])] output: &mut Array,
+        ) {
+            let tiles = source.tiles([4]).pad(0.0);
+            let mut total = zeros::<f32>([4]);
+            let mut index = 0u32;
+            #[bound(PAIRS)]
+            #[pipeline(stages = STAGES)]
+            while index < 3u32 {
+                total += tiles.load([index]) + tiles.load([index + 1u32]);
+                index += 1u32;
+            }
+            output.store(total);
+        }
+
+        let source = ArrayType::new_static(DataType::F32, [16]);
+        let (definition, selection) = sum::definition::<3, 3>(&source).unwrap().scheduled(prefetch_sum_tiles).unwrap();
+        let options = Options::default().with_loop_schedule(selection);
+        let target = Target::new(9, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let adapter = MosaicGpuCustomCallAdapter;
+        let facts = execution_facts("cuda 13040", PJRT_VERSION, true, &["9.0"]);
+
+        let default =
+            KernelCompilerBinding::new(Compiler, target.clone(), Options::default(), schedule, adapter, 1).unwrap();
+        let assigned =
+            KernelCompilerBinding::new(Compiler, target.clone(), options.clone(), schedule, adapter, 1).unwrap();
+        let binding = default.clone().with_kernel(&definition, assigned.clone()).unwrap();
+        let compiled = definition.verify().unwrap().compile(&Compiler, &target, &options, &schedule).unwrap();
+        let configuration = Compiler.configuration_key(&target, &options, &schedule).unwrap();
+
+        // Reconstruct the source without running the schedule builder again. The first ring must keep its offset.
+        let replay = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
+        binding.admit(&replay, &facts).unwrap();
+        let kernel = replay.verify().unwrap();
+        let work = LoopWork::new(&kernel).unwrap();
+        let first = work.entry().only_loop().unwrap().body().load(0).unwrap().instruction();
+        let ring = format!("copy_ring[{},{}]", first.region().index(), first.index());
+        let report = binding.report(&replay).unwrap();
+        assert_eq!(report.settings()[&ring], KernelSetting::Applied("3 stages at byte 4096".into()));
+
+        // Stage the retained module as a custom call and check that XLA received the complete payload.
+        let call = KernelCustomCall::from_output(&kernel, &configuration, &compiled, &adapter).unwrap();
+        let (outputs, program) = TracingContext::<Constant, XlaOperation>::trace(
+            |inputs: Vec<Tracer>| call.bind(inputs[0].context(), &inputs),
+            replay.operation().input_types(),
+        )
+        .unwrap();
+        assert_eq!(outputs, replay.operation().output_types());
+        let [staged] = program.instructions() else { panic!("expected a single instruction") };
+        let XlaOperation::CustomCall(operation) = staged.operation() else { panic!("expected a custom call") };
+        assert_eq!(operation, call.operation());
+
+        // Assignment uses the semantic key. Admission and module reuse must also agree on the loop hint.
+        let changed_hint = sum::definition::<3, 2>(&source).unwrap();
+        let changed_body = sum::definition::<2, 3>(&source).unwrap();
+        assert_eq!(binding.for_kernel(&changed_hint), &assigned);
+        assert_eq!(binding.for_kernel(&changed_body), &default);
+
+        for (selected, changed) in [(&binding, changed_hint), (&assigned, changed_body)] {
+            let Err(KernelCallError::Compiler(error)) = selected.admit(&changed, &facts) else {
+                panic!("expected the stale schedule to be rejected");
+            };
+            assert!(matches!(
+                error.downcast_ref::<KernelCompilationError<GpuError>>(),
+                Some(KernelCompilationError::Compiler(GpuError::Invalid { message }))
+                    if message == "the loop schedule belongs to a different kernel or loop configuration",
+            ));
+            assert!(matches!(
+                KernelCustomCall::from_output(&changed.verify().unwrap(), &configuration, &compiled, &adapter),
+                Err(KernelCallError::Invalid { message })
+                    if message == "Mosaic GPU source differs from the verified kernel definition",
+            ));
+        }
+    }
+
+    #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_peer_exchange() {
         /// Sends the local array and returns its difference from the remote array. XLA supplies the remote input
         /// and routes the first output. The adapter maps interleaved parameters to input buffers followed by outputs.
@@ -321,6 +591,124 @@ mod tests {
                 ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
             ],
         );
+    }
+
+    #[test]
+    fn test_mosaic_gpu_custom_call_adapter_bind_peers() {
+        let array = ArrayType::new_static(DataType::F32, [4]);
+        let input = KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
+        let operation = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+        let definition = KernelDefinition::<GpuOperation>::trace(operation, |(references, _)| {
+            references[1].write(&references[0].read()?)
+        })
+        .unwrap();
+        let kernel = PeerKernel::new(definition, vec![PeerBinding::Output { parameter: 1 }]).unwrap();
+        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = DeviceMesh::new(logical, vec![Device::new(0, 0), Device::new(1, 0)]).unwrap();
+
+        // Both protocols exchange the same outputs. The second one counts two arrivals from each rank.
+        let single = [
+            PeerStep::Run,
+            PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
+            PeerStep::Wait { semaphore: 0, count: 2 },
+        ];
+        let double = [
+            PeerStep::Run,
+            PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 2 }]),
+            PeerStep::Wait { semaphore: 0, count: 4 },
+        ];
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::default();
+        let [first, second] = [single, double].map(|steps| {
+            let protocol = kernel.verify_protocol(&mesh, [&steps, &steps]).unwrap();
+            let bound = MosaicGpuCustomCallAdapter::bind_peers(&protocol, target.clone(), Options::default(), schedule)
+                .unwrap();
+            (PeerPlan::new(&protocol).unwrap(), bound)
+        });
+        assert_ne!(first.1.binding().configuration(), second.1.binding().configuration());
+
+        // The handler maps the counters and addresses only when the call requests its collective metadata.
+        let verified = kernel.definition().verify().unwrap();
+        let options = Options::default().with_peers(first.0.clone());
+        let compiled = verified.compile(&Compiler, &target, &options, &schedule).unwrap();
+        let operation = PeerAdapter(first.0).custom_call(&verified, &compiled).unwrap();
+        assert_eq!(operation.output_types(), &[array]);
+        assert_eq!(
+            operation.attributes(),
+            &[
+                ("module".to_owned(), CustomCallAttribute::Bytes(compiled.module().to_vec())),
+                ("kernel_hash".to_owned(), CustomCallAttribute::Bytes(compiled.hash().to_vec())),
+                ("uses_xla_collective_metadata".to_owned(), CustomCallAttribute::Boolean(true)),
+                ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
+                ("xla_replica_ids".to_owned(), CustomCallAttribute::String("0,1".to_owned())),
+                ("skip_device_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
+            ],
+        );
+
+        // Neither the ordinary adapter nor another protocol can submit this module.
+        assert!(matches!(
+            MosaicGpuCustomCallAdapter.custom_call(&verified, &compiled),
+            Err(KernelCallError::Invalid { message })
+                if message == "Mosaic GPU peer modules require their checked peer binding",
+        ));
+        assert!(matches!(
+            PeerAdapter(second.0).custom_call(&verified, &compiled),
+            Err(KernelCallError::Invalid { message })
+                if message == "Mosaic GPU peer module differs from the verified protocol",
+        ));
+    }
+
+    #[test]
+    fn test_mosaic_gpu_custom_call_adapter_bind_peers_exchange_points() {
+        // Each rank receives the sum of the inputs. Its own input is both the local shard and the published value.
+        let array = ArrayType::new_static(DataType::U32, [4]);
+        let input = KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = input.clone().with_access(KernelParameterAccess::WriteOnly);
+        let operation = KernelCallOperation::new(Grid::empty(), vec![input, output.clone(), output]).unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let (definition, choice) = ExplicitKernel::trace(operation, &target, |kernel, references, _| {
+            references[1].write(&references[0].read()?)?;
+            kernel.exchange(&[&references[1]], &[&references[2]])
+        })
+        .unwrap();
+        let kernel = PeerKernel::new_with_ranks(definition, vec![], 8).unwrap();
+        let logical = LogicalMesh::new(vec![MeshAxis::new("device", 8, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = DeviceMesh::new(logical.clone(), (0..8).map(|id| Device::new(id, 0)).collect()).unwrap();
+        let steps = [
+            PeerStep::Run,
+            PeerStep::Signal(&[PeerSignal::Multicast { semaphore: 0, count: 1 }]),
+            PeerStep::Wait { semaphore: 0, count: 8 },
+            PeerStep::LoadReduce {
+                source: PeerWindow::new(1, 0),
+                destination: PeerWindow::new(2, 0),
+                elements: 4,
+                reduction: PeerReduction::Sum,
+            },
+            PeerStep::Run,
+        ];
+        let protocol = kernel.verify_protocol(&mesh, [&steps; 8]).unwrap();
+        let options = Options::default().with_loop_schedule(choice);
+        let schedule = KernelSchedule::default();
+        let bound = MosaicGpuCustomCallAdapter::bind_peers(&protocol, target, options, schedule).unwrap();
+
+        // The native call stages one local input. Collectives have no way to run in the middle of the body.
+        let trace = |stage: &dyn Fn(&TestContext, &[Tracer]) -> Result<Vec<Tracer>, ProgramError>| {
+            let varying = Sharding::replicated(logical.clone(), 1).with_varying_manual_axes(["device"]).unwrap();
+            let axis = NamedAxis::Mesh { mesh: logical.clone(), axis: 0, size: 8, checks_manual_variation: true };
+            TestContext::trace_with_context_and_named_axes(
+                |context, inputs: Vec<Tracer>| stage(context, &inputs),
+                vec![ArrayIrType::Array(array.clone().with_sharding(varying).unwrap())],
+                vec![("device".to_owned(), axis)],
+            )
+            .map(|(outputs, _)| outputs.len())
+        };
+        let error = ProgramError::Type(TypeError::invalid(
+            "XLA collectives cannot run at an exchange point, which requires a native peer binding",
+        ));
+        assert_eq!(trace(&|context, inputs| bound.stage(context, inputs)), Ok(2));
+        assert_eq!(trace(&|context, inputs| context.stage_peer_kernel(&kernel, "device", inputs)), Err(error.clone()),);
+        assert_eq!(trace(&|context, inputs| context.stage_peer_protocol(&protocol, inputs)), Err(error));
     }
 
     #[test]
@@ -457,6 +845,18 @@ mod tests {
 
     #[test]
     fn test_target_admit_execution_ptx_version() {
+        let target = Target::new(10, 0).unwrap();
+        let legacy = execution_facts("cuda 12090", PJRT_VERSION, true, &["10.0"]);
+        target.clone().with_ptx_version(8, 8).admit_execution(&legacy).unwrap();
+
+        let native = target.with_ptx_version(9, 4);
+        native.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &["10.0"])).unwrap();
+        assert!(matches!(
+            native.admit_execution(&legacy),
+            Err(KernelCallError::Invalid { message })
+                if message == "PTX 9.4 exceeds the version supported by `cuda 12090`",
+        ));
+
         let target = Target::new(11, 0).unwrap();
         target.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &["11.0"])).unwrap();
         let execution = execution_facts("cuda 12090", PJRT_VERSION, true, &["11.0"]);
@@ -481,15 +881,16 @@ mod tests {
 
     #[test]
     fn test_kernel_extension_from_gpu_operation() {
-        let extension = XlaKernelExtension::from(GpuOperation::Wgmma);
-        assert_eq!(extension, XlaKernelExtension::new(GpuOperation::Wgmma));
-        assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Wgmma));
+        let operation = GpuOperation::Wgmma { accumulate: false };
+        let extension = XlaKernelExtension::from(operation);
+        assert_eq!(extension, XlaKernelExtension::new(operation));
+        assert_eq!(GpuOperation::try_from(extension), Ok(operation));
     }
 
     #[test]
     fn test_kernel_extension_from_gpu_operation_staging() {
-        // The two products exercise an ordinary synchronous extension and a sequence with asynchronous effects.
-        for definition in [dense_definition(), tmem_definition()] {
+        // The products exercise an in-place accumulator, a separate output and a sequence with asynchronous effects.
+        for definition in [warp_mma_definition(), dense_definition(), tmem_definition()] {
             let (outputs, program) = TracingContext::<Constant, XlaOperation>::trace(
                 |inputs: Vec<Tracer>| inputs[0].context().call_kernel(&definition, &inputs),
                 definition.operation().input_types(),

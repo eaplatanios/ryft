@@ -49,11 +49,6 @@ use crate::execution::wait_for_unobservable_execution;
 use crate::sessions::effects::validate_effect_dispatch;
 use crate::{Error, Session, Value};
 
-#[cfg(not(test))]
-use self::start_gpu_profiler as start_profile_capture;
-#[cfg(test)]
-use self::tests::start_gpu_profiler_with_injection as start_profile_capture;
-
 /// Namespace of the auxiliary disk cache entries that persist aggregated profiles.
 const PROFILE_CACHE_NAMESPACE: &str = "xla-aggregated-profile-v1";
 
@@ -1680,7 +1675,7 @@ impl ProfileGuidedProgram {
     /// `attempt_guard`, as a deferral when another profiler session is active and as a failed attempt otherwise, and
     /// the baseline execution proceeds without it.
     fn start_profiler(&self, session: &Session, attempt_guard: &mut ProfileAttemptGuard<'_>) -> Option<Profiler> {
-        match start_profile_capture(session.client()) {
+        match start_gpu_profiler(session.client()) {
             Ok(profiler) => Some(profiler),
             Err(error @ PjrtError::Unavailable { .. }) => {
                 attempt_guard.defer_unavailable(error.to_string());
@@ -3087,6 +3082,11 @@ pub(crate) fn default_gpu_profile_options() -> ProfileOptions {
 
 /// Creates and starts the GPU profiler for `client`.
 fn start_gpu_profiler(client: &Client<'_>) -> Result<Profiler, PjrtError> {
+    #[cfg(test)]
+    if let Some(error) = tests::take_injected_profiler_error() {
+        return Err(error);
+    }
+
     let profiler = client.profiler(&default_gpu_profile_options())?;
     profiler.start()?;
     Ok(profiler)
@@ -3243,12 +3243,9 @@ mod tests {
         static INJECTED_PROFILER_ERROR: Cell<Option<PjrtError>> = const { Cell::new(None) };
     }
 
-    /// Starts a GPU profiler unless the current thread has an injected startup error.
-    pub(super) fn start_gpu_profiler_with_injection(client: &Client<'_>) -> Result<Profiler, PjrtError> {
-        match INJECTED_PROFILER_ERROR.with(Cell::take) {
-            Some(error) => Err(error),
-            None => start_gpu_profiler(client),
-        }
+    /// Takes the startup error injected for the next GPU profiler of the current thread, if any.
+    pub(super) fn take_injected_profiler_error() -> Option<PjrtError> {
+        INJECTED_PROFILER_ERROR.with(Cell::take)
     }
 
     impl ProfileGuidedProgram {

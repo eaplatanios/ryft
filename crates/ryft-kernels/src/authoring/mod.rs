@@ -26,14 +26,18 @@
 //!     [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
 //!     [initialization analysis](crate::initialization) recognizes when checking the first step of a sequential axis.
 //!     [`KernelContextExtension::for_loop`] and [`KernelContextExtension::while_loop`] stage bounded loops as
-//!     [`WhileOperation`]s with a range or an explicit predicate. A `while` loop can override the pipeline depth.
-//!     [`KernelContextExtension::unrolled_for_loop`] groups consecutive steps of a range in one staged iteration.
+//!     [`WhileOperation`]s with a range or an explicit predicate. A `for` loop can group consecutive steps in one
+//!     staged iteration. A `while` loop can override the pipeline depth.
 //!     [`KernelContextExtension::tile_pipeline`] unrolls a bounded sequence of tile copies and consumers within the
 //!     current region with a configurable number of scratch buffers.
 //!     [`KernelContextExtension::tile_pipeline_loop`] repeats a fixed window of copies inside a bounded loop.
-//!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`] and
-//!     [`KernelContextExtension::tile_store`] access tiles at dynamic offsets. [`KernelContextExtension::async_copy`]
-//!     starts a copy between references and [`KernelContextExtension::wait`] completes it.
+//!   - [`KernelContextExtension::scratch`] allocates scratch storage. [`KernelContextExtension::tile_load`],
+//!     [`KernelContextExtension::tile_store`], [`KernelContextExtension::tile_atomic_accumulate`] and
+//!     [`KernelContextExtension::tile_reduce_sum`] access tiles at dynamic offsets.
+//!     [`KernelContextExtension::async_copy`] starts a copy between references and [`KernelContextExtension::wait`]
+//!     completes it.
+//!   - [`KernelContextExtension::snake_tile_indices`] maps a linear work index to a pair of tile indices in alternating
+//!     strips. [`KernelContextExtension::image_windows`] loads channels from padded, overlapping image windows.
 //!   - [`KernelContextExtension::masked_load`], [`KernelContextExtension::masked_load_or`],
 //!     [`KernelContextExtension::masked_store`], [`KernelContextExtension::masked_swap`], and
 //!     [`KernelContextExtension::masked_atomic_accumulate`] stage the masked accesses of [`memory`](crate::memory).
@@ -43,11 +47,11 @@
 //! Operations that `ryft-core` already offers as capabilities of kernel body values are not repeated here. Bodies read
 //! and write references with [`ReferenceRead`](ryft_core::ReferenceRead) and
 //! [`ReferenceWrite`](ryft_core::ReferenceWrite), compare and select with [`Compare`](ryft_core::Compare) and
-//! [`Select`](ryft_core::Select), contract arrays with [`Dot`](ryft_core::Dot), accumulate atomically with
-//! [`ReferenceAtomicAddUpdate`](ryft_core::ReferenceAtomicAddUpdate), convert element types with
-//! [`ConvertElementType`](ryft_core::ConvertElementType), and branch with [`Condition`](ryft_core::Condition). Inside a
-//! kernel call, writing a complete tile to a mapped output window publishes only its intersection with the full
-//! output shape.
+//! [`Select`](ryft_core::Select), contract arrays with [`Dot`](ryft_core::Dot) and [`ScaledDot`](ryft_core::ScaledDot),
+//! accumulate atomically with [`ReferenceAtomicAddUpdate`](ryft_core::ReferenceAtomicAddUpdate), convert element types
+//! with [`ConvertElementType`](ryft_core::ConvertElementType), and branch with [`Condition`](ryft_core::Condition).
+//! Inside a kernel call, writing a complete tile to a mapped output window publishes only its intersection with the
+//! full output shape.
 //!
 //! The macro generates checked shape expressions directly. It preserves the spelling of unsuffixed scalar literals
 //! until staging determines their element data type.
@@ -61,20 +65,23 @@ use std::sync::Arc;
 use ryft_core::macros::{check_builders, check_count};
 use ryft_core::{
     Add, AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, BroadcastOperation, Broadcastable, CompareOperation,
-    ComparisonDirection, ConstantOperation, Context, DIMENSION_DATA_TYPE, DataType, Dimension, DimensionAddOperation,
-    DimensionBounds, DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionMaxOperation,
-    DimensionMemberType, DimensionMinOperation, DimensionMulOperation, DimensionRemOperation, DimensionSubOperation,
-    DimensionToScalarOperation, DimensionType, DimensionValue, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, Mul,
-    NestedTracingContext, OneOperation, Operation, ParallelVaryOperation, Placeholder, Program, ProgramBuilder,
-    ProgramError, ProjectedValue, ReferenceAccessMode, ReferenceAddUpdateOperation, ReferenceReadOperation,
-    ReferenceTransform, ReferenceView, SaturatingSubOperation, SelectOperation, Sharding, ShardingDimension,
-    StagingContext, Tracer, Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection, WhileOperation,
-    ZeroOperation, infer_reference_view_type,
+    ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, Axis, BroadcastOperation, Broadcastable,
+    CompareOperation, ComparisonDirection, ConstantOperation, Context, DIMENSION_DATA_TYPE, DataType, Dimension,
+    DimensionAddOperation, DimensionBounds, DimensionDivOperation, DimensionError, DimensionFromScalarOperation,
+    DimensionMaxOperation, DimensionMemberType, DimensionMinOperation, DimensionMulOperation, DimensionRemOperation,
+    DimensionSubOperation, DimensionToScalarOperation, DimensionType, DimensionValue, EffectClass, IotaOperation,
+    MAX_DIMENSION_EXTENT, Mul, NamedAxes, NestedTracingContext, OneOperation, Operation, ParallelVaryOperation,
+    Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode,
+    ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation,
+    SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, Type, TypeError, Typed, Value,
+    ValueDomainDispatch, ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
 };
 
-use crate::authoring::control_flow::{bind_loop, range_bounds, unrolled_for_loop};
-use crate::authoring::pipelines::{tile_pipeline, tile_pipeline_loop, tile_pipeline_map};
+use crate::authoring::control_flow::{
+    bind_loop, carry_signature, grouped_loop, range_bounds, range_loop, step_index, validate_carries,
+};
+use crate::authoring::pipelines::{tile_pipeline, tile_pipeline_loop, tile_pipeline_map, tile_pipeline_phases};
+use crate::authoring::tiles::snake_tile_indices;
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
 use crate::contracts::{KernelContract, KernelContractError, KernelEnvironment, KernelNumerics};
 use crate::grids::{Grid, GridAxis, GridExecution};
@@ -91,9 +98,11 @@ use crate::validation::KernelParameterAccess;
 pub mod control_flow;
 pub mod pipelines;
 pub mod references;
+pub mod tiles;
 
-pub use pipelines::TileStream;
+pub use pipelines::{TileStep, TileStream};
 pub use references::{KernelRead, KernelWrite};
+pub use tiles::ImageWindows;
 
 /// Operation family over [`ArrayIrType`] that represents a [`KernelDefinition`] as a call operation and an attached
 /// body program with `Constant` literals. The default [`NoKernelExtension`] covers portable kernels. A backend can
@@ -1262,108 +1271,34 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         Ok(outputs.remove(0))
     }
 
-    /// Stages a bounded range loop with explicit carried values through a [`WhileOperation`], whose condition compares
-    /// the index with the end of the range through a [`CompareOperation`] and whose body increments the index through
-    /// an [`AddOperation`]. The body is traced exactly once even for an empty range. Its index is an ordinary signed
-    /// 64-bit scalar array, so callers use a [`DimensionFromScalarOperation`] when an indexing operation needs a
-    /// dimension value. A state slot that the body only forwards unchanged bypasses the loop and returns the original
-    /// tracer in the same position.
+    /// Stages a bounded range as a [`WhileOperation`] with explicit carried values. A [`CompareOperation`] tests the
+    /// index against the end of the range and an [`AddOperation`] increments it. The body receives the absolute index
+    /// as a scalar `I64` array. Use a [`DimensionFromScalarOperation`] when an indexing operation needs a dimension.
+    /// A state slot that the body only forwards unchanged bypasses the loop and returns the original tracer.
+    ///
+    /// With partial unrolling, each iteration runs a group of consecutive steps in order. A shorter final group runs
+    /// in a separate loop with one iteration. The unrolling budget counts the steps traced in one full group and the
+    /// final group, if present. An empty range always traces one step without running it.
     ///
     /// # Parameters
     ///
     ///   - `range`: Half-open iteration range whose bounds fit in `i64`.
-    ///   - `inputs`: Initial carried values threaded through each iteration.
-    ///   - `function`: Body closure receiving the scalar `i64` loop index and the carried values of the current step.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProgramError::Type`] when `range.start` or `range.end` exceeds `i64::MAX`, and the errors of tracing
-    /// or binding the [`WhileOperation`] otherwise.
-    fn for_loop<F>(
-        &self,
-        range: Range<usize>,
-        inputs: Vec<Self::Value>,
-        function: F,
-    ) -> Result<Vec<Self::Value>, ProgramError>
-    where
-        Self: StagingContext<Constant = ArrayIrValue<Array>>,
-        Self::Operation: From<ArrayIrOperation<Array>>,
-        F: FnOnce(
-            Tracer<NestedTracingContext<Self>>,
-            Vec<Tracer<NestedTracingContext<Self>>>,
-        ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
-    {
-        let (start, end) = range_bounds(&range)?;
-
-        let index = self.lift(ArrayIrValue::Array(Array::scalar(start)?))?;
-        let mut state = vec![index];
-        state.extend(inputs);
-        let types = state.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>();
-
-        let (_, condition) = NestedTracingContext::trace(
-            self.clone(),
-            |state: Vec<_>| {
-                let context = state[0].context();
-                let end = context.lift(ArrayIrValue::Array(Array::scalar(end)?))?;
-                let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
-                context.bind(ArrayIrOperation::from(compare), vec![], &[state[0].clone(), end])
-            },
-            types.clone(),
-        )?;
-
-        let (_, body) = NestedTracingContext::trace(
-            self.clone(),
-            |mut state: Vec<_>| {
-                let index = state.remove(0);
-                let values = function(index.clone(), state)?;
-
-                let context = index.context();
-                let one = context.lift(ArrayIrValue::Array(Array::scalar(1i64)?))?;
-                let mut next =
-                    context.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &[index.clone(), one])?;
-                check_count!("output", next, 1, ProgramError);
-                next.extend(values);
-                Ok(next)
-            },
-            types,
-        )?;
-
-        let operation = WhileOperation::new().with_iteration_bound(range.end.saturating_sub(range.start).max(1))?;
-        let mut outputs = bind_loop(self, operation, state, condition, body)?;
-
-        // `WhileOperation` returns the entire loop state, starting with the final index. Discard that internal index so
-        // `for_loop` returns only the caller's carried values.
-        outputs.remove(0);
-
-        Ok(outputs)
-    }
-
-    /// Stages a range in groups of up to `factor` consecutive steps. Each [`Self::for_loop`] iteration runs one full
-    /// group. A shorter final group runs in a separate loop with one iteration. The order of updates and the absolute
-    /// indices match [`Self::for_loop`]. An empty range still traces one step without running it.
-    ///
-    /// The kernel definition's unrolling budget counts the steps traced in one full group and the final group, if
-    /// present. A factor larger than the range length traces only the steps in that range.
-    ///
-    /// # Parameters
-    ///
-    ///   - `range`: Half-open iteration range whose bounds fit in `i64`.
-    ///   - `factor`: Positive maximum number of steps to trace in one loop body.
-    ///   - `inputs`: Initial carried values threaded through every step.
-    ///   - `function`: Receives the scalar `I64` index and the current state. Return the next state with the same
-    ///     types and reference identities.
+    ///   - `unroll_factor`: `None` traces the body once without using the unrolling budget. `Some(n)` groups up to
+    ///     `n` steps per iteration, capped at the length of the range.
+    ///   - `inputs`: Initial carried values threaded through each step.
+    ///   - `function`: Receives the index and current state. Return the next state with the same types and reference
+    ///     identities.
     ///
     /// # Errors
     ///
     /// Returns a [`ProgramError`] for a zero factor, invalid range bounds, incompatible state, a missing or exhausted
-    /// unrolling budget or a failure to trace or bind either loop.
-    #[inline]
-    fn unrolled_for_loop<F>(
+    /// unrolling budget or a failure to trace or bind a loop.
+    fn for_loop<F>(
         &self,
         range: Range<usize>,
-        factor: usize,
+        unroll_factor: Option<usize>,
         inputs: Vec<Self::Value>,
-        function: F,
+        mut function: F,
     ) -> Result<Vec<Self::Value>, ProgramError>
     where
         Self: StagingContext<Constant = ArrayIrValue<Array>>,
@@ -1373,7 +1308,31 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             Vec<Tracer<NestedTracingContext<Self>>>,
         ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
     {
-        unrolled_for_loop(self, range, factor, inputs, function)
+        let Some(factor) = unroll_factor else {
+            return range_loop(self, range, inputs, function);
+        };
+
+        if factor == 0 {
+            return Err(TypeError::invalid("kernel loop unroll factor must be positive").into());
+        }
+
+        range_bounds(&range)?;
+
+        for input in &inputs {
+            validate_kernel_tracer(self, input)?;
+        }
+
+        grouped_loop(self, range.len(), factor, inputs, |base, length, mut state| {
+            let nested = base.context();
+            let signature = carry_signature(nested, &state)?;
+            for offset in 0..length {
+                let index = step_index(&base, range.start + offset)?;
+                state = function(index, state)?;
+                validate_carries(nested, &state, &signature, "kernel unrolled loop")?;
+            }
+
+            Ok(state)
+        })
     }
 
     /// Stages a [`WhileOperation`] with a runtime predicate and a static upper bound. The predicate and body are each
@@ -1538,20 +1497,204 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         self.tile_pipeline_group([TileStream::rows(source)], maximum_tiles, stages, |i, [value]| consume(i, value))
     }
 
-    /// Stages one copy per [stream](TileStream) at each step. Each of the `stages` slots owns a separate scratch
-    /// buffer for every stream. The consumer receives all tiles in source order after their copies finish. The
-    /// slot becomes available for reuse only when the consumer returns.
+    /// Maps a linear work index to a pair of `U32` tile indices in a rectangular grid of the given `shape`.
+    ///
+    /// The traversal splits `minor_axis` into strips of up to `strip_width` tiles. Within each strip, the minor
+    /// coordinate varies fastest. The other coordinate reverses direction from one strip to the next, keeping
+    /// consecutive tiles close at strip boundaries. For example, `shape = [5, 3]`, `minor_axis = 0` and
+    /// `strip_width = 2` visit each tile at the following linear index:
+    ///
+    /// ```text
+    ///   0   2   4
+    ///   1   3   5
+    ///  10   8   6
+    ///  11   9   7
+    ///  12  13  14
+    /// ```
+    ///
+    /// Pass a grid coordinate whose bounds fit the traversal or a scalar `U32` array whose value is less than
+    /// `shape[0] * shape[1]`. The result is always in array axis order. Use it as the block indices of a
+    /// [tile load](Self::tile_load).
+    ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceWrite, Reshape};
+    /// # use ryft_kernels::{BoundaryPolicy, KernelCallOperation, KernelContextExtension, KernelDefinition};
+    ///
+    /// // The grid has one program per element of the output vector, so 15 programs with indices 0 through 14. Each
+    /// // one writes a tile of one element.
+    /// let matrix = ArrayType::new_static(DataType::U32, [5, 3]);
+    /// let visited = ArrayType::new_static(DataType::U32, [15]);
+    /// let call = KernelCallOperation::from_tiled_output(&[matrix], visited, 1, vec![1], BoundaryPolicy::InBounds)
+    ///     .unwrap();
+    ///
+    /// let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
+    ///     let context = references[0].context();
+    ///
+    ///     // The only grid coordinate is the linear index of this program. Its bounds prove that it is less than 15,
+    ///     // so the mapping needs no check at execution. Strips are two rows tall because axis 0 is the minor axis.
+    ///     let indices = context.snake_tile_indices(&coordinates[0], [5, 3], 0, 2)?;
+    ///
+    ///     // The result is `[row, column]`, in the order of the matrix axes, whichever axis is the minor one. Here it
+    ///     // selects a tile of one element, and the program stores that element at its own position in the output.
+    ///     let tile = context.tile_load(&references[0], [1, 1], &indices, None::<u32>)?;
+    ///     references[1].write(&tile.reshape([1])?)
+    /// })
+    /// .unwrap();
+    ///
+    /// // Number the elements in row-major order to see where each program landed.
+    /// //
+    /// //    1   2   3        programs 0 to 5 run down and up the first two rows, left to right
+    /// //    4   5   6
+    /// //    7   8   9        programs 6 to 11 return through the next two rows, right to left
+    /// //   10  11  12
+    /// //   13  14  15        programs 12 to 14 finish the last, partial strip
+    /// let matrix = Array::matrix(5, 3, (1..=15u32).collect()).unwrap();
+    /// let visited = Array::vector(vec![1u32, 4, 2, 5, 3, 6, 9, 12, 8, 11, 7, 10, 13, 14, 15]).unwrap();
+    /// assert_eq!(definition.interpret(vec![matrix], 15).unwrap(), vec![visited]);
+    /// ```
     ///
     /// # Errors
     ///
-    /// Rejects empty groups, unequal tile counts, partial chunks and errors from [`Self::tile_pipeline`].
+    /// Returns a [`ProgramError`] for an invalid axis, a zero extent or width, a grid size exceeding `u32::MAX`,
+    /// an incompatible index type, or a failure to stage the indexing arithmetic.
+    #[inline]
+    fn snake_tile_indices<Extension: KernelExtension>(
+        &self,
+        index: &Tracer<Self>,
+        shape: [usize; 2],
+        minor_axis: impl Into<Axis>,
+        strip_width: usize,
+    ) -> Result<[Tracer<Self>; 2], ProgramError>
+    where
+        Self: NamedAxes + StagingContext<Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
+    {
+        snake_tile_indices(index, shape, minor_axis, strip_width)
+    }
+
+    /// Views `source`, a reference of shape `[batch, spatial..., channels]`, as [overlapping windows](ImageWindows)
+    /// with unit strides. Each pair in `padding` gives the number of zeros before and after the corresponding spatial
+    /// axis. An axis of length `s` with padding `(lo, hi)` and window size `k` contributes `s + lo + hi - k + 1`
+    /// positions per image.
+    ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceWrite, Reshape};
+    /// # use ryft_kernels::{BoundaryPolicy, KernelCallOperation, KernelContextExtension, KernelDefinition};
+    ///
+    /// // One image of two rows, three columns and two channels. A window of two by two pixels and one column of
+    /// // padding on the right give `2 - 2 + 1 = 1` position down and `3 + 1 - 2 + 1 = 3` positions across, so three
+    /// // windows. The grid has one program per window, and each writes one row of two channels.
+    /// let image = ArrayType::new_static(DataType::U32, [1, 2, 3, 2]);
+    /// let corners = ArrayType::new_static(DataType::U32, [3, 2]);
+    /// let call = KernelCallOperation::from_tiled_output(&[image], corners, 1, vec![1, 2], BoundaryPolicy::InBounds)
+    ///     .unwrap();
+    ///
+    /// let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
+    ///     let context = references[0].context();
+    ///
+    ///     // The view copies nothing. It only records the window size and the padding of each spatial axis.
+    ///     let windows = context.image_windows(&references[0], [2, 2], [(0, 0), (0, 1)])?;
+    ///
+    ///     // Read both channels of the bottom right pixel of this program's window. The first grid coordinate is the
+    ///     // window, the offsets select the pixel within it, and the last two arguments select channels 0 and 1.
+    ///     let one = context.scalar::<u32>(1)?;
+    ///     let zero = context.scalar::<u32>(0)?;
+    ///     let pixel = windows.load(&coordinates[0], [&one, &one], &zero, 2)?;
+    ///     references[1].write(&pixel.reshape([1, 2])?)
+    /// })
+    /// .unwrap();
+    ///
+    /// // Each pixel holds its two channels. The dots are the padding column, which reads as zeros.
+    /// //
+    /// //    1,2    3,4    5,6    ·          window 0 covers columns 0 and 1
+    /// //    7,8    9,10   11,12  ·          window 1 covers columns 1 and 2
+    /// //                                    window 2 covers column 2 and the padding
+    /// let image = Array::vector((1..=12u32).collect()).unwrap().reshape([1, 2, 3, 2]).unwrap();
+    /// let corners = Array::matrix(3, 2, vec![9u32, 10, 11, 12, 0, 0]).unwrap();
+    /// assert_eq!(definition.interpret(vec![image], 3).unwrap(), vec![corners]);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Requires a static source with one to three spatial axes and a byte-sized or wider element type that represents
+    /// zero. Rejects an empty or oversized window and dimensions that cannot represent the padded coordinates, row
+    /// count or first masked position.
+    #[inline]
+    fn image_windows<'o, Extension: KernelExtension, const N: usize>(
+        &self,
+        source: &'o Tracer<Self>,
+        window: [usize; N],
+        padding: [(usize, usize); N],
+    ) -> Result<ImageWindows<'o, Self, N>, ProgramError>
+    where
+        Self: NamedAxes + StagingContext<Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
+    {
+        ImageWindows::new(source, window, padding)
+    }
+
+    /// Prefetches one tile per [stream](TileStream) at each step. Each of the `stages` slots owns a scratch buffer per
+    /// asynchronous copy or an array for a [dynamic block](TileStream::dynamic_blocks). The consumer receives all tiles
+    /// in source order after their copies finish. A stream can [index tiles at runtime](TileStream::indexed) and
+    /// [delay reuse](TileStream::with_release_delay) of its own buffer after the consumer returns.
+    ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceView, ReferenceWrite};
+    /// # use ryft_kernels::{
+    /// #     Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+    /// #     KernelParameterAccess, KernelReferenceTarget, TileStream,
+    /// # };
+    ///
+    /// let rows = ArrayType::new_static(DataType::I32, [3, 2]);
+    /// let weights = ArrayType::new_static(DataType::I32, [6]);
+    /// let call = KernelCallOperation::new(
+    ///     Grid::empty(),
+    ///     vec![
+    ///         KernelParameter::whole_array(rows.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+    ///         KernelParameter::whole_array(weights, KernelParameterAccess::ReadOnly).unwrap(),
+    ///         KernelParameter::whole_array(rows, KernelParameterAccess::WriteOnly).unwrap(),
+    ///     ],
+    /// )
+    /// .unwrap();
+    ///
+    /// let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+    ///     // Both streams yield three tiles of shape `[2]`. The first drops the leading axis of the matrix and the
+    ///     // second splits the vector into pairs.
+    ///     let rows = TileStream::rows(&references[0]);
+    ///     let weights = TileStream::chunks(&references[1], 0, 2);
+    ///     let output = ReferenceView::new(references[2].clone())?;
+    ///
+    ///     // Two stages give each stream two scratch buffers. Each slot holds one tile of every stream, so the copies
+    ///     // of step `i + 1` are in flight while the consumer of step `i` runs. A slot is refilled only after its
+    ///     // consumer returns.
+    ///     //
+    ///     //   slot 0    copy r0 w0 ── wait ── consume 0 ── copy r2 w2 ──────────────── wait ── consume 2
+    ///     //   slot 1    copy r1 w1 ────────────────────── wait ── consume 1
+    ///     //
+    ///     // The bound of three tiles must cover the three steps.
+    ///     references[0].context().tile_pipeline_group([rows, weights], 3, 2, |index, [row, weight]| {
+    ///         // The tiles arrive in the order of the streams, after both copies of this step have finished.
+    ///         // They are immutable snapshots, so they stay valid when the slot is refilled.
+    ///         output.clone().index(0, index)?.write(&(row * weight))
+    ///     })
+    /// })
+    /// .unwrap();
+    ///
+    /// let rows = Array::matrix(3, 2, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+    /// let weights = Array::vector(vec![1i32, 2, 2, 3, 3, 4]).unwrap();
+    /// let expected = Array::matrix(3, 2, vec![1i32, 4, 6, 12, 15, 24]).unwrap();
+    /// assert_eq!(definition.interpret(vec![rows, weights], 1).unwrap(), vec![expected]);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty groups, unequal tile counts, partial chunks, out-of-bounds blocks, invalid index types and release
+    /// delays of `stages` or more. Propagates errors from [`Self::tile_pipeline`].
     #[inline]
     fn tile_pipeline_group<const N: usize>(
         &self,
         sources: [TileStream<'_, Self::Value>; N],
         maximum_tiles: usize,
         stages: usize,
-        consume: impl FnMut(usize, [Self::Value; N]) -> Result<(), ProgramError>,
+        mut consume: impl FnMut(usize, [Self::Value; N]) -> Result<(), ProgramError>,
     ) -> Result<(), ProgramError>
     where
         Self: StagingContext,
@@ -1560,7 +1703,94 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             + From<WaitOperation>
             + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
     {
-        tile_pipeline(self, sources, maximum_tiles, stages, consume)
+        tile_pipeline(self, &[sources], maximum_tiles, stages, |_, index, step| consume(index, step.wait_all()?))
+    }
+
+    /// Runs one or more phases with a shared ring of `stages` slots. Each phase supplies one [stream](TileStream)
+    /// per input. The callback receives the phase number, the step within that phase and the current [tiles](TileStep).
+    /// Wait for each input before releasing it. Release can start a prefetch for the next phase while the current phase
+    /// is still computing. Only the last phase drains the ring.
+    ///
+    /// For example, with two stages and two steps per phase, releasing the first input of phase A at step zero starts
+    /// copying the first input of phase B. The next wait for slot zero belongs to phase B.
+    ///
+    /// ```text
+    /// slot 0    copy A0 ── wait A0 ── release ── copy B0 ── wait B0 ── release
+    /// slot 1    copy A1 ───────────────── wait A1 ── release ── copy B1 ── wait B1 ── release
+    /// ```
+    ///
+    /// ```rust
+    /// # use ryft_core::{Array, ArrayType, DataType, ReferenceView, ReferenceWrite};
+    /// # use ryft_kernels::{
+    /// #     Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
+    /// #     KernelParameterAccess, KernelReferenceTarget, TileStream,
+    /// # };
+    ///
+    /// let vector = ArrayType::new_static(DataType::I32, [4]);
+    /// let call = KernelCallOperation::new(
+    ///     Grid::empty(),
+    ///     vec![
+    ///         KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+    ///         KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap(),
+    ///     ],
+    /// )
+    /// .unwrap();
+    ///
+    /// let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+    ///     // Phase A reads the first two elements and phase B the last two. Both yield scalar tiles from the same
+    ///     // kind of storage, so they can share the two slots.
+    ///     let source = &references[0];
+    ///     let first = source.slice_ranges(&[Some(0..2)])?;
+    ///     let second = source.slice_ranges(&[Some(2..4)])?;
+    ///     let phases = [[TileStream::rows(&first)], [TileStream::rows(&second)]];
+    ///     let output = ReferenceView::new(references[1].clone())?;
+    ///
+    ///     // The bound of four tiles covers the steps of both phases together.
+    ///     source.context().tile_pipeline_phases(&phases, 4, 2, |phase, index, step| {
+    ///         // The copy of this tile started before the callback. Waiting returns an immutable snapshot.
+    ///         let tile = step.wait(0)?;
+    ///
+    ///         // Releasing hands the slot to the step two positions ahead and starts its copy at once.
+    ///         //
+    ///         //   (A, 0)    slot 0 starts copying B0, while phase A still has a step left
+    ///         //   (A, 1)    slot 1 starts copying B1
+    ///         //   (B, 0)    nothing is left to copy
+    ///         //   (B, 1)    nothing is left to copy, and the pipeline drains
+    ///         //
+    ///         // Without phases, a second pipeline could issue its first copy only after the first had drained.
+    ///         step.release(0)?;
+    ///
+    ///         // The snapshot outlives the release. Work placed here overlaps the copy that the release started.
+    ///         output.clone().index(0, 2 * phase + index)?.write(&tile)
+    ///     })
+    /// })
+    /// .unwrap();
+    ///
+    /// let input = Array::vector(vec![2i32, 3, 5, 7]).unwrap();
+    /// assert_eq!(definition.interpret(vec![input.clone()], 1).unwrap(), vec![input]);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Requires at least one phase and at most `maximum_tiles` steps in total. For each input, all phases must have the
+    /// same tile type and use the same storage (scratch or array). Each step must wait for and release each input once.
+    /// Manual releases cannot use [delays](TileStream::with_release_delay). Propagates errors from [group
+    /// validation](Self::tile_pipeline_group) and the callback.
+    fn tile_pipeline_phases<const N: usize>(
+        &self,
+        phases: &[[TileStream<'_, Self::Value>; N]],
+        maximum_tiles: usize,
+        stages: usize,
+        consume: impl FnMut(usize, usize, &mut TileStep<'_, Self::Value>) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError>
+    where
+        Self: StagingContext,
+        Self::Operation: From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+    {
+        tile_pipeline_phases(self, phases, maximum_tiles, stages, consume)
     }
 
     /// Stages a bounded [`WhileOperation`] over fixed windows of tiles. The body is traced once for a full window and
@@ -1614,10 +1844,11 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         )
     }
 
-    /// Produces one immutable array per group of input tiles and consumes the results in order. Up to `results`
-    /// arrays can be outstanding. The input slot is free after `produce` returns, independently of the result's
-    /// lifetime. For example, the next matrix product can start before the preceding product is added to a sum.
-    /// A compiler may use the data dependency between producer and consumer to synchronize asynchronous work.
+    /// Produces one immutable array per group of input tiles and consumes the results in order. Up to `results` arrays
+    /// can be outstanding. Each input's [release delay](TileStream::with_release_delay) counts calls to `produce`,
+    /// independently of the result's lifetime. For example, the next matrix product can start before the preceding
+    /// product is added to a sum. A compiler may use the data dependency between producer and consumer to synchronize
+    /// asynchronous work.
     ///
     /// # Errors
     ///
@@ -1648,7 +1879,8 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
     ///
     /// # Errors
     ///
-    /// Rejects [`TileStream::chunks`] and propagates group validation, window and loop state errors.
+    /// Rejects any selection other than [`TileStream::rows`]. Propagates group validation, window and loop state
+    /// errors.
     #[inline]
     fn tile_pipeline_group_loop<F, const N: usize>(
         &self,
@@ -1803,37 +2035,53 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         Self: Context<Constant = ArrayIrValue<Array>>,
         Self::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
     {
-        let block_shape = block_shape.into();
-        let StaticReference { root, transforms, bindings, dimensions, .. } =
-            StaticReference::new(destination, ReferenceAccessMode::Write)?;
+        let operation = TileStoreOperation::new(block_shape.into(), BoundaryPolicy::Masked)?;
+        bind_tile_store(self, destination, operation, indices, value)
+    }
 
-        if indices.len() != block_shape.len() || indices.len() != dimensions.len() {
-            return Err(
-                TypeError::invalid("kernel tile indices and block shape must match the destination rank").into()
-            );
-        }
+    /// Atomically adds each valid element of `value` to one initialized tile of `destination`. The shape, indices and
+    /// clipping follow [`Self::tile_store`]. Parallel grid points may update overlapping tiles if all accesses to the
+    /// parameter are atomic additions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::tile_store`] and, additionally, rejects non-numeric elements and pending
+    /// reductions other than sums.
+    fn tile_atomic_accumulate(
+        &self,
+        destination: &impl KernelReferenceTarget<Self::Value>,
+        block_shape: impl Into<Vec<usize>>,
+        indices: &[Self::Value],
+        value: &Self::Value,
+    ) -> Result<(), ProgramError>
+    where
+        Self: Context<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
+    {
+        let operation = TileStoreOperation::new(block_shape.into(), BoundaryPolicy::Masked)?.with_atomic_add();
+        bind_tile_store(self, destination, operation, indices, value)
+    }
 
-        let operation =
-            TileStoreOperation::new(block_shape.clone(), BoundaryPolicy::Masked)?.with_transforms(transforms);
-        let validated = validate_tile_indices(&dimensions, &block_shape, indices)?;
-
-        validate_tile_access(&operation, root, indices.len(), value.r#type().into_owned(), &bindings)?;
-
-        let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
-        inputs.push(root.clone());
-        for ((index, &block), plan) in indices.iter().zip(&block_shape).zip(validated) {
-            inputs.push(plan.stage_start(self, index, block)?);
-        }
-        inputs.push(value.clone());
-        inputs.extend(bindings);
-
-        let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-        let operation = operation.with_input_types(&input_types)?;
-
-        let outputs = self.bind(operation, vec![], &inputs)?;
-        check_count!("output", outputs, 0, ProgramError);
-
-        Ok(())
+    /// Adds the valid elements of `value` to a tile of an initialized `F32` parameter. The shape, indices and clipping
+    /// follow [`Self::tile_store`]. Only reductions may access this parameter during the kernel. See
+    /// [`TileStoreOperation`] for the rounding and ordering guarantees.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::tile_atomic_accumulate`] and, additionally, rejects non-`F32` destinations.
+    fn tile_reduce_sum(
+        &self,
+        destination: &impl KernelReferenceTarget<Self::Value>,
+        block_shape: impl Into<Vec<usize>>,
+        indices: &[Self::Value],
+        value: &Self::Value,
+    ) -> Result<(), ProgramError>
+    where
+        Self: Context<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
+    {
+        let operation = TileStoreOperation::new(block_shape.into(), BoundaryPolicy::Masked)?.with_reduce_sum();
+        bind_tile_store(self, destination, operation, indices, value)
     }
 
     /// Stages an [`AsyncCopyOperation`] that starts copying `source` into `destination` and returns its completion
@@ -2766,6 +3014,46 @@ fn validate_tile_access<V: Typed<Type = ArrayIrType>>(
     input_types.extend(bindings.iter().map(|binding| binding.r#type().into_owned()));
 
     operation.infer_output_types(&input_types, &[])?;
+    Ok(())
+}
+
+/// Stages the checked starts and destination bindings shared by replacement and atomic tile stores.
+fn bind_tile_store<C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>>>(
+    context: &C,
+    destination: &impl KernelReferenceTarget<C::Value>,
+    operation: TileStoreOperation,
+    indices: &[C::Value],
+    value: &C::Value,
+) -> Result<(), ProgramError>
+where
+    C::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
+{
+    let StaticReference { root, transforms, bindings, dimensions, .. } =
+        StaticReference::new(destination, operation.access_mode())?;
+
+    if indices.len() != operation.block_shape().len() || indices.len() != dimensions.len() {
+        return Err(TypeError::invalid("kernel tile indices and block shape must match the destination rank").into());
+    }
+
+    let operation = operation.with_transforms(transforms);
+    let validated = validate_tile_indices(&dimensions, operation.block_shape(), indices)?;
+
+    validate_tile_access(&operation, root, indices.len(), value.r#type().into_owned(), &bindings)?;
+
+    let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
+    inputs.push(root.clone());
+    for ((index, &block), plan) in indices.iter().zip(operation.block_shape()).zip(validated) {
+        inputs.push(plan.stage_start(context, index, block)?);
+    }
+    inputs.push(value.clone());
+    inputs.extend(bindings);
+
+    let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+    let operation = operation.with_input_types(&input_types)?;
+
+    let outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 0, ProgramError);
+
     Ok(())
 }
 
@@ -4875,7 +5163,7 @@ mod tests {
                 let token = context.async_copy(&sliced, &scratch_buffer)?;
                 context.wait(&token)?;
                 sliced.write(&loaded)?;
-                context.for_loop(0..1, vec![loaded], |_, values| Ok(values))
+                context.for_loop(0..1, None, vec![loaded], |_, values| Ok(values))
             },
             vec![
                 ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [3, 2]))),
@@ -5561,7 +5849,7 @@ mod tests {
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context().clone();
-                context.for_loop(1..4, inputs, |index, inputs| {
+                context.for_loop(1..4, None, inputs, |index, inputs| {
                     calls.set(calls.get() + 1);
                     index.context().bind(
                         ArrayIrOperation::from(AddOperation::new()),
@@ -5610,7 +5898,7 @@ mod tests {
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context().clone();
-                context.for_loop(0..0, inputs, |_, inputs| {
+                context.for_loop(0..0, None, inputs, |_, inputs| {
                     calls.set(calls.get() + 1);
                     Ok(inputs)
                 })
@@ -5653,24 +5941,24 @@ mod tests {
         let Some(overflow) = (i64::MAX as usize).checked_add(1) else { return };
         let context = TestContext::new();
         assert_eq!(
-            context.for_loop(overflow..overflow, vec![], |_, values| Ok(values)).unwrap_err(),
+            context.for_loop(overflow..overflow, None, vec![], |_, values| Ok(values)).unwrap_err(),
             ProgramError::Type(TypeError::invalid("kernel range start exceeds the signed 64-bit index domain")),
         );
         assert_eq!(
-            context.for_loop(0..overflow, vec![], |_, values| Ok(values)).unwrap_err(),
+            context.for_loop(0..overflow, None, vec![], |_, values| Ok(values)).unwrap_err(),
             ProgramError::Type(TypeError::invalid("kernel range end exceeds the signed 64-bit index domain")),
         );
         assert!(context.builder().borrow().instructions().is_empty());
     }
 
     #[test]
-    fn test_kernel_context_extension_unrolled_for_loop() {
+    fn test_kernel_context_extension_for_loop_unrolled() {
         let mut calls = 0;
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context().clone();
                 with_kernel_unroll_budget(|| {
-                    context.unrolled_for_loop(3..8, 2, inputs, |index, state| {
+                    context.for_loop(3..8, Some(2), inputs, |index, state| {
                         calls += 1;
                         index.context().bind(
                             ArrayIrOperation::Array(ArrayOperation::Sub(SubOperation::new())),
@@ -5740,6 +6028,111 @@ mod tests {
                 in (%6)"
             },
         );
+    }
+
+    #[test]
+    fn test_kernel_context_extension_for_loop_unrolled_short_ranges() {
+        // Charge the actual number of traced steps, including the one checked step for a zero-trip loop.
+        for (range, factor, traced, result) in [(3..3, 2, 1, 8i64), (3..5, usize::MAX, 2, 4), (0..5, 1, 1, 4)] {
+            let mut calls = 0;
+            let (_, program) = TestContext::trace(
+                |inputs: Vec<_>| {
+                    let context = inputs[0].context().clone();
+                    with_kernel_unroll_budget(|| {
+                        charge_unrolled_iterations(1024 - traced)?;
+                        context.for_loop(range, Some(factor), inputs, |index, _| {
+                            calls += 1;
+                            Ok(vec![index])
+                        })
+                    })
+                },
+                vec![ArrayIrType::Array(ArrayType::scalar(DataType::I64))],
+            )
+            .unwrap();
+
+            assert_eq!(calls, traced);
+            assert_eq!(
+                program.interpret(vec![TestValue::Array(Array::scalar(8i64).unwrap())]),
+                Ok(vec![TestValue::Array(Array::scalar(result).unwrap())]),
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_context_extension_for_loop_unrolled_limits() {
+        let context = TestContext::new();
+        let unreachable = |_, _| panic!("the loop body must not run before validation");
+
+        // An explicit factor of one still consumes the definition's unrolling budget.
+        assert_eq!(
+            context.for_loop(0..1, Some(1), vec![], unreachable),
+            Err(ProgramError::Type(TypeError::invalid("unrolling requires a kernel definition"))),
+        );
+
+        with_kernel_unroll_budget(|| {
+            assert_eq!(
+                context.for_loop(0..0, Some(0), vec![], unreachable),
+                Err(ProgramError::Type(TypeError::invalid("kernel loop unroll factor must be positive"))),
+            );
+
+            if let Some(overflow) = (i64::MAX as usize).checked_add(1) {
+                assert_eq!(
+                    context.for_loop(0..overflow, Some(2), vec![], unreachable),
+                    Err(ProgramError::Type(TypeError::invalid(
+                        "kernel range end exceeds the signed 64-bit index domain",
+                    ))),
+                );
+            }
+
+            // Reserving a full body and its tail needs 1,025 slots. Failure must leave the entire budget available.
+            assert_eq!(
+                context.for_loop(0..1025, Some(1024), vec![], unreachable),
+                Err(ProgramError::Type(TypeError::invalid(
+                    "kernel definition exceeds the limit of `1024` unrolled iterations",
+                ))),
+            );
+            charge_unrolled_iterations(1024).unwrap();
+        });
+        assert!(context.builder().borrow().instructions().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_context_extension_for_loop_unrolled_carries() {
+        let context = TestContext::new();
+        let reference = ReferenceType::new(ArrayType::scalar(DataType::I64));
+        let left = context.input(reference.clone().into());
+        let right = context.input(reference.into());
+        let initial = context.input(ArrayType::scalar(DataType::I32).into());
+
+        with_kernel_unroll_budget(|| {
+            let mut calls = 0;
+            let result = context.for_loop(0..2, Some(2), vec![left, right], |_, mut state| {
+                calls += 1;
+                state.swap(0, 1);
+                Ok(state)
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(
+                result,
+                Err(ProgramError::Type(TypeError::invalid("kernel unrolled loop carry changed reference identity"))),
+            );
+            assert_eq!(
+                context.for_loop(0..2, Some(2), vec![initial.clone()], |index, _| Ok(vec![index])),
+                Err(ProgramError::Type(TypeError::invalid("kernel unrolled loop carry changed type"))),
+            );
+
+            // An empty range still checks one step, even with the largest possible factor.
+            assert_eq!(
+                context.for_loop(3..3, Some(usize::MAX), vec![initial.clone()], |_, _| Ok(vec![])),
+                Err(ProgramError::InvalidOutputCount { expected: 1, actual: 0 }),
+            );
+            let foreign = NestedTracingContext::new(context.clone()).input(ArrayType::scalar(DataType::I32).into());
+            assert_eq!(
+                context.for_loop(0..2, Some(2), vec![initial], |_, _| Ok(vec![foreign.clone()])),
+                Err(ProgramError::MismatchedProgramBuilders),
+            );
+        });
+        assert!(context.builder().borrow().instructions().is_empty());
     }
 
     #[test]
@@ -6259,7 +6652,7 @@ mod tests {
             |inputs: Vec<_>| {
                 let context = inputs[0].context().clone();
                 let initial = context.full::<i32>([2], 0)?;
-                let outputs = context.for_loop(1..2, vec![inputs[0].clone(), initial], |index, values| {
+                let outputs = context.for_loop(1..2, None, vec![inputs[0].clone(), initial], |index, values| {
                     let context = index.context().clone();
                     Ok(vec![values[0].clone(), context.tile_load(&values[0], [2], &[index], Some(-1i32))?])
                 })?;
@@ -6861,6 +7254,22 @@ mod tests {
             )))),
         );
         assert!(context.builder().borrow().instructions().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_context_extension_tile_atomic_accumulate() {
+        let context = TestEagerContext::new();
+        let target = ArrayReference::new(Array::vector(vec![2i32, 3, 4, 5, 6]).unwrap());
+        let reference = TestValue::Reference(target.clone());
+        let view = reference.slice_ranges(&[Some(1..4)]).unwrap();
+        let value = TestValue::Array(Array::vector(vec![10i32, 20]).unwrap());
+        let index = TestValue::Array(Array::scalar(1u32).unwrap());
+        let beyond = TestValue::Array(Array::scalar(u32::MAX).unwrap());
+
+        // Only the first element of the second tile lies in the slice. A tile beyond the slice contributes nothing.
+        context.tile_atomic_accumulate(&view, [2], &[index], &value).unwrap();
+        context.tile_atomic_accumulate(&view, [2], &[beyond], &value).unwrap();
+        assert_eq!(target.read(), Ok(Array::vector(vec![2i32, 3, 4, 15, 6]).unwrap()));
     }
 
     #[test]

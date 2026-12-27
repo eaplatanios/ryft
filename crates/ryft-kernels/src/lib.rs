@@ -104,7 +104,10 @@
 //! `chunk_elements` to one or more peer inputs or to a single gather to request [bounded staging](PeerStaging) during
 //! execution. The program reads the copies only when all of its staged windows are ready. An `#[output(peer, ...)]`
 //! reference writes a complete output for the other device in a pair. Neither body may read that output during the
-//! call.
+//! call. [`PeerKernel::verify_protocol`] checks that [signals](PeerSignal) and [waits](PeerStep::Wait) order
+//! conflicting [transfers](PeerTransfer) and make incoming outputs visible before each rank reads its results. Use
+//! [`PeerProtocol::interpret`] to evaluate the verified steps on the host. The body of a compiler-specific kernel can
+//! also pause at [exchange points](PeerKernel::exchange_points) while the protocol exchanges values.
 //!
 //! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
 //! inputs in binding order and a function for checking and packing the outputs. This allows a caller to choose how to
@@ -172,11 +175,15 @@
 //! Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding value. Without `pad`,
 //! every index must select a complete tile, and an index that may not do so is checked at runtime. For a writable view,
 //! `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`] that clips the
-//! tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate on a subarray.
-//! Dynamic stores can update an initialized `inout` array but cannot establish output coverage. `output.store(value)`
-//! writes the window of the current program. Use `window_mask()` on a reference or view to identify its valid elements.
-//! The functions `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where` take explicit masks. Allocate
-//! local storage with `scratch` or `scratch_aligned`. To copy between views, write
+//! tile at the edge. Use `tiles.atomic_accumulate([index], value);` to add each valid element atomically. When the
+//! kernel only adds contributions to an `F32` parameter, use `tiles.reduce_sum([index], value);` or its alias
+//! `tiles.sum([index], value);` to allow the compiler to defer additions until kernel completion.
+//!
+//! To operate on a subarray, compose `slice`, `index` and `dynamic_index` before selecting tiles. Dynamic stores can
+//! update an initialized `inout` array but cannot establish output coverage. `output.store(value)` writes the window
+//! of the current program. Use `window_mask()` on a reference or view to identify its valid elements. The functions
+//! `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where` take explicit masks. Allocate local storage
+//! with `scratch` or `scratch_aligned`. To copy between views, write
 //! `let token = input.slice([0..2]).copy_to(buffer.slice([2..4]));` and call `token.wait();` in the same region before
 //! accessing the destination or modifying the source. The [initialization analysis](initialization) tracks the selected
 //! storage through aliases. A compiler can impose further restrictions on copies.
@@ -189,6 +196,13 @@
 //! `[B, M, K] × [B, K, N]` to `[B, M, N]`. The optional `precision` argument selects a
 //! [`DotPrecision`](ryft_core::DotPrecision) independently of the output type, as in
 //! [`Dot::dot_with_configuration`](ryft_core::Dot::dot_with_configuration).
+//!
+//! For a portable block-scaled product, use `left.scaled_dot(right, left_scales, right_scales)`. The macro pairs
+//! each element tile with its scales in a [`BlockQuantizedValue`](ryft_core::BlockQuantizedValue) and calls
+//! [`ScaledDot::scaled_dot`](ryft_core::ScaledDot::scaled_dot). For `[M, K] × [K, N]`, scale tiles of shape
+//! `[M, L]` and `[R, N]` specify block sizes `K / L` and `K / R`. Both must be integers of at least two. By default,
+//! the product batches all leading axes and accumulates in `F32`. As with `dot`, use `scaled_dot::<T>` to specify
+//! the accumulation and output element type and `contracting` and `batch` to specify the axis pairs.
 //!
 //! `zeros`, `ones`, `full`, `iota`, reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and shape
 //! operations (e.g., `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array
@@ -549,8 +563,8 @@ pub mod transforms;
 pub mod validation;
 
 pub use authoring::{
-    KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill, KernelRead,
-    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStream,
+    ImageWindows, KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill,
+    KernelRead, KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStep, TileStream,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
@@ -589,7 +603,10 @@ pub use operations::{
     KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
-pub use peers::{PeerBinding, PeerKernel, PeerStaging};
+pub use peers::{
+    PeerAccess, PeerBinding, PeerKernel, PeerProtocol, PeerReduction, PeerSignal, PeerStaging, PeerStep, PeerTransfer,
+    PeerWindow,
+};
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};
 pub use readback::{KernelReadback, KernelReadbackBuffer, KernelReadbackBuffers};
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};

@@ -1,16 +1,17 @@
-//! Compiles verified Ryft kernels to NVIDIA PTX or AMD HSA code objects through typed Triton IR (TTIR).
+//! Compiles verified Ryft kernels to NVIDIA PTX, CUDA cubins, or AMD HSA code objects through typed Triton IR (TTIR).
 //!
 //! Pass a [`Compiler`], [`Target`], [`Options`] and [`KernelSchedule`](ryft_kernels::KernelSchedule) to
 //! [`VerifiedKernel::compile`](ryft_kernels::VerifiedKernel::compile). The compiler checks that it can implement the
 //! kernel's semantics, builds TTIR and invokes the linked native compiler without creating a GPU context.
 //!
-//! Triton admits static dense `F16`, `BF16`, `F32`, `I32` and `U32` arrays, masked windows, private `F32` scratch,
-//! reductions, bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts workgroup
-//! barriers for supported cross-thread accesses. `F16`, `BF16` and `F32` dot products accumulate in `F32`.
+//! Triton admits static dense `F16`, `BF16`, `F32`, `I32`, `I64`, and `U32` arrays, masked windows, private `F32`
+//! scratch, reductions, bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts
+//! workgroup barriers for supported cross-thread accesses. `F16`, `BF16` and `F32` dot products accumulate in `F32`.
 //! Unsupported effects fail before native compilation.
 //!
 //! The resulting [`CompiledKernel`] owns its [`Artifact`] and records the logical parameter types in launch order.
-//! Execution uses the corresponding platform runtime. To check compatibility at deployment without probing the native
+//! Execution uses the corresponding platform runtime. CUDA launches require every pointer to be aligned to 16 bytes
+//! so that Triton can vectorize loads and stores. To check compatibility at deployment without probing the native
 //! toolchain, pass the [configuration key](CompiledKernel::configuration_key) to [`Compiler::from_configuration`].
 
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,10 @@ pub fn lowering_sha256() -> String {
 /// by this number. After the first release, every incompatible change to the recorded configuration increments it.
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 
+/// Byte alignment that CUDA launch validation enforces for every pointer Triton can vectorize.
+/// The [lowering digest](lowering_sha256) includes this requirement in the compiler configuration.
+pub(crate) const CUDA_POINTER_ALIGNMENT: u64 = 16;
+
 /// Source revision that owns the native pipeline and its Triton patches.
 pub const XLA_VERSION: &str = ryft_xla_sys::XLA_COMMIT;
 
@@ -136,7 +141,9 @@ pub const TRITON_VERSION: &str = ryft_xla_sys::TRITON_COMMIT;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Target {
-    /// NVIDIA CUDA compute capability accepted by the pinned Triton lowering (i.e., `8.0`, `10.0` or `12.1`).
+    /// NVIDIA CUDA compute capability (i.e., `8.0`, `9.0`, `10.0`, `10.3`, `11.0`, `12.0` or `12.1`). Compute
+    /// capability `11.0` requires CUDA 13. The compiler selects architecture-specific instructions for eligible
+    /// matrix products.
     Cuda {
         /// Major compute capability.
         major: u32,
@@ -165,7 +172,9 @@ impl Target {
     /// Checks the source and compiler-qualified architecture set.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::Cuda { major, minor } if matches!((*major, *minor), (8, 0) | (10, 0) | (12, 1)) => Ok(()),
+            Self::Cuda { major: 8 | 9 | 11, minor: 0 }
+            | Self::Cuda { major: 10, minor: 0 | 3 }
+            | Self::Cuda { major: 12, minor: 0 | 1 } => Ok(()),
             Self::Cuda { major, minor } => {
                 Err(Error::Invalid { message: format!("unqualified CUDA compute capability `{major}.{minor}`") })
             }
@@ -317,13 +326,125 @@ impl Default for Options {
 /// Validated device image and launch ABI owned by the corresponding runtime adapter.
 #[derive(Clone, Debug)]
 pub enum Artifact {
-    /// NVIDIA PTX artifact.
+    /// NVIDIA PTX or a cubin assembled for the target architecture.
     #[cfg(feature = "cuda")]
     Cuda(ryft_cuda::CudaKernelArtifact),
 
     /// AMD HSA code object.
     #[cfg(feature = "rocm")]
     Rocm(ryft_rocm::RocmKernelArtifact),
+}
+
+/// Number of PTX instructions of each kind that decides how fast a CUDA kernel moves and multiplies tiles. A kernel
+/// that multiplies matrices on Blackwell is expected to report tensor memory products, asynchronous copies in its
+/// pipelined loops, and no scalar accesses of global memory for the tiles that it loads and stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InstructionCounts {
+    /// Matrix products that accumulate in tensor memory (`tcgen05.mma`).
+    tensor_memory_products: usize,
+
+    /// Matrix products of warp groups (`wgmma.mma_async`).
+    warp_group_products: usize,
+
+    /// Matrix products of single warps (`mma.sync`).
+    warp_products: usize,
+
+    /// Copies from global to shared memory that do not block the thread (`cp.async`).
+    asynchronous_copies: usize,
+
+    /// Loads of two or four elements from global memory.
+    vector_global_loads: usize,
+
+    /// Loads of one element from global memory.
+    scalar_global_loads: usize,
+
+    /// Stores of two or four elements to global memory.
+    vector_global_stores: usize,
+
+    /// Stores of one element to global memory.
+    scalar_global_stores: usize,
+}
+
+impl InstructionCounts {
+    /// Counts the instructions among the `tokens` of a PTX module.
+    #[cfg(any(feature = "cuda", test))]
+    pub(crate) fn of(tokens: &[&str]) -> Self {
+        let mut counts = Self::default();
+        for token in tokens {
+            let vector = token.split('.').any(|part| matches!(part, "v2" | "v4"));
+            let counter = if token.starts_with("tcgen05.mma") {
+                &mut counts.tensor_memory_products
+            } else if token.starts_with("wgmma.mma_async") {
+                &mut counts.warp_group_products
+            } else if token.starts_with("mma.sync") {
+                &mut counts.warp_products
+            } else if token.starts_with("cp.async.ca.") || token.starts_with("cp.async.cg.") {
+                &mut counts.asynchronous_copies
+            } else if token.starts_with("ld.global") && vector {
+                &mut counts.vector_global_loads
+            } else if token.starts_with("ld.global") {
+                &mut counts.scalar_global_loads
+            } else if token.starts_with("st.global") && vector {
+                &mut counts.vector_global_stores
+            } else if token.starts_with("st.global") {
+                &mut counts.scalar_global_stores
+            } else {
+                continue;
+            };
+
+            *counter += 1;
+        }
+
+        counts
+    }
+
+    /// Returns the number of matrix products that accumulate in tensor memory (`tcgen05.mma`).
+    #[inline]
+    pub fn tensor_memory_products(&self) -> usize {
+        self.tensor_memory_products
+    }
+
+    /// Returns the number of matrix products of warp groups (`wgmma.mma_async`).
+    #[inline]
+    pub fn warp_group_products(&self) -> usize {
+        self.warp_group_products
+    }
+
+    /// Returns the number of matrix products of single warps (`mma.sync`).
+    #[inline]
+    pub fn warp_products(&self) -> usize {
+        self.warp_products
+    }
+
+    /// Returns the number of copies from global to shared memory that do not block the thread (`cp.async`).
+    #[inline]
+    pub fn asynchronous_copies(&self) -> usize {
+        self.asynchronous_copies
+    }
+
+    /// Returns the number of loads of two or four elements from global memory.
+    #[inline]
+    pub fn vector_global_loads(&self) -> usize {
+        self.vector_global_loads
+    }
+
+    /// Returns the number of loads of one element from global memory.
+    #[inline]
+    pub fn scalar_global_loads(&self) -> usize {
+        self.scalar_global_loads
+    }
+
+    /// Returns the number of stores of two or four elements to global memory.
+    #[inline]
+    pub fn vector_global_stores(&self) -> usize {
+        self.vector_global_stores
+    }
+
+    /// Returns the number of stores of one element to global memory.
+    #[inline]
+    pub fn scalar_global_stores(&self) -> usize {
+        self.scalar_global_stores
+    }
 }
 
 /// Compiled Triton kernel with one global pointer per declared kernel parameter.
@@ -343,6 +464,9 @@ pub struct CompiledKernel {
 
     /// Bounded native diagnostics.
     diagnostics: String,
+
+    /// Instruction counts of a kernel compiled to PTX.
+    instructions: Option<InstructionCounts>,
 }
 
 impl CompiledKernel {
@@ -376,6 +500,13 @@ impl CompiledKernel {
     pub fn diagnostics(&self) -> &str {
         &self.diagnostics
     }
+
+    /// Returns the instruction counts of a CUDA kernel, and `None` for other targets. The counts tell whether Triton
+    /// selected tensor memory products, asynchronous copies and vector accesses for the kernel.
+    #[inline]
+    pub fn instruction_counts(&self) -> Option<InstructionCounts> {
+        self.instructions
+    }
 }
 
 #[cfg(test)]
@@ -384,12 +515,147 @@ pub(crate) mod tests {
 
     #[cfg(feature = "cuda")]
     use ryft_core::DataType;
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use ryft_core::{
+        AbsOperation, AndOperation, Array, ArrayIrOperation, ArrayOperation, CeilOperation, ClampOperation,
+        ConcatenateOperation, Context, CountLeadingZerosOperation, DivOperation, ExpM1Operation, FloorOperation,
+        Ln1pOperation, LogAddExpOperation, LogOperation, LogisticOperation, MaxOperation, MinOperation, NegOperation,
+        NotOperation, Operation, OrOperation, ReferenceRead, ReferenceWrite, RemOperation, RoundOperation,
+        RoundingMethod, SaturatingSubOperation, ShiftKind, ShiftOperation, SignOperation, SliceOperation,
+        SqrtOperation, SubOperation, Typed, XorOperation,
+    };
     #[cfg(feature = "cuda")]
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 
     use super::*;
+
+    /// Returns array operations that `target` supports, each with a kernel that applies it to whole arrays and with
+    /// inputs for that kernel. The inputs cover signed zeros, NaNs, infinities, subnormal numbers, rounding ties,
+    /// integer overflow, zero divisors, shift amounts outside the bit width and padded tiles.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub(crate) fn operation_cases(target: &Target) -> Vec<(ArrayOperation<Array>, KernelDefinition, Vec<Array>)> {
+        let (infinity, nan) = (f32::INFINITY, f32::NAN);
+        let float = Array::vector(vec![
+            -infinity, -8388609.0, -2.5, -1.5, -0.5, -1e-40, -0.0, 0.0, 1e-40, 0.49999997, 0.5, 2.5, 7.75, 8388609.0,
+            infinity, nan,
+        ])
+        .unwrap();
+        let divisor = Array::vector(vec![
+            2.0, 3.0, 1.0, -1.0, infinity, 1.0, 5.0, 0.0, 3e-41, 0.1, -0.5, nan, -2.5, 3.3, 1.0, 1.0,
+        ])
+        .unwrap();
+        let lower = Array::scalar(-1.0f32).unwrap();
+        let upper = Array::scalar(2.0f32).unwrap();
+        let distance = Array::vector(vec![
+            -infinity, -8388609.0, -2.0, 1.5, 0.5, 1e-40, 0.0, 90.0, 0.0, 0.5, -30.0, nan, 7.5, 1.0, infinity, 0.0,
+        ])
+        .unwrap();
+
+        let (low, high) = (i32::MIN, i32::MAX);
+        let signed = Array::vector(vec![low, low, low, high, high, -7, -7, 7, 7, 0, 0, -1, 1, 5, 40, 1 << 20]).unwrap();
+        let signed_right = Array::vector(vec![-1, 0, 1, -1, 0, 2, -2, -2, 3, 0, 5, 31, 32, 33, low, high]).unwrap();
+        let (low, high) = (i64::MIN, i64::MAX);
+        let wide = Array::vector(vec![low, low, low, high, high, -7, -7, 7, 7, 0, 0, -1, 1, 5, 40, 1 << 40]).unwrap();
+        let wide_right = Array::vector(vec![-1, 0, 1, -1, 0, 2, -2, -2, 3, 0, 5, 63, 64, 65, low, high]).unwrap();
+        let unsigned = Array::vector(vec![u32::MAX, u32::MAX, 0, 0, 7, 1 << 31, 5, 1 << 31]).unwrap();
+        let unsigned_right = Array::vector(vec![0u32, 1, 0, 1, 2, 31, u32::MAX, 32]).unwrap();
+
+        let rows = Array::matrix(3, 5, (0..15).collect::<Vec<i32>>()).unwrap();
+        let row = Array::matrix(1, 5, vec![-1, -2, -3, -4, -5]).unwrap();
+        let wide_rows = Array::matrix(3, 5, (0..15).map(|value| value << 33).collect::<Vec<i64>>()).unwrap();
+
+        let mut cases = vec![
+            (ArrayOperation::Min(MinOperation::new()), vec![&float, &divisor]),
+            (ArrayOperation::Max(MaxOperation::new()), vec![&float, &divisor]),
+            (ArrayOperation::Clamp(ClampOperation::new()), vec![&lower, &float, &upper]),
+            (ArrayOperation::Clamp(ClampOperation::new()), vec![&signed_right, &signed, &signed]),
+            (ArrayOperation::Clamp(ClampOperation::new()), vec![&wide_right, &wide, &wide]),
+            (ArrayOperation::Rem(RemOperation::new()), vec![&float, &divisor]),
+            (ArrayOperation::Logistic(LogisticOperation::new()), vec![&float]),
+            (ArrayOperation::Sqrt(SqrtOperation::new()), vec![&float]),
+            (ArrayOperation::Floor(FloorOperation::new()), vec![&float]),
+            (ArrayOperation::Ceil(CeilOperation::new()), vec![&float]),
+            (
+                ArrayOperation::Concatenate(ConcatenateOperation::<ArrayType>::new(0, 2).unwrap()),
+                vec![&rows, &row, &rows],
+            ),
+            (
+                ArrayOperation::Concatenate(ConcatenateOperation::<ArrayType>::new(0, 2).unwrap()),
+                vec![&wide_rows, &wide_rows],
+            ),
+            (ArrayOperation::Slice(SliceOperation::new(vec![1, 2], vec![3usize, 5])), vec![&rows]),
+            (
+                ArrayOperation::Slice(
+                    SliceOperation::new(vec![0, 1], vec![2usize, 5]).with_strides(vec![1, 3]).unwrap(),
+                ),
+                vec![&rows],
+            ),
+        ];
+
+        for method in [RoundingMethod::ToNearestEven, RoundingMethod::AwayFromZero] {
+            let round = RoundOperation::new().with_rounding_method(method);
+            cases.push((ArrayOperation::Round(round), vec![&float]));
+        }
+
+        for value in [&float, &signed, &wide] {
+            cases.push((ArrayOperation::Neg(NegOperation::new()), vec![value]));
+            cases.push((ArrayOperation::Abs(AbsOperation::new()), vec![value]));
+        }
+
+        for value in [&float, &signed, &wide, &unsigned] {
+            cases.push((ArrayOperation::Sign(SignOperation::new()), vec![value]));
+        }
+
+        for (left, right) in [(&signed, &signed_right), (&wide, &wide_right), (&unsigned, &unsigned_right)] {
+            cases.push((ArrayOperation::Sub(SubOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::SaturatingSub(SaturatingSubOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Div(DivOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Rem(RemOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Not(NotOperation::new()), vec![left]));
+            cases.push((ArrayOperation::And(AndOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Or(OrOperation::new()), vec![left, right]));
+            cases.push((ArrayOperation::Xor(XorOperation::new()), vec![left, right]));
+            for kind in [ShiftKind::Left, ShiftKind::RightLogical, ShiftKind::RightArithmetic] {
+                cases.push((ArrayOperation::Shift(ShiftOperation::new(kind)), vec![left, right]));
+            }
+            cases.push((ArrayOperation::CountLeadingZeros(CountLeadingZerosOperation::new()), vec![left]));
+        }
+
+        if matches!(target, Target::Rocm { .. }) {
+            cases.push((ArrayOperation::ExpM1(ExpM1Operation::new()), vec![&float]));
+            cases.push((ArrayOperation::Log(LogOperation::new()), vec![&float]));
+            cases.push((ArrayOperation::Ln1p(Ln1pOperation::new()), vec![&float]));
+            cases.push((ArrayOperation::LogAddExp(LogAddExpOperation::new()), vec![&float, &distance]));
+        }
+
+        cases
+            .into_iter()
+            .map(|(operation, inputs)| {
+                let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+                let output_type = operation.infer_output_types(&input_types, &[]).unwrap().remove(0);
+                let parameters = input_types
+                    .into_iter()
+                    .map(|r#type| (r#type, KernelParameterAccess::ReadOnly))
+                    .chain([(output_type, KernelParameterAccess::WriteOnly)])
+                    .map(|(r#type, access)| KernelParameter::whole_array(r#type, access).unwrap())
+                    .collect();
+                let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+                let definition = KernelDefinition::trace(call, |(references, _)| {
+                    let (output, inputs) = references.split_last().unwrap();
+                    let inputs = inputs.iter().map(|input| input.read()).collect::<Result<Vec<_>, _>>()?;
+                    let operation = ArrayIrOperation::from(operation.clone());
+                    output.write(&inputs[0].context().bind(operation, vec![], &inputs)?.remove(0))
+                })
+                .unwrap();
+
+                (operation, definition, inputs.into_iter().cloned().collect())
+            })
+            .collect()
+    }
 
     /// Returns one representative architecture for each enabled artifact backend.
     #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -421,12 +687,15 @@ pub(crate) mod tests {
                     )
                     .unwrap(),
                 )
+                .unwrap()
+                .with_pointer_alignment(CUDA_POINTER_ALIGNMENT)
                 .unwrap(),
             ),
             parameter_types,
             semantic_key,
             configuration_key: vec![1, 2],
             diagnostics: "diagnostic".into(),
+            instructions: Some(InstructionCounts { tensor_memory_products: 2, ..Default::default() }),
         }
     }
 
@@ -453,11 +722,11 @@ pub(crate) mod tests {
 
     #[test]
     fn test_target_validate() {
-        for (major, minor) in [(8, 0), (10, 0), (12, 1)] {
+        for (major, minor) in [(8, 0), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0), (12, 1)] {
             Target::Cuda { major, minor }.validate().unwrap();
         }
 
-        for (major, minor) in [(9, 0), (10, 1)] {
+        for (major, minor) in [(9, 1), (10, 1), (10, 7), (12, 2)] {
             assert!(matches!(
                 Target::Cuda { major, minor }.validate(),
                 Err(Error::Invalid { message })
@@ -570,6 +839,46 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_configuration_key() {
         assert_eq!(output().configuration_key(), &[1, 2]);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_compiled_kernel_instruction_counts() {
+        assert_eq!(output().instruction_counts().unwrap().tensor_memory_products(), 2);
+    }
+
+    #[test]
+    fn test_instruction_counts() {
+        let tokens = [
+            "tcgen05.mma.cta_group::1.kind::f16",
+            "tcgen05.wait::ld.sync.aligned",
+            "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16",
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+            "cp.async.cg.shared.global",
+            "cp.async.ca.shared.global",
+            "cp.async.commit_group",
+            "ld.global.v4.b32",
+            "ld.global.nc.v2.b32",
+            "ld.global.b16",
+            "st.global.v4.b32",
+            "st.global.b16",
+            "st.global.b16",
+            "ld.shared.v2.b32",
+        ];
+
+        assert_eq!(
+            InstructionCounts::of(&tokens),
+            InstructionCounts {
+                tensor_memory_products: 1,
+                warp_group_products: 1,
+                warp_products: 1,
+                asynchronous_copies: 2,
+                vector_global_loads: 2,
+                scalar_global_loads: 1,
+                vector_global_stores: 1,
+                scalar_global_stores: 2,
+            },
+        );
     }
 
     #[cfg(feature = "cuda")]

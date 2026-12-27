@@ -531,8 +531,7 @@ mod tests {
                 session.shutdown().unwrap();
                 outputs
             };
-            let expected = run(&peer, Options::new(), KernelSchedule::new());
-            let check = |program: &PeerKernel, options, schedule| {
+            let check = |program: &PeerKernel, options, schedule, expected: &[[Vec<Array>; 2]; 2]| {
                 let actual = run(program, options, schedule);
                 for (actual, expected) in actual.iter().flatten().zip(expected.iter().flatten()) {
                     assert_eq!(actual.len(), 2);
@@ -542,12 +541,24 @@ mod tests {
                     }
                 }
             };
-            check(&peer, Options::new().with_ptx(bind(&peer, &schedule)), schedule.clone());
+
+            // Both PTX bindings add independently rounded panel products. The unrolled pipeline preserves those
+            // additions in Tile IR, while the ordinary loop can use its running sum as the next dot's accumulator.
             let pipeline =
                 product::definition::<bf16, 2, 2, 3, 3>(&inputs[0][0].r#type(), &inputs[0][1].r#type()).unwrap();
+            let expected = run(&pipeline, Options::new(), KernelSchedule::new());
+            check(&peer, Options::new().with_ptx(bind(&peer, &schedule)), schedule.clone(), &expected);
             let binding = matrix_pipeline::<bf16, 2, 2, 3, 3>(&pipeline, &schedule).unwrap();
-            check(&pipeline, Options::new().with_ptx(binding), schedule.clone());
-            check(&pipeline, Options::new(), KernelSchedule::new());
+            check(&pipeline, Options::new().with_ptx(binding), schedule.clone(), &expected);
+
+            // A single panel has no previous product. For longer contractions compare the ordinary loop before
+            // and after distributing the same work across persistent blocks.
+            if depth == 128 {
+                check(&peer, Options::new(), schedule.clone(), &expected);
+            } else if workers.is_some() {
+                let accumulated = run(&peer, Options::new(), KernelSchedule::new());
+                check(&peer, Options::new(), schedule.clone(), &accumulated);
+            }
 
             // Exercise independent input and product slot reuse on the partial final wave.
             if workers == Some(4) {
@@ -560,7 +571,7 @@ mod tests {
                             let binding = matrix_pipeline::<bf16, 2, 2, $stages, $results>(
                                 &pipeline, &schedule,
                             ).unwrap();
-                            check(&pipeline, Options::new().with_ptx(binding), schedule.clone());
+                            check(&pipeline, Options::new().with_ptx(binding), schedule.clone(), &expected);
                         })+
                     };
                 }

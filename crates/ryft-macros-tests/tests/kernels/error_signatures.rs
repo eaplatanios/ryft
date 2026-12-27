@@ -1,8 +1,5 @@
 use ryft_macros::kernel;
 
-#[kernel(crate = "ryft_kernels", schedule = [1])]
-fn arguments(#[output(data_type = F32, shape = [])] output: &mut Array) {}
-
 #[kernel(crate = "ryft_kernels")]
 fn escaping_reference(#[output(data_type = F32, shape = [])] output: &mut Array) -> &mut Array {
     output

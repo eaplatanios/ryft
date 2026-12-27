@@ -61,9 +61,10 @@ def prepare(workspace, baseline):
     current = crates / "ryft-cuda"
     earlier = current.rename(crates / "ryft-cuda-before")
     shutil.copytree(HERE.parents[1] / "src", current / "src")
-    shutil.copy2(HERE.parents[1] / "Cargo.toml", current)
     shutil.copytree(current / "src/kernels", earlier / "src/kernels")
-    shutil.copy2(current / "Cargo.toml", earlier)
+    for name in ("Cargo.toml", "build.rs"):
+        shutil.copy2(HERE.parents[1] / name, current)
+        shutil.copy2(current / name, earlier)
 
     # Only this private copy of ryft exposes the second launcher. Never write through a checkout symlink.
     facade = crates / "ryft"
@@ -87,7 +88,7 @@ def prepare(workspace, baseline):
 
     # Hash the private facade and the original CUDA inputs before renaming or instrumenting either launcher.
     sources = {str(path.relative_to(workspace)): digest(path) for crate in (earlier, current, facade)
-               for path in [crate / "Cargo.toml", *sorted((crate / "src").rglob("*.rs"))]}
+               for path in [crate / "Cargo.toml", *crate.glob("build.rs"), *sorted((crate / "src").rglob("*.rs"))]}
     manifest = earlier / "Cargo.toml"
     manifest.write_text(manifest.read_text().replace('name = "ryft-cuda"', 'name = "ryft-cuda-before"', 1))
 

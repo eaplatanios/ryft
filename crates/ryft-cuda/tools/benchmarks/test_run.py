@@ -56,9 +56,10 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertEqual(names & {"ryft-xla", "ryft-xla-sys", "ryft-mlir", "ryft-pjrt"}, set())
 
             # Both hashes describe the original package. The benchmark additions have their own recorded inputs.
-            original = run.digest(run.HERE.parents[1] / "Cargo.toml")
-            for name in ("ryft-cuda", "ryft-cuda-before"):
-                self.assertEqual(sources[f"crates/{name}/Cargo.toml"], original)
+            for path in ("Cargo.toml", "build.rs"):
+                original = run.digest(run.HERE.parents[1] / path)
+                for name in ("ryft-cuda", "ryft-cuda-before"):
+                    self.assertEqual(sources[f"crates/{name}/{path}"], original)
             for path in ("crates/ryft/Cargo.toml", "crates/ryft/src/lib.rs"):
                 self.assertFalse((workspace / path).samefile(run.ROOT / path))
                 self.assertEqual(sources[path], run.digest(workspace / path))

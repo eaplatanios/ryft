@@ -72,7 +72,6 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
                     inputs[0].context().call_kernel(&definition, &inputs)
                 })
                 .unwrap();
-            let inputs = program.upload_inputs(samples[0].inputs());
 
             // Count the predicate and body of each loop once regardless of its trip count.
             let instructions: usize =
@@ -88,26 +87,31 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
                 "reverse": reverse, "poll_ns": null,
             });
 
-            Some((program, inputs, record))
+            Some((program, &samples, record))
         })
         .collect::<Vec<_>>();
 
-    measure_products("matrix_scale", programs, &samples);
+    measure_products("matrix_scale", programs);
 }
 
-/// Alternate the first resident program in each round. Check each result before and after timing, then replace every
-/// input and check the same reloaded executable again before reporting its measurements.
-pub(super) fn measure_products(name: &str, programs: Vec<(Program, Vec<DeviceArray>, Value)>, samples: &[Sample; 2]) {
+/// Upload each program's inputs in its own layout and alternate the first resident program in each round. Check each
+/// result before and after timing, then replace every input and check the same executable again.
+pub(super) fn measure_products(name: &str, programs: Vec<(Program, &[Sample; 2], Value)>) {
     assert!(!programs.is_empty());
-    for (program, inputs, _) in &programs {
-        check_product(program, inputs, &samples[0]);
-    }
+    let programs = programs
+        .into_iter()
+        .map(|(program, samples, record)| {
+            let inputs = program.upload_inputs(samples[0].inputs());
+            check_product(&program, &inputs, &samples[0]);
+            (program, inputs, samples, record)
+        })
+        .collect::<Vec<_>>();
 
     let mut times = vec![Vec::with_capacity(32); programs.len()];
     for round in 0..36 {
         for offset in 0..programs.len() {
             let index = (round + offset) % programs.len();
-            let (program, inputs, _) = &programs[index];
+            let (program, inputs, _, _) = &programs[index];
             let (_, elapsed) = program.invoke(inputs);
             if round >= 4 {
                 times[index].push(elapsed.as_nanos());
@@ -115,11 +119,11 @@ pub(super) fn measure_products(name: &str, programs: Vec<(Program, Vec<DeviceArr
         }
     }
 
-    for (program, inputs, _) in &programs {
+    for (program, inputs, samples, _) in &programs {
         check_product(program, inputs, &samples[0]);
     }
 
-    for ((program, _, mut record), times) in programs.into_iter().zip(times) {
+    for ((program, _, samples, mut record), times) in programs.into_iter().zip(times) {
         let replacement = program.upload_inputs(samples[1].inputs());
         check_product(&program, &replacement, &samples[1]);
         record["host_ns"] = json!(times);

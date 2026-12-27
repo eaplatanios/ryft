@@ -137,8 +137,9 @@ impl FeedbackDirectedProfile {
 }
 
 /// Rule that groups the extents of one input axis into buckets. Every extent of a bucket shares one compiled
-/// specialization, whose axis is dynamic and bounded by the largest extent of the bucket, so an input below that
-/// bound is padded to it at each call. Refer to [`InputExtentBucketing`] for the axes that a rule applies to.
+/// specialization, which is compiled for the largest extent of the bucket, so an input below that bound is padded to
+/// it at each call. Refer to [`InputExtentBucketing`] for the axes that a rule applies to and for the extent that the
+/// function sees.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExtentBucketing {
     /// Rounds each extent up to the next power of two, which keeps padding below two times the extent while retaining
@@ -181,6 +182,10 @@ impl ExtentBucketing {
 ///     .with_axes([(0, 0), (1, 0)], ExtentBucketing::PowerOfTwo)
 ///     .with_axes([(0, 1)], ExtentBucketing::Boundaries([128, 512, 2048].into()));
 /// ```
+///
+/// A bucketed axis is dynamic by default, so the function sees the extent of each call and its results do not
+/// depend on the padding. Dynamic shapes are limited to one device and cannot reach portable kernels. Use
+/// [`Self::with_static_shapes`] to compile each bucket for static shapes instead.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InputExtentBucketing {
     /// Rule of every static axis that [`Self::dimensions`] does not name, or [`None`] to leave those axes exact.
@@ -188,6 +193,9 @@ pub struct InputExtentBucketing {
 
     /// Bucketed dimensions, each as the axes that carry it and its rule.
     dimensions: Vec<(Vec<(usize, usize)>, ExtentBucketing)>,
+
+    /// Whether the bucketed axes are static at the bounds of their buckets. Refer to [`Self::with_static_shapes`].
+    static_shapes: bool,
 }
 
 impl InputExtentBucketing {
@@ -202,7 +210,7 @@ impl InputExtentBucketing {
     /// together using [`Self::with_axes`].
     #[inline]
     pub fn every_axis(bucketing: ExtentBucketing) -> Self {
-        Self { default: Some(bucketing), dimensions: Vec::new() }
+        Self { default: Some(bucketing), ..Self::default() }
     }
 
     /// Buckets `axes` with `bucketing` as one dimension. Each axis is the pair of the index of its flat public input
@@ -211,6 +219,21 @@ impl InputExtentBucketing {
     /// static at the call and can belong to only one dimension.
     pub fn with_axes<A: IntoIterator<Item = (usize, usize)>>(mut self, axes: A, bucketing: ExtentBucketing) -> Self {
         self.dimensions.push((axes.into_iter().collect(), bucketing));
+        self
+    }
+
+    /// Compiles every bucket for static shapes with the extents at its bounds. Bucketing then supports meshes with
+    /// several devices and functions that call portable kernels, neither of which supports dynamic shapes.
+    ///
+    /// The function sees the extent at the bound in place of the extent of the call, and the shapes of its outputs
+    /// follow from it. An input below its bound is padded with zeros after its last element along each bucketed axis.
+    /// If the padding can change a result (e.g., a mean), pass a mask or the original extent as another input.
+    ///
+    /// Padding applies to the global array. Along an axis that is split over devices, it therefore moves elements
+    /// between them, and every bound must be a multiple of the number of parts. Use separate axes for the devices and
+    /// for the elements that each of them holds to keep every element on its device.
+    pub fn with_static_shapes(mut self) -> Self {
+        self.static_shapes = true;
         self
     }
 
@@ -224,6 +247,12 @@ impl InputExtentBucketing {
     #[inline]
     pub fn dimensions(&self) -> &[(Vec<(usize, usize)>, ExtentBucketing)] {
         &self.dimensions
+    }
+
+    /// Returns whether every bucket is compiled for static shapes. Refer to [`Self::with_static_shapes`].
+    #[inline]
+    pub fn has_static_shapes(&self) -> bool {
+        self.static_shapes
     }
 }
 
@@ -333,7 +362,7 @@ pub struct SessionCompilationOptions {
     /// Explicit compiler and custom call adapter used to select retained portable kernel calls.
     kernel_compiler_binding: Option<KernelCompilerBinding>,
 
-    /// Default input precision for ordinary `F32` dots, or `None` to inherit the session setting.
+    /// Default input precision for `F32` dots, or `None` to inherit the session setting.
     default_f32_dot_precision: Option<DotInputPrecision>,
 
     /// Backend representation used to lower ragged dots, or [`None`] to fall back to the session setting (which
@@ -393,10 +422,10 @@ impl SessionCompilationOptions {
         self
     }
 
-    /// Requests `precision` for both inputs of ordinary [dots](ryft_core::DotOperation) when both have type `F32` and
-    /// default precision. An explicit algorithm or a non-default precision on either input takes precedence. A
-    /// session without this setting uses [`DotInputPrecision::Default`]. Ragged dots keep their own lowering behavior,
-    /// including when decomposed into dense dots.
+    /// Requests `precision` for both inputs of [dots](ryft_core::DotOperation) when both have type `F32` and default
+    /// precision. An explicit algorithm or a non-default precision on either input takes precedence. The setting also
+    /// applies to [ragged dots](ryft_core::RaggedDotOperation) with two `F32` inputs, which carry no precision of their
+    /// own. A session without this setting uses [`DotInputPrecision::Default`].
     ///
     /// Set this to [`DotInputPrecision::Highest`] when comparing an ordinary reference with a kernel that requires full
     /// `F32` products. A separately compiled kernel keeps its own `dot` precision. Matching input precision alone
@@ -704,8 +733,10 @@ impl CompilationOptions {
     /// on the host, participates in dispatch identity only through its bucket, and is transported through the existing
     /// ABI for bounded inputs. Extents that the program derives from data are deliberately unaffected because observing
     /// them here would require a device-to-host synchronization and a split compilation boundary. Bucketing currently
-    /// accepts only array inputs on a mesh with a single device, because bucketed signatures are dynamic and therefore
-    /// require disabling the Shardy partitioner, which Ryft does not do implicitly for a request over multiple devices.
+    /// accepts only array inputs. Dynamic axes also require a mesh with a single device, because they require disabling
+    /// the Shardy partitioner, which Ryft does not do implicitly for a request over multiple devices. Use
+    /// [`InputExtentBucketing::with_static_shapes`] to stage static axes at the bounds instead, which has
+    /// no such restriction. An input below its bound must have all its shards on devices of this process.
     pub fn with_input_extent_bucketing(mut self, bucketing: InputExtentBucketing) -> Self {
         self.input_extent_bucketing = Some(bucketing);
         self
@@ -751,8 +782,8 @@ impl CompilationOptions {
         self
     }
 
-    /// Overrides the [session default](SessionCompilationOptions::with_default_f32_dot_precision) for ordinary `F32`
-    /// dots in this compilation. Use [`DotInputPrecision::Default`] to restore the backend default.
+    /// Overrides the [session default](SessionCompilationOptions::with_default_f32_dot_precision) for `F32` dots in
+    /// this compilation. Use [`DotInputPrecision::Default`] to restore the backend default.
     pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
         self.session_options = self.session_options.with_default_f32_dot_precision(precision);
         self
@@ -1529,6 +1560,7 @@ mod tests {
         let bucketing = InputExtentBucketing::new();
         assert_eq!(bucketing.default_bucketing(), None);
         assert_eq!(bucketing.dimensions(), &[]);
+        assert!(!bucketing.has_static_shapes());
     }
 
     #[test]
@@ -1549,6 +1581,15 @@ mod tests {
             bucketing.dimensions(),
             &[(vec![(0, 0), (1, 0)], ExtentBucketing::PowerOfTwo), (vec![(0, 1)], boundaries)],
         );
+    }
+
+    #[test]
+    fn test_input_extent_bucketing_with_static_shapes() {
+        let dynamic = InputExtentBucketing::new().with_axes([(0, 0)], ExtentBucketing::PowerOfTwo);
+        let bucketing = dynamic.clone().with_static_shapes();
+        assert!(bucketing.has_static_shapes());
+        assert_eq!(bucketing.dimensions(), dynamic.dimensions());
+        assert_ne!(bucketing, dynamic);
     }
 
     #[test]

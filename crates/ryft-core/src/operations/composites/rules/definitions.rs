@@ -1272,7 +1272,7 @@ impl<V: Typed<Type: Eq + Hash> + Parameter, O> CustomRuleDefinition<V, O> {
     /// Installs reverse mode differentiation rules whose backward adapter receives materialized seeds and the trace in
     /// which it must replay. Structured adapters need that trace when neither leading inputs nor seeds can supply it.
     #[inline]
-    pub(in crate::operations::composites) fn with_vjp_in_context<F, B>(mut self, forward: F, backward: B) -> Self
+    pub(crate) fn with_vjp_in_context<F, B>(mut self, forward: F, backward: B) -> Self
     where
         V: 'static + Value<Type: DifferentiableType + ReferenceMemberType>,
         O: 'static + CustomVjpOperation<V>,
@@ -1333,11 +1333,7 @@ impl<V: Typed<Type: Eq + Hash> + Parameter, O> CustomRuleDefinition<V, O> {
     /// Installs reverse mode differentiation rules whose backward adapter receives symbolic seeds and the trace
     /// in which it must replay, including when every seed is structural zero and there are no leading inputs.
     #[inline]
-    pub(in crate::operations::composites) fn with_symbolic_zero_vjp_in_context<F, B>(
-        mut self,
-        forward: F,
-        backward: B,
-    ) -> Self
+    pub(crate) fn with_symbolic_zero_vjp_in_context<F, B>(mut self, forward: F, backward: B) -> Self
     where
         V: 'static + Value<Type: DifferentiableType + ReferenceMemberType>,
         O: 'static + CustomVjpOperation<V>,

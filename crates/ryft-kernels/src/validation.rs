@@ -17,7 +17,9 @@
 //!   - A read-only input contains its entering value and publishes nothing, so the body may only read it.
 //!   - A write-only input starts uninitialized and publishes its final value. The body may read elements after it has
 //!     written them. Initialization analysis verifies that each such read follows a definite write.
-//!   - A read-write input contains its entering value and publishes its final value.
+//!   - A read-write input contains its entering value and publishes its final value. If it receives an additive
+//!     [tile reduction](crate::TileStoreOperation::with_reduce_sum), every access to it must be such a reduction.
+//!     This permits the compiler to defer updates until the kernel completes.
 //!
 //! [`KernelOperation`] recognizes [`ReferenceSwapOperation`](ryft_core::ReferenceSwapOperation) and
 //! [`MaskedSwapOperation`](crate::MaskedSwapOperation) as swaps. Each swap returns the previous value of the selected
@@ -98,6 +100,9 @@ pub enum KernelValidationError {
     #[error("kernel body output {output_index} cannot be a reference")]
     ReferenceOutput { output_index: usize },
 
+    #[error("tile reduction destination {root} must be a read-write kernel parameter accessed only by tile reductions")]
+    InvalidReduction { root: ReferenceRoot },
+
     #[error(
         "operation `{operation}` at {instruction} performs a `{mode}` access on kernel input {input_index}, which the \
          boundary contract declares {access}"
@@ -124,13 +129,13 @@ pub enum KernelParameterAccess {
     /// The input contains its entering value and publishes nothing, so the body may only read it.
     ReadOnly,
 
-    /// The input starts uninitialized and publishes its final value, and the body may perform every non-consuming
-    /// access on it. The [initialization analysis](crate::initialization) checks that each read follows a definite
-    /// write of the elements it reads.
+    /// The input starts uninitialized and publishes its final value. The
+    /// [initialization analysis](crate::initialization) checks that each read follows a definite write of the
+    /// elements it reads. Tile reductions require [`Self::ReadWrite`].
     WriteOnly,
 
-    /// The input contains its entering value and publishes its final value, and the body may perform every
-    /// non-consuming access on it.
+    /// The input contains its entering value and publishes its final value. If it receives a tile reduction,
+    /// every access to it must be a tile reduction.
     ReadWrite,
 }
 
@@ -322,16 +327,16 @@ pub trait RegionRefKernelValidationExtension {
     /// their own region. Dormant rule regions contribute no uses.
     ///
     /// Next, the contract must declare an access for every reference input and only those inputs. The body may return
-    /// ordinary values but no references. Finally, reads are the only accesses permitted on read-only inputs. Both
-    /// write-only and read-write inputs admit every non-consuming access. The
-    /// [initialization check](crate::RegionRefKernelInitializationExtension::validate_kernel_initialization) verifies
-    /// that each read of a write-only input follows a definite write of the elements it reads.
+    /// ordinary values but no references. Reads are the only accesses permitted on read-only inputs. A tile reduction
+    /// requires a read-write parameter used exclusively for tile reductions. The
+    /// [initialization check](crate::RegionRefKernelInitializationExtension::validate_kernel_initialization)
+    /// verifies that each read of a write-only input follows a definite write of the elements it reads.
     ///
     /// # Errors
     ///
     /// Returns the first [`KernelValidationError`] in the validation order above, reporting instruction diagnostics in
-    /// program order within each region. When a shared access violates multiple declarations, the diagnostic names the
-    /// lowest affected input index.
+    /// program order within each region. When a shared access violates multiple read-only declarations, the diagnostic
+    /// names the lowest affected input index.
     fn validate_kernel_body(
         self,
         contract: &KernelBoundaryContract,
@@ -388,6 +393,8 @@ impl<V: Value<Type = ArrayIrType>, Extension: KernelExtension> RegionRefKernelVa
         }) {
             return Err(disallowed_access(self, generic, &parameters));
         }
+
+        validate_reductions(self, generic, contract)?;
 
         Ok(KernelReferenceSummary { analysis, parameters, swap_lowerings })
     }
@@ -529,6 +536,66 @@ fn validate_swap_output<V: Value<Type = ArrayIrType>, Extension: KernelExtension
     .into())
 }
 
+/// Atomic additions and reductions share one reference effect. Distinguish them here so that deferred writes cannot
+/// race with an ordinary update or be observed through another view of the same parameter.
+fn validate_reductions<V: Value<Type = ArrayIrType>, Extension: KernelExtension>(
+    region: RegionRef<'_, V, KernelOperation<Extension>>,
+    analysis: &ReferenceAnalysis,
+    contract: &KernelBoundaryContract,
+) -> Result<(), KernelValidationError> {
+    let is_reduction = |id: InstructionId| {
+        let containing = region.with_id(id.region()).unwrap();
+        let operation = containing.instructions()[id.index()].operation();
+        matches!(operation, KernelOperation::TileStore(store) if store.is_reduction())
+    };
+    if !analysis
+        .access_modes()
+        .iter()
+        .any(|access| access.mode() == ReferenceAccessMode::AtomicAccumulate && is_reduction(access.instruction()))
+    {
+        return Ok(());
+    }
+
+    // Each active attachment of a shared region supplies its own root. Propagate both kinds of access back to every
+    // caller, visiting each root only once even when several paths lead to it.
+    let mut callers = BTreeMap::<ReferenceRoot, Vec<ReferenceRoot>>::new();
+    for binding in analysis.region_input_bindings() {
+        let input = analysis.root_of(binding.input()).unwrap();
+        callers.entry(input).or_default().push(binding.root());
+    }
+
+    let mut reductions = BTreeMap::new();
+    let mut pending = Vec::new();
+    for access in analysis.access_modes() {
+        let reduction = is_reduction(access.instruction());
+        pending.push(access.root());
+        while let Some(root) = pending.pop() {
+            if let Some(previous) = reductions.insert(root, reduction) {
+                if previous != reduction {
+                    return Err(KernelValidationError::InvalidReduction { root });
+                }
+                continue;
+            }
+
+            if let Some(parents) = callers.get(&root) {
+                pending.extend(parents);
+            } else if reduction {
+                // A nested kernel owns its parameter references and checks them against its own contract.
+                let ReferenceRoot::RegionInput { region: entry, input_index } = root else {
+                    return Err(KernelValidationError::InvalidReduction { root });
+                };
+
+                if entry == region.id() && contract.parameters()[input_index] != Some(KernelParameterAccess::ReadWrite)
+                {
+                    return Err(KernelValidationError::InvalidReduction { root });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Locates the first direct access that violates a read-only declaration. Only the error path needs the binding graph
 /// because the cached analysis already summarizes transitive modes for each input.
 fn disallowed_access<V: Value<Type = ArrayIrType>, Extension: KernelExtension>(
@@ -603,6 +670,8 @@ mod tests {
 
     use crate::calls::{KernelCallOperation, KernelParameter};
     use crate::grids::Grid;
+    use crate::indexing::TileStoreOperation;
+    use crate::mappings::BoundaryPolicy;
     use crate::memory::{
         MASKED_SWAP_OPERATION_NAME, MaskedSwapOperation, ScratchOperation, WINDOW_MASK_OPERATION_NAME,
         WindowMaskOperation,
@@ -1661,6 +1730,62 @@ mod tests {
                 instruction: write,
             }),
         );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_body_tile_reduction() {
+        let mut branch = TestBuilder::new();
+        let reference = branch.add_input(reference_type([]));
+        let update = branch.add_constant(ArrayIrValue::Array(Array::scalar(1.0f32).unwrap()));
+        let reduction = TileStoreOperation::new(vec![], BoundaryPolicy::Masked).unwrap().with_reduce_sum();
+        branch.add_instruction(reduction, vec![], vec![reference, update], None).unwrap();
+        let branch = build(branch, vec![]);
+
+        // A nested launch owns its own destination. Its reduction cannot affect the enclosing reference contract.
+        let parameter =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let mut builder = TestBuilder::new();
+        let body = builder.import_region(branch.entry_region_ref());
+        let input = builder.add_input(array_type([]));
+        let output = builder.add_instruction(KernelOperation::Call(call), vec![body], vec![input], None).unwrap()[0];
+        let nested = build(builder, vec![output]);
+        let contract = KernelBoundaryContract::new(vec![None]);
+        let summary = nested.entry_region_ref().validate_kernel_body(&contract).unwrap();
+        assert_eq!(summary.parameters(), &[None]);
+
+        // The same reduction reaches both parameters through shared regions. Each must be initialized on entry and
+        // cannot be observed or updated by any other means, even by a stricter atomic operation.
+        let mut builder = TestBuilder::new();
+        let shared = builder.import_region(branch.entry_region_ref());
+        let first = builder.add_input(reference_type([]));
+        let second = builder.add_input(reference_type([]));
+        let predicate = builder.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
+        for input in [first, second] {
+            builder
+                .add_instruction(ConditionOperation::new(), vec![shared, shared], vec![predicate, input], None)
+                .unwrap();
+        }
+
+        let read_write = Some(KernelParameterAccess::ReadWrite);
+        let contract = KernelBoundaryContract::new(vec![read_write; 2]);
+        let reductions = build(builder.clone(), vec![]);
+        let summary = reductions.entry_region_ref().validate_kernel_body(&contract).unwrap();
+        assert!(summary.parameters().iter().flatten().all(KernelParameterSummary::is_atomic_only));
+
+        let invalid = Err(KernelValidationError::InvalidReduction { root: input_root(1, 1) });
+        let write_only = KernelBoundaryContract::new(vec![read_write, Some(KernelParameterAccess::WriteOnly)]);
+        assert_eq!(reductions.entry_region_ref().validate_kernel_body(&write_only), invalid);
+
+        let mut observing = builder.clone();
+        observing.add_instruction(ReferenceReadOperation::new(), vec![], vec![second], None).unwrap();
+        assert_eq!(build(observing, vec![]).entry_region_ref().validate_kernel_body(&contract), invalid);
+
+        let update = builder.add_constant(ArrayIrValue::Array(Array::scalar(2.0f32).unwrap()));
+        builder
+            .add_instruction(ReferenceAtomicAddUpdateOperation::new(), vec![], vec![second, update], None)
+            .unwrap();
+        assert_eq!(build(builder, vec![]).entry_region_ref().validate_kernel_body(&contract), invalid);
     }
 
     #[test]

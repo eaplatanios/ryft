@@ -75,8 +75,9 @@ use ryft_core::{
     LogicalMesh, MAX_DIMENSION_EXTENT, Operation, OperationFormatter, PadOperation, PartialEvaluationContext,
     PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation, Placeholder, ProgramBuilder,
     ProgramError, ProgramKey, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceType,
-    RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType, SerializedDimension,
-    ShardableType, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
+    RegionDataFlow, RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType,
+    SerializedDimension, ShardableType, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed,
+    TypedProgram,
 };
 
 use crate::authoring::with_kernel_unroll_budget;
@@ -434,6 +435,10 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// and whose qualification cannot run out of the staging budget by the last condition declares no effect, so it is
 /// eliminated like pure work when its body is pure as well. [`KernelDefinition::effects`] combines these effects with
 /// those of the body.
+///
+/// Residual policies classify the entire launch as one producer. A known call can be recomputed when all reference
+/// state belongs to that invocation and the body has no atomic accumulations, runtime checks, separate derivative rules
+/// or other effects. Each replay creates fresh block references from the call inputs.
 ///
 /// Partial evaluation keeps the call residual even when all inputs are known, so the kernel body runs only when the
 /// residual program executes. It can [specialize](KernelDefinition::specialize_prefetch) concrete scalar prefetch
@@ -1197,6 +1202,13 @@ impl Operation for KernelCallOperation {
         } else {
             InputRegionProvenance::None
         }
+    }
+
+    #[inline]
+    fn region_data_flow(&self) -> RegionDataFlow<'_> {
+        // The body returns no values. Only the whole launch produces the output arrays. Reference analysis
+        // checks whether its effects permit replay, including any atomic accumulations across grid points.
+        RegionDataFlow::Atomic
     }
 
     #[inline]

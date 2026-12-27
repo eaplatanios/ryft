@@ -172,7 +172,7 @@ impl<T: Display> Display for CustomRuleBatching<T> {
 /// [`CustomRuleDefinition`], based on the call's primal signature and tangent activity. Backward rules use
 /// [`CustomRuleBackwardSpecializationKey`] to describe their residuals, cotangent seeds, and destinations.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CustomRuleForwardSpecializationKey<T> {
+pub(crate) struct CustomRuleForwardSpecializationKey<T> {
     /// Unbatched types of every input of the call, excluding boundary inputs.
     pub(super) input_types: Vec<T>,
 
@@ -281,7 +281,7 @@ impl<T: Type + Eq + Hash> CustomRuleForwardSpecializationKey<T> {
 /// Specialization key of the backward differentiation rule of a [`CustomRuleDefinition`]. It contains only static
 /// information, and never a runtime reference identity or the contents of a value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CustomRuleBackwardSpecializationKey<T> {
+pub(crate) struct CustomRuleBackwardSpecializationKey<T> {
     /// Unbatched types of the known leading inputs (i.e., the non-differentiated inputs, the residuals, and the seed
     /// extents), excluding boundary inputs.
     pub(super) leading_input_types: Vec<T>,
@@ -313,7 +313,7 @@ pub(super) struct CustomRuleBackwardSpecializationKey<T> {
 /// [`CustomRuleDefinition::with_batching_rule`]). It contains only static information: the level,
 /// the types and batch axes of the batched call's inputs, and whether the call was discharged.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CustomRuleBatchingSpecializationKey<T> {
+pub(crate) struct CustomRuleBatchingSpecializationKey<T> {
     /// Batching level at which the call is batched.
     pub(super) level: BatchingLevel<T>,
 
@@ -356,7 +356,7 @@ pub(super) enum CustomRuleDerivationKind {
 /// definition and its identity. Concrete types and batching levels belong to the keys of that definition's program
 /// specializations.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CustomRuleDerivedDefinitionKey {
+pub(crate) struct CustomRuleDerivedDefinitionKey {
     /// Kind of the derived calls.
     pub(super) kind: CustomRuleDerivationKind,
 
@@ -395,7 +395,7 @@ enum CustomRuleSpecializationRequest<T> {
 /// Program produced by specializing a retained custom rule, together with the batch axes of its outputs at the
 /// outermost batching level of its key (which are empty for an unbatched specialization). The specialization caches
 /// of a [`CustomRuleDefinition`] retain shared instances in an [`Arc`](std::sync::Arc).
-pub(super) struct CustomRuleSpecialization<V: Typed + Parameter, O> {
+pub(crate) struct CustomRuleSpecialization<V: Typed + Parameter, O> {
     /// Specialized program.
     pub(super) program: Program<V, O, Vec<V>, Vec<V>>,
 

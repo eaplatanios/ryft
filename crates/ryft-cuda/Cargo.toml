@@ -13,7 +13,16 @@ repository.workspace = true
 homepage.workspace = true
 categories.workspace = true
 license.workspace = true
-include.workspace = true
+include = [
+    "src/**/*",
+    "build.rs",
+    "Cargo.toml",
+    "CHANGELOG.md",
+    "README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/NOTICE",
+]
 
 [package.metadata.docs.rs]
 features = ["xla", "cutile", "cuda-12", "cuda-13"]
@@ -43,6 +52,7 @@ cutile = [
 xla = ["collectives", "dep:ryft-pjrt", "dep:ryft-xla", "dep:hex", "dep:serde", "dep:serde_json"]
 cuda-12 = ["xla", "ryft-xla/cuda-12"]
 cuda-13 = ["xla", "ryft-xla/cuda-13"]
+transformer-engine = ["xla", "dep:cc"]
 
 [dependencies]
 ryft-core = { workspace = true, optional = true }
@@ -64,6 +74,9 @@ libc = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 process-wrap = { workspace = true, optional = true, features = ["std", "job-object"] }
+
+[build-dependencies]
+cc = { workspace = true, optional = true }
 
 [dev-dependencies]
 indoc.workspace = true

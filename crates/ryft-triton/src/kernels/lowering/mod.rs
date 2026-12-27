@@ -3,11 +3,11 @@
 //! Every parameter is a typed global pointer, and each access of a window in global memory loads or stores a pointer
 //! tensor under the validity mask of that window, which excludes its physical tile padding, its elements beyond the
 //! enclosing window, and its elements beyond the array. Reference reads and tile loads lower to `tt.load` with that
-//! mask and an explicit `other` value. Reference writes and tile stores lower to `tt.store` under the same mask.
+//! mask and an explicit `other` value. Reference writes and replacement stores use `tt.store` under the same mask.
 //! Admission checks that tile starts rule out overflow and that in-bounds accesses stay in their view. A dynamic
 //! reference index is relative to its enclosing view and clamps to its extent after wrapping a negative index once.
-//! Tile coordinates are checked separately. Repeated direct tile stores must target disjoint intervals on a common axis
-//! of the same view, with no other accesses to that mutable parameter.
+//! Tile coordinates are checked separately. Within one program, potentially overlapping tile accesses use workgroup
+//! barriers. Across programs, only atomic updates can overlap.
 //!
 //! [`MaskedLoadOperation`](ryft_kernels::MaskedLoadOperation) and
 //! [`MaskedStoreOperation`](ryft_kernels::MaskedStoreOperation) intersect the window validity mask with their explicit
@@ -16,18 +16,23 @@
 //! mask itself, which is false on the physical padding. A [`MaskedSwapOperation`](ryft_kernels::MaskedSwapOperation) or
 //! a reference swap through global memory on an active grid requires a dead old value and lowers as a
 //! [store](ryft_kernels::KernelSwapLowering::Store). Promoted windows can yield a live old value. A reference add
-//! update loads its window under the validity mask, adds the update, and stores the sum under the same mask. A
-//! reference atomic add update is one masked `tt.atomic_rmw fadd` with `acq_rel` semantics at `gpu` scope, and a scalar
-//! update of either is broadcast to the window.
+//! update loads its window under the validity mask, adds the update and stores the sum under the same mask. A scalar
+//! reference update is broadcast to the window.
+//!
+//! Atomic additions use a masked `tt.atomic_rmw` at GPU scope. To preserve subnormals in strict `F32` additions, CUDA
+//! lowers the scalar additions after Triton selects the participating threads. ROCm guards a scalar `tt.atomic_cas`
+//! with the window validity and the explicit mask. Triton cannot mask individual comparisons in a tensor, so ROCm
+//! declines strict `F32` additions to non-scalar windows.
 //!
 //! Sequential grid axes become `scf.for` loops inside each program, nested in declared axis order, so every program
 //! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. A flat block
 //! index such as `worker + workers * step` tiles both axes when [`BlockMapping::has_mixed_radix_tiling`] proves that
-//! every grid point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded
-//! `while` loops with scalar predicates become `scf.while` loops and conditions become `scf.if` operations. A loop with
-//! an explicit pipeline hint and [proven bounds](VerifiedKernel::loop_bounds) becomes an `scf.for` with
-//! `tt.num_stages`. Even when the requested count matches the kernel default, this attribute lets Triton
-//! pipeline additional loads.
+//! every grid point addresses a distinct window. The last step can leave some or all elements of a worker masked.
+//!
+//! When [loop bounds](VerifiedKernel::loop_bounds) determine the trip count on entry, the loop becomes an `scf.for`.
+//! Only an explicit pipeline hint sets `tt.num_stages`. Even when the requested count matches the kernel default, this
+//! attribute lets Triton pipeline additional loads. Other scalar loop predicates keep `scf.while` and conditions become
+//! `scf.if`.
 //!
 //! Dot products accumulate in `F32`. The arithmetic lowering checks both input precision and the requested algorithm.
 //! The exponential takes and produces `F32`. Explicit conversions can widen an `F32` tile for an `F64` sum and narrow
@@ -87,61 +92,53 @@
 //! accesses within a thread and makes no assumption about the relative progress of different threads.
 //!
 //! Different operations can distribute the same tensor over different threads. Several threads can load a copy of an
-//! element. The NVIDIA and AMD store lowerings suppress redundant writers using the layout's free-variable masks. For a
-//! scalar all lane and warp bits are free, so only lane zero of warp zero stores it. A subsequent read can run on
-//! another thread before that store, and two stores by different threads can land in either order.
+//! element. The NVIDIA and AMD store lowerings suppress redundant writers using the layout's free-variable masks. For
+//! a scalar all bits of the thread index are free, so only thread zero stores it. A subsequent read can run on another
+//! thread before that store, and two stores by different threads can land in either order.
 //!
 //! A CTA-scoped `ttg.barrier` with both global read and write address spaces orders those accesses across the program.
-//! Triton's common conversion lowers it to `gpu.barrier`. The two cases below require a straight-line parallel grid
-//! without assertions, so every thread reaches the barrier. One orders a whole write before a sliced read of the same
-//! write-only window. The other orders the loads of a masked exchange before its stores.
+//! Triton's common conversion lowers it to `gpu.barrier`. Control flow uses scalar predicates shared by the whole
+//! program. Admission rejects runtime assertions that could terminate a thread before a barrier.
 //!
 //! Software pipelining can move eligible loads, including those feeding dots, into earlier iterations of an inner
 //! `scf.for`. Triton's loop scheduler excludes loops containing barriers or assertions and does not schedule
-//! `scf.while` this way. The rules below keep the memory of different iterations independent even if a load moves.
+//! `scf.while` this way. A barrier on the loop backedge therefore also prevents hoisting a dependent load.
 //!
 //! Admission requires that promotion, program order or an explicit barrier orders each dependent pair of accesses.
 //!
 //!   - A parameter without a mutation stays in memory regardless of its declared access. The verifier allows
 //!     overlapping windows for such parameters, so promotion must never introduce an exit store.
-//!   - A write-only window stays in global memory when it is never read and, unless it is a scalar, which only the
-//!     first thread of a program ever stores, it is written by at most one access of the entry region, outside control
-//!     flow. A mutated read-write window stays in global memory when only the entry region accesses it, all reads
-//!     precede its only write, and no swap uses its old value. Each such non-scalar window changes at every step of
-//!     each sequential axis with more than one step (i.e., its mapping tiles that axis).
-//!   - A parameter used exclusively by direct tile stores also stays in global memory when every pair of stores targets
-//!     disjoint intervals on a common axis of one view and every grid axis is parallel.
-//!   - Every other mutable window that is not accumulated atomically is promoted. A window that cannot be promoted
-//!     (i.e., one with a partial access, or one that a sequential axis tiles inside the loop of an axis along which it
-//!     repeats) is rejected with the reason why global memory would need ordering.
+//!   - A partial window stays in global memory. Direct tile stores to disjoint intervals on a common axis of one
+//!     view need no ordering when the grid has no repeated steps. Otherwise a barrier precedes every access that
+//!     can follow another access to that parameter, including across loop iterations. A barrier between instructions
+//!     cannot separate the load and store of one exchange or additive update, so these require whole windows.
+//!   - Whole windows can stay in global memory when all reads precede a single write in the entry region, no swap
+//!     uses its old value and each sequential step addresses a distinct window. Only the first thread of a program
+//!     stores a scalar, so repeated scalar stores without intervening reads need no ordering either.
+//!   - Other whole mutable windows are promoted unless they use atomic additions. Promotion cannot represent a window
+//!     that varies along an inner sequential axis but repeats along an outer one.
 //!   - A promoted write-only window is never loaded, so nothing can observe its store out of order, and one thread
 //!     stores each of its elements once per scope. The scopes of one program store distinct windows, because the axes
-//!     outside a scope tile the window and the verifier proves that the windows of parallel programs are disjoint. The
-//!     old value of a swap of such a window is an SSA value, so it may flow anywhere.
-//!   - Apart from those tile stores, a mutated read-write parameter is accessed only through its whole window. Every
-//!     value read from it normally reaches memory only through elementwise updates of that parameter. The values read
-//!     from it include the old values of its swaps, and they may neither enter nor leave a region, which also keeps
-//!     them out of every predicate. The thread that stores an element then computes it from a load of the same element,
-//!     whose value the store depends on (in its own program order or through a layout conversion), so that load cannot
-//!     observe the store, and every other load of that element feeds no memory. For a promoted window, that load is its
-//!     entry load, that store is its exit store, and every update of the SSA value between them is elementwise, so the
-//!     argument is unchanged.
-//!   - The old value of a promoted masked swap may also be stored directly to a whole, distinct write-only output. A
-//!     workgroup barrier before the swap orders the entry load of every thread before the exit store. Without it, the
-//!     thread computing the output could load the element after a different thread had overwritten it.
-//!   - A parameter that is accumulated atomically has no other access and is never promoted. Atomic updates are atomic
-//!     among themselves in every order, and the interpreter admits every order of floating-point accumulation.
-//!   - No non-atomic load in a sequential loop reads memory that another iteration of that loop stores. A mutated
-//!     window read through global memory changes at every step. A promoted window is loaded and stored outside the
-//!     loops of the axes along which it repeats and at a different window for every step of the axes that tile it.
-//!     Moving a load into an earlier iteration therefore never moves it past a store of the same memory. Within a step,
-//!     the entry load of a promoted read-write window precedes its exit store.
+//!     outside a scope tile the window and the verifier proves that the windows of parallel programs are disjoint.
+//!     The old value of a swap of such a window is an SSA value, so it may flow anywhere.
+//!   - An elementwise update of a whole read-write window depends on the load of the same element, in its own
+//!     thread or through a layout conversion. If any loaded value feeds another window, a non-elementwise operation
+//!     or a region boundary, a barrier orders all threads' loads before the write. For a promoted window, the barrier
+//!     separates its initial load from the final store, regardless of which branches or loop iterations run.
+//!   - A parameter used for atomic additions has no other accesses and is never promoted. A workgroup barrier
+//!     orders successive strict additions even when different threads perform them. Each atomic update reads the
+//!     preceding value in its element's modification order. When a program executes at most one strict addition,
+//!     those orders admit a total order without inter-instruction fences. A parameter used only for tile reductions
+//!     can use relaxed additions without barriers.
+//!   - Outside loops with barriers, the scopes of a promoted window address distinct storage. A load moved to
+//!     an earlier iteration therefore cannot cross a store to the same element.
 //!
 //! The verifier proves that different programs mutate disjoint windows or use only atomic accumulation. When a grid
 //! extent is zero, no body invocation is active. Admission still validates the body but skips ordering and promotion.
 //! Swaps can yield unobservable placeholders so that nested regions still have well-typed outputs.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use ryft_core::{
@@ -151,7 +148,9 @@ use ryft_core::{
     InstructionId, Operation as CoreOperation, ReferenceAccessOperation, RegionRef, Typed, WHILE_OPERATION_NAME,
     WhileType, validated_reference_access_descriptors,
 };
-use ryft_kernels::{BlockMapping, GridExecution, KernelOperation, KernelSchedule, TileLoadWindowError, VerifiedKernel};
+use ryft_kernels::{
+    BlockMapping, BoundaryPolicy, GridExecution, KernelOperation, KernelSchedule, TileLoadWindowError, VerifiedKernel,
+};
 use ryft_mlir::dialects::triton::{tt, ttg};
 use ryft_mlir::dialects::{arith, scf};
 use ryft_mlir::{
@@ -159,10 +158,10 @@ use ryft_mlir::{
     UnknownLocationRef, Value, ValueRef,
 };
 
-use crate::kernels::{Error, Options, Target};
+use crate::kernels::{CUDA_POINTER_ALIGNMENT, Error, Options, Target};
 
 use self::arrays::integer_comparison;
-use self::memory::{device_shape, known_scalars, validate_memory_ordering};
+use self::memory::{device_shape, greatest_common_divisor, known_multiples, known_scalars, validate_memory_ordering};
 
 pub mod arrays;
 pub mod memory;
@@ -170,20 +169,19 @@ pub mod memory;
 /// Verified native module with one global pointer per declared kernel parameter.
 pub(super) struct Lowered<'c, 't> {
     /// Typed module owned for the duration of native compilation.
-    module: Module<'c, 't>,
+    pub(super) module: Module<'c, 't>,
 
     /// Physical parallel launch dimensions.
-    grid: [u32; 3],
+    pub(super) grid: [u32; 3],
 
     /// Full array types in parameter declaration order.
-    parameter_types: Vec<ArrayType>,
-}
+    pub(super) parameter_types: Vec<ArrayType>,
 
-impl<'c, 't> Lowered<'c, 't> {
-    /// Transfers the module and its launch signature together to the native compiler.
-    pub(super) fn into_parts(self) -> (Module<'c, 't>, [u32; 3], Vec<ArrayType>) {
-        (self.module, self.grid, self.parameter_types)
-    }
+    /// Whether workgroup barriers may order successive strict additions within a program.
+    pub(super) ordered_atomics: bool,
+
+    /// Whether LLVM must enable the accelerated instructions of the target.
+    pub(super) accelerated: bool,
 }
 
 /// Native values remain owned by the caller-provided lowering context.
@@ -213,11 +211,40 @@ struct Reference<'c, 't> {
     /// Enclosing window exclusive limits.
     limits: Vec<Native<'c, 't>>,
 
+    /// Facts about each surviving axis that are known when the kernel is lowered.
+    facts: Vec<AxisFacts>,
+
     /// Current logical tile shape.
     shape: Vec<usize>,
 
     /// Validity of indexed-away coordinates.
     valid: Native<'c, 't>,
+}
+
+/// Facts about one surviving axis of a global window that hold at every grid point and in every loop iteration.
+#[derive(Clone, Copy, PartialEq)]
+struct AxisFacts {
+    /// Whether the window lies inside its enclosing window and its allocation along the axis.
+    inside: bool,
+
+    /// Number that divides the logical window origin. Zero divides only an origin of zero.
+    multiple: u64,
+
+    /// Logical window origin, if it is a constant.
+    origin: Option<i64>,
+
+    /// Exclusive limit of the enclosing window, if it is a constant.
+    bound: Option<i64>,
+}
+
+impl AxisFacts {
+    /// Returns whether a window of `extent` elements at `origin` lies inside an enclosing window that ends at `bound`
+    /// and an allocation of `allocation` elements.
+    fn contains(origin: i64, extent: usize, bound: i64, allocation: usize) -> bool {
+        let limit = i64::try_from(extent).ok().and_then(|extent| origin.checked_add(extent));
+        origin >= 0
+            && limit.is_some_and(|limit| limit <= bound && i64::try_from(allocation).is_ok_and(|size| limit <= size))
+    }
 }
 
 /// Canonical values keep references distinct from immutable scalar and tile values.
@@ -271,8 +298,14 @@ struct MemoryOrdering {
     /// Windows that live in SSA values.
     promotions: Vec<Promotion>,
 
-    /// Entry-region reads and masked exchanges that must follow a workgroup barrier.
+    /// Whether a strict atomic addition can follow another in one program.
+    ordered_atomics: bool,
+
+    /// Instructions that must follow a workgroup barrier.
     barriers_before: HashSet<InstructionId>,
+
+    /// Dimension conversions that can reach a workgroup barrier and therefore cannot assert at runtime.
+    checks_before_barriers: HashSet<InstructionId>,
 }
 
 /// Current SSA value of the window of a promoted parameter.
@@ -287,7 +320,7 @@ struct PromotedWindow<'c, 't> {
 
 /// A loop whose predicate and semantic bound can be replaced by a single trip count.
 #[derive(Clone)]
-pub(super) struct Pipeline {
+pub(super) struct CountedLoop {
     /// Position of the induction variable in the portable loop state.
     counter: usize,
 
@@ -297,19 +330,19 @@ pub(super) struct Pipeline {
     /// Position of an invariant runtime limit, if any.
     limit: Option<usize>,
 
-    /// Explicit stage count for this loop.
-    stages: usize,
+    /// Explicit stage count, even when it matches the kernel default.
+    stages: Option<NonZeroUsize>,
 }
 
-impl Pipeline {
+impl CountedLoop {
     /// Checks the requested depth only when the loop can use it. Other loops keep their predicate and ignore the hint.
     pub(super) fn new(
         kernel: &VerifiedKernel<'_>,
         id: InstructionId,
-        stages: usize,
+        stages: Option<NonZeroUsize>,
     ) -> Option<Result<Self, &'static str>> {
         let (counter, range, limit) = kernel.loop_bounds(id)?;
-        if stages > 8 {
+        if stages.is_some_and(|stages| stages.get() > 8) {
             return Some(Err("Triton supports at most eight pipeline stages"));
         }
         Some(Ok(Self { counter, range, limit, stages }))
@@ -330,17 +363,17 @@ struct Lowering<'c, 't> {
     /// Maximum physical elements in one tile.
     maximum_tile_elements: usize,
 
-    /// Whether the target needs an explicit maximum combiner to avoid Triton's floating-point warp reduction.
-    explicit_maximum: bool,
+    /// CUDA compute capability, or `None` when lowering for ROCm.
+    cuda_capability: Option<(u32, u32)>,
 
-    /// Promoted windows that [`validate_memory_ordering`] admitted.
-    promotions: Vec<Promotion>,
+    /// Whether any emitted product can use architecture-specific matrix instructions.
+    accelerated: bool,
 
-    /// Instructions that require a workgroup barrier before their memory access.
-    barriers_before: HashSet<InstructionId>,
+    /// Memory-ordering decisions for the verified body.
+    ordering: MemoryOrdering,
 
-    /// Counted loops with an explicit stage count, indexed by the instruction that binds their initial state.
-    pipelines: HashMap<InstructionId, Pipeline>,
+    /// Counted loops indexed by the instruction that binds their initial state.
+    counted_loops: HashMap<InstructionId, CountedLoop>,
 
     /// Promoted windows whose scope encloses the current point of construction, in the order in which they started.
     windows: Vec<PromotedWindow<'c, 't>>,
@@ -573,7 +606,7 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Broadcasts the coordinates of one axis to the physical tile, including its padding lanes.
+    /// Broadcasts the coordinates of one axis to the physical tile, including its padding elements.
     fn axis_indices(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -670,7 +703,14 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             let mut inputs = Vec::new();
             for (parameter, pointer) in call.parameters().iter().zip(pointers) {
-                inputs.push(LoweringValue::Reference(self.window(block, parameter, *pointer, coordinates, active)?));
+                inputs.push(LoweringValue::Reference(self.window(
+                    block,
+                    call,
+                    parameter,
+                    *pointer,
+                    coordinates,
+                    active,
+                )?));
             }
             inputs.extend(coordinates.iter().copied().map(LoweringValue::Native));
             let empty_grid = call.grid().axes().iter().any(|axis| matches!(axis.extent(), Dimension::Static(0)));
@@ -733,7 +773,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut lower = |index: usize| {
             let instruction = &region.instructions()[index];
             self.charge(1)?;
-            if self.barriers_before.contains(&InstructionId::new(region.id(), index)) {
+            if self.ordering.barriers_before.contains(&InstructionId::new(region.id(), index)) {
                 self.charge(1)?;
                 block.append_operation(ttg::barrier(
                     ttg::BarrierAddressSpaces::GLOBAL_READ | ttg::BarrierAddressSpaces::GLOBAL_WRITE,
@@ -913,6 +953,15 @@ impl<'c, 't> Lowering<'c, 't> {
                     if !operation.is_infallible_for(data_type)
                         && scalar_values.get_or_insert_with(|| known_scalars(region))[output_ids[0].index()].is_none()
                     {
+                        // An assertion can terminate a thread before it reaches the next workgroup barrier.
+                        if self.ordering.checks_before_barriers.contains(&InstructionId::new(region.id(), index)) {
+                            return Err(Error::Unsupported {
+                                operation: operation.name(),
+                                reason: "a runtime dimension check can prevent threads from reaching a CTA barrier"
+                                    .into(),
+                            });
+                        }
+
                         let minimum = self.integer(block, *range.start() as i64)?;
                         let maximum = self.integer(block, *range.end() as i64)?;
 
@@ -991,17 +1040,15 @@ impl<'c, 't> Lowering<'c, 't> {
                     if let Some(window) = self.promoted(inputs[0].reference()?) =>
                 {
                     let reference = inputs[0].reference()?;
-                    let update =
-                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
+                    let update = self.update(block, operation, reference, inputs[1].native()?, &input_types[1])?;
                     let sum = append(block, arith::addf(self.windows[window].value, update, location)?)?;
                     self.windows[window].value = sum;
                     vec![]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(_)) => {
                     let reference = inputs[0].reference()?;
-                    let update =
-                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
-                    let (pointer, valid) = self.pointers(block, reference)?;
+                    let update = self.update(block, operation, reference, inputs[1].native()?, &input_types[1])?;
+                    let (pointer, valid) = self.pointers(block, reference, None)?;
                     let zero = append(
                         block,
                         arith::constant(self.context.float_attribute(self.context.float32_type(), 0.0), location)?,
@@ -1015,21 +1062,12 @@ impl<'c, 't> Lowering<'c, 't> {
                     block.append_operation(tt::store(pointer, sum, Some(valid), None, false, location)?)?;
                     vec![]
                 }
-                KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(_)) => {
+                KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(_))
+                | KernelOperation::MaskedAtomicAddUpdate(_) => {
                     let reference = inputs[0].reference()?;
-                    let update =
-                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
-                    let (pointer, valid) = self.pointers(block, reference)?;
-                    block.append_operation(tt::atomic_rmw(
-                        tt::RmwOp::FloatAdd,
-                        pointer,
-                        update,
-                        Some(valid),
-                        tt::MemSemantic::AcquireRelease,
-                        tt::MemSyncScope::Gpu,
-                        self.r#type(DataType::F32, &reference.shape)?,
-                        location,
-                    )?)?;
+                    let update = self.update(block, operation, reference, inputs[1].native()?, &input_types[1])?;
+                    let mask = inputs.get(2).map(LoweringValue::native).transpose()?;
+                    self.atomic_add(block, operation, reference, update, mask)?;
                     vec![]
                 }
                 KernelOperation::TileLoad(_) | KernelOperation::TileStore(_) => {
@@ -1052,13 +1090,36 @@ impl<'c, 't> Lowering<'c, 't> {
 
                     let mut reference = inputs[0].reference()?.clone();
                     reference.shape = shape.to_vec();
+
+                    let known = scalar_values.get_or_insert_with(|| known_scalars(region));
+                    let multiples = known_multiples(region, known);
+                    let in_bounds = match operation {
+                        KernelOperation::TileLoad(load) => load.boundary_policy() == BoundaryPolicy::InBounds,
+                        KernelOperation::TileStore(store) => store.boundary_policy() == BoundaryPolicy::InBounds,
+                        _ => unreachable!(),
+                    };
+
                     for (axis, start) in reference.starts.iter_mut().enumerate() {
                         *start = append(block, arith::addi(*start, inputs[axis + 1].native()?, location)?)?;
+                        let index = input_ids[axis + 1].index();
+                        let allocation = reference.allocation[reference.axes[axis]];
+                        let facts = &mut reference.facts[axis];
+                        facts.origin =
+                            facts.origin.zip(known[index]).and_then(|(origin, index)| origin.checked_add(index));
+                        facts.multiple = greatest_common_divisor(facts.multiple, multiples[index]);
+                        facts.inside = (facts.inside && in_bounds)
+                            || facts.origin.zip(facts.bound).is_some_and(|(origin, bound)| {
+                                AxisFacts::contains(origin, shape[axis], bound, allocation)
+                            });
                     }
 
                     let value = inputs[inputs.len() - 1].native()?;
-                    if matches!(operation, KernelOperation::TileStore(_)) {
-                        self.write(block, &reference, value, None)?;
+                    if let KernelOperation::TileStore(store) = operation {
+                        if store.is_atomic() {
+                            self.atomic_add(block, operation, &reference, value, None)?;
+                        } else {
+                            self.write(block, &reference, value, None)?;
+                        }
                         vec![]
                     } else {
                         let other = self.splat(block, value, reference.data_type, &reference.shape)?;
@@ -1132,8 +1193,8 @@ impl<'c, 't> Lowering<'c, 't> {
                         })?;
                     let condition = region.with_id(instruction.regions()[0])?;
                     let body = region.with_id(instruction.regions()[1])?;
-                    let pipeline = self.pipelines.get(&InstructionId::new(region.id(), index)).cloned();
-                    self.bounded_while(block, [condition, body], &inputs, bound as i64, pipeline, empty_grid)?
+                    let counted = self.counted_loops.get(&InstructionId::new(region.id(), index)).cloned();
+                    self.bounded_while(block, [condition, body], &inputs, bound as i64, counted, empty_grid)?
                 }
                 operation => {
                     return Err(Error::Unsupported {
@@ -1248,7 +1309,7 @@ impl<'c, 't> Lowering<'c, 't> {
         [condition_region, body_region]: [RegionRef<'_, ArrayIrValue<Array>, KernelOperation>; 2],
         inputs: &[LoweringValue<'c, 't>],
         bound: i64,
-        pipeline: Option<Pipeline>,
+        counted: Option<CountedLoop>,
         empty_grid: bool,
     ) -> Result<Vec<LoweringValue<'c, 't>>, Error> {
         let predicate = &condition_region.atoms()[condition_region.output_ids()[0].index()];
@@ -1262,7 +1323,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // A counted loop takes its counter from the induction variable. The other loop carries and promoted windows
         // have the same order in both forms. Only the general loop needs a separate iteration counter.
-        let counter = pipeline.as_ref().map(|pipeline| pipeline.counter);
+        let counter = counted.as_ref().map(|counted| counted.counter);
         let mut initial = inputs
             .iter()
             .enumerate()
@@ -1277,7 +1338,7 @@ impl<'c, 't> Lowering<'c, 't> {
             initial.iter().map(|value| Ok((value.r#type()?, location))).collect::<Result<Vec<_>, Error>>()?;
         let wide = self.context.signless_integer_type(64);
 
-        let (operation, final_counter) = if let Some(Pipeline { counter, range, limit, stages }) = pipeline {
+        let (operation, final_counter) = if let Some(CountedLoop { counter, range, limit, stages }) = counted {
             let lower = self.integer(block, range.start as i64)?;
             let mut upper = self.integer(block, range.end as i64)?;
             let step = self.integer(block, 1)?;
@@ -1309,8 +1370,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.loop_body(&mut body, body_region, inputs, Some((counter, induction)), count, empty_grid)?;
             body.append_operation(scf::r#yield(&yielded, location)?)?;
             let mut operation = scf::r#for(lower, upper, step, &initial, false, body.try_into()?, location)?;
-            let stages = self.context.integer_attribute(self.context.signless_integer_type(32), stages as i64);
-            operation.set_discardable_attribute("tt.num_stages", stages);
+            if let Some(stages) = stages {
+                let stages =
+                    self.context.integer_attribute(self.context.signless_integer_type(32), stages.get() as i64);
+                operation.set_discardable_attribute("tt.num_stages", stages);
+            }
+
             (block.append_operation(operation)?, Some((counter, end)))
         } else {
             initial.push(self.integer(block, 0)?);
@@ -1461,11 +1526,11 @@ pub(super) fn lower_for_target<'c, 't>(
         });
     }
 
-    let MemoryOrdering { promotions, barriers_before } = validate_memory_ordering(kernel)?;
+    let ordering = validate_memory_ordering(kernel)?;
 
     context.load_dialect(DialectHandle::triton_tt()?)?;
 
-    if let Some(first) = barriers_before.iter().min() {
+    if let Some(first) = ordering.barriers_before.iter().min() {
         let instruction = kernel.definition().body().instruction(*first)?;
         let barriers = DialectHandle::triton_ttg().map_err(|_| {
             Error::Unsupported {
@@ -1480,17 +1545,16 @@ pub(super) fn lower_for_target<'c, 't>(
     context.load_dialect(DialectHandle::arith()?)?;
     context.load_dialect(DialectHandle::scf()?)?;
 
-    let mut pipelines = HashMap::new();
+    let mut counted_loops = HashMap::new();
     for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
         if let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation()
-            && let Some(stages) = operation.pipeline_stages()
-            && let Some(pipeline) = Pipeline::new(kernel, id, stages.get())
+            && let Some(counted) = CountedLoop::new(kernel, id, operation.pipeline_stages())
         {
-            let pipeline = pipeline.map_err(|reason| {
+            let counted = counted.map_err(|reason| {
                 Error::Unsupported { operation: WHILE_OPERATION_NAME, reason: reason.into() }
                     .at_instruction(id, instruction.provenance())
             })?;
-            pipelines.insert(id, pipeline);
+            counted_loops.insert(id, counted);
         }
     }
 
@@ -1501,10 +1565,13 @@ pub(super) fn lower_for_target<'c, 't>(
         location,
         remaining: options.maximum_instructions(),
         maximum_tile_elements: options.maximum_tile_elements(),
-        explicit_maximum: matches!(target, Target::Cuda { major: 10, minor: 0 }),
-        promotions,
-        barriers_before,
-        pipelines,
+        cuda_capability: match target {
+            Target::Cuda { major, minor } => Some((*major, *minor)),
+            Target::Rocm { .. } => None,
+        },
+        accelerated: false,
+        ordering,
+        counted_loops,
         windows: Vec::new(),
     };
 
@@ -1563,12 +1630,25 @@ pub(super) fn lower_for_target<'c, 't>(
     lowering.grid(&mut block, kernel, &pointers, &mut coordinates, active, 0)?;
     block.append_operation(tt::r#return(&[], location)?)?;
 
+    // Triton uses pointer divisibility to select vector loads, vector stores and asynchronous copies. Only the CUDA
+    // launcher checks the alignment of each device pointer, including when the caller supplies a slice of a buffer.
+    let divisibilities = match target {
+        Target::Cuda { .. } => {
+            let divisibility = context.dictionary_attribute(&[context.named_attribute(
+                context.identifier("tt.divisibility"),
+                context.integer_attribute(context.signless_integer_type(32), CUDA_POINTER_ALIGNMENT as i64),
+            )]);
+            Some(context.array_attribute(&vec![divisibility; pointer_types.len()]))
+        }
+        Target::Rocm { .. } => None,
+    };
+
     let signature = context.function_type(&pointer_types, &[] as &[TypeRef<'_, '_>]);
     module.body()?.append_operation(tt::func(
         "ryft_kernel",
         signature.as_ref(),
         Some("public"),
-        None,
+        divisibilities,
         None,
         block.try_into()?,
         location,
@@ -1581,7 +1661,13 @@ pub(super) fn lower_for_target<'c, 't>(
         });
     }
 
-    Ok(Lowered { module, grid: [count.max(1) as u32, 1, 1], parameter_types })
+    Ok(Lowered {
+        module,
+        grid: [count.max(1) as u32, 1, 1],
+        parameter_types,
+        ordered_atomics: lowering.ordering.ordered_atomics,
+        accelerated: lowering.accelerated,
+    })
 }
 
 /// Appends one-result operations while preserving context-owned native lifetimes.
@@ -1660,8 +1746,6 @@ fn validate_dimension(r#type: &DimensionType) -> Result<(), Error> {
 mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use std::env::var;
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
-    use std::num::NonZeroUsize;
     #[cfg(feature = "cuda")]
     use std::str::from_utf8;
 
@@ -1669,11 +1753,11 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, ArraySliceAxis, AssertOperation, Compare, ConditionOperation, Context as CoreContext, DimensionBounds,
-        DimensionFromScalarOperation, DimensionSizeOperation, DimensionType, DimensionVariable, DotAlgorithm,
-        DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClasses, MAX_DIMENSION_EXTENT,
-        Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation,
-        ReferenceWrite, ReferenceWriteOperation, Shape, TypeError, WhileOperation,
+        ArrayElement, ArraySliceAxis, AssertOperation, Compare, ConditionOperation, Context as CoreContext,
+        DimensionBounds, DimensionFromScalarOperation, DimensionSizeOperation, DimensionType, DimensionVariable,
+        DotAlgorithm, DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClasses,
+        MAX_DIMENSION_EXTENT, Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation,
+        ReferenceSwapOperation, ReferenceWrite, ReferenceWriteOperation, Shape, TypeError, WhileOperation,
     };
     use ryft_kernels::{
         BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension,
@@ -1683,16 +1767,19 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::{CmpiOperation, CmpiOperationRef, IntegerComparisonPredicate};
     use ryft_mlir::dialects::triton::tt::{
-        AtomicRmwOperation, AtomicRmwOperationRef, DotOperation as TritonDotOperation, DotOperationRef, InputPrecision,
-        MemSemantic, MemSyncScope, RmwOp, StoreOperation, StoreOperationRef,
+        AtomicCasOperation, AtomicCasOperationRef, AtomicRmwOperation, AtomicRmwOperationRef,
+        DotOperation as TritonDotOperation, DotOperationRef, InputPrecision, MemSemantic, MemSyncScope, RmwOp,
+        StoreOperation, StoreOperationRef,
     };
     use ryft_mlir::{OpRef, OperationRef, OperationResultRef, Region, WalkOrder, WalkResult};
 
+    #[cfg(feature = "cuda")]
+    use ryft_cuda::CudaArtifactFormat;
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use ryft_kernels::KernelCompiler;
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
-    use crate::kernels::tests::native_targets;
+    use crate::kernels::tests::{native_targets, operation_cases};
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use crate::kernels::{Artifact, Compiler};
 
@@ -1760,10 +1847,10 @@ mod tests {
             location: context.unknown_location(),
             remaining: options.maximum_instructions(),
             maximum_tile_elements: options.maximum_tile_elements(),
-            explicit_maximum: false,
-            promotions: Vec::new(),
-            barriers_before: HashSet::new(),
-            pipelines: HashMap::new(),
+            cuda_capability: Some((12, 1)),
+            accelerated: false,
+            ordering: MemoryOrdering::default(),
+            counted_loops: HashMap::new(),
             windows: Vec::new(),
         }
     }
@@ -1850,6 +1937,25 @@ mod tests {
         #[inout(data_type = F32, rank = 0)] total: &mut Array,
     ) {
         total.atomic_accumulate(input.load().sum([0]));
+    }
+
+    /// Orders whole, masked and tiled additions across parameters and loop iterations.
+    #[kernel(crate = "ryft_kernels")]
+    fn ordered_additions<T: ArrayElement>(
+        #[inout(data_type = T, rank = 1)] state: &mut Array,
+        #[inout(data_type = T, rank = 1)] other: &mut Array,
+    ) {
+        let values = ones::<T>([4]);
+        state.atomic_accumulate(values);
+        other.atomic_accumulate_where(values, iota::<u32>(4) < 3u32);
+        let tiles = state.tiles([2]);
+        let mut i = 0u32;
+
+        #[bound(2)]
+        while i < 2u32 {
+            tiles.atomic_accumulate([i], ones::<T>([2]));
+            i += 1u32;
+        }
     }
 
     /// Zeroes the output at the first step of a sequential axis and accumulates every masked input window into it.
@@ -2020,6 +2126,21 @@ mod tests {
         let value = values.load();
         for step in 0..values.shape()[0] {
             values.store(value + value);
+        }
+    }
+
+    /// Adds consecutive blocks to the same partial tile, reading the preceding iteration's result.
+    #[kernel(crate = "ryft_kernels")]
+    fn update_tiles(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[inout(data_type = F32, rank = 1)] state: &mut Array,
+    ) {
+        let updates = input.tiles([4]).pad(0.0);
+        let tiles = state.tiles([4]).pad(0.0);
+        for i in 0..input.shape()[0].div_ceil(4) {
+            // These small inputs use a `U32` tile index to avoid a runtime assertion before the barrier.
+            let update = updates.load([i as u32]);
+            tiles.store([1], tiles.load([1]) + update);
         }
     }
 
@@ -2310,6 +2431,11 @@ mod tests {
         assert_eq!(first.grid, [4, 1, 1]);
         assert_eq!(first.parameter_types, vec![r#type; 3]);
         assert_eq!(first.module.to_string(), second.module.to_string());
+
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        let amd =
+            lower_for_target(&context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert!(!amd.module.to_string().contains("tt.divisibility"));
     }
 
     #[test]
@@ -2580,8 +2706,8 @@ mod tests {
         let mut values = vec![-2.0f32; 128];
         values.extend([3.0; 128]);
         values.extend((0..128).map(|index| index as f32 - 64.0));
-        let retained = Array::vector(values.iter().map(|x| x.max(0.0)).collect::<Vec<_>>()).unwrap();
-        let negatives = Array::vector(values.iter().map(|x| x.min(0.0)).collect::<Vec<_>>()).unwrap();
+        let retained = Array::vector(values.iter().map(|&x| x.max(0.0)).collect::<Vec<_>>()).unwrap();
+        let negatives = Array::vector(values.iter().map(|&x| x.min(0.0)).collect::<Vec<_>>()).unwrap();
         let input = Array::vector(values).unwrap();
         assert_eq!(extract_negatives(&input), Ok((retained, negatives)));
 
@@ -2595,7 +2721,7 @@ mod tests {
         let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default());
         if DialectHandle::triton_ttg().is_err() {
             assert!(matches!(lowered.map_err(Error::into_cause),
-                Err(Error::Unsupported { operation: "masked_swap", reason })
+                Err(Error::Unsupported { reason, .. })
                 if reason == "the linked native archive lacks TritonGPU barriers"));
             return;
         }
@@ -2617,56 +2743,6 @@ mod tests {
         assert_eq!(operations, ["tt.load", "ttg.barrier", "arith.select", "arith.select", "tt.store", "tt.store"]);
     }
 
-    #[test]
-    fn test_lower_extract_negatives_rejections() {
-        let definition = extract_negatives::definition(&ArrayType::new_static(DataType::F32, [384])).unwrap();
-        let parallel = definition.operation();
-        let grid = Grid::new(vec![GridAxis::sequential(3usize)]).unwrap();
-        let sequential = KernelCallOperation::new(grid, parallel.parameters().to_vec()).unwrap();
-        let mutable = definition.with_parameter_access(1, KernelParameterAccess::ReadWrite).unwrap();
-
-        for (call, computed, checked) in [
-            (&sequential, false, false),
-            (parallel, true, false),
-            (parallel, false, true),
-            (mutable.operation(), false, false),
-        ] {
-            let rejected = KernelDefinition::trace(call.clone(), |(references, _)| {
-                let context = references[0].context();
-
-                // An unrelated checked conversion can stop a thread before it reaches the barrier.
-                if checked {
-                    let scalar = context.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
-                    context.bind(
-                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(DimensionType::new(
-                            "extent",
-                            DimensionBounds::new(0, Some(4))?,
-                        ))),
-                        vec![],
-                        &[scalar],
-                    )?;
-                }
-
-                let value = references[0].read()?;
-                let mask = context.window_mask(&references[0])?;
-                let previous = context.masked_swap(&references[0], &value, &mask, 0.0f32)?;
-                let output = if computed { previous.add(&previous)? } else { previous };
-                references[1].write(&output)
-            })
-            .unwrap();
-
-            assert_eq!(rejected.body().effects().classes().contains(EffectClass::OrderedAssertion), checked);
-            assert_eq!(
-                rejection(&rejected),
-                (
-                    "reference_write",
-                    "values read from a read-write parameter may reach memory only elementwise through its own write"
-                        .to_owned(),
-                ),
-            );
-        }
-    }
-
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_lower_private_scratch_and_arithmetic_native() {
@@ -2676,32 +2752,46 @@ mod tests {
 
         let compiler = Compiler::new();
         let vector = ArrayType::new_static(DataType::F32, [67]);
+        let state = ArrayType::new_static(DataType::F32, [4]);
+        let wide_state = ArrayType::new_static(DataType::I64, [4]);
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
-        for definition in [
+        let definitions = [
             scratch_copy::definition(&vector).unwrap(),
             async_copy::definition(&vector).unwrap(),
             async_copy::definition(&vector).unwrap().batched(2, &[Some(1), Some(1)], 10).unwrap(),
             non_positive_exp_sum::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap(),
             extract_negatives::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap(),
-        ] {
-            // The native bridge rejects unresolved device functions, including any external math dependencies.
-            let kernel = definition.verify().unwrap();
-            for target in native_targets() {
+            update_tiles::definition(&vector, &vector).unwrap(),
+            ordered_additions::definition::<i64>(&wide_state, &wide_state).unwrap(),
+        ];
+        for target in native_targets() {
+            let addition = match target {
+                Target::Cuda { .. } => ordered_additions::definition::<f32>(&state, &state).unwrap(),
+                Target::Rocm { .. } => parallel_sum::definition(&state, &ArrayType::scalar(DataType::F32)).unwrap(),
+            };
+
+            let cases = operation_cases(&target).into_iter().map(|(_, definition, _)| definition).collect::<Vec<_>>();
+            for definition in definitions.iter().chain([&addition]).chain(&cases) {
+                // The native bridge rejects unresolved device functions, including any external math dependencies.
+                let kernel = definition.verify().unwrap();
                 let compiled = compiler.compile(&kernel, &target, &options, &schedule).unwrap();
-                assert_eq!(compiled.parameter_types().len(), 2);
+                let parameter_count = definition.operation().parameters().len();
+                assert_eq!(compiled.parameter_types().len(), parameter_count);
                 match compiled.artifact() {
                     #[cfg(feature = "cuda")]
-                    Artifact::Cuda(artifact) => {
+                    Artifact::Cuda(artifact) if artifact.format() == CudaArtifactFormat::Ptx => {
                         let ptx = from_utf8(artifact.bytes()).unwrap();
                         assert!(!ptx.contains(".extern .func"));
                         if !validate_memory_ordering(&kernel).unwrap().barriers_before.is_empty() {
                             assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
                         }
                     }
+                    #[cfg(feature = "cuda")]
+                    Artifact::Cuda(artifact) => assert_eq!(artifact.format(), CudaArtifactFormat::Cubin),
                     #[cfg(feature = "rocm")]
-                    Artifact::Rocm(artifact) => assert_eq!(artifact.parameter_count(), 2),
+                    Artifact::Rocm(artifact) => assert_eq!(artifact.parameter_count(), parameter_count),
                 }
             }
         }
@@ -2757,7 +2847,7 @@ mod tests {
     #[test]
     fn test_lower_loop_pipeline_stages() {
         // The first loop carries a promoted window and returns its final counter. The second uses a literal limit
-        // greater than its semantic bound. The last loop takes the kernel default.
+        // greater than its semantic bound.
         #[kernel(crate = "ryft_kernels")]
         fn count(
             #[input(data_type = U32, rank = 0)] length: &Array,
@@ -2792,14 +2882,15 @@ mod tests {
         let definition = count::definition(&scalar, &scalar).unwrap();
         let kernel = definition.verify().unwrap();
         let context = Context::new();
-        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let lowered = lower(&context, &kernel, &Options::default(), &schedule).unwrap();
+
+        // The first and last loops use the same depth. Only the explicit request sets the attribute.
         let loops = operations(&lowered.module, "scf.for");
-        assert_eq!(loops.len(), 2);
-        for (operation, stages) in loops.iter().zip([3, 1]) {
-            assert_eq!(operation.integer_attribute("tt.num_stages").unwrap().signless_value(), stages);
-        }
-        let general = operations(&lowered.module, "scf.while");
-        assert_eq!(general.len(), 1);
+        assert_eq!(loops.len(), 3);
+        assert_eq!(loops[0].integer_attribute("tt.num_stages").unwrap().signless_value(), 3);
+        assert_eq!(loops[1].integer_attribute("tt.num_stages").unwrap().signless_value(), 1);
+        assert!(!loops[2].has_attribute("tt.num_stages"));
 
         // The runtime upper bound widens the unsigned limit before clipping it. The literal bound clips exactly.
         let upper = loops[0].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
@@ -2810,7 +2901,7 @@ mod tests {
         assert_eq!(upper.integer_attribute("value").unwrap().signless_value(), 4);
 
         // Each following loop consumes the clipped upper bound converted back to the U32 counter type.
-        for (source, consumer, position) in [(loops[0], loops[1], 3), (loops[1], general[0], 1)] {
+        for (source, consumer, position) in [(loops[0], loops[1], 3), (loops[1], loops[2], 4)] {
             let input = consumer.operand_value(position).unwrap().cast::<OperationResultRef>().unwrap();
             let counter = input.operation().unwrap();
             assert_eq!(counter.name().as_str().unwrap(), "arith.trunci");
@@ -2971,14 +3062,13 @@ mod tests {
         assert_eq!(operations(&lowered.module, "scf.yield").len(), 2);
         assert!(operations(&lowered.module, "tt.load").is_empty());
 
-        // Only the final write remains. Its scalar mask includes the false grid activity flag.
+        // Only the final write remains. Its scalar mask is the false grid activity flag.
         let stores = operations(&lowered.module, "tt.store");
         assert_eq!(stores.len(), 1);
         let store = unsafe { stores[0].cast::<StoreOperationRef>() }.unwrap();
-        let mask = store.mask().unwrap().unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
-        assert_eq!(mask.name().as_str().unwrap(), "arith.andi");
-        let active = mask.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap();
-        assert_eq!(active.operation().unwrap().integer_attribute("value").unwrap().signless_value(), 0);
+        let active = store.mask().unwrap().unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(active.name().as_str().unwrap(), "arith.constant");
+        assert_eq!(active.integer_attribute("value").unwrap().signless_value(), 0);
     }
 
     #[test]
@@ -2995,7 +3085,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %c2_i64 = arith.constant 2 : i64
@@ -3175,7 +3265,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %true = arith.constant true
@@ -3187,117 +3277,54 @@ mod tests {
                 %3 = arith.addi %c0_i64_0, %c2_i64_1 : i64
                 %cst = arith.constant 0.000000e+00 : f32
                 %4 = tt.splat %cst : f32 -> tensor<2xf32>
-                %true_2 = arith.constant true
-                %5 = tt.splat %true_2 : i1 -> tensor<2xi1>
-                %6 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %7 = tt.reshape %6 : tensor<2xi32> -> tensor<2xi32>
-                %8 = arith.extsi %7 : tensor<2xi32> to tensor<2xi64>
-                %9 = tt.broadcast %8 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_3 = arith.constant 2 : i64
-                %10 = tt.splat %c2_i64_3 : i64 -> tensor<2xi64>
-                %11 = arith.cmpi slt, %9, %10 : tensor<2xi64>
-                %12 = arith.andi %5, %11 : tensor<2xi1>
-                %13 = tt.splat %true : i1 -> tensor<2xi1>
-                %14 = arith.andi %12, %13 : tensor<2xi1>
-                %c0_i64_4 = arith.constant 0 : i64
-                %15 = tt.splat %c0_i64_4 : i64 -> tensor<2xi64>
-                %16 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %17 = arith.addi %16, %9 : tensor<2xi64>
-                %18 = tt.splat %3 : i64 -> tensor<2xi64>
-                %19 = arith.cmpi slt, %17, %18 : tensor<2xi64>
-                %20 = arith.andi %14, %19 : tensor<2xi1>
-                %c2_i64_5 = arith.constant 2 : i64
-                %21 = tt.splat %c2_i64_5 : i64 -> tensor<2xi64>
-                %22 = arith.cmpi sge, %17, %15 : tensor<2xi64>
-                %23 = arith.cmpi slt, %17, %21 : tensor<2xi64>
-                %24 = arith.andi %22, %23 : tensor<2xi1>
-                %25 = arith.andi %20, %24 : tensor<2xi1>
-                %c0_i64_6 = arith.constant 0 : i64
-                %26 = tt.splat %c0_i64_6 : i64 -> tensor<2xi64>
-                %27 = arith.select %24, %17, %26 : tensor<2xi1>, tensor<2xi64>
+                %c0_i64_2 = arith.constant 0 : i64
                 %c1_i64 = arith.constant 1 : i64
-                %28 = tt.splat %c1_i64 : i64 -> tensor<2xi64>
-                %29 = arith.muli %27, %28 : tensor<2xi64>
-                %30 = arith.addi %26, %29 : tensor<2xi64>
-                %31 = arith.select %25, %30, %26 : tensor<2xi1>, tensor<2xi64>
-                %32 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %33 = tt.addptr %32, %31 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %34 = tt.load %33, %25, %4 : tensor<2x!tt.ptr<f32>>
-                %cst_7 = arith.constant 0.000000e+00 : f32
-                %35 = tt.splat %cst_7 : f32 -> tensor<2xf32>
-                %true_8 = arith.constant true
-                %36 = tt.splat %true_8 : i1 -> tensor<2xi1>
-                %37 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %38 = tt.reshape %37 : tensor<2xi32> -> tensor<2xi32>
-                %39 = arith.extsi %38 : tensor<2xi32> to tensor<2xi64>
-                %40 = tt.broadcast %39 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_9 = arith.constant 2 : i64
-                %41 = tt.splat %c2_i64_9 : i64 -> tensor<2xi64>
-                %42 = arith.cmpi slt, %40, %41 : tensor<2xi64>
-                %43 = arith.andi %36, %42 : tensor<2xi1>
+                %5 = arith.muli %c0_i64_0, %c1_i64 : i64
+                %6 = arith.addi %c0_i64_2, %5 : i64
+                %7 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %8 = tt.reshape %7 : tensor<2xi32> -> tensor<2xi32>
+                %9 = arith.extsi %8 : tensor<2xi32> to tensor<2xi64>
+                %10 = tt.broadcast %9 : tensor<2xi64> -> tensor<2xi64>
+                %11 = arith.select %true, %6, %c0_i64_2 : i64
+                %12 = tt.splat %11 : i64 -> tensor<2xi64>
+                %13 = arith.addi %12, %10 : tensor<2xi64>
+                %14 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %15 = tt.addptr %14, %13 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %16 = tt.splat %true : i1 -> tensor<2xi1>
+                %17 = tt.load %15, %16, %4 : tensor<2x!tt.ptr<f32>>
+                %cst_3 = arith.constant 0.000000e+00 : f32
+                %18 = tt.splat %cst_3 : f32 -> tensor<2xf32>
+                %c0_i64_4 = arith.constant 0 : i64
+                %c1_i64_5 = arith.constant 1 : i64
+                %19 = arith.muli %c0_i64, %c1_i64_5 : i64
+                %20 = arith.addi %c0_i64_4, %19 : i64
+                %21 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %22 = tt.reshape %21 : tensor<2xi32> -> tensor<2xi32>
+                %23 = arith.extsi %22 : tensor<2xi32> to tensor<2xi64>
+                %24 = tt.broadcast %23 : tensor<2xi64> -> tensor<2xi64>
+                %25 = arith.select %true, %20, %c0_i64_4 : i64
+                %26 = tt.splat %25 : i64 -> tensor<2xi64>
+                %27 = arith.addi %26, %24 : tensor<2xi64>
+                %28 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %29 = tt.addptr %28, %27 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %30 = tt.splat %true : i1 -> tensor<2xi1>
+                %31 = tt.load %29, %30, %18 : tensor<2x!tt.ptr<f32>>
+                %32 = arith.addf %17, %31 : tensor<2xf32>
+                %c0_i64_6 = arith.constant 0 : i64
+                %c1_i64_7 = arith.constant 1 : i64
+                %33 = arith.muli %c0_i64_0, %c1_i64_7 : i64
+                %34 = arith.addi %c0_i64_6, %33 : i64
+                %35 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %36 = tt.reshape %35 : tensor<2xi32> -> tensor<2xi32>
+                %37 = arith.extsi %36 : tensor<2xi32> to tensor<2xi64>
+                %38 = tt.broadcast %37 : tensor<2xi64> -> tensor<2xi64>
+                %39 = arith.select %true, %34, %c0_i64_6 : i64
+                %40 = tt.splat %39 : i64 -> tensor<2xi64>
+                %41 = arith.addi %40, %38 : tensor<2xi64>
+                %42 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %43 = tt.addptr %42, %41 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
                 %44 = tt.splat %true : i1 -> tensor<2xi1>
-                %45 = arith.andi %43, %44 : tensor<2xi1>
-                %c0_i64_10 = arith.constant 0 : i64
-                %46 = tt.splat %c0_i64_10 : i64 -> tensor<2xi64>
-                %47 = tt.splat %c0_i64 : i64 -> tensor<2xi64>
-                %48 = arith.addi %47, %40 : tensor<2xi64>
-                %49 = tt.splat %2 : i64 -> tensor<2xi64>
-                %50 = arith.cmpi slt, %48, %49 : tensor<2xi64>
-                %51 = arith.andi %45, %50 : tensor<2xi1>
-                %c2_i64_11 = arith.constant 2 : i64
-                %52 = tt.splat %c2_i64_11 : i64 -> tensor<2xi64>
-                %53 = arith.cmpi sge, %48, %46 : tensor<2xi64>
-                %54 = arith.cmpi slt, %48, %52 : tensor<2xi64>
-                %55 = arith.andi %53, %54 : tensor<2xi1>
-                %56 = arith.andi %51, %55 : tensor<2xi1>
-                %c0_i64_12 = arith.constant 0 : i64
-                %57 = tt.splat %c0_i64_12 : i64 -> tensor<2xi64>
-                %58 = arith.select %55, %48, %57 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_13 = arith.constant 1 : i64
-                %59 = tt.splat %c1_i64_13 : i64 -> tensor<2xi64>
-                %60 = arith.muli %58, %59 : tensor<2xi64>
-                %61 = arith.addi %57, %60 : tensor<2xi64>
-                %62 = arith.select %56, %61, %57 : tensor<2xi1>, tensor<2xi64>
-                %63 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %64 = tt.addptr %63, %62 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %65 = tt.load %64, %56, %35 : tensor<2x!tt.ptr<f32>>
-                %66 = arith.addf %34, %65 : tensor<2xf32>
-                %true_14 = arith.constant true
-                %67 = tt.splat %true_14 : i1 -> tensor<2xi1>
-                %68 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %69 = tt.reshape %68 : tensor<2xi32> -> tensor<2xi32>
-                %70 = arith.extsi %69 : tensor<2xi32> to tensor<2xi64>
-                %71 = tt.broadcast %70 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_15 = arith.constant 2 : i64
-                %72 = tt.splat %c2_i64_15 : i64 -> tensor<2xi64>
-                %73 = arith.cmpi slt, %71, %72 : tensor<2xi64>
-                %74 = arith.andi %67, %73 : tensor<2xi1>
-                %75 = tt.splat %true : i1 -> tensor<2xi1>
-                %76 = arith.andi %74, %75 : tensor<2xi1>
-                %c0_i64_16 = arith.constant 0 : i64
-                %77 = tt.splat %c0_i64_16 : i64 -> tensor<2xi64>
-                %78 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %79 = arith.addi %78, %71 : tensor<2xi64>
-                %80 = tt.splat %3 : i64 -> tensor<2xi64>
-                %81 = arith.cmpi slt, %79, %80 : tensor<2xi64>
-                %82 = arith.andi %76, %81 : tensor<2xi1>
-                %c2_i64_17 = arith.constant 2 : i64
-                %83 = tt.splat %c2_i64_17 : i64 -> tensor<2xi64>
-                %84 = arith.cmpi sge, %79, %77 : tensor<2xi64>
-                %85 = arith.cmpi slt, %79, %83 : tensor<2xi64>
-                %86 = arith.andi %84, %85 : tensor<2xi1>
-                %87 = arith.andi %82, %86 : tensor<2xi1>
-                %c0_i64_18 = arith.constant 0 : i64
-                %88 = tt.splat %c0_i64_18 : i64 -> tensor<2xi64>
-                %89 = arith.select %86, %79, %88 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_19 = arith.constant 1 : i64
-                %90 = tt.splat %c1_i64_19 : i64 -> tensor<2xi64>
-                %91 = arith.muli %89, %90 : tensor<2xi64>
-                %92 = arith.addi %88, %91 : tensor<2xi64>
-                %93 = arith.select %87, %92, %88 : tensor<2xi1>, tensor<2xi64>
-                %94 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %95 = tt.addptr %94, %93 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %95, %66, %87 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                tt.store %43, %32, %44 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -3322,7 +3349,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %true = arith.constant true
@@ -3334,82 +3361,40 @@ mod tests {
                 %3 = arith.addi %c0_i64_0, %c2_i64_1 : i64
                 %cst = arith.constant 0.000000e+00 : f32
                 %4 = tt.splat %cst : f32 -> tensor<2xf32>
-                %true_2 = arith.constant true
-                %5 = tt.splat %true_2 : i1 -> tensor<2xi1>
-                %6 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %7 = tt.reshape %6 : tensor<2xi32> -> tensor<2xi32>
-                %8 = arith.extsi %7 : tensor<2xi32> to tensor<2xi64>
-                %9 = tt.broadcast %8 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_3 = arith.constant 2 : i64
-                %10 = tt.splat %c2_i64_3 : i64 -> tensor<2xi64>
-                %11 = arith.cmpi slt, %9, %10 : tensor<2xi64>
-                %12 = arith.andi %5, %11 : tensor<2xi1>
-                %13 = tt.splat %true : i1 -> tensor<2xi1>
-                %14 = arith.andi %12, %13 : tensor<2xi1>
-                %c0_i64_4 = arith.constant 0 : i64
-                %15 = tt.splat %c0_i64_4 : i64 -> tensor<2xi64>
-                %16 = tt.splat %c0_i64 : i64 -> tensor<2xi64>
-                %17 = arith.addi %16, %9 : tensor<2xi64>
-                %18 = tt.splat %2 : i64 -> tensor<2xi64>
-                %19 = arith.cmpi slt, %17, %18 : tensor<2xi64>
-                %20 = arith.andi %14, %19 : tensor<2xi1>
-                %c2_i64_5 = arith.constant 2 : i64
-                %21 = tt.splat %c2_i64_5 : i64 -> tensor<2xi64>
-                %22 = arith.cmpi sge, %17, %15 : tensor<2xi64>
-                %23 = arith.cmpi slt, %17, %21 : tensor<2xi64>
-                %24 = arith.andi %22, %23 : tensor<2xi1>
-                %25 = arith.andi %20, %24 : tensor<2xi1>
-                %c0_i64_6 = arith.constant 0 : i64
-                %26 = tt.splat %c0_i64_6 : i64 -> tensor<2xi64>
-                %27 = arith.select %24, %17, %26 : tensor<2xi1>, tensor<2xi64>
+                %c0_i64_2 = arith.constant 0 : i64
                 %c1_i64 = arith.constant 1 : i64
-                %28 = tt.splat %c1_i64 : i64 -> tensor<2xi64>
-                %29 = arith.muli %27, %28 : tensor<2xi64>
-                %30 = arith.addi %26, %29 : tensor<2xi64>
-                %31 = arith.select %25, %30, %26 : tensor<2xi1>, tensor<2xi64>
-                %32 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %33 = tt.addptr %32, %31 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %34 = tt.load %33, %25, %4 : tensor<2x!tt.ptr<f32>>
-                %true_7 = arith.constant true
-                %35 = tt.splat %true_7 : i1 -> tensor<2xi1>
-                %36 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %37 = tt.reshape %36 : tensor<2xi32> -> tensor<2xi32>
-                %38 = arith.extsi %37 : tensor<2xi32> to tensor<2xi64>
-                %39 = tt.broadcast %38 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_8 = arith.constant 2 : i64
-                %40 = tt.splat %c2_i64_8 : i64 -> tensor<2xi64>
-                %41 = arith.cmpi slt, %39, %40 : tensor<2xi64>
-                %42 = arith.andi %35, %41 : tensor<2xi1>
-                %43 = tt.splat %true : i1 -> tensor<2xi1>
-                %44 = arith.andi %42, %43 : tensor<2xi1>
-                %c0_i64_9 = arith.constant 0 : i64
-                %45 = tt.splat %c0_i64_9 : i64 -> tensor<2xi64>
-                %46 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %47 = arith.addi %46, %39 : tensor<2xi64>
-                %48 = tt.splat %3 : i64 -> tensor<2xi64>
-                %49 = arith.cmpi slt, %47, %48 : tensor<2xi64>
-                %50 = arith.andi %44, %49 : tensor<2xi1>
-                %c2_i64_10 = arith.constant 2 : i64
-                %51 = tt.splat %c2_i64_10 : i64 -> tensor<2xi64>
-                %52 = arith.cmpi sge, %47, %45 : tensor<2xi64>
-                %53 = arith.cmpi slt, %47, %51 : tensor<2xi64>
-                %54 = arith.andi %52, %53 : tensor<2xi1>
-                %55 = arith.andi %50, %54 : tensor<2xi1>
-                %c0_i64_11 = arith.constant 0 : i64
-                %56 = tt.splat %c0_i64_11 : i64 -> tensor<2xi64>
-                %57 = arith.select %54, %47, %56 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_12 = arith.constant 1 : i64
-                %58 = tt.splat %c1_i64_12 : i64 -> tensor<2xi64>
-                %59 = arith.muli %57, %58 : tensor<2xi64>
-                %60 = arith.addi %56, %59 : tensor<2xi64>
-                %61 = arith.select %55, %60, %56 : tensor<2xi1>, tensor<2xi64>
-                %62 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %63 = tt.addptr %62, %61 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %cst_13 = arith.constant 0.000000e+00 : f32
-                %64 = tt.splat %cst_13 : f32 -> tensor<2xf32>
-                %65 = tt.load %63, %55, %64 : tensor<2x!tt.ptr<f32>>
-                %66 = arith.addf %65, %34 : tensor<2xf32>
-                tt.store %63, %66, %55 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                %5 = arith.muli %c0_i64, %c1_i64 : i64
+                %6 = arith.addi %c0_i64_2, %5 : i64
+                %7 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %8 = tt.reshape %7 : tensor<2xi32> -> tensor<2xi32>
+                %9 = arith.extsi %8 : tensor<2xi32> to tensor<2xi64>
+                %10 = tt.broadcast %9 : tensor<2xi64> -> tensor<2xi64>
+                %11 = arith.select %true, %6, %c0_i64_2 : i64
+                %12 = tt.splat %11 : i64 -> tensor<2xi64>
+                %13 = arith.addi %12, %10 : tensor<2xi64>
+                %14 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %15 = tt.addptr %14, %13 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %16 = tt.splat %true : i1 -> tensor<2xi1>
+                %17 = tt.load %15, %16, %4 : tensor<2x!tt.ptr<f32>>
+                %c0_i64_3 = arith.constant 0 : i64
+                %c1_i64_4 = arith.constant 1 : i64
+                %18 = arith.muli %c0_i64_0, %c1_i64_4 : i64
+                %19 = arith.addi %c0_i64_3, %18 : i64
+                %20 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %21 = tt.reshape %20 : tensor<2xi32> -> tensor<2xi32>
+                %22 = arith.extsi %21 : tensor<2xi32> to tensor<2xi64>
+                %23 = tt.broadcast %22 : tensor<2xi64> -> tensor<2xi64>
+                %24 = arith.select %true, %19, %c0_i64_3 : i64
+                %25 = tt.splat %24 : i64 -> tensor<2xi64>
+                %26 = arith.addi %25, %23 : tensor<2xi64>
+                %27 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %28 = tt.addptr %27, %26 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %29 = tt.splat %true : i1 -> tensor<2xi1>
+                %cst_5 = arith.constant 0.000000e+00 : f32
+                %30 = tt.splat %cst_5 : f32 -> tensor<2xf32>
+                %31 = tt.load %28, %29, %30 : tensor<2x!tt.ptr<f32>>
+                %32 = arith.addf %31, %17 : tensor<2xf32>
+                tt.store %28, %32, %29 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -3435,12 +3420,258 @@ mod tests {
         let atomics = operations(&lowered.module, "tt.atomic_rmw");
         assert_eq!(atomics.len(), 1);
         let atomic = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
-        assert_eq!(atomic.atomic_rmw_op().unwrap().value().unwrap(), RmwOp::FloatAdd);
+        assert_eq!(atomic.atomic_rmw_op().unwrap().value(), Ok(RmwOp::FloatAdd));
+        assert_eq!(atomic.sem().unwrap().value(), Ok(MemSemantic::AcquireRelease));
+        assert_eq!(atomic.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
+        assert!(atomic.mask().unwrap().is_some());
+        assert!(!lowered.ordered_atomics);
+
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        let lowered =
+            lower_for_target(&context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        let atomics = operations(&lowered.module, "tt.atomic_cas");
+        assert_eq!(atomics.len(), 1);
+        let atomic = unsafe { atomics[0].cast::<AtomicCasOperationRef>() }.unwrap();
         assert_eq!(atomic.sem().unwrap().value().unwrap(), MemSemantic::AcquireRelease);
         assert_eq!(atomic.scope().unwrap().value().unwrap(), MemSyncScope::Gpu);
-        assert!(atomic.mask().unwrap().is_some());
+        assert!(operations(&lowered.module, "tt.atomic_rmw").is_empty());
         assert_eq!(atomic.val().unwrap().r#type().unwrap(), context.float32_type().as_ref());
         assert!(operations(&lowered.module, "tt.store").is_empty());
+    }
+
+    #[test]
+    fn test_lower_masked_atomic_add_update() {
+        #[kernel(crate = "ryft_kernels", grid(i = sequential(state.shape()[0].div_ceil(4))))]
+        fn update(#[inout(data_type = F32, rank = 1, block = [4], index = [i], boundary = masked)] state: &mut Array) {
+            state.atomic_accumulate_where(ones::<f32>([4]), iota::<u32>(4) < 2u32);
+        }
+
+        // Intersect the explicit comparison with the validity mask of the partial window.
+        let definition = update::definition(&ArrayType::new_static(DataType::F32, [3])).unwrap();
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let atomics = operations(&lowered.module, "tt.atomic_rmw");
+        let atomic = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
+        let mask = atomic.mask().unwrap().unwrap().cast::<OperationResultRef>().unwrap();
+        assert_eq!(mask.operation().unwrap().name().as_str().unwrap(), "arith.andi");
+
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        assert!(matches!(
+            lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "masked_atomic_add_update", reason })
+                if reason == "strict `F32` atomic additions on ROCm require a scalar window because `tt.atomic_cas` \
+                              cannot mask individual retries",
+        ));
+
+        // The first addition also needs a barrier when another iteration can precede it.
+        let definition = update::definition(&ArrayType::new_static(DataType::F32, [5])).unwrap();
+        let kernel = definition.verify().unwrap();
+        assert_eq!(validate_memory_ordering(&kernel).unwrap().barriers_before.len(), 1);
+    }
+
+    #[test]
+    fn test_lower_masked_atomic_add_update_rocm_scalar() {
+        #[kernel(crate = "ryft_kernels")]
+        fn update(#[inout(data_type = F32, rank = 0)] state: &mut Array) {
+            state.atomic_accumulate_where(ones::<f32>([]), zeros::<u32>([]) > 0u32);
+        }
+
+        let definition = update::definition(&ArrayType::scalar(DataType::F32)).unwrap();
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        let lowered =
+            lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+
+        // The false explicit mask must prevent the first access. A comparison with unchanged bits would still touch
+        // memory.
+        let loops = operations(&lowered.module, "scf.while");
+        assert_eq!(loops.len(), 1);
+        let mask = loops[0].operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(mask.name().as_str().unwrap(), "arith.andi");
+        let explicit = mask.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap();
+        assert_eq!(explicit.operation().unwrap().name().as_str().unwrap(), "arith.cmpi");
+        let before = loops[0].region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let condition = before.terminator().unwrap().unwrap();
+        assert_eq!(condition.operand_value(0).unwrap(), before.argument(1).unwrap().as_ref());
+
+        // Only the body can access storage. The bitwise mismatch controls the next attempt.
+        assert!(operations(&lowered.module, "tt.load").is_empty());
+        let after = loops[0].region(1).unwrap().blocks().unwrap().next().unwrap().unwrap();
+        let atomics = operations(&lowered.module, "tt.atomic_cas");
+        assert_eq!(atomics.len(), 1);
+        assert_eq!(atomics[0].parent_block().unwrap(), Some(after));
+        let yielded = after.terminator().unwrap().unwrap();
+        assert_eq!(yielded.operand_value(0).unwrap(), atomics[0].result(0).unwrap().as_ref());
+        let retry = yielded.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
+        assert_eq!(retry.name().as_str().unwrap(), "arith.cmpi");
+        // SAFETY: The operation name above identifies the integer comparison.
+        let comparison = unsafe { retry.cast::<CmpiOperationRef>() }.unwrap();
+        assert_eq!(comparison.predicate().unwrap(), IntegerComparisonPredicate::NotEqual);
+        assert_eq!(operations(&lowered.module, "tt.bitcast").len(), 2);
+    }
+
+    #[test]
+    fn test_lower_atomic_tile_store() {
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn update<T: ArrayElement>(
+            #[inout(data_type = T, rank = 1)] state: &mut Array,
+            #[inout(data_type = F32, rank = 1)] totals: &mut Array,
+        ) {
+            let tiles = state.tiles([2]);
+            let sums = totals.tiles([2]);
+
+            // Neither the repeated reductions nor the first strict addition after them require a barrier.
+            for j in 0..2 {
+                sums.reduce_sum([j], ones::<f32>([2]));
+            }
+            tiles.atomic_accumulate([i], ones::<T>([2]));
+        }
+
+        let state = |data_type| ArrayType::new_static(data_type, [3]);
+        let context = Context::new();
+        for (definition, width) in [
+            (update::definition::<u32>(&state(DataType::U32), &state(DataType::F32)).unwrap(), 32),
+            (update::definition::<i64>(&state(DataType::I64), &state(DataType::F32)).unwrap(), 64),
+        ] {
+            let kernel = definition.verify().unwrap();
+
+            // The restriction on ROCm concerns only strict floating-point additions.
+            for target in [Target::Cuda { major: 12, minor: 1 }, Target::Rocm { architecture: "gfx942".into() }] {
+                let lowered =
+                    lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+                        .unwrap();
+                assert!(operations(&lowered.module, "ttg.barrier").is_empty());
+                let atomics = operations(&lowered.module, "tt.atomic_rmw");
+                assert_eq!(atomics.len(), 2);
+                let reduction = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
+                assert_eq!(reduction.atomic_rmw_op().unwrap().value(), Ok(RmwOp::FloatAdd));
+                assert_eq!(reduction.sem().unwrap().value(), Ok(MemSemantic::Relaxed));
+                assert_eq!(reduction.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
+                assert!(reduction.mask().unwrap().is_some());
+
+                let addition = unsafe { atomics[1].cast::<AtomicRmwOperationRef>() }.unwrap();
+                assert_eq!(addition.atomic_rmw_op().unwrap().value(), Ok(RmwOp::Add));
+                assert_eq!(addition.sem().unwrap().value(), Ok(MemSemantic::AcquireRelease));
+                assert_eq!(addition.scope().unwrap().value(), Ok(MemSyncScope::Gpu));
+                assert!(addition.mask().unwrap().is_some());
+                assert!(atomics[1].to_string().contains(&format!("tensor<2xi{width}>")));
+            }
+        }
+    }
+
+    #[test]
+    fn test_lower_conditional_atomic_additions() {
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn update(#[inout(data_type = U32, rank = 1)] total: &mut Array) {
+            if i == 0 {
+                total.atomic_accumulate(ones::<u32>([2]));
+            } else {
+                total.atomic_accumulate(zeros::<u32>([2]));
+            }
+        }
+
+        // The two additions are mutually exclusive, so neither has a predecessor.
+        let definition = update::definition(&ArrayType::new_static(DataType::U32, [2])).unwrap();
+        let context = Context::new();
+        let kernel = definition.verify().unwrap();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert_eq!(operations(&lowered.module, "tt.atomic_rmw").len(), 2);
+        assert!(operations(&lowered.module, "ttg.barrier").is_empty());
+    }
+
+    #[test]
+    fn test_lower_atomic_addition_dimension_check() {
+        #[kernel(crate = "ryft_kernels", grid(i = sequential(STEPS)))]
+        fn update<const STEPS: usize>(
+            #[input(data_type = I32, rank = 0)] index: &Array,
+            #[inout(data_type = F32, rank = 1)] total: &mut Array,
+            #[inout(data_type = F32, rank = 1)] sums: &mut Array,
+        ) {
+            total.atomic_accumulate(ones::<f32>([2]));
+            total.atomic_accumulate(ones::<f32>([2]));
+            let tiles = sums.tiles([1]);
+            tiles.reduce_sum([index.load()], ones::<f32>([1]));
+        }
+
+        // Only a second step can reach a barrier after checking the signed index.
+        let index = ArrayType::scalar(DataType::I32);
+        let array = ArrayType::new_static(DataType::F32, [2]);
+        let single = update::definition::<1>(&index, &array, &array).unwrap();
+        let repeated = update::definition::<2>(&index, &array, &array).unwrap();
+        let kernel = single.verify().unwrap();
+        let ordering = validate_memory_ordering(&kernel).unwrap();
+        assert_eq!(ordering.barriers_before.len(), 1);
+        assert!(ordering.checks_before_barriers.is_empty());
+        let ordering = validate_memory_ordering(&repeated.verify().unwrap()).unwrap();
+        assert_eq!(ordering.checks_before_barriers.len(), 1);
+
+        if DialectHandle::triton_ttg().is_ok() {
+            let context = Context::new();
+            let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+            assert_eq!(operations(&lowered.module, "tt.assert").len(), 1);
+            assert_eq!(
+                rejection(&repeated).1,
+                "a runtime dimension check can prevent threads from reaching a CTA barrier"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lower_atomic_add_ordering() {
+        // The masked update can execute on different threads from the first update. Each iteration must also wait
+        // for the preceding update, including the previous iteration's.
+        let array = ArrayType::new_static(DataType::F32, [4]);
+        let definition = ordered_additions::definition::<f32>(&array, &array).unwrap();
+        let kernel = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&kernel).unwrap();
+        let mut ordered = ordering
+            .barriers_before
+            .iter()
+            .map(|&id| definition.body().instruction(id).unwrap().operation().name())
+            .collect::<Vec<_>>();
+        ordered.sort_unstable();
+        assert_eq!(ordered, ["masked_atomic_add_update", "tile_store"]);
+
+        let context = Context::new();
+        let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default());
+        if DialectHandle::triton_ttg().is_err() {
+            assert!(matches!(
+                lowered.map_err(Error::into_cause),
+                Err(Error::Unsupported { reason, .. })
+                    if reason == "the linked native archive lacks TritonGPU barriers",
+            ));
+            return;
+        }
+
+        let lowered = lowered.unwrap();
+
+        let mut sequence = Vec::new();
+        lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            let name = operation.name();
+            let name = name.as_str().unwrap();
+            if matches!(name, "tt.atomic_rmw" | "ttg.barrier" | "scf.for") {
+                sequence.push(name.to_owned());
+            }
+            WalkResult::Advance
+        });
+        assert!(lowered.ordered_atomics);
+        assert_eq!(
+            sequence,
+            ["tt.atomic_rmw", "ttg.barrier", "tt.atomic_rmw", "scf.for", "ttg.barrier", "tt.atomic_rmw"]
+        );
+
+        // Even the first addition, with a whole window and no explicit mask, can have a partial retry.
+        let target = Target::Rocm { architecture: "gfx942".into() };
+        assert!(matches!(
+            lower_for_target(&context, &kernel, &target, &Options::default(), &KernelSchedule::default())
+                .map_err(Error::into_cause),
+            Err(Error::Unsupported { operation: "reference_atomic_add_update", reason })
+                if reason == "strict `F32` atomic additions on ROCm require a scalar window because `tt.atomic_cas` \
+                              cannot mask individual retries",
+        ));
     }
 
     #[test]
@@ -3458,7 +3689,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %true = arith.constant true
@@ -3471,105 +3702,62 @@ mod tests {
                 %c0_i64_1 = arith.constant 0 : i64
                 %c2_i64_2 = arith.constant 2 : i64
                 %c1_i64 = arith.constant 1 : i64
-                %4 = scf.for %arg2 = %c0_i64_1 to %c2_i64_2 step %c1_i64 iter_args(%arg3 = %3) -> (tensor<2xf32>)  : \
-                    i64 {
-                  %c2_i64_9 = arith.constant 2 : i64
-                  %34 = arith.muli %arg2, %c2_i64_9 : i64
-                  %c2_i64_10 = arith.constant 2 : i64
-                  %35 = arith.addi %34, %c2_i64_10 : i64
-                  %c0_i64_11 = arith.constant 0 : i64
-                  %c2_i64_12 = arith.constant 2 : i64
-                  %36 = arith.addi %c0_i64_11, %c2_i64_12 : i64
-                  %c0_i64_13 = arith.constant 0 : i64
-                  %37 = arith.cmpi eq, %arg2, %c0_i64_13 : i64
-                  %38 = scf.if %37 -> (tensor<2xf32>) {
-                    %cst_20 = arith.constant 0.000000e+00 : f32
-                    %74 = tt.splat %cst_20 : f32 -> tensor<2xf32>
-                    scf.yield %74 : tensor<2xf32>
+                %4 = scf.for %arg2 = %c0_i64_1 to %c2_i64_2 step %c1_i64 iter_args(%arg3 = %3) -> (tensor<2xf32>)  : i64 {
+                  %c2_i64_5 = arith.constant 2 : i64
+                  %17 = arith.muli %arg2, %c2_i64_5 : i64
+                  %c2_i64_6 = arith.constant 2 : i64
+                  %18 = arith.addi %17, %c2_i64_6 : i64
+                  %c0_i64_7 = arith.constant 0 : i64
+                  %c2_i64_8 = arith.constant 2 : i64
+                  %19 = arith.addi %c0_i64_7, %c2_i64_8 : i64
+                  %c0_i64_9 = arith.constant 0 : i64
+                  %20 = arith.cmpi eq, %arg2, %c0_i64_9 : i64
+                  %21 = scf.if %20 -> (tensor<2xf32>) {
+                    %cst_13 = arith.constant 0.000000e+00 : f32
+                    %40 = tt.splat %cst_13 : f32 -> tensor<2xf32>
+                    scf.yield %40 : tensor<2xf32>
                   } else {
                     scf.yield %arg3 : tensor<2xf32>
                   }
-                  %true_14 = arith.constant true
-                  %39 = tt.splat %true_14 : i1 -> tensor<2xi1>
+                  %true_10 = arith.constant true
+                  %22 = tt.splat %true_10 : i1 -> tensor<2xi1>
                   %c0_i32 = arith.constant 0 : i32
-                  %40 = arith.bitcast %c0_i32 : i32 to f32
-                  %41 = tt.splat %40 : f32 -> tensor<2xf32>
-                  %true_15 = arith.constant true
-                  %42 = tt.splat %true_15 : i1 -> tensor<2xi1>
-                  %43 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                  %44 = tt.reshape %43 : tensor<2xi32> -> tensor<2xi32>
-                  %45 = arith.extsi %44 : tensor<2xi32> to tensor<2xi64>
-                  %46 = tt.broadcast %45 : tensor<2xi64> -> tensor<2xi64>
-                  %c2_i64_16 = arith.constant 2 : i64
-                  %47 = tt.splat %c2_i64_16 : i64 -> tensor<2xi64>
-                  %48 = arith.cmpi slt, %46, %47 : tensor<2xi64>
-                  %49 = arith.andi %42, %48 : tensor<2xi1>
-                  %50 = tt.splat %true : i1 -> tensor<2xi1>
-                  %51 = arith.andi %49, %50 : tensor<2xi1>
-                  %c0_i64_17 = arith.constant 0 : i64
-                  %52 = tt.splat %c0_i64_17 : i64 -> tensor<2xi64>
-                  %53 = tt.splat %34 : i64 -> tensor<2xi64>
-                  %54 = arith.addi %53, %46 : tensor<2xi64>
-                  %55 = tt.splat %35 : i64 -> tensor<2xi64>
-                  %56 = arith.cmpi slt, %54, %55 : tensor<2xi64>
-                  %57 = arith.andi %51, %56 : tensor<2xi1>
-                  %c4_i64 = arith.constant 4 : i64
-                  %58 = tt.splat %c4_i64 : i64 -> tensor<2xi64>
-                  %59 = arith.cmpi sge, %54, %52 : tensor<2xi64>
-                  %60 = arith.cmpi slt, %54, %58 : tensor<2xi64>
-                  %61 = arith.andi %59, %60 : tensor<2xi1>
-                  %62 = arith.andi %57, %61 : tensor<2xi1>
-                  %c0_i64_18 = arith.constant 0 : i64
-                  %63 = tt.splat %c0_i64_18 : i64 -> tensor<2xi64>
-                  %64 = arith.select %61, %54, %63 : tensor<2xi1>, tensor<2xi64>
-                  %c1_i64_19 = arith.constant 1 : i64
-                  %65 = tt.splat %c1_i64_19 : i64 -> tensor<2xi64>
-                  %66 = arith.muli %64, %65 : tensor<2xi64>
-                  %67 = arith.addi %63, %66 : tensor<2xi64>
-                  %68 = arith.select %62, %67, %63 : tensor<2xi1>, tensor<2xi64>
-                  %69 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                  %70 = tt.addptr %69, %68 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                  %71 = arith.andi %62, %39 : tensor<2xi1>
-                  %72 = tt.load %70, %71, %41 : tensor<2x!tt.ptr<f32>>
-                  %73 = arith.addf %38, %72 : tensor<2xf32>
-                  scf.yield %73 : tensor<2xf32>
+                  %23 = arith.bitcast %c0_i32 : i32 to f32
+                  %24 = tt.splat %23 : f32 -> tensor<2xf32>
+                  %c0_i64_11 = arith.constant 0 : i64
+                  %c1_i64_12 = arith.constant 1 : i64
+                  %25 = arith.muli %17, %c1_i64_12 : i64
+                  %26 = arith.addi %c0_i64_11, %25 : i64
+                  %27 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                  %28 = tt.reshape %27 : tensor<2xi32> -> tensor<2xi32>
+                  %29 = arith.extsi %28 : tensor<2xi32> to tensor<2xi64>
+                  %30 = tt.broadcast %29 : tensor<2xi64> -> tensor<2xi64>
+                  %31 = arith.select %true, %26, %c0_i64_11 : i64
+                  %32 = tt.splat %31 : i64 -> tensor<2xi64>
+                  %33 = arith.addi %32, %30 : tensor<2xi64>
+                  %34 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                  %35 = tt.addptr %34, %33 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                  %36 = tt.splat %true : i1 -> tensor<2xi1>
+                  %37 = arith.andi %36, %22 : tensor<2xi1>
+                  %38 = tt.load %35, %37, %24 : tensor<2x!tt.ptr<f32>>
+                  %39 = arith.addf %21, %38 : tensor<2xf32>
+                  scf.yield %39 : tensor<2xf32>
                 }
-                %true_3 = arith.constant true
-                %5 = tt.splat %true_3 : i1 -> tensor<2xi1>
-                %6 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %7 = tt.reshape %6 : tensor<2xi32> -> tensor<2xi32>
-                %8 = arith.extsi %7 : tensor<2xi32> to tensor<2xi64>
-                %9 = tt.broadcast %8 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_4 = arith.constant 2 : i64
-                %10 = tt.splat %c2_i64_4 : i64 -> tensor<2xi64>
-                %11 = arith.cmpi slt, %9, %10 : tensor<2xi64>
-                %12 = arith.andi %5, %11 : tensor<2xi1>
-                %13 = tt.splat %true : i1 -> tensor<2xi1>
-                %14 = arith.andi %12, %13 : tensor<2xi1>
-                %c0_i64_5 = arith.constant 0 : i64
-                %15 = tt.splat %c0_i64_5 : i64 -> tensor<2xi64>
-                %16 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %17 = arith.addi %16, %9 : tensor<2xi64>
-                %18 = tt.splat %2 : i64 -> tensor<2xi64>
-                %19 = arith.cmpi slt, %17, %18 : tensor<2xi64>
-                %20 = arith.andi %14, %19 : tensor<2xi1>
-                %c2_i64_6 = arith.constant 2 : i64
-                %21 = tt.splat %c2_i64_6 : i64 -> tensor<2xi64>
-                %22 = arith.cmpi sge, %17, %15 : tensor<2xi64>
-                %23 = arith.cmpi slt, %17, %21 : tensor<2xi64>
-                %24 = arith.andi %22, %23 : tensor<2xi1>
-                %25 = arith.andi %20, %24 : tensor<2xi1>
-                %c0_i64_7 = arith.constant 0 : i64
-                %26 = tt.splat %c0_i64_7 : i64 -> tensor<2xi64>
-                %27 = arith.select %24, %17, %26 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_8 = arith.constant 1 : i64
-                %28 = tt.splat %c1_i64_8 : i64 -> tensor<2xi64>
-                %29 = arith.muli %27, %28 : tensor<2xi64>
-                %30 = arith.addi %26, %29 : tensor<2xi64>
-                %31 = arith.select %25, %30, %26 : tensor<2xi1>, tensor<2xi64>
-                %32 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %33 = tt.addptr %32, %31 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %33, %4, %25 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                %c0_i64_3 = arith.constant 0 : i64
+                %c1_i64_4 = arith.constant 1 : i64
+                %5 = arith.muli %c0_i64_0, %c1_i64_4 : i64
+                %6 = arith.addi %c0_i64_3, %5 : i64
+                %7 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %8 = tt.reshape %7 : tensor<2xi32> -> tensor<2xi32>
+                %9 = arith.extsi %8 : tensor<2xi32> to tensor<2xi64>
+                %10 = tt.broadcast %9 : tensor<2xi64> -> tensor<2xi64>
+                %11 = arith.select %true, %6, %c0_i64_3 : i64
+                %12 = tt.splat %11 : i64 -> tensor<2xi64>
+                %13 = arith.addi %12, %10 : tensor<2xi64>
+                %14 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %15 = tt.addptr %14, %13 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %16 = tt.splat %true : i1 -> tensor<2xi1>
+                tt.store %15, %4, %16 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -3601,7 +3789,7 @@ mod tests {
         let mask = store.mask().unwrap().unwrap().cast::<OperationResultRef>().unwrap();
         assert_eq!(mask.operation().unwrap().name().as_str().unwrap(), "arith.andi");
 
-        // The masked update yields the previous carry for inactive lanes.
+        // The masked update yields the previous carry for inactive elements.
         let yields = operations(&lowered.module, "scf.yield");
         let update = yields.last().unwrap().operand_value(0).unwrap().cast::<OperationResultRef>().unwrap();
         let select = update.operation().unwrap();
@@ -3625,7 +3813,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %true = arith.constant true
@@ -3643,155 +3831,71 @@ mod tests {
                 %5 = arith.addi %c0_i64_3, %c2_i64_4 : i64
                 %cst_5 = arith.constant 0.000000e+00 : f32
                 %6 = tt.splat %cst_5 : f32 -> tensor<2xf32>
-                %true_6 = arith.constant true
-                %7 = tt.splat %true_6 : i1 -> tensor<2xi1>
-                %8 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %9 = tt.reshape %8 : tensor<2xi32> -> tensor<2xi32>
-                %10 = arith.extsi %9 : tensor<2xi32> to tensor<2xi64>
-                %11 = tt.broadcast %10 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_7 = arith.constant 2 : i64
-                %12 = tt.splat %c2_i64_7 : i64 -> tensor<2xi64>
-                %13 = arith.cmpi slt, %11, %12 : tensor<2xi64>
-                %14 = arith.andi %7, %13 : tensor<2xi1>
-                %15 = tt.splat %true : i1 -> tensor<2xi1>
-                %16 = arith.andi %14, %15 : tensor<2xi1>
-                %c0_i64_8 = arith.constant 0 : i64
-                %17 = tt.splat %c0_i64_8 : i64 -> tensor<2xi64>
-                %18 = tt.splat %c0_i64_1 : i64 -> tensor<2xi64>
-                %19 = arith.addi %18, %11 : tensor<2xi64>
-                %20 = tt.splat %4 : i64 -> tensor<2xi64>
-                %21 = arith.cmpi slt, %19, %20 : tensor<2xi64>
-                %22 = arith.andi %16, %21 : tensor<2xi1>
-                %c2_i64_9 = arith.constant 2 : i64
-                %23 = tt.splat %c2_i64_9 : i64 -> tensor<2xi64>
-                %24 = arith.cmpi sge, %19, %17 : tensor<2xi64>
-                %25 = arith.cmpi slt, %19, %23 : tensor<2xi64>
-                %26 = arith.andi %24, %25 : tensor<2xi1>
-                %27 = arith.andi %22, %26 : tensor<2xi1>
-                %c0_i64_10 = arith.constant 0 : i64
-                %28 = tt.splat %c0_i64_10 : i64 -> tensor<2xi64>
-                %29 = arith.select %26, %19, %28 : tensor<2xi1>, tensor<2xi64>
+                %c0_i64_6 = arith.constant 0 : i64
                 %c1_i64 = arith.constant 1 : i64
-                %30 = tt.splat %c1_i64 : i64 -> tensor<2xi64>
-                %31 = arith.muli %29, %30 : tensor<2xi64>
-                %32 = arith.addi %28, %31 : tensor<2xi64>
-                %33 = arith.select %27, %32, %28 : tensor<2xi1>, tensor<2xi64>
-                %34 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %35 = tt.addptr %34, %33 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %36 = tt.load %35, %27, %6 : tensor<2x!tt.ptr<f32>>
-                %cst_11 = arith.constant 0.000000e+00 : f32
-                %37 = tt.splat %cst_11 : f32 -> tensor<2xf32>
-                %true_12 = arith.constant true
-                %38 = tt.splat %true_12 : i1 -> tensor<2xi1>
-                %39 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %40 = tt.reshape %39 : tensor<2xi32> -> tensor<2xi32>
-                %41 = arith.extsi %40 : tensor<2xi32> to tensor<2xi64>
-                %42 = tt.broadcast %41 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_13 = arith.constant 2 : i64
-                %43 = tt.splat %c2_i64_13 : i64 -> tensor<2xi64>
-                %44 = arith.cmpi slt, %42, %43 : tensor<2xi64>
-                %45 = arith.andi %38, %44 : tensor<2xi1>
+                %7 = arith.muli %c0_i64_1, %c1_i64 : i64
+                %8 = arith.addi %c0_i64_6, %7 : i64
+                %9 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %10 = tt.reshape %9 : tensor<2xi32> -> tensor<2xi32>
+                %11 = arith.extsi %10 : tensor<2xi32> to tensor<2xi64>
+                %12 = tt.broadcast %11 : tensor<2xi64> -> tensor<2xi64>
+                %13 = arith.select %true, %8, %c0_i64_6 : i64
+                %14 = tt.splat %13 : i64 -> tensor<2xi64>
+                %15 = arith.addi %14, %12 : tensor<2xi64>
+                %16 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %17 = tt.addptr %16, %15 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %18 = tt.splat %true : i1 -> tensor<2xi1>
+                %19 = tt.load %17, %18, %6 : tensor<2x!tt.ptr<f32>>
+                %cst_7 = arith.constant 0.000000e+00 : f32
+                %20 = tt.splat %cst_7 : f32 -> tensor<2xf32>
+                %c0_i64_8 = arith.constant 0 : i64
+                %c1_i64_9 = arith.constant 1 : i64
+                %21 = arith.muli %c0_i64_1, %c1_i64_9 : i64
+                %22 = arith.addi %c0_i64_8, %21 : i64
+                %23 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %24 = tt.reshape %23 : tensor<2xi32> -> tensor<2xi32>
+                %25 = arith.extsi %24 : tensor<2xi32> to tensor<2xi64>
+                %26 = tt.broadcast %25 : tensor<2xi64> -> tensor<2xi64>
+                %27 = arith.select %true, %22, %c0_i64_8 : i64
+                %28 = tt.splat %27 : i64 -> tensor<2xi64>
+                %29 = arith.addi %28, %26 : tensor<2xi64>
+                %30 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %31 = tt.addptr %30, %29 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %32 = tt.splat %true : i1 -> tensor<2xi1>
+                %33 = tt.load %31, %32, %20 : tensor<2x!tt.ptr<f32>>
+                %cst_10 = arith.constant 0.000000e+00 : f32
+                %34 = tt.splat %cst_10 : f32 -> tensor<2xf32>
+                %c0_i64_11 = arith.constant 0 : i64
+                %c1_i64_12 = arith.constant 1 : i64
+                %35 = arith.muli %c0_i64_1, %c1_i64_12 : i64
+                %36 = arith.addi %c0_i64_11, %35 : i64
+                %37 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %38 = tt.reshape %37 : tensor<2xi32> -> tensor<2xi32>
+                %39 = arith.extsi %38 : tensor<2xi32> to tensor<2xi64>
+                %40 = tt.broadcast %39 : tensor<2xi64> -> tensor<2xi64>
+                %41 = arith.select %true, %36, %c0_i64_11 : i64
+                %42 = tt.splat %41 : i64 -> tensor<2xi64>
+                %43 = arith.addi %42, %40 : tensor<2xi64>
+                %44 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %45 = tt.addptr %44, %43 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
                 %46 = tt.splat %true : i1 -> tensor<2xi1>
-                %47 = arith.andi %45, %46 : tensor<2xi1>
-                %c0_i64_14 = arith.constant 0 : i64
-                %48 = tt.splat %c0_i64_14 : i64 -> tensor<2xi64>
-                %49 = tt.splat %c0_i64_1 : i64 -> tensor<2xi64>
-                %50 = arith.addi %49, %42 : tensor<2xi64>
-                %51 = tt.splat %4 : i64 -> tensor<2xi64>
-                %52 = arith.cmpi slt, %50, %51 : tensor<2xi64>
-                %53 = arith.andi %47, %52 : tensor<2xi1>
-                %c2_i64_15 = arith.constant 2 : i64
-                %54 = tt.splat %c2_i64_15 : i64 -> tensor<2xi64>
-                %55 = arith.cmpi sge, %50, %48 : tensor<2xi64>
-                %56 = arith.cmpi slt, %50, %54 : tensor<2xi64>
-                %57 = arith.andi %55, %56 : tensor<2xi1>
-                %58 = arith.andi %53, %57 : tensor<2xi1>
-                %c0_i64_16 = arith.constant 0 : i64
-                %59 = tt.splat %c0_i64_16 : i64 -> tensor<2xi64>
-                %60 = arith.select %57, %50, %59 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_17 = arith.constant 1 : i64
-                %61 = tt.splat %c1_i64_17 : i64 -> tensor<2xi64>
-                %62 = arith.muli %60, %61 : tensor<2xi64>
-                %63 = arith.addi %59, %62 : tensor<2xi64>
-                %64 = arith.select %58, %63, %59 : tensor<2xi1>, tensor<2xi64>
-                %65 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %66 = tt.addptr %65, %64 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %67 = tt.load %66, %58, %37 : tensor<2x!tt.ptr<f32>>
-                %cst_18 = arith.constant 0.000000e+00 : f32
-                %68 = tt.splat %cst_18 : f32 -> tensor<2xf32>
-                %true_19 = arith.constant true
-                %69 = tt.splat %true_19 : i1 -> tensor<2xi1>
-                %70 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %71 = tt.reshape %70 : tensor<2xi32> -> tensor<2xi32>
-                %72 = arith.extsi %71 : tensor<2xi32> to tensor<2xi64>
-                %73 = tt.broadcast %72 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_20 = arith.constant 2 : i64
-                %74 = tt.splat %c2_i64_20 : i64 -> tensor<2xi64>
-                %75 = arith.cmpi slt, %73, %74 : tensor<2xi64>
-                %76 = arith.andi %69, %75 : tensor<2xi1>
-                %77 = tt.splat %true : i1 -> tensor<2xi1>
-                %78 = arith.andi %76, %77 : tensor<2xi1>
-                %c0_i64_21 = arith.constant 0 : i64
-                %79 = tt.splat %c0_i64_21 : i64 -> tensor<2xi64>
-                %80 = tt.splat %c0_i64_1 : i64 -> tensor<2xi64>
-                %81 = arith.addi %80, %73 : tensor<2xi64>
-                %82 = tt.splat %4 : i64 -> tensor<2xi64>
-                %83 = arith.cmpi slt, %81, %82 : tensor<2xi64>
-                %84 = arith.andi %78, %83 : tensor<2xi1>
-                %c2_i64_22 = arith.constant 2 : i64
-                %85 = tt.splat %c2_i64_22 : i64 -> tensor<2xi64>
-                %86 = arith.cmpi sge, %81, %79 : tensor<2xi64>
-                %87 = arith.cmpi slt, %81, %85 : tensor<2xi64>
-                %88 = arith.andi %86, %87 : tensor<2xi1>
-                %89 = arith.andi %84, %88 : tensor<2xi1>
-                %c0_i64_23 = arith.constant 0 : i64
-                %90 = tt.splat %c0_i64_23 : i64 -> tensor<2xi64>
-                %91 = arith.select %88, %81, %90 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_24 = arith.constant 1 : i64
-                %92 = tt.splat %c1_i64_24 : i64 -> tensor<2xi64>
-                %93 = arith.muli %91, %92 : tensor<2xi64>
-                %94 = arith.addi %90, %93 : tensor<2xi64>
-                %95 = arith.select %89, %94, %90 : tensor<2xi1>, tensor<2xi64>
-                %96 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %97 = tt.addptr %96, %95 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %98 = tt.load %97, %89, %68 : tensor<2x!tt.ptr<f32>>
-                %99 = arith.addf %67, %98 : tensor<2xf32>
-                %true_25 = arith.constant true
-                %100 = tt.splat %true_25 : i1 -> tensor<2xi1>
-                %101 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %102 = tt.reshape %101 : tensor<2xi32> -> tensor<2xi32>
-                %103 = arith.extsi %102 : tensor<2xi32> to tensor<2xi64>
-                %104 = tt.broadcast %103 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_26 = arith.constant 2 : i64
-                %105 = tt.splat %c2_i64_26 : i64 -> tensor<2xi64>
-                %106 = arith.cmpi slt, %104, %105 : tensor<2xi64>
-                %107 = arith.andi %100, %106 : tensor<2xi1>
-                %108 = tt.splat %true : i1 -> tensor<2xi1>
-                %109 = arith.andi %107, %108 : tensor<2xi1>
-                %c0_i64_27 = arith.constant 0 : i64
-                %110 = tt.splat %c0_i64_27 : i64 -> tensor<2xi64>
-                %111 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %112 = arith.addi %111, %104 : tensor<2xi64>
-                %113 = tt.splat %2 : i64 -> tensor<2xi64>
-                %114 = arith.cmpi slt, %112, %113 : tensor<2xi64>
-                %115 = arith.andi %109, %114 : tensor<2xi1>
-                %c2_i64_28 = arith.constant 2 : i64
-                %116 = tt.splat %c2_i64_28 : i64 -> tensor<2xi64>
-                %117 = arith.cmpi sge, %112, %110 : tensor<2xi64>
-                %118 = arith.cmpi slt, %112, %116 : tensor<2xi64>
-                %119 = arith.andi %117, %118 : tensor<2xi1>
-                %120 = arith.andi %115, %119 : tensor<2xi1>
-                %c0_i64_29 = arith.constant 0 : i64
-                %121 = tt.splat %c0_i64_29 : i64 -> tensor<2xi64>
-                %122 = arith.select %119, %112, %121 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_30 = arith.constant 1 : i64
-                %123 = tt.splat %c1_i64_30 : i64 -> tensor<2xi64>
-                %124 = arith.muli %122, %123 : tensor<2xi64>
-                %125 = arith.addi %121, %124 : tensor<2xi64>
-                %126 = arith.select %120, %125, %121 : tensor<2xi1>, tensor<2xi64>
-                %127 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %128 = tt.addptr %127, %126 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %128, %99, %120 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                %47 = tt.load %45, %46, %34 : tensor<2x!tt.ptr<f32>>
+                %48 = arith.addf %33, %47 : tensor<2xf32>
+                %c0_i64_13 = arith.constant 0 : i64
+                %c1_i64_14 = arith.constant 1 : i64
+                %49 = arith.muli %c0_i64_0, %c1_i64_14 : i64
+                %50 = arith.addi %c0_i64_13, %49 : i64
+                %51 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %52 = tt.reshape %51 : tensor<2xi32> -> tensor<2xi32>
+                %53 = arith.extsi %52 : tensor<2xi32> to tensor<2xi64>
+                %54 = tt.broadcast %53 : tensor<2xi64> -> tensor<2xi64>
+                %55 = arith.select %true, %50, %c0_i64_13 : i64
+                %56 = tt.splat %55 : i64 -> tensor<2xi64>
+                %57 = arith.addi %56, %54 : tensor<2xi64>
+                %58 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %59 = tt.addptr %58, %57 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %60 = tt.splat %true : i1 -> tensor<2xi1>
+                tt.store %59, %48, %60 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -3812,7 +3916,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %true = arith.constant true
@@ -3830,79 +3934,37 @@ mod tests {
                 %5 = arith.addi %c0_i64_3, %c2_i64_4 : i64
                 %cst_5 = arith.constant 0.000000e+00 : f32
                 %6 = tt.splat %cst_5 : f32 -> tensor<2xf32>
-                %true_6 = arith.constant true
-                %7 = tt.splat %true_6 : i1 -> tensor<2xi1>
-                %8 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %9 = tt.reshape %8 : tensor<2xi32> -> tensor<2xi32>
-                %10 = arith.extsi %9 : tensor<2xi32> to tensor<2xi64>
-                %11 = tt.broadcast %10 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_7 = arith.constant 2 : i64
-                %12 = tt.splat %c2_i64_7 : i64 -> tensor<2xi64>
-                %13 = arith.cmpi slt, %11, %12 : tensor<2xi64>
-                %14 = arith.andi %7, %13 : tensor<2xi1>
-                %15 = tt.splat %true : i1 -> tensor<2xi1>
-                %16 = arith.andi %14, %15 : tensor<2xi1>
-                %c0_i64_8 = arith.constant 0 : i64
-                %17 = tt.splat %c0_i64_8 : i64 -> tensor<2xi64>
-                %18 = tt.splat %c0_i64_1 : i64 -> tensor<2xi64>
-                %19 = arith.addi %18, %11 : tensor<2xi64>
-                %20 = tt.splat %4 : i64 -> tensor<2xi64>
-                %21 = arith.cmpi slt, %19, %20 : tensor<2xi64>
-                %22 = arith.andi %16, %21 : tensor<2xi1>
-                %c2_i64_9 = arith.constant 2 : i64
-                %23 = tt.splat %c2_i64_9 : i64 -> tensor<2xi64>
-                %24 = arith.cmpi sge, %19, %17 : tensor<2xi64>
-                %25 = arith.cmpi slt, %19, %23 : tensor<2xi64>
-                %26 = arith.andi %24, %25 : tensor<2xi1>
-                %27 = arith.andi %22, %26 : tensor<2xi1>
-                %c0_i64_10 = arith.constant 0 : i64
-                %28 = tt.splat %c0_i64_10 : i64 -> tensor<2xi64>
-                %29 = arith.select %26, %19, %28 : tensor<2xi1>, tensor<2xi64>
+                %c0_i64_6 = arith.constant 0 : i64
                 %c1_i64 = arith.constant 1 : i64
-                %30 = tt.splat %c1_i64 : i64 -> tensor<2xi64>
-                %31 = arith.muli %29, %30 : tensor<2xi64>
-                %32 = arith.addi %28, %31 : tensor<2xi64>
-                %33 = arith.select %27, %32, %28 : tensor<2xi1>, tensor<2xi64>
-                %34 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %35 = tt.addptr %34, %33 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %36 = tt.load %35, %27, %6 : tensor<2x!tt.ptr<f32>>
-                %37 = arith.addf %36, %36 : tensor<2xf32>
-                %true_11 = arith.constant true
-                %38 = tt.splat %true_11 : i1 -> tensor<2xi1>
-                %39 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %40 = tt.reshape %39 : tensor<2xi32> -> tensor<2xi32>
-                %41 = arith.extsi %40 : tensor<2xi32> to tensor<2xi64>
-                %42 = tt.broadcast %41 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_12 = arith.constant 2 : i64
-                %43 = tt.splat %c2_i64_12 : i64 -> tensor<2xi64>
-                %44 = arith.cmpi slt, %42, %43 : tensor<2xi64>
-                %45 = arith.andi %38, %44 : tensor<2xi1>
-                %46 = tt.splat %true : i1 -> tensor<2xi1>
-                %47 = arith.andi %45, %46 : tensor<2xi1>
-                %c0_i64_13 = arith.constant 0 : i64
-                %48 = tt.splat %c0_i64_13 : i64 -> tensor<2xi64>
-                %49 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %50 = arith.addi %49, %42 : tensor<2xi64>
-                %51 = tt.splat %2 : i64 -> tensor<2xi64>
-                %52 = arith.cmpi slt, %50, %51 : tensor<2xi64>
-                %53 = arith.andi %47, %52 : tensor<2xi1>
-                %c2_i64_14 = arith.constant 2 : i64
-                %54 = tt.splat %c2_i64_14 : i64 -> tensor<2xi64>
-                %55 = arith.cmpi sge, %50, %48 : tensor<2xi64>
-                %56 = arith.cmpi slt, %50, %54 : tensor<2xi64>
-                %57 = arith.andi %55, %56 : tensor<2xi1>
-                %58 = arith.andi %53, %57 : tensor<2xi1>
-                %c0_i64_15 = arith.constant 0 : i64
-                %59 = tt.splat %c0_i64_15 : i64 -> tensor<2xi64>
-                %60 = arith.select %57, %50, %59 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_16 = arith.constant 1 : i64
-                %61 = tt.splat %c1_i64_16 : i64 -> tensor<2xi64>
-                %62 = arith.muli %60, %61 : tensor<2xi64>
-                %63 = arith.addi %59, %62 : tensor<2xi64>
-                %64 = arith.select %58, %63, %59 : tensor<2xi1>, tensor<2xi64>
-                %65 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %66 = tt.addptr %65, %64 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %66, %37, %58 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                %7 = arith.muli %c0_i64_1, %c1_i64 : i64
+                %8 = arith.addi %c0_i64_6, %7 : i64
+                %9 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %10 = tt.reshape %9 : tensor<2xi32> -> tensor<2xi32>
+                %11 = arith.extsi %10 : tensor<2xi32> to tensor<2xi64>
+                %12 = tt.broadcast %11 : tensor<2xi64> -> tensor<2xi64>
+                %13 = arith.select %true, %8, %c0_i64_6 : i64
+                %14 = tt.splat %13 : i64 -> tensor<2xi64>
+                %15 = arith.addi %14, %12 : tensor<2xi64>
+                %16 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %17 = tt.addptr %16, %15 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %18 = tt.splat %true : i1 -> tensor<2xi1>
+                %19 = tt.load %17, %18, %6 : tensor<2x!tt.ptr<f32>>
+                %20 = arith.addf %19, %19 : tensor<2xf32>
+                %c0_i64_7 = arith.constant 0 : i64
+                %c1_i64_8 = arith.constant 1 : i64
+                %21 = arith.muli %c0_i64_0, %c1_i64_8 : i64
+                %22 = arith.addi %c0_i64_7, %21 : i64
+                %23 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %24 = tt.reshape %23 : tensor<2xi32> -> tensor<2xi32>
+                %25 = arith.extsi %24 : tensor<2xi32> to tensor<2xi64>
+                %26 = tt.broadcast %25 : tensor<2xi64> -> tensor<2xi64>
+                %27 = arith.select %true, %22, %c0_i64_7 : i64
+                %28 = tt.splat %27 : i64 -> tensor<2xi64>
+                %29 = arith.addi %28, %26 : tensor<2xi64>
+                %30 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %31 = tt.addptr %30, %29 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %32 = tt.splat %true : i1 -> tensor<2xi1>
+                tt.store %31, %20, %32 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -3923,7 +3985,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %c2_i64 = arith.constant 2 : i64
@@ -3948,86 +4010,44 @@ mod tests {
                 %c0_i64_6 = arith.constant 0 : i64
                 %cst_7 = arith.constant 0.000000e+00 : f32
                 %11 = tt.splat %cst_7 : f32 -> tensor<2xf32>
-                %true_8 = arith.constant true
-                %12 = tt.splat %true_8 : i1 -> tensor<2xi1>
-                %13 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %14 = tt.reshape %13 : tensor<2xi32> -> tensor<2xi32>
-                %15 = arith.extsi %14 : tensor<2xi32> to tensor<2xi64>
-                %16 = tt.broadcast %15 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_9 = arith.constant 2 : i64
-                %17 = tt.splat %c2_i64_9 : i64 -> tensor<2xi64>
-                %18 = arith.cmpi slt, %16, %17 : tensor<2xi64>
-                %19 = arith.andi %12, %18 : tensor<2xi1>
-                %20 = tt.splat %true : i1 -> tensor<2xi1>
-                %21 = arith.andi %19, %20 : tensor<2xi1>
-                %c0_i64_10 = arith.constant 0 : i64
-                %22 = tt.splat %c0_i64_10 : i64 -> tensor<2xi64>
-                %23 = tt.splat %7 : i64 -> tensor<2xi64>
-                %24 = arith.addi %23, %16 : tensor<2xi64>
-                %25 = tt.splat %8 : i64 -> tensor<2xi64>
-                %26 = arith.cmpi slt, %24, %25 : tensor<2xi64>
-                %27 = arith.andi %21, %26 : tensor<2xi1>
-                %c4_i64 = arith.constant 4 : i64
-                %28 = tt.splat %c4_i64 : i64 -> tensor<2xi64>
-                %29 = arith.cmpi sge, %24, %22 : tensor<2xi64>
-                %30 = arith.cmpi slt, %24, %28 : tensor<2xi64>
-                %31 = arith.andi %29, %30 : tensor<2xi1>
-                %32 = arith.andi %27, %31 : tensor<2xi1>
-                %c0_i64_11 = arith.constant 0 : i64
-                %33 = tt.splat %c0_i64_11 : i64 -> tensor<2xi64>
-                %34 = arith.select %31, %24, %33 : tensor<2xi1>, tensor<2xi64>
+                %c0_i64_8 = arith.constant 0 : i64
                 %c1_i64 = arith.constant 1 : i64
-                %35 = tt.splat %c1_i64 : i64 -> tensor<2xi64>
-                %36 = arith.muli %34, %35 : tensor<2xi64>
-                %37 = arith.addi %33, %36 : tensor<2xi64>
-                %38 = arith.select %32, %37, %33 : tensor<2xi1>, tensor<2xi64>
-                %39 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %40 = tt.addptr %39, %38 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %41 = tt.load %40, %32, %11 : tensor<2x!tt.ptr<f32>>
-                %42 = arith.cmpi eq, %2, %c0_i64_6 : i64
-                %43 = scf.if %42 -> (tensor<2xf32>) {
-                  %cst_18 = arith.constant 0.000000e+00 : f32
-                  %73 = tt.splat %cst_18 : f32 -> tensor<2xf32>
-                  scf.yield %73 : tensor<2xf32>
+                %12 = arith.muli %7, %c1_i64 : i64
+                %13 = arith.addi %c0_i64_8, %12 : i64
+                %14 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %15 = tt.reshape %14 : tensor<2xi32> -> tensor<2xi32>
+                %16 = arith.extsi %15 : tensor<2xi32> to tensor<2xi64>
+                %17 = tt.broadcast %16 : tensor<2xi64> -> tensor<2xi64>
+                %18 = arith.select %true, %13, %c0_i64_8 : i64
+                %19 = tt.splat %18 : i64 -> tensor<2xi64>
+                %20 = arith.addi %19, %17 : tensor<2xi64>
+                %21 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %22 = tt.addptr %21, %20 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %23 = tt.splat %true : i1 -> tensor<2xi1>
+                %24 = tt.load %22, %23, %11 : tensor<2x!tt.ptr<f32>>
+                %25 = arith.cmpi eq, %2, %c0_i64_6 : i64
+                %26 = scf.if %25 -> (tensor<2xf32>) {
+                  %cst_11 = arith.constant 0.000000e+00 : f32
+                  %39 = tt.splat %cst_11 : f32 -> tensor<2xf32>
+                  scf.yield %39 : tensor<2xf32>
                 } else {
-                  scf.yield %41 : tensor<2xf32>
+                  scf.yield %24 : tensor<2xf32>
                 }
-                %true_12 = arith.constant true
-                %44 = tt.splat %true_12 : i1 -> tensor<2xi1>
-                %45 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %46 = tt.reshape %45 : tensor<2xi32> -> tensor<2xi32>
-                %47 = arith.extsi %46 : tensor<2xi32> to tensor<2xi64>
-                %48 = tt.broadcast %47 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_13 = arith.constant 2 : i64
-                %49 = tt.splat %c2_i64_13 : i64 -> tensor<2xi64>
-                %50 = arith.cmpi slt, %48, %49 : tensor<2xi64>
-                %51 = arith.andi %44, %50 : tensor<2xi1>
-                %52 = tt.splat %true : i1 -> tensor<2xi1>
-                %53 = arith.andi %51, %52 : tensor<2xi1>
-                %c0_i64_14 = arith.constant 0 : i64
-                %54 = tt.splat %c0_i64_14 : i64 -> tensor<2xi64>
-                %55 = tt.splat %4 : i64 -> tensor<2xi64>
-                %56 = arith.addi %55, %48 : tensor<2xi64>
-                %57 = tt.splat %5 : i64 -> tensor<2xi64>
-                %58 = arith.cmpi slt, %56, %57 : tensor<2xi64>
-                %59 = arith.andi %53, %58 : tensor<2xi1>
-                %c4_i64_15 = arith.constant 4 : i64
-                %60 = tt.splat %c4_i64_15 : i64 -> tensor<2xi64>
-                %61 = arith.cmpi sge, %56, %54 : tensor<2xi64>
-                %62 = arith.cmpi slt, %56, %60 : tensor<2xi64>
-                %63 = arith.andi %61, %62 : tensor<2xi1>
-                %64 = arith.andi %59, %63 : tensor<2xi1>
-                %c0_i64_16 = arith.constant 0 : i64
-                %65 = tt.splat %c0_i64_16 : i64 -> tensor<2xi64>
-                %66 = arith.select %63, %56, %65 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_17 = arith.constant 1 : i64
-                %67 = tt.splat %c1_i64_17 : i64 -> tensor<2xi64>
-                %68 = arith.muli %66, %67 : tensor<2xi64>
-                %69 = arith.addi %65, %68 : tensor<2xi64>
-                %70 = arith.select %64, %69, %65 : tensor<2xi1>, tensor<2xi64>
-                %71 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %72 = tt.addptr %71, %70 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %72, %43, %64 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                %c0_i64_9 = arith.constant 0 : i64
+                %c1_i64_10 = arith.constant 1 : i64
+                %27 = arith.muli %4, %c1_i64_10 : i64
+                %28 = arith.addi %c0_i64_9, %27 : i64
+                %29 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %30 = tt.reshape %29 : tensor<2xi32> -> tensor<2xi32>
+                %31 = arith.extsi %30 : tensor<2xi32> to tensor<2xi64>
+                %32 = tt.broadcast %31 : tensor<2xi64> -> tensor<2xi64>
+                %33 = arith.select %true, %28, %c0_i64_9 : i64
+                %34 = tt.splat %33 : i64 -> tensor<2xi64>
+                %35 = arith.addi %34, %32 : tensor<2xi64>
+                %36 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %37 = tt.addptr %36, %35 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %38 = tt.splat %true : i1 -> tensor<2xi1>
+                tt.store %37, %26, %38 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -4053,7 +4073,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %true = arith.constant true
@@ -4063,131 +4083,67 @@ mod tests {
                 %2 = arith.addi %c0_i64_0, %c2_i64 : i64
                 %cst = arith.constant 0.000000e+00 : f32
                 %3 = tt.splat %cst : f32 -> tensor<2xf32>
-                %true_1 = arith.constant true
-                %4 = tt.splat %true_1 : i1 -> tensor<2xi1>
-                %5 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %6 = tt.reshape %5 : tensor<2xi32> -> tensor<2xi32>
-                %7 = arith.extsi %6 : tensor<2xi32> to tensor<2xi64>
-                %8 = tt.broadcast %7 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_2 = arith.constant 2 : i64
-                %9 = tt.splat %c2_i64_2 : i64 -> tensor<2xi64>
-                %10 = arith.cmpi slt, %8, %9 : tensor<2xi64>
-                %11 = arith.andi %4, %10 : tensor<2xi1>
-                %12 = tt.splat %true : i1 -> tensor<2xi1>
-                %13 = arith.andi %11, %12 : tensor<2xi1>
-                %c0_i64_3 = arith.constant 0 : i64
-                %14 = tt.splat %c0_i64_3 : i64 -> tensor<2xi64>
-                %15 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %16 = arith.addi %15, %8 : tensor<2xi64>
-                %17 = tt.splat %2 : i64 -> tensor<2xi64>
-                %18 = arith.cmpi slt, %16, %17 : tensor<2xi64>
-                %19 = arith.andi %13, %18 : tensor<2xi1>
-                %c2_i64_4 = arith.constant 2 : i64
-                %20 = tt.splat %c2_i64_4 : i64 -> tensor<2xi64>
-                %21 = arith.cmpi sge, %16, %14 : tensor<2xi64>
-                %22 = arith.cmpi slt, %16, %20 : tensor<2xi64>
-                %23 = arith.andi %21, %22 : tensor<2xi1>
-                %24 = arith.andi %19, %23 : tensor<2xi1>
-                %c0_i64_5 = arith.constant 0 : i64
-                %25 = tt.splat %c0_i64_5 : i64 -> tensor<2xi64>
-                %26 = arith.select %23, %16, %25 : tensor<2xi1>, tensor<2xi64>
+                %c0_i64_1 = arith.constant 0 : i64
                 %c1_i64 = arith.constant 1 : i64
-                %27 = tt.splat %c1_i64 : i64 -> tensor<2xi64>
-                %28 = arith.muli %26, %27 : tensor<2xi64>
-                %29 = arith.addi %25, %28 : tensor<2xi64>
-                %30 = arith.select %24, %29, %25 : tensor<2xi1>, tensor<2xi64>
-                %31 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %32 = tt.addptr %31, %30 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %33 = tt.load %32, %24, %3 : tensor<2x!tt.ptr<f32>>
-                %c0_i64_6 = arith.constant 0 : i64
-                %c2_i64_7 = arith.constant 2 : i64
-                %c1_i64_8 = arith.constant 1 : i64
-                %34 = scf.for %arg2 = %c0_i64_6 to %c2_i64_7 step %c1_i64_8 iter_args(%arg3 = %33) -> (tensor<2xf32>)  \
-                    : i64 {
-                  %c2_i64_15 = arith.constant 2 : i64
-                  %64 = arith.muli %arg2, %c2_i64_15 : i64
-                  %c2_i64_16 = arith.constant 2 : i64
-                  %65 = arith.addi %64, %c2_i64_16 : i64
-                  %c0_i64_17 = arith.constant 0 : i64
-                  %c2_i64_18 = arith.constant 2 : i64
-                  %66 = arith.addi %c0_i64_17, %c2_i64_18 : i64
-                  %cst_19 = arith.constant 0.000000e+00 : f32
-                  %67 = tt.splat %cst_19 : f32 -> tensor<2xf32>
-                  %true_20 = arith.constant true
-                  %68 = tt.splat %true_20 : i1 -> tensor<2xi1>
-                  %69 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                  %70 = tt.reshape %69 : tensor<2xi32> -> tensor<2xi32>
-                  %71 = arith.extsi %70 : tensor<2xi32> to tensor<2xi64>
-                  %72 = tt.broadcast %71 : tensor<2xi64> -> tensor<2xi64>
-                  %c2_i64_21 = arith.constant 2 : i64
-                  %73 = tt.splat %c2_i64_21 : i64 -> tensor<2xi64>
-                  %74 = arith.cmpi slt, %72, %73 : tensor<2xi64>
-                  %75 = arith.andi %68, %74 : tensor<2xi1>
-                  %76 = tt.splat %true : i1 -> tensor<2xi1>
-                  %77 = arith.andi %75, %76 : tensor<2xi1>
-                  %c0_i64_22 = arith.constant 0 : i64
-                  %78 = tt.splat %c0_i64_22 : i64 -> tensor<2xi64>
-                  %79 = tt.splat %64 : i64 -> tensor<2xi64>
-                  %80 = arith.addi %79, %72 : tensor<2xi64>
-                  %81 = tt.splat %65 : i64 -> tensor<2xi64>
-                  %82 = arith.cmpi slt, %80, %81 : tensor<2xi64>
-                  %83 = arith.andi %77, %82 : tensor<2xi1>
-                  %c4_i64 = arith.constant 4 : i64
-                  %84 = tt.splat %c4_i64 : i64 -> tensor<2xi64>
-                  %85 = arith.cmpi sge, %80, %78 : tensor<2xi64>
-                  %86 = arith.cmpi slt, %80, %84 : tensor<2xi64>
-                  %87 = arith.andi %85, %86 : tensor<2xi1>
-                  %88 = arith.andi %83, %87 : tensor<2xi1>
-                  %c0_i64_23 = arith.constant 0 : i64
-                  %89 = tt.splat %c0_i64_23 : i64 -> tensor<2xi64>
-                  %90 = arith.select %87, %80, %89 : tensor<2xi1>, tensor<2xi64>
-                  %c1_i64_24 = arith.constant 1 : i64
-                  %91 = tt.splat %c1_i64_24 : i64 -> tensor<2xi64>
-                  %92 = arith.muli %90, %91 : tensor<2xi64>
-                  %93 = arith.addi %89, %92 : tensor<2xi64>
-                  %94 = arith.select %88, %93, %89 : tensor<2xi1>, tensor<2xi64>
-                  %95 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                  %96 = tt.addptr %95, %94 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                  %97 = tt.load %96, %88, %67 : tensor<2x!tt.ptr<f32>>
-                  %98 = arith.addf %arg3, %97 : tensor<2xf32>
-                  scf.yield %98 : tensor<2xf32>
+                %4 = arith.muli %c0_i64_0, %c1_i64 : i64
+                %5 = arith.addi %c0_i64_1, %4 : i64
+                %6 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %7 = tt.reshape %6 : tensor<2xi32> -> tensor<2xi32>
+                %8 = arith.extsi %7 : tensor<2xi32> to tensor<2xi64>
+                %9 = tt.broadcast %8 : tensor<2xi64> -> tensor<2xi64>
+                %10 = arith.select %true, %5, %c0_i64_1 : i64
+                %11 = tt.splat %10 : i64 -> tensor<2xi64>
+                %12 = arith.addi %11, %9 : tensor<2xi64>
+                %13 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %14 = tt.addptr %13, %12 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %15 = tt.splat %true : i1 -> tensor<2xi1>
+                %16 = tt.load %14, %15, %3 : tensor<2x!tt.ptr<f32>>
+                %c0_i64_2 = arith.constant 0 : i64
+                %c2_i64_3 = arith.constant 2 : i64
+                %c1_i64_4 = arith.constant 1 : i64
+                %17 = scf.for %arg2 = %c0_i64_2 to %c2_i64_3 step %c1_i64_4 iter_args(%arg3 = %16) -> (tensor<2xf32>)  : i64 {
+                  %c2_i64_7 = arith.constant 2 : i64
+                  %30 = arith.muli %arg2, %c2_i64_7 : i64
+                  %c2_i64_8 = arith.constant 2 : i64
+                  %31 = arith.addi %30, %c2_i64_8 : i64
+                  %c0_i64_9 = arith.constant 0 : i64
+                  %c2_i64_10 = arith.constant 2 : i64
+                  %32 = arith.addi %c0_i64_9, %c2_i64_10 : i64
+                  %cst_11 = arith.constant 0.000000e+00 : f32
+                  %33 = tt.splat %cst_11 : f32 -> tensor<2xf32>
+                  %c0_i64_12 = arith.constant 0 : i64
+                  %c1_i64_13 = arith.constant 1 : i64
+                  %34 = arith.muli %30, %c1_i64_13 : i64
+                  %35 = arith.addi %c0_i64_12, %34 : i64
+                  %36 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                  %37 = tt.reshape %36 : tensor<2xi32> -> tensor<2xi32>
+                  %38 = arith.extsi %37 : tensor<2xi32> to tensor<2xi64>
+                  %39 = tt.broadcast %38 : tensor<2xi64> -> tensor<2xi64>
+                  %40 = arith.select %true, %35, %c0_i64_12 : i64
+                  %41 = tt.splat %40 : i64 -> tensor<2xi64>
+                  %42 = arith.addi %41, %39 : tensor<2xi64>
+                  %43 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                  %44 = tt.addptr %43, %42 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                  %45 = tt.splat %true : i1 -> tensor<2xi1>
+                  %46 = tt.load %44, %45, %33 : tensor<2x!tt.ptr<f32>>
+                  %47 = arith.addf %arg3, %46 : tensor<2xf32>
+                  scf.yield %47 : tensor<2xf32>
                 }
-                %true_9 = arith.constant true
-                %35 = tt.splat %true_9 : i1 -> tensor<2xi1>
-                %36 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %37 = tt.reshape %36 : tensor<2xi32> -> tensor<2xi32>
-                %38 = arith.extsi %37 : tensor<2xi32> to tensor<2xi64>
-                %39 = tt.broadcast %38 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_10 = arith.constant 2 : i64
-                %40 = tt.splat %c2_i64_10 : i64 -> tensor<2xi64>
-                %41 = arith.cmpi slt, %39, %40 : tensor<2xi64>
-                %42 = arith.andi %35, %41 : tensor<2xi1>
-                %43 = tt.splat %true : i1 -> tensor<2xi1>
-                %44 = arith.andi %42, %43 : tensor<2xi1>
-                %c0_i64_11 = arith.constant 0 : i64
-                %45 = tt.splat %c0_i64_11 : i64 -> tensor<2xi64>
-                %46 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %47 = arith.addi %46, %39 : tensor<2xi64>
-                %48 = tt.splat %2 : i64 -> tensor<2xi64>
-                %49 = arith.cmpi slt, %47, %48 : tensor<2xi64>
-                %50 = arith.andi %44, %49 : tensor<2xi1>
-                %c2_i64_12 = arith.constant 2 : i64
-                %51 = tt.splat %c2_i64_12 : i64 -> tensor<2xi64>
-                %52 = arith.cmpi sge, %47, %45 : tensor<2xi64>
-                %53 = arith.cmpi slt, %47, %51 : tensor<2xi64>
-                %54 = arith.andi %52, %53 : tensor<2xi1>
-                %55 = arith.andi %50, %54 : tensor<2xi1>
-                %c0_i64_13 = arith.constant 0 : i64
-                %56 = tt.splat %c0_i64_13 : i64 -> tensor<2xi64>
-                %57 = arith.select %54, %47, %56 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_14 = arith.constant 1 : i64
-                %58 = tt.splat %c1_i64_14 : i64 -> tensor<2xi64>
-                %59 = arith.muli %57, %58 : tensor<2xi64>
-                %60 = arith.addi %56, %59 : tensor<2xi64>
-                %61 = arith.select %55, %60, %56 : tensor<2xi1>, tensor<2xi64>
-                %62 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %63 = tt.addptr %62, %61 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %63, %34, %55 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                %c0_i64_5 = arith.constant 0 : i64
+                %c1_i64_6 = arith.constant 1 : i64
+                %18 = arith.muli %c0_i64_0, %c1_i64_6 : i64
+                %19 = arith.addi %c0_i64_5, %18 : i64
+                %20 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %21 = tt.reshape %20 : tensor<2xi32> -> tensor<2xi32>
+                %22 = arith.extsi %21 : tensor<2xi32> to tensor<2xi64>
+                %23 = tt.broadcast %22 : tensor<2xi64> -> tensor<2xi64>
+                %24 = arith.select %true, %19, %c0_i64_5 : i64
+                %25 = tt.splat %24 : i64 -> tensor<2xi64>
+                %26 = arith.addi %25, %23 : tensor<2xi64>
+                %27 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %28 = tt.addptr %27, %26 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %29 = tt.splat %true : i1 -> tensor<2xi1>
+                tt.store %28, %17, %29 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -4197,8 +4153,7 @@ mod tests {
 
     #[test]
     fn test_lower_promoted_read_write_loop() {
-        // The `while` loop carries the promoted value after its ordinary carries and before its iteration counter, and
-        // its condition yields the value unchanged.
+        // The induction variable supplies the index, so the promoted window is the only loop carry.
         let definition = double_repeatedly::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1f32, 2.0]).unwrap()], 1),
@@ -4209,7 +4164,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %true = arith.constant true
@@ -4219,105 +4174,49 @@ mod tests {
                 %2 = arith.addi %c0_i64_0, %c2_i64 : i64
                 %cst = arith.constant 0.000000e+00 : f32
                 %3 = tt.splat %cst : f32 -> tensor<2xf32>
-                %true_1 = arith.constant true
-                %4 = tt.splat %true_1 : i1 -> tensor<2xi1>
-                %5 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %6 = tt.reshape %5 : tensor<2xi32> -> tensor<2xi32>
-                %7 = arith.extsi %6 : tensor<2xi32> to tensor<2xi64>
-                %8 = tt.broadcast %7 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_2 = arith.constant 2 : i64
-                %9 = tt.splat %c2_i64_2 : i64 -> tensor<2xi64>
-                %10 = arith.cmpi slt, %8, %9 : tensor<2xi64>
-                %11 = arith.andi %4, %10 : tensor<2xi1>
-                %12 = tt.splat %true : i1 -> tensor<2xi1>
-                %13 = arith.andi %11, %12 : tensor<2xi1>
-                %c0_i64_3 = arith.constant 0 : i64
-                %14 = tt.splat %c0_i64_3 : i64 -> tensor<2xi64>
-                %15 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %16 = arith.addi %15, %8 : tensor<2xi64>
-                %17 = tt.splat %2 : i64 -> tensor<2xi64>
-                %18 = arith.cmpi slt, %16, %17 : tensor<2xi64>
-                %19 = arith.andi %13, %18 : tensor<2xi1>
-                %c2_i64_4 = arith.constant 2 : i64
-                %20 = tt.splat %c2_i64_4 : i64 -> tensor<2xi64>
-                %21 = arith.cmpi sge, %16, %14 : tensor<2xi64>
-                %22 = arith.cmpi slt, %16, %20 : tensor<2xi64>
-                %23 = arith.andi %21, %22 : tensor<2xi1>
-                %24 = arith.andi %19, %23 : tensor<2xi1>
-                %c0_i64_5 = arith.constant 0 : i64
-                %25 = tt.splat %c0_i64_5 : i64 -> tensor<2xi64>
-                %26 = arith.select %23, %16, %25 : tensor<2xi1>, tensor<2xi64>
+                %c0_i64_1 = arith.constant 0 : i64
                 %c1_i64 = arith.constant 1 : i64
-                %27 = tt.splat %c1_i64 : i64 -> tensor<2xi64>
-                %28 = arith.muli %26, %27 : tensor<2xi64>
-                %29 = arith.addi %25, %28 : tensor<2xi64>
-                %30 = arith.select %24, %29, %25 : tensor<2xi1>, tensor<2xi64>
-                %31 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %32 = tt.addptr %31, %30 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                %33 = tt.load %32, %24, %3 : tensor<2x!tt.ptr<f32>>
-                %c0_i64_6 = arith.constant 0 : i64
-                %c2_i64_7 = arith.constant 2 : i64
-                %34 = arith.addi %c0_i64_6, %c2_i64_7 : i64
-                %c0_i64_8 = arith.constant 0 : i64
-                %c0_i64_9 = arith.constant 0 : i64
-                %35:3 = scf.while (%arg1 = %c0_i64_8, %arg2 = %33, %arg3 = %c0_i64_9) : (i64, tensor<2xf32>, i64) -> \
-                    (i64, tensor<2xf32>, i64) {
-                  %c2_i64_16 = arith.constant 2 : i64
-                  %65 = arith.cmpi slt, %arg3, %c2_i64_16 : i64
-                  %66:2 = scf.if %65 -> (i1, tensor<2xf32>) {
-                    %c2_i64_17 = arith.constant 2 : i64
-                    %67 = arith.cmpi slt, %arg1, %c2_i64_17 : i64
-                    scf.yield %67, %arg2 : i1, tensor<2xf32>
-                  } else {
-                    %false = arith.constant false
-                    scf.yield %false, %arg2 : i1, tensor<2xf32>
-                  }
-                  scf.condition(%66#0) %arg1, %66#1, %arg3 : i64, tensor<2xf32>, i64
-                } do {
-                ^bb0(%arg1: i64, %arg2: tensor<2xf32>, %arg3: i64):
-                  %c1_i64_16 = arith.constant 1 : i64
-                  %65 = arith.addf %arg2, %arg2 : tensor<2xf32>
-                  %66 = arith.addi %arg1, %c1_i64_16 : i64
-                  %c1_i64_17 = arith.constant 1 : i64
-                  %67 = arith.addi %arg3, %c1_i64_17 : i64
-                  scf.yield %66, %65, %67 : i64, tensor<2xf32>, i64
+                %4 = arith.muli %c0_i64_0, %c1_i64 : i64
+                %5 = arith.addi %c0_i64_1, %4 : i64
+                %6 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %7 = tt.reshape %6 : tensor<2xi32> -> tensor<2xi32>
+                %8 = arith.extsi %7 : tensor<2xi32> to tensor<2xi64>
+                %9 = tt.broadcast %8 : tensor<2xi64> -> tensor<2xi64>
+                %10 = arith.select %true, %5, %c0_i64_1 : i64
+                %11 = tt.splat %10 : i64 -> tensor<2xi64>
+                %12 = arith.addi %11, %9 : tensor<2xi64>
+                %13 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %14 = tt.addptr %13, %12 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %15 = tt.splat %true : i1 -> tensor<2xi1>
+                %16 = tt.load %14, %15, %3 : tensor<2x!tt.ptr<f32>>
+                %c0_i64_2 = arith.constant 0 : i64
+                %c2_i64_3 = arith.constant 2 : i64
+                %17 = arith.addi %c0_i64_2, %c2_i64_3 : i64
+                %c0_i64_4 = arith.constant 0 : i64
+                %c0_i64_5 = arith.constant 0 : i64
+                %c2_i64_6 = arith.constant 2 : i64
+                %c1_i64_7 = arith.constant 1 : i64
+                %18 = scf.for %arg1 = %c0_i64_5 to %c2_i64_6 step %c1_i64_7 iter_args(%arg2 = %16) -> (tensor<2xf32>)  : i64 {
+                  %c1_i64_10 = arith.constant 1 : i64
+                  %31 = arith.addf %arg2, %arg2 : tensor<2xf32>
+                  %32 = arith.addi %arg1, %c1_i64_10 : i64
+                  scf.yield %31 : tensor<2xf32>
                 }
-                %true_10 = arith.constant true
-                %36 = tt.splat %true_10 : i1 -> tensor<2xi1>
-                %37 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %38 = tt.reshape %37 : tensor<2xi32> -> tensor<2xi32>
-                %39 = arith.extsi %38 : tensor<2xi32> to tensor<2xi64>
-                %40 = tt.broadcast %39 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_11 = arith.constant 2 : i64
-                %41 = tt.splat %c2_i64_11 : i64 -> tensor<2xi64>
-                %42 = arith.cmpi slt, %40, %41 : tensor<2xi64>
-                %43 = arith.andi %36, %42 : tensor<2xi1>
-                %44 = tt.splat %true : i1 -> tensor<2xi1>
-                %45 = arith.andi %43, %44 : tensor<2xi1>
-                %c0_i64_12 = arith.constant 0 : i64
-                %46 = tt.splat %c0_i64_12 : i64 -> tensor<2xi64>
-                %47 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %48 = arith.addi %47, %40 : tensor<2xi64>
-                %49 = tt.splat %2 : i64 -> tensor<2xi64>
-                %50 = arith.cmpi slt, %48, %49 : tensor<2xi64>
-                %51 = arith.andi %45, %50 : tensor<2xi1>
-                %c2_i64_13 = arith.constant 2 : i64
-                %52 = tt.splat %c2_i64_13 : i64 -> tensor<2xi64>
-                %53 = arith.cmpi sge, %48, %46 : tensor<2xi64>
-                %54 = arith.cmpi slt, %48, %52 : tensor<2xi64>
-                %55 = arith.andi %53, %54 : tensor<2xi1>
-                %56 = arith.andi %51, %55 : tensor<2xi1>
-                %c0_i64_14 = arith.constant 0 : i64
-                %57 = tt.splat %c0_i64_14 : i64 -> tensor<2xi64>
-                %58 = arith.select %55, %48, %57 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_15 = arith.constant 1 : i64
-                %59 = tt.splat %c1_i64_15 : i64 -> tensor<2xi64>
-                %60 = arith.muli %58, %59 : tensor<2xi64>
-                %61 = arith.addi %57, %60 : tensor<2xi64>
-                %62 = arith.select %56, %61, %57 : tensor<2xi1>, tensor<2xi64>
-                %63 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %64 = tt.addptr %63, %62 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %64, %35#1, %56 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                %c0_i64_8 = arith.constant 0 : i64
+                %c1_i64_9 = arith.constant 1 : i64
+                %19 = arith.muli %c0_i64_0, %c1_i64_9 : i64
+                %20 = arith.addi %c0_i64_8, %19 : i64
+                %21 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %22 = tt.reshape %21 : tensor<2xi32> -> tensor<2xi32>
+                %23 = arith.extsi %22 : tensor<2xi32> to tensor<2xi64>
+                %24 = tt.broadcast %23 : tensor<2xi64> -> tensor<2xi64>
+                %25 = arith.select %true, %20, %c0_i64_8 : i64
+                %26 = tt.splat %25 : i64 -> tensor<2xi64>
+                %27 = arith.addi %26, %24 : tensor<2xi64>
+                %28 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %29 = tt.addptr %28, %27 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %30 = tt.splat %true : i1 -> tensor<2xi1>
+                tt.store %29, %18, %30 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -4326,16 +4225,60 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_rejects_partial_promoted_windows() {
-        // Only whole windows are promoted, so the second write of the output through a slice keeps its reason.
-        let definition = overwrite_first::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
-        assert_eq!(
-            rejection(&definition),
-            (
-                "reference_write",
-                "repeated writes of one window need a CTA barrier outside the supported access pattern".to_owned(),
-            ),
-        );
+    fn test_lower_partial_windows() {
+        let array = ArrayType::new_static(DataType::F32, [2]);
+        for definition in [overwrite_first::definition(&array).unwrap(), update_first::definition(&array).unwrap()] {
+            let verified = definition.verify().unwrap();
+            let ordering = validate_memory_ordering(&verified).unwrap();
+            assert!(ordering.promotions.is_empty());
+            assert_eq!(ordering.barriers_before.len(), 1);
+
+            if DialectHandle::triton_ttg().is_ok() {
+                let module = lowered_module(&definition);
+                let barrier = module.find("ttg.barrier").unwrap();
+                assert!(module.find("tt.load").unwrap() < barrier);
+                assert!(barrier < module.rfind("tt.store").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn test_lower_tile_updates_in_loop() {
+        let input = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let state = Array::vector(vec![1.0f32; 6]).unwrap();
+        assert_eq!(update_tiles(&input, &state), Ok(Array::vector(vec![1.0f32, 1.0, 1.0, 1.0, 7.0, 9.0]).unwrap()));
+
+        let definition = update_tiles::definition(&input.r#type(), &state.r#type()).unwrap();
+        let verified = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&verified).unwrap();
+        assert!(ordering.promotions.is_empty());
+        assert!(!ordering.ordered_atomics);
+        let mut ordered = ordering
+            .barriers_before
+            .iter()
+            .map(|&id| definition.body().instruction(id).unwrap().operation().name())
+            .collect::<Vec<_>>();
+        ordered.sort_unstable();
+        assert_eq!(ordered, ["tile_load", "tile_store"]);
+
+        if DialectHandle::triton_ttg().is_ok() {
+            // The first barrier orders the preceding store before the next load, including across a loop backedge.
+            let context = Context::new();
+            let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default()).unwrap();
+            let mut sequence = Vec::new();
+            lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                let name = operation.name();
+                let name = name.as_str().unwrap();
+                if matches!(name, "scf.for" | "tt.load" | "ttg.barrier" | "tt.store" | "scf.yield") {
+                    sequence.push(name.to_owned());
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(
+                sequence,
+                ["scf.for", "tt.load", "ttg.barrier", "tt.load", "ttg.barrier", "tt.store", "scf.yield"]
+            );
+        }
     }
 
     #[test]
@@ -4369,7 +4312,9 @@ mod tests {
         let definition = read_written_slice::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap();
         let kernel = definition.verify().unwrap();
         let compiler = Compiler::new();
-        let options = Options::default();
+
+        // Two CUDA warps copy four floats per thread before reading the slice.
+        let options = Options::default().with_warp_count(2).unwrap();
         for stages in [1, 2, 3] {
             let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             for target in native_targets() {
@@ -4377,6 +4322,11 @@ mod tests {
                 match compiled.artifact() {
                     #[cfg(feature = "cuda")]
                     Artifact::Cuda(artifact) => {
+                        assert_eq!(artifact.pointer_alignment(), 16);
+                        let counts = compiled.instruction_counts().unwrap();
+                        assert!(counts.vector_global_loads() > 0);
+                        assert!(counts.vector_global_stores() > 0);
+
                         let ptx = from_utf8(artifact.bytes()).unwrap();
                         assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
                     }
@@ -4404,41 +4354,43 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_rejects_partial_read_write_windows() {
-        let definition = update_first::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
-        assert_eq!(
-            rejection(&definition),
-            ("reference_read", "read-write parameters must be accessed through their whole window".to_owned()),
-        );
+    fn test_lower_read_write_values() {
+        let array = ArrayType::new_static(DataType::F32, [2]);
+        for (definition, promoted) in [
+            (copy_then_update::definition(&array).unwrap(), false),
+            (read_after_write::definition(&array).unwrap(), true),
+            (double_before_loop::definition(&array).unwrap(), true),
+        ] {
+            let verified = definition.verify().unwrap();
+            let ordering = validate_memory_ordering(&verified).unwrap();
+            assert_eq!(ordering.promotions.len(), usize::from(promoted));
+            assert_eq!(ordering.barriers_before.len(), 1);
+
+            if DialectHandle::triton_ttg().is_ok() {
+                let module = lowered_module(&definition);
+                let barrier = module.find("ttg.barrier").unwrap();
+                assert!(module.rfind("tt.load").unwrap() < barrier);
+                assert!(barrier < module.rfind("tt.store").unwrap());
+            }
+        }
     }
 
     #[test]
-    fn test_lower_rejects_read_write_values_reaching_other_writes() {
-        // Another thread may load an element of `values` after the store of `values` overwrites it and copy that new
-        // value into `output`. Promoting `values` for its read after a write leaves one entry load and one exit store,
-        // which are just as unordered.
-        let r#type = ArrayType::new_static(DataType::F32, [2]);
-        let reason = (
-            "reference_write",
-            "values read from a read-write parameter may reach memory only elementwise through its own write"
-                .to_owned(),
-        );
-        assert_eq!(rejection(&copy_then_update::definition(&r#type).unwrap()), reason);
-        assert_eq!(rejection(&read_after_write::definition(&r#type).unwrap()), reason);
-    }
+    fn test_lower_rejects_half_precision_atomic_addition() {
+        #[kernel(crate = "ryft_kernels")]
+        fn update(
+            #[input(data_type = F16, rank = 1)] input: &Array,
+            #[inout(data_type = F16, rank = 1)] state: &mut Array,
+        ) {
+            let tiles = state.tiles([4]);
+            tiles.atomic_accumulate([0], input.load());
+        }
 
-    #[test]
-    fn test_lower_rejects_read_write_values_entering_control_flow() {
-        // The value read before the loop enters it as a carry, and values read from a read-write parameter may not
-        // cross region boundaries.
-        let definition = double_before_loop::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
+        let array = ArrayType::new_static(DataType::F16, [4]);
+        let definition = update::definition(&array, &array).unwrap();
         assert_eq!(
             rejection(&definition),
-            (
-                "while",
-                "values read from a read-write parameter may reach memory only elementwise through its own write"
-                    .to_owned(),
-            ),
+            ("tile_store", "atomic additions require F32, I32, I64 or U32 elements".to_owned())
         );
     }
 
@@ -4522,7 +4474,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %true = arith.constant true
@@ -4573,42 +4525,21 @@ mod tests {
                 %34 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
                 %35 = tt.addptr %34, %33 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
                 %36 = tt.load %35, %27, %6 : tensor<2x!tt.ptr<f32>>
-                %true_6 = arith.constant true
-                %37 = tt.splat %true_6 : i1 -> tensor<2xi1>
-                %38 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
-                %39 = tt.reshape %38 : tensor<2xi32> -> tensor<2xi32>
-                %40 = arith.extsi %39 : tensor<2xi32> to tensor<2xi64>
-                %41 = tt.broadcast %40 : tensor<2xi64> -> tensor<2xi64>
-                %c2_i64_7 = arith.constant 2 : i64
-                %42 = tt.splat %c2_i64_7 : i64 -> tensor<2xi64>
-                %43 = arith.cmpi slt, %41, %42 : tensor<2xi64>
-                %44 = arith.andi %37, %43 : tensor<2xi1>
-                %45 = tt.splat %true : i1 -> tensor<2xi1>
-                %46 = arith.andi %44, %45 : tensor<2xi1>
-                %c0_i64_8 = arith.constant 0 : i64
-                %47 = tt.splat %c0_i64_8 : i64 -> tensor<2xi64>
-                %48 = tt.splat %c0_i64_0 : i64 -> tensor<2xi64>
-                %49 = arith.addi %48, %41 : tensor<2xi64>
-                %50 = tt.splat %3 : i64 -> tensor<2xi64>
-                %51 = arith.cmpi slt, %49, %50 : tensor<2xi64>
-                %52 = arith.andi %46, %51 : tensor<2xi1>
-                %c2_i64_9 = arith.constant 2 : i64
-                %53 = tt.splat %c2_i64_9 : i64 -> tensor<2xi64>
-                %54 = arith.cmpi sge, %49, %47 : tensor<2xi64>
-                %55 = arith.cmpi slt, %49, %53 : tensor<2xi64>
-                %56 = arith.andi %54, %55 : tensor<2xi1>
-                %57 = arith.andi %52, %56 : tensor<2xi1>
-                %c0_i64_10 = arith.constant 0 : i64
-                %58 = tt.splat %c0_i64_10 : i64 -> tensor<2xi64>
-                %59 = arith.select %56, %49, %58 : tensor<2xi1>, tensor<2xi64>
-                %c1_i64_11 = arith.constant 1 : i64
-                %60 = tt.splat %c1_i64_11 : i64 -> tensor<2xi64>
-                %61 = arith.muli %59, %60 : tensor<2xi64>
-                %62 = arith.addi %58, %61 : tensor<2xi64>
-                %63 = arith.select %57, %62, %58 : tensor<2xi1>, tensor<2xi64>
-                %64 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
-                %65 = tt.addptr %64, %63 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
-                tt.store %65, %36, %57 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
+                %c0_i64_6 = arith.constant 0 : i64
+                %c1_i64_7 = arith.constant 1 : i64
+                %37 = arith.muli %c0_i64_0, %c1_i64_7 : i64
+                %38 = arith.addi %c0_i64_6, %37 : i64
+                %39 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+                %40 = tt.reshape %39 : tensor<2xi32> -> tensor<2xi32>
+                %41 = arith.extsi %40 : tensor<2xi32> to tensor<2xi64>
+                %42 = tt.broadcast %41 : tensor<2xi64> -> tensor<2xi64>
+                %43 = arith.select %true, %38, %c0_i64_6 : i64
+                %44 = tt.splat %43 : i64 -> tensor<2xi64>
+                %45 = arith.addi %44, %42 : tensor<2xi64>
+                %46 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+                %47 = tt.addptr %46, %45 : tensor<2x!tt.ptr<f32>>, tensor<2xi64>
+                %48 = tt.splat %true : i1 -> tensor<2xi1>
+                tt.store %47, %36, %48 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<2x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -4726,7 +4657,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %c1_i64 = arith.constant 1 : i64
@@ -4783,42 +4714,25 @@ mod tests {
                 %39 = tt.addptr %38, %37 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
                 %40 = arith.andi %31, %8 : tensor<4xi1>
                 %41 = tt.load %39, %40, %10 : tensor<4x!tt.ptr<f32>>
-                %true_8 = arith.constant true
-                %42 = tt.splat %true_8 : i1 -> tensor<4xi1>
-                %43 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
-                %44 = tt.reshape %43 : tensor<4xi32> -> tensor<4xi32>
-                %45 = arith.extsi %44 : tensor<4xi32> to tensor<4xi64>
-                %46 = tt.broadcast %45 : tensor<4xi64> -> tensor<4xi64>
-                %c3_i64_9 = arith.constant 3 : i64
-                %47 = tt.splat %c3_i64_9 : i64 -> tensor<4xi64>
-                %48 = arith.cmpi slt, %46, %47 : tensor<4xi64>
-                %49 = arith.andi %42, %48 : tensor<4xi1>
-                %50 = tt.splat %true : i1 -> tensor<4xi1>
-                %51 = arith.andi %49, %50 : tensor<4xi1>
-                %c0_i64_10 = arith.constant 0 : i64
-                %52 = tt.splat %c0_i64_10 : i64 -> tensor<4xi64>
-                %53 = tt.splat %6 : i64 -> tensor<4xi64>
-                %54 = arith.addi %53, %46 : tensor<4xi64>
-                %55 = tt.splat %7 : i64 -> tensor<4xi64>
-                %56 = arith.cmpi slt, %54, %55 : tensor<4xi64>
-                %57 = arith.andi %51, %56 : tensor<4xi1>
-                %c3_i64_11 = arith.constant 3 : i64
-                %58 = tt.splat %c3_i64_11 : i64 -> tensor<4xi64>
-                %59 = arith.cmpi sge, %54, %52 : tensor<4xi64>
-                %60 = arith.cmpi slt, %54, %58 : tensor<4xi64>
-                %61 = arith.andi %59, %60 : tensor<4xi1>
-                %62 = arith.andi %57, %61 : tensor<4xi1>
-                %c0_i64_12 = arith.constant 0 : i64
-                %63 = tt.splat %c0_i64_12 : i64 -> tensor<4xi64>
-                %64 = arith.select %61, %54, %63 : tensor<4xi1>, tensor<4xi64>
-                %c1_i64_13 = arith.constant 1 : i64
-                %65 = tt.splat %c1_i64_13 : i64 -> tensor<4xi64>
-                %66 = arith.muli %64, %65 : tensor<4xi64>
-                %67 = arith.addi %63, %66 : tensor<4xi64>
-                %68 = arith.select %62, %67, %63 : tensor<4xi1>, tensor<4xi64>
-                %69 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
-                %70 = tt.addptr %69, %68 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
-                tt.store %70, %41, %62 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<4x!tt.ptr<f32>>
+                %c0_i64_8 = arith.constant 0 : i64
+                %c1_i64_9 = arith.constant 1 : i64
+                %42 = arith.muli %6, %c1_i64_9 : i64
+                %43 = arith.addi %c0_i64_8, %42 : i64
+                %44 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+                %45 = tt.reshape %44 : tensor<4xi32> -> tensor<4xi32>
+                %46 = arith.extsi %45 : tensor<4xi32> to tensor<4xi64>
+                %47 = tt.broadcast %46 : tensor<4xi64> -> tensor<4xi64>
+                %c3_i64_10 = arith.constant 3 : i64
+                %48 = tt.splat %c3_i64_10 : i64 -> tensor<4xi64>
+                %49 = arith.cmpi slt, %47, %48 : tensor<4xi64>
+                %50 = arith.select %true, %43, %c0_i64_8 : i64
+                %51 = tt.splat %50 : i64 -> tensor<4xi64>
+                %52 = arith.addi %51, %47 : tensor<4xi64>
+                %53 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+                %54 = tt.addptr %53, %52 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
+                %55 = tt.splat %true : i1 -> tensor<4xi1>
+                %56 = arith.andi %55, %49 : tensor<4xi1>
+                tt.store %54, %41, %56 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<4x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -4846,7 +4760,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %c1_i64 = arith.constant 1 : i64
@@ -4928,7 +4842,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %c1_i64 = arith.constant 1 : i64
@@ -5017,7 +4931,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %c1_i64 = arith.constant 1 : i64
@@ -5125,78 +5039,61 @@ mod tests {
                 %80 = arith.andi %79, %33 : tensor<4xi1>
                 %81 = arith.select %80, %56, %58 : tensor<4xi1>, tensor<4xf32>
                 %82 = arith.select %80, %12, %56 : tensor<4xi1>, tensor<4xf32>
-                %true_16 = arith.constant true
-                %83 = tt.splat %true_16 : i1 -> tensor<4xi1>
-                %84 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
-                %85 = tt.reshape %84 : tensor<4xi32> -> tensor<4xi32>
-                %86 = arith.extsi %85 : tensor<4xi32> to tensor<4xi64>
-                %87 = tt.broadcast %86 : tensor<4xi64> -> tensor<4xi64>
-                %c3_i64_17 = arith.constant 3 : i64
-                %88 = tt.splat %c3_i64_17 : i64 -> tensor<4xi64>
-                %89 = arith.cmpi slt, %87, %88 : tensor<4xi64>
-                %90 = arith.andi %83, %89 : tensor<4xi1>
-                %91 = tt.splat %true : i1 -> tensor<4xi1>
-                %92 = arith.andi %90, %91 : tensor<4xi1>
-                %c0_i64_18 = arith.constant 0 : i64
-                %93 = tt.splat %c0_i64_18 : i64 -> tensor<4xi64>
-                %94 = tt.splat %9 : i64 -> tensor<4xi64>
-                %95 = arith.addi %94, %87 : tensor<4xi64>
-                %96 = tt.splat %10 : i64 -> tensor<4xi64>
-                %97 = arith.cmpi slt, %95, %96 : tensor<4xi64>
-                %98 = arith.andi %92, %97 : tensor<4xi1>
-                %c3_i64_19 = arith.constant 3 : i64
-                %99 = tt.splat %c3_i64_19 : i64 -> tensor<4xi64>
-                %100 = arith.cmpi sge, %95, %93 : tensor<4xi64>
-                %101 = arith.cmpi slt, %95, %99 : tensor<4xi64>
-                %102 = arith.andi %100, %101 : tensor<4xi1>
-                %103 = arith.andi %98, %102 : tensor<4xi1>
-                %c0_i64_20 = arith.constant 0 : i64
-                %104 = tt.splat %c0_i64_20 : i64 -> tensor<4xi64>
-                %105 = arith.select %102, %95, %104 : tensor<4xi1>, tensor<4xi64>
-                %c1_i64_21 = arith.constant 1 : i64
-                %106 = tt.splat %c1_i64_21 : i64 -> tensor<4xi64>
-                %107 = arith.muli %105, %106 : tensor<4xi64>
-                %108 = arith.addi %104, %107 : tensor<4xi64>
-                %109 = arith.select %103, %108, %104 : tensor<4xi1>, tensor<4xi64>
-                %110 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
-                %111 = tt.addptr %110, %109 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
-                tt.store %111, %81, %103 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<4x!tt.ptr<f32>>
-                %true_22 = arith.constant true
-                %112 = tt.splat %true_22 : i1 -> tensor<4xi1>
-                %113 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
-                %114 = tt.reshape %113 : tensor<4xi32> -> tensor<4xi32>
-                %115 = arith.extsi %114 : tensor<4xi32> to tensor<4xi64>
-                %116 = tt.broadcast %115 : tensor<4xi64> -> tensor<4xi64>
-                %c3_i64_23 = arith.constant 3 : i64
-                %117 = tt.splat %c3_i64_23 : i64 -> tensor<4xi64>
-                %118 = arith.cmpi slt, %116, %117 : tensor<4xi64>
-                %119 = arith.andi %112, %118 : tensor<4xi1>
-                %120 = tt.splat %true : i1 -> tensor<4xi1>
-                %121 = arith.andi %119, %120 : tensor<4xi1>
-                %c0_i64_24 = arith.constant 0 : i64
-                %122 = tt.splat %c0_i64_24 : i64 -> tensor<4xi64>
-                %123 = tt.splat %4 : i64 -> tensor<4xi64>
-                %124 = arith.addi %123, %116 : tensor<4xi64>
-                %125 = tt.splat %5 : i64 -> tensor<4xi64>
-                %126 = arith.cmpi slt, %124, %125 : tensor<4xi64>
-                %127 = arith.andi %121, %126 : tensor<4xi1>
-                %c2_i64_25 = arith.constant 2 : i64
-                %128 = tt.splat %c2_i64_25 : i64 -> tensor<4xi64>
-                %129 = arith.cmpi sge, %124, %122 : tensor<4xi64>
-                %130 = arith.cmpi slt, %124, %128 : tensor<4xi64>
-                %131 = arith.andi %129, %130 : tensor<4xi1>
-                %132 = arith.andi %127, %131 : tensor<4xi1>
-                %c0_i64_26 = arith.constant 0 : i64
-                %133 = tt.splat %c0_i64_26 : i64 -> tensor<4xi64>
-                %134 = arith.select %131, %124, %133 : tensor<4xi1>, tensor<4xi64>
-                %c1_i64_27 = arith.constant 1 : i64
-                %135 = tt.splat %c1_i64_27 : i64 -> tensor<4xi64>
-                %136 = arith.muli %134, %135 : tensor<4xi64>
-                %137 = arith.addi %133, %136 : tensor<4xi64>
-                %138 = arith.select %132, %137, %133 : tensor<4xi1>, tensor<4xi64>
-                %139 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
-                %140 = tt.addptr %139, %138 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
-                tt.store %140, %82, %132 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<4x!tt.ptr<f32>>
+                %c0_i64_16 = arith.constant 0 : i64
+                %c1_i64_17 = arith.constant 1 : i64
+                %83 = arith.muli %9, %c1_i64_17 : i64
+                %84 = arith.addi %c0_i64_16, %83 : i64
+                %85 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+                %86 = tt.reshape %85 : tensor<4xi32> -> tensor<4xi32>
+                %87 = arith.extsi %86 : tensor<4xi32> to tensor<4xi64>
+                %88 = tt.broadcast %87 : tensor<4xi64> -> tensor<4xi64>
+                %c3_i64_18 = arith.constant 3 : i64
+                %89 = tt.splat %c3_i64_18 : i64 -> tensor<4xi64>
+                %90 = arith.cmpi slt, %88, %89 : tensor<4xi64>
+                %91 = arith.select %true, %84, %c0_i64_16 : i64
+                %92 = tt.splat %91 : i64 -> tensor<4xi64>
+                %93 = arith.addi %92, %88 : tensor<4xi64>
+                %94 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+                %95 = tt.addptr %94, %93 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
+                %96 = tt.splat %true : i1 -> tensor<4xi1>
+                %97 = arith.andi %96, %90 : tensor<4xi1>
+                tt.store %95, %81, %97 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<4x!tt.ptr<f32>>
+                %true_19 = arith.constant true
+                %98 = tt.splat %true_19 : i1 -> tensor<4xi1>
+                %99 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+                %100 = tt.reshape %99 : tensor<4xi32> -> tensor<4xi32>
+                %101 = arith.extsi %100 : tensor<4xi32> to tensor<4xi64>
+                %102 = tt.broadcast %101 : tensor<4xi64> -> tensor<4xi64>
+                %c3_i64_20 = arith.constant 3 : i64
+                %103 = tt.splat %c3_i64_20 : i64 -> tensor<4xi64>
+                %104 = arith.cmpi slt, %102, %103 : tensor<4xi64>
+                %105 = arith.andi %98, %104 : tensor<4xi1>
+                %106 = tt.splat %true : i1 -> tensor<4xi1>
+                %107 = arith.andi %105, %106 : tensor<4xi1>
+                %c0_i64_21 = arith.constant 0 : i64
+                %108 = tt.splat %c0_i64_21 : i64 -> tensor<4xi64>
+                %109 = tt.splat %4 : i64 -> tensor<4xi64>
+                %110 = arith.addi %109, %102 : tensor<4xi64>
+                %111 = tt.splat %5 : i64 -> tensor<4xi64>
+                %112 = arith.cmpi slt, %110, %111 : tensor<4xi64>
+                %113 = arith.andi %107, %112 : tensor<4xi1>
+                %c2_i64_22 = arith.constant 2 : i64
+                %114 = tt.splat %c2_i64_22 : i64 -> tensor<4xi64>
+                %115 = arith.cmpi sge, %110, %108 : tensor<4xi64>
+                %116 = arith.cmpi slt, %110, %114 : tensor<4xi64>
+                %117 = arith.andi %115, %116 : tensor<4xi1>
+                %118 = arith.andi %113, %117 : tensor<4xi1>
+                %c0_i64_23 = arith.constant 0 : i64
+                %119 = tt.splat %c0_i64_23 : i64 -> tensor<4xi64>
+                %120 = arith.select %117, %110, %119 : tensor<4xi1>, tensor<4xi64>
+                %c1_i64_24 = arith.constant 1 : i64
+                %121 = tt.splat %c1_i64_24 : i64 -> tensor<4xi64>
+                %122 = arith.muli %120, %121 : tensor<4xi64>
+                %123 = arith.addi %119, %122 : tensor<4xi64>
+                %124 = arith.select %118, %123, %119 : tensor<4xi1>, tensor<4xi64>
+                %125 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+                %126 = tt.addptr %125, %124 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
+                tt.store %126, %82, %118 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<4x!tt.ptr<f32>>
                 tt.return
               }
             }
@@ -5226,7 +5123,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %c1_i64 = arith.constant 1 : i64
@@ -5336,7 +5233,7 @@ mod tests {
             lowered_module(&definition),
             indoc! {"
             module {
-              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>, %arg2: !tt.ptr<f32>) {
+              tt.func public @ryft_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
                 %0 = tt.get_program_id x : i32
                 %1 = arith.extsi %0 : i32 to i64
                 %c1_i64 = arith.constant 1 : i64
@@ -5359,120 +5256,69 @@ mod tests {
                 %10 = arith.bitcast %c0_i32 : i32 to f32
                 %cst = arith.constant 0.000000e+00 : f32
                 %11 = tt.splat %cst : f32 -> tensor<4xf32>
-                %true_5 = arith.constant true
-                %12 = tt.splat %true_5 : i1 -> tensor<4xi1>
-                %13 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
-                %14 = tt.reshape %13 : tensor<4xi32> -> tensor<4xi32>
-                %15 = arith.extsi %14 : tensor<4xi32> to tensor<4xi64>
-                %16 = tt.broadcast %15 : tensor<4xi64> -> tensor<4xi64>
-                %c3_i64_6 = arith.constant 3 : i64
-                %17 = tt.splat %c3_i64_6 : i64 -> tensor<4xi64>
-                %18 = arith.cmpi slt, %16, %17 : tensor<4xi64>
-                %19 = arith.andi %12, %18 : tensor<4xi1>
-                %20 = tt.splat %true : i1 -> tensor<4xi1>
-                %21 = arith.andi %19, %20 : tensor<4xi1>
                 %c0_i64 = arith.constant 0 : i64
-                %22 = tt.splat %c0_i64 : i64 -> tensor<4xi64>
-                %23 = tt.splat %6 : i64 -> tensor<4xi64>
-                %24 = arith.addi %23, %16 : tensor<4xi64>
-                %25 = tt.splat %7 : i64 -> tensor<4xi64>
-                %26 = arith.cmpi slt, %24, %25 : tensor<4xi64>
-                %27 = arith.andi %21, %26 : tensor<4xi1>
-                %c3_i64_7 = arith.constant 3 : i64
-                %28 = tt.splat %c3_i64_7 : i64 -> tensor<4xi64>
-                %29 = arith.cmpi sge, %24, %22 : tensor<4xi64>
-                %30 = arith.cmpi slt, %24, %28 : tensor<4xi64>
-                %31 = arith.andi %29, %30 : tensor<4xi1>
-                %32 = arith.andi %27, %31 : tensor<4xi1>
+                %c1_i64_5 = arith.constant 1 : i64
+                %12 = arith.muli %6, %c1_i64_5 : i64
+                %13 = arith.addi %c0_i64, %12 : i64
+                %14 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+                %15 = tt.reshape %14 : tensor<4xi32> -> tensor<4xi32>
+                %16 = arith.extsi %15 : tensor<4xi32> to tensor<4xi64>
+                %17 = tt.broadcast %16 : tensor<4xi64> -> tensor<4xi64>
+                %c3_i64_6 = arith.constant 3 : i64
+                %18 = tt.splat %c3_i64_6 : i64 -> tensor<4xi64>
+                %19 = arith.cmpi slt, %17, %18 : tensor<4xi64>
+                %20 = arith.select %true, %13, %c0_i64 : i64
+                %21 = tt.splat %20 : i64 -> tensor<4xi64>
+                %22 = arith.addi %21, %17 : tensor<4xi64>
+                %23 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+                %24 = tt.addptr %23, %22 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
+                %25 = tt.splat %true : i1 -> tensor<4xi1>
+                %26 = arith.andi %25, %19 : tensor<4xi1>
+                %27 = tt.load %24, %26, %11 : tensor<4x!tt.ptr<f32>>
+                %28 = tt.splat %10 : f32 -> tensor<4xf32>
+                %29 = arith.cmpf ogt, %27, %28 : tensor<4xf32>
+                %c0_i32_7 = arith.constant 0 : i32
+                %30 = arith.bitcast %c0_i32_7 : i32 to f32
+                %31 = tt.splat %30 : f32 -> tensor<4xf32>
                 %c0_i64_8 = arith.constant 0 : i64
-                %33 = tt.splat %c0_i64_8 : i64 -> tensor<4xi64>
-                %34 = arith.select %31, %24, %33 : tensor<4xi1>, tensor<4xi64>
                 %c1_i64_9 = arith.constant 1 : i64
-                %35 = tt.splat %c1_i64_9 : i64 -> tensor<4xi64>
-                %36 = arith.muli %34, %35 : tensor<4xi64>
-                %37 = arith.addi %33, %36 : tensor<4xi64>
-                %38 = arith.select %32, %37, %33 : tensor<4xi1>, tensor<4xi64>
-                %39 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
-                %40 = tt.addptr %39, %38 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
-                %41 = tt.load %40, %32, %11 : tensor<4x!tt.ptr<f32>>
-                %42 = tt.splat %10 : f32 -> tensor<4xf32>
-                %43 = arith.cmpf ogt, %41, %42 : tensor<4xf32>
-                %c0_i32_10 = arith.constant 0 : i32
-                %44 = arith.bitcast %c0_i32_10 : i32 to f32
-                %45 = tt.splat %44 : f32 -> tensor<4xf32>
-                %true_11 = arith.constant true
-                %46 = tt.splat %true_11 : i1 -> tensor<4xi1>
-                %47 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
-                %48 = tt.reshape %47 : tensor<4xi32> -> tensor<4xi32>
-                %49 = arith.extsi %48 : tensor<4xi32> to tensor<4xi64>
-                %50 = tt.broadcast %49 : tensor<4xi64> -> tensor<4xi64>
-                %c3_i64_12 = arith.constant 3 : i64
-                %51 = tt.splat %c3_i64_12 : i64 -> tensor<4xi64>
-                %52 = arith.cmpi slt, %50, %51 : tensor<4xi64>
-                %53 = arith.andi %46, %52 : tensor<4xi1>
-                %54 = tt.splat %true : i1 -> tensor<4xi1>
-                %55 = arith.andi %53, %54 : tensor<4xi1>
-                %c0_i64_13 = arith.constant 0 : i64
-                %56 = tt.splat %c0_i64_13 : i64 -> tensor<4xi64>
-                %57 = tt.splat %4 : i64 -> tensor<4xi64>
-                %58 = arith.addi %57, %50 : tensor<4xi64>
-                %59 = tt.splat %5 : i64 -> tensor<4xi64>
-                %60 = arith.cmpi slt, %58, %59 : tensor<4xi64>
-                %61 = arith.andi %55, %60 : tensor<4xi1>
-                %c3_i64_14 = arith.constant 3 : i64
-                %62 = tt.splat %c3_i64_14 : i64 -> tensor<4xi64>
-                %63 = arith.cmpi sge, %58, %56 : tensor<4xi64>
-                %64 = arith.cmpi slt, %58, %62 : tensor<4xi64>
-                %65 = arith.andi %63, %64 : tensor<4xi1>
-                %66 = arith.andi %61, %65 : tensor<4xi1>
-                %c0_i64_15 = arith.constant 0 : i64
-                %67 = tt.splat %c0_i64_15 : i64 -> tensor<4xi64>
-                %68 = arith.select %65, %58, %67 : tensor<4xi1>, tensor<4xi64>
-                %c1_i64_16 = arith.constant 1 : i64
-                %69 = tt.splat %c1_i64_16 : i64 -> tensor<4xi64>
-                %70 = arith.muli %68, %69 : tensor<4xi64>
-                %71 = arith.addi %67, %70 : tensor<4xi64>
-                %72 = arith.select %66, %71, %67 : tensor<4xi1>, tensor<4xi64>
-                %73 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
-                %74 = tt.addptr %73, %72 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
-                %75 = arith.andi %66, %43 : tensor<4xi1>
-                %76 = tt.load %74, %75, %45 : tensor<4x!tt.ptr<f32>>
-                %true_17 = arith.constant true
-                %77 = tt.splat %true_17 : i1 -> tensor<4xi1>
-                %78 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
-                %79 = tt.reshape %78 : tensor<4xi32> -> tensor<4xi32>
-                %80 = arith.extsi %79 : tensor<4xi32> to tensor<4xi64>
-                %81 = tt.broadcast %80 : tensor<4xi64> -> tensor<4xi64>
-                %c3_i64_18 = arith.constant 3 : i64
-                %82 = tt.splat %c3_i64_18 : i64 -> tensor<4xi64>
-                %83 = arith.cmpi slt, %81, %82 : tensor<4xi64>
-                %84 = arith.andi %77, %83 : tensor<4xi1>
-                %85 = tt.splat %true : i1 -> tensor<4xi1>
-                %86 = arith.andi %84, %85 : tensor<4xi1>
-                %c0_i64_19 = arith.constant 0 : i64
-                %87 = tt.splat %c0_i64_19 : i64 -> tensor<4xi64>
-                %88 = tt.splat %8 : i64 -> tensor<4xi64>
-                %89 = arith.addi %88, %81 : tensor<4xi64>
-                %90 = tt.splat %9 : i64 -> tensor<4xi64>
-                %91 = arith.cmpi slt, %89, %90 : tensor<4xi64>
-                %92 = arith.andi %86, %91 : tensor<4xi1>
-                %c3_i64_20 = arith.constant 3 : i64
-                %93 = tt.splat %c3_i64_20 : i64 -> tensor<4xi64>
-                %94 = arith.cmpi sge, %89, %87 : tensor<4xi64>
-                %95 = arith.cmpi slt, %89, %93 : tensor<4xi64>
-                %96 = arith.andi %94, %95 : tensor<4xi1>
-                %97 = arith.andi %92, %96 : tensor<4xi1>
-                %c0_i64_21 = arith.constant 0 : i64
-                %98 = tt.splat %c0_i64_21 : i64 -> tensor<4xi64>
-                %99 = arith.select %96, %89, %98 : tensor<4xi1>, tensor<4xi64>
-                %c1_i64_22 = arith.constant 1 : i64
-                %100 = tt.splat %c1_i64_22 : i64 -> tensor<4xi64>
-                %101 = arith.muli %99, %100 : tensor<4xi64>
-                %102 = arith.addi %98, %101 : tensor<4xi64>
-                %103 = arith.select %97, %102, %98 : tensor<4xi1>, tensor<4xi64>
-                %104 = tt.splat %arg2 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
-                %105 = tt.addptr %104, %103 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
-                tt.store %105, %76, %97 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<4x!tt.ptr<f32>>
+                %32 = arith.muli %4, %c1_i64_9 : i64
+                %33 = arith.addi %c0_i64_8, %32 : i64
+                %34 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+                %35 = tt.reshape %34 : tensor<4xi32> -> tensor<4xi32>
+                %36 = arith.extsi %35 : tensor<4xi32> to tensor<4xi64>
+                %37 = tt.broadcast %36 : tensor<4xi64> -> tensor<4xi64>
+                %c3_i64_10 = arith.constant 3 : i64
+                %38 = tt.splat %c3_i64_10 : i64 -> tensor<4xi64>
+                %39 = arith.cmpi slt, %37, %38 : tensor<4xi64>
+                %40 = arith.select %true, %33, %c0_i64_8 : i64
+                %41 = tt.splat %40 : i64 -> tensor<4xi64>
+                %42 = arith.addi %41, %37 : tensor<4xi64>
+                %43 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+                %44 = tt.addptr %43, %42 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
+                %45 = tt.splat %true : i1 -> tensor<4xi1>
+                %46 = arith.andi %45, %39 : tensor<4xi1>
+                %47 = arith.andi %46, %29 : tensor<4xi1>
+                %48 = tt.load %44, %47, %31 : tensor<4x!tt.ptr<f32>>
+                %c0_i64_11 = arith.constant 0 : i64
+                %c1_i64_12 = arith.constant 1 : i64
+                %49 = arith.muli %8, %c1_i64_12 : i64
+                %50 = arith.addi %c0_i64_11, %49 : i64
+                %51 = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+                %52 = tt.reshape %51 : tensor<4xi32> -> tensor<4xi32>
+                %53 = arith.extsi %52 : tensor<4xi32> to tensor<4xi64>
+                %54 = tt.broadcast %53 : tensor<4xi64> -> tensor<4xi64>
+                %c3_i64_13 = arith.constant 3 : i64
+                %55 = tt.splat %c3_i64_13 : i64 -> tensor<4xi64>
+                %56 = arith.cmpi slt, %54, %55 : tensor<4xi64>
+                %57 = arith.select %true, %50, %c0_i64_11 : i64
+                %58 = tt.splat %57 : i64 -> tensor<4xi64>
+                %59 = arith.addi %58, %54 : tensor<4xi64>
+                %60 = tt.splat %arg2 : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+                %61 = tt.addptr %60, %59 : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
+                %62 = tt.splat %true : i1 -> tensor<4xi1>
+                %63 = arith.andi %62, %56 : tensor<4xi1>
+                tt.store %61, %48, %63 {operand_segment_sizes = array<i32: 1, 1, 1>} : tensor<4x!tt.ptr<f32>>
                 tt.return
               }
             }

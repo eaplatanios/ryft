@@ -34,11 +34,12 @@ const CROSSOVER: bool = cfg!(feature = "benchmark-crossover");
 const SHIFTED: usize = 2;
 
 // Each pair contains the input and output offsets within one guarded region, in words.
+// A two-word shift keeps both pointers aligned to 16 bytes as required by the compiled kernel.
 const CASES: [(&str, [usize; 2]); 5] = [
     ("disjoint", [0, ELEMENTS + GUARD]),
     ("exact", [0, 0]),
-    ("shifted", [0, 1]),
-    ("reverse", [1, 0]),
+    ("shifted", [0, 2]),
+    ("reverse", [2, 0]),
     ("quarter", [0, ELEMENTS / 4]),
 ];
 
@@ -296,7 +297,7 @@ fn main() -> Result<()> {
         let mut expected = vec![0; words];
         let mut checks = 0;
 
-        // Visit the one-word shifts first to keep first use independent of the other layouts.
+        // Visit the short shifts first to keep first use independent of the other layouts.
         for case in [SHIFTED, 3, 0, 1, 4] {
             expected.copy_from_slice(&input);
             let base = case * buffers;
@@ -306,7 +307,7 @@ fn main() -> Result<()> {
                 }
             }
 
-            // The first direct +1 call includes any private graph construction after preload.
+            // The first forward shift includes any private graph construction after preload.
             for assignment in 0..=usize::from(CROSSOVER) {
                 #[cfg(feature = "benchmark-crossover")]
                 crossover::select(&mut graphs, assignment == 1);
@@ -381,12 +382,17 @@ fn main() -> Result<()> {
         }
 
         // Reuse each fixed capture after the timed bursts with changed data and no wait between replays. Two forward
-        // shifts cancel the complements except at the first output, which still reads the original head.
+        // shifts cancel the complements except where the second launch still reads the original input.
         if workload == "fixed" {
             input[start..start + ELEMENTS].reverse();
             expected.copy_from_slice(&input);
-            expected[start + 1] = !input[start];
-            expected[start + 2..=start + ELEMENTS].copy_from_slice(&input[start..start + ELEMENTS - 1]);
+            let [source, destination] = spans[SHIFTED];
+            for _ in 0..2 {
+                expected.copy_within(source..source + ELEMENTS, destination);
+                for value in &mut expected[destination..destination + ELEMENTS] {
+                    *value = !*value;
+                }
+            }
 
             for group in &mut graphs {
                 device.write(&input);

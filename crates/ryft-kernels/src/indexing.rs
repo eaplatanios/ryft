@@ -46,17 +46,20 @@
 //! In a [`kernel`](ryft_macros::kernel) body, `let tiles = input.tiles(shape).pad(value);` captures a tile shape and
 //! an optional padding value. Each `tiles.load(indices)` calls [`tile_load`](crate::KernelContextExtension::tile_load).
 //! For a writable view, declare `let tiles = destination.tiles(shape);` and call `tiles.store(indices, value)` to stage
-//! a [`tile_store`](crate::KernelContextExtension::tile_store). Both forms operate on the view selected by any
-//! preceding slices or indices. Declaring the view accesses no storage.
+//! a [`tile_store`](crate::KernelContextExtension::tile_store). Use `tiles.atomic_accumulate(indices, value)` to
+//! [atomically add](crate::KernelContextExtension::tile_atomic_accumulate) into an initialized tile. When the kernel
+//! only adds contributions to a parameter, `tiles.reduce_sum(indices, value)` and its alias `tiles.sum(indices, value)`
+//! permit [deferred reduction](crate::KernelContextExtension::tile_reduce_sum). These accesses operate on the view
+//! selected by any preceding slices or indices. Declaring the view accesses no storage.
 //!
-//! Both functions accept non-negative tile indices. Stores and loads with padding clamp each index to the number of
-//! tiles covering its axis when its type does not already provide that bound, convert integer scalar indices into
-//! checked dimension values (rejecting negative indices), and multiply each index by its tile extent to obtain an
-//! element start. The clamp bounds the element starts so the staged access of an ordinary tiled kernel is proved free
-//! of the window check. These accesses use [`BoundaryPolicy::Masked`]. A tile entirely outside the view yields only
-//! padding on a load and writes nothing on a store. A tile load pads only beyond the view. If the view includes padding
-//! from a masked parameter window, verification rejects the load. A tile store also clips writes to the valid part of
-//! that window. The [initialization analysis](crate::initialization) cannot infer output coverage from a dynamically
+//! All accesses take non-negative tile indices. Stores and loads with padding clamp each index to the number of tiles
+//! covering its axis when its type does not already provide that bound, convert integer scalar indices into checked
+//! dimension values (rejecting negative indices), and multiply each index by its tile extent to obtain an element
+//! start. The clamp bounds the element starts so the staged access of an ordinary tiled kernel is proved free of the
+//! window check. These accesses use [`BoundaryPolicy::Masked`]. A tile entirely outside the view yields only padding
+//! on a load and writes nothing on a store. A tile load pads only beyond the view. If the view includes padding from
+//! a masked parameter window, verification rejects the load. A tile store also clips writes to the valid part of that
+//! window. The [initialization analysis](crate::initialization) cannot infer output coverage from a dynamically
 //! positioned tile store, even if its indices happen to cover the destination at runtime.
 //!
 //! A load from a view without `pad` uses [`BoundaryPolicy::InBounds`] instead. It never clamps an index. The checked
@@ -86,20 +89,23 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::LazyLock;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
-use ryft_core::macros::check_count;
+use ryft_core::macros::{check_count, check_types};
 use ryft_core::programs::serialization::deserialize_bounded_records;
 use ryft_core::{
-    Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayType, Context, DataType, EagerContext, EffectClass,
-    EffectClasses, Effects, InterpretableOperation, InterpretationDriver, MAX_DIMENSION_EXTENT, MeshAxisType,
-    Operation, OperationFormatter, Pad, PartiallyEvaluatableOperation, ProgramError, ReferenceAccessDescriptor,
-    ReferenceAccessMode, ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, Sharding,
-    ShardingDimension, Slice, TypeError, Typed, UnreducedKind, infer_reference_view_type,
+    Array, ArrayIrType, ArrayIrValue, ArrayReference, ArrayReferenceTransform, ArrayType, Context, DataType,
+    EagerContext, EffectClass, EffectClasses, Effects, InterpretableOperation, InterpretationDriver,
+    MAX_DIMENSION_EXTENT, MeshAxisType, Operation, OperationFormatter, Pad, PartiallyEvaluatableOperation,
+    ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceEffect,
+    ReferenceTransform, RegionInterface, Sharding, ShardingDimension, Slice, TypeError, Typed, UnreducedKind,
+    infer_reference_view_type,
 };
 
 use crate::mappings::BoundaryPolicy;
+use crate::memory::masked_atomic_add;
 
 /// Failure to prove that a [`TileLoadOperation`] or [`TileStoreOperation`] can run without a runtime window check.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -601,12 +607,23 @@ pub const TILE_STORE_OPERATION_NAME: &str = "tile_store";
 /// intersection is empty. No out-of-bounds reference is constructed or accessed. The operation declares an ordered
 /// assertion for its window check unless [`TileStoreOperation::with_input_types`] proves that check unnecessary.
 ///
+/// [`Self::with_atomic_add`] changes the write to an element-wise atomic addition.
+/// The destination must already be initialized. Each addition has the ordering and device scope of
+/// [`ReferenceAtomicAddUpdateOperation`](ryft_core::ReferenceAtomicAddUpdateOperation). Updates to different elements
+/// can interleave.
+///
+/// [`Self::with_reduce_sum`] permits deferring the additions until the kernel completes. The destination must be a
+/// read-write `F32` parameter accessed exclusively by such reductions. Each valid element receives every contribution
+/// exactly once, starting from its entering value. Additions to one element can occur in any order and impose no
+/// ordering on other memory accesses. Each addition rounds to nearest with ties to even. A backend may flush subnormal
+/// inputs and results to signed zero. The interpreter uses ordinary atomic additions, preserving subnormals.
+///
 /// Note that the wire record of a [`TileStoreOperation`] omits its destination transforms, which a serialized program
 /// stores with the reference accesses of the instruction and reattaches after decoding. A deserialized
 /// [`TileStoreOperation`] is untrusted until type inference accepts it. Inference rejects a block extent that exceeds
 /// the canonical dimension width, and it rejects an operation without a runtime window check whose input types do not
 /// prove every window valid.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileStoreOperation {
     /// Static logical shape of each stored tile.
@@ -615,6 +632,10 @@ pub struct TileStoreOperation {
 
     /// Whether coordinates outside the destination are rejected or clipped.
     boundary_policy: BoundaryPolicy,
+
+    /// How each selected element is updated.
+    #[serde(default)]
+    mode: TileStoreMode,
 
     /// Ordered selections applied to the destination before selecting the tile window.
     #[serde(skip)]
@@ -639,7 +660,27 @@ impl TileStoreOperation {
                 "`{TILE_STORE_OPERATION_NAME}` block shape exceeds the canonical dimension width",
             )));
         }
-        Ok(Self { block_shape, boundary_policy, transforms: Vec::new(), requires_runtime_assertion: true })
+        Ok(Self {
+            block_shape,
+            boundary_policy,
+            mode: TileStoreMode::Store,
+            transforms: Vec::new(),
+            requires_runtime_assertion: true,
+        })
+    }
+
+    /// Atomically adds each valid tile element to the corresponding destination element.
+    #[inline]
+    pub fn with_atomic_add(mut self) -> Self {
+        self.mode = TileStoreMode::AtomicAdd;
+        self
+    }
+
+    /// Adds each valid tile element to an `F32` parameter whose sum is observed only at kernel completion.
+    #[inline]
+    pub fn with_reduce_sum(mut self) -> Self {
+        self.mode = TileStoreMode::ReduceSum;
+        self
     }
 
     /// Replaces the destination selections applied before the tile window.
@@ -688,6 +729,18 @@ impl TileStoreOperation {
         self.boundary_policy
     }
 
+    /// Returns whether this store atomically adds each valid element, including [reductions](Self::is_reduction).
+    #[inline]
+    pub fn is_atomic(&self) -> bool {
+        self.mode != TileStoreMode::Store
+    }
+
+    /// Returns whether the additions may be deferred until the kernel completes.
+    #[inline]
+    pub fn is_reduction(&self) -> bool {
+        self.mode == TileStoreMode::ReduceSum
+    }
+
     /// Returns the transforms applied to the destination reference before the tile window.
     #[inline]
     pub fn transforms(&self) -> &[ArrayReferenceTransform] {
@@ -729,6 +782,43 @@ impl TileStoreOperation {
         Err(TileLoadWindowError::Unproven { reason })
     }
 
+    /// Returns the access mode used to validate the destination view.
+    pub(crate) fn access_mode(&self) -> ReferenceAccessMode {
+        if self.is_atomic() { ReferenceAccessMode::AtomicAccumulate } else { ReferenceAccessMode::Write }
+    }
+
+    /// Writes the prefix of `tile` selected by the clipped `target`. Atomic additions must exclude any padding in the
+    /// enclosing parameter window. Ordinary stores can write its private padding because it is never published.
+    pub(crate) fn store(
+        &self,
+        target: &ArrayReference<Array>,
+        tile: &Array,
+        validity: Option<&[bool]>,
+    ) -> Result<(), ProgramError> {
+        let rank = self.block_shape.len();
+        let target_type = target.r#type().referent().clone();
+        let valid_sizes = target_type.static_dimensions().unwrap();
+        let sliced_tile = if valid_sizes == self.block_shape {
+            Cow::Borrowed(tile)
+        } else {
+            Cow::Owned(tile.slice(&vec![0; rank], &valid_sizes, &vec![1; rank])?)
+        };
+
+        if self.is_atomic()
+            && let Some(validity) = validity
+        {
+            return masked_atomic_add(target, &sliced_tile, validity);
+        }
+
+        let valid_tile = if target_type.layout().is_none() && sliced_tile.r#type().layout().is_none() {
+            Array::new_unchecked(target_type, sliced_tile.shared_storage_bytes().clone())
+        } else {
+            Array::from_logical_bytes(target_type, &sliced_tile.logical_bytes())?
+        };
+
+        if self.is_atomic() { target.add_update(&valid_tile) } else { target.write(valid_tile) }
+    }
+
     /// Returns the type of the destination view that the transforms select, for a validated input signature.
     fn destination_type(&self, input_types: &[ArrayIrType]) -> Result<ArrayType, TypeError> {
         let ArrayIrType::Reference(reference) = &input_types[0] else {
@@ -740,7 +830,7 @@ impl TileStoreOperation {
             reference.referent(),
             &self.transforms,
             &input_types[self.block_shape.len() + 2..].iter().collect::<Vec<_>>(),
-            ReferenceAccessMode::Write,
+            self.access_mode(),
         )
     }
 }
@@ -749,6 +839,22 @@ impl Display for TileStoreOperation {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
+    }
+}
+
+impl Serialize for TileStoreOperation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Positional binary formats need a slot for the mode. Ordinary stores omit it in JSON to preserve their
+        // existing semantic keys.
+        let include_mode = self.is_atomic() || !serializer.is_human_readable();
+        let mut operation = serializer.serialize_struct("TileStoreOperation", 3 + usize::from(include_mode))?;
+        operation.serialize_field("block_shape", &self.block_shape)?;
+        operation.serialize_field("boundary_policy", &self.boundary_policy)?;
+        operation.serialize_field("requires_runtime_assertion", &self.requires_runtime_assertion)?;
+        if include_mode {
+            operation.serialize_field("mode", &self.mode)?;
+        }
+        operation.end()
     }
 }
 
@@ -785,6 +891,16 @@ impl Operation for TileStoreOperation {
                 TILE_STORE_OPERATION_NAME,
                 destination.data_type(),
             )));
+        }
+
+        if self.is_atomic() {
+            if self.is_reduction() && destination.data_type() != DataType::F32 {
+                return Err(TypeError::invalid(format!(
+                    "`{TILE_STORE_OPERATION_NAME}` additive reductions require an F32 destination",
+                )));
+            }
+            check_types!(@numeric, TILE_STORE_OPERATION_NAME, [destination.data_type()]);
+            check_types!(@sum_unreduced, TILE_STORE_OPERATION_NAME, [&destination]);
         }
 
         let Some(destination_shape) = destination.static_shape() else {
@@ -942,25 +1058,27 @@ impl Operation for TileStoreOperation {
     }
 
     fn effects(&self) -> Cow<'_, Effects> {
-        // A failing window check is observable even when a clipped store window is empty, so it is an ordered
-        // assertion.
-        static EFFECTS: LazyLock<[Effects; 2]> = LazyLock::new(|| {
-            [EffectClasses::NONE, EffectClasses::single(EffectClass::OrderedAssertion)].map(|classes| {
-                Effects::new(
-                    classes,
-                    vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Write }],
-                )
-                .unwrap()
+        // Index by atomic access and then by the need for a runtime window check. A failing check is an ordered
+        // assertion because the failure is observable even when clipping leaves the window empty.
+        static EFFECTS: LazyLock<[[Effects; 2]; 2]> = LazyLock::new(|| {
+            [ReferenceAccessMode::Write, ReferenceAccessMode::AtomicAccumulate].map(|mode| {
+                [EffectClasses::NONE, EffectClasses::single(EffectClass::OrderedAssertion)].map(|classes| {
+                    Effects::new(classes, vec![ReferenceEffect::Access { input_index: 0, mode }]).unwrap()
+                })
             })
         });
 
-        Cow::Borrowed(&EFFECTS[usize::from(self.requires_runtime_assertion)])
+        Cow::Borrowed(&EFFECTS[usize::from(self.is_atomic())][usize::from(self.requires_runtime_assertion)])
     }
 
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
         OperationFormatter::new(formatter, indentation, self.name())?.bracketed(|operation| {
             operation.field("block_shape", format_args!("{:?}", self.block_shape))?;
             operation.field("boundary", format_args!("{:?}", self.boundary_policy))?;
+            if self.is_atomic() {
+                operation.field("mode", format_args!("{:?}", self.mode))?;
+            }
+
             if !self.transforms.is_empty() {
                 operation.list("transforms", &self.transforms)?;
             }
@@ -1032,8 +1150,6 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         let shape = selected_type.referent().static_shape().unwrap();
 
         let mut axes = Vec::with_capacity(rank);
-        let mut valid_sizes = Vec::with_capacity(rank);
-
         for (axis, ((start, &block), &extent)) in
             inputs[1..rank + 1].iter().zip(&self.block_shape).zip(shape.dimensions()).enumerate()
         {
@@ -1042,29 +1158,15 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
                 .boundary_policy
                 .window_axis(axis, start.extent(), block, extent)
                 .map_err(ProgramError::custom)?;
-            valid_sizes.push(slice.size());
             axes.push(slice);
         }
 
-        if valid_sizes.contains(&0) {
+        if axes.iter().any(|axis| axis.size() == 0) {
             return Ok(vec![]);
         }
 
         let target = selected.with_transform(ArrayReferenceTransform::Slice { axes })?;
-        let target_type = target.r#type().referent().clone();
-        let sliced_tile = if valid_sizes == self.block_shape {
-            Cow::Borrowed(tile)
-        } else {
-            Cow::Owned(tile.slice(&vec![0; rank], &valid_sizes, &vec![1; rank])?)
-        };
-
-        let valid_tile = if target_type.layout().is_none() && sliced_tile.r#type().layout().is_none() {
-            Array::new_unchecked(target_type, sliced_tile.shared_storage_bytes().clone())
-        } else {
-            Array::from_logical_bytes(target_type, &sliced_tile.logical_bytes())?
-        };
-
-        target.write(valid_tile)?;
+        self.store(&target, tile, None)?;
 
         Ok(vec![])
     }
@@ -1075,6 +1177,20 @@ impl<C: Context<Type = ArrayIrType, Operation: From<TileStoreOperation>>> Partia
 {
 }
 
+/// Update and ordering contract of a tile store.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum TileStoreMode {
+    /// Overwrites each selected destination element with the corresponding tile element.
+    #[default]
+    Store,
+
+    /// Atomically adds each valid tile element with device-scoped sequential consistency.
+    AtomicAdd,
+
+    /// Adds each valid tile element to an `F32` parameter whose sum is observable only at kernel completion.
+    ReduceSum,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1083,7 +1199,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, ArrayIrOperation, ArrayOperation, ArrayReference, ArrayReferenceTransformIndex, ArraySliceAxis,
+        AddOperation, ArrayIrOperation, ArrayOperation, ArrayReferenceTransformIndex, ArraySliceAxis,
         BroadcastOperation, ConcatenateOperation, Dimension, DimensionBounds, DimensionError, DimensionType,
         DimensionValue, DotOperation, GatherDimensionNumbers, GatherMode, GatherOperation, InstructionId, Layout,
         LogicalMesh, Memory, MeshAxis, Placeholder, ProgramBuilder, ReferenceReadOperation, ReferenceRoot,
@@ -2218,6 +2334,33 @@ mod tests {
     }
 
     #[test]
+    fn test_tile_store_operation_with_atomic_add() {
+        let store = TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
+        assert!(!store.is_atomic());
+
+        let atomic = store.with_atomic_add();
+        assert!(atomic.is_atomic());
+        assert!(!atomic.is_reduction());
+        assert_eq!(
+            atomic.effects().as_ref(),
+            &Effects::new(
+                EffectClasses::single(EffectClass::OrderedAssertion),
+                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::AtomicAccumulate }],
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_tile_store_operation_with_reduce_sum() {
+        let store = TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
+        let reduction = store.clone().with_reduce_sum();
+        assert!(reduction.is_atomic());
+        assert!(reduction.is_reduction());
+        assert_eq!(reduction.effects(), store.with_atomic_add().effects());
+    }
+
+    #[test]
     fn test_tile_store_operation_with_transforms() {
         let transforms = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] }];
         let operation = TileStoreOperation::new(vec![2], BoundaryPolicy::InBounds)
@@ -2403,6 +2546,57 @@ mod tests {
                 }],
             );
         }
+    }
+
+    #[test]
+    fn test_tile_store_operation_type_inference_atomic_add() {
+        let start = ArrayIrType::Dimension(DimensionType::from(Dimension::Static(0)));
+        let boolean = ArrayType::new_static(DataType::Boolean, [2]);
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("u", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::replicated(mesh, 1).with_unreduced_axes(["u"]).unwrap();
+        let tile = ArrayType::new_static(DataType::F32, [2]);
+        let sum = tile.clone().with_sharding(sharding.clone()).unwrap();
+        let max = tile.with_sharding(sharding.with_unreduced_kind(UnreducedKind::Max).unwrap()).unwrap();
+
+        check_operation_type_inference!(
+            operation = TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap().with_atomic_add(),
+            cases = [
+                {
+                    input_types = [ReferenceType::new(sum.clone()).into(), start.clone(), sum.into()],
+                    output_types = [],
+                },
+                {
+                    input_types = [ReferenceType::new(boolean.clone()).into(), start.clone(), boolean.into()],
+                    error = format!("`{TILE_STORE_OPERATION_NAME}` does not support input data type `bool`"),
+                },
+                {
+                    input_types = [ReferenceType::new(max.clone()).into(), start, max.into()],
+                    error = format!(
+                        "`{TILE_STORE_OPERATION_NAME}` supports only unreduced inputs of kind `sum` but got kind `max`",
+                    ),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_tile_store_operation_type_inference_reduce_sum() {
+        let integer = ArrayType::scalar(DataType::I32);
+        let float = ArrayType::scalar(DataType::F32);
+
+        check_operation_type_inference!(
+            operation = TileStoreOperation::new(vec![], BoundaryPolicy::Masked).unwrap().with_reduce_sum(),
+            cases = [
+                {
+                    input_types = [ReferenceType::new(float.clone()).into(), float.into()],
+                    output_types = [],
+                },
+                {
+                    input_types = [ReferenceType::new(integer.clone()).into(), integer.into()],
+                    error = format!("`{TILE_STORE_OPERATION_NAME}` additive reductions require an F32 destination"),
+                },
+            ],
+        );
     }
 
     #[test]
@@ -2643,6 +2837,18 @@ mod tests {
         let destination = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [2, 3])));
         let start = ArrayIrType::Dimension(DimensionValue::constant(1).unwrap().r#type().into_owned());
         let tile = ArrayIrType::Array(ArrayType::new_static(DataType::F32, [2]));
+
+        let vector = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [3])));
+        let proved = operation.clone().with_input_types(&[vector, start.clone(), tile.clone()]).unwrap();
+        assert_eq!(
+            proved.clone().with_atomic_add().to_string(),
+            "tile_store [block_shape=[2], boundary=Masked, mode=AtomicAdd]",
+        );
+        assert_eq!(
+            proved.with_reduce_sum().to_string(),
+            "tile_store [block_shape=[2], boundary=Masked, mode=ReduceSum]",
+        );
+
         let operation = operation.with_transforms(vec![ArrayReferenceTransform::Index {
             axis: 0,
             index: ArrayReferenceTransformIndex::Static(1),
@@ -2822,6 +3028,12 @@ mod tests {
         let json = r#"{"block_shape":[2],"boundary_policy":"Masked","requires_runtime_assertion":true}"#;
         assert_eq!(serde_json::to_string(&operation.clone().with_transforms(transforms)).unwrap(), json);
         assert_eq!(serde_json::from_str::<TileStoreOperation>(json).unwrap(), operation);
+
+        let atomic = operation.with_atomic_add();
+        let json =
+            r#"{"block_shape":[2],"boundary_policy":"Masked","requires_runtime_assertion":true,"mode":"AtomicAdd"}"#;
+        assert_eq!(serde_json::to_string(&atomic).unwrap(), json);
+        assert_eq!(serde_json::from_str::<TileStoreOperation>(json).unwrap(), atomic);
 
         // A record with a block extent that no constructor accepts decodes, and type inference rejects it.
         let json = format!(

@@ -12,11 +12,12 @@ use super::{
 
 /// Elementwise unary capability functions of kernel body values (e.g., `value.exp()`), each paired with the
 /// corresponding value capability in `ryft-core`.
-const UNARY_FUNCTIONS: [(&str, &str); 18] = [
+const UNARY_FUNCTIONS: [(&str, &str); 19] = [
     ("abs", "Abs"),
     ("ceil", "Ceil"),
     ("conjugate", "Conjugate"),
     ("cos", "Cos"),
+    ("count_leading_zeros", "CountLeadingZeros"),
     ("erf", "Erf"),
     ("exp", "Exp"),
     ("exp_m1", "ExpM1"),
@@ -34,7 +35,7 @@ const UNARY_FUNCTIONS: [(&str, &str); 18] = [
 ];
 
 /// Binary capability functions on kernel body values (e.g., `left.maximum(right)`) and the input kinds they accept.
-const BINARY_FUNCTIONS: [(&str, BinaryFunction); 7] = [
+const BINARY_FUNCTIONS: [(&str, BinaryFunction); 11] = [
     ("atan2", BinaryFunction::Array("Atan2")),
     ("complex", BinaryFunction::Array("Complex")),
     ("log_add_exp", BinaryFunction::Array("LogAddExp")),
@@ -42,6 +43,10 @@ const BINARY_FUNCTIONS: [(&str, BinaryFunction); 7] = [
     ("minimum", BinaryFunction::ArrayOrDimension("Minimum")),
     ("pow", BinaryFunction::Pow),
     ("saturating_sub", BinaryFunction::ArrayOrDimension("SaturatingSub")),
+    ("shift_left", BinaryFunction::Array("Shift")),
+    ("shift_right", BinaryFunction::Array("Shift")),
+    ("shift_right_arithmetic", BinaryFunction::Array("Shift")),
+    ("shift_right_logical", BinaryFunction::Array("Shift")),
 ];
 
 /// Reduction capability functions of kernel body values (e.g., `value.max([0])`), each paired with the
@@ -75,8 +80,9 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(call, "unsupported kernel capability call"));
         };
 
+        let is_dot = matches!(method, KernelMethod::Capability(Capability::Dot { .. }));
         if let Some(arguments) = &call.turbofish
-            && method != KernelMethod::Capability(Capability::Dot)
+            && !is_dot
         {
             return Err(syn::Error::new_spanned(
                 arguments,
@@ -84,9 +90,8 @@ impl KernelCodeGenerator {
             ));
         }
 
-        // Only `dot` accepts named options after its single positional input.
-        let has_options = method == KernelMethod::Capability(Capability::Dot) && call.args.len() > arity;
-        if call.args.len() != arity && !has_options {
+        // Dot products accept named options after their positional arguments.
+        if call.args.len() < arity || (!is_dot && call.args.len() > arity) {
             let unit = if arity == 1 { "argument" } else { "arguments" };
             return Err(syn::Error::new_spanned(
                 call,
@@ -296,7 +301,7 @@ impl KernelCodeGenerator {
                 }
                 Ok(quote!(#kernels::KernelContextExtension::wait(&__kernel_context, &(#receiver))?))
             }
-            Capability::Dot => self.generate_dot(call, receiver, scope),
+            Capability::Dot { scaled } => self.generate_dot(call, receiver, scaled, scope),
             Capability::ArgMax => {
                 let axis = self.generate_argmax_axis(&call.args[0], scope)?;
                 Ok(quote!(#core::ArgMax::argmax(&(#receiver), #axis)?))
@@ -386,12 +391,13 @@ impl KernelCodeGenerator {
         }
     }
 
-    /// Precision and rounding options are Rust paths. A bare name must not resolve past a kernel view just because its
-    /// generated code uses different names for the captured metadata.
-    fn generate_option_path(&self, path: &syn::ExprPath, scope: &Scope) -> syn::Result<TokenStream> {
+    /// Compile-time options are Rust paths. A bare name must not resolve past a kernel view just because its generated
+    /// code uses different names for the captured metadata.
+    pub(super) fn generate_option_path(&self, path: &syn::ExprPath, scope: &Scope) -> syn::Result<TokenStream> {
         if let Some(segment) = path.path.segments.iter().find(|segment| is_reserved(&segment.ident)) {
             return Err(syn::Error::new_spanned(&segment.ident, "kernel bodies cannot use reserved `__kernel_` names"));
         }
+
         if path.qself.is_none()
             && let Some(name) = path.path.get_ident()
         {
@@ -401,20 +407,22 @@ impl KernelCodeGenerator {
                     "staged kernel binding cannot be used as an operation option",
                 ));
             }
+
             if self.shadows_parent_item(name, Some(scope)) {
                 return Ok(quote!(super::#path));
             }
         }
+
         Ok(quote!(#path))
     }
 
-    /// Lowers `left.dot::<T>(right, ...)`. The optional element type selects accumulation and result types, while
-    /// `contracting`, `batch`, and `precision` independently configure the contraction. Only the two inputs are staged.
-    /// Core validates the paired axes and the algorithm against the traced input types.
+    /// Lowers `dot` and `scaled_dot`. Both accept an optional accumulation type and paired axes. Only `dot`
+    /// accepts an explicit precision. Core validates the configuration against the traced input types.
     fn generate_dot(
         &self,
         call: &syn::ExprMethodCall,
         left: GeneratedValue,
+        scaled: bool,
         scope: &Scope,
     ) -> syn::Result<TokenStream> {
         // Preserve the pairing order of the two axis lists for each dimension option.
@@ -426,14 +434,23 @@ impl KernelCodeGenerator {
         };
 
         let core = &self.core;
-        if matches!(unparen(&call.args[0]), syn::Expr::Assign(_)) {
-            return Err(syn::Error::new_spanned(
-                &call.args[0],
-                "kernel `dot` requires a right-hand side before options",
-            ));
-        }
+        let method = &call.method;
+        let mut arguments = call.args.iter();
+        let mut input = |required: &str| {
+            // The method's arity check guarantees that all positional arguments are present.
+            let argument = arguments.next().unwrap();
+            if matches!(unparen(argument), syn::Expr::Assign(_)) {
+                return Err(syn::Error::new_spanned(
+                    argument,
+                    format!("kernel `{method}` requires {required} before options"),
+                ));
+            }
+            self.generate_value(argument, scope)
+        };
 
-        let right = self.generate_value(&call.args[0], scope)?;
+        let right = input("a right-hand side")?;
+        let scales = if scaled { Some((input("both scales")?, input("both scales")?)) } else { None };
+
         let accumulation_type = match &call.turbofish {
             None => None,
             Some(arguments)
@@ -447,7 +464,9 @@ impl KernelCodeGenerator {
             Some(arguments) => {
                 return Err(syn::Error::new_spanned(
                     arguments,
-                    "kernel `dot` accepts a single explicit accumulation element type, as in `dot::<f32>`",
+                    format!(
+                        "kernel `{method}` accepts a single explicit accumulation element type, as in `{method}::<f32>`"
+                    ),
                 ));
             }
         };
@@ -469,50 +488,76 @@ impl KernelCodeGenerator {
         let mut contracting = None;
         let mut batch = None;
         let mut precision = None;
-        for option in call.args.iter().skip(1) {
+        for option in arguments {
             let syn::Expr::Assign(option) = unparen(option) else {
-                return Err(syn::Error::new_spanned(option, "kernel `dot` options require `name = value`"));
+                return Err(syn::Error::new_spanned(
+                    option,
+                    format!("kernel `{method}` options require `name = value`"),
+                ));
             };
 
             let Some(name) = identifier(&option.left) else {
-                return Err(syn::Error::new_spanned(&option.left, "expected a kernel `dot` option name"));
+                return Err(syn::Error::new_spanned(&option.left, format!("expected a kernel `{method}` option name")));
             };
 
             let target = match name.to_string().as_str() {
                 "contracting" => &mut contracting,
                 "batch" => &mut batch,
-                "precision" => &mut precision,
-                _ => return Err(syn::Error::new_spanned(&name, format!("unknown kernel `dot` option `{name}`"))),
+                "precision" if !scaled => &mut precision,
+                _ => return Err(syn::Error::new_spanned(&name, format!("unknown kernel `{method}` option `{name}`"))),
             };
 
             if target.replace(unparen(&option.right)).is_some() {
-                return Err(syn::Error::new_spanned(&name, format!("duplicate kernel `dot` option `{name}`")));
+                return Err(syn::Error::new_spanned(&name, format!("duplicate kernel `{method}` option `{name}`")));
             }
         }
 
         let dimensions = if contracting.is_none() && batch.is_none() {
-            quote!(#core::DotDimensionNumbers::matmul())
+            None
         } else {
             let (left_contracting, right_contracting) = match contracting {
-                Some(value) => axes(value, "`dot` contracting axes")?,
+                Some(value) => axes(value, &format!("`{method}` contracting axes"))?,
                 None => (vec![quote!(1usize)], vec![quote!(0usize)]),
             };
 
             let (left_batch, right_batch) = match batch {
-                Some(value) => axes(value, "`dot` batch axes")?,
+                Some(value) => axes(value, &format!("`{method}` batch axes"))?,
                 None => (vec![], vec![]),
             };
 
-            quote! {
+            Some(quote! {
                 #core::DotDimensionNumbers::new(
                     ::std::vec![#(#left_contracting),*],
                     ::std::vec![#(#right_contracting),*],
                     ::std::vec![#(#left_batch),*],
                     ::std::vec![#(#right_batch),*],
                 )
-            }
+            })
         };
 
+        let accumulation_type = match accumulation_type {
+            None => quote!(::core::option::Option::None),
+            Some(element) => quote!(::core::option::Option::Some(#element)),
+        };
+        if let Some((left_scales, right_scales)) = scales {
+            let dimensions = match dimensions {
+                None => quote!(::core::option::Option::None),
+                Some(dimensions) => quote!(::core::option::Option::Some(&#dimensions)),
+            };
+
+            // Evaluate both element tiles before either scale tile, then pair each tile with its own scales.
+            return Ok(quote!({
+                let (__kernel_left, __kernel_right) = (#left, #right);
+                #core::ScaledDot::scaled_dot(
+                    &#core::BlockQuantizedValue::new(__kernel_left, #left_scales),
+                    &#core::BlockQuantizedValue::new(__kernel_right, #right_scales),
+                    #dimensions,
+                    #accumulation_type,
+                )?
+            }));
+        }
+
+        let dimensions = dimensions.unwrap_or_else(|| quote!(#core::DotDimensionNumbers::matmul()));
         let precision = match precision {
             None => quote!(#core::DotPrecision::default()),
             Some(syn::Expr::Path(path)) => {
@@ -520,11 +565,6 @@ impl KernelCodeGenerator {
                 quote!(::core::convert::Into::<#core::DotPrecision>::into(#path))
             }
             Some(value) => return Err(syn::Error::new_spanned(value, "kernel `dot` precision requires a path")),
-        };
-
-        let accumulation_type = match accumulation_type {
-            None => quote!(::core::option::Option::None),
-            Some(element) => quote!(::core::option::Option::Some(#element)),
         };
 
         Ok(quote! {
@@ -643,7 +683,8 @@ impl KernelMethod {
                 (Self::Binary(function), 1)
             }
             "wait" => (Self::Capability(Capability::Wait), 0),
-            "dot" => (Self::Capability(Capability::Dot), 1),
+            "dot" => (Self::Capability(Capability::Dot { scaled: false }), 1),
+            "scaled_dot" => (Self::Capability(Capability::Dot { scaled: true }), 3),
             "argmax" => (Self::Capability(Capability::ArgMax), 1),
             "reshape" => (Self::Capability(Capability::Reshape), 1),
             "transpose" => (Self::Capability(Capability::Transpose), 1),
@@ -686,7 +727,7 @@ enum ReferenceAccess {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capability {
     Wait,
-    Dot,
+    Dot { scaled: bool },
     ArgMax,
     Reshape,
     Transpose,
@@ -1172,6 +1213,14 @@ mod tests {
             Ok(quote!(<_ as kernels::__private::core::SaturatingSub>::saturating_sub(&(#left), &(#state))?)
                 .to_string()),
         );
+        assert_eq!(
+            mapped_call(parse_quote!(left.shift_right_logical(state))),
+            Ok(quote!(<_ as kernels::__private::core::Shift>::shift_right_logical(&(#left), &(#state))?).to_string()),
+        );
+        assert_eq!(
+            mapped_call(parse_quote!(left.count_leading_zeros())),
+            Ok(quote!(<_ as kernels::__private::core::CountLeadingZeros>::count_leading_zeros(&(#left))?).to_string()),
+        );
 
         // Unsuffixed literal arguments of elementwise capabilities take the type of the receiver.
         let zero = scoped_input_literal("FloatingPoint", quote!("0.0"));
@@ -1255,6 +1304,18 @@ mod tests {
         assert_eq!(
             error(parse_quote!(left.dot(precision = HIGH))),
             "kernel `dot` requires a right-hand side before options",
+        );
+        assert_eq!(
+            error(parse_quote!(left.scaled_dot(state, left))),
+            "kernel capability `scaled_dot` takes 3 arguments but received 2",
+        );
+        assert_eq!(
+            error(parse_quote!(left.scaled_dot(state, left, batch = ([0], [0])))),
+            "kernel `scaled_dot` requires both scales before options",
+        );
+        assert_eq!(
+            error(parse_quote!(left.scaled_dot(state, left, state, precision = HIGH))),
+            "unknown kernel `scaled_dot` option `precision`",
         );
         assert_eq!(error(parse_quote!(left.dot(state, HIGH))), "kernel `dot` options require `name = value`");
         assert_eq!(

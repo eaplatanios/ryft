@@ -1085,6 +1085,7 @@ impl Session {
                         .iter()
                         .map(|(axes, bucketing)| (axes, extent_bucketing(bucketing)))
                         .collect::<Vec<_>>(),
+                    bucketing.has_static_shapes(),
                 )
             }),
             compilation_options.feedback_directed_profile().map(FeedbackDirectedProfile::version),
@@ -1103,9 +1104,11 @@ impl Session {
         }
 
         // Preserve existing measurements for the backend default, including explicit resets of a session override.
+        // Records from before ragged dots followed this setting use the name `default_f32_dot_precision`. They were
+        // compared with a different reference and must not be reused.
         let precision = merged_session.default_f32_dot_precision().unwrap_or_default();
         if precision != DotInputPrecision::Default {
-            let field = serde_json::to_vec(&("default_f32_dot_precision", precision))?;
+            let field = serde_json::to_vec(&("f32_dot_precision", precision))?;
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field);
         }
@@ -1815,7 +1818,7 @@ pub(super) mod tests {
     }
 
     /// Uses the schedule tuner's compiler decisions with a registered CPU handler in region selection tests.
-    pub(in crate::kernels) fn schedule_binding(
+    pub(crate) fn schedule_binding(
         schedule: KernelSchedule,
         handler: &'static str,
         reports: Arc<AtomicUsize>,
@@ -2988,6 +2991,15 @@ pub(super) mod tests {
                 CompilationOptions::new(mesh.clone())
                     .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
             ),
+        );
+        assert_ne!(
+            identity(
+                CompilationOptions::new(mesh.clone())
+                    .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
+            ),
+            identity(CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(
+                InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo).with_static_shapes(),
+            )),
         );
         assert_ne!(
             baseline,

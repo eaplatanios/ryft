@@ -10,22 +10,54 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
+- Added `TileStream::blocks` for static block coordinates, `TileStream::dynamic_blocks` for runtime block coordinates
+  and `TileStream::indexed` for runtime tile indices. Each stream can delay refills of its scratch slots with
+  `TileStream::with_release_delay`.
+- Added `KernelContextExtension::tile_pipeline_phases` to run several groups of tile streams in sequence over shared
+  slots. The callback waits for each input with `TileStep::wait` and frees its slot with `TileStep::release`.
+- Added `PeerKernel::verify_protocol` and `PeerProtocol::interpret` for counted signals, partial waits, peer and
+  multicast transfers, and load-reductions over output windows. Verification checks cycles, initialization and
+  conflicting accesses. A `PeerKernel` can also use the same operation extension on each device. Backends can use
+  `PeerAccess::elements` and `PeerTransfer::read` to read the same windows in rank order. The unsafe
+  `PeerKernel::unverified_protocol` skips the proof that conflicting accesses are ordered.
+- Added exchange points, at which the body of a `PeerKernel` pauses while its protocol exchanges values with other
+  devices. Operation extensions declare a point through `KernelExtensionMemorySemantics::Exchange`. A body with `P`
+  points takes `P + 1` `PeerStep::Run` steps per rank. `PeerKernel::exchange_points` returns their number.
 - Kernel bodies can now pass dimensions to Rust and inline helpers and use the dimensions they return.
 - Added `VerifiedKernel::loop_bounds` to identify unit-step loops with a constant or invariant runtime limit.
+- Kernel bodies support `left.scaled_dot(right, left_scales, right_scales)` through `ryft_core::ScaledDot`. Each
+  scale tile determines its own block size. The default accumulation type is `F32`.
+- Added `tiles.atomic_accumulate([indices], value)` and `KernelContextExtension::tile_atomic_accumulate` to add into
+  an initialized tile, clipping at the view and window boundaries. Use `tiles.reduce_sum([indices], value)` (alias
+  `tiles.sum`) or `KernelContextExtension::tile_reduce_sum` for `F32` sums observed only at kernel completion.
+- Added `KernelContextExtension::snake_tile_indices` for traversing a grid in alternating strips and
+  `KernelContextExtension::image_windows` for reading padded image windows.
+- Kernel bodies support integer shifts and leading zero counts through `ryft_core::Shift` and
+  `ryft_core::CountLeadingZeros`.
+- Added `KernelDefinition::scheduled` to verify a definition and build its schedule with a Rust function over the
+  `VerifiedKernel`.
 
 ### Changed
 
+- `KernelContextExtension::for_loop` now takes `unroll_factor` after the range. Pass `None` for a plain loop or
+  `Some(n)` to group up to `n` consecutive steps. The body must implement `FnMut` because tracing can call it
+  more than once.
 - `KernelContextExtension::while_loop` now takes `pipeline_stages` after the bound. Pass `None` to inherit the
   kernel schedule or `Some(stages)` to override it for this loop. Compiler reports identify ignored hints.
 - `KernelContextExtension::tile_pipeline` now takes `stages` after the tile bound. Pass `None` for the default of
   two stages or `Some(n)` to choose a positive stage count.
-- Kernel sources now use version 2 to record loop pipeline hints. Version 1 JSON sources remain readable.
-  The semantic key stays at version 1.
+- Kernel source version 2 adds loop pipeline hints and tile store modes. Version 1 remains readable in JSON. Migrate
+  positional binary formats that omit field counts with the original reader. The semantic key stays at version 1.
 - Artifact caches must account for `KernelDefinition::loop_pipeline_stages` alongside the semantic key and
   compiler configuration. Kernel assignments still match across different loop schedules.
 - `KernelContextExtension::tile_load` now takes optional padding. With `None`, every index must select a complete tile.
   Tracing rejects indices whose bounds exclude all complete tiles and stages a runtime check when the bounds admit both
   valid and invalid indices.
+- Residual policies now classify a kernel launch as one producer. A rematerialized computation can recreate its known
+  outputs from the inputs when the launch has only confined, deterministic reference effects.
+- Implementations of `KernelWrite` must provide `tile_atomic_accumulate` and `tile_reduce_sum` for tile updates.
+- `BlockMapping::has_complete_tiles` now also accepts other block indices whose bounds keep every block inside the
+  array. Compilers can then access tiles that follow a snake traversal without staging or masking them.
 
 ## [0.0.2] - 2026-12-21
 

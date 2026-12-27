@@ -46,16 +46,22 @@ impl KernelCodeGenerator {
         loop_expression: &syn::ExprForLoop,
         scope: &mut Scope,
     ) -> syn::Result<TokenStream> {
-        if let Some(attribute) = loop_expression.attrs.first() {
+        let factor = if let Some(attribute) = loop_expression.attrs.first() {
             if attribute.path().is_ident("pipeline") {
                 return self.generate_tile_pipeline(loop_expression, scope);
             }
             if matches!(attribute.meta, syn::Meta::Path(_)) {
                 return self.generate_unrolled_loop(loop_expression, scope);
             }
-        }
+
+            let factor = self.generate_size(&attribute.parse_args()?, Some(scope))?;
+            quote!(::core::option::Option::Some(#factor))
+        } else {
+            quote!(::core::option::Option::None)
+        };
+
         let (index, start, end) = self.loop_range(loop_expression, scope)?;
-        self.generate_staged_loop(loop_expression, scope, index, None, quote!(#start..#end))
+        self.generate_staged_loop(loop_expression, scope, index, None, quote!(#start..#end, #factor))
     }
 
     /// Staged ranges and windowed pipelines use the same capture and carry rules. The context supplies the loop index
@@ -72,16 +78,13 @@ impl KernelCodeGenerator {
 
         let mut region = scope.region();
         region.bindings.push(Binding::local(index.clone(), false));
-        let (operation, arguments, parameter) = if let Some(tiles) = tiles {
+        let (operation, parameter) = if let Some(tiles) = tiles {
             let bindings = region.bind_pipeline_tiles(tiles)?;
             let operation =
                 if tiles.len() == 1 { quote!(tile_pipeline_loop) } else { quote!(tile_pipeline_group_loop) };
-            (operation, arguments, quote!(#[allow(unused_variables)] #bindings,))
-        } else if let Some(attribute) = loop_expression.attrs.first() {
-            let factor = self.generate_size(&attribute.parse_args()?, Some(scope))?;
-            (quote!(unrolled_for_loop), quote!(#arguments, #factor), TokenStream::new())
+            (operation, quote!(#[allow(unused_variables)] #bindings,))
         } else {
-            (quote!(for_loop), arguments, TokenStream::new())
+            (quote!(for_loop), TokenStream::new())
         };
 
         let body = self.generate_statements(&loop_expression.body.stmts, &mut region)?;
@@ -632,6 +635,7 @@ mod tests {
                     kernels::KernelContextExtension::for_loop(
                         &__kernel_context,
                         0..#blocks,
+                        ::core::option::Option::None,
                         ::std::vec![left.clone(), accumulator.clone()],
                         |depth, __kernel_values| {
                             let __kernel_context = depth.context().clone();

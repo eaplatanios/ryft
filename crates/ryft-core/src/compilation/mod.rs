@@ -293,6 +293,9 @@ mod tests {
         /// Type that replaces every input type in dispatch signatures, if any.
         pub(super) staged_input_type: Option<ArrayType>,
 
+        /// Value that replaces every input of a dispatched call before its execution, if any.
+        pub(super) prepared_input: Option<Array>,
+
         /// Whether lowering fails.
         pub(super) fail_lowering: bool,
 
@@ -368,6 +371,19 @@ mod tests {
                     )
                 })
                 .collect()
+        }
+
+        fn prepare_dispatch_inputs(
+            &self,
+            mut inputs: Vec<Array>,
+            input_types: &[ArrayType],
+            options: &Self::Options,
+        ) -> Result<Vec<Array>, Self::Error> {
+            assert_eq!(inputs.len(), input_types.len());
+            if let Some(input) = &options.prepared_input {
+                inputs.fill(input.clone());
+            }
+            Ok(inputs)
         }
 
         fn lower(&self, staged: &StagedProgram<Self>) -> Result<Self::LoweredProgram, Self::Error> {

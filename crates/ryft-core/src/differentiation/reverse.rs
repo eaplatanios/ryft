@@ -2812,6 +2812,11 @@ where
             fn contains(&self, index: usize) -> bool {
                 self.lifecycles.as_ref().is_some_and(|lifecycles| !lifecycles.roots(index).is_empty())
             }
+
+            /// Returns whether replay preserves all effects, including those of attached regions.
+            fn is_recomputable(&self, index: usize) -> bool {
+                self.lifecycles.as_ref().is_some_and(|lifecycles| lifecycles.is_recomputable(index))
+            }
         }
 
         /// Replays the producer subgraph of one known atom into the pullback builder using an iterative postorder
@@ -2819,9 +2824,10 @@ where
         /// outputs of a replayed instruction are memoized together so shared producers and sibling results are emitted
         /// only once. `materialization_state` distinguishes scheduled producers from completed ones, both detecting a
         /// malformed cycle and keeping the traversal independent of the native call stack. Producers must be pure,
-        /// except for ordered assertions and the instructions of known local reference lifecycles. The first
-        /// materialized lifecycle value advances `known_lifecycles` through that observation in program order,
-        /// each instruction together with its data dependencies, so that earlier observations remain memoized.
+        /// except for ordered assertions, calls with private reference state and the instructions of known local
+        /// reference lifecycles. The first materialized lifecycle value advances `known_lifecycles` through that
+        /// observation in program order. Each instruction is replayed together with its data dependencies, so earlier
+        /// observations remain memoized.
         ///
         /// # Parameters
         ///
@@ -2901,9 +2907,11 @@ where
                         }
 
                         // Ordered assertions validate the same known values. The forward assertion sweep below
-                        // preserves their source order; other effects require prior residualization.
+                        // preserves their source order. A call with confined state recreates that state on each replay.
                         let effects = program.instruction_effects(instruction_index)?.classes();
-                        if effects.into_iter().any(|effect| effect != EffectClass::OrderedAssertion) {
+                        if effects.into_iter().any(|effect| effect != EffectClass::OrderedAssertion)
+                            && !known_lifecycles.is_recomputable(instruction_index)
+                        {
                             return Err(ProgramError::UnsupportedOperation {
                                 message: format!(
                                     "partition-aware transpose cannot replay effectful known intermediate producer \
@@ -2949,11 +2957,7 @@ where
                             MaterializationState::Complete => continue,
                         }
 
-                        if !known_lifecycles
-                            .lifecycles
-                            .as_ref()
-                            .is_some_and(|lifecycles| lifecycles.is_recomputable(instruction_index))
-                        {
+                        if !known_lifecycles.is_recomputable(instruction_index) {
                             return Err(ProgramError::UnsupportedOperation {
                                 message: format!(
                                     "partition-aware transpose cannot replay known local reference lifecycle \
@@ -3477,11 +3481,23 @@ where
             };
 
             if !has_output_adjoint && !has_live_state {
+                // A known call can recreate its private state on demand. The confinement check excludes nested
+                // derivative rules, whose effects would otherwise require a transpose even without an adjoint.
+                let effects = self.instruction_effects(instruction_index)?;
+                if !has_linear_input
+                    && !has_linear_output
+                    && effects.classes().contains(EffectClass::OrderedState)
+                    && !known_lifecycles.contains(instruction_index)
+                    && known_lifecycles.is_recomputable(instruction_index)
+                {
+                    continue;
+                }
+
                 // Backward rule effects are absent from execution effect summaries. Keeping the rule live here
                 // lets it preserve those effects without treating a dormant region as an executed forward region.
                 // Deferred work in the instruction or its executable computation regions must also run, because its
                 // transformation obligation materializes only here (dormant rule regions contribute none).
-                let must_transpose = self.instruction_effects(instruction_index)?.has_deferred_work()
+                let must_transpose = effects.has_deferred_work()
                     || instruction.operation().effects().classes().contains(EffectClass::OrderedAssertion)
                     || instruction
                         .regions()

@@ -342,8 +342,32 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// runtime requirements before submitting work.
 ///
 /// To supply differentiation or batching rules for XLA tracers, wrap the ordinary kernel function in `ryft::composite`.
-/// An ordinary call has no implicit derivative. A symbolic grid or an explicit operation family still generates only
-/// `definition`.
+/// An ordinary call has no implicit derivative. A symbolic grid or an explicit operation family generates only the
+/// definition module.
+///
+/// # Scheduling a Verified Kernel
+///
+/// A schedule is not part of the kernel declaration. Write a Rust function that takes a `&VerifiedKernel` and returns
+/// the schedule type of the compiler that will receive it, and pass it to `KernelDefinition::scheduled`. The method
+/// verifies the definition with the default budget, calls the function once and returns the definition together with
+/// its schedule. Calling `name` or `name::definition` never chooses a schedule.
+///
+/// For example, suppose `build` chooses a `KernelSchedule` after inspecting the input shapes of the `add` example.
+/// There are two ways to build the same schedule.
+///
+/// ```rust,ignore
+/// let (definition, schedule) = add::definition(&left_type, &right_type)?.scheduled(build)?;
+/// let definition = add::definition(&left_type, &right_type)?;
+/// let schedule = build(&definition.verify()?)?;
+/// ```
+///
+/// Pass the schedule to the compiler when compiling the returned definition. The schedule type can also be specific
+/// to a backend. The function takes `&VerifiedKernel<'_>` or, with `extension = Family`,
+/// `&VerifiedKernel<'_, Family>`. The error of verification (`KernelInitializationError`) must convert to the error
+/// type of the function through `From`.
+///
+/// Call the function directly to use a different verification budget. Specialize a symbolic grid or prefetched
+/// scalars before either form, because verification needs their values.
 ///
 /// # Batching Inputs
 ///
@@ -505,8 +529,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// With any peer binding, pass only the local input types to `name::definition` to construct a `PeerKernel`. All
 /// devices must supply their local inputs before execution begins. A kernel can gather at most one input. A gather
-/// excludes staging any other input. Peer kernels require a concrete grid and portable operations. They do not support
-/// `batch`, `inout`, or `prefetch`.
+/// excludes staging any other input. With `extension = Family`, the definition is a `PeerKernel<Family>` and each
+/// device uses that operation family. Peer kernels require a concrete grid and exclude `batch`, `inout` and `prefetch`.
 ///
 /// The `input`, `output`, and `inout` annotations may also declare the window of their parameter that each program
 /// accesses. The default window covers the whole array.
@@ -616,12 +640,15 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `param.dynamic_index(axis, scalar)`                 | select a runtime index and remove the axis            |
 ///   | `tiles.load([indices])`                             | load a tile, padded at the edges if declared so       |
 ///   | `tiles.store([indices], value)`                     | store a tile clipped to the selected view             |
+///   | `tiles.atomic_accumulate([indices], value)`         | atomically add into each valid element of a tile      |
+///   | `tiles.reduce_sum([indices], value)`                | add to an `F32` sum observed at kernel completion     |
 ///   | `scratch::<T>(shape)`                               | uninitialized scratch storage aligned for `T`         |
 ///   | `scratch_aligned::<T>(shape, alignment)`            | uninitialized scratch storage aligned to `alignment`  |
 ///   | `source.copy_to(target)`, `token.wait()`            | asynchronous copy and its completion                  |
 ///   | `left.dot(right)`                                   | contract axis 1 of `left` with axis 0 of `right`      |
 ///   | `left.dot::<T>(right)`                              | same contraction with result and accumulator type `T` |
 ///   | `left.dot(right, contracting = (a, b))`             | contract the specified pairs of axes                  |
+///   | `left.scaled_dot(right, left_scales, right_scales)` | block-scaled matrix product with `F32` accumulation   |
 ///   | `value.reshape(shape)`                              | reshape preserving the element count                  |
 ///   | `value.transpose(permutation)`                      | reorder axes according to a static permutation        |
 ///   | `value.broadcast(shape, axes)`                      | map input axes to the listed output axes              |
@@ -630,6 +657,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `value.clamp(minimum, maximum)`                     | elementwise clamping                                  |
 ///   | `+`, `-`, `*`, `/`, `%`, and unary `-`              | elementwise arithmetic                                |
 ///   | `&`, `\|`, `^`, and `!`                             | elementwise logic (`&&` and `\|\|` are rejected)      |
+///   | `<<` and `>>`                                       | elementwise shifts of integers                        |
 ///   | `==`, `!=`, `<`, `<=`, `>`, and `>=`                | comparison, including grid coordinates with literals  |
 ///   | `value as T`                                        | element type conversion to the Rust scalar type `T`   |
 ///   | `select(mask, on_true, on_false)`                   | elementwise selection                                 |
@@ -643,13 +671,18 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `iota::<T>(extent)`                                 | vector that counts up from zero                       |
 ///   | `iota_nd::<T>(shape, axis)`                         | tile that counts up from zero along `axis`            |
 ///
-/// The unary math functions are `abs`, `ceil`, `conjugate`, `cos`, `erf`, `exp`, `exp_m1`, `floor`, `ln_1p`, `log`,
-/// `logistic`, `round`, `rsqrt`, `sign`, `sin`, `sqrt`, `tan`, and `tanh`. The binary math functions are `atan2`,
-/// `complex`, `log_add_exp`, `maximum`, `minimum`, `pow`, and `saturating_sub`. `round()` resolves ties to even.
+/// The unary math functions are `abs`, `ceil`, `conjugate`, `cos`, `count_leading_zeros`, `erf`, `exp`, `exp_m1`,
+/// `floor`, `ln_1p`, `log`, `logistic`, `round`, `rsqrt`, `sign`, `sin`, `sqrt`, `tan`, and `tanh`. The binary math
+/// functions are `atan2`, `complex`, `log_add_exp`, `maximum`, `minimum`, `pow`, `saturating_sub`, `shift_left`,
+/// `shift_right`, `shift_right_arithmetic`, and `shift_right_logical`. `round()` resolves ties to even.
 /// `round_with_method(RoundingMethod::AwayFromZero)` resolves them away from zero. Its argument is a Rust path to a
 /// rounding method (e.g., an imported variant or `ryft_core::RoundingMethod::ToNearestEven`). `real.complex(imaginary)`
 /// requires identical array types with `f32` or `f64` elements and produces `c64` or `c128` elements, respectively.
 /// Conjugation negates the imaginary component of a complex array.
+///
+/// Shifts require integer inputs of the same type. `<<` is `shift_left`. `>>` is `shift_right`, which is arithmetic for
+/// signed elements and logical for unsigned elements. Unlike in Rust, an amount that is negative or at least the bit
+/// width is valid. The result is then zero, or `-1` for an arithmetic right shift of a negative value.
 ///
 /// The reductions are `sum`, `product`, `mean`, `log_sum_exp`, `max`, `min`, `any`, and `all`. The longer
 /// `reduce_*` forms (e.g., `reduce_product`) also work. Append `_keep_dims` to keep each reduced dimension at extent 1.
@@ -824,6 +857,12 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     It controls how the contraction is computed. The optional type argument independently specifies the
 ///     accumulation and result element type. Each backend determines which configurations it can compile.
 ///
+/// For a block-scaled product, use `left.scaled_dot(right, left_scales, right_scales)`. The macro pairs each
+/// element tile with its scale tile in a `BlockQuantizedValue` and calls `ScaledDot::scaled_dot`. By default,
+/// `scaled_dot` contracts `[..., M, K]` with `[..., K, N]`, batches all leading axes, and accumulates in `f32`.
+/// Use `scaled_dot::<T>` to select the accumulation and result type. Specifying `contracting` or `batch` uses
+/// the same axis rules and defaults as `dot`. The `precision` option applies only to `dot`.
+///
 /// # Reference Views
 ///
 /// The body receives references for `input`, `output`, and `inout` parameters and for scratch storage. Build a view
@@ -869,7 +908,14 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// Stores never need padding. For example, `let tiles = cache.dynamic_index(0, row).tiles([4]);` followed by
 /// `tiles.store([i], value);` updates up to four elements in the chosen row, clipping at its edge. An index past the
-/// last tile writes nothing.
+/// last tile writes nothing. Use `tiles.atomic_accumulate([i], value);` to atomically add each valid element into
+/// initialized storage. Parallel programs can update overlapping tiles when all accesses to the parameter are atomic
+/// additions. The additions to different elements can interleave.
+///
+/// Use `tiles.reduce_sum([i], value);` or its alias `tiles.sum([i], value);` to add contributions to an `F32` tile.
+/// The destination must be an `inout` array accessed only by such reductions. The compiler can defer additions until
+/// kernel completion. Each valid element receives every contribution once in an unspecified order. Additions round to
+/// nearest with ties to even and may flush subnormal inputs and results to signed zero.
 ///
 /// An integer literal or a static expression such as `N` or `window * 4` becomes a constant dimension. Its bounds can
 /// let a compiler prove that the tile is complete. A `u64` literal above `i64::MAX` stays an array so a masked access
@@ -911,6 +957,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// dimension by reference as a projected tracer. Generic capability bounds let a helper work both in the outer body and
 /// in nested conditions and loops.
 ///
+/// To select a policy while tracing, pass a qualified constant such as `Nvfp4ScaleSelection::FourOverSix` alongside
+/// the staged arguments. The macro passes the constant by value. A bare name refers to a kernel binding.
+///
 /// A helper can compute a dimension for use as a tile index, as in `tiles.load([helper(group)])`. The macro cannot see
 /// the helper's return type. To use the result in dimension arithmetic or pass it to another helper as a dimension,
 /// bind it with `let tile: Dimension = helper(group);`. The tile functions of `KernelRead` and `KernelWrite` require
@@ -926,7 +975,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// A helper can also borrow references and views. In `update(&source, &mut destination, value)`, use
 /// `&impl KernelRead<V>` and `&mut impl KernelWrite<V>` from the [kernel namespace](#kernel-namespace) for the first
 /// two parameters and `&V` for the array value. Each borrow preserves the selected view and its access restrictions.
-/// Use `tile_load` and `tile_store` on borrowed tile views. References and copy tokens cannot be returned.
+/// Use `tile_load`, `tile_store`, `tile_atomic_accumulate` and `tile_reduce_sum` on borrowed tile views. References
+/// and copy tokens cannot be returned.
 ///
 /// To pass a fixed number of shared borrows together, use a non-empty array literal such as
 /// `combine([&first, &second], &mut output)`. The helper takes the array by value as `[&impl KernelRead<V>; 2]`.
@@ -986,7 +1036,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// # Target-Specific Operations
 ///
 /// Use `#[kernel(extension = self::GpuOperation)]` to trace a body with a compiler's operation family. The
-/// family must implement `ryft_kernels::KernelExtension`. The macro generates only `name::definition`, which returns
+/// family must implement `ryft_kernels::KernelExtension`. The macro generates `name::definition`, which returns
 /// `Result<KernelDefinition<GpuOperation>, KernelError>`. Documentation and `#[cfg]` attributes apply to the module.
 /// Other function attributes apply to `definition`. A helper in that trace can bind `KernelOperation::Extension`
 /// through the context of its inputs. Verify the definition and pass it to a compiler that supports the family.

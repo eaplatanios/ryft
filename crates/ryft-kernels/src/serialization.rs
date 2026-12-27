@@ -41,9 +41,9 @@
 //! decoded.
 //!
 //! [`KernelDefinition::to_source`] writes [`KERNEL_SOURCE_VERSION`], which is independent of [`KERNEL_KEY_VERSION`].
-//! [`KernelDefinition::from_source`] also accepts version 1 records from formats such as JSON that allow the pipeline
-//! field to be absent. For positional formats that do not record field counts, read version 1 loops with the original
-//! reader and convert them to JSON before upgrading.
+//! [`KernelDefinition::from_source`] also accepts version 1 in formats such as JSON that allow missing fields. For
+//! positional formats that do not record field counts, use the original reader to convert version 1 loops and tile
+//! stores to JSON before upgrading.
 
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
@@ -64,9 +64,9 @@ use crate::calls::{
 };
 use crate::operations::{KernelExtension, KernelOperation};
 
-/// Errors admitting or reconstructing a portable serialized kernel. The kernel envelope owns the schema version. A
-/// [`SerializationError`] from `ryft-core` retains its category, with type errors wrapped in [`ProgramError::Type`] and
-/// reported as [`Self::Program`].
+/// Errors admitting or reconstructing a portable serialized kernel. The kernel envelope owns the schema version.
+/// A [`SerializationError`] from `ryft-core` retains its category, with type errors wrapped in [`ProgramError::Type`]
+/// and reported as [`Self::Program`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelSerializationError {
     #[error("unsupported kernel source schema version {version}")]
@@ -97,8 +97,9 @@ impl From<SerializationError> for KernelSerializationError {
     }
 }
 
-/// Version of the encoding of a [`KernelSource`], independent of [`KERNEL_KEY_VERSION`]. Every incompatible change to
-/// the produced records increments this version. Version 2 adds the pipeline stage count to `while` operations.
+/// Version of the encoding of a [`KernelSource`], independent of [`KERNEL_KEY_VERSION`]. Incompatible changes to a
+/// released schema increment this version. Version 2 adds the pipeline stage count to `while` operations and the
+/// update mode to tile stores.
 pub const KERNEL_SOURCE_VERSION: u32 = 2;
 
 /// Version of the encoding of kernel semantic keys, which [`KernelDefinition::semantic_key`] writes in its header and
@@ -2171,6 +2172,37 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_definition_semantic_key_tile_store() {
+        // The same transformed tile store can replace or add when the caller supplies an initialized destination.
+        let mut source = serde_json::to_value(tile_definition(true)).unwrap();
+        source["call"]["parameters"][1]["access"] = json!("ReadWrite");
+        let store = serde_json::from_value::<KernelDefinition>(source.clone()).unwrap();
+        let key = store.semantic_key().unwrap();
+        assert_eq!(
+            operation_key(&key_document(&key), 1),
+            &json!({"Wire": {"TileStore": {
+                "block_shape": [1], "boundary_policy": "InBounds", "requires_runtime_assertion": false,
+            }}}),
+        );
+
+        // Version 1 omitted the update mode. Its tile stores still replace the destination.
+        let mut legacy = source.clone();
+        legacy["version"] = json!(1);
+        let restored = serde_json::from_value::<KernelDefinition>(legacy).unwrap();
+        assert_eq!(restored.semantic_key().unwrap(), key);
+        assert_eq!(serde_json::to_value(restored).unwrap(), source);
+
+        let mut keys = vec![key];
+        for mode in ["AtomicAdd", "ReduceSum"] {
+            source["body"]["regions"][0]["instructions"][1]["operation"]["TileStore"]["mode"] = json!(mode);
+            let definition = serde_json::from_value::<KernelDefinition>(source.clone()).unwrap();
+            let key = roundtrip(&definition).semantic_key().unwrap();
+            assert!(!keys.contains(&key));
+            keys.push(key);
+        }
+    }
+
+    #[test]
     fn test_kernel_definition_semantic_key_window_mask() {
         // A body that stores under the validity mask of its output differs from one that stores under a constant mask.
         let [constant, window] = [false, true].map(|window_mask| {
@@ -2291,10 +2323,10 @@ mod tests {
     #[test]
     fn test_kernel_definition_deserialize_schema() {
         let mut wire = serde_json::to_value(copy_definition()).unwrap();
-        wire["version"] = json!(999);
+        wire["version"] = json!(3);
         assert_eq!(
             serde_json::from_value::<KernelDefinition>(wire).unwrap_err().to_string(),
-            "unsupported kernel source schema version 999",
+            "unsupported kernel source schema version 3",
         );
     }
 
@@ -2448,7 +2480,7 @@ mod tests {
         legacy["version"] = json!(1);
         let restored = serde_json::from_value::<KernelDefinition>(legacy).unwrap();
         assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
-        assert_eq!(restored.to_source().unwrap().version(), 2);
+        assert_eq!(restored.to_source().unwrap().version(), KERNEL_SOURCE_VERSION);
     }
 
     #[test]

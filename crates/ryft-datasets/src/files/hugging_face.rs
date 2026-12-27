@@ -678,7 +678,7 @@ pub(super) mod tests {
     }
 
     /// Server that stands in for the Hub for the duration of a test.
-    pub(in crate::files) struct TestServer {
+    pub(crate) struct TestServer {
         /// Address of the listener.
         address: SocketAddr,
 
@@ -716,7 +716,7 @@ pub(super) mod tests {
 
     /// Returns a file system for the dataset `team/data` and the server that hosts it. The commit `original` has
     /// the given `card` and `files`. The commit `converted` has the files that the Hub converted to Parquet.
-    pub(in crate::files) fn start_repository(
+    pub(crate) fn start_repository(
         card: Value,
         files: Vec<(&str, Vec<u8>)>,
         converted: Vec<(&str, Vec<u8>)>,

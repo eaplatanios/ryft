@@ -101,12 +101,6 @@ impl LowerableOperation for DotOperation {
             }
         }
 
-        let lower_input_precision = |precision: DotInputPrecision| match precision {
-            DotInputPrecision::Default => Precision::Default,
-            DotInputPrecision::High => Precision::High,
-            DotInputPrecision::Highest => Precision::Highest,
-        };
-
         let (left_precision, right_precision) = precision.input_precisions();
         let mlir_context = context.mlir_context();
 
@@ -222,6 +216,13 @@ impl LowerableOperation for RaggedDotOperation {
         check_count!("input", input_types, 3, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
 
+        // Ragged dots carry no precision of their own, so `F32` inputs always use the module default.
+        let precision = if input_types[..2].iter().all(|input| input.data_type() == DataType::F32) {
+            context.default_f32_dot_precision()
+        } else {
+            DotInputPrecision::Default
+        };
+
         let dimensions = self.dimensions();
         if context.ragged_dot_lowering_strategy() == RaggedDotLoweringStrategy::Instruction {
             // JAX applies an explicit transpose of the right-hand side input only for its TPU instruction path as
@@ -236,18 +237,25 @@ impl LowerableOperation for RaggedDotOperation {
                 &[dimensions.lhs_ragged_dimension()],
                 dimensions.rhs_group_dimension().as_slice(),
             )?;
+            let precision = match precision {
+                DotInputPrecision::Default => chlo::Precision::Default,
+                DotInputPrecision::High => chlo::Precision::High,
+                DotInputPrecision::Highest => chlo::Precision::Highest,
+            };
+
             let result = context.block().append_operation(chlo::ragged_dot(
                 input_values[0],
                 input_values[1],
                 input_values[2],
                 attribute,
-                Some((chlo::Precision::Default, chlo::Precision::Default)),
+                Some((precision, precision)),
                 output_types[0].lower(context.mlir_context(), context.location())?,
                 context.location(),
             )?)?;
             return Ok(vec![result.result(0)?.as_ref()]);
         }
 
+        let precision = lower_input_precision(precision);
         let left_type = &input_types[0];
         let right_type = &input_types[1];
         let group_sizes_type = &input_types[2];
@@ -258,7 +266,7 @@ impl LowerableOperation for RaggedDotOperation {
                 [input_values[0], input_values[1]],
                 [left_type.data_type(), right_type.data_type()],
                 dimensions.dot_dimensions(),
-                (Precision::Default, Precision::Default),
+                (precision, precision),
                 None,
                 &output_types[0],
             )?]);
@@ -443,7 +451,7 @@ impl LowerableOperation for RaggedDotOperation {
                         left_batching,
                         right_batching,
                     ),
-                    (Precision::Default, Precision::Default),
+                    (precision, precision),
                     None,
                     &output_types[0],
                 )?]);
@@ -456,10 +464,19 @@ impl LowerableOperation for RaggedDotOperation {
             [left, input_values[1]],
             [left_type.data_type(), right_type.data_type()],
             &dense_dimensions,
-            (Precision::Default, Precision::Default),
+            (precision, precision),
             None,
             &output_types[0],
         )?])
+    }
+}
+
+/// Returns the StableHLO precision of a dot input that requests `precision`.
+fn lower_input_precision(precision: DotInputPrecision) -> Precision {
+    match precision {
+        DotInputPrecision::Default => Precision::Default,
+        DotInputPrecision::High => Precision::High,
+        DotInputPrecision::Highest => Precision::Highest,
     }
 }
 
@@ -691,7 +708,7 @@ mod tests {
 
     use super::*;
 
-    // Lowers one dense dot of inputs with the provided types for the PJRT platform named `target_platform`.
+    /// Lowers one dense dot of inputs with the provided types for the PJRT platform named `target_platform`.
     fn lowered_dot_module(
         operation: DotOperation,
         left_type: ArrayType,
@@ -737,13 +754,25 @@ mod tests {
             .map(|module| module.into_stable_hlo())
     }
 
-    // Lowers one grouped dot signature using `strategy`.
+    /// Lowers one grouped dot signature using `strategy`.
     fn lowered_ragged_dot_module_for(
         dimensions: RaggedDotDimensionNumbers,
         left_type: ArrayType,
         right_type: ArrayType,
         group_sizes_type: ArrayType,
         strategy: RaggedDotLoweringStrategy,
+    ) -> Result<String, Error> {
+        let options = LoweringOptions::new().with_ragged_dot_lowering_strategy(strategy);
+        lowered_ragged_dot_module_with_options(dimensions, left_type, right_type, group_sizes_type, options)
+    }
+
+    /// Lowers one grouped dot signature using `options`.
+    fn lowered_ragged_dot_module_with_options(
+        dimensions: RaggedDotDimensionNumbers,
+        left_type: ArrayType,
+        right_type: ArrayType,
+        group_sizes_type: ArrayType,
+        options: LoweringOptions,
     ) -> Result<String, Error> {
         let mut builder = ProgramBuilder::new();
         let left = builder.add_input(left_type);
@@ -760,13 +789,10 @@ mod tests {
             vec![Placeholder; 3],
             vec![Placeholder],
         )?;
-        unproject_plain_program(program).to_rendered_mlir(
-            "main",
-            &LoweringOptions::new().without_pruning().with_ragged_dot_lowering_strategy(strategy),
-        )
+        unproject_plain_program(program).to_rendered_mlir("main", &options.without_pruning())
     }
 
-    // Lowers the basic non-contracting grouped matrix form using `strategy`.
+    /// Lowers the basic non-contracting grouped matrix form using `strategy`.
     fn lowered_ragged_dot_module(strategy: RaggedDotLoweringStrategy) -> Result<String, Error> {
         lowered_ragged_dot_module_for(
             RaggedDotDimensionNumbers::matmul(),
@@ -1642,6 +1668,53 @@ mod tests {
                 }
             "},
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ragged_dot_operation_lower_with_default_f32_dot_precision() -> Result<(), Error> {
+        // Both representations of every mode request the module default for `F32` inputs. Narrower inputs ignore it.
+        for (dimensions, left_shape, right_shape) in [
+            (RaggedDotDimensionNumbers::matmul(), vec![5, 2], vec![3, 2, 1]),
+            (
+                RaggedDotDimensionNumbers::new(
+                    DotDimensionNumbers::new(vec![1], vec![0], Vec::new(), Vec::new()),
+                    1,
+                    None,
+                ),
+                vec![2, 5],
+                vec![5, 1],
+            ),
+            (
+                RaggedDotDimensionNumbers::new(DotDimensionNumbers::new(vec![1], vec![1], vec![0], vec![0]), 0, None),
+                vec![5, 2],
+                vec![5, 2, 1],
+            ),
+        ] {
+            for strategy in [RaggedDotLoweringStrategy::Decomposition, RaggedDotLoweringStrategy::Instruction] {
+                let lower = |data_type: DataType, precision: DotInputPrecision| {
+                    lowered_ragged_dot_module_with_options(
+                        dimensions.clone(),
+                        ArrayType::new_static(data_type, left_shape.clone()),
+                        ArrayType::new_static(data_type, right_shape.clone()),
+                        ArrayType::new_static(DataType::I32, [3]),
+                        LoweringOptions::new()
+                            .with_ragged_dot_lowering_strategy(strategy)
+                            .with_default_f32_dot_precision(precision),
+                    )
+                };
+
+                assert_eq!(
+                    lower(DataType::F32, DotInputPrecision::Highest)?,
+                    lower(DataType::F32, DotInputPrecision::Default)?.replace("DEFAULT", "HIGHEST"),
+                );
+                assert_eq!(
+                    lower(DataType::BF16, DotInputPrecision::Highest)?,
+                    lower(DataType::BF16, DotInputPrecision::Default)?,
+                );
+            }
+        }
+
         Ok(())
     }
 
