@@ -51,7 +51,8 @@
 //! [initialization analysis](crate::initialization) qualifies a parameter without enumerating the grid when its mapping
 //! is recognized and each selected grid coordinate occurs once. It also recognizes
 //! [mixed-radix tiling](BlockMapping::has_mixed_radix_tiling), where several grid coordinates supply one block index,
-//! as in `worker + workers * step`. Read-only and read-write parameters also qualify when their mapping starts are each
+//! as in `worker + workers * step`. A read-only parameter can use this tiling even when a grid axis repeats the same
+//! windows across batch items. Read-only and read-write parameters also qualify when their mapping starts are each
 //! affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions), provided any
 //! non-atomic mutations of non-empty windows leave at most one varying grid axis unseparated and that axis is
 //! sequential. A varying grid axis is separated when some block axis advances along it by at least its block extent.
@@ -255,8 +256,9 @@ impl BlockMapping {
     ///
     /// Returns [`BlockMappingError::OutputCountMismatch`] when the number of outputs differs from the block rank,
     /// [`BlockMappingError::InvalidBlockExtent`] when a block extent exceeds [`MAX_DIMENSION_EXTENT`],
-    /// [`BlockMappingError::UnsupportedOperation`] for an instruction that is not a regionless dimension operation, and
-    /// [`BlockMappingError::NonDimensionAtom`] for an atom that is not a dimension.
+    /// [`BlockMappingError::UnsupportedOperation`] for an instruction that is not a regionless dimension operation,
+    /// [`BlockMappingError::NonDimensionAtom`] for an atom that is not a dimension, and [`BlockMappingError::Program`]
+    /// when an instruction rejects its inputs or its inferred outputs disagree with the stored atom types.
     pub fn new(
         program: FlatProgram<EagerContext<ArrayIrValue<Array>, ArrayIrOperation<Array>>>,
         block_shape: Vec<usize>,
@@ -271,6 +273,40 @@ impl BlockMapping {
                     instruction: InstructionId::new(region.id(), index),
                     operation: instruction.operation().name(),
                 });
+            }
+
+            // `Program::map_operations` can replace an operation without changing its input and output atoms. Check the
+            // resulting signature before any tiling proof relies on its arity or bounds.
+            let input_types = instruction
+                .inputs()
+                .iter()
+                .map(|input| region.atoms()[input.index()].r#type().into_owned())
+                .collect::<Vec<_>>();
+            let inferred = instruction.operation().infer_output_types(&input_types, &[]).map_err(ProgramError::from)?;
+            let ([expected], [output]) = (inferred.as_slice(), instruction.outputs()) else {
+                let actual = instruction.outputs().len();
+                return Err(ProgramError::InvalidOutputCount { expected: inferred.len(), actual }.into());
+            };
+
+            // Dimension arithmetic assigns a fresh identity on each inference. Region sealing already rules out
+            // collisions with earlier definitions except when a result forwards an input identity.
+            let stored = region.atoms()[output.index()].r#type();
+            let valid = match (expected, stored.as_ref()) {
+                (ArrayIrType::Dimension(expected), ArrayIrType::Dimension(actual)) if expected.variable().is_some() => {
+                    actual.variable().is_some()
+                        && expected.bounds() == actual.bounds()
+                        && !input_types.contains(stored.as_ref())
+                }
+                (expected, actual) => expected == actual,
+            };
+            if !valid {
+                return Err(ProgramError::MalformedProgram(format!(
+                    "block mapping instruction {} produces `{}` but its output atom has type `{}`",
+                    InstructionId::new(region.id(), index),
+                    expected,
+                    stored,
+                ))
+                .into());
             }
         }
 
@@ -295,7 +331,8 @@ impl BlockMapping {
     /// [`MAX_DIMENSION_EXTENT`].
     #[inline]
     pub fn with_block_shape(self, block_shape: Vec<usize>) -> Result<Self, BlockMappingError> {
-        Self::new(self.program, block_shape, self.boundary_policy)
+        Self::validate_block_shape(&block_shape, self.rank())?;
+        Ok(Self { block_shape, ..self })
     }
 
     /// Returns this mapping with `boundary_policy` as its full array boundary policy.
@@ -1735,6 +1772,33 @@ mod tests {
         assert_eq!(
             BlockMapping::new(program, vec![1], BoundaryPolicy::InBounds),
             Err(BlockMappingError::UnsupportedOperation { instruction, operation: CONDITION_OPERATION_NAME }),
+        );
+    }
+
+    #[test]
+    fn test_block_mapping_new_rejects_invalid_instruction_signatures() {
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let zero = DimensionValue::constant(0).unwrap();
+        let output = builder.add_instruction(ConstantOperation::new(zero.clone()), vec![], vec![], None).unwrap()[0];
+        let program = builder.build(vec![output], vec![], vec![Placeholder]).unwrap();
+
+        // Remapping preserves the empty input list of the constant.
+        let multiply = DimensionMulOperation::new(&zero.r#type(), &zero.r#type()).unwrap();
+        let missing_inputs = program.map_operations(|_| Ok(multiply.clone().into())).unwrap();
+        assert_eq!(
+            BlockMapping::new(missing_inputs, vec![1], BoundaryPolicy::InBounds),
+            Err(BlockMappingError::Program(ProgramError::from(TypeError::invalid("expected 2 inputs but got 0")))),
+        );
+
+        // The new literal has the right arity, but its start no longer satisfies the stored bound.
+        let one = ConstantOperation::new(DimensionValue::constant(1).unwrap());
+        let stale_output = program.map_operations(|_| Ok(one.clone().into())).unwrap();
+        assert_eq!(
+            BlockMapping::new(stale_output, vec![1], BoundaryPolicy::InBounds),
+            Err(BlockMappingError::Program(ProgramError::MalformedProgram(
+                "block mapping instruction ^0[0] produces `dimension<1>` but its output atom has type `dimension<0>`"
+                    .to_owned(),
+            ))),
         );
     }
 
@@ -4030,8 +4094,14 @@ mod tests {
         assert!(!unit_masked.has_total_windows(&one_element));
         assert!(unit_masked.has_total_windows_for_grid(&[Dimension::Static(1)], &one_element));
         assert!(!unit_masked.has_total_windows_for_grid(&[Dimension::Static(2)], &one_element));
-        assert!(unit_masked.evaluate(&inputs(&unit_masked, &[0]), &[1]).is_ok());
-        assert!(unit_masked.evaluate(&inputs(&unit_masked, &[1]), &[1]).is_err());
+        assert_eq!(
+            unit_masked.evaluate(&inputs(&unit_masked, &[0]), &[1]).unwrap().starts(),
+            &[MAX_DIMENSION_EXTENT - 1],
+        );
+        assert_eq!(
+            unit_masked.evaluate(&inputs(&unit_masked, &[1]), &[1]),
+            Err(BlockMappingError::WindowLimitOverflow { axis: 0, start: MAX_DIMENSION_EXTENT, block_extent: 1 }),
+        );
 
         // A trailing input that no grid extent narrows keeps its declared unbounded type, so the start
         // `i + (prefetch % 2)` is still narrowed through the remainder.

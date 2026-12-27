@@ -1260,7 +1260,10 @@ impl<P, T, E> Drop for KernelSubmission<P, T, E> {
 
 /// Waits for any remaining stages before [`KernelSubmission`] releases the program during unwinding.
 struct SubmissionDrain<'o, T, E> {
+    /// Earlier stages that have not been awaited yet, in submission order.
     predecessors: Drain<'o, Execution<(), E>>,
+
+    /// Final stage, which produces the result. It is `None` once awaited or if it was never submitted.
     execution: Option<Execution<T, E>>,
 }
 
