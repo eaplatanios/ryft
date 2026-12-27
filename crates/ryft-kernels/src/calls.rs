@@ -1907,12 +1907,16 @@ struct SerializedKernelParameter {
 /// input order alongside the grid coordinate and scalar prefetch types.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KernelCallOperationKey {
+    /// Grid axis records in grid order, without the axis names.
     grid: Vec<SerializedGridAxis>,
 
+    /// Semantic key records of the parameters in body input order.
     parameters: Vec<KernelParameterKey>,
 
+    /// Serialized types of the grid coordinates that the body receives, in grid order.
     coordinates: Vec<SerializedDimension>,
 
+    /// Serialized types of the scalar prefetches that the mappings and the body receive, in prefetch order.
     prefetch: Vec<SerializedArrayType>,
 }
 

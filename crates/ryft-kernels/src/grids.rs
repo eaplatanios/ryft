@@ -14,6 +14,10 @@
 //! their coordinates vary independently. A rank-0 grid contains exactly one program, and a grid with any zero extent
 //! contains none.
 //!
+//! [`GridAxis::with_prefetch`] selects a scalar prefetch input as the extent of an axis. Specializing the input binds
+//! every axis with the same dimension variable. This allows batch items to run different numbers of programs over
+//! arrays with the same shape.
+//!
 //! [`Grid::axis_index_by_name`] resolves an axis name to its position. Names must be non-empty and unique within a
 //! grid, and they do not affect which programs run or in which order.
 //!
@@ -41,7 +45,8 @@ use std::fmt::Display;
 use std::iter::FusedIterator;
 use std::ops::Index;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
 use ryft_core::programs::serialization::{
@@ -107,13 +112,16 @@ pub struct GridAxis {
 
     /// Whether distinct coordinates may execute concurrently.
     execution: GridExecution,
+
+    /// Position of the scalar prefetch input that supplies the extent.
+    prefetch: Option<usize>,
 }
 
 impl GridAxis {
     /// Creates an unnamed axis. [`Grid::new`] validates finite bounds before the axis is used.
     #[inline]
     pub fn new(extent: impl Into<Dimension>, execution: GridExecution) -> Self {
-        Self { extent: extent.into(), name: None, execution }
+        Self { extent: extent.into(), name: None, execution, prefetch: None }
     }
 
     /// Creates an unnamed [`GridExecution::Parallel`] axis. [`Grid::new`] validates its extent.
@@ -158,6 +166,17 @@ impl GridAxis {
         self
     }
 
+    /// Binds this extent to the scalar at zero-based `index` among the
+    /// [prefetch inputs](crate::KernelCallOperation::prefetch_types). The call checks the index at construction.
+    /// [Specialization](crate::KernelDefinition::specialize_prefetch) checks the value against the extent and
+    /// any other bindings of its dimension variable. A static extent (including one fixed by [`Grid::specialize`])
+    /// requires an equal value.
+    #[inline]
+    pub fn with_prefetch(mut self, index: usize) -> Self {
+        self.prefetch = Some(index);
+        self
+    }
+
     /// Returns the canonical axis extent.
     #[inline]
     pub fn extent(&self) -> &Dimension {
@@ -175,6 +194,12 @@ impl GridAxis {
     pub fn execution(&self) -> GridExecution {
         self.execution
     }
+
+    /// Returns the position of the scalar prefetch input that supplies this extent, if any.
+    #[inline]
+    pub fn prefetch(&self) -> Option<usize> {
+        self.prefetch
+    }
 }
 
 impl Display for GridAxis {
@@ -182,6 +207,11 @@ impl Display for GridAxis {
         if let Some(name) = &self.name {
             write!(formatter, "{name:?}=")?;
         }
+
+        if let Some(index) = self.prefetch {
+            write!(formatter, "prefetch_{index}=")?;
+        }
+
         match &self.extent {
             Dimension::Static(extent) => write!(formatter, "{extent}:{}", self.execution),
             Dimension::Dynamic(variable) => {
@@ -323,36 +353,7 @@ impl Grid {
             return Err(GridError::RankMismatch { expected: self.rank(), actual: extents.len() });
         }
 
-        let mut bindings = HashMap::<&DimensionVariable, usize>::new();
-        for (index, (axis, actual)) in self.axes.iter().zip(extents).enumerate() {
-            match axis.extent() {
-                Dimension::Static(expected) if expected != actual => {
-                    return Err(GridError::ExtentMismatch { axis: index, expected: *expected, actual: *actual });
-                }
-                Dimension::Dynamic(variable) => {
-                    if !variable.bounds().contains(*actual) {
-                        return Err(DimensionError::BindingOutOfBounds {
-                            variable: variable.name().to_owned(),
-                            value: *actual,
-                            bounds: variable.bounds(),
-                        }
-                        .into());
-                    }
-
-                    if let Some(expected) = bindings.insert(variable, *actual)
-                        && expected != *actual
-                    {
-                        return Err(DimensionError::InputDimensionMismatch {
-                            dimension: variable.name().to_owned(),
-                            expected,
-                            actual: *actual,
-                        }
-                        .into());
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.bindings(extents.iter().copied().map(Some))?;
 
         let non_zero_product = extents
             .iter()
@@ -383,6 +384,22 @@ impl Grid {
         })
     }
 
+    /// Resolves the prefetch positions validated by the call. Shared variables also bind axes without an explicit
+    /// input. Unrelated variables remain available for later specialization.
+    pub(crate) fn specialize_prefetch(&self, values: &[usize]) -> Result<Self, GridError> {
+        let bindings = self.bindings(self.axes.iter().map(|axis| axis.prefetch.map(|index| values[index])))?;
+        let mut axes = self.axes.clone();
+        for axis in &mut axes {
+            if let Dimension::Dynamic(variable) = &axis.extent
+                && let Some(&extent) = bindings.get(variable)
+            {
+                axis.extent = Dimension::Static(extent);
+            }
+            axis.prefetch = None;
+        }
+        Self::new(axes)
+    }
+
     /// Renames symbolic extents with the surrounding program and revalidates their finite bounds. Names and execution
     /// semantics are preserved, and no concrete runtime extent is added to the specialization metadata.
     ///
@@ -402,7 +419,7 @@ impl Grid {
                         Dimension::Static(extent) => Dimension::Static(*extent),
                         Dimension::Dynamic(variable) => Dimension::Dynamic(variable.renamed(renaming)?),
                     };
-                    Ok(GridAxis { extent, name: axis.name.clone(), execution: axis.execution })
+                    Ok(GridAxis { extent, ..axis.clone() })
                 })
                 .collect::<Result<Vec<_>, TypeError>>()?,
         )
@@ -441,7 +458,7 @@ impl Grid {
             .iter()
             .map(|axis| {
                 let extent = axis.extent().encode(encoder.encoder())?;
-                Ok(SerializedGridAxis { extent, name: None, execution: axis.execution() })
+                Ok(SerializedGridAxis { extent, name: None, execution: axis.execution(), prefetch: axis.prefetch() })
             })
             .collect()
     }
@@ -458,7 +475,12 @@ impl Grid {
             .map(|axis| {
                 let extent = axis.extent().encode(encoder)?;
                 let name = axis.name().map(|name| encoder.validate_string(name).map(|()| name.to_owned()));
-                Ok(SerializedGridAxis { extent, name: name.transpose()?, execution: axis.execution() })
+                Ok(SerializedGridAxis {
+                    extent,
+                    name: name.transpose()?,
+                    execution: axis.execution(),
+                    prefetch: axis.prefetch(),
+                })
             })
             .collect()
     }
@@ -473,6 +495,7 @@ impl Grid {
             .into_iter()
             .map(|axis| {
                 let mut result = GridAxis::new(Dimension::decode(axis.extent, decoder)?, axis.execution);
+                result.prefetch = axis.prefetch;
                 if let Some(name) = axis.name {
                     result = result.with_name(name).map_err(KernelError::from)?;
                 }
@@ -481,6 +504,48 @@ impl Grid {
             .collect::<Result<Vec<_>, KernelSerializationError>>()?;
 
         Ok(Self::new(axes).map_err(KernelError::from)?)
+    }
+
+    /// Checks supplied extents and records one binding per dimension variable. Scalar prefetch may bind only some axes,
+    /// whereas explicit grid specialization supplies every extent.
+    fn bindings(
+        &self,
+        extents: impl Iterator<Item = Option<usize>>,
+    ) -> Result<HashMap<&DimensionVariable, usize>, GridError> {
+        let mut bindings = HashMap::<&DimensionVariable, usize>::new();
+        for (index, (axis, actual)) in self.axes.iter().zip(extents).enumerate() {
+            let Some(actual) = actual else { continue };
+
+            match axis.extent() {
+                Dimension::Static(expected) if *expected != actual => {
+                    return Err(GridError::ExtentMismatch { axis: index, expected: *expected, actual });
+                }
+                Dimension::Dynamic(variable) => {
+                    if !variable.bounds().contains(actual) {
+                        return Err(DimensionError::BindingOutOfBounds {
+                            variable: variable.name().to_owned(),
+                            value: actual,
+                            bounds: variable.bounds(),
+                        }
+                        .into());
+                    }
+
+                    if let Some(expected) = bindings.insert(variable, actual)
+                        && expected != actual
+                    {
+                        return Err(DimensionError::InputDimensionMismatch {
+                            dimension: variable.name().to_owned(),
+                            expected,
+                            actual,
+                        }
+                        .into());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(bindings)
     }
 }
 
@@ -579,7 +644,7 @@ impl ExactSizeIterator for GridPoints {}
 impl FusedIterator for GridPoints {}
 
 /// Wire representation of one [`GridAxis`] in a serialized [`Grid`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SerializedGridAxis {
     /// Extent of the axis.
@@ -591,6 +656,26 @@ pub(crate) struct SerializedGridAxis {
 
     /// Execution ordering of the axis.
     execution: GridExecution,
+
+    /// Position among the scalar prefetch inputs, absent from older sources.
+    #[serde(default)]
+    prefetch: Option<usize>,
+}
+
+impl Serialize for SerializedGridAxis {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Keep existing JSON sources and semantic keys unchanged for unbound axes. Positional formats need
+        // the optional field even when it is empty.
+        let include_prefetch = self.prefetch.is_some() || !serializer.is_human_readable();
+        let mut axis = serializer.serialize_struct("SerializedGridAxis", 3 + usize::from(include_prefetch))?;
+        axis.serialize_field("extent", &self.extent)?;
+        axis.serialize_field("name", &self.name)?;
+        axis.serialize_field("execution", &self.execution)?;
+        if include_prefetch {
+            axis.serialize_field("prefetch", &self.prefetch)?;
+        }
+        axis.end()
+    }
 }
 
 #[cfg(test)]
@@ -664,7 +749,10 @@ mod tests {
     #[test]
     fn test_grid_axis_new() {
         let axis = GridAxis::new(Dimension::Static(3), GridExecution::Parallel);
-        assert_eq!(format!("{axis:?}"), "GridAxis { extent: Static(3), name: None, execution: Parallel }");
+        assert_eq!(
+            format!("{axis:?}"),
+            "GridAxis { extent: Static(3), name: None, execution: Parallel, prefetch: None }"
+        );
         assert_eq!(axis.clone(), axis);
         assert_eq!(GridAxis::new(3, GridExecution::Parallel), axis);
         assert_ne!(axis, GridAxis::new(4, GridExecution::Parallel));
@@ -731,6 +819,16 @@ mod tests {
     }
 
     #[test]
+    fn test_grid_axis_with_prefetch() {
+        let extent = DimensionVariable::new("count", DimensionBounds::non_negative(Some(4)).unwrap());
+        let axis = GridAxis::parallel(extent);
+        assert_eq!(axis.prefetch(), None);
+        let axis = axis.with_prefetch(1);
+        assert_eq!(axis.prefetch(), Some(1));
+        assert_eq!(axis.to_string(), "prefetch_1=count ∈ [0, 4):parallel");
+    }
+
+    #[test]
     fn test_grid_axis_extent() {
         assert_eq!(GridAxis::parallel(3).extent(), &Dimension::Static(3));
     }
@@ -770,7 +868,7 @@ mod tests {
         let grid = Grid::new(vec![axis.clone()]).unwrap();
         assert_eq!(
             format!("{grid:?}"),
-            "Grid { axes: [GridAxis { extent: Static(3), name: Some(\"row\"), execution: Parallel }] }",
+            "Grid { axes: [GridAxis { extent: Static(3), name: Some(\"row\"), execution: Parallel, prefetch: None }] }",
         );
         assert_eq!(grid.clone(), grid);
 
@@ -1051,7 +1149,7 @@ mod tests {
         let untouched = DimensionVariable::new("untouched", DimensionBounds::non_negative(Some(6)).unwrap());
         let target = DimensionVariable::new("target", DimensionBounds::non_negative(Some(3)).unwrap());
         let grid = Grid::new(vec![
-            GridAxis::parallel(source.clone()).with_name("row").unwrap(),
+            GridAxis::parallel(source.clone()).with_prefetch(1).with_name("row").unwrap(),
             GridAxis::sequential(untouched.clone()),
             GridAxis::parallel(5),
         ])
@@ -1061,6 +1159,7 @@ mod tests {
         renaming.insert(source.clone(), target.clone()).unwrap();
         let renamed = grid.rename_type_identities(&renaming).unwrap();
         assert_eq!(renamed.axes()[0].extent(), &Dimension::Dynamic(target));
+        assert_eq!(renamed.axes()[0].prefetch(), Some(1));
         assert_eq!(renamed.axes()[0].name(), Some("row"));
         assert_eq!(renamed.axes()[0].execution(), GridExecution::Parallel);
         assert_eq!(renamed.axes()[1], GridAxis::sequential(untouched));
@@ -1145,16 +1244,19 @@ mod tests {
                     extent: SerializedDimension::Dynamic(0),
                     name: None,
                     execution: GridExecution::Parallel,
+                    prefetch: None,
                 },
                 SerializedGridAxis {
                     extent: SerializedDimension::Static(3),
                     name: None,
                     execution: GridExecution::Sequential,
+                    prefetch: None,
                 },
                 SerializedGridAxis {
                     extent: SerializedDimension::Dynamic(0),
                     name: None,
                     execution: GridExecution::Parallel,
+                    prefetch: None,
                 },
             ],
         );
@@ -1261,6 +1363,7 @@ mod tests {
             extent: SerializedDimension::Static(2),
             name: Some(String::new()),
             execution: GridExecution::Parallel,
+            prefetch: None,
         }];
 
         assert_eq!(
@@ -1273,11 +1376,13 @@ mod tests {
                 extent: SerializedDimension::Static(2),
                 name: Some("row".to_owned()),
                 execution: GridExecution::Parallel,
+                prefetch: None,
             },
             SerializedGridAxis {
                 extent: SerializedDimension::Static(3),
                 name: Some("row".to_owned()),
                 execution: GridExecution::Sequential,
+                prefetch: None,
             },
         ];
 
@@ -1293,11 +1398,13 @@ mod tests {
                 extent: SerializedDimension::Static(MAX_DIMENSION_EXTENT),
                 name: None,
                 execution: GridExecution::Parallel,
+                prefetch: None,
             },
             SerializedGridAxis {
                 extent: SerializedDimension::Static(3),
                 name: None,
                 execution: GridExecution::Parallel,
+                prefetch: None,
             },
         ];
 
@@ -1387,6 +1494,7 @@ mod tests {
             extent: SerializedDimension::Dynamic(0),
             name: Some("row".to_owned()),
             execution: GridExecution::Parallel,
+            prefetch: None,
         };
 
         assert_eq!(named.clone(), named);
@@ -1400,11 +1508,22 @@ mod tests {
             extent: SerializedDimension::Static(4),
             name: None,
             execution: GridExecution::Sequential,
+            prefetch: None,
         };
         let unnamed_json = serde_json::to_string(&unnamed).unwrap();
 
         assert_eq!(unnamed_json, r#"{"extent":{"Static":4},"name":null,"execution":"Sequential"}"#);
         assert_eq!(serde_json::from_str::<SerializedGridAxis>(&unnamed_json).unwrap(), unnamed);
+
+        // Positional formats include the prefetch field even for an unbound extent.
+        for prefetch in [None, Some(1)] {
+            let fields = (&named.extent, &named.name, named.execution, prefetch);
+            let record = serde_json::to_string(&fields).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SerializedGridAxis>(&record).unwrap(),
+                SerializedGridAxis { prefetch, ..named.clone() },
+            );
+        }
 
         // Deserialization enforces the string byte budget on axis names and rejects unknown fields.
         let oversized_json = format!(
