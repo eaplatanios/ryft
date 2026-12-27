@@ -293,25 +293,25 @@ mod tests {
 
     use ryft_core::{
         Add, ArraySliceAxis, ArrayType, Broadcast, Compare, Context, ConvertElementType, DimensionToScalar, Mul,
-        ReferenceView, Select,
+        ReferenceView, Select, Sub,
     };
     use ryft_kernels::MappingExpression::{Constant, GridCoordinate};
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition, KernelParameter,
-        KernelParameterAccess, KernelSchedule, ParameterWindow, VerifiedKernel,
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition, KernelError,
+        KernelParameter, KernelParameterAccess, KernelSchedule, ParameterWindow, VerifiedKernel,
     };
     use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
     use ryft_mlir::{
-        Context as MlirContext, Operation, OperationRef, OperationResultRef, Type, Value, ValueRef,
+        Block, Context as MlirContext, Operation, OperationRef, OperationResultRef, Region, Type, Value, ValueRef,
         VectorTypeDimension, VectorTypeRef, WalkOrder, WalkResult,
     };
 
     #[cfg(feature = "xla")]
     use ryft_xla::KernelCompilerBinding;
 
-    use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
-    use crate::kernels::gpu::tests::wgmma_accumulate_definition;
-    use crate::kernels::gpu::{Compiler, ExplicitKernel, Options, Target};
+    use crate::kernels::gpu::scheduling::{LoopSchedule, LoopWork, Schedule};
+    use crate::kernels::gpu::tests::{named_operations, operations, wgmma_accumulate_definition};
+    use crate::kernels::gpu::{Compiler, ExplicitKernel, Launch, Options, Target};
 
     #[cfg(feature = "xla")]
     use crate::kernels::gpu::tests::{gpu_session, run_gpu_kernel};
@@ -364,7 +364,7 @@ mod tests {
     // store overlaps only the first product of the next tile.
 
     /// Order in which consecutive programs visit the output tiles.
-    #[derive(Clone, Copy)]
+    #[derive(Copy, Clone)]
     enum Order {
         /// Uses one grid axis per output axis and follows the order in which the hardware launches blocks.
         Grid,
@@ -432,7 +432,7 @@ mod tests {
     }
 
     /// Assignment of the programs to blocks.
-    #[derive(Clone, Copy)]
+    #[derive(Copy, Clone)]
     enum Traversal {
         /// Launches one block or cluster per program.
         Static,
@@ -476,8 +476,8 @@ mod tests {
                 Operation = KernelOperation<GpuOperation>,
             >,
     {
-        let token =
-            [TmemOperation::Mma { accumulate, left_in_tmem: false }.issue(left, right, None, None, accumulator)?];
+        let product = TmemOperation::Mma { accumulate: accumulate.into(), left_in_tmem: false };
+        let token = [product.issue(left, right, None, None, accumulator, None)?];
         tmem(accumulator.context(), TmemOperation::Commit, &token)?;
         tmem(accumulator.context(), TmemOperation::Wait, &token)?;
         Ok(())
@@ -576,8 +576,8 @@ mod tests {
                 let column = context.scalar::<u32>(tile)?;
                 let left_tile = MatrixRef::tile(left, [rows, depth], [&row, &step])?;
                 let right_tile = MatrixRef::tile(right, [depth, columns], [&step, &column])?;
-                let product = TmemOperation::Mma { accumulate: false, left_in_tmem: false };
-                let token = [product.issue(&left_tile, &right_tile, None, None, accumulator)?];
+                let product = TmemOperation::Mma { accumulate: false.into(), left_in_tmem: false };
+                let token = [product.issue(&left_tile, &right_tile, None, None, accumulator, None)?];
                 tmem(context, TmemOperation::Commit, &token)?;
                 if tile > 0 {
                     store(tile - 1)?;
@@ -604,23 +604,9 @@ mod tests {
     }
 
     /// Configurations of [`buffered_matmul`], as the blocks in a cluster, the columns and contraction elements of a
-    /// tile and the tiles per program. A third tile reuses the accumulator of the first one. The cluster uses smaller
-    /// tiles because the kernel unrolls the loop over the tiles, and two tiles of 64 columns would exceed the shared
-    /// memory of its blocks.
+    /// tile and the tiles per program. A third tile reuses the accumulator of the first one. The narrower tile
+    /// exercises copies whose rows are shorter than a full TMA swizzle.
     const BUFFERED_CASES: [(usize, usize, usize); 2] = [(1, 64, 3), (2, 32, 2)];
-
-    /// Stages the number of rows in one group of [`ragged_dot`].
-    fn group_size<C>(sizes: &Tracer<C>, group: &Tracer<C>) -> Result<Tracer<C>, ProgramError>
-    where
-        C: NamedAxes
-            + StagingContext<
-                Type = ArrayIrType,
-                Constant = ArrayIrValue<Array>,
-                Operation = KernelOperation<GpuOperation>,
-            >,
-    {
-        sizes.context().tile_load(sizes, [1], std::slice::from_ref(group), None::<i32>)?.reshape([])
-    }
 
     /// Stages the product of a tile's rows with the right matrix of one group of [`ragged_dot`]. The result must have
     /// one use, which then stores it directly from tensor memory.
@@ -649,8 +635,10 @@ mod tests {
         let context = group.context();
         let step = context.scalar::<i64>(0)?;
         let base = group.convert_element_type(DataType::I64)?.mul(&context.scalar::<i64>(steps)?)?;
+
+        // Include the zero step in the right tile index so the ring can match it to the loop's first iteration.
         let left_tile = MatrixRef::tile(left, [rows, depth], [row, &step])?;
-        let right_tile = MatrixRef::tile(right, [depth, columns], [&base, column])?;
+        let right_tile = MatrixRef::tile(right, [depth, columns], [&base.add(&step)?, column])?;
         multiply(&left_tile, &right_tile, accumulator, false)?;
 
         let state = [inputs, &[base]].concat();
@@ -667,11 +655,11 @@ mod tests {
 
     /// Multiplies consecutive groups of rows of an `[m, k]` matrix by different `[k, n]` matrices of `F16` elements.
     ///
-    /// The parameters are the left matrix, the right matrices concatenated along their rows, the `I32` number of rows
+    /// The parameters are the left matrix, the right matrices concatenated along their rows, the `U32` number of rows
     /// in each group and the output. The sizes must add up to `m`. A program computes its whole tile once for every
     /// group that reaches it. The product of the first one initializes the tile. The product of each later group
     /// replaces all rows from the first row of the group onward, so every row ends with the product of its own group.
-    /// Both stores read tensor memory directly, so the tile needs no shared memory.
+    /// Both stores read from tensor memory. The full store can stream through shared memory in slabs of 64 columns.
     ///
     /// # Parameters
     ///
@@ -690,7 +678,7 @@ mod tests {
         let parameters = vec![
             input(DataType::F16, vec![m, k]),
             input(DataType::F16, vec![groups * k, n]),
-            input(DataType::I32, vec![groups]),
+            input(DataType::U32, vec![groups]),
             (ArrayType::new_static(DataType::F16, [m, n]), KernelParameterAccess::WriteOnly, window),
         ];
         let call = KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap();
@@ -699,66 +687,81 @@ mod tests {
             let [left, right, sizes, output] = references.as_slice() else { unreachable!() };
             let context = left.context();
             let [row, column] = order.indices(&coordinates, tiles)?;
-            let first_row = row.convert_element_type(DataType::I32)?.mul(&context.scalar::<i32>(rows)?)?;
-            let end_row = first_row.add(&context.scalar::<i32>(rows)?)?;
+            let first_row = row.convert_element_type(DataType::U32)?.mul(&context.scalar::<u32>(rows)?)?;
+            let end_row = first_row.add(&context.scalar::<u32>(rows)?)?;
 
-            // Skip the groups that end before the tile. The last group needs no test because it ends with the matrix.
-            let mut start = context.scalar::<i32>(0)?;
-            let mut group = start.clone();
-            let mut end = start.clone();
+            // Count the groups ending before the tile and before its last row. The final group ends with the matrix.
+            let zero = context.scalar::<u32>(0)?;
+            let one = context.scalar::<u32>(1)?;
+            let mut first = zero.clone();
+            let mut last = zero.clone();
+            let mut end = zero.clone();
+            let mut starts = vec![];
             for index in 0..groups - 1 {
-                let index = context.scalar::<i32>(index)?;
-                end = end.add(&group_size(sizes, &index)?)?;
-                let skip = end.less_than_or_equal(&first_row)?;
-                start = skip.select(&end, &start)?;
-                group = skip.select(&index.add(&context.scalar::<i32>(1)?)?, &group)?;
+                let size = context.tile_load(sizes, [1], &[context.scalar::<i64>(index)?], None::<u32>)?.reshape([])?;
+                end = end.add(&size)?;
+                first = first.add(&end.less_than_or_equal(&first_row)?.select(&one, &zero)?)?;
+                last = last.add(&end.less_than(&end_row)?.select(&one, &zero)?)?;
+                starts.push(end.clone());
             }
 
             let allocation =
                 TmemOperation::Allocate { rows: rows as u16, columns: columns as u16, data_type: DataType::F32 };
             let accumulator = tmem(context, allocation, &[])?.remove(0);
             let inputs = [&accumulator, left, right, &row, &column].map(Clone::clone);
-            output.write(&group_product(&group, &inputs, k / depth, [rows, columns, depth])?)?;
+            output.write(&group_product(&first, &inputs, k / depth, [rows, columns, depth])?)?;
 
-            let end = start.add(&group_size(sizes, &group)?)?;
-            let mut state = vec![end, group, end_row, first_row, sizes.clone(), output.clone()];
+            // Only groups after the first need a row mask. Each end above is the start of the next group.
+            let mut state = vec![zero, last.sub(&first)?, first, first_row, output.clone()];
             state.extend(inputs);
+            state.extend(starts);
             let state = context.while_loop(
                 groups,
                 None,
                 state,
-                |_, state| state[0].less_than(&state[2]),
+                |_, state| state[0].less_than(&state[1]),
                 |context, mut state| {
-                    let [start, group, _, first_row, sizes, output, inputs @ ..] = state.as_slice() else {
-                        unreachable!()
-                    };
-                    let group = group.add(&context.scalar::<i32>(1)?)?;
-                    let mask = context.iota::<i32>([rows, 1], 0)?.add(first_row)?.greater_than_or_equal(start)?;
+                    let [index, _, first, first_row, output, rest @ ..] = state.as_slice() else { unreachable!() };
+                    let (inputs, starts) = rest.split_at(5);
+                    let next = index.add(&context.scalar::<u32>(1)?)?;
+                    let group = first.add(&next)?;
+                    let mut start = context.scalar::<u32>(0)?;
+                    for (index, offset) in starts.iter().enumerate() {
+                        start = group.equal(&context.scalar::<u32>(index + 1)?)?.select(offset, &start)?;
+                    }
+
+                    let mask = context.iota::<u32>([rows, 1], 0)?.greater_than_or_equal(&start.sub(first_row)?)?;
                     let mask = mask.broadcast_to([rows, columns])?;
                     let product = group_product(&group, inputs, k / depth, [rows, columns, depth])?;
                     context.masked_store(output, &product, &mask)?;
-                    let end = start.add(&group_size(sizes, &group)?)?;
-                    state.splice(..2, [end, group]);
+                    state[0] = next;
                     Ok(state)
                 },
             )?;
 
-            tmem(context, TmemOperation::Release, &state[6..7])?;
+            tmem(context, TmemOperation::Release, &state[5..6])?;
             Ok(())
         })
         .unwrap()
     }
 
     /// Returns a Blackwell target with room for the shared memory of every example.
-    fn target(blocks: usize, threads: u32) -> Target {
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(threads).unwrap();
-        let target = target.with_blocks_per_cluster(blocks as u32).unwrap();
-        target.with_maximum_shared_memory_bytes(227 * 1024).unwrap()
+    fn target() -> Target {
+        Target::new(10, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap()
+    }
+
+    /// Each program runs on one block or on a pair of cooperating blocks.
+    fn launch(blocks: usize, threads: u32) -> Launch {
+        Launch::new(threads).unwrap().with_blocks_per_cluster(blocks as u32).unwrap()
     }
 
     /// Returns the compiler configuration that copies the input tiles with TMA and assigns the programs as requested.
-    fn schedule(kernel: &VerifiedKernel<'_, GpuOperation>, traversal: Traversal) -> (Options, KernelSchedule) {
-        let options = Options::default().with_tma(true);
+    fn schedule(
+        kernel: &VerifiedKernel<'_, GpuOperation>,
+        launch: Launch,
+        traversal: Traversal,
+    ) -> (Options, KernelSchedule) {
+        let options = Options::default().with_launch(launch).with_tma(true);
         let schedule = KernelSchedule::new();
         match traversal {
             Traversal::Static => (options, schedule),
@@ -778,7 +781,7 @@ mod tests {
 
     /// Structure of the generated launch.
     #[derive(Debug, PartialEq)]
-    struct Launch {
+    struct GeneratedLaunch {
         /// Number of launched blocks.
         blocks: i64,
 
@@ -801,16 +804,30 @@ mod tests {
         events: Vec<(usize, Vec<Event>)>,
     }
 
-    impl Launch {
+    impl GeneratedLaunch {
         /// Compiles the kernel and inspects the module.
-        fn new(definition: &KernelDefinition<GpuOperation>, target: &Target, traversal: Traversal) -> Self {
+        fn new(definition: &KernelDefinition<GpuOperation>, dimensions: Launch, traversal: Traversal) -> Self {
             let kernel = definition.verify().unwrap();
-            let (options, schedule) = schedule(&kernel, traversal);
+            let (mut options, schedule) = schedule(&kernel, dimensions, traversal);
+
+            // The tutorials exercise step-by-step issue. Selecting only dynamic traversal still lets the compiler
+            // overlap the copies and products of successive contraction steps in a ring.
+            if !matches!(traversal, Traversal::Dynamic) {
+                options = options.with_loop_schedule(LoopSchedule::Ordinary);
+            }
+
             let context = MlirContext::new();
-            let module = Compiler.module(&context, &kernel, target, &options, &schedule).unwrap();
+            let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+            let [gpu] = named_operations(&module, "gpu.launch");
+            let body = gpu.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let thread = body.argument(3).unwrap().as_ref();
             let mut launch = Self {
-                blocks: 0,
-                blocks_per_cluster: 1,
+                blocks: constant(gpu.operand_value(1).unwrap()),
+                blocks_per_cluster: if dimensions.blocks_per_cluster() > 1 {
+                    constant(gpu.operand_value(7).unwrap())
+                } else {
+                    1
+                },
                 dynamic: false,
                 loads: 0,
                 overlapping_loads: 0,
@@ -819,14 +836,16 @@ mod tests {
             };
 
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
-                let kind = match operation.name().as_str().unwrap() {
+                let intrinsic = operation.string_attribute("intrin");
+                let name = operation.name();
+                let kind = match &intrinsic {
+                    Ok(attribute) => attribute.string().as_str().unwrap(),
+                    Err(_) => name.as_str().unwrap(),
+                };
+                let kind = match kind {
                     "nvvm.cp.async.bulk.tensor.shared.cluster.global" => "copy",
-                    "llvm.call_intrinsic"
-                        if operation.string_attribute("intrin").unwrap().string().as_str()
-                            == Ok("llvm.nvvm.tcgen05.mma.shared") =>
-                    {
-                        "product"
-                    }
+                    "llvm.nvvm.tcgen05.mma.shared" => "product",
+                    "llvm.nvvm.mbarrier.try.wait.parity.scope.cluster.space.cta" => "cluster wait",
                     "nvvm.tcgen05.commit" => "commit",
                     "nvvm.mbarrier.try_wait.parity" => "wait",
                     name => {
@@ -843,40 +862,49 @@ mod tests {
                                 launch.overlapping_loads += columns / 32;
                             }
                         }
-                        if name == "gpu.launch" {
-                            launch.blocks = constant(operation.operand_value(1).unwrap());
-                            if target.blocks_per_cluster() > 1 {
-                                launch.blocks_per_cluster = constant(operation.operand_value(7).unwrap());
-                            }
-                        }
                         return WalkResult::Advance;
                     }
                 };
 
-                // Every thread waits for the response to a dynamic request, so that wait has no guard.
-                let guard = operation.parent_operation().unwrap().unwrap();
-                if guard.name().as_str() != Ok("scf.if") {
-                    return WalkResult::Advance;
-                }
-
-                // Threads compare their index with a constant. Another comparison selects the first block of a cluster.
-                let mut comparison = producer(guard.operand_value(0).unwrap());
-                let first_block = comparison.name().as_str() == Ok("arith.andi");
-                if first_block {
-                    comparison = producer(comparison.operand_value(0).unwrap());
-                }
-
-                let limit = constant(comparison.operand_value(1).unwrap());
-                let predicate = comparison.integer_attribute("predicate").unwrap().signless_value();
-                let thread = if predicate == IntegerComparisonPredicate::Equal as i64 { limit } else { limit - 1 };
-                let blocks = if first_block { 1 } else { target.blocks_per_cluster() as usize };
-
+                // The ring selects an issuer outside its loop. The condition around the wait for a reused slot
+                // compares the iteration, not the thread. Exclude the retry loop of a cluster wait.
                 let mut loops = 0;
-                let mut parent = guard.parent_operation().unwrap();
-                while let Some(operation) = parent {
-                    loops += usize::from(matches!(operation.name().as_str(), Ok("scf.for" | "scf.while")));
-                    parent = operation.parent_operation().unwrap();
+                let mut issuer = None;
+                let mut parent = operation.parent_operation().unwrap();
+                if kind == "cluster wait" {
+                    let retry = parent.unwrap();
+                    assert_eq!(retry.name().as_str(), Ok("scf.while"));
+                    parent = retry.parent_operation().unwrap();
                 }
+                while let Some(guard) = parent {
+                    parent = guard.parent_operation().unwrap();
+                    loops += usize::from(matches!(guard.name().as_str(), Ok("scf.for" | "scf.while")));
+                    if guard.name().as_str() != Ok("scf.if") {
+                        continue;
+                    }
+
+                    let mut comparison = producer(guard.operand_value(0).unwrap());
+                    let first_block = comparison.name().as_str() == Ok("arith.andi");
+                    if first_block {
+                        comparison = producer(comparison.operand_value(0).unwrap());
+                    }
+                    if comparison.name().as_str() != Ok("arith.cmpi") || comparison.operand_value(0).unwrap() != thread
+                    {
+                        continue;
+                    }
+
+                    let limit = constant(comparison.operand_value(1).unwrap());
+                    let predicate = comparison.integer_attribute("predicate").unwrap().signless_value();
+                    let index = if predicate == IntegerComparisonPredicate::Equal as i64 { limit } else { limit - 1 };
+                    let blocks = if first_block { 1 } else { dimensions.blocks_per_cluster() as usize };
+                    issuer = Some((index, blocks));
+                }
+
+                // Every thread waits for the response to a dynamic request, so that wait has no guard.
+                let Some((thread, blocks)) = issuer else {
+                    assert!(launch.dynamic && matches!(kind, "wait" | "cluster wait"));
+                    return WalkResult::Advance;
+                };
 
                 if launch.events.last().is_none_or(|(depth, _)| *depth != loops) {
                     launch.events.push((loops, vec![]));
@@ -906,6 +934,16 @@ mod tests {
         step.extend([("product", issuer, 1); 4]);
         step.extend([("commit", issuer, 1), ("wait", issuer, blocks)]);
         step
+    }
+
+    /// Thread 96 of each block copies both tiles and drains the slots. Thread zero of the first block waits for
+    /// the copies, issues the product and signals each block before the final commit and wait.
+    fn ring_events(loops: usize, blocks: usize) -> Vec<(usize, Vec<Event>)> {
+        let mut ring = vec![("wait", 96, blocks), ("copy", 96, blocks), ("copy", 96, blocks), ("wait", 96, blocks)];
+        ring.push((if blocks == 1 { "wait" } else { "cluster wait" }, 0, 1));
+        ring.extend([("product", 0, 1); 4]);
+        ring.push(("commit", 0, 1));
+        vec![(loops + 1, ring), (loops, vec![("commit", 0, 1), ("wait", 0, blocks)])]
     }
 
     /// Returns the events of [`matmul`], where `loops` counts the loops around its contraction loop.
@@ -942,9 +980,9 @@ mod tests {
         definition: &KernelDefinition<GpuOperation>,
         data_type: DataType,
         [m, n, k]: [usize; 3],
-        groups: Option<&[i32]>,
+        groups: Option<&[u32]>,
     ) {
-        let sizes = groups.map_or(vec![m as i32], <[i32]>::to_vec);
+        let sizes = groups.map_or(vec![m as u32], <[u32]>::to_vec);
         let left = elements(m * k, 1);
         let right = elements(sizes.len() * k * n, 2);
 
@@ -972,14 +1010,85 @@ mod tests {
     }
 
     #[test]
+    fn test_matrix_ref_new() {
+        let operation =
+            KernelCallOperation::from_windows(Grid::empty(), vec![input(DataType::F32, vec![6])], vec![]).unwrap();
+        let result = KernelDefinition::trace(operation, |(references, _)| MatrixRef::new(&references[0]).map(|_| ()));
+        assert_eq!(
+            result.unwrap_err(),
+            KernelError::Program(ProgramError::Type(TypeError::invalid("a matrix view requires a rank-2 reference"))),
+        );
+    }
+
+    #[test]
+    fn test_matrix_ref_tile() {
+        let operation =
+            KernelCallOperation::from_windows(Grid::empty(), vec![input(DataType::F32, vec![2, 3])], vec![]).unwrap();
+        for shape in [[0, 3], [2, 4]] {
+            let result = KernelDefinition::trace(operation.clone(), |(references, _)| {
+                let zero = references[0].context().scalar::<i64>(0)?;
+                MatrixRef::tile(&references[0], shape, [&zero, &zero]).map(|_| ())
+            });
+            assert_eq!(
+                result.unwrap_err(),
+                KernelError::Program(ProgramError::Type(TypeError::invalid(
+                    "a matrix tile must have positive extents that fit its reference",
+                ))),
+            );
+        }
+    }
+
+    #[test]
+    fn test_matrix_ref_panel() {
+        let input = Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+        let parameter =
+            KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let kernel = KernelDefinition::trace(operation, |(references, _)| {
+            let context = references[0].context();
+            let one = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(1)?))?;
+            let update = context.lift(ArrayIrValue::Array(Array::matrix(2, 2, vec![7i32, 8, 9, 10])?))?;
+            MatrixRef::panel(&references[0], 2, &one)?.store(&update)
+        })
+        .unwrap();
+
+        // The second panel starts at column two. Only the first column of the update fits in each row.
+        let expected = Array::matrix(2, 3, vec![1i32, 2, 7, 4, 5, 9]).unwrap();
+        assert_eq!(kernel.interpret(vec![input], 1), Ok(vec![expected]));
+    }
+
+    #[test]
+    fn test_matrix_ref_tmem() {
+        let input = Array::matrix(64, 16, (0..1024).map(|value| value as f32).collect::<Vec<_>>()).unwrap();
+        let operation = call(std::slice::from_ref(&input), input.r#type().into_owned());
+        let kernel = KernelDefinition::trace(operation, |(references, _)| {
+            let context = references[0].context();
+            let allocate = TmemOperation::Allocate { rows: 64, columns: 16, data_type: DataType::F32 };
+            let allocation = tmem(context, allocate, &[])?;
+            let view = MatrixRef::tmem(&allocation[0])?;
+            view.store(&references[0].read()?)?;
+            references[1].write(&view.load()?)?;
+            tmem(context, TmemOperation::Release, &allocation)?;
+            Ok(())
+        })
+        .unwrap();
+
+        Compiler
+            .admit(&kernel.verify().unwrap(), &target(), &Options::default(), &KernelSchedule::new())
+            .unwrap();
+        assert_eq!(kernel.interpret(vec![input.clone()], 1), Ok(vec![input]));
+    }
+
+    #[test]
     fn test_matrix_ref_cells() {
         // Restore one packed row and write its transpose in the same cell order.
         let target = Target::new(10, 0).unwrap();
+        let launch = Launch::new(32).unwrap();
         let input = Array::matrix(2, 512, (0..1024).map(|n| (n / 64) as f32).collect::<Vec<_>>()).unwrap();
         for data_type in [DataType::BF16, DataType::F8E4M3FN] {
             let input = input.convert_element_type(data_type).unwrap();
             let operation = call(std::slice::from_ref(&input), ArrayType::new_static(data_type, [1, 512]));
-            let (kernel, schedule) = ExplicitKernel::trace(operation, &target, |_, references, _| {
+            let (kernel, schedule) = ExplicitKernel::trace(operation, launch, |_, references, _| {
                 let context = references[0].context();
                 let zero = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(0)?))?;
                 let one = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(1)?))?;
@@ -1007,6 +1116,7 @@ mod tests {
     fn test_matrix_ref_swizzled() {
         // Distinct sector numbers expose both the order of the tiles and every permutation within a tile.
         let target = Target::new(10, 0).unwrap();
+        let launch = Launch::new(32).unwrap();
         let input = Array::matrix(16, 256, (0..=255u8).flat_map(|n| [n; 16]).collect::<Vec<_>>()).unwrap();
         for bytes in [16, 32, 64, 128] {
             let sectors = usize::from(bytes) / 16;
@@ -1024,7 +1134,7 @@ mod tests {
             let packed = Array::matrix(16, 256, packed).unwrap();
             for (inverse, source, expected) in [(false, &input, &packed), (true, &packed, &input)] {
                 let operation = call(std::slice::from_ref(source), expected.r#type().into_owned());
-                let (kernel, schedule) = ExplicitKernel::trace(operation, &target, |_, references, _| {
+                let (kernel, schedule) = ExplicitKernel::trace(operation, launch, |_, references, _| {
                     let from = MatrixRef::new(&references[0])?;
                     let to = MatrixRef::new(&references[1])?;
                     if inverse {
@@ -1042,10 +1152,54 @@ mod tests {
     }
 
     #[test]
+    fn test_matrix_ref_transpose() {
+        let input = Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+        let expected = Array::matrix(3, 2, vec![1i32, 4, 2, 5, 3, 6]).unwrap();
+        let operation = call(std::slice::from_ref(&input), expected.r#type().into_owned());
+        let kernel = KernelDefinition::trace(operation, |(references, _)| {
+            references[1].write(&MatrixRef::new(&references[0])?.transpose().load()?)
+        })
+        .unwrap();
+
+        assert_eq!(kernel.interpret(vec![input], 1), Ok(vec![expected]));
+    }
+
+    #[test]
+    fn test_matrix_ref_load() {
+        let input = Array::matrix(1, 2, vec![2i32, 5]).unwrap();
+        let parameter =
+            KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let kernel = KernelDefinition::trace(operation, |(references, _)| {
+            let view = MatrixRef::new(&references[0])?;
+            let first = view.load()?;
+            references[0].write(&first.add(&first)?)?;
+            references[0].write(&first.add(&view.load()?)?)
+        })
+        .unwrap();
+
+        // The first load keeps the original values. The second observes the intervening write.
+        assert_eq!(kernel.interpret(vec![input], 1), Ok(vec![Array::matrix(1, 2, vec![6i32, 15]).unwrap()]));
+    }
+
+    #[test]
+    fn test_matrix_ref_store() {
+        let input = Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+        let expected = Array::matrix(3, 2, vec![1i32, 4, 2, 5, 3, 6]).unwrap();
+        let operation = call(std::slice::from_ref(&input), expected.r#type().into_owned());
+        let kernel = KernelDefinition::trace(operation, |(references, _)| {
+            MatrixRef::new(&references[1])?.transpose().store(&references[0].read()?)
+        })
+        .unwrap();
+
+        assert_eq!(kernel.interpret(vec![input], 1), Ok(vec![expected]));
+    }
+
+    #[test]
     fn test_matrix_ref_wgmma() {
         // The packed left input represents eight ones and eight twos per row. The second panel of the transposed
         // weights selects only the first eight elements and gives each column a different multiplier.
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let target = Target::new(9, 0).unwrap();
         let left = (0..64)
             .flat_map(|row| if row % 8 < 4 { [[1.0f32; 8], [2.0; 8]].concat() } else { [[2.0; 8], [1.0; 8]].concat() });
         let right = (1..=8).flat_map(|column| [[-1.0f32; 16].as_slice(), &[column as f32; 8], &[0.0; 8]].concat());
@@ -1055,7 +1209,7 @@ mod tests {
         ]
         .map(|input| input.convert_element_type(DataType::F16).unwrap());
         let operation = call(&inputs, ArrayType::new_static(DataType::F32, [64, 8]));
-        let (kernel, schedule) = ExplicitKernel::trace(operation, &target, |_, references, _| {
+        let (kernel, schedule) = ExplicitKernel::trace(operation, Launch::new(128).unwrap(), |_, references, _| {
             let one = references[0].context().lift(ArrayIrValue::Dimension(DimensionValue::constant(1)?))?;
             let left = MatrixRef::new(&references[0])?.swizzled(32);
             let right = MatrixRef::panel(&references[1], 16, &one)?.transpose();
@@ -1099,8 +1253,8 @@ mod tests {
                 groups.wait(0)
             })
             .unwrap();
-        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default().with_loop_schedule(order);
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap()).with_loop_schedule(order);
         let schedule = KernelSchedule::default();
         Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
 
@@ -1129,23 +1283,24 @@ mod tests {
             let shape = [2 * tile[0], 2 * tile[1], k];
             let definition = matmul(data_type, shape, tile, order);
             assert_product(&definition, data_type, shape, None);
+
             assert_eq!(
-                Launch::new(&definition, &target(blocks, 128), Traversal::Dynamic),
-                Launch {
+                GeneratedLaunch::new(&definition, launch(blocks, 128), Traversal::Dynamic),
+                GeneratedLaunch {
                     blocks: 4 * blocks as i64,
                     blocks_per_cluster: blocks as i64,
                     dynamic: true,
                     loads: columns / 32,
                     overlapping_loads: 0,
                     slabs: columns / 64,
-                    events: matmul_events(1, 0, blocks),
+                    events: ring_events(1, blocks),
                 },
             );
         }
 
         // Two blocks have no room for a shared copy of a tile of the size that Pallas uses.
         let definition = matmul(DataType::BF16, [1024, 1024, 256], [256, 256, 64], order);
-        let launch = Launch::new(&definition, &target(2, 128), Traversal::Dynamic);
+        let launch = GeneratedLaunch::new(&definition, launch(2, 128), Traversal::Dynamic);
         assert_eq!((launch.blocks, launch.loads), (32, 8));
     }
 
@@ -1168,17 +1323,117 @@ mod tests {
             let definition = ragged_dot([m, n, k, sizes.len()], tile, order);
             assert_product(&definition, DataType::F16, [m, n, k], Some(&sizes));
             assert_eq!(
-                Launch::new(&definition, &target(blocks, 128), traversal),
-                Launch {
+                GeneratedLaunch::new(&definition, launch(blocks, 128), traversal),
+                GeneratedLaunch {
                     blocks: launched,
                     blocks_per_cluster: blocks as i64,
                     dynamic: matches!(traversal, Traversal::Dynamic),
                     loads: 2 * tile[1] / 32,
                     overlapping_loads: 0,
                     slabs: tile[1] / 64,
-                    events: ragged_dot_events(loops, blocks),
+                    events: if matches!(traversal, Traversal::Dynamic) {
+                        [ring_events(loops, blocks), ring_events(loops + 1, blocks)].concat()
+                    } else {
+                        ragged_dot_events(loops, blocks)
+                    },
                 },
             );
+        }
+    }
+
+    #[test]
+    fn test_blackwell_ragged_dot_deferred_store() {
+        let context = MlirContext::new();
+        for blocks in [1, 2] {
+            let rows = 128 * blocks;
+            let definition = ragged_dot([2 * rows, 256, 256, 3], [rows, 128, 64], Order::Grid);
+            let kernel = definition.verify().unwrap();
+            let (options, schedule) = schedule(&kernel, launch(blocks, 256), Traversal::Dynamic);
+            let module = Compiler.module(&context, &kernel, &target(), &options, &schedule).unwrap();
+            let [gpu] = named_operations(&module, "gpu.launch");
+            let body = gpu.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let thread = body.argument(3).unwrap().as_ref();
+
+            let predicate = |op: OperationRef<'_, '_, '_>| op.integer_attribute("predicate").unwrap().signless_value();
+
+            // The second warpgroup has a pending offset only on the first update.
+            let [_, drain, _] = named_operations(&module, "nvvm.cp.async.bulk.wait_group");
+            let issuer = drain.parent_operation().unwrap().unwrap();
+            let active = issuer.parent_operation().unwrap().unwrap();
+            let condition = producer(active.operand_value(0).unwrap());
+            let pending = producer(condition.operand_value(1).unwrap());
+            let offset = producer(pending.operand_value(0).unwrap());
+            assert_eq!(predicate(pending), IntegerComparisonPredicate::NotEqual as i64);
+            assert_eq!(offset.name().as_str(), Ok("arith.select"));
+            assert_eq!(offset.operand_value(2).unwrap(), pending.operand_value(1).unwrap());
+
+            let updates = active.parent_operation().unwrap().unwrap();
+            let body = updates.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
+            let first = producer(offset.operand_value(0).unwrap());
+            assert_eq!(predicate(first), IntegerComparisonPredicate::Equal as i64);
+            assert_eq!(first.operand_value(0).unwrap(), body.argument(0).unwrap().as_ref());
+            assert_eq!(first.operand_value(1).unwrap(), updates.operand_value(0).unwrap());
+
+            // The grid carries the full tile only when the update loop did not execute.
+            let condition = updates.parent_block().unwrap().unwrap().terminator().unwrap().unwrap();
+            assert_eq!(condition.name().as_str(), Ok("scf.condition"));
+            let carried = producer(condition.operand_value(3).unwrap());
+            assert_eq!(carried.name().as_str(), Ok("arith.select"));
+            assert_eq!(carried.operand_value(1).unwrap(), pending.operand_value(1).unwrap());
+            assert_eq!(carried.operand_value(2).unwrap(), offset.operand_value(1).unwrap());
+            let nonempty = producer(carried.operand_value(0).unwrap());
+            assert_eq!(predicate(nonempty), IntegerComparisonPredicate::SignedLessThan as i64);
+            assert_eq!(nonempty.operand_value(0).unwrap(), updates.operand_value(0).unwrap());
+            assert_eq!(nonempty.operand_value(1).unwrap(), updates.operand_value(1).unwrap());
+
+            let mut events = vec![];
+            for operation in operations(&module) {
+                let parent = operation.parent_operation().unwrap();
+                let name = operation.name();
+                let event = match name.as_str().unwrap() {
+                    // Both warpgroups must join after thread 128 drains the full store and before any masked write.
+                    "gpu.barrier" if parent == Some(updates) && events.last() == Some(&("drain", 2)) => "join",
+                    "nvvm.cp.async.bulk.tensor.global.shared.cta" | "nvvm.cp.async.bulk.wait_group" => {
+                        let issuer = parent.unwrap();
+                        let election = producer(issuer.operand_value(0).unwrap());
+                        assert_eq!(predicate(election), IntegerComparisonPredicate::Equal as i64);
+                        assert_eq!(election.operand_value(0).unwrap(), thread);
+                        assert_eq!(constant(election.operand_value(1).unwrap()), 128);
+                        if name.as_str() == Ok("nvvm.cp.async.bulk.wait_group") {
+                            assert_eq!(operation.integer_attribute("group").unwrap().signless_value(), 0);
+                            assert!(!operation.has_attribute("read"));
+                            "drain"
+                        } else {
+                            "store"
+                        }
+                    }
+                    "llvm.store" if parent.unwrap().name().as_str() == Ok("scf.if") => {
+                        let mask = producer(parent.unwrap().operand_value(0).unwrap());
+                        if mask.name().as_str() != Ok("arith.cmpi") {
+                            continue;
+                        }
+                        assert_eq!(predicate(mask), IntegerComparisonPredicate::UnsignedGreaterThanOrEqual as i64);
+                        "update"
+                    }
+                    _ => continue,
+                };
+
+                let depth = std::iter::successors(parent, |op| op.parent_operation().unwrap())
+                    .filter(|parent| matches!(parent.name().as_str(), Ok("scf.for" | "scf.while")))
+                    .count();
+                events.push((event, depth));
+            }
+
+            // The grid stores the previous tile. The first update stores the full tile before its four masked
+            // strips. A tile with no updates may still need a store after the grid loop.
+            let store = |depth| ["store", "store", "drain"].map(|event| (event, depth));
+            let mut expected = store(1).to_vec();
+            expected.extend(store(2));
+            expected.push(("join", 2));
+            expected.extend([("update", 2); 4]);
+            expected.extend(store(0));
+            assert_eq!(events, expected);
+            assert!(module.verify().unwrap());
         }
     }
 
@@ -1215,8 +1470,8 @@ mod tests {
             assert_product(&definition, DataType::F16, shape, None);
             for (threads, traversal, launched, loops, issuer) in launches {
                 assert_eq!(
-                    Launch::new(&definition, &target(blocks, threads), traversal),
-                    Launch {
+                    GeneratedLaunch::new(&definition, launch(blocks, threads), traversal),
+                    GeneratedLaunch {
                         blocks: launched,
                         blocks_per_cluster: blocks as i64,
                         dynamic: false,
@@ -1232,6 +1487,13 @@ mod tests {
 
     #[test]
     fn test_tutorial_matmul_buffered() {
+        // Each tile alone would need 256 KiB to materialize its accumulator in shared memory. The full row fits
+        // because each load converts its own rows and writes directly into its slice of the output.
+        let definition = buffered_matmul([4096, 8192, 4096], [256, 256, 64]);
+        let kernel = definition.verify().unwrap();
+        let (options, schedule) = schedule(&kernel, launch(2, 128), Traversal::Static);
+        Compiler.admit(&kernel, &target(), &options, &schedule).unwrap();
+
         for (blocks, width, tiles) in BUFFERED_CASES {
             let tile = [128 * blocks, width, width];
             let shape = [2 * tile[0], tiles * width, 2 * width];
@@ -1244,8 +1506,8 @@ mod tests {
             step.resize(step.len() + width / 16, ("product", 0, 1));
             step.extend([("commit", 0, 1), ("wait", 0, blocks)]);
             assert_eq!(
-                Launch::new(&definition, &target(blocks, 128), Traversal::Static),
-                Launch {
+                GeneratedLaunch::new(&definition, launch(blocks, 128), Traversal::Static),
+                GeneratedLaunch {
                     blocks: 2 * blocks as i64,
                     blocks_per_cluster: blocks as i64,
                     dynamic: false,
@@ -1275,10 +1537,10 @@ mod tests {
 
             // A single resident worker runs both programs with the same tensor memory allocations.
             for traversal in [Traversal::Static, Traversal::Resident(1)] {
-                let (options, schedule) = schedule(&definition.verify().unwrap(), traversal);
+                let (options, schedule) = schedule(&definition.verify().unwrap(), launch(blocks, 128), traversal);
                 let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
                     Compiler,
-                    target(blocks, 128),
+                    target(),
                     options,
                     schedule,
                     MosaicGpuCustomCallAdapter,

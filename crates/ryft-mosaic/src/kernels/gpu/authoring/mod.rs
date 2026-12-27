@@ -1,7 +1,7 @@
 //! Explicit kernels, matrix views and array helpers that stage Mosaic operations.
 //!
 //! [`ExplicitKernel`] assigns instructions to warps while it traces a kernel. [`MatrixRef`] selects and transforms the
-//! matrices of explicit products.
+//! matrices of explicit products. Use [`trace_event`] to record when a program reaches a point in the kernel.
 //!
 //! Each product helper uses the caller's [`StagingContext`] to stage a [`GpuOperation`]. A kernel can stage a product
 //! in its entry region or a nested trace. The compiler checks the target and region when it admits the kernel. It can
@@ -27,6 +27,37 @@ mod matrices;
 
 pub use explicit::ExplicitKernel;
 pub use matrices::MatrixRef;
+
+/// Records `id` and the device time at the current point in a single-block program.
+///
+/// Pass a read-write parameter that maps each program to a disjoint, in-bounds `U64` vector. Its first word counts
+/// events and each remaining pair holds one identifier and timestamp. For example, a five-word window records two
+/// events. Initialize the count to zero before the first launch.
+///
+/// ```text
+///   count | id₀ | time₀ | id₁ | time₁
+/// ```
+///
+/// The count stops at one past capacity to signal overflow. A full window keeps its earliest events. A one-word
+/// window therefore reports overflow on the first event. Only the count and the appended pairs change.
+///
+/// All threads in the block synchronize around the update. One thread samples the GPU global timer in nanoseconds.
+/// To measure completion of asynchronous work, wait for it before recording the event. Host interpretation records
+/// the same identifiers with zero timestamps. Omit the calls and their buffer when timing an uninstrumented kernel.
+///
+/// # Errors
+///
+/// Returns a [`ProgramError`] if `buffer` is not a reference to a static `U64` vector of odd length or staging fails.
+/// The compiler checks the mapping and requires an ordinary single-block schedule without peer transfers or
+/// pipelined loops.
+pub fn trace_event<C>(buffer: &Tracer<C>, id: u32) -> Result<(), ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    let operation = KernelOperation::Extension(GpuOperation::Trace { id });
+    buffer.context().bind(operation, vec![], std::slice::from_ref(buffer))?;
+    Ok(())
+}
 
 /// Stages a dense [`GpuOperation::Nvfp4`] product with a tensor scale and an `F32` addend. Pack the `E2M1` inputs into
 /// `U8` arrays of shape `[M, K / 2]` and `[N, K / 2]`. Store the `F8E4M3FN` scales in arrays of shape `[M, K / 16]` and
@@ -99,8 +130,10 @@ where
 /// enclosing trace. Use [`with_tmem_accumulator`] to sum several products in the same allocation.
 ///
 /// Use this helper in the kernel entry region or in a bounded loop body. Each iteration gets its own accumulator.
-/// Native lowering requires compute capability 10.0, 10.1 or 11.0 and one block of 128 threads per 64 or 128 rows in
-/// each cluster. A single block can also use 192 threads to dedicate separate warps to matrix instructions and copies.
+/// Native lowering requires compute capability 10.0, 10.1, 10.3, 10.7 or 11.0. Only 10.0, 10.1 and 11.0 support
+/// `I8` products. Each cluster needs one block of 128 threads per 64 or 128 rows. A single block can also use 192
+/// threads to dedicate separate warps to matrix instructions and copies. Two blocks with 192 threads each reject this
+/// helper, because they only admit sums of several products that a loop adds to one accumulator.
 ///
 /// # Errors
 ///
@@ -325,7 +358,7 @@ where
     /// Reserves the allocation and commits the product. Its token remains private until the next wait.
     fn issue(&self, left: &Tracer<C>, right: &Tracer<C>, accumulate: bool) -> Result<Tracer<C>, ProgramError> {
         let inputs = [left.clone(), right.clone(), self.root.clone()];
-        let operation = GpuOperation::Tmem(TmemOperation::Mma { accumulate, left_in_tmem: false });
+        let operation = GpuOperation::Tmem(TmemOperation::Mma { accumulate: accumulate.into(), left_in_tmem: false });
         let token = self.root.context().bind(KernelOperation::Extension(operation), vec![], &inputs)?.remove(0);
         let commit = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit));
         self.root.context().bind(commit, vec![], std::slice::from_ref(&token))?;
@@ -376,8 +409,8 @@ mod tests {
     use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,
-        KernelError, KernelParameter, KernelParameterAccess, KernelReferenceTarget, KernelSchedule, MappingExpression,
-        ParameterWindow,
+        KernelError, KernelParameter, KernelParameterAccess, KernelReferenceTarget, KernelSchedule,
+        KernelValidationError, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::nvvm::WgmmaType;
@@ -385,7 +418,7 @@ mod tests {
 
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
     use crate::kernels::gpu::tests::{dense_definition, operations};
-    use crate::kernels::gpu::{Compiler, Options, Target};
+    use crate::kernels::gpu::{Compiler, Launch, Options, Target};
 
     use super::*;
 
@@ -566,14 +599,9 @@ mod tests {
         KernelCallOperation::from_windows(grid, parameters, vec![]).unwrap()
     }
 
-    /// Returns an SM90 target with one warpgroup per block.
+    /// Returns an SM90 target with enough shared memory for the warpgroup products.
     fn hopper_target() -> Target {
-        Target::new(9, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap()
+        Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(227 * 1024).unwrap()
     }
 
     /// Stages a warpgroup product of two matrices with 16-bit elements, optionally added to an `F32` accumulator.
@@ -694,7 +722,8 @@ mod tests {
             parameters.push(output(ReadOnly));
         }
 
-        ExplicitKernel::trace(output_tile_call([2, 2], parameters), &hopper_target(), |_, references, _| {
+        let launch = Launch::new(128).unwrap();
+        ExplicitKernel::trace(output_tile_call([2, 2], parameters), launch, |_, references, _| {
             let context = references[0].context();
             let mut state = vec![context.scalar::<i64>(0)?, context.zeros::<f32>([SIZE, WIDTH])?];
             state.extend_from_slice(&references[..2]);
@@ -773,7 +802,8 @@ mod tests {
             block_parameter(DataType::BF16, [ROWS, COLUMNS], WriteOnly, [SIZE, WIDTH], output_indices),
         ];
 
-        ExplicitKernel::trace(output_tile_call([2, 2], parameters), &hopper_target(), |_, references, coordinates| {
+        let launch = Launch::new(128).unwrap();
+        ExplicitKernel::trace(output_tile_call([2, 2], parameters), launch, |_, references, coordinates| {
             let context = references[0].context();
             let size = context.scalar::<u32>(SIZE)?;
             let first_row = coordinates[0].to_scalar()?.convert_element_type(DataType::U32)?.mul(&size)?;
@@ -1059,7 +1089,10 @@ mod tests {
                 })
                 .unwrap();
         }
-        let options = Options::default().with_loop_schedule(choice).with_approximate_exp(true);
+        let options = Options::default()
+            .with_launch(Launch::new(128).unwrap())
+            .with_loop_schedule(choice)
+            .with_approximate_exp(true);
         let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
 
         let context = MlirContext::new();
@@ -1111,6 +1144,23 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap();
         Compiler.compile(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+    }
+
+    #[test]
+    fn test_trace_event() {
+        // The count is read before each event, so the window must be initialized and independently writable.
+        let buffer = ArrayType::new_static(DataType::U64, [5]);
+        let parameter = KernelParameter::whole_array(buffer, ReadOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| trace_event(&references[0], 3));
+        assert!(matches!(
+            definition,
+            Err(KernelError::Validation(KernelValidationError::DisallowedAccess {
+                input_index: 0,
+                operation: "mosaic_gpu.trace",
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -1347,8 +1397,8 @@ mod tests {
             references[2].write(&tmem_matmul(&left, &right)?.into_value())
         })
         .unwrap();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         Compiler
             .compile(&definition.verify().unwrap(), &target, &options, &KernelSchedule::default())
             .unwrap();
@@ -1726,7 +1776,7 @@ mod tests {
         ];
         let trace = ExplicitKernel::trace(
             output_tile_call([GROUPS, 2], parameters),
-            &hopper_target(),
+            Launch::new(128).unwrap(),
             |_, references, coordinates| {
                 let context = references[0].context();
                 let zero = context.scalar::<u32>(0)?;
