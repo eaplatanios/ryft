@@ -26,9 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   one stage on a loop diagnoses tile loads that cannot run ahead. Sequential loops can reuse storage across
   different tile shapes and depths. Nested loops keep their live slots and barriers separate.
 - Added overlapping copies and products for counted loops that accumulate explicit tensor memory products of tiles,
-  with one or two blocks per cluster. Request at least two stages with `KernelSchedule::with_pipeline_stages` and enable
-  `Options::with_tma`. The compiler report gives the stages of each loop or the reason why its steps do not overlap.
-  The product before the loop overlaps too if it reads the preceding tiles.
+  with one or two blocks per cluster. With `Options::with_tma(true)`, `LoopSchedule::Auto` tries up to three stages for
+  eligible loops. A stage hint overrides this choice. The compiler report gives the depth of each loop or the reason its
+  steps do not overlap. The product before the loop overlaps too if it reads the preceding tiles.
 - Added direct masked stores of tensor memory loads whose mask selects whole rows. They need no shared memory for the
   tile.
 - Added asynchronous stores of explicit tensor memory products. With `Options::with_tma` and 128 threads per block, the
@@ -61,23 +61,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added ordinary `F8E4M3FN` updates after a block-scaled projection. Collective projections and sums also support an
   `F8E4M3FN` left-hand side input with an `F8E5M2` right-hand side input.
 - Added `Target::with_ptx_version` to enable native `F32` atomic addition with subnormal support on compatible targets.
-- Added `Mma::Warp` to multiply `BF16` matrices with `F32` accumulation in 16 × 8 warp fragments.
+- Added `Mma::Warp` to multiply `BF16` matrices with `F32` accumulation in 16 × 8 warp fragments. Portable products can
+  have fewer than 16 rows. Automatic launches distribute output fragments across up to 16 warps.
 - Added `Options::with_loop_schedule` to require a product pipeline or keep ordinary lowering. The compiler report
   identifies the selected schedule, the order of its products and the storage used by each copy ring.
 - Added `Schedule` for assigning products, copies and warp roles to verified work. `Schedule::ordinary` keeps the
   lowering of each product and combines copy rings, prefetches, product groups, warp roles, WGMMA commits, a dynamic
-  grid, a dependent launch, barrier tests and register limits through its `with_*` methods. `Schedule::pipeline`,
-  `Schedule::independent` and `Schedule::collective` select the product schedules. Authors can pin storage, change the
-  issue order and select when to publish a result. The collective schedule checks arrivals, waits and storage lifetimes
-  across both blocks.
+  grid, a dependent launch, barrier tests and register limits through its `with_*` methods. `Schedule::single_block`,
+  `Schedule::whole_products` and `Schedule::split_products` select the product schedules. Authors can pin storage,
+  change the issue order and select when to publish a result. The split schedule checks arrivals, waits and storage
+  lifetimes across both blocks.
 - Added `ExplicitKernel::trace` for assigning reference reads, writes and arithmetic to warps, including branches,
   bounded loops, and tile pipelines. It returns a `Schedule` that accepts further choices. `MatrixRef` selects panels,
   layout transforms and tensor memory inputs. `WarpRoles::assign_strip` keeps intermediate values in registers.
 - Added the unsafe `NativeBlock` for calling pure LLVM intrinsics on `F32` elements. A kernel that uses it requires
   `Schedule::with_unverified_native_code` and compiles only for the device.
-- Added `ExplicitKernel::exchange` to exchange values with other devices in the middle of a kernel.
-  `MosaicGpuCustomCallAdapter::bind_peers` now accepts explicit kernels, up to eight devices when a kernel accesses only
-  its own arrays, and several blocks per device when the protocol starts with the kernel.
+- Added `MosaicGpuCustomCallAdapter::bind_peers` for direct peer reads and writes around rings of two to eight devices.
+  A single block can signal, wait and transfer data before and after the body and at each `ExplicitKernel::exchange`.
+  Publishing and receiving the same peer output at a single exchange lets its owner read it without a local copy.
+  A grid of independent blocks can run the body first and coordinate across devices when the last block finishes.
+- Added `MosaicGpuCustomCallAdapter::bind_multimem_peers` for native multicast stores and integer reductions across
+  the mesh.
 - Added runtime tile selection along leading axes of read-only inputs for asynchronous copies.
   `ExplicitKernel::warp_specialized_pipeline` can delay scratch reuse independently for each input.
 - Added tile prefetches into L2, dependent grid signals and Blackwell cluster launch control for distributing work.
@@ -112,14 +116,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   operations, including tensor memory products.
 - Added `Compiler::interpret` to check admission before host replay. It rejects unchecked native code, unsafe register
   redistribution and collective orders that skip verification.
-- Added `MosaicGpuCustomCallAdapter::bind_peers` for kernels on a pair of devices that read and write each other's
-  buffers directly. Each device runs one block, with the signals, waits and transfers of the protocol before and after
-  the whole kernel body.
+- Added `trace_event` to record event IDs and device timestamps in bounded per-program windows. The count reports
+  overflow without overwriting earlier records.
+- Added a PyTorch example that imports contiguous CUDA tensors, checks alignment and aliasing, and runs a compiled
+  kernel in place or with a separate output.
+- Added floating-point conversions to signed and unsigned 8-, 32- and 64-bit integers. Values truncate toward zero,
+  overflow saturates and NaNs convert to zero.
+- Added floating-point powers with mixed precision or integer exponents. Integer exponents round to the base type.
+- Overlapped output transfers with the next tensor memory product on persistent and dynamic grids. Eligible kernels can
+  use a second warpgroup to store the preceding result while the first computes the next.
+- Added product streams, which overlap the copies and products of one program with the stores of the preceding one in a
+  cluster of two blocks. `Auto` can select them on compute capability 10.0 for at least 256 programs. Pin 192 threads
+  per block and two blocks per cluster to require one. The compiler rejects kernels that do not qualify and gives the
+  reason. The compiler report describes the stream under `product_stream`.
+- Added support for clusters of four, six or eight blocks. Each pair runs a separate program, including when persistent
+  workers revisit the grid or cluster launch control assigns more work.
+- Added tensor memory lowering for compute capabilities 10.3 and 10.7. On 10.7, packed products accept `F8E5M3FNU`
+  scales and use individual 2:4 selectors for sparse inputs. The compiler can use one scale row per lane, allocate 544
+  or 576 columns exclusively and release the left input early in two-stage loops.
+- Added `Accumulation::Runtime` to let a tensor memory product start a sum on the first iteration of a counted loop and
+  add to it on later iterations.
+- Added `TmemOperation::with_slice` to select columns at a fixed offset or with a bounded runtime index. Products can
+  share scale storage and select half a tile of sparse metadata. Left inputs now accept rows of 16 or 48 bytes.
 
 ### Changed
 
 - `TmemOperation::Mma`, `TmemOperation::MmaBlockScaled` and `TmemOperation::MmaNvfp4` now require a `left_in_tmem`
-  field. Set it to `false` to keep passing the left input as an immutable array.
+  field. Set it to `false` to keep passing the left input as an immutable array. All five tensor memory products
+  now take an `Accumulation` in the `accumulate` field. Use `Accumulation::Constant(value)` for a fixed choice.
 - The compiler now packs contiguous `MXFP8` inputs in 16-byte vectors. A loop can pack an invariant left input once
   even when its block scales change on each iteration.
 - A loop can pack invariant `NVFP4` elements with their scale signs once, prefetch changing scales and keep a sum of
@@ -153,11 +177,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   barrier.
 - The two blocks of a cluster no longer wait for each other after a tensor memory product completes. They also skip the
   closing pair of barriers of a program that already ends with such a pair.
+- A pair of blocks splitting a pointwise output now defaults to two outstanding copy groups. Its first wait publishes
+  both groups. Set `KernelSchedule::with_buffering_depth` to one to serialize the transfers.
+- Automatic launches for pointwise kernels now use the output window size. Matching reads, elementwise expressions and a
+  final update can stay in registers, including comparisons against a scalar bound.
+- `Target` describes device capabilities and resource limits. Use `Options::with_launch` to require a particular number
+  of threads per block and blocks per cluster. `CompiledKernel::launch` reports the selected dimensions.
+  `ExplicitKernel::trace` takes a `Launch` and records it in the schedule.
+- Use `LoopSchedule::Products` with `ProductSchedule::SingleBlock`, `WholeProducts` or `SplitProducts` to require a
+  decomposition without specifying the launch dimensions.
+- The compiler now requires extensions to be verified as `GpuOperation`. Portable kernels without extensions still
+  compile directly. Use `ExplicitKernel::exchange` to construct an exchange with counts derived from its references.
+- `LoopWork` and the two-block product schedules now use `VerifiedKernel::producers` to identify additions to loop
+  carries. This changes the compiler cache key while preserving the kernel's semantic key.
 
 ### Fixed
 
 - Local tensor memory accelerator (TMA) copies on Hopper and GB10 no longer request a block group that requires tensor
   memory matrix instructions. LLVM can now select the ordinary copy instruction on both targets.
+- Matrix transfers in peer kernels now respect remote buffer bindings. A local tensor map could previously direct a
+  transfer to the wrong device's buffer.
+- Product pipelines now check that the iteration count fits the signed loop bound, including a leading product.
+- Sparse `MXFP8` interpretation now keeps scaled inputs wide enough to avoid overflow before multiplication.
+- Admission checks the declared PTX version for WGMMA and accepts literal clamp bounds for conversion to `F8E4M3FN`.
 
 ## [0.0.1] - 2026-12-21
 
