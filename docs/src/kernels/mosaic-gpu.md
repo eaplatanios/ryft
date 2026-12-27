@@ -235,19 +235,24 @@ use [`KernelDefinition::trace`](../api/ryft_kernels/calls/struct.KernelDefinitio
 
 For example, suppose the left matrix stays fixed and each iteration adds a product to an initial sum. A `BF16` left
 matrix of shape `[128, 64]` occupies 32 physical columns because each column holds two elements per row. An `F32`
-accumulator of shape `[128, 32]` also occupies 32 columns.
+accumulator of shape `[128, 32]` also occupies 32 columns. The compiler rounds each allocation up to a power of two of
+at least 32 columns, so an accumulator of shape `[128, 96]` occupies 128 of the 512 available columns.
 
 Allocate the left input with `AllocateInput` and the accumulator with `Allocate`. Initialize each with `Store` and pass
 both references to [`while_loop`][while-loop]. In the body, pass the left reference, a `BF16` array of shape `[64, 32]`
-and the accumulator reference to `MmaFromTmem` with `accumulate` set to `true`. Commit and wait for the product, then
-return both references unchanged. After the loop, load the accumulator, write it to the output and release both
-allocations. A false initial predicate leaves the initial sum intact.
+and the accumulator reference to `Mma` with `accumulate` and `left_in_tmem` set to `true`. Commit and wait for the
+product, then return both references unchanged. After the loop, load the accumulator, write it to the output and release
+both allocations. A false initial predicate leaves the initial sum intact.
+
+`MmaSparse`, `MmaBlockScaled` and `MmaNvfp4` have the same `left_in_tmem` field to read the left input of a sparse or
+block-scaled product from this kind of allocation. `MmaNvfp4` then ignores the signs of the left block scales, so apply
+them to the packed elements before you store the input.
 
 A kernel that computes several tiles can alternate between two accumulators. Commit the first product of the next tile
 into one accumulator, then load the finished tile from the other one and write it to the output before you wait. Array
-operations, complete writes, tile stores and loads of other accumulators can run between the commit and the wait. Wait
-before any other work that needs a block barrier. Kernel verification rejects a load of the accumulator that the pending
-product writes.
+operations, complete writes, tile stores and loads of any allocation that the pending product does not write can run
+between the commit and the wait. Wait before any other work that needs a block barrier. Kernel verification rejects a
+load of the accumulator that the pending product writes.
 
 ### Prefetching Tiles Across Iterations
 

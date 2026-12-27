@@ -345,8 +345,14 @@ impl Operation for GpuOperation {
                     return Err(TypeError::invalid("`mosaic_gpu.block_scaled_matmul` requires four array inputs"));
                 };
 
+                // The explicit tensor memory products accept more element and scale types than this operation.
                 let packed = left.data_type() == DataType::U8;
-                if block_scaled_shape(left, right, left_scales, right_scales, packed).is_none() {
+                let scale_type = if packed { DataType::F8E4M3FN } else { DataType::F8E8M0FNU };
+                if [left, right].iter().any(|input| input.data_type() == DataType::F8E5M2)
+                    || left_scales.data_type() != scale_type
+                    || !block_scaled_shape(left, right, left_scales, right_scales, packed)
+                        .is_some_and(|[_, columns]| (32..=512).contains(&columns) && columns.is_power_of_two())
+                {
                     return Err(TypeError::invalid(format!(
                         "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
                          with 128 or 256 rows and a power of two in [32, 512] columns but got `{left}`, `{right}`, \
@@ -965,6 +971,7 @@ mod tests {
             (DataType::F16, DataType::BF16),
             (DataType::F8E4M3FN, DataType::F16),
             (DataType::F8E5M2, DataType::F8E4M3FNUZ),
+            (DataType::F32, DataType::F32),
         ] {
             inputs[0] = ArrayIrType::Array(ArrayType::new_static(left, [64, 16]));
             inputs[1] = ArrayIrType::Array(ArrayType::new_static(right, [16, 8]));
@@ -1060,6 +1067,30 @@ mod tests {
             )),
         );
 
+        // Only the explicit tensor memory products accept other numbers of columns.
+        inputs[1] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [64, 48]));
+        inputs[3] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E8M0FNU, [48, 2]));
+        assert_eq!(
+            operation.infer_output_types(&inputs, &[]),
+            Err(TypeError::invalid(
+                "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
+                 with 128 or 256 rows and a power of two in [32, 512] columns but got `f8e4m3fn[256, 64]`, \
+                 `f8e4m3fn[64, 48]`, `f8e8m0fnu[256, 2]` and `f8e8m0fnu[48, 2]`",
+            )),
+        );
+
+        // The same is true of `F8E5M2` elements and power-of-two scales of packed inputs.
+        inputs[1] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E5M2, [64, 512]));
+        inputs[3] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E8M0FNU, [512, 2]));
+        assert_eq!(
+            operation.infer_output_types(&inputs, &[]),
+            Err(TypeError::invalid(
+                "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
+                 with 128 or 256 rows and a power of two in [32, 512] columns but got `f8e4m3fn[256, 64]`, \
+                 `f8e5m2[64, 512]`, `f8e8m0fnu[256, 2]` and `f8e8m0fnu[512, 2]`",
+            )),
+        );
+
         let mut inputs = [
             ArrayIrType::Array(ArrayType::new_static(DataType::U8, [128, 64])),
             ArrayIrType::Array(ArrayType::new_static(DataType::U8, [32, 64])),
@@ -1069,6 +1100,18 @@ mod tests {
         assert_eq!(
             operation.infer_output_types(&inputs, &[]),
             Ok(vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [128, 32]))]),
+        );
+
+        let mut powers = inputs.clone();
+        powers[2] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E8M0FNU, [128, 8]));
+        powers[3] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E8M0FNU, [32, 8]));
+        assert_eq!(
+            operation.infer_output_types(&powers, &[]),
+            Err(TypeError::invalid(
+                "`mosaic_gpu.block_scaled_matmul` requires matching `MXFP8` or packed `NVFP4` tiles and scales \
+                 with 128 or 256 rows and a power of two in [32, 512] columns but got `u8[128, 64]`, `u8[32, 64]`, \
+                 `f8e8m0fnu[128, 8]` and `f8e8m0fnu[32, 8]`",
+            )),
         );
 
         // A logical four-bit element cannot stand in for a packed pair.

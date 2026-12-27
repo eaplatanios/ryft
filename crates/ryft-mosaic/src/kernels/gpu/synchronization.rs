@@ -40,12 +40,12 @@
 //!
 //! The first warp allocates and releases tensor memory. The elected thread issues, commits and waits for matrix
 //! operations. A CTA barrier publishes each allocation, collective store and completed result. Allocation leaves the
-//! contents undefined, so accumulation requires a completed overwrite. An unscaled product can reserve its left-hand
-//! side input in tensor memory until completion. Each completion token must be committed and waited on exactly once.
-//! An operation can stay in flight across CTA barriers. Until the first barrier after its wait, no thread can access
-//! its destination, and only the thread that waited can overwrite its inputs. The computation warps can load any other
-//! completed allocation. The four computation warps load their own selections. A CTA barrier orders those reads before
-//! an overwrite or release. Lowering emits the proxy, load and store fences.
+//! contents undefined, so accumulation requires a completed overwrite. Every product except a block-scaled sparse one
+//! can reserve its left-hand side input in tensor memory until completion. Each completion token must be committed and
+//! waited on exactly once. An operation can stay in flight across CTA barriers. Until the first barrier after its wait,
+//! no thread can access its destination, and only the thread that waited can overwrite its inputs. The computation
+//! warps can load any other completed allocation. The four computation warps load their own selections. A CTA barrier
+//! orders those reads before an overwrite or release. Lowering emits the proxy, load and store fences.
 //!
 //! With 128 threads, thread zero issues tensor memory products. In a specialized CTA of 192 threads, thread 128 issues
 //! them and the last warp copies the next tiles of a pipelined loop. Each tile stays reserved until its producer waits
@@ -57,9 +57,11 @@
 //!
 //! Cluster replay keeps each CTA's storage and pending resources separate. Each cluster barrier follows a local
 //! completion barrier. Distributed row copies involve both CTAs between these barriers. The simulator compares byte
-//! ranges to detect conflicting accesses to the same physical storage. A tensor instruction recorded in the elected
-//! CTA updates both allocation states. Each CTA acquires its own completion and reads its own half of the result rows.
-//! Shared scale copies initialize both destinations with a single issue in the elected CTA.
+//! ranges to detect conflicting accesses to the same physical storage. A tensor instruction recorded in the elected CTA
+//! updates both allocation states. Each CTA acquires its own completion and reads its own half of the result rows. The
+//! local barrier after that wait is enough for the read, because the commit completes in both CTAs. The next access to
+//! the peer's storage still requires a cluster barrier. Shared scale copies initialize both destinations with a single
+//! issue in the elected CTA.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU32;
@@ -298,8 +300,8 @@ pub enum SynchronizationEvent {
         /// Tensor memory allocation that holds the accumulator.
         destination: ValueId,
 
-        /// Buffer owner and static selection of the left-hand side input. An unscaled product can read an initialized
-        /// tensor memory allocation distinct from the destination.
+        /// Buffer owner and static selection of the left-hand side input. Every product except a block-scaled sparse
+        /// one can read an initialized tensor memory allocation distinct from the destination.
         left: (ValueId, ArrayReferenceTransform),
 
         /// Buffer owner and static selection of the right-hand side input.
@@ -335,8 +337,9 @@ pub enum SynchronizationEvent {
         /// Canonical owner of the accumulator, with a separate allocation in each CTA.
         destination: ValueId,
 
-        /// Buffer owner and static selection of the left-hand side input for each CTA, indexed by rank. An unscaled
-        /// product can read each CTA's rows of an initialized tensor memory allocation distinct from the destination.
+        /// Buffer owner and static selection of the left-hand side input for each CTA, indexed by rank. Every product
+        /// except a block-scaled sparse one can read each CTA's rows of an initialized tensor memory allocation
+        /// distinct from the destination.
         left: [(ValueId, ArrayReferenceTransform); 2],
 
         /// Buffer owner and static selection of the right-hand side input for each CTA, indexed by CTA rank.
@@ -388,7 +391,8 @@ pub enum SynchronizationEvent {
         /// Canonical owner of the tensor memory allocation to read.
         value: ValueId,
 
-        /// Static selection read by this thread. In a cluster the selection must lie within this CTA's rows.
+        /// Static selection read by this thread. In a cluster the selection must lie within this CTA's rows or cover
+        /// all rows of an allocation that a [`Self::CopyTensorMemoryCluster`] writes.
         transform: ArrayReferenceTransform,
     },
 
@@ -656,8 +660,12 @@ impl CtaSynchronization {
     /// resources. Each cluster barrier follows a local barrier in every thread, which requires both CTAs to complete
     /// their own outstanding copies. A tensor memory operation can stay in flight across both barriers and keeps its
     /// inputs and destination reserved. Cluster loads divide a rank-2 tensor memory allocation into equal non-empty
-    /// sets of rows. Each CTA reads only its own rows. An elected issue reserves both blocks' inputs as soon as the
+    /// sets of rows. Each CTA reads only its own rows, or all rows of a scale allocation. Either load requires its own
+    /// wait and local barrier but no cluster barrier. An elected issue reserves both blocks' inputs as soon as the
     /// cluster barrier completes, before the peer can advance to its next instruction.
+    ///
+    /// Replay does not check whether a cluster barrier precedes an allocation or release of tensor memory, and it does
+    /// not see accesses to global memory that lowering does not record. Lowering must order both.
     ///
     /// # Errors
     ///
@@ -717,6 +725,17 @@ impl CtaSynchronization {
                     state.is_uniform(synchronization, *instruction, event, participants)
                 })
             {
+                // Each CTA can hold all rows of an allocation that a cluster copy writes, i.e., of scales. The copy
+                // records the complete source even if each CTA holds only its own rows, so replay cannot tell the two
+                // layouts apart. The first CTA records all cluster copies.
+                let replicated = matches!(event, SynchronizationEvent::LoadTensorMemory { .. })
+                    && self.records.iter().any(|record| {
+                        matches!(
+                            record.operation.1,
+                            SynchronizationEvent::CopyTensorMemoryCluster { destination, .. } if destination == value
+                        )
+                    });
+
                 for (block, (state, synchronization)) in states.iter_mut().zip(ctas).enumerate() {
                     if matches!(event, SynchronizationEvent::LoadTensorMemory { .. }) {
                         let dimensions = synchronization.storage[&value].static_shape().unwrap();
@@ -742,7 +761,10 @@ impl CtaSynchronization {
                                 .with_transform(transform.clone())
                                 .root_slice_axes(&synchronization.storage[&value])
                                 .unwrap();
-                            if axes[0].start() < block * rows || axes[0].start() + axes[0].size() > (block + 1) * rows {
+                            if !(replicated && axes[0].size() == 2 * rows)
+                                && (axes[0].start() < block * rows
+                                    || axes[0].start() + axes[0].size() > (block + 1) * rows)
+                            {
                                 return Err(SynchronizationError::TensorMemory {
                                     value,
                                     instruction: *instruction,
@@ -1043,14 +1065,15 @@ impl CtaSynchronization {
                 let source = self.resolve_access(source.0, &source.1, false)?;
                 let destination = self.resolve_access(destination.0, &destination.1, true)?;
 
-                if source.ranges.len() != 1 || destination.ranges.len() != 1 {
+                // A thread without elements to copy still takes part in the exchange.
+                if source.ranges.len() > 1 || destination.ranges.len() > 1 {
                     return Err(SynchronizationError::ClusterCopy {
                         instruction,
-                        reason: "requires non-empty contiguous source and destination selections",
+                        reason: "requires contiguous source and destination selections",
                     });
                 }
 
-                if source.ranges[0].len() != destination.ranges[0].len() {
+                if source.ranges.first().map(Range::len) != destination.ranges.first().map(Range::len) {
                     return Err(SynchronizationError::ClusterCopy {
                         instruction,
                         reason: "requires matching source and destination byte counts",
@@ -1883,8 +1906,7 @@ impl<'o> CtaState<'o> {
 
         // Keep both inputs reserved until completion. Only shared storage participates in the byte-range history.
         let shared = if let [left, _] = sources
-            && scales.is_none()
-            && metadata.is_none()
+            && (scales.is_none() || metadata.is_none())
             && left.value != *destination
             && self.tensor_roots.contains(&left.value)
         {
@@ -3679,7 +3701,7 @@ mod tests {
             synchronization.record(0, instruction(2), event),
             Err(SynchronizationError::ClusterCopy {
                 instruction: instruction(2),
-                reason: "requires non-empty contiguous source and destination selections",
+                reason: "requires contiguous source and destination selections",
             }),
         );
         let mismatch = SynchronizationEvent::DistributedCopy {
@@ -3694,6 +3716,14 @@ mod tests {
                 reason: "requires matching source and destination byte counts",
             }),
         );
+
+        // A thread can take part in an exchange without copying anything.
+        let empty = SynchronizationEvent::DistributedCopy {
+            source_block: 1,
+            source: (value(1), transform(0, 0)),
+            destination: (value(1), transform(0, 0)),
+        };
+        assert_eq!(synchronization.record(0, instruction(4), empty), Ok(()));
     }
 
     #[test]
@@ -5447,6 +5477,33 @@ mod tests {
                 );
             }
         }
+
+        // Only a block-scaled sparse product cannot read its left input from tensor memory.
+        for (scales, metadata, input, reason) in [
+            (None, Some(value(3)), value(4), "allocation is not published to the CTA"),
+            (Some([value(3); 2]), None, value(4), "allocation is not published to the CTA"),
+            (Some([value(3); 2]), Some(value(3)), value(2), "matrix inputs require shared transport storage"),
+        ] {
+            let mut synchronization = tensor_plan();
+            let allocate = SynchronizationEvent::AllocateTensorMemory { value: value(4) };
+            for thread in 0..32 {
+                synchronization.record(thread, instruction(2), allocate.clone()).unwrap();
+            }
+            let issue = SynchronizationEvent::IssueTensorMemory {
+                token: value(6),
+                destination: value(2),
+                left: (value(4), transform(0, 16)),
+                right: (value(1), transform(0, 16)),
+                accumulate: false,
+                scales,
+                metadata,
+            };
+            synchronization.record(0, instruction(4), issue).unwrap();
+            assert_eq!(
+                synchronization.simulate(),
+                Err(SynchronizationError::TensorMemory { value: input, instruction: instruction(4), reason }),
+            );
+        }
     }
 
     #[test]
@@ -5907,8 +5964,9 @@ mod tests {
             synchronization
                 .record(0, instruction(5), SynchronizationEvent::WaitTensorMemory { token: value(3) })
                 .unwrap();
+
+            // The commit completes in both CTAs, so each of them can load its rows after its own wait and barrier.
             collective(synchronization, 6, SynchronizationEvent::Barrier { site: 6 });
-            collective(synchronization, 7, SynchronizationEvent::ClusterBarrier { site: 7 });
             for thread in 0..128 {
                 synchronization
                     .record(
@@ -5944,6 +6002,49 @@ mod tests {
         for synchronization in &mut ctas {
             collective(synchronization, 9, SynchronizationEvent::Barrier { site: 9 });
             collective(synchronization, 10, SynchronizationEvent::ClusterBarrier { site: 10 });
+        }
+
+        // The single pair of barriers after the loads also covers a second product with the same destination. That
+        // product writes the rows of both CTAs, so it requires the cluster barrier.
+        let mut repeated = ctas.clone();
+        let issue = ctas[0].event(0, 3).unwrap().1.clone();
+        let SynchronizationEvent::IssueTensorMemoryCluster { destination, left, right, .. } = issue else {
+            unreachable!()
+        };
+        let issue = SynchronizationEvent::IssueTensorMemoryCluster {
+            token: value(4),
+            destination,
+            left,
+            right,
+            accumulate: true,
+            scales: None,
+            metadata: None,
+        };
+        repeated[0].record(0, instruction(20), issue).unwrap();
+        repeated[0]
+            .record(0, instruction(21), SynchronizationEvent::CommitTensorMemoryCluster { token: value(4) })
+            .unwrap();
+        for synchronization in &mut repeated {
+            synchronization
+                .record(0, instruction(22), SynchronizationEvent::WaitTensorMemory { token: value(4) })
+                .unwrap();
+            collective(synchronization, 23, SynchronizationEvent::Barrier { site: 23 });
+            collective(synchronization, 24, SynchronizationEvent::ClusterBarrier { site: 24 });
+            tensor_release(synchronization, 25);
+        }
+        assert_eq!(repeated[0].simulate_cluster(&repeated[1]).map(|_| ()), Ok(()));
+
+        let unordered = repeated.each_ref().map(|cta| replay_with(cta, |_, _, source, _| source != instruction(10)));
+        assert_eq!(
+            unordered[0].simulate_cluster(&unordered[1]),
+            Err(SynchronizationError::TensorMemory {
+                value: value(4),
+                instruction: instruction(20),
+                reason: "collective issue requires a preceding cluster publication barrier",
+            }),
+        );
+
+        for synchronization in &mut ctas {
             tensor_release(synchronization, 11);
         }
         let trace = ctas[0].simulate_cluster(&ctas[1]).unwrap();
@@ -6083,6 +6184,31 @@ mod tests {
             }),
         );
 
+        // Each CTA holds only its own rows of an accumulator or a left input, whose elements can have the type of
+        // scales.
+        let mut complete = ctas.each_ref().map(|cta| {
+            replay_with(cta, |_, _, _, event| {
+                if let SynchronizationEvent::LoadTensorMemory { transform, .. } = event {
+                    let axes = vec![ArraySliceAxis::new(0, 256, 1), ArraySliceAxis::new(0, 16, 1)];
+                    *transform = ArrayReferenceTransform::Slice { axes };
+                }
+                true
+            })
+        });
+        for data_type in [DataType::F32, DataType::F8E4M3FN] {
+            for cta in &mut complete {
+                cta.storage.insert(value(2), ArrayType::new_static(data_type, [256, 16]));
+            }
+            assert_eq!(
+                complete[0].simulate_cluster(&complete[1]),
+                Err(SynchronizationError::TensorMemory {
+                    value: value(2),
+                    instruction: instruction(8),
+                    reason: "load exceeds this CTA's allocated tensor memory rows",
+                }),
+            );
+        }
+
         // Check both ends of the partition. A load starting on the last local row can still cross the boundary.
         for (block, rows) in [(0, ArraySliceAxis::new(127, 2, 1)), (1, ArraySliceAxis::new(0, 1, 1))] {
             let mut wrong_rows = ctas.clone();
@@ -6114,15 +6240,19 @@ mod tests {
             }),
         );
 
-        let missing_wait = replay_with(&ctas[1], |_, _, source, _| source != instruction(5));
-        assert_eq!(
-            ctas[0].simulate_cluster(&missing_wait),
-            Err(SynchronizationError::TensorMemory {
-                value: value(2),
-                instruction: instruction(8),
-                reason: "matrix completion is not published to the CTA",
-            }),
-        );
+        // Neither the wait nor the local barrier of one CTA can replace those of the other.
+        for (block, missing) in [(0, 5), (0, 6), (1, 5), (1, 6)] {
+            let mut unpublished = ctas.clone();
+            unpublished[block] = replay_with(&ctas[block], |_, _, source, _| source != instruction(missing));
+            assert_eq!(
+                unpublished[0].simulate_cluster(&unpublished[1]),
+                Err(SynchronizationError::TensorMemory {
+                    value: value(2),
+                    instruction: instruction(8),
+                    reason: "matrix completion is not published to the CTA",
+                }),
+            );
+        }
     }
 
     #[test]
@@ -6195,6 +6325,19 @@ mod tests {
             trace.iter().filter(|(_, _, source)| *source == instruction(3)).copied().collect::<Vec<_>>(),
             vec![(0, 0, instruction(3))],
         );
+
+        // Each CTA can load all rows of the scales.
+        let loaded = ctas.each_ref().map(|cta| {
+            replay_with(cta, |result, thread, source, _| {
+                if source == instruction(7) {
+                    let event = SynchronizationEvent::LoadTensorMemory { value: value(2), transform: whole.clone() };
+                    result.record(thread, instruction(9), event).unwrap();
+                    result.record(thread, instruction(10), SynchronizationEvent::Barrier { site: 10 }).unwrap();
+                }
+                true
+            })
+        });
+        assert_eq!(loaded[0].simulate_cluster(&loaded[1]).map(|_| ()), Ok(()));
 
         // Both CTAs read their local scales, even though only one thread issues the copy.
         for block in 0..2 {

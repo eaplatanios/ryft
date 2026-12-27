@@ -38,9 +38,10 @@
 //!
 //! [Interpretation](ryft_kernels::KernelDefinition::interpret) checks reference accesses, completion
 //! and sparse metadata and evaluates matrix products with their native accumulator types. A two-block
-//! [tensor memory product](TmemOperation) has one logical output with 256 rows, split into two halves of 128 rows.
+//! [tensor memory product](TmemOperation) has one logical output with 128 or 256 rows, split evenly between the blocks.
 //! This gives a deterministic numerical reference. Physical bank placement, relative timing of blocks and
-//! instruction-specific rounding remain device properties.
+//! instruction-specific rounding remain device properties. Only the tensor memory products of `F32` inputs, of dense
+//! block-scaled inputs and of sparse packed `E2M1` inputs model that rounding, as measured on compute capability 10.0.
 //!
 //! For parallel reductions, `total.atomic_accumulate(value)` in the entry region adds to a whole global `F32` scalar.
 //! A tile view also accepts `tiles.atomic_accumulate(indices, values)` on `F32` and `U32` parameters, including runtime
@@ -60,11 +61,12 @@
 //! Blackwell or [`Mma::Wgmma`] for compatible dot and scaled dot operations on Hopper. Scaled dot on WGMMA requires
 //! `BF16` matrices and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
 //! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
-//! For example, [warp matrix multiplication](GpuOperation::WarpMma) starts from an explicit `F32` accumulator.
-//! Explicit [warpgroup products](GpuOperation::Wgmma) also accept mixed `F8E4M3FN` and `F8E5M2` inputs. They share two
-//! more accumulator types with explicit [tensor memory products](TmemOperation::Mma), `I32` for `I8` inputs and `F16`
-//! for `F16`, `F8E4M3FN` and `F8E5M2` inputs. Packed `NVFP4` inputs require their own extension, separate from portable
-//! scaled dot operations.
+//! For example, [warp matrix multiplication](GpuOperation::WarpMma) starts from an explicit `F32` accumulator. Explicit
+//! [warpgroup products](GpuOperation::Wgmma) also accept mixed `F8E4M3FN` and `F8E5M2` inputs. They share two more
+//! accumulator types with explicit [tensor memory products](TmemOperation::Mma), `I32` for `I8` inputs and `F16` for
+//! `F16`, `F8E4M3FN` and `F8E5M2` inputs. Only the tensor memory products accept `F32` inputs, which they multiply as
+//! `TF32`. A dense tensor memory product can have 64 instead of 128 rows per block, as [`TmemOperation::Allocate`]
+//! explains. Packed `NVFP4` inputs require their own extension, separate from portable scaled dot operations.
 //!
 //! With [`Mma::Tmem`], [`tmem_scaled_matmul`] takes two element tiles and two block scale tiles. The compiler reserves
 //! tensor memory for the accumulator and both sets of scales. Each product waits for its scale copies. A split product
@@ -224,19 +226,31 @@
 //! shared memory buffer.
 //!
 //! [`TmemOperation::Allocate`] selects the type of an explicit accumulator, `F32` for every floating-point product,
-//! `F16` for `F16` and unscaled FP8 inputs or `I32` for `I8` inputs. Each element fills a physical column in all cases.
-//! [`TmemOperation::Store`] writes a whole array into an accumulator or a left-hand side input created by
-//! [`TmemOperation::AllocateInput`]. Use [`TmemOperation::MmaFromTmem`] to multiply that input by an ordinary array.
-//! Each physical column holds two `F16` or `BF16` elements or four `I8`, `F8E4M3FN` or `F8E5M2` elements per row, with
-//! a minimum allocation of 32 columns. For an asynchronous write, [`TmemOperation::Copy`] packs each block's 128 rows
-//! in shared memory. Commit and wait for its token before using the destination. [`TmemOperation::LoadReduce`] returns
-//! an accumulator and one extremum per row from a single pass over its columns. The compiler uses a native load with
-//! reduction when the target supports it and otherwise reduces the loaded registers.
+//! `F16` for `F16` and unscaled FP8 inputs or `I32` for `I8` inputs. With 128 rows per block, each element fills a
+//! physical column for every type. With 64 rows, two output columns share one physical column. [`TmemOperation::Store`]
+//! writes a whole array into an accumulator or a left-hand side input created by [`TmemOperation::AllocateInput`]. Set
+//! `left_in_tmem` to multiply that input by an ordinary array with [`TmemOperation::Mma`],
+//! [`TmemOperation::MmaSparse`], [`TmemOperation::MmaBlockScaled`] or [`TmemOperation::MmaNvfp4`]. Each physical column
+//! holds one `F32` element, two `F16` or `BF16` elements, four `I8`, `F8E4M3FN` or `F8E5M2` elements or four packed
+//! `E2M1` pairs per row, with a minimum allocation of 32 columns. For an asynchronous write, [`TmemOperation::Copy`]
+//! packs each block's 128 rows in shared memory. Commit and wait for its token before using the destination.
+//! [`TmemOperation::Load`] returns an accumulator, a left-hand side input or block scales as an array of the same type.
+//! [`TmemOperation::LoadReduce`] returns an `F32` or `I32` accumulator or an `F32` left-hand side input together with
+//! one extremum per row from a single pass over its columns. The compiler uses a native load with reduction for `F32`
+//! when the target supports it and otherwise reduces the loaded registers.
+//!
+//! [`TmemOperation::MmaBlockScaled`] multiplies any pair of `F8E4M3FN` and `F8E5M2` matrices with one `F8E8M0FNU` scale
+//! per 32 elements. [`TmemOperation::MmaNvfp4`] multiplies packed `E2M1` matrices with signed `F8E4M3FN` scales per 16
+//! elements or `F8E8M0FNU` scales per 16 or 32 elements. [`GpuOperation::BlockScaledMatmul`] supports only `F8E4M3FN`
+//! elements with `F8E8M0FNU` scales and packed elements with signed `F8E4M3FN` scales.
 //!
 //! Physical allocation widths, including rounded scale storage, cannot increase within a block, even across releases.
-//! Allocations repeated by a loop or sequential grid must therefore have equal widths. For two-block scaled products,
-//! each block packs its own 128 rows of left scales and all right scales. Use separate allocations for the two scale
-//! arrays. The compiler checks the communication events recorded during lowering through [`synchronization`].
+//! Allocations repeated by a loop or sequential grid must therefore have equal widths. A block that runs several
+//! programs (e.g., on a dynamic grid) allocates its tensor memory only once if the kernel has only explicit
+//! accumulators and left-hand side inputs, all outside of loops and at most 512 columns wide together. Schedules that
+//! overlap products allocate it for each program. For two-block scaled products, each block packs the left scales of
+//! its own rows and all right scales. Use separate allocations for the two scale arrays. The compiler checks the
+//! communication events recorded during lowering through [`synchronization`].
 
 use std::convert::identity;
 use std::num::NonZeroUsize;
@@ -1430,7 +1444,8 @@ fn wgmma_issue_width(data_type: DataType) -> usize {
     }
 }
 
-/// Whether the matrix instructions can multiply matrices with these element types without block scales.
+/// Whether the matrix instructions can multiply matrices with these element types without block scales. Dense tensor
+/// memory products also accept two `F32` matrices.
 fn supports_product(left: DataType, right: DataType) -> bool {
     match left {
         DataType::I8 | DataType::F16 | DataType::BF16 => left == right,
@@ -1694,6 +1709,9 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::fmt::Debug;
 
+    #[cfg(feature = "xla")]
+    use std::path::PathBuf;
+
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
@@ -1708,9 +1726,57 @@ pub(crate) mod tests {
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
     use ryft_mlir::{Operation, OperationRef, WalkOrder, WalkResult};
 
+    #[cfg(feature = "xla")]
+    use ryft_core::{CompilationTracer, MeshAxis, MeshAxisType, StagedFunction};
+    #[cfg(feature = "xla")]
+    use ryft_kernels::KernelCallContext;
+    #[cfg(feature = "xla")]
+    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_plugin};
+    #[cfg(feature = "xla")]
+    use ryft_xla::{Array as XlaArray, CompilationOptions, KernelCompilerBinding, Session, Value as XlaValue};
+
     use crate::kernels::gpu::scheduling::{LoopWork, Schedule};
 
     use super::*;
+
+    /// Creates a session on the CUDA devices of this machine.
+    #[cfg(feature = "xla")]
+    pub(crate) fn gpu_session() -> Session {
+        let path = PathBuf::from(std::env::var_os("PJRT_PLUGIN_CUDA_13_LIB").unwrap());
+        let options = ClientOptions::GPU(GpuClientOptions {
+            allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+            ..Default::default()
+        });
+        Session::builder().plugin(load_plugin(&path).unwrap()).client_options(options).build().unwrap()
+    }
+
+    /// Compiles a kernel with one output, runs it on the first GPU of `session` and returns the bytes of the output.
+    #[cfg(feature = "xla")]
+    pub(crate) fn run_gpu_kernel(
+        session: &Session,
+        definition: &KernelDefinition<GpuOperation>,
+        binding: KernelCompilerBinding,
+        inputs: &[Array],
+    ) -> Vec<u8> {
+        let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let session = session.with_device_mesh(mesh.clone());
+        let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+            |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(inputs[0].context().call_kernel(definition, &inputs)?),
+            vec![],
+            definition.operation().input_types(),
+            CompilationOptions::new(mesh).with_kernel_compiler_binding(binding),
+        )
+        .unwrap();
+        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+
+        let arguments = inputs.iter().map(|input| {
+            let r#type = input.r#type().into_owned();
+            XlaValue::Array(XlaArray::from_host_buffer(&session, r#type, None, None, input.storage_bytes()).unwrap())
+        });
+        let outputs = compiled.executable().execute(&session, arguments.collect()).unwrap();
+        let [XlaValue::Array(output)] = outputs.as_slice() else { panic!("expected one array") };
+        output.copy_to_host_bytes().unwrap()
+    }
 
     /// Stages the extension through the same array helper boundary as ordinary kernel arithmetic.
     #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
