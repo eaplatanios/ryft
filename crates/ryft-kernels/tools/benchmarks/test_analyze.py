@@ -344,9 +344,11 @@ class BenchmarkTest(unittest.TestCase):
         self.collect(profile=True)
         report = analyze.replay(self.output)
         self.assertEqual(report["comparisons"], [])
-        row = report["trials"]["0-pages-0-A"][0]["metrics"]
-        self.assertEqual(row["launches"], 39 * 3)
-        self.assertGreater(row["kernel_ns"], 0)
+        direct, batched, _ = (trial["metrics"] for trial in report["trials"]["0-pages-0-A"])
+        self.assertEqual(direct["launches"], 39 * 3)
+        self.assertGreater(direct["kernel_ns"], 0)
+        self.assertEqual(direct["upload_to_kernel_ns"], 39 * 3)
+        self.assertEqual(batched["upload_to_kernel_ns"], 39 * 9)
         (self.output / "0-pages-0-A.sqlite").write_bytes(b"")
         with self.assertRaisesRegex(ValueError, "changed .*sqlite"):
             analyze.replay(self.output)

@@ -53,14 +53,14 @@ with 512 channels.
   example's windowed indices. The global layer uses one counted loop with absolute indices, avoiding the cost of
   unrolling a long sequence of windows. The compiler splits 512 output channels across blocks and repeats the score
   products.
-- `fused` uses the same Mosaic forward pass. Each backward program owns a tile of keys and values and visits every
-  query head that shares them before advancing to the next query tile. It scans from the first key to the largest
-  subtree end without a backward visit table. Both layers use 128-by-128 tiles and two pipeline stages. Two blocks
-  of 448 threads cooperate on 256 output channels. The global layer repeats the score products for the second set
-  of 256 channels. Within each set all three gradients reuse the probabilities. The backward pass computes one
-  reciprocal per query row and uses the hardware approximation for F32 exponentials. The query and key gradients
-  also share the score derivatives. Programs reduce partial query gradients in F32. The order can vary between
-  calls and the GPU can flush subnormals to zero.
+- `fused` uses the same Mosaic forward pass. Each backward program owns a tile of keys and values and visits every query
+  head that shares them before advancing to the next query tile. It scans from the first key to the largest subtree end
+  without a backward visit table. Both layers use 128-by-128 tiles and two pipeline stages. The backward pass requests
+  `ProductSchedule::SplitProducts`. Mosaic chooses the launch so the blocks cooperate on 256 output channels. The global
+  layer repeats the score products for the second set of 256 channels. Within each set all three gradients reuse the
+  probabilities. The backward pass computes one reciprocal per query row and uses the hardware approximation for F32
+  exponentials. The query and key gradients also share the score derivatives. Programs reduce partial query gradients
+  in F32. The order can vary between calls and the GPU can flush subnormals to zero.
 
 For a quick check, run the [example](../../../../ryft/examples/kernels/prompt_tree_attention/main.rs) with
 `--cuda --fused`. Add `--global` for 512 channels. Both check every output and gradient on a 256-token tree with

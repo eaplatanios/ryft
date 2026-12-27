@@ -15,8 +15,8 @@ use ryft::kernels::{
 };
 use ryft::mosaic::kernels::gpu::GpuOperation::Tmem;
 use ryft::mosaic::kernels::gpu::{
-    Compiler, GpuOperation, Mma, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, tmem_scaled_matmul,
-    with_tmem_accumulator,
+    Compiler, GpuOperation, Launch, Mma, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum,
+    tmem_scaled_matmul, with_tmem_accumulator,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{KernelCompilerBinding, KernelExtension as XlaKernelExtension};
@@ -263,7 +263,7 @@ fn sample<T: ArrayElement>(shape: [usize; 2], counts: &[i32], seed: usize, conve
 /// Keep the compilation, reload, upload and synchronization paths identical. Only the native program stages a kernel
 /// call. The control stages ordinary array operations for XLA to optimize.
 fn measure(runner: &DeviceRunner, reverse: bool) {
-    let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+    let target = runner.mosaic_target();
     let left = ArrayType::new_static(DataType::BF16, [ROWS, CONTRACTION]);
     let right = ArrayType::new_static(DataType::BF16, [CONTRACTION, COLUMNS]);
     let single = product::definition(&left, &right).unwrap();
@@ -274,7 +274,7 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     let shared = serial.with_buffering_depth(NonZeroUsize::new(2).unwrap());
     let specialized = shared.with_producer_warps(NonZeroUsize::new(3).unwrap());
 
-    let options = Options::default();
+    let options = Options::default().with_launch(Launch::new(128).unwrap());
     let report = Compiler.report(&pipeline.verify().unwrap(), &target, &options, &specialized);
     report.require_applied("producer_warps").unwrap();
     report.require_applied("buffering_depth").unwrap();
@@ -368,7 +368,8 @@ fn compile_product(
 
 /// Exercise both half-precision encodings under the same bounded storage and warp schedules.
 fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
-    let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+    let target = runner.mosaic_target();
+    let options = Options::default().with_launch(Launch::new(128).unwrap());
     let rows = 2 * ROWS;
     let columns = 3 * COLUMNS;
     let left = ArrayType::new_static(T::data_type(), [rows, CONTRACTION]);
@@ -380,7 +381,7 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
             .with_producer_warps(NonZeroUsize::new(warps).unwrap())
             .with_buffering_depth(NonZeroUsize::new(2).unwrap())
             .with_maximum_scratch_bytes(16 * 1024);
-        let (_, program) = compile_product(runner, "series", &definition, target.clone(), Options::default(), schedule);
+        let (_, program) = compile_product(runner, "series", &definition, target.clone(), options.clone(), schedule);
 
         for seed in [0, 1, 0] {
             let sample = sample([rows, columns], &[4, 3], seed, convert);
@@ -428,7 +429,7 @@ fn continued_product(sample: &Sample, transfer: Option<TmemOperation>) -> Kernel
         let allocation = TmemOperation::Allocate { rows: ROWS as u16, columns: COLUMNS as u16, data_type };
 
         let mut left = left.read()?;
-        let mut product = TmemOperation::Mma { accumulate: true, left_in_tmem: false };
+        let mut product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: false };
         if let Some(transfer) = transfer {
             let input = context.bind(Extension(Tmem(input)), vec![], &[])?.remove(0);
             let inputs = [left, input.clone()];
@@ -438,7 +439,7 @@ fn continued_product(sample: &Sample, transfer: Option<TmemOperation>) -> Kernel
                 context.bind(Extension(Tmem(transfer)), vec![], &inputs)?;
             }
             left = input;
-            product = TmemOperation::Mma { accumulate: true, left_in_tmem: true };
+            product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true };
         }
 
         let accumulator = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
@@ -510,7 +511,7 @@ fn loop_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
                 let [index, _, accumulator, left, first, second] = state.as_slice() else { unreachable!() };
                 let indices = [index.clone(), body.scalar::<i64>(0)?];
                 let first = body.tile_load(first, [COLUMNS, COLUMNS], &indices, None::<bf16>)?;
-                let product = TmemOperation::Mma { accumulate: true, left_in_tmem: true };
+                let product = TmemOperation::Mma { accumulate: true.into(), left_in_tmem: true };
                 issue_and_wait(product, &[left.clone(), first, accumulator.clone()])?;
 
                 let sum = body
@@ -696,13 +697,10 @@ fn xla_scaled_product(runner: &DeviceRunner, sample: &Sample) -> (Program, Progr
 }
 
 /// Give both implementations the same block size and shared memory budget.
-fn scaled_target(runner: &DeviceRunner) -> Target {
-    runner
-        .mosaic_target()
-        .with_threads_per_block(128)
-        .unwrap()
-        .with_maximum_shared_memory_bytes(227 * 1024)
-        .unwrap()
+fn scaled_configuration(runner: &DeviceRunner) -> (Target, Options) {
+    let target = runner.mosaic_target_with_opt_in_memory();
+    let options = Options::default().with_launch(Launch::new(128).unwrap());
+    (target, options)
 }
 
 /// Let Mosaic place the scales, input tiles and accumulator.
@@ -738,9 +736,9 @@ fn explicit_scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
 
         operands.push(accumulator);
         let product = if data_type == DataType::F8E4M3FN {
-            TmemOperation::MmaNvfp4 { accumulate: false, left_in_tmem: false }
+            TmemOperation::MmaNvfp4 { accumulate: false.into(), left_in_tmem: false }
         } else {
-            TmemOperation::MmaBlockScaled { accumulate: false, left_in_tmem: false }
+            TmemOperation::MmaBlockScaled { accumulate: false.into(), left_in_tmem: false }
         };
         issue_and_wait(product, &operands)?;
 
@@ -847,17 +845,17 @@ fn scaled_sample(
 
 /// Compare explicit tensor memory operations, automatic placement and XLA on the same prepacked products.
 fn measure_scaled_product<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner, format: &str) {
-    let target = scaled_target(runner);
+    let (target, options) = scaled_configuration(runner);
     let schedule = KernelSchedule::default();
-    let options = Options::default().with_mma(Mma::Tmem);
     let shape = [ROWS, 128, 128];
     let samples = [ScaledInputs::PositiveScales, ScaledInputs::Unit]
         .map(|inputs| scaled_sample(S::data_type(), shape, None, inputs));
     let explicit = explicit_scaled_product(&samples[0]);
     let (explicit, reloaded_explicit) =
-        compile_product(runner, "explicit", &explicit, target.clone(), Options::default(), schedule);
+        compile_product(runner, "explicit", &explicit, target.clone(), options.clone(), schedule);
 
     let native = native_scaled_product::<T, S>(&samples[0]);
+    let options = options.with_mma(Mma::Tmem);
     let report = Compiler.report(&native.verify().unwrap(), &target, &options, &schedule);
     report.require_applied("mma").unwrap();
     let (native, reloaded_native) = compile_product(runner, "native", &native, target, options, schedule);
@@ -897,20 +895,20 @@ fn measure_scaled_product<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunne
 /// The complete output occupies 512 tensor memory columns before reserving any scales. Check each half against the same
 /// columns of the reference using an independently allocated explicit product.
 fn check_scaled_split<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner) {
-    let target = scaled_target(runner);
+    let (target, options) = scaled_configuration(runner);
     let schedule = KernelSchedule::default();
     let sample = scaled_sample(S::data_type(), [ROWS, 64, 512], None, ScaledInputs::Mixed);
     let [left, right, left_scales, right_scales] = sample.inputs() else { unreachable!() };
     let definition = native_scaled_product::<T, S>(&sample);
-    let options = Options::default().with_mma(Mma::Tmem);
-    let report = Compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
+    let native = options.clone().with_mma(Mma::Tmem);
+    let report = Compiler.report(&definition.verify().unwrap(), &target, &native, &schedule);
     let packed = T::data_type() == DataType::U8;
     let kind = if packed { "mxf4nvf4" } else { "mxf8f6f4" };
     let split =
         KernelSetting::Applied(format!("tcgen05.mma.kind::{kind}, left in shared memory, 2 × 256 output channels"));
     assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
 
-    let (original, restored) = compile_product(runner, "split", &definition, target.clone(), options, schedule);
+    let (original, restored) = compile_product(runner, "split", &definition, target.clone(), native, schedule);
     for program in [original, restored] {
         check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
     }
@@ -923,7 +921,7 @@ fn check_scaled_split<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner) {
         Sample::new(vec![left.clone(), right, left_scales.clone(), scales], vec![output])
     });
     let definition = explicit_scaled_product(&halves[0]);
-    let (original, restored) = compile_product(runner, "half", &definition, target, Options::default(), schedule);
+    let (original, restored) = compile_product(runner, "half", &definition, target, options, schedule);
     for program in [original, restored] {
         for half in &halves {
             check_product(&program, &program.upload_inputs(half.inputs()), half);
@@ -933,8 +931,8 @@ fn check_scaled_split<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner) {
 
 /// Reuse the same programs at zero, one, the full bound and a limit above it.
 fn measure_scaled_loop<T: ArrayElement, S: ArrayElement>(runner: &DeviceRunner, format: &str) {
-    let target = scaled_target(runner);
-    let options = Options::default().with_mma(Mma::Tmem);
+    let (target, options) = scaled_configuration(runner);
+    let options = options.with_mma(Mma::Tmem);
     let shape = [ROWS, 128, COLUMNS];
     let samples = [7, 1].map(|limit| scaled_sample(S::data_type(), shape, Some(limit), ScaledInputs::Mixed));
     let checks = [0, 8].map(|limit| scaled_sample(S::data_type(), shape, Some(limit), ScaledInputs::Mixed));
@@ -1019,7 +1017,7 @@ fn test_dynamic_shared_memory_on_cuda() {
 fn test_tensor_memory_accumulation_type_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+        let target = runner.mosaic_target();
 
         // Sums can cross either limit of `I32`. All partial sums of the floating-point products are exact in `F16`.
         let mut cases = vec![
@@ -1040,7 +1038,7 @@ fn test_tensor_memory_accumulation_type_on_cuda() {
         for (sample, transfer) in cases {
             let definition = continued_product(&sample, transfer);
             assert_eq!(definition.interpret(sample.inputs().to_vec(), 1).unwrap(), sample.expected());
-            let options = Options::default();
+            let options = Options::default().with_launch(Launch::new(128).unwrap());
             let (_, program) =
                 compile_product(runner, "continued", &definition, target.clone(), options, KernelSchedule::default());
             check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
@@ -1055,19 +1053,15 @@ fn test_tensor_memory_accumulation_type_on_cuda() {
 fn test_tensor_memory_loop_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner
-            .mosaic_target()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(64 * 1024)
-            .unwrap();
+        let target = runner.mosaic_target().with_maximum_shared_memory_bytes(64 * 1024).unwrap();
+        let options = Options::default().with_launch(Launch::new(128).unwrap());
         let samples = [-1, 0, 1, 3, 7, 8].map(loop_sample);
         let definition = loop_product(&samples[0]);
         let kernel = definition.verify().unwrap();
         for stages in [1, 3] {
             let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
             if stages > 1 {
-                let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
+                let report = Compiler.report(&kernel, &target, &options, &schedule);
                 report.require_applied("pipeline_stages").unwrap();
                 let copies = report
                     .settings()
@@ -1077,8 +1071,7 @@ fn test_tensor_memory_loop_on_cuda() {
                 assert_eq!(copies, 2, "{report:?}");
             }
 
-            let (_, program) =
-                compile_product(runner, "loop", &definition, target.clone(), Options::default(), schedule);
+            let (_, program) = compile_product(runner, "loop", &definition, target.clone(), options.clone(), schedule);
             for sample in &samples {
                 check_product(&program, &program.upload_inputs(sample.inputs()), sample);
             }
@@ -1093,7 +1086,7 @@ fn test_tensor_memory_loop_on_cuda() {
 fn test_tensor_memory_attention_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner.mosaic_target().with_maximum_shared_memory_bytes(227 * 1024).unwrap();
+        let target = runner.mosaic_target_with_opt_in_memory();
         let options = Options::default().with_mma(Mma::Tmem);
 
         // Start with the value gradient Pᵀ × dO. Keep Pᵀ fixed while the output gradient changes on each iteration.
@@ -1110,7 +1103,7 @@ fn test_tensor_memory_attention_on_cuda() {
 
             let mut programs = Vec::new();
             for &(threads, stages) in variants {
-                let target = target.clone().with_threads_per_block(threads).unwrap();
+                let options = options.clone().with_launch(Launch::new(threads).unwrap());
                 let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
                 let report = Compiler.report(&kernel, &target, &options, &schedule);
                 report.require_applied("mma").unwrap();
@@ -1126,7 +1119,7 @@ fn test_tensor_memory_attention_on_cuda() {
                     assert!(report.settings().values().any(|setting| setting == &split), "{report:?}");
                 }
 
-                let (_, program) = compile_product(runner, name, &definition, target, options.clone(), schedule);
+                let (_, program) = compile_product(runner, name, &definition, target.clone(), options, schedule);
                 for limit in [0, 3, 8, 0] {
                     let sample = attention_sample(shape, Some(limit));
                     check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
@@ -1145,7 +1138,7 @@ fn test_tensor_memory_attention_on_cuda() {
         let sample = attention_sample([64, 512], None);
         let [left, right] = sample.inputs() else { unreachable!() };
         let definition = split_product::definition(&left.r#type(), &right.r#type()).unwrap();
-        let target = target.with_threads_per_block(192).unwrap();
+        let options = options.with_launch(Launch::new(192).unwrap());
         let schedule = KernelSchedule::default();
         let report = Compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
         let split = KernelSetting::Applied("tcgen05, left in tensor memory, 2 × 256 output channels".into());
@@ -1163,13 +1156,8 @@ fn test_tensor_memory_attention_on_cuda() {
 fn test_tensor_memory_projection_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner
-            .mosaic_target()
-            .with_threads_per_block(192)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
-        let options = Options::default().with_mma(Mma::Tmem);
+        let target = runner.mosaic_target_with_opt_in_memory();
+        let options = Options::default().with_launch(Launch::new(192).unwrap()).with_mma(Mma::Tmem);
         let left = ArrayType::new_static(DataType::BF16, [ROWS, COLUMNS]);
         let limit = ArrayType::scalar(DataType::U32);
 
@@ -1207,14 +1195,16 @@ fn test_tensor_memory_projection_on_cuda() {
 fn test_tensor_memory_block_scaled_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner.mosaic_target().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let target = runner.mosaic_target();
+        let launch = Launch::new(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        let options = Options::default().with_launch(launch);
         let schedule = KernelSchedule::default();
         for (name, scale_type, contraction) in [("MXFP8", DataType::F8E8M0FNU, 64), ("NVFP4", DataType::F8E4M3FN, 128)]
         {
             let samples = [ScaledInputs::Unit, ScaledInputs::Mixed]
                 .map(|inputs| scaled_sample(scale_type, [2 * ROWS, contraction, COLUMNS], None, inputs));
             let definition = explicit_scaled_product(&samples[0]);
-            let (_, program) = compile_product(runner, name, &definition, target.clone(), Options::default(), schedule);
+            let (_, program) = compile_product(runner, name, &definition, target.clone(), options.clone(), schedule);
 
             for sample in samples {
                 check_product(&program, &program.upload_inputs(sample.inputs()), &sample);

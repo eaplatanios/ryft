@@ -6,7 +6,8 @@ use serde_json::json;
 use ryft::kernels::{KernelCallContext, KernelSchedule};
 use ryft::models::{ExpertProjector, MosaicNvfp4ExpertKernel, Nvfp4ExpertProjector};
 use ryft::mosaic::kernels::gpu::{
-    Compiler, GpuOperation, Mma, Options, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize, tmem_scaled_matmul,
+    Compiler, GpuOperation, Launch, Mma, Options, mxfp8_dequantize, mxfp8_quantize, nvfp4_dequantize,
+    tmem_scaled_matmul,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::{ArrayCompilationTracer, KernelCompilerBinding, Session};
@@ -99,16 +100,11 @@ impl Pass {
     }
 
     fn compile(self, runner: &DeviceRunner, name: &str, inputs: &[Array]) -> (Program, Program) {
-        let target = runner
-            .mosaic_target()
-            .with_threads_per_block(THREADS)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(227 * 1024)
-            .unwrap();
+        let target = runner.mosaic_target_with_opt_in_memory();
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
             Compiler,
             target,
-            Options::default().with_mma(Mma::Tmem),
+            Options::default().with_launch(Launch::new(THREADS).unwrap()).with_mma(Mma::Tmem),
             KernelSchedule::default(),
             MosaicGpuCustomCallAdapter,
             ROWS,
