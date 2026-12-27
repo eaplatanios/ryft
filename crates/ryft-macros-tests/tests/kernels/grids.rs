@@ -5,7 +5,7 @@ use ryft_macros::kernel;
 
 use core_alias::{
     Add, Array, ArrayIrValue, ArrayType, Context, DataType, DimensionBounds, DimensionError, DimensionValue,
-    DimensionVariable, MAX_DIMENSION_EXTENT, ProgramError, ReferenceRead, ReferenceWrite, Typed,
+    DimensionVariable, MAX_DIMENSION_EXTENT, ProgramError, ReferenceRead, ReferenceWrite, TypeError, Typed,
 };
 use kernels_alias::{
     BlockMappingError, BoundaryPolicy, Grid, GridAxis, GridError, KernelCallOperation, KernelDefinition, KernelError,
@@ -202,6 +202,82 @@ fn test_kernel_grouped_grid_composition() {
     let definition = fill::definition().unwrap();
     assert_eq!(definition.operation().grid().static_extents(), Some(vec![2, 2, 1, 2, 3, 2]));
     assert_eq!(definition.interpret(vec![], 48), Ok(vec![Array::matrix(6, 8, (0i32..48).collect()).unwrap()]));
+}
+
+#[test]
+fn test_kernel_prefetched_grid() {
+    /// Updates a prefix. The length is the third argument but the second prefetched scalar.
+    #[kernel(crate = "kernels_alias", grid(i = prefetch(count, state.shape()[0])))]
+    fn shift(
+        #[prefetch(data_type = I32)] offset: &Array,
+        #[inout(data_type = I32, rank = 1, block = [1], index = [i])] state: &mut Array,
+        #[prefetch(data_type = U32)] count: &Array,
+    ) {
+        state.store(state.load() + offset);
+    }
+
+    let state = Array::vector(vec![1i32, 2, 3]).unwrap();
+    let offset = Array::scalar(10i32).unwrap();
+    let scalar = ArrayType::scalar(DataType::U32);
+    let generated = shift::definition(&offset.r#type(), &state.r#type(), &scalar).unwrap();
+    let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
+    let count = DimensionVariable::new("count", bounds);
+    let grid = Grid::new(vec![GridAxis::parallel(count).with_name("i").unwrap().with_prefetch(1)]).unwrap();
+    let window = ParameterWindow::BlockIndices {
+        block_shape: vec![1],
+        boundary: BoundaryPolicy::InBounds,
+        indices: vec![MappingExpression::GridCoordinate(0)],
+    };
+    let operation = KernelCallOperation::from_windows(
+        grid,
+        vec![(state.r#type().into_owned(), KernelParameterAccess::ReadWrite, window)],
+        vec![offset.r#type().into_owned(), scalar],
+    )
+    .unwrap();
+    let explicit: KernelDefinition = KernelDefinition::trace_with_prefetch(operation, |(references, _, values)| {
+        references[0].write(&references[0].read()?.add(&values[0])?)
+    })
+    .unwrap();
+    assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+
+    for (length, values) in [(0u32, [1i32, 2, 3]), (2, [11, 12, 3]), (3, [11, 12, 13])] {
+        let count = Array::scalar(length).unwrap();
+        let expected = Array::vector(values.to_vec()).unwrap();
+        assert_eq!(shift(&offset, &state, &count), Ok(expected.clone()));
+        assert_eq!(explicit.interpret(vec![state.clone(), offset.clone(), count], 3), Ok(vec![expected]));
+    }
+    assert_eq!(
+        generated.specialize_prefetch(&[offset, Array::scalar(4u32).unwrap()]).unwrap_err(),
+        KernelError::Grid(GridError::Dimension(DimensionError::BindingOutOfBounds {
+            variable: "count".to_owned(),
+            value: 4,
+            bounds,
+        })),
+    );
+}
+
+#[test]
+fn test_kernel_prefetched_grid_bounds() {
+    /// Repeats the update at most `LIMIT` times.
+    #[kernel(crate = "kernels_alias", grid(i = sequential(prefetch(count, LIMIT))))]
+    fn repeat<const LIMIT: usize>(
+        #[inout(data_type = I32, rank = 0)] state: &mut Array,
+        #[prefetch(data_type = I32)] count: &Array,
+    ) {
+        state.store(state.load() + 1);
+    }
+
+    let state = Array::scalar(3i32).unwrap();
+    assert_eq!(repeat::<0, _>(&state, &Array::scalar(0i32).unwrap()), Ok(state.clone()));
+    assert_eq!(repeat::<2, _>(&state, &Array::scalar(2i32).unwrap()), Ok(Array::scalar(5i32).unwrap()));
+    let scalar = ArrayType::scalar(DataType::I32);
+    assert_eq!(
+        repeat::definition::<{ usize::MAX }>(&scalar, &scalar).unwrap_err(),
+        KernelError::Type(TypeError::invalid(format!(
+            "kernel shape metadata arithmetic `{} + 1` overflows",
+            usize::MAX
+        ))),
+    );
 }
 
 /// Increments each selected cell once per sequential step. The row and step axes have the same extent but independent

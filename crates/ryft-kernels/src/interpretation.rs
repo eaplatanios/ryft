@@ -1381,7 +1381,8 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
 
     /// Resolves the views used for tracing, initialization and outstanding reservations. A failed binding still traces
     /// the selections resolved before the error. Interpretation receives the original inputs so that the operation
-    /// applies its transforms or slice exactly once.
+    /// applies its transforms or slice exactly once. A slice is rejected unless its access is untransformed, synchronous
+    /// or asynchronous, and selects from a whole local physical allocation.
     fn select_references(
         &self,
         operation: &KernelOperation<Extension>,

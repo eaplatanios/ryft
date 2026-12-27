@@ -4,6 +4,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::ext::IdentExt;
+use syn::visit_mut::VisitMut;
 
 use crate::helpers::idents::{IdentHelpers, same_name};
 
@@ -12,10 +13,10 @@ use super::{ELEMENT_TYPES, EXTENSION_ARGUMENT, KernelParser, Parameter, identifi
 /// A caller's explicit choice to infer the generated arguments of one inline helper.
 pub(super) struct InlineHelper {
     /// Complete path to the function, rebased with the body when generating a definition module.
-    pub(super) path: syn::Path,
+    path: syn::Path,
 
     /// A helper with a fixed operation family has only the context left to infer.
-    pub(super) extension: bool,
+    extension: bool,
 }
 
 impl InlineHelper {
@@ -47,6 +48,16 @@ impl InlineHelper {
         })?;
 
         Ok(helpers)
+    }
+
+    /// Whether the helper fixes its operation family, leaving only the context for Rust to infer.
+    pub(super) fn has_fixed_extension(&self) -> bool {
+        self.extension
+    }
+
+    /// Applies the same path adjustments as the calls in the generated definition module.
+    pub(super) fn rebase_path(&mut self, paths: &mut impl VisitMut) {
+        paths.visit_path_mut(&mut self.path);
     }
 
     /// Compares complete paths, ignoring raw identifier escapes and the generic arguments of the final segment.
@@ -227,7 +238,7 @@ mod tests {
         assert!(parser.errors.is_empty());
         let paths = parser.inline_helpers.iter().map(|helper| helper.path.to_compact_string()).collect::<Vec<_>>();
         assert_eq!(paths, ["scale", "math::shift", "self::first", "second"]);
-        let fixed = parser.inline_helpers.iter().map(|helper| helper.extension).collect::<Vec<_>>();
+        let fixed = parser.inline_helpers.iter().map(InlineHelper::has_fixed_extension).collect::<Vec<_>>();
         assert_eq!(fixed, [false, false, true, true]);
 
         let repeated = KernelParser::new(quote!(inline_helpers(scale, extension(r#scale))));

@@ -10,13 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
+- Direct `peer` inputs and outputs now accept `ranks = N` to read from the previous rank and write to the next rank in a
+  ring of two to eight devices.
 - Peer kernels now accept `extension = Family` to run the same typed operations on each device.
+- Kernel grids can take an extent from a prefetched scalar with `grid(i = prefetch(count, maximum))`. The maximum is
+  inclusive.
 - Rust helpers in `#[kernel]` can take qualified constants by value alongside staged inputs.
 - Added `left.scaled_dot(right, left_scales, right_scales)` in `#[kernel]` with the same optional accumulation type,
   `contracting`, and `batch` arguments as `dot`.
 - Added support for `tiles.load([indices])` without `pad` in `#[kernel]` when every index selects a complete tile.
-- Kernel dimensions now support arithmetic with constants, const parameters, array extents and unrolled indices, as in
-  `group * N + window`. Tracing reports negative or overflowing static expressions.
+- Kernel dimensions now support arithmetic and comparisons with constants, const parameters, array extents and unrolled
+  indices, as in `group * N + window`. Tracing reports negative or overflowing static expressions.
+- A `Dimension` declaration now applies inside branch results and arithmetic on helper results. The `dynamic_index`
+  method also accepts dimensions.
 - Specialized branches and unrolled iterations can now update dimensions in the enclosing scope.
 - Rust helpers and inline kernels now accept and return dimensions. Use `let tile: Dimension = value;` to declare the
   result of a helper or a static expression as a dimension.
@@ -32,6 +38,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Static tile indices such as `tiles.load([0, N])` now stage constant dimensions instead of scalar arrays, so compilers
   can prove that they select complete tiles. This changes the semantic keys of kernels with literal tile indices.
+
+### Fixed
+
+- Assignments in `#[kernel]` now preserve an explicit `Dimension` declaration, including when assigning a tuple.
 
 ## [0.0.4] - 2026-12-21
 

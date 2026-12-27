@@ -17,11 +17,10 @@ error: use a single `#[unroll]` or `#[unroll(...)]` on a `for` loop
    |     ^^^^^^^^^
 
 error: `#[specialize]` requires a named local initialized by an `if` expression
-  --> tests/kernels/error_specialization.rs:30:5
+  --> tests/kernels/error_specialization.rs:31:13
    |
-30 | /     #[specialize]
-31 | |     let x = 1;
-   | |______________^
+31 |     let x = 1;
+   |             ^
 
 error: kernel `if` expressions require an `else` branch
   --> tests/kernels/error_specialization.rs:38:13
@@ -68,7 +67,7 @@ error: kernel loops require an unlabeled half-open range
 85 | |     }
    | |_____^
 
-error: unrolled kernel indices are only staged in dimension arithmetic and tile indices, so use `scalar::<T>(index)` in array arithmetic
+error: use `scalar::<T>(index)` to materialize an unrolled kernel index as an array
   --> tests/kernels/error_specialization.rs:92:22
    |
 92 |         output.store(i);

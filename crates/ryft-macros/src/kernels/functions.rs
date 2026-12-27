@@ -20,8 +20,8 @@ pub(super) enum CallResults {
     /// Use one array or dimension as a staged expression.
     Single,
 
-    /// Destructure a flat tuple of arrays and dimensions, including any discarded members.
-    Tuple(usize),
+    /// Check every tuple member, including discarded ones. Each flag marks a target declared as a dimension.
+    Tuple(Vec<bool>),
 }
 
 impl KernelCodeGenerator {
@@ -47,7 +47,7 @@ impl KernelCodeGenerator {
             bindings.push(Binding::local(name.clone(), pattern.mutability.is_some()));
         }
 
-        let result = self.generate_tuple(tuple.span(), tuple.elems.len(), value, scope)?;
+        let result = self.generate_tuple(tuple.span(), vec![false; tuple.elems.len()], value, scope)?;
         scope.bindings.extend(bindings);
 
         Ok(quote!(let #tuple = #result;))
@@ -61,7 +61,8 @@ impl KernelCodeGenerator {
         scope: &mut Scope,
     ) -> syn::Result<TokenStream> {
         let mut indices = Vec::new();
-        for target in &tuple.elems {
+        let mut dimensions = vec![false; tuple.elems.len()];
+        for (position, target) in tuple.elems.iter().enumerate() {
             if matches!(unparen(target), syn::Expr::Infer(_)) {
                 continue;
             }
@@ -71,13 +72,17 @@ impl KernelCodeGenerator {
                 return Err(syn::Error::new_spanned(target, "duplicate kernel tuple assignment target"));
             }
 
+            dimensions[position] = scope.bindings[index].declared_dimension;
             indices.push(index);
         }
 
-        let result = self.generate_tuple(tuple.span(), tuple.elems.len(), value, scope)?;
+        let result = self.generate_tuple(tuple.span(), dimensions, value, scope)?;
         for index in indices {
-            scope.bindings[index].assigned = true;
-            scope.bindings[index].kind = ValueKind::ArrayOrDimension;
+            let binding = &mut scope.bindings[index];
+            binding.assigned = true;
+            if !binding.declared_dimension {
+                binding.kind = ValueKind::ArrayOrDimension;
+            }
         }
 
         Ok(quote!(#tuple = #result;))
@@ -87,11 +92,11 @@ impl KernelCodeGenerator {
     fn generate_tuple(
         &self,
         target: Span,
-        results: usize,
+        dimensions: Vec<bool>,
         value: &syn::Expr,
         scope: &Scope,
     ) -> syn::Result<TokenStream> {
-        if results < 2 {
+        if dimensions.len() < 2 {
             return Err(syn::Error::new(target, "kernel tuples require at least two results"));
         }
 
@@ -99,7 +104,7 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(value, "kernel tuple results require a function call"));
         };
 
-        let result = self.generate_call(call, scope, CallResults::Tuple(results))?;
+        let result = self.generate_call(call, scope, CallResults::Tuple(dimensions))?;
         Ok(self.generate_scoped_value(value.span(), result.tokens, scope))
     }
 
@@ -112,7 +117,7 @@ impl KernelCodeGenerator {
         let syn::PathArguments::AngleBracketed(arguments) = &mut last.arguments else { return None };
         let span = arguments.args.last()?.span();
         arguments.args.push(syn::parse_quote_spanned!(span=> _));
-        if !helper.extension {
+        if !helper.has_fixed_extension() {
             arguments.args.push(syn::parse_quote_spanned!(span=> _));
         }
         Some(path)
@@ -246,12 +251,20 @@ impl KernelCodeGenerator {
             CallResults::Single => {
                 (quote!(#result), quote!(#kernels::__private::kernel_output(&__kernel_context, #result)?))
             }
-            CallResults::Tuple(count) => {
-                let names = (0..count)
+            CallResults::Tuple(dimensions) => {
+                let names = (0..dimensions.len())
                     .map(|index| format_ident!("__kernel_output_{index}", span = call.span()))
                     .collect::<Vec<_>>();
                 let unpack = quote_spanned!(call.span()=> (#(#names),*));
-                (unpack, quote!((#(#kernels::__private::kernel_output(&__kernel_context, #names)?),*)))
+                let values = names.iter().zip(dimensions).map(|(name, dimension)| {
+                    let value = quote!(#kernels::__private::kernel_output(&__kernel_context, #name)?);
+                    if dimension {
+                        quote!(#kernels::__private::kernel_dimension_input(&__kernel_context, #value)?.into_value())
+                    } else {
+                        value
+                    }
+                });
+                (unpack, quote!((#(#values),*)))
             }
         };
 

@@ -208,4 +208,11 @@ fn nested_policy(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
 #[kernel(crate = "ryft_kernels", grid(task = cyclic(2, 3, task)))]
 fn dynamic_chunk(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
 
+#[kernel(crate = "ryft_kernels", grid(i = prefetch(count, 4)))]
+fn ordinary_input(
+    #[input(data_type = U32, rank = 0)] count: &Array,
+    #[inout(data_type = I32, rank = 1)] state: &mut Array,
+) {
+}
+
 fn main() {}

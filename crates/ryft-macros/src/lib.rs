@@ -341,9 +341,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// kernel. The binder checks types only. The caller must select the matching executable and validate any additional
 /// runtime requirements before submitting work.
 ///
-/// To supply differentiation or batching rules for XLA tracers, wrap the ordinary kernel function in `ryft::composite`.
-/// An ordinary call has no implicit derivative. A symbolic grid or an explicit operation family generates only the
-/// definition module.
+/// With XLA tracers, forward mode uses `VerifiedKernel::jvp` for eligible calls. The kernel needs separate inputs
+/// and outputs, supported portable operations and only local array effects. Specialize scalar prefetch values first.
+/// Wrap the ordinary function in `ryft::composite` to supply a derivative or batching rule. Reverse mode requires an
+/// explicit rule. A symbolic grid or an explicit operation family generates only the definition module.
 ///
 /// # Scheduling a Verified Kernel
 ///
@@ -454,10 +455,16 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// All arguments of the attribute are optional.
 ///
-///   - `grid(name = extent, ...)` declares the grid axes in order. An extent is shape metadata or a symbolic binding.
-///     An axis is parallel by default, also written `parallel(extent)`. Use `sequential(extent)` for programs that run
-///     in order and may carry state between steps. Each axis name binds the current coordinate in the body. Without a
-///     grid or an output tile, the kernel runs a single program.
+///   - `grid(name = extent, ...)` declares the grid axes in order. An extent can use [shape metadata](#shape-metadata),
+///     a prefetched scalar or a [symbolic binding](#symbolic-grids). An axis is parallel by default, also written
+///     `parallel(extent)`. Use `sequential(extent)` for programs that run in order and may carry state between steps.
+///     Each axis name binds the current coordinate in the body. Without a grid or an output tile, the kernel runs a
+///     single program.
+///   - `grid(row = prefetch(count, input.shape()[0]))` takes its extent from a `#[prefetch]` parameter named `count`.
+///     The second argument is a static, inclusive maximum. In this example, a count of zero runs no programs and a
+///     count equal to the number of rows visits every row. The interpreter binds the count on each call. To verify
+///     a specific launch, call `definition.specialize_prefetch` with all prefetched scalars in declaration order.
+///     Use an `inout` parameter to retain the rows beyond the chosen count.
 ///   - `grid(row = grouped(rows, size), column = columns)` splits a parallel axis into groups of adjacent rows. Both
 ///     arguments are [static sizes](#shape-metadata). The group size must be positive and divide the extent exactly.
 ///     An extent of zero gives an empty grid. A size of one leaves the grid unchanged. For example,
@@ -486,15 +493,15 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// `F32`) or an element type parameter, `R` is an integer literal, and `S` is shape metadata.
 ///
 ///   - `#[input(data_type = D, rank = R, ...)]` on `&Array` declares a read-only argument.
-///   - `#[input(peer = local, ...)]` on `&Array` reads the array that the other device of a pair supplies for an
-///     earlier `input` named `local`. The peer inherits its full type from `local` and selects its own window. Add
-///     `chunk_elements = N` to request a local copy in chunks of `N` consecutive elements. Several peer inputs can
-///     request staging with different chunk sizes. Each program checks once whether every chunk of all its staged
-///     windows is ready. If any chunk is missing, the program reads all those windows directly from the peer. Use a
-///     non-empty parallel grid and aligned, in-bounds windows. Each window extent must divide the corresponding extent
-///     of the source array. Each contiguous run in row-major order must contain whole chunks. For example, a `[2, 4]`
-///     window of a `[4, 8]` matrix has two runs of four elements, so it can use `chunk_elements = 4`. A chunk of eight
-///     elements would extend outside the window. Both `N` and the number of chunks per window must be powers of two.
+///   - `#[input(peer = local, ...)]` on `&Array` reads the previous rank's array for an earlier `input` named `local`.
+///     The peer inherits its full type from `local` and selects its own window. A pair can use `chunk_elements = N` to
+///     request a local copy in chunks of `N` consecutive elements. Several peer inputs can request staging with
+///     different chunk sizes. Each program checks once whether every chunk of all its staged windows is ready. If any
+///     chunk is missing, the program reads all those windows directly from the peer. Use a non-empty parallel grid and
+///     aligned, in-bounds windows. Each window extent must divide the corresponding extent of the source array. Each
+///     contiguous run in row-major order must contain whole chunks. For example, a `[2, 4]` window of a `[4, 8]` matrix
+///     has two runs of four elements, so it can use `chunk_elements = 4`. A chunk of eight elements would extend
+///     outside the window. Both `N` and the number of chunks per window must be powers of two.
 ///   - `#[input(gather = local, ...)]` on `&Array` reads the arrays supplied for an earlier `input` named `local`,
 ///     concatenated along the first axis in rank order. The default is two devices. Use `ranks = N` to select two to
 ///     eight devices. The [static size](#shape-metadata) `N` can depend on the shapes of the other inputs. For example,
@@ -513,8 +520,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     loads without masks or element pointers.
 ///   - `#[output(data_type = D, shape = S, ...)]` on `&mut Array` declares a write-only result. The kernel must
 ///     initialize every element. It can accumulate into a window after initializing it, as in `matmul` above.
-///   - `#[output(peer, data_type = D, shape = S, ...)]` on `&mut Array` writes a complete result for the other device.
-///     Only stores are allowed. Neither device can read this result until both finish the call.
+///   - `#[output(peer, data_type = D, shape = S, ...)]` on `&mut Array` writes a complete result for the next rank.
+///     Only stores are allowed. All devices must finish the call before reading the result.
 ///   - `#[output(multicast, ranks = N, data_type = D, shape = S, ...)]` on `&mut Array` writes one shard of a result
 ///     for all devices. Each device must initialize its entire shard using only stores. The shape `S` describes that
 ///     device's non-empty `I32` or `U32` array of positive rank. After all devices complete successfully, each receives
@@ -528,9 +535,12 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     after the other inputs.
 ///
 /// With any peer binding, pass only the local input types to `name::definition` to construct a `PeerKernel`. All
-/// devices must supply their local inputs before execution begins. A kernel can gather at most one input. A gather
-/// excludes staging any other input. With `extension = Family`, the definition is a `PeerKernel<Family>` and each
-/// device uses that operation family. Peer kernels require a concrete grid and exclude `batch`, `inout` and `prefetch`.
+/// devices must supply their local inputs before execution begins. Declare `ranks = N` on at most one peer input or
+/// output. The [static size](#shape-metadata) `N` can range from two to eight and defaults to two. Direct `peer`
+/// bindings form a ring in rank order. With `ranks = 4`, rank zero reads from rank three and writes to rank one. A
+/// kernel can gather at most one input. A gather excludes staging any other input. With `extension = Family`, the
+/// definition is a `PeerKernel<Family>` and each device uses that operation family. Peer kernels require a concrete
+/// grid and exclude `batch`, `inout` and `prefetch`.
 ///
 /// The `input`, `output`, and `inout` annotations may also declare the window of their parameter that each program
 /// accesses. The default window covers the whole array.
@@ -648,7 +658,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `left.dot(right)`                                   | contract axis 1 of `left` with axis 0 of `right`      |
 ///   | `left.dot::<T>(right)`                              | same contraction with result and accumulator type `T` |
 ///   | `left.dot(right, contracting = (a, b))`             | contract the specified pairs of axes                  |
-///   | `left.scaled_dot(right, left_scales, right_scales)` | block-scaled matrix product with `F32` accumulation   |
+///   | `left.scaled_dot(right, left_scales, right_scales)` | scale in `BF16`, accumulate in `F32` by default       |
 ///   | `value.reshape(shape)`                              | reshape preserving the element count                  |
 ///   | `value.transpose(permutation)`                      | reorder axes according to a static permutation        |
 ///   | `value.broadcast(shape, axes)`                      | map input axes to the listed output axes              |
@@ -698,14 +708,22 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// array and then converts its element type. The target `usize` is available only for a dimension.
 ///
 /// A static expression combines integer literals, constants, `usize` const parameters, array extents and indices of
-/// fully unrolled loops with the arithmetic of [shape metadata](#shape-metadata). Next to a dimension, it becomes
-/// a constant dimension. For example, `group * N` and `group * 4 + window` are dimensions if `group` is a grid
-/// coordinate, `N` is a const parameter and `window` is an unrolled index. The definition reports a negative or
-/// overflowing constant as an error. Next to an array, use `scalar::<T>(N)` instead.
+/// fully unrolled loops with the arithmetic of [shape metadata](#shape-metadata). In arithmetic and comparisons with
+/// a dimension, it becomes a constant dimension. For example, `group * N` and `group * 4 + window` are dimensions
+/// if `group` is a grid coordinate, `N` is a const parameter and `window` is an unrolled index. The comparison
+/// `group < input.shape()[0] / N` stages a Boolean scalar. The definition reports a negative or overflowing
+/// constant as an error. Next to an array, use `scalar::<T>(N)` instead.
 ///
 /// The annotation in `let tile: Dimension = value;` declares a local as a dimension. Use it to start from a static
 /// expression, as in `let tile: Dimension = 0;`, or for the result of a [Rust helper](#rust-helpers). The macro
-/// recognizes the type by its name, and no other type annotation is available. Tracing fails if the value is an array.
+/// recognizes the type by its name, and no other type annotation is available. The annotation also applies to later
+/// assignments, including tuple assignments. For example, `tile = 1;` assigns a constant dimension to a mutable
+/// `tile`. Tracing fails if the assigned value is an array.
+///
+/// A declared dimension also determines the operands of dimension arithmetic and the result of each `if` branch.
+/// For example, `let tile: Dimension = start(group) + N;` checks that `start` returned a dimension. With
+/// `#[specialize] let tile: Dimension = if N > 1 { group } else { 0 };` only the selected branch is traced.
+/// A runtime `if` requires both branches to return the same dimension type.
 ///
 /// # Bounded While Loops
 ///
@@ -742,9 +760,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// positional limit, `window` and `results` options belong to [tile pipelines](#static-control-flow) on `for` loops.
 ///
 /// The predicate and body trace once in separate regions. Loop state must preserve its types and reference identities
-/// across iterations. Initialize any required output outside the loop because the predicate may be `false` immediately.
-/// Complete each asynchronous copy in its original region. Labels, `while let`, `break`, `continue` and `return` are
-/// unsupported.
+/// across iterations. A counter comparison such as `step < 3u32` with `step` starting at `0u32` lets the verifier
+/// credit writes from the first iteration. Otherwise, initialize required outputs outside the loop. Complete each
+/// asynchronous copy in its original region. Labels, `while let`, `break`, `continue` and `return` are unsupported.
 ///
 /// # Static Control Flow
 ///
@@ -774,12 +792,12 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// `total::<3, 0, _>(&samples, &bias)` still takes a bias argument. Its body contains three additions and no bias load.
-/// Both attributes accept [shape metadata](#shape-metadata), including indices of enclosing fully unrolled loops.
-/// A fully unrolled index is a `usize`. Use it in static selections, tile indices and arithmetic with dimensions, or
-/// materialize it with `scalar::<T>(i)` for array arithmetic. A specialized initializer requires an `else` and an array
-/// or dimension result in each arm. Assignments to outer array and dimension locals persist. Keep scratch, views and
-/// copy tokens local to the branch or iteration that creates them.
+/// `total::<3, 0, _>(&samples, &bias)` still takes a bias argument. Its body contains three additions and no bias
+/// load. Both attributes accept [shape metadata](#shape-metadata), including indices of enclosing fully unrolled loops.
+/// A fully unrolled index is a `usize`. Use it in static selections, tile indices, arithmetic and comparisons with
+/// dimensions, or materialize it with `scalar::<T>(i)` for array arithmetic. A specialized initializer requires an
+/// `else` and an array or dimension result in each arm. Assignments to outer array and dimension locals persist.
+/// Keep scratch, views and copy tokens local to the branch or iteration that creates them.
 ///
 /// Use `#[unroll(N)]` to trace up to `N` consecutive steps inside a staged loop. The factor must be a positive
 /// [static size](#shape-metadata), such as a `usize` const parameter. The index remains an absolute `I64` scalar array,
@@ -859,9 +877,11 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// For a block-scaled product, use `left.scaled_dot(right, left_scales, right_scales)`. The macro pairs each
 /// element tile with its scale tile in a `BlockQuantizedValue` and calls `ScaledDot::scaled_dot`. By default,
-/// `scaled_dot` contracts `[..., M, K]` with `[..., K, N]`, batches all leading axes, and accumulates in `f32`.
-/// Use `scaled_dot::<T>` to select the accumulation and result type. Specifying `contracting` or `batch` uses
-/// the same axis rules and defaults as `dot`. The `precision` option applies only to `dot`.
+/// `scaled_dot` contracts `[..., M, K]` with `[..., K, N]`, batches all leading axes, and accumulates in `f32`. The
+/// [portable operation][scaled-dot] converts both the elements and the expanded scales to `bf16` before multiplying
+/// them, even with `f32` accumulation. Use `scaled_dot::<T>` to select the accumulation and result type. Specifying
+/// `contracting` or `batch` uses the same axis rules and defaults as `dot`. The `precision` option applies only to
+/// `dot`.
 ///
 /// # Reference Views
 ///
@@ -872,9 +892,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   - `param.slice([1..4, ..])` selects one static range per axis, either `start..end` or `..` for a whole axis.
 ///   - `param.index(axis, index)` selects a single position and removes its axis. The axis and index use shape
 ///     metadata, and the index must be in bounds.
-///   - `param.dynamic_index(axis, scalar)` removes a static axis at a position supplied by a rank-0 integer array.
-///     A negative position counts from the end once, then the position is clamped to the axis. An access on an
-///     empty axis fails.
+///   - `param.dynamic_index(axis, scalar)` removes a static axis at a position supplied by a rank-0 integer array or
+///     a dimension. A dimension is converted to an `I64` scalar. A negative position counts from the end once, then
+///     the position is clamped to the axis. An access on an empty axis fails.
 ///
 /// These views support `load`, `load_or`, `load_where`, `store`, `store_where`, `swap`, `swap_where`, `accumulate`,
 /// `atomic_accumulate`, `atomic_accumulate_where`, `window_mask`, and both arguments of `copy_to` under the original
@@ -960,10 +980,11 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// To select a policy while tracing, pass a qualified constant such as `Nvfp4ScaleSelection::FourOverSix` alongside
 /// the staged arguments. The macro passes the constant by value. A bare name refers to a kernel binding.
 ///
-/// A helper can compute a dimension for use as a tile index, as in `tiles.load([helper(group)])`. The macro cannot see
-/// the helper's return type. To use the result in dimension arithmetic or pass it to another helper as a dimension,
-/// bind it with `let tile: Dimension = helper(group);`. The tile functions of `KernelRead` and `KernelWrite` require
-/// array indices.
+/// A helper can compute a dimension for `tiles.load([helper(group)])` or `input.dynamic_index(0, helper(group))`.
+/// The macro cannot see the helper's return type. To use it in dimension arithmetic or as a dimension argument, bind
+/// it with `let tile: Dimension = helper(group);`. For a helper that borrows tile views, use `KernelRead<V, I>` and
+/// `KernelWrite<V, I>` with a separate index type `I` to accept dimensions as well as scalar arrays. The shorter
+/// `KernelRead<V>` and `KernelWrite<V>` take array indices.
 ///
 /// A standalone call such as `record(value);` can return `Result<(), ProgramError>` or `Result<V, ProgramError>`, with
 /// or without reference arguments. Use the call in an expression to keep a single result. To return several values,
@@ -1128,6 +1149,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// namespace, which provides the hidden `__private::core` re-export used by generated code. Naming `ryft_core` directly
 /// therefore produces unresolved paths. Relative paths, including explicit `self::` and `super::` prefixes, resolve
 /// from the module that contains the annotated function.
+///
+/// [scaled-dot]: https://docs.rs/ryft-core/latest/ryft_core/operations/quantization/struct.ScaledDotOperation.html
 #[proc_macro_attribute]
 pub fn kernel(attributes: TokenStream, input: TokenStream) -> TokenStream {
     KernelCodeGenerator::generate_kernel_impl(attributes.into(), input.into()).into()

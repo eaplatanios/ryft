@@ -474,3 +474,27 @@ fn test_kernel_inline_dimensions() {
     let input = Array::vector((1..=6).collect::<Vec<i32>>()).unwrap();
     assert_eq!(reversed(&input), Ok(Array::vector(vec![5i32, 16, 3, 14, 1, 12]).unwrap()));
 }
+
+#[test]
+fn test_kernel_inline_dimension_assignment() {
+    /// The second result remains a dimension after the other results are discarded.
+    #[kernel(crate = "ryft_kernels", grid(i = 3), inline_helpers(split))]
+    fn offsets(#[output(data_type = I32, shape = [3], block = [1], index = [i])] output: &mut Array) {
+        let mut index: Dimension = i;
+        (_, index, _) = split::<2>(index);
+        output.store((index as usize as i32).broadcast([1], []));
+    }
+
+    assert_eq!(offsets::<Array>(), Ok(Array::vector(vec![0i32, 1, 0]).unwrap()));
+
+    /// The third result is the same offset represented as an array.
+    #[kernel(crate = "ryft_kernels", inline_helpers(split))]
+    fn invalid(#[output(data_type = I32, shape = [])] output: &mut Array) {
+        let mut index: Dimension = 3;
+        (_, _, index) = split::<2>(index);
+        output.store(index as i32);
+    }
+
+    let error = TypeError::invalid("expected dimension type but got array type");
+    assert_eq!(invalid::definition().unwrap_err(), KernelError::Program(ProgramError::Type(error)));
+}

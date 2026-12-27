@@ -294,8 +294,8 @@ changes the input type and the output shape.
 
 To control how a single call runs, start with `let (definition, input, finish) = square_samples::prepare(&samples)?;`.
 For example, `finish(definition.interpret(vec![input], 1)?)?` runs the program with a verification budget of one and
-checks the result. For ordinary calls with XLA tracers, use [projected composites][rules] to specify differentiation or
-batching rules.
+checks the result. With XLA tracers, [forward differentiation][differentiation] computes the squares and their
+directional derivatives in one kernel. Use [projected composites][rules] to supply a derivative or batching rule.
 
 ### Scheduling a Verified Kernel
 
@@ -392,6 +392,10 @@ backend copies remote shards.
 
 The group can have two to eight devices. For two devices, omit `ranks` and write `#[input(gather = samples)]`. In this
 case, you can add `chunk_elements = N` to stage the copy during execution when each window fits within one half.
+
+To exchange data with neighbors in a ring, use `#[input(peer = samples, ranks = 4)]` to read the previous rank's samples
+and `#[output(peer, ...)]` to send a result to the next rank. Rank zero reads from rank three and sends to rank one.
+Declare `ranks` on just one peer input or output. All direct bindings in the kernel use the same ring.
 
 When each device counts observations in the same histogram bins, use `#[input(sum = counts, ranks = 4)]` to read the
 [totals across all four devices][sum]. The sum has one entry per bin and the same `I32` or `U32` type as `counts`.
@@ -546,6 +550,8 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
 - To distribute independent tasks over a fixed set of workers, use `#[kernel(grid(task = cyclic(4, 3)))]`. Worker zero
   handles tasks 0, 4 and 8. Use `task` directly in window mappings and in the body. An optional third argument sets the
   number of consecutive tasks per worker per round. Mask partial windows in the last round.
+- To update the first `count` rows of `state`, use `grid(row = prefetch(count, state.shape()[0]))` with a
+  `#[prefetch(data_type = U32)] count: &Array` parameter. Use `inout` for `state` to preserve the remaining rows.
 - To defer the number of programs until after tracing, use a bounded [symbolic grid][grid]. To stage operations supplied
   by a compiler, use `#[kernel(extension = E)]` with a type `E` that implements `ryft::kernels::KernelExtension`. Both
   forms generate only the definition module. Each compiler checks which operations it can compile, including those in
@@ -620,7 +626,8 @@ functions keep their own argument lists. For an inline helper with `extension = 
 
 Here `dynamic_index` takes its index from a staged scalar. For a grid coordinate `i`, pass `i as i64` to a helper that
 expects a rank-0 array or `i` to one that expects a dimension. If the helper returns a dimension, you can use its result
-directly as a tile index. For arithmetic such as `tile + 1`, declare the result with `let tile: Dimension = helper(i);`.
+directly in `dynamic_index` or as a tile index. For arithmetic, declare the result as a dimension, for example
+`let tile: Dimension = helper(i) + 1;`.
 
 ### Expansion and Compilation
 
@@ -724,6 +731,7 @@ or code that depends on source positions.
 [checkpoints]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md#deriving-a-mixed-checkpoint
 [derive]: #checkpoints
+[differentiation]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#differentiating-a-call
 [dot]: https://docs.rs/crate/ryft-core/latest/source/src/operations/dot.rs
 [families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
 [gather]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#gathering-inputs-across-devices

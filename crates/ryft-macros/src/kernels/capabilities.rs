@@ -70,6 +70,7 @@ impl KernelCodeGenerator {
         &self,
         call: &syn::ExprMethodCall,
         scope: &Scope,
+        dimension: bool,
     ) -> syn::Result<GeneratedValue> {
         let name = call.method.to_string();
         if let Some(view) = identifier(&call.receiver).and_then(|name| scope.tile(&name)) {
@@ -123,7 +124,7 @@ impl KernelCodeGenerator {
             }
             (KernelMethod::View, _) | (_, true) => return Err(syn::Error::new_spanned(call, VIEW_ACCESSES_ERROR)),
             (KernelMethod::Binary(function), false) => {
-                return self.generate_binary((&name, function), &call.receiver, &call.args[0], scope);
+                return self.generate_binary((&name, function), &call.receiver, &call.args[0], scope, dimension);
             }
             (KernelMethod::Capability(capability), false) => {
                 let receiver = self.generate_value(&call.receiver, scope)?;
@@ -652,7 +653,7 @@ impl KernelCodeGenerator {
 }
 
 /// Classification of a kernel method by the receiver and argument handling its lowering requires.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum KernelMethod {
     Reference(ReferenceAccess),
     View,
@@ -707,7 +708,7 @@ impl KernelMethod {
 }
 
 /// Methods that apply to both whole references and composed views.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ReferenceAccess {
     Load,
     LoadOr,
@@ -724,7 +725,7 @@ enum ReferenceAccess {
 }
 
 /// Methods on staged values whose receivers are evaluated before their arguments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Capability {
     Wait,
     Dot { scaled: bool },
@@ -846,25 +847,6 @@ mod tests {
             error(parse_quote!(left.reduce_max([axis]))),
             "kernel reduction axes require integer literals or const parameters"
         );
-    }
-
-    #[test]
-    fn test_kernel_code_generator_generate_option_path() {
-        let generator = generator();
-        let mut scope = scope();
-        generator.generate_statement(&parse_quote!(let MODE = left.slice([.., ..]);), &mut scope).unwrap();
-        for expression in [
-            parse_quote!(accumulator.round_with_method(MODE)),
-            parse_quote!(accumulator.dot(accumulator, precision = MODE)),
-        ] {
-            let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
-            assert_eq!(error.to_string(), "staged kernel binding cannot be used as an operation option");
-        }
-        let option = |path| generator.generate_option_path(&path, &scope).unwrap().to_string();
-        assert_eq!(option(parse_quote!(self::MODE)), quote!(self::MODE).to_string());
-        assert_eq!(option(parse_quote!(prepare)), quote!(super::prepare).to_string());
-        assert_eq!(option(parse_quote!(definition)), quote!(super::definition).to_string());
-        assert_eq!(option(parse_quote!(<T>::definition)), quote!(<T>::definition).to_string());
     }
 
     #[test]
@@ -1244,6 +1226,25 @@ mod tests {
             mapped_call(parse_quote!(state.broadcast([8, 4], [axis]))).unwrap_err(),
             "kernel broadcast axes require integer literals or const parameters"
         );
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_option_path() {
+        let generator = generator();
+        let mut scope = scope();
+        generator.generate_statement(&parse_quote!(let MODE = left.slice([.., ..]);), &mut scope).unwrap();
+        for expression in [
+            parse_quote!(accumulator.round_with_method(MODE)),
+            parse_quote!(accumulator.dot(accumulator, precision = MODE)),
+        ] {
+            let error = generator.generate_unscoped_value(&expression, &scope).unwrap_err();
+            assert_eq!(error.to_string(), "staged kernel binding cannot be used as an operation option");
+        }
+        let option = |path| generator.generate_option_path(&path, &scope).unwrap().to_string();
+        assert_eq!(option(parse_quote!(self::MODE)), quote!(self::MODE).to_string());
+        assert_eq!(option(parse_quote!(prepare)), quote!(super::prepare).to_string());
+        assert_eq!(option(parse_quote!(definition)), quote!(super::definition).to_string());
+        assert_eq!(option(parse_quote!(<T>::definition)), quote!(<T>::definition).to_string());
     }
 
     #[test]
