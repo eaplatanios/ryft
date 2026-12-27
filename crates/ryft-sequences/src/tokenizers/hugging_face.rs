@@ -44,6 +44,12 @@ use crate::{AlignmentBuilder, Processed};
 ///     the vocabulary. Decoding replaces the marker with a space before `ByteFallback` and `Fuse`, so the marker itself
 ///     need not round trip. An invalid run of fallback tokens decodes to one `U+FFFD` per byte.
 ///
+/// [`Tokenizer::encoder`] holds back text that can still become an added token. With a `ByteLevel` alphabet, it also
+/// holds back the last piece. It holds back all ordinary text up to the next added token if there is no `Split` step or
+/// if a pattern depends on the text before its matches (e.g., through a look-behind). With Unicode BPE, it holds back
+/// the last characters for as long as merges can join them with the next ones. Every chunk goes over the text that is
+/// held back again, so prefer larger chunks for a tokenizer that holds back all ordinary text.
+///
 /// [`Tokenizer::token_bytes`] preserves the UTF-8 spelling of each vocabulary entry, including space markers. The
 /// exception is a Unicode BPE fallback token such as `<0xC3>`, which contributes the single byte `0xc3`.
 ///
@@ -214,7 +220,9 @@ impl HuggingFaceTokenizer {
         let merged_characters = merges
             .into_iter()
             .flatten()
-            .filter_map(|pair| pair[0].as_str().unwrap().chars().next_back().zip(pair[1].as_str().unwrap().chars().next()))
+            .filter_map(|pair| {
+                pair[0].as_str().unwrap().chars().next_back().zip(pair[1].as_str().unwrap().chars().next())
+            })
             .collect();
 
         let (encoder, token_ids) = alphabet.encoder(definition, &mut vocabulary, &mut entries)?;
@@ -322,6 +330,8 @@ impl HuggingFaceTokenizer {
                 segment.len()
             }
             Alphabet::ByteLevel { split_patterns, .. } => {
+                // An encoder that splits text itself leaves each of these pieces whole. The only lookahead in the
+                // patterns that it recognizes is `\s+(?!\S)`, which also matches at the end of a piece.
                 Self::split_segment(segment, split_patterns, finish, &mut pieces)?
             }
             Alphabet::Unicode(space_marker) => {
@@ -468,8 +478,7 @@ impl HuggingFaceTokenizer {
         special_tokens: SpecialTokenDecoding,
         mut alignment: Option<&mut AlignmentBuilder>,
     ) -> Result<String, TokenizerError> {
-        let mut decoder =
-            HuggingFaceTokenDecoder { tokenizer: self, special_tokens, pending: PendingBytes::default() };
+        let mut decoder = HuggingFaceTokenDecoder { tokenizer: self, special_tokens, pending: PendingBytes::default() };
         let mut text = decoder.decode_chunk(tokens, alignment.as_deref_mut())?;
         decoder.flush(&mut text, alignment);
         Ok(text)
@@ -663,7 +672,7 @@ enum Alphabet {
         /// Patterns of the `Split` steps, which apply in order.
         split_patterns: Vec<SplitPattern>,
 
-        /// Whether the encoder splits text itself. Ryft then only applies the patterns to text that is incomplete.
+        /// Whether the encoder splits text itself. Ryft then only applies the pattern to text that is incomplete.
         delegated: bool,
     },
 
@@ -2266,9 +2275,11 @@ mod tests {
 
         // Without a pattern, or with one that depends on earlier text, only an added token ends a piece.
         for modify in [
-            |definition: &mut Value| definition["pre_tokenizer"]["pretokenizers"] = json!([
-                {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
-            ]),
+            |definition: &mut Value| {
+                definition["pre_tokenizer"]["pretokenizers"] = json!([
+                    {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+                ])
+            },
             |definition: &mut Value| {
                 definition["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!("(?<=a)b|c");
             },

@@ -128,8 +128,8 @@ when skipping special tokens, because none of these identifiers is special. Remo
 
 Use `HuggingFaceTokenizer::from_file` for a `tokenizer.json` with a byte level alphabet or Unicode characters with
 byte fallback. The Hugging Face [`tokenizers` crate](https://crates.io/crates/tokenizers) encodes ordinary text. Ryft
-preserves the identifiers in the file, including gaps, and handles added tokens and streaming decoding. Load a tokenizer
-once and reuse it across inputs to share its vocabulary, merge tables and encoding cache.
+preserves the identifiers in the file, including gaps, and handles added tokens and streams. Load a tokenizer once
+and reuse it across inputs to share its vocabulary, merge tables and encoding cache.
 
 Use `TekkenTokenizer::from_file` for a `tekken.json` that assigns a rank to each ordinary byte string. Both loaders
 return `TokenizerError::Serialization` if the file is malformed or requires an unsupported feature, such as dropout in
@@ -148,6 +148,15 @@ just the first byte of a character, in which case `token` returns `None` and `to
 byte fallback, both `A` and `<0x41>` represent the byte `0x41`. Looking up `b"A"` returns both identifiers. Use
 `token_id("<0x41>")` if you need the fallback token specifically.
 
+### Encoding a Stream
+
+Call `Tokenizer::encoder` once per stream and pass each new chunk of text to `TokenEncoder::encode`. Later text can
+continue a word or complete an added token, so a chunk can yield no tokens. Append the result of `TokenEncoder::finish`
+after the last chunk. Together, the chunks give the same tokens as `Tokenizer::encode` on the complete text.
+
+The encoder returns tokens as soon as later text cannot change them. If a tokenizer does not split text into pieces, or
+if its pattern depends on earlier text, the encoder waits for an added token or the end of the stream instead.
+
 ### Decoding a Stream
 
 Call `Tokenizer::decoder` once per stream and pass each new chunk of identifiers to `TokenDecoder::decode`. A character
@@ -161,8 +170,8 @@ and the bytes of the text. Use the first to find the tokens of a word that you w
 text that a sampled token contributes to. When decoding, tokens that share a character all map to the entire character.
 Use `encode` and `decode` when you do not need the alignment, since recording it takes additional time and memory.
 
-To align a stream, pass `Some(&mut builder)` with the same `AlignmentBuilder` to every call of `TokenDecoder::decode`
-and `TokenDecoder::finish`. Pass `None` otherwise.
+Use `Tokenizer::encoding_processor` and `Tokenizer::decoding_processor` to combine these steps with other processors.
+Both return a `Processor`. The encoder and the decoder of a stream do not record an alignment.
 
 ## Rendering a Conversation
 

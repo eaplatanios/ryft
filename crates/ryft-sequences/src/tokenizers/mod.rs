@@ -102,9 +102,9 @@
 //! # }
 //! ```
 //!
-//! Use [`Tokenizer::encoder_with_alignment`] or [`Tokenizer::decoder_with_alignment`] to encode or decode the output of
-//! another [`Processor`]. Aligning requires the complete input, so a [`TokenEncoder`] or a [`TokenDecoder`] does not
-//! return an alignment.
+//! Use [`Tokenizer::encoding_processor`] or [`Tokenizer::decoding_processor`] to encode or decode the output of another
+//! [`Processor`]. Aligning requires the complete input, so a [`TokenEncoder`] or a [`TokenDecoder`] does not return an
+//! alignment.
 
 pub mod hugging_face;
 pub mod tekken;
@@ -271,7 +271,7 @@ pub trait Tokenizer {
 
     /// Returns a [`Processor`] that calls [`Self::encode_with_alignment`] with `special_tokens`.
     #[inline]
-    fn encoder_with_alignment(&self, special_tokens: SpecialTokenEncoding) -> TokenizationEncodingProcessor<'_, Self> {
+    fn encoding_processor(&self, special_tokens: SpecialTokenEncoding) -> TokenizationEncodingProcessor<'_, Self> {
         TokenizationEncodingProcessor { tokenizer: self, special_tokens }
     }
 
@@ -330,7 +330,7 @@ pub trait Tokenizer {
 
     /// Returns a [`Processor`] that calls [`Self::decode_with_alignment`] with `special_tokens`.
     #[inline]
-    fn decoder_with_alignment(&self, special_tokens: SpecialTokenDecoding) -> TokenizationDecodingProcessor<'_, Self> {
+    fn decoding_processor(&self, special_tokens: SpecialTokenDecoding) -> TokenizationDecodingProcessor<'_, Self> {
         TokenizationDecodingProcessor { tokenizer: self, special_tokens }
     }
 }
@@ -389,7 +389,7 @@ impl<F: Fn(&str, bool) -> Result<(Vec<TokenId>, usize), TokenizerError>> TokenEn
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// [`Processor`] that encodes text with a [`Tokenizer`]. Create one with [`Tokenizer::encoder_with_alignment`].
+/// [`Processor`] that encodes text with a [`Tokenizer`]. Create one with [`Tokenizer::encoding_processor`].
 /// It accepts a [`str`] and any type that refers to one, such as [`String`].
 #[derive(Clone, Debug)]
 pub struct TokenizationEncodingProcessor<'o, T: ?Sized> {
@@ -454,7 +454,7 @@ impl<T: Tokenizer + ?Sized> TokenDecoder for PendingTokenDecoder<'_, T> {
     }
 }
 
-/// [`Processor`] that decodes tokens with a [`Tokenizer`]. Create one with [`Tokenizer::decoder_with_alignment`]. It
+/// [`Processor`] that decodes tokens with a [`Tokenizer`]. Create one with [`Tokenizer::decoding_processor`]. It
 /// accepts a slice of [`TokenId`]s and any type that refers to one, such as [`Vec<TokenId>`](Vec).
 #[derive(Clone, Debug)]
 pub struct TokenizationDecodingProcessor<'o, T: ?Sized> {
@@ -672,7 +672,7 @@ mod tests {
         let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Parse);
         assert_eq!(encoder.encode("a<s>b"), Ok(vec![0, 3]));
         assert_eq!(encoder.finish(), Ok(vec![1]));
-        let processor = tokenizer.encoder_with_alignment(SpecialTokenEncoding::Parse);
+        let processor = tokenizer.encoding_processor(SpecialTokenEncoding::Parse);
         assert_eq!(processor.process("b<s>").unwrap().output(), &[1, 3]);
 
         assert_eq!(tokenizer.decode(&[3, 0, 1], SpecialTokenDecoding::Skip), Ok("ab".to_string()));
@@ -682,7 +682,7 @@ mod tests {
         let mut decoder = tokenizer.decoder(SpecialTokenDecoding::Keep);
         assert_eq!(decoder.decode(&[3, 0, 2]), Ok("<s>a".to_string()));
         assert_eq!(decoder.finish(), Ok("\u{fffd}".to_string()));
-        let processor = tokenizer.decoder_with_alignment(SpecialTokenDecoding::Skip);
+        let processor = tokenizer.decoding_processor(SpecialTokenDecoding::Skip);
         assert_eq!(processor.process(&[1, 3]).unwrap().output(), "b");
     }
 
@@ -736,9 +736,9 @@ mod tests {
     }
 
     #[test]
-    fn test_tokenizer_encoder_with_alignment() {
+    fn test_tokenizer_encoding_processor() {
         let tokenizer = tokenizer();
-        let processor = tokenizer.encoder_with_alignment(SpecialTokenEncoding::Parse);
+        let processor = tokenizer.encoding_processor(SpecialTokenEncoding::Parse);
         let encoded = processor.process("ab<s>").unwrap();
         assert_eq!(encoded.output(), &[0, 1, 3]);
         assert_eq!(encoded.alignment().sources(&[2..3]), Ok(vec![2..5]));
@@ -746,7 +746,7 @@ mod tests {
         // The processor also accepts a `String`, and it returns the error of the tokenizer.
         assert_eq!(processor.process(&"ab".to_string()).unwrap().output(), &[0, 1]);
         assert!(matches!(
-            tokenizer.encoder_with_alignment(SpecialTokenEncoding::Literal).process("<s>"),
+            tokenizer.encoding_processor(SpecialTokenEncoding::Literal).process("<s>"),
             Err(TokenizerError::Encoding { message }) if message == "the vocabulary has no token for the byte `0x3c`",
         ));
     }
@@ -789,9 +789,9 @@ mod tests {
     }
 
     #[test]
-    fn test_tokenizer_decoder_with_alignment() {
+    fn test_tokenizer_decoding_processor() {
         let tokenizer = tokenizer();
-        let processor = tokenizer.decoder_with_alignment(SpecialTokenDecoding::Skip);
+        let processor = tokenizer.decoding_processor(SpecialTokenDecoding::Skip);
         let decoded = processor.process(&[3, 0, 1]).unwrap();
         assert_eq!(decoded.output(), "ab");
         assert_eq!(decoded.alignment().sources(&[0..1]), Ok(vec![1..2]));
@@ -801,7 +801,7 @@ mod tests {
         ));
 
         // The processor also accepts the output of the processor that encodes text.
-        let pipeline = tokenizer.encoder_with_alignment(SpecialTokenEncoding::Parse).then(processor);
+        let pipeline = tokenizer.encoding_processor(SpecialTokenEncoding::Parse).then(processor);
         let processed = pipeline.process("<s>ab").unwrap();
         assert_eq!(processed.output(), "ab");
         assert_eq!(processed.alignment().sources(&[0..2]), Ok(vec![3..5]));

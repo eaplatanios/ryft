@@ -754,8 +754,8 @@ mod tests {
         let text = "x<a>!<a>a[a]<|é|>";
         assert_eq!(matcher.find_matches(text, true), (vec![1..5, 5..8, 9..12, 12..18], text.len()));
 
-        // More text can complete `<|é|>`, or turn `<a>` into `<a>!`.
-        assert_eq!(matcher.find_matches("[a]x", false), (vec![0..3], 4));
+        // More text can complete `<|é|>`, or turn `<a>` into `<a>!`. No longer token starts with `[a]`.
+        assert_eq!(matcher.find_matches("x[a]", false), (vec![1..4], 4));
         assert_eq!(matcher.find_matches("[a]x<|é", false), (vec![0..3], 4));
         assert_eq!(matcher.find_matches("x<a>", false), (vec![], 1));
         assert_eq!(matcher.find_matches("x<a>[", false), (vec![1..4], 4));
@@ -791,7 +791,11 @@ mod tests {
             ("a*+b|a|", "aac", (vec![0..1, 1..2], 3)),
             ("a*+b|a|", "caa", (vec![0..0], 1)),
         ] {
-            assert_eq!(SplitPattern::new(pattern).unwrap().find_matches(text, false).unwrap(), expected, "{pattern} {text}");
+            assert_eq!(
+                SplitPattern::new(pattern).unwrap().find_matches(text, false).unwrap(),
+                expected,
+                "{pattern} {text}"
+            );
         }
 
         // Ryft cannot tell how far these patterns read, or they depend on the text before their matches.
@@ -801,12 +805,14 @@ mod tests {
             assert_eq!(pattern.find_matches("xyz", true).unwrap(), (vec![0..1, 1..2, 2..3], 3));
         }
 
-        // The search for `c` fails after backtracking too often, but it succeeds once that character arrives.
+        // The search for `c` fails after backtracking too often, but it can succeed once more text arrives. The text
+        // that it did not match is not final, even if the pattern does not read up to the end of the text.
         let pattern = SplitPattern::new("b|(?:a(?=a)|a)*c").unwrap();
-        let mut text = format!("b{}", "a".repeat(64));
-        assert!(pattern.find_matches(&text, true).is_err());
-        assert_eq!(pattern.find_matches(&text, false).unwrap(), (vec![0..1], 1));
-        text.push('c');
+        for text in [format!("b{}", "a".repeat(64)), format!("b{}x", "a".repeat(64))] {
+            assert!(pattern.find_matches(&text, true).is_err());
+            assert_eq!(pattern.find_matches(&text, false).unwrap(), (vec![0..1], 1));
+        }
+        let text = format!("b{}c", "a".repeat(64));
         assert_eq!(pattern.find_matches(&text, true).unwrap(), (vec![0..1, 1..66], 66));
     }
 }

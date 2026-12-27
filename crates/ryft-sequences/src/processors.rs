@@ -66,7 +66,7 @@
 //! // Bytes:    | a | b | c |
 //! // Tokens:   | a |  bc   |
 //! //           0   1       2
-//! let pipeline = Join.then(tokenizer.encoder_with_alignment(SpecialTokenEncoding::Literal));
+//! let pipeline = Join.then(tokenizer.encoding_processor(SpecialTokenEncoding::Literal));
 //! let (tokens, alignment) = pipeline.process(&["ab", "c"])?.into_parts();
 //! assert_eq!(tokens, [0, 3]);
 //!
@@ -457,7 +457,7 @@ mod tests {
                 }
 
                 let rendered = run_builder.build::<Leaves, Bytes>(run.len(), text.len())?;
-                let encoded = self.0.encoder_with_alignment(SpecialTokenEncoding::Literal).process(text.as_str())?;
+                let encoded = self.0.encoding_processor(SpecialTokenEncoding::Literal).process(text.as_str())?;
                 builder.add_alignment(&rendered.then(encoded.alignment())?, leaf_count, tokens.len());
                 leaf_count += run.len();
                 tokens.extend(encoded.into_parts().0);
@@ -613,11 +613,11 @@ mod tests {
     #[test]
     fn test_processor_then_actions() {
         let tokenizer = tokenizer();
-        let encoder = tokenizer.encoder_with_alignment(SpecialTokenEncoding::Literal);
+        let processor = tokenizer.encoding_processor(SpecialTokenEncoding::Literal);
         let actions =
             vec![Action::Say("ball"), Action::Program("kick"), Action::Note, Action::Note, Action::Execute("kick")];
         let request = Request { actions, library: BTreeMap::from([("kick", "foot  ")]) };
-        let processed = RenderActions.then(CollapseSpaces).then(encoder).process(&request).unwrap();
+        let processed = RenderActions.then(CollapseSpaces).then(processor).process(&request).unwrap();
         assert_eq!(processed.output(), &[9, 0, 12, 9, 0]);
 
         // The program moves to the front, and its text appears again in the execution. The two notes have no text, but
@@ -643,7 +643,7 @@ mod tests {
         // Both actions contribute to a single token, and neither of them contains all of its sources.
         let tokenizer = tokenizer();
         let request = Request { actions: vec![Action::Say("foot"), Action::Say("ball")], library: BTreeMap::new() };
-        let pipeline = RenderActions.then(tokenizer.encoder_with_alignment(SpecialTokenEncoding::Literal));
+        let pipeline = RenderActions.then(tokenizer.encoding_processor(SpecialTokenEncoding::Literal));
         let (tokens, alignment) = pipeline.process(&request).unwrap().into_parts();
         assert_eq!(tokens, vec![13]);
         assert_eq!(alignment.sources(&[0..1]), Ok(vec![0..2]));
@@ -656,7 +656,7 @@ mod tests {
         // Label a prefix of the text and its end before the normalizer removes a space. The token `football` is not in
         // the prefix `foot`, whose end is inside that token.
         let tokenizer = tokenizer();
-        let pipeline = CollapseSpaces.then(tokenizer.encoder_with_alignment(SpecialTokenEncoding::Literal));
+        let pipeline = CollapseSpaces.then(tokenizer.encoding_processor(SpecialTokenEncoding::Literal));
         for (text, length, expected_tokens, expected_prefix, expected_end) in [
             ("foot  ball", 6, vec![9, 0, 12], vec![0..2], vec![2..2]),
             ("foot  ball", 4, vec![9, 0, 12], vec![0..1], vec![1..1]),

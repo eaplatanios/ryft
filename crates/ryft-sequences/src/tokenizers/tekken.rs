@@ -34,6 +34,11 @@ use crate::{AlignmentBuilder, Processed};
 /// strings to their identifiers, preferring the longest string at a position. `mistral-common` always encodes text as
 /// [`SpecialTokenEncoding::Literal`] does.
 ///
+/// [`Tokenizer::encoder`] holds back text that can still become a special token or that the pattern can still split
+/// differently. It holds back all ordinary text up to the next special token if the pattern depends on the text before
+/// its matches (e.g., through a look-behind). Every chunk goes over the text that is held back again, so prefer larger
+/// chunks for such a pattern.
+///
 /// Decoding replaces invalid UTF-8 as in [`String::from_utf8_lossy`]. Like `mistral-common`, it decodes each run of
 /// ordinary tokens between special tokens on its own, even when it skips those special tokens. Use
 /// [`Tokenizer::decoder`] to decode text as tokens arrive.
@@ -104,9 +109,11 @@ impl TekkenTokenizer {
         };
 
         let pattern = match configuration.get("pattern") {
-            Some(Value::String(pattern)) => SplitPattern::new(pattern).map_err(|error| TokenizerError::Serialization {
-                message: format!("`config.pattern` is not a valid regular expression: {error}"),
-            })?,
+            Some(Value::String(pattern)) => {
+                SplitPattern::new(pattern).map_err(|error| TokenizerError::Serialization {
+                    message: format!("`config.pattern` is not a valid regular expression: {error}"),
+                })?
+            }
             _ => {
                 return Err(TokenizerError::Serialization { message: "`config.pattern` must be a string".to_string() });
             }
@@ -315,10 +322,9 @@ impl TekkenTokenizer {
         mut origins: Option<&mut TokenOrigins>,
     ) -> Result<usize, TokenizerError> {
         let special_token_count = self.special_tokens.len();
-        let (matches, end) =
-            self.pattern.find_matches(segment, finish).map_err(|error| TokenizerError::Encoding {
-                message: format!("the `config.pattern` regular expression failed: {error}"),
-            })?;
+        let (matches, end) = self.pattern.find_matches(segment, finish).map_err(|error| TokenizerError::Encoding {
+            message: format!("the `config.pattern` regular expression failed: {error}"),
+        })?;
         for found in matches {
             let piece = &segment[found.clone()];
 

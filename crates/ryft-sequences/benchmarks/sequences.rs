@@ -1,7 +1,8 @@
 //! Time and memory benchmark for encoding, rendering and querying sequences, with and without alignments.
 //!
-//! The ordinary and aligned cases of a pair process the same input. All inputs are synthetic, so the benchmark
-//! needs no release files. Each row of the report has the following columns:
+//! The ordinary, aligned and streamed cases of an operation process the same input, and a stream receives one word at
+//! a time. All inputs are synthetic, so the benchmark needs no release files. Each row of the report has the following
+//! columns:
 //!
 //!   - `cold`: Median time of the first call with a new tokenizer, whose caches are still empty. The cases without a
 //!     tokenizer have no caches to fill.
@@ -24,7 +25,8 @@ use serde_json::json;
 
 use ryft_sequences::{
     AlignmentBuilder, Annotations, Bytes, ContentPart, Conversation, HuggingFaceTokenizer, Inkling2Renderer, JsonValue,
-    Message, Projection, Renderer, Role, SpecialTokenDecoding, SpecialTokenEncoding, Tokenizer, Tokens, Tool, ToolCall,
+    Message, Projection, Renderer, Role, SpecialTokenDecoding, SpecialTokenEncoding, TokenEncoder, Tokenizer, Tokens,
+    Tool, ToolCall,
 };
 
 /// Special tokens that [`Inkling2Renderer`] needs.
@@ -252,6 +254,15 @@ fn main() {
     });
     measure("encode / multilingual / aligned", tokenizer, |tokenizer| {
         tokenizer.encode_with_alignment(&text, SpecialTokenEncoding::Literal).unwrap()
+    });
+    measure("encode / multilingual / streamed", tokenizer, |tokenizer| {
+        let mut encoder = tokenizer.encoder(SpecialTokenEncoding::Literal);
+        let mut tokens = Vec::new();
+        for chunk in text.split_inclusive(' ') {
+            tokens.extend(encoder.encode(chunk).unwrap());
+        }
+        tokens.extend(encoder.finish().unwrap());
+        tokens
     });
 
     let tokens = tokenizer().encode(&text, SpecialTokenEncoding::Literal).unwrap();
