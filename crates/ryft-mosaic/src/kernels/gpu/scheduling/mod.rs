@@ -1,12 +1,22 @@
 //! Selects a loop implementation without changing the arithmetic of a verified kernel.
 //!
-//! Set [`Options::with_loop_schedule`](super::Options::with_loop_schedule) on the compiler binding for the kernel.
-//! [`LoopSchedule::Auto`] lets the compiler choose. A named product schedule requires the corresponding launch
-//! configuration and a match for the complete chain of products. Check the `loop_schedule` setting in the
-//! [compiler report](ryft_kernels::KernelCompiler::report) for the selected family or the reason for rejection.
+//! By default [`LoopSchedule::Auto`] chooses the first compatible implementation without running the kernel.
+//! With [`Mma::Tmem`](super::Mma::Tmem), it tries [`SplitProducts`](ProductSchedule::SplitProducts),
+//! [`WholeProducts`](ProductSchedule::WholeProducts) and [`SingleBlock`](ProductSchedule::SingleBlock) before [ordinary
+//! lowering](LoopSchedule::Ordinary). Both two-block implementations need a loop with two projections, two running sums
+//! and a reduction. Splitting products also requires zero initial sums. A single block can pipeline a projection and an
+//! update without the reduction.
 //!
-//! The target controls the launch. A request never changes the number of blocks or threads. The kernel defines its
-//! loads, arithmetic, rounding and effects. The host interpreter evaluates these operations in program order.
+//! Use [`Options::with_loop_schedule`](super::Options::with_loop_schedule) to require a
+//! [division of work](LoopSchedule::Products). Leave the [launch](super::Launch) unspecified to let the compiler size
+//! the blocks and cluster. [`Options::with_launch`](super::Options::with_launch) pins both dimensions independently of
+//! the schedule. A pin restricts automatic selection and must agree with any launch recorded during
+//! [explicit tracing](super::ExplicitKernel::trace).
+//!
+//! The [compiler report](ryft_kernels::KernelCompiler::report) records the selected implementation or the reason for
+//! rejection under `loop_schedule`. If a preferred implementation exceeds the scratch budget, automatic selection can
+//! try another. A required schedule cannot switch families. The host interpreter evaluates the kernel's operations in
+//! program order.
 //!
 //! # Explicit Schedules
 //!
@@ -15,36 +25,36 @@
 //! which admission compares with the kernel it compiles.
 //!
 //! ```text
-//!  ┌─────────────────┐  LoopWork::new  ┌─────────────────────┐  entry, body, load, …  ┌───────────────────────────┐
-//!  │ verified kernel │ ──────────────▶ │ `LoopWork`          │ ─────────────────────▶ │ handles: `WorkLoad`,      │
-//!  └────────┬────────┘                 │ index of the kernel │                        │ `WorkProduct`, `WorkRow`… │
-//!           │                          └──────────┬──────────┘                        └─────────────┬─────────────┘
-//!           │                                     │ digest of the kernel                            │ selected work
-//!           │                                     ▼                                                 ▼
-//!           │                          ┌──────────────────────────────────────────────────────────────────────────┐
-//!           │                          │ `Schedule`: one constructor per family and `with_*` for further choices  │
-//!           │                          └──────────────────────────────────┬───────────────────────────────────────┘
-//!           │                                                             │ `LoopSchedule::Explicit`
-//!           ▼                                                             ▼ `Options::with_loop_schedule`
-//!  ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-//!  │ `Compiler`: `report` names the applied choices, `admit` rejects unsafe ones, `compile` emits the kernel      │
-//!  └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+//! ┌──────────────────┐  `LoopWork::new`  ┌────────────┐ `entry()`, …   ┌────────────────────────┐
+//! │ `VerifiedKernel` │ ────────────────▶ │ `LoopWork` │ ─────────────▶ │ `WorkLoad`, `WorkRow`, │
+//! └────────┬─────────┘                   └─────┬──────┘                │ `WorkProduct`, …       │
+//!          │                                   │                       └──────────┬─────────────┘
+//!          │                                   │ kernel digest      selected work │
+//!          │                                   ▼                                  ▼
+//!          │                        ┌───────────────────────────────────────────────────────────┐
+//!          │                        │ `Schedule` records instruction positions and choices.     │
+//!          │                        └─────────────────────────┬─────────────────────────────────┘
+//!          │                                                  │ `LoopSchedule::Explicit`
+//!          ▼                                                  ▼ `Options::with_loop_schedule`
+//! ┌─────────────────────────────────────────────────────────────────────────────────────────────┐
+//! │ `Compiler` checks the schedule against the kernel before lowering it to MLIR.               │
+//! └─────────────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! The constructor selects the family. An ordinary schedule keeps the launch of the target. Each product schedule
-//! requires the number of blocks and threads per block shown here and replaces the complete entry loop.
+//! The constructor selects the family. Each product schedule replaces the complete entry loop. An ordinary schedule
+//! can assign [warp roles](Schedule::with_rows) within a block or keep the default participants of each instruction.
 //!
-//!   | Family        | Launch  | Order of the work                    | Pins                                        |
-//!   | ------------- | ------- | ------------------------------------ | ------------------------------------------- |
-//!   | [Ordinary]    | Any     | [`ProductGroups`], [`WgmmaGroups`]   | [`SharedOffset`]                            |
-//!   | [Pipeline]    | 1 × 192 | [`Pipeline`]                         | [`SharedOffset`]                            |
-//!   | [Independent] | 2 × 128 | [`IndependentOrder`]                 | [`SharedOffset`], [`TensorColumn`]          |
-//!   | [Collective]  | 2 × 448 | [`CollectiveOrder`], [`MatrixOrder`] | [`CollectivePlacement`], [`PipelineOffset`] |
+//!   | Constructor         | Order of the work                    | Pins                                        |
+//!   | ------------------- | ------------------------------------ | ------------------------------------------- |
+//!   | [`ordinary`]        | [`ProductGroups`], [`WgmmaGroups`]   | [`SharedOffset`]                            |
+//!   | [`single_block`]    | [`Pipeline`]                         | [`SharedOffset`]                            |
+//!   | [`whole_products`]  | [`IndependentOrder`]                 | [`SharedOffset`], [`TensorColumn`]          |
+//!   | [`split_products`]  | [`CollectiveOrder`], [`MatrixOrder`] | [`CollectivePlacement`], [`PipelineOffset`] |
 //!
-//! [Ordinary]: Schedule::ordinary
-//! [Pipeline]: Schedule::pipeline
-//! [Independent]: Schedule::independent
-//! [Collective]: Schedule::collective
+//! [`ordinary`]: Schedule::ordinary
+//! [`single_block`]: Schedule::single_block
+//! [`whole_products`]: Schedule::whole_products
+//! [`split_products`]: Schedule::split_products
 //!
 //! # Module Map
 //!
@@ -54,12 +64,11 @@
 //!   | `explicit`     | [`Schedule`], the builders of its ordinary choices and their admission             |
 //!   | `groups`       | Order of the products and stores in one ordinary loop                              |
 //!   | `wgmma`        | Commit groups of one Hopper warpgroup product                                      |
-//!   | `pipeline`     | Order and layout of the single-block product schedule                              |
+//!   | `pipelines`    | Order and layout of the single-block product schedule                              |
 //!   | `independent`  | Order and layout of the schedule that gives each block whole products              |
-//!   | `collective`   | Roles, transfers and handoffs of the schedule that divides every product           |
-//!   | `issue`        | Matrix instructions of the collective schedule                                     |
+//!   | `collectives`  | Roles, transfers and handoffs of the schedule that divides every product           |
+//!   | `issues`       | Matrix instructions of the collective schedule                                     |
 //!   | `placement`    | Typed offsets, tensor memory columns, warp joins and completion barriers           |
-//!   | `dependencies` | Producers of each value in a region                                                |
 
 use std::num::NonZeroUsize;
 
@@ -69,7 +78,6 @@ use crate::kernels::gpu::scheduling::explicit::{Assignment, CollectiveChoices, O
 use crate::kernels::gpu::scheduling::pipelines::PipelineOrder;
 
 pub(super) mod collectives;
-pub(super) mod dependencies;
 pub(super) mod explicit;
 pub(super) mod independent;
 pub(super) mod pipelines;
@@ -101,21 +109,15 @@ pub use work::{
 /// together with its initial values and final stores. An incompatible request fails admission before MLIR construction.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LoopSchedule {
-    /// Selects a product schedule when possible and keeps ordinary lowering available on a miss.
+    /// Lets the compiler choose among compatible product schedules and ordinary lowering.
     #[default]
     Auto,
 
     /// Keeps ordinary matrix instruction selection and copy pipelines, disabling specialized product schedules.
     Ordinary,
 
-    /// Requires one block of 192 threads with separate warps for copies and matrix instructions.
-    ProductPipeline,
-
-    /// Requires two blocks of 128 threads. One computes the projections and reduction and the other updates both sums.
-    Independent,
-
-    /// Requires two blocks of 448 threads. Each block contributes 64 rows to every product.
-    Collective,
+    /// Requires the given division of matrix products among blocks.
+    Products(ProductSchedule),
 
     /// Applies the choices that a [`Schedule`] records for this exact kernel.
     Explicit(Schedule),
@@ -171,7 +173,7 @@ impl LoopSchedule {
     fn assignment(&self) -> Option<&Assignment> {
         match self {
             Self::Explicit(schedule) => Some(schedule.assignment()),
-            Self::Auto | Self::Ordinary | Self::ProductPipeline | Self::Independent | Self::Collective => None,
+            Self::Auto | Self::Ordinary | Self::Products(_) => None,
         }
     }
 }
@@ -180,6 +182,29 @@ impl From<Schedule> for LoopSchedule {
     fn from(schedule: Schedule) -> Self {
         Self::Explicit(schedule)
     }
+}
+
+/// How the blocks of one cluster share the work of a product loop. [`LoopSchedule::Products`] selects the division
+/// of work and leaves the launch and issue order to the compiler. Use a [`Schedule`] to specify the order as well.
+///
+/// For example, consider a projection `P` and an update `U` in the loop. Subscripts denote portions of a result.
+///
+/// ```text
+///                   Block 0      Block 1
+/// SingleBlock       P, U            —
+/// WholeProducts     P               U
+/// SplitProducts     P₀, U₀       P₁, U₁
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProductSchedule {
+    /// Overlap copies and matrix instructions within a single block.
+    SingleBlock,
+
+    /// Assign each complete product to one block and exchange intermediate results between blocks.
+    WholeProducts,
+
+    /// Have the blocks cooperate on every product, with each block computing part of its output.
+    SplitProducts,
 }
 
 #[cfg(test)]
@@ -198,13 +223,13 @@ mod tests {
     /// Requests the library order of a collective for the loop of [`projection_work`].
     fn collective(work: &LoopWork) -> Schedule {
         let step = work.entry().only_loop().unwrap();
-        Schedule::collective(&step, RowPublication::Together, CollectivePlacement::default()).unwrap()
+        Schedule::split_products(&step, RowPublication::Together, CollectivePlacement::default()).unwrap()
     }
 
     /// Requests a single-block pipeline that issues the projection before the update.
     fn pipeline(work: &LoopWork) -> Schedule {
         let body = work.entry().only_loop().unwrap().body();
-        Schedule::pipeline(work, |pipeline| {
+        Schedule::single_block(work, |pipeline| {
             pipeline.project(&body.product(0)?)?;
             pipeline.update(&body.product(1)?)
         })
@@ -216,12 +241,12 @@ mod tests {
         let work = projection_work();
         assert_eq!(LoopSchedule::default().description(), "Auto");
         assert_eq!(LoopSchedule::Ordinary.description(), "Ordinary");
-        assert_eq!(LoopSchedule::ProductPipeline.description(), "ProductPipeline");
-        assert_eq!(LoopSchedule::Independent.description(), "Independent");
-        assert_eq!(LoopSchedule::Collective.description(), "Collective");
+        assert_eq!(LoopSchedule::Products(ProductSchedule::SingleBlock).description(), "Products(SingleBlock)");
+        assert_eq!(LoopSchedule::Products(ProductSchedule::WholeProducts).description(), "Products(WholeProducts)");
+        assert_eq!(LoopSchedule::Products(ProductSchedule::SplitProducts).description(), "Products(SplitProducts)");
         assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).description(), "Explicit(Ordinary)");
-        assert_eq!(LoopSchedule::from(pipeline(&work)).description(), "Explicit(ProductPipeline)");
-        assert_eq!(LoopSchedule::from(collective(&work)).description(), "Explicit(Collective)");
+        assert_eq!(LoopSchedule::from(pipeline(&work)).description(), "Explicit(Products(SingleBlock))");
+        assert_eq!(LoopSchedule::from(collective(&work)).description(), "Explicit(Products(SplitProducts))");
     }
 
     #[test]
@@ -237,7 +262,7 @@ mod tests {
     #[test]
     fn test_loop_schedule_collective_choices() {
         let work = projection_work();
-        assert_eq!(LoopSchedule::Collective.collective_choices(), None);
+        assert_eq!(LoopSchedule::Products(ProductSchedule::SplitProducts).collective_choices(), None);
         assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).collective_choices(), None);
         assert_eq!(LoopSchedule::from(pipeline(&work)).collective_choices(), None);
 
@@ -255,7 +280,7 @@ mod tests {
     #[test]
     fn test_loop_schedule_independent_order() {
         let work = projection_work();
-        assert_eq!(LoopSchedule::Independent.independent_order(), None);
+        assert_eq!(LoopSchedule::Products(ProductSchedule::WholeProducts).independent_order(), None);
         assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).independent_order(), None);
         assert_eq!(LoopSchedule::from(pipeline(&work)).independent_order(), None);
         assert_eq!(LoopSchedule::from(collective(&work)).independent_order(), None);
@@ -266,7 +291,7 @@ mod tests {
         let work = projection_work();
         let step = work.entry().only_loop().unwrap();
         let product = step.body().product(0).unwrap();
-        assert_eq!(LoopSchedule::ProductPipeline.pipeline_order(step.instruction()), None);
+        assert_eq!(LoopSchedule::Products(ProductSchedule::SingleBlock).pipeline_order(step.instruction()), None);
         assert_eq!(LoopSchedule::from(Schedule::ordinary(&work)).pipeline_order(step.instruction()), None);
         assert_eq!(LoopSchedule::from(collective(&work)).pipeline_order(step.instruction()), None);
 

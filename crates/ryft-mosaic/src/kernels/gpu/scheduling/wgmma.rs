@@ -1,8 +1,10 @@
-//! Hardware commit groups within one [warpgroup product](GpuOperation::Wgmma).
+//! Hardware commit groups for [warpgroup products](GpuOperation::Wgmma).
 //!
 //! Each issue advances the contraction by one instruction. Commits and waits control how many operations may be
 //! outstanding. Neither changes the arithmetic order. The packed matrices and accumulator registers belong to the
-//! product until its last wait, so later instructions can safely reuse their storage.
+//! product until its last wait, so later instructions can safely reuse their storage. A pair of adjacent independent
+//! products can share a final wait when both use the default boundaries. The pair packs an input only once if both
+//! products use it on the same side. A product with an explicit order always completes before the next one starts.
 
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
@@ -114,8 +116,8 @@ pub(crate) enum WgmmaStep {
 }
 
 impl WgmmaStep {
-    /// Returns the boundary after `issue` for a product without an explicit order. Each issue closes its own group and
-    /// leaves room for the next one within a pipeline of `stages` groups. The last issue drains all of them.
+    /// Returns the boundary after `issue` in one product or two products with a common wait. Each issue closes its
+    /// own group and leaves room for the next one within a pipeline of `stages` groups. The last issue drains them.
     pub(crate) fn for_stages(issue: usize, issues: usize, stages: usize) -> Self {
         if issue + 1 == issues {
             Self::CommitAndWait(0)

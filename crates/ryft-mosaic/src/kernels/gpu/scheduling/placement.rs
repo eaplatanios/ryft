@@ -307,7 +307,7 @@ impl Default for CollectivePlacement {
 
 impl CollectivePlacement {
     /// Reserves the locations selected by `build`, then assigns the remaining resources. Any unpinned resource keeps
-    /// its default location if it is free. Pass the result to [`Schedule::collective`](super::Schedule::collective).
+    /// its default location if free. Pass the result to [`Schedule::split_products`](super::Schedule::split_products).
     ///
     /// ```rust
     /// # use ryft_mosaic::kernels::gpu::Error;

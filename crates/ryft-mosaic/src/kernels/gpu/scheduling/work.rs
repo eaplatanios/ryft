@@ -25,14 +25,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ryft_core::{
-    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, AtomId, EagerContext, FlatProgram, Instruction,
-    InstructionId, Operation, Permutation, Region, RegionId, Typed, ValueId,
+    Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, AtomId, EagerContext,
+    FlatProgram, Instruction, InstructionId, Operation, Permutation, ProgramError, Region, RegionId, Typed, ValueId,
 };
-use ryft_kernels::{KernelExtension, KernelOperation, VerifiedKernel};
+use ryft_kernels::{KernelExtension, KernelOperation, KernelProducers, VerifiedKernel};
 
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::quantization::QuantizationOperation;
-use crate::kernels::gpu::scheduling::dependencies::Producers;
 use crate::kernels::gpu::{Error, source_hash};
 
 /// The logical work of one [verified kernel](VerifiedKernel), independent of the target and the order of issue.
@@ -46,16 +45,19 @@ pub struct LoopWork {
     /// other's handles.
     source_hash: [u8; 32],
 
-    /// Program of the kernel with every extension converted to [`GpuOperation`]. The conversion keeps each region,
-    /// instruction and atom at its original position.
+    /// Program of the kernel with the original positions of all regions, instructions and atoms.
     body: FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<GpuOperation>>>,
 
-    /// Instruction that defines each atom, with one entry for each region in program order.
-    producers: Vec<Producers>,
+    /// Producers and direct carry additions in the original verified program, indexed by region.
+    producers: Vec<KernelProducers>,
 
     /// Result of [`VerifiedKernel::loop_bounds`] for each loop, namely the position of the counter in the loop state,
     /// its range and the position of any runtime limit. A loop without a proven counter has no entry.
     bounds: BTreeMap<InstructionId, (usize, Range<usize>, Option<usize>)>,
+
+    /// Trip budgets for unit-step loops without a known start. Only copy scheduling accepts these loops.
+    /// Admission must still prove non-negative indices and the addresses of all future tiles.
+    runtime_starts: BTreeMap<InstructionId, usize>,
 }
 
 impl LoopWork {
@@ -64,32 +66,45 @@ impl LoopWork {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Type`] if the kernel has no stable semantic key or [`Error::Program`] if converting its
-    /// extensions to [`GpuOperation`] would invalidate the program.
+    /// Returns [`Error::Type`] if the kernel has no stable semantic key or [`Error::Program`] if it contains an
+    /// extension other than [`GpuOperation`].
     pub fn new<Extension: KernelExtension + Into<GpuOperation>>(
         kernel: &VerifiedKernel<'_, Extension>,
     ) -> Result<Self, Error> {
         let source_hash = source_hash(kernel)?;
-        let body = kernel
-            .definition()
-            .body()
-            .map_operations(|operation| operation.clone().map_extension(|extension| Ok(extension.into())))?;
+        let body = kernel.definition().body().map_operations(|operation| {
+            operation.clone().map_extension(|extension| {
+                GpuOperation::for_lowering(&extension)
+                    .map_err(|error| ProgramError::UnsupportedOperation { message: error.to_string() })
+            })
+        })?;
 
         let mut producers = Vec::with_capacity(body.regions().len());
         let mut bounds = BTreeMap::new();
+        let mut runtime_starts = BTreeMap::new();
         for (region_index, region) in body.regions().iter().enumerate() {
-            producers.push(Producers::new(region.atoms().len(), region.instructions()));
+            let region_id = RegionId::new(region_index);
+            producers.push(kernel.producers(region_id).unwrap());
             for (index, instruction) in region.instructions().iter().enumerate() {
-                let id = InstructionId::new(RegionId::new(region_index), index);
-                if matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_)))
-                    && let Some(range) = kernel.loop_bounds(id)
-                {
+                let id = InstructionId::new(region_id, index);
+                let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
+                    continue;
+                };
+                if let Some(range) = kernel.loop_bounds(id) {
                     bounds.insert(id, range);
+                } else if let Some((position, end, _)) = kernel.loop_induction(id) {
+                    // The exclusive limit bounds the trip count only when the counter cannot start below zero.
+                    let counter = instruction.inputs()[position];
+                    let mut iterations = operation.iteration_bound().unwrap();
+                    if region.atoms()[counter.index()].r#type().as_array_type()?.data_type().is_unsigned() {
+                        iterations = iterations.min(end);
+                    }
+                    runtime_starts.insert(id, iterations);
                 }
             }
         }
 
-        Ok(Self { source_hash, body, producers, bounds })
+        Ok(Self { source_hash, body, producers, bounds, runtime_starts })
     }
 
     /// Returns the compiler's digest of the kernel's semantic key and its loop pipeline hints. The key preserves
@@ -232,14 +247,14 @@ impl<'o> WorkRegion<'o> {
         self.carries().nth(index).ok_or_else(|| self.missing("carry", index))
     }
 
-    /// Returns the additions that update a carry with a direct product, in addition order. Either input of the
-    /// addition can be the old carry. Other changes to the state remain visible through [`Self::carries`].
+    /// Returns the additions that update a carry with a direct product, in addition order. As in
+    /// [`KernelProducers::addition`], either operand can be the old carry. Other changes to the state remain
+    /// visible through [`Self::carries`].
     pub fn updates(&self) -> impl Iterator<Item = WorkUpdate<'o>> + '_ {
         let mut updates = self
             .carries()
             .filter_map(|carry| {
-                let (index, contribution) =
-                    self.producers().addition(self.body().instructions(), carry.input().atom, carry.output().atom)?;
+                let (index, contribution) = self.producers().addition(carry.position())?;
                 let product = self.value(contribution).product()?;
                 Some(WorkUpdate { carry, product, index })
             })
@@ -392,7 +407,7 @@ impl<'o> WorkRegion<'o> {
     }
 
     /// Returns the same producer index used by values and loop-carried updates.
-    pub(super) fn producers(&self) -> &Producers {
+    pub(super) fn producers(&self) -> &KernelProducers {
         &self.work.producers[self.id.index()]
     }
 
@@ -465,7 +480,7 @@ macro_rules! work_instruction {
             InstructionId::new(self.region.id, self.index)
         }
 
-        /// Returns the original operation, with any kernel extension converted to [`GpuOperation`].
+        /// Returns the original portable or [`GpuOperation`] instruction.
         pub fn operation(&self) -> &'o KernelOperation<GpuOperation> {
             self.region.body().instructions()[self.index].operation()
         }
@@ -517,6 +532,13 @@ impl<'o> WorkLoop<'o> {
     pub fn body(&self) -> WorkRegion<'o> {
         let instruction = &self.region.body().instructions()[self.index];
         self.region.nested(self.instruction(), instruction.regions()[1])
+    }
+
+    /// Returns the maximum trip count used to size a ring before admission checks its tiles.
+    pub(super) fn copy_iterations(&self) -> Option<usize> {
+        self.bounds()
+            .map(|(_, range, _)| range.len())
+            .or_else(|| self.work().runtime_starts.get(&self.instruction()).copied())
     }
 
     /// Two-block schedules take ownership of one loop, including the stores after it.
@@ -1292,6 +1314,37 @@ mod tests {
     }
 
     #[test]
+    fn test_work_loop_copy_iterations() {
+        /// A signed counter starting at -5 can run all four iterations before reaching 1.
+        #[kernel(crate = "ryft_kernels")]
+        fn advance(
+            #[input(data_type = I64, rank = 0)] start: &Array,
+            #[output(data_type = I64, shape = [])] output: &mut Array,
+        ) {
+            let mut signed = start.load();
+            let mut unsigned = signed as u32;
+
+            #[bound(4)]
+            while signed < 1i64 {
+                signed += 1i64;
+            }
+
+            #[bound(4)]
+            while unsigned < 1u32 {
+                unsigned += 1u32;
+            }
+
+            output.store(signed + unsigned as i64);
+        }
+
+        let definition = advance::definition(&ArrayType::scalar(DataType::I64)).unwrap();
+        let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
+        let entry = work.entry();
+        assert_eq!(entry.loop_at(0).unwrap().copy_iterations(), Some(4));
+        assert_eq!(entry.loop_at(1).unwrap().copy_iterations(), Some(1));
+    }
+
+    #[test]
     fn test_work_product_lhs() {
         let definition = dense_definition();
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
@@ -1330,8 +1383,11 @@ mod tests {
 
         let rows = body.rows_feeding(update.product().lhs()).unwrap();
         let [encode] = rows.as_slice() else { panic!() };
-        assert_eq!(encode.outputs().nth(1), update.product().lhs().scale());
         assert_eq!(encode.inputs().next().unwrap(), body.product(0).unwrap().output());
+        assert_eq!(encode.outputs().nth(1).unwrap(), update.product().lhs().scale().unwrap());
+        for output in encode.outputs() {
+            assert_eq!(output.producer(), Some(encode.instruction()));
+        }
 
         // The other reduction supplies scales from the untransposed matrix. Equal shapes do not prove shared origin.
         let other = body.store(1).unwrap().product().unwrap().lhs();

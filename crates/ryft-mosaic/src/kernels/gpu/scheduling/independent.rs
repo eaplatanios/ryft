@@ -39,7 +39,7 @@ pub(crate) const INPUT_OFFSETS: [usize; 2] = [2 * TILE_BYTES, 4 * TILE_BYTES];
 /// The complete independent schedule has three setup actions, eleven in each iteration and three at exit.
 const ACTIONS: usize = 17;
 
-/// The two blocks' actions for one loop. Pass the order to [`Schedule::independent`](super::Schedule::independent).
+/// Actions of both blocks in one loop. Pass the order to [`Schedule::whole_products`](super::Schedule::whole_products).
 ///
 /// The order covers a fixed set of 17 actions. Three prepare the loop, eleven describe one iteration and three drain
 /// it. An author can choose:

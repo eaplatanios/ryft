@@ -25,7 +25,7 @@ use crate::kernels::gpu::scheduling::placement::{SharedOffset, TENSOR_COLUMNS};
 use crate::kernels::gpu::scheduling::work::{LoopWork, WorkProduct};
 use crate::kernels::gpu::synchronization::{ProductAction as Action, ProductBarrier};
 
-/// Records the matrix instructions for [`Schedule::pipeline`](super::Schedule::pipeline). Visit the entry loops in
+/// Records matrix instructions for [`Schedule::single_block`](super::Schedule::single_block). Visit the entry loops in
 /// their original order. Within each loop, issue the projections together and the update either before or after them.
 /// An update issued first consumes the rows of the preceding iteration and requires two copy slots.
 ///
@@ -673,10 +673,10 @@ mod tests {
         let projection = body.product(0).unwrap();
         let update = body.product(1).unwrap();
 
-        let missing = Schedule::pipeline(&work, |pipeline| pipeline.project(&projection));
+        let missing = Schedule::single_block(&work, |pipeline| pipeline.project(&projection));
         assert_invalid(missing, update.instruction(), "missing product in the pipeline");
 
-        let duplicate = Schedule::pipeline(&work, |pipeline| {
+        let duplicate = Schedule::single_block(&work, |pipeline| {
             pipeline.update(&update)?;
             pipeline.project(&update)
         });
@@ -684,7 +684,7 @@ mod tests {
 
         let definition = projection_definition::<1, 32, 2>(32, 32);
         let other = LoopWork::new(&definition.verify().unwrap()).unwrap();
-        let foreign = Schedule::pipeline(&other, |pipeline| pipeline.project(&projection));
+        let foreign = Schedule::single_block(&other, |pipeline| pipeline.project(&projection));
         assert_invalid(foreign, projection.instruction(), "the instruction belongs to a different kernel");
     }
 
@@ -696,13 +696,13 @@ mod tests {
         let second = work.entry().loop_at(1).unwrap();
         let update = first.product(1).unwrap();
 
-        let missing = Schedule::pipeline(&work, |pipeline| {
+        let missing = Schedule::single_block(&work, |pipeline| {
             pipeline.project(&first.product(0)?)?;
             pipeline.update(&update)
         });
         assert_invalid(missing, second.instruction(), "missing loop in the product pipeline");
 
-        let reversed = Schedule::pipeline(&work, |pipeline| {
+        let reversed = Schedule::single_block(&work, |pipeline| {
             pipeline.project(&second.body().product(0)?)?;
             pipeline.update(&update)
         });
@@ -715,11 +715,11 @@ mod tests {
         let work = LoopWork::new(&definition.verify().unwrap()).unwrap();
         let step = work.entry().only_loop().unwrap();
 
-        let uneven = Schedule::pipeline(&work, |pipeline| pipeline.partition(NonZeroUsize::new(3).unwrap()));
+        let uneven = Schedule::single_block(&work, |pipeline| pipeline.partition(NonZeroUsize::new(3).unwrap()));
         let reason = "the number of blocks per sum must be a power of two";
         assert!(matches!(uneven, Err(Error::Invalid { message }) if message == reason));
 
-        let missing = Schedule::pipeline(&work, |pipeline| {
+        let missing = Schedule::single_block(&work, |pipeline| {
             pipeline.partition(NonZeroUsize::new(2).unwrap())?;
             for product in step.body().products() {
                 pipeline.project(&product)?;
