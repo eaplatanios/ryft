@@ -71,12 +71,11 @@ impl TekkenTokenizer {
     ///
     /// # Errors
     ///
-    /// Returns [`TokenizerError::InvalidDefinition`] for malformed definitions and
-    /// [`TokenizerError::UnsupportedDefinition`] if the definition omits `special_tokens`, declares more than 65,536
-    /// special tokens or requires a larger matcher than the tokenizer can build.
+    /// Returns [`TokenizerError::Serialization`] if `json` is malformed, omits `special_tokens`, declares more than
+    /// 65,536 special tokens or requires a larger matcher than the tokenizer can build.
     pub fn from_json(json: &str) -> Result<Self, TokenizerError> {
-        let definition = from_str::<Value>(json)
-            .map_err(|error| TokenizerError::InvalidDefinition { message: error.to_string() })?;
+        let definition =
+            from_str::<Value>(json).map_err(|error| TokenizerError::Serialization { message: error.to_string() })?;
         Self::from_definition(definition)
     }
 
@@ -84,7 +83,7 @@ impl TekkenTokenizer {
     ///
     /// # Errors
     ///
-    /// Returns [`TokenizerError::Io`] if reading the definition fails or propagates the error of [`Self::from_json`].
+    /// Returns [`TokenizerError::Io`] if reading the file fails or propagates the error of [`Self::from_json`].
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenizerError> {
         let path = path.as_ref();
         let json = read_to_string(path)
@@ -92,26 +91,24 @@ impl TekkenTokenizer {
         Self::from_json(&json)
     }
 
-    /// Creates a [`TekkenTokenizer`] from a parsed `tekken.json` definition.
+    /// Creates a [`TekkenTokenizer`] from the parsed contents of a `tekken.json` file.
     fn from_definition(definition: Value) -> Result<Self, TokenizerError> {
         let Value::Object(definition) = definition else {
-            return Err(TokenizerError::InvalidDefinition {
-                message: "the tokenizer definition must be a JSON object".to_string(),
+            return Err(TokenizerError::Serialization {
+                message: "the serialized tokenizer must be a JSON object".to_string(),
             });
         };
 
         let Some(Value::Object(configuration)) = definition.get("config") else {
-            return Err(TokenizerError::InvalidDefinition { message: "`config` must be an object".to_string() });
+            return Err(TokenizerError::Serialization { message: "`config` must be an object".to_string() });
         };
 
         let pattern = match configuration.get("pattern") {
-            Some(Value::String(pattern)) => Regex::new(pattern).map_err(|error| TokenizerError::InvalidDefinition {
+            Some(Value::String(pattern)) => Regex::new(pattern).map_err(|error| TokenizerError::Serialization {
                 message: format!("`config.pattern` is not a valid regular expression: {error}"),
             })?,
             _ => {
-                return Err(TokenizerError::InvalidDefinition {
-                    message: "`config.pattern` must be a string".to_string(),
-                });
+                return Err(TokenizerError::Serialization { message: "`config.pattern` must be a string".to_string() });
             }
         };
 
@@ -121,7 +118,7 @@ impl TekkenTokenizer {
                 .get(key)
                 .and_then(Value::as_u64)
                 .and_then(|size| usize::try_from(size).ok())
-                .ok_or_else(|| TokenizerError::InvalidDefinition {
+                .ok_or_else(|| TokenizerError::Serialization {
                     message: format!("`config.{key}` must be a non-negative integer that fits in `usize`"),
                 })?;
         }
@@ -131,16 +128,16 @@ impl TekkenTokenizer {
         let ordinary_token_count = vocabulary_size
             .checked_sub(special_token_count)
             .filter(|&count| count >= BYTE_TOKEN_COUNT)
-            .ok_or_else(|| TokenizerError::InvalidDefinition {
+            .ok_or_else(|| TokenizerError::Serialization {
                 message: format!(
                     "`config.default_vocab_size` must be at least `{BYTE_TOKEN_COUNT}` more than \
                     `config.default_num_special_tokens` (`{special_token_count}`) but is `{vocabulary_size}`",
                 ),
             })?;
 
-        // A small definition can declare many more special tokens than it lists.
+        // A small file can declare many more special tokens than it lists.
         if special_token_count > MAXIMUM_SPECIAL_TOKEN_COUNT {
-            return Err(TokenizerError::UnsupportedDefinition {
+            return Err(TokenizerError::Serialization {
                 message: format!(
                     "`config.default_num_special_tokens` must be at most `{MAXIMUM_SPECIAL_TOKEN_COUNT}` but is \
                     `{special_token_count}`",
@@ -150,20 +147,18 @@ impl TekkenTokenizer {
 
         let special_token_entries = match definition.get("special_tokens") {
             None | Some(Value::Null) => {
-                return Err(TokenizerError::UnsupportedDefinition {
-                    message: "definitions without `special_tokens` are not supported".to_string(),
+                return Err(TokenizerError::Serialization {
+                    message: "tokenizers without `special_tokens` are not supported".to_string(),
                 });
             }
             Some(Value::Array(entries)) => entries,
             Some(_) => {
-                return Err(TokenizerError::InvalidDefinition {
-                    message: "`special_tokens` must be an array".to_string(),
-                });
+                return Err(TokenizerError::Serialization { message: "`special_tokens` must be an array".to_string() });
             }
         };
 
         if special_token_entries.len() > special_token_count {
-            return Err(TokenizerError::InvalidDefinition {
+            return Err(TokenizerError::Serialization {
                 message: format!(
                     "`special_tokens` must have at most `{special_token_count}` entries but has `{}`",
                     special_token_entries.len(),
@@ -174,20 +169,20 @@ impl TekkenTokenizer {
         let mut special_tokens = Vec::with_capacity(special_token_count);
         for (index, entry) in special_token_entries.iter().enumerate() {
             let Value::Object(entry) = entry else {
-                return Err(TokenizerError::InvalidDefinition {
+                return Err(TokenizerError::Serialization {
                     message: format!("`special_tokens[{index}]` must be an object"),
                 });
             };
             let rank = entry.get("rank").unwrap_or(&Value::Null);
             if rank.as_u64() != Some(index as u64) {
-                return Err(TokenizerError::InvalidDefinition {
+                return Err(TokenizerError::Serialization {
                     message: format!("`special_tokens[{index}].rank` must be `{index}` but is `{rank}`"),
                 });
             }
             match entry.get("token_str") {
                 Some(Value::String(token)) if !token.is_empty() => special_tokens.push(token.clone()),
                 _ => {
-                    return Err(TokenizerError::InvalidDefinition {
+                    return Err(TokenizerError::Serialization {
                         message: format!("`special_tokens[{index}].token_str` must be a non-empty string"),
                     });
                 }
@@ -199,18 +194,18 @@ impl TekkenTokenizer {
         let mut special_token_ids = HashMap::with_capacity(special_token_count);
         for (id, token) in special_tokens.iter().enumerate() {
             if let Some(earlier_id) = special_token_ids.insert(token.clone(), id) {
-                return Err(TokenizerError::InvalidDefinition {
+                return Err(TokenizerError::Serialization {
                     message: format!("special tokens `{earlier_id}` and `{id}` share the string `{token}`"),
                 });
             }
         }
 
         let Some(Value::Array(token_entries)) = definition.get("vocab") else {
-            return Err(TokenizerError::InvalidDefinition { message: "`vocab` must be an array".to_string() });
+            return Err(TokenizerError::Serialization { message: "`vocab` must be an array".to_string() });
         };
 
         if token_entries.len() < ordinary_token_count {
-            return Err(TokenizerError::InvalidDefinition {
+            return Err(TokenizerError::Serialization {
                 message: format!(
                     "`vocab` must have at least `{ordinary_token_count}` entries but has `{}`",
                     token_entries.len(),
@@ -222,13 +217,11 @@ impl TekkenTokenizer {
         let mut token_ids = HashMap::with_capacity(ordinary_token_count);
         for (rank, entry) in token_entries[..ordinary_token_count].iter().enumerate() {
             let Value::Object(entry) = entry else {
-                return Err(TokenizerError::InvalidDefinition {
-                    message: format!("`vocab[{rank}]` must be an object"),
-                });
+                return Err(TokenizerError::Serialization { message: format!("`vocab[{rank}]` must be an object") });
             };
             let found_rank = entry.get("rank").unwrap_or(&Value::Null);
             if found_rank.as_u64() != Some(rank as u64) {
-                return Err(TokenizerError::InvalidDefinition {
+                return Err(TokenizerError::Serialization {
                     message: format!("`vocab[{rank}].rank` must be `{rank}` but is `{found_rank}`"),
                 });
             }
@@ -237,17 +230,17 @@ impl TekkenTokenizer {
                 Some(Value::String(encoded)) => decode_base64(encoded).filter(|bytes| !bytes.is_empty()),
                 _ => None,
             }
-            .ok_or_else(|| TokenizerError::InvalidDefinition {
+            .ok_or_else(|| TokenizerError::Serialization {
                 message: format!("`vocab[{rank}].token_bytes` must be a non-empty base64 string"),
             })?;
             if rank < BYTE_TOKEN_COUNT && bytes != [rank as u8] {
-                return Err(TokenizerError::InvalidDefinition {
+                return Err(TokenizerError::Serialization {
                     message: format!("`vocab[{rank}]` must be the single byte `{rank:#04x}`"),
                 });
             }
 
             if let Some(earlier_id) = token_ids.insert(bytes.clone(), special_token_count + rank) {
-                return Err(TokenizerError::InvalidDefinition {
+                return Err(TokenizerError::Serialization {
                     message: format!(
                         "`vocab[{rank}]` repeats the bytes of `vocab[{}]`",
                         earlier_id - special_token_count,
@@ -459,7 +452,7 @@ impl TokenDecoder for TekkenTokenDecoder<'_> {
     }
 }
 
-/// Largest supported number of special tokens. Loading names every special token that a definition declares without
+/// Largest supported number of special tokens. Loading names every special token that a file declares without
 /// listing, so this bound keeps a malformed count from exhausting memory.
 const MAXIMUM_SPECIAL_TOKEN_COUNT: usize = 65_536;
 
@@ -625,13 +618,13 @@ mod tests {
             modified_tokenizer(|definition| {
                 definition.as_object_mut().unwrap().remove("special_tokens");
             }),
-            Err(TokenizerError::UnsupportedDefinition { message })
-                if message == "definitions without `special_tokens` are not supported",
+            Err(TokenizerError::Serialization { message })
+                if message == "tokenizers without `special_tokens` are not supported",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["special_tokens"] = Value::Null),
-            Err(TokenizerError::UnsupportedDefinition { message })
-                if message == "definitions without `special_tokens` are not supported",
+            Err(TokenizerError::Serialization { message })
+                if message == "tokenizers without `special_tokens` are not supported",
         ));
 
         // The vocabulary still has room for the 263 ordinary tokens, but the special token count exceeds the limit.
@@ -640,7 +633,7 @@ mod tests {
                 definition["config"]["default_vocab_size"] = json!(65_800);
                 definition["config"]["default_num_special_tokens"] = json!(65_537);
             }),
-            Err(TokenizerError::UnsupportedDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`config.default_num_special_tokens` must be at most `65536` but is `65537`",
         ));
     }
@@ -649,51 +642,51 @@ mod tests {
     fn test_tekken_tokenizer_from_json_invalid_definitions() {
         assert!(matches!(
             TekkenTokenizer::from_json("{"),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "EOF while parsing an object at line 1 column 1",
         ));
         assert!(matches!(
             TekkenTokenizer::from_json("[]"),
-            Err(TokenizerError::InvalidDefinition { message })
-                if message == "the tokenizer definition must be a JSON object",
+            Err(TokenizerError::Serialization { message })
+                if message == "the serialized tokenizer must be a JSON object",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["config"] = json!([])),
-            Err(TokenizerError::InvalidDefinition { message }) if message == "`config` must be an object",
+            Err(TokenizerError::Serialization { message }) if message == "`config` must be an object",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["config"]["pattern"] = json!(1)),
-            Err(TokenizerError::InvalidDefinition { message }) if message == "`config.pattern` must be a string",
+            Err(TokenizerError::Serialization { message }) if message == "`config.pattern` must be a string",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["config"]["pattern"] = json!("(")),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`config.pattern` is not a valid regular expression: Parsing error at position 1: \
                     Opening parenthesis without closing parenthesis",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["config"]["default_vocab_size"] = json!(-1)),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`config.default_vocab_size` must be a non-negative integer that fits in `usize`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| {
                 definition["config"].as_object_mut().unwrap().remove("default_num_special_tokens");
             }),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`config.default_num_special_tokens` must be a non-negative integer that fits in `usize`",
         ));
 
         // The vocabulary must accommodate all 256 bytes even when the special token count exceeds the limit.
         assert!(matches!(
             modified_tokenizer(|definition| definition["config"]["default_vocab_size"] = json!(261)),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`config.default_vocab_size` must be at least `256` more than \
                     `config.default_num_special_tokens` (`6`) but is `261`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["config"]["default_num_special_tokens"] = json!(usize::MAX)),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == format!(
                     "`config.default_vocab_size` must be at least `256` more than \
                     `config.default_num_special_tokens` (`{}`) but is `269`",
@@ -703,76 +696,74 @@ mod tests {
 
         assert!(matches!(
             modified_tokenizer(|definition| definition["special_tokens"] = json!({})),
-            Err(TokenizerError::InvalidDefinition { message }) if message == "`special_tokens` must be an array",
+            Err(TokenizerError::Serialization { message }) if message == "`special_tokens` must be an array",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["config"]["default_num_special_tokens"] = json!(3)),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`special_tokens` must have at most `3` entries but has `4`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["special_tokens"][1] = json!(1)),
-            Err(TokenizerError::InvalidDefinition { message }) if message == "`special_tokens[1]` must be an object",
+            Err(TokenizerError::Serialization { message }) if message == "`special_tokens[1]` must be an object",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["special_tokens"][1]["rank"] = json!(2)),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`special_tokens[1].rank` must be `1` but is `2`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["special_tokens"][1]["token_str"] = json!("")),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`special_tokens[1].token_str` must be a non-empty string",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["special_tokens"][3]["token_str"] = json!("<s>")),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "special tokens `1` and `3` share the string `<s>`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["special_tokens"][3]["token_str"] = json!("<SPECIAL_5>")),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "special tokens `3` and `5` share the string `<SPECIAL_5>`",
         ));
 
         assert!(matches!(
             modified_tokenizer(|definition| definition["vocab"] = json!({})),
-            Err(TokenizerError::InvalidDefinition { message }) if message == "`vocab` must be an array",
+            Err(TokenizerError::Serialization { message }) if message == "`vocab` must be an array",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["config"]["default_vocab_size"] = json!(271)),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`vocab` must have at least `265` entries but has `264`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["vocab"][3] = json!(1)),
-            Err(TokenizerError::InvalidDefinition { message }) if message == "`vocab[3]` must be an object",
+            Err(TokenizerError::Serialization { message }) if message == "`vocab[3]` must be an object",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| {
                 definition["vocab"][3].as_object_mut().unwrap().remove("rank");
             }),
-            Err(TokenizerError::InvalidDefinition { message })
-                if message == "`vocab[3].rank` must be `3` but is `null`",
+            Err(TokenizerError::Serialization { message }) if message == "`vocab[3].rank` must be `3` but is `null`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["vocab"][3]["token_bytes"] = json!("A")),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`vocab[3].token_bytes` must be a non-empty base64 string",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["vocab"][257]["token_bytes"] = json!("")),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`vocab[257].token_bytes` must be a non-empty base64 string",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["vocab"][3]["token_bytes"] = json!(encode_base64(&[4]))),
-            Err(TokenizerError::InvalidDefinition { message })
-                if message == "`vocab[3]` must be the single byte `0x03`",
+            Err(TokenizerError::Serialization { message }) if message == "`vocab[3]` must be the single byte `0x03`",
         ));
         assert!(matches!(
             modified_tokenizer(|definition| definition["vocab"][257]["token_bytes"] = json!(encode_base64(b"bc"))),
-            Err(TokenizerError::InvalidDefinition { message })
+            Err(TokenizerError::Serialization { message })
                 if message == "`vocab[257]` repeats the bytes of `vocab[256]`",
         ));
     }

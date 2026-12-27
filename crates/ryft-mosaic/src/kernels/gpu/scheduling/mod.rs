@@ -44,12 +44,14 @@
 //! The constructor selects the family. Each product schedule replaces the complete entry loop. An ordinary schedule
 //! can assign [warp roles](Schedule::with_rows) within a block or keep the default participants of each instruction.
 //!
-//!   | Constructor        | Order of the work                      | Pins                                          |
-//!   | ------------------ | -------------------------------------- | --------------------------------------------- |
-//!   | [`ordinary`]       | [`ProductGroups`], [`WgmmaGroups`]     | [`SharedOffset`]                              |
-//!   | [`single_block`]   | [`SingleBlockProducts`]                | [`SharedOffset`]                              |
-//!   | [`whole_products`] | [`WholeProductOrder`]                  | [`SharedOffset`], [`TensorColumn`]            |
-//!   | [`split_products`] | [`SplitProductOrder`], [`MatrixOrder`] | [`SplitProductPlacement`], [`PipelineOffset`] |
+//!   | Constructor        | Order of the work                      | Pins                               |
+//!   | ------------------ | -------------------------------------- | ---------------------------------- |
+//!   | [`ordinary`]       | [`ProductGroups`], [`WgmmaGroups`]     | [`SharedOffset`]                   |
+//!   | [`single_block`]   | [`SingleBlockProducts`]                | [`SharedOffset`]                   |
+//!   | [`whole_products`] | [`WholeProductOrder`]                  | [`SharedOffset`], [`TensorColumn`] |
+//!   | [`split_products`] | [`SplitProductOrder`], [`MatrixOrder`] | [`SplitProductPlacement`]          |
+//!
+//! A split-product schedule can also pin the slot of each projection with a [`SplitProductOffset`].
 //!
 //! [`ordinary`]: Schedule::ordinary
 //! [`single_block`]: Schedule::single_block
@@ -95,7 +97,7 @@ pub use explicit::{Copies, RowPublication, Schedule, WarpRoles};
 pub use groups::ProductGroups;
 pub use issues::{MatrixIssuer, MatrixOrder};
 pub use placement::{
-    BarrierOffset, Completion, JoinIndex, PipelineOffset, SharedOffset, SplitProductPins, SplitProductPlacement,
+    BarrierOffset, Completion, JoinIndex, SharedOffset, SplitProductOffset, SplitProductPins, SplitProductPlacement,
     TensorColumn, TensorView, WarpJoin,
 };
 pub use single_block::SingleBlockProducts;

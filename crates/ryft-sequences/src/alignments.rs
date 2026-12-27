@@ -228,7 +228,7 @@ impl AlignmentBuilder {
 
     /// Records all origins and boundaries of `alignment`, whose input starts at the position `source_offset` and whose
     /// output starts at the position `target_offset`. Use this to join the alignments of parts that were processed
-    /// separately. The builder does not check that all parts have the same axes.
+    /// separately. The builder does not check that all parts have the same units.
     ///
     /// # Example
     ///
@@ -308,13 +308,14 @@ impl AlignmentBuilder {
 
 /// Relation between the positions of an input sequence and the positions of the output made from it.
 ///
-/// `Source` and `Target` are zero-sized types that say what the positions of the input and the output count (e.g.,
-/// [`Bytes`](crate::Bytes) and [`Tokens`](crate::Tokens)). Define your own type for another kind of sequence, and
-/// derive [`Clone`] and [`Debug`] for it if you need them for the alignment. The alignment stores copied runs as
-/// ranges, so its size depends on the number of recorded origins and boundaries instead of the number of elements.
+/// `Source` and `Target` are the units of the positions in the input and the output. A unit is a zero-sized type that
+/// says what the positions count (e.g., [`Bytes`](crate::Bytes) or [`Tokens`](crate::Tokens)). Define your own type
+/// for another kind of sequence, and derive [`Clone`] and [`Debug`] for it if you need them for the alignment. The
+/// alignment stores copied runs as ranges, so its size depends on the number of recorded origins and boundaries instead
+/// of the number of elements.
 ///
 /// Create an alignment with an [`AlignmentBuilder`] or with [`Self::identity`]. An alignment can always be serialized,
-/// without requirements on `Source` and `Target`. The serialized form does not record these axes. Deserialization
+/// without requirements on `Source` and `Target`. The serialized form does not record these units. Deserialization
 /// makes the same checks as [`AlignmentBuilder::build`].
 ///
 /// # Example
@@ -386,12 +387,12 @@ pub struct Alignment<Source, Target> {
     /// Output boundary 0 has no row, because it does not correspond to any input boundary.
     boundaries: Relation,
 
-    /// [`PhantomData`] marker tying this alignment to the axes of its input and output.
+    /// [`PhantomData`] marker tying this alignment to the units of its input and output.
     #[serde(skip)]
     marker: PhantomData<fn() -> (Source, Target)>,
 }
 
-impl<Axis> Alignment<Axis, Axis> {
+impl<Unit> Alignment<Unit, Unit> {
     /// Creates the [`Alignment`] of a sequence of `extent` elements with itself, such as the result of a normalizer
     /// that changes nothing.
     ///

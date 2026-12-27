@@ -178,7 +178,7 @@ pub enum RendererError {
     MalformedResponse { message: String },
 }
 
-/// Axis whose positions count the messages of a [`Conversation`], including those that a format merges or omits.
+/// Unit of positions that count the messages of a [`Conversation`], including those that a format merges or omits.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Messages;
 

@@ -173,10 +173,10 @@ impl<Source, Target, Output> Processed<Source, Target, Output> {
 /// [`Self::process`] borrows its input, so a single processor can handle inputs with separate lifetimes.
 /// For any processor `P`, `&P` forwards to `P`, so several pipelines can share a step.
 pub trait Processor<Input: ?Sized> {
-    /// Axis that counts the positions of the input.
+    /// Unit of the positions in the input (e.g., [`Bytes`](crate::Bytes)).
     type Source;
 
-    /// Axis that counts the positions of the output.
+    /// Unit of the positions in the output (e.g., [`Tokens`](crate::Tokens)).
     type Target;
 
     /// Type of the transformed sequence.
@@ -199,7 +199,7 @@ pub trait Processor<Input: ?Sized> {
     /// The composed processor stops at the first failure and returns it as a [`CompositionError`]. It accepts a single
     /// type of input. If that type contains references (e.g., `Request<'o>`), they must outlive the composed processor.
     ///
-    /// The positions of the output must have the same axis as those of the next input. The compiler therefore rejects
+    /// The positions of the output must have the same unit as those of the next input. The compiler therefore rejects
     /// a processor for bytes after one that produces tokens.
     ///
     /// ```compile_fail,E0271
@@ -306,7 +306,7 @@ mod tests {
         }
     }
 
-    /// Axis whose positions count the actions of a [`Request`].
+    /// Unit of positions that count the actions of a [`Request`].
     struct Actions;
 
     /// Action of an application, which can refer to a program in the library of its [`Request`].
@@ -403,7 +403,7 @@ mod tests {
         }
     }
 
-    /// Axis whose positions count the texts of a [`Segment`] tree from left to right.
+    /// Unit of positions that count the texts of a [`Segment`] tree from left to right.
     struct Leaves;
 
     /// Tree of texts. No token crosses the start or the end of a group.

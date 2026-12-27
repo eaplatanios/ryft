@@ -350,8 +350,8 @@ impl PendingBytes {
 }
 
 /// Builds a matcher for the literal token strings in `contents`, or returns [`None`] for an empty list. Each match
-/// identifies the token by its index in `contents`. If construction fails, `path` identifies the field of the tokenizer
-/// definition that supplied the strings.
+/// identifies the token by its index in `contents`. If construction fails, `path` identifies the field of the
+/// serialized tokenizer that supplied the strings.
 ///
 /// The tokenizer matches the longest token at the earliest position and applies BPE to the gaps between matches.
 /// For example, with tokens `<a>` and `<a>!`, the matcher finds `<a>!` and then `<a>` in `x<a>!<a>`.
@@ -367,7 +367,7 @@ pub(super) fn literal_token_matcher(
         .match_kind(MatchKind::LeftmostLongest)
         .build(contents.iter().map(AsRef::as_ref))
         .map(Some)
-        .map_err(|error| TokenizerError::UnsupportedDefinition {
+        .map_err(|error| TokenizerError::Serialization {
             message: format!("failed to build the literal token matcher for `{path}`: {error}"),
         })
 }

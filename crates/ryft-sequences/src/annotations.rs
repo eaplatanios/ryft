@@ -87,31 +87,31 @@ pub enum AnnotationError {
     ExtentMismatch { expected: usize, actual: usize },
 }
 
-/// Labels of type `A` on spans and points of a sequence whose positions `Axis` describes
+/// Labels of type `A` on spans and points of a sequence. `Unit` says what the positions of the sequence count
 /// (e.g., [`Bytes`](crate::Bytes)).
 ///
 /// Each entry pairs a range of positions with its label. The collection orders its entries by start, then by end and
 /// then by insertion, and every query returns them in that order with their original ranges. Queries take time
 /// logarithmic in the number of entries for each result, even if long spans enclose many short ones.
 ///
-/// If `Axis` is your own type, derive [`Clone`], [`Debug`] and [`PartialEq`] for it to use them for the annotations.
+/// If `Unit` is your own type, derive [`Clone`], [`Debug`] and [`PartialEq`] for it to use them for the annotations.
 ///
-/// The annotations can be serialized if their labels can, without requirements on `Axis`. The serialized form does not
-/// record the axis. Deserialization checks the ranges like [`Self::new`].
+/// The annotations can be serialized if their labels can, without requirements on `Unit`. The serialized form does not
+/// record the unit. Deserialization checks the ranges like [`Self::new`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Annotations<Axis, A> {
+pub struct Annotations<Unit, A> {
     /// Number of elements in the annotated sequence.
     extent: usize,
 
     /// Spans and points with their labels.
     entries: IntervalIndex<A>,
 
-    /// [`PhantomData`] marker tying this collection to the axis of the annotated sequence.
+    /// [`PhantomData`] marker tying this collection to the unit of the annotated sequence.
     #[serde(skip)]
-    marker: PhantomData<fn() -> Axis>,
+    marker: PhantomData<fn() -> Unit>,
 }
 
-impl<Axis, A> Annotations<Axis, A> {
+impl<Unit, A> Annotations<Unit, A> {
     /// Creates [`Annotations`] from `entries` in any order for a sequence of `extent` elements.
     ///
     /// # Errors
@@ -189,7 +189,7 @@ impl<Axis, A> Annotations<Axis, A> {
     /// Returns [`AnnotationError::ExtentMismatch`] if the input of `alignment` has another extent than this sequence.
     pub fn project<Target>(
         &self,
-        alignment: &Alignment<Axis, Target>,
+        alignment: &Alignment<Unit, Target>,
         projection: Projection,
     ) -> Result<ProjectedAnnotations<'_, Target, A>, AnnotationError> {
         if alignment.source_extent() != self.extent {
@@ -212,7 +212,7 @@ impl<Axis, A> Annotations<Axis, A> {
     }
 }
 
-impl<'de, Axis, A: Deserialize<'de>> Deserialize<'de> for Annotations<Axis, A> {
+impl<'de, Unit, A: Deserialize<'de>> Deserialize<'de> for Annotations<Unit, A> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(rename = "Annotations")]
@@ -228,19 +228,19 @@ impl<'de, Axis, A: Deserialize<'de>> Deserialize<'de> for Annotations<Axis, A> {
 
 /// Result of [`Annotations::project`], which pairs each original entry with its ranges in the transformed sequence.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ProjectedAnnotations<'o, Axis, A> {
+pub struct ProjectedAnnotations<'o, Unit, A> {
     /// Number of elements in the transformed sequence.
     extent: usize,
 
     /// Original entries in their order, each with its ranges in the transformed sequence.
     groups: Vec<(&'o (Range<usize>, A), Vec<Range<usize>>)>,
 
-    /// [`PhantomData`] marker tying the ranges to the axis of the transformed sequence.
+    /// [`PhantomData`] marker tying the ranges to the unit of the transformed sequence.
     #[serde(skip)]
-    marker: PhantomData<fn() -> Axis>,
+    marker: PhantomData<fn() -> Unit>,
 }
 
-impl<'o, Axis, A> ProjectedAnnotations<'o, Axis, A> {
+impl<'o, Unit, A> ProjectedAnnotations<'o, Unit, A> {
     /// Returns the number of elements in the transformed sequence.
     #[inline]
     pub fn extent(&self) -> usize {
@@ -257,7 +257,7 @@ impl<'o, Axis, A> ProjectedAnnotations<'o, Axis, A> {
 
     /// Returns the projected ranges as [`Annotations`] of the transformed sequence. Each range is labeled with a
     /// reference to its original entry, which distinguishes entries with equal ranges and labels.
-    pub fn indexed(&self) -> Annotations<Axis, &'o (Range<usize>, A)> {
+    pub fn indexed(&self) -> Annotations<Unit, &'o (Range<usize>, A)> {
         let entries = self.groups.iter().flat_map(|(entry, ranges)| ranges.iter().map(|range| (range.clone(), *entry)));
         Annotations { extent: self.extent, entries: IntervalIndex::new(entries.collect()), marker: PhantomData }
     }

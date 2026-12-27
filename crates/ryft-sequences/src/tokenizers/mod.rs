@@ -1,7 +1,7 @@
 //! Encode text as a sequence of [token identifiers](TokenId) and decode it one chunk at a time or all at once.
 //!
-//! [`Tokenizer::encode`] takes a [`SpecialTokenEncoding`] argument. Use [`SpecialTokenEncoding::Literal`] if you
-//! want text spelling of a special token (e.g., the "begin of sequence" token) to be treated ordinary text, and use
+//! [`Tokenizer::encode`] takes a [`SpecialTokenEncoding`] argument. Use [`SpecialTokenEncoding::Literal`] if you want
+//! text that spells a special token (e.g., the "begin of sequence" token) to be treated as ordinary text, and use
 //! [`SpecialTokenEncoding::Parse`] to recognize special tokens instead of treating them as ordinary text. Encoding
 //! never adds tokens that the text does not contain. If a model expects a token at the start of its input, insert it
 //! yourself (e.g., [`HuggingFaceTokenizer::start_token`]). Pass [`SpecialTokenDecoding::Keep`] to [`Tokenizer::decode`]
@@ -41,7 +41,7 @@
 //! ```
 //!
 //! After the last chunk, append the text that [`TokenDecoder::finish`] returns. The result matches
-//! [`Tokenizer::decode`] on the entire sequence. Note that, normalization can make the decoded text differ from the
+//! [`Tokenizer::decode`] on the entire sequence. Note that normalization can make the decoded text differ from the
 //! original input text.
 //!
 //! # Tracing Tokens to Text
@@ -92,20 +92,14 @@ use thiserror::Error;
 
 use crate::{AlignmentBuilder, Processed, Processor};
 
-// TODO(eaplatanios): Should we rename this to `TokenizationError`?
-/// Error produced when loading a tokenizer definition, encoding text, or decoding tokens.
+/// Error produced when loading a serialized tokenizer, encoding text, or decoding tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum TokenizerError {
-    #[error("failed to read the tokenizer definition from `{path}`: {message}")]
+    #[error("failed to read the serialized tokenizer from `{path}`: {message}")]
     Io { path: String, message: String },
 
-    // TODO(eaplatanios): Is a tokenizer "definition" a first class concept here or should this be folded into `TokenizerError::Io`?
-    #[error("invalid tokenizer definition: {message}")]
-    InvalidDefinition { message: String },
-
-    // TODO(eaplatanios): Is a tokenizer "definition" a first class concept here or should this be folded into `TokenizerError::Io`?
-    #[error("unsupported tokenizer definition: {message}")]
-    UnsupportedDefinition { message: String },
+    #[error("failed to deserialize the tokenizer: {message}")]
+    Serialization { message: String },
 
     #[error("failed to encode text: {message}")]
     Encoding { message: String },
@@ -114,13 +108,12 @@ pub enum TokenizerError {
     Decoding { message: String },
 }
 
-// TODO(eaplatanios): What does "axis" mean in this context? This feels a bit out of place and hard to understand.
-/// Axis whose positions count the UTF-8 bytes of a text. A position can be inside a character.
+/// Unit of positions that count the UTF-8 bytes of a text. A position can be inside a character. Types such as
+/// [`Alignment`](crate::Alignment) use this unit to keep these positions apart from those that count something else.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bytes;
 
-// TODO(eaplatanios): What does "axis" mean in this context? This feels a bit out of place and hard to understand.
-/// Axis whose positions count the tokens of a sequence, no matter which identifiers they have.
+/// Unit of positions that count the tokens of a sequence, no matter which identifiers they have.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Tokens;
 
@@ -489,12 +482,9 @@ mod tests {
     #[test]
     fn test_tokenizer_error() {
         let error = TokenizerError::Io { path: "tokenizer.json".to_string(), message: "file not found".to_string() };
-        assert_eq!(error.to_string(), "failed to read the tokenizer definition from `tokenizer.json`: file not found");
-
-        let error = TokenizerError::InvalidDefinition { message: "missing vocabulary".to_string() };
-        assert_eq!(error.to_string(), "invalid tokenizer definition: missing vocabulary");
-        let error = TokenizerError::UnsupportedDefinition { message: "unsupported decoder".to_string() };
-        assert_eq!(error.to_string(), "unsupported tokenizer definition: unsupported decoder");
+        assert_eq!(error.to_string(), "failed to read the serialized tokenizer from `tokenizer.json`: file not found");
+        let error = TokenizerError::Serialization { message: "missing vocabulary".to_string() };
+        assert_eq!(error.to_string(), "failed to deserialize the tokenizer: missing vocabulary");
 
         let error = TokenizerError::Encoding { message: "missing byte".to_string() };
         assert_eq!(error.to_string(), "failed to encode text: missing byte");

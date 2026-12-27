@@ -112,7 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The text `abc` encodes as one token with identifier 5. The template in `post_processor` starts a prompt with `<s>`,
-so `start_token` returns 9. It returns `None` for a definition without such a template.
+so `start_token` returns 9. It returns `None` for a tokenizer without such a template.
 
 With `Parse`, the tokenizer first finds `<s>` and gives it identifier 9. It encodes the remaining `abc ab` as one piece.
 The byte level alphabet spells the space as `Ġ`, so the piece starts as the symbols `a`, `b`, `c`, `Ġ`, `a` and `b`.
@@ -132,8 +132,8 @@ preserves the identifiers in the file, including gaps, and handles added tokens 
 once and reuse it across inputs to share its vocabulary, merge tables and encoding cache.
 
 Use `TekkenTokenizer::from_file` for a `tekken.json` that assigns a rank to each ordinary byte string. Both loaders
-distinguish malformed definitions (`TokenizerError::InvalidDefinition`) from unsupported features
-(`TokenizerError::UnsupportedDefinition`), such as dropout in a Hugging Face definition.
+return `TokenizerError::Serialization` if the file is malformed or requires an unsupported feature, such as dropout in
+a `tokenizer.json`.
 
 If `T` implements `Tokenizer`, so do `&T`, `Box<T>`, `Rc<T>` and `Arc<T>`. Use `Rc<T>` to share a tokenizer on one
 thread or `Arc<T>` to share a thread-safe tokenizer across threads.

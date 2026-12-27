@@ -687,7 +687,7 @@ in place because their positions determine which tensor memory rows they can rea
 Split-product schedules also accept pins for named joins, completion barriers and groups of 128 tensor columns. The
 projections occupy two halves of one group. Moving one moves both, along with the scales that reuse those columns. Use
 `Schedule::with_projection_slot` to assign the changing input of a projection to one of two equal-sized slots. A
-`PipelineOffset` counts bytes from the start of the pipeline allocation, like the relative bytes of the slots in
+`SplitProductOffset` counts bytes from the start of the pipeline allocation, like the relative bytes of the slots in
 `product_placement`. The completion bytes in that setting and the peer inputs of a whole-product schedule instead count
 from the start of the block's shared memory. With split copies the projections exchange slots each iteration. A pin
 determines the first iteration. You can also choose which input to copy first for streamed projections and when to
